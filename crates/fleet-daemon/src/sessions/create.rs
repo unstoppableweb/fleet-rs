@@ -475,7 +475,7 @@ impl Env {
                 match op.state {
                     OperationState::Succeeded => {
                         let sid = recorded_session(&op).ok_or_else(indeterminate_create)?;
-                        self.mark_fork_root(&source, sid).await?;
+                        self.copy_root_mark(&source, sid).await?;
                         let initial_turn = match op.data.get("initial_turn") {
                             Some(value) => serde_json::from_value(value.clone())
                                 .map_err(|_| indeterminate_create())?,
@@ -660,11 +660,11 @@ impl Env {
         .map_err(|error| ServiceError::internal(format!("fork task failed: {error}")))?
     }
 
-    async fn mark_fork_root(&self, choice: &ChoiceSource, id: SessionId) -> ServiceResult<()> {
+    async fn copy_root_mark(&self, choice: &ChoiceSource, id: SessionId) -> ServiceResult<()> {
         let remote = self.deps.canopy.remote_control();
         match *choice {
-            ChoiceSource::Stored(root) if remote.is_slack_session(root).await? => {
-                Ok(remote.mark_slack_root(id).await?)
+            ChoiceSource::Stored(root) if remote.is_external_root(root).await? => {
+                Ok(remote.mark_external_root(id).await?)
             }
             _ => Ok(()),
         }
@@ -678,7 +678,7 @@ impl Env {
         lineage: Option<&Lineage>,
         options: CreateOptions<'_>,
     ) -> ServiceResult<CreatedSession> {
-        self.mark_fork_root(&choice_source, id).await?;
+        self.copy_root_mark(&choice_source, id).await?;
         let CreateOptions {
             fork: fork_request,
             guard,

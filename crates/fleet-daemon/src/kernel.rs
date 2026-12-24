@@ -938,7 +938,7 @@ impl Kernel {
                 error = guard.stopped() => return Err(error),
                 row = self.sessions.get(id) => row.map_err(|_| LocalReadGuard::github_refused())?,
             };
-            let marked = self.remote_control().is_slack_session(session.root).await;
+            let marked = self.remote_control().is_external_root(session.root).await;
             if marked.is_err() {
                 tracing::warn!("Could not verify session origin");
             }

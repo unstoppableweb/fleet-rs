@@ -15526,12 +15526,12 @@ mod leases {
     }
 
     #[tokio::test]
-    async fn slack_delegate_read_uses_the_root_mark() {
+    async fn slack_delegate_read_uses_external_root_mark() {
         check_slack_delegate_read(false).await;
     }
 
     #[tokio::test]
-    async fn slack_delegate_read_uses_the_root_mark_after_restart() {
+    async fn slack_delegate_read_uses_external_root_mark_after_restart() {
         check_slack_delegate_read(true).await;
     }
 
@@ -15544,8 +15544,8 @@ mod leases {
             .unwrap();
     }
 
-    async fn has_slack_root_mark(kernel: &Kernel, id: SessionId) -> bool {
-        let key = format!("remote.slack-root/{id}");
+    async fn has_external_root_mark(kernel: &Kernel, id: SessionId) -> bool {
+        let key = format!("remote.external-root/{id}");
         kernel
             .deps
             .store
@@ -15556,7 +15556,7 @@ mod leases {
     }
 
     #[tokio::test]
-    async fn slack_root_marks_import_at_start() {
+    async fn slack_external_root_marks_import_at_start() {
         let (rig, _provider) = slack_rig().await;
         let scoped = SessionId::new();
         let unscoped = SessionId::new();
@@ -15572,13 +15572,13 @@ mod leases {
             .await;
         }
         let kernel = reopen_slack(&rig.kernel, slack_drivers()).await;
-        assert!(has_slack_root_mark(&kernel, scoped).await);
-        assert!(has_slack_root_mark(&kernel, unscoped).await);
+        assert!(has_external_root_mark(&kernel, scoped).await);
+        assert!(has_external_root_mark(&kernel, unscoped).await);
         kernel.shutdown().await;
     }
 
     #[tokio::test]
-    async fn slack_root_mark_import_retries_after_repair() {
+    async fn slack_external_root_mark_import_retries_after_repair() {
         let provider = Provider::new().await;
         let rig = wt_rig_at(
             Limits::default(),
@@ -15609,8 +15609,8 @@ mod leases {
         kernel.shutdown().await;
     }
 
-    async fn mark_fixture_root(kernel: &Kernel, id: SessionId) {
-        write_fixture_kv(kernel, format!("remote.slack-root/{id}"), Vec::new()).await;
+    async fn mark_fixture_external_root(kernel: &Kernel, id: SessionId) {
+        write_fixture_kv(kernel, format!("remote.external-root/{id}"), Vec::new()).await;
     }
 
     async fn fork_source(rig: &WtRig) -> SessionId {
@@ -15627,12 +15627,12 @@ mod leases {
         .await;
         wait::turn_ended(&rig.kernel, session.id, turn).await;
         rig.kernel.sessions.park(session.id).await.unwrap();
-        mark_fixture_root(&rig.kernel, session.id).await;
+        mark_fixture_external_root(&rig.kernel, session.id).await;
         session.id
     }
 
     #[tokio::test]
-    async fn slack_root_mark_follows_native_fork() {
+    async fn external_root_mark_follows_native_fork() {
         let origin = DaemonConfig::default().canopy_origin;
         let rig = wt_rig_at(Limits::default(), slack_read_drivers(), origin).await;
         let source = fork_source(&rig).await;
@@ -15650,7 +15650,7 @@ mod leases {
     }
 
     #[tokio::test]
-    async fn slack_root_mark_follows_keyed_fork_replay() {
+    async fn external_root_mark_follows_keyed_fork_replay() {
         let rig = rig(Limits::default(), FakeConfig::default()).await;
         let source = rig.create(None, None).await.id;
         let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
@@ -15672,24 +15672,24 @@ mod leases {
         let ResponseBody::Session(fork) = create().await.unwrap() else {
             panic!("expected fork");
         };
-        mark_fixture_root(&rig.kernel, source).await;
+        mark_fixture_external_root(&rig.kernel, source).await;
         let ResponseBody::Session(replayed) = create().await.unwrap() else {
             panic!("expected replay");
         };
         assert_eq!(replayed.id, fork.id);
-        assert!(has_slack_root_mark(&rig.kernel, replayed.id).await);
+        assert!(has_external_root_mark(&rig.kernel, replayed.id).await);
         rig.kernel.shutdown().await;
     }
 
     #[tokio::test]
-    async fn slack_root_mark_write_failure_refuses_fork() {
+    async fn external_root_mark_write_failure_refuses_fork() {
         let origin = DaemonConfig::default().canopy_origin;
         let rig = wt_rig_at(Limits::default(), slack_read_drivers(), origin).await;
         let source = fork_source(&rig).await;
         let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
         db.execute_batch(
             "CREATE TRIGGER reject_root_mark BEFORE INSERT ON kv
-            WHEN NEW.key LIKE 'remote.slack-root/%' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+            WHEN NEW.key LIKE 'remote.external-root/%' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
         )
         .unwrap();
         drop(db);

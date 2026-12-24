@@ -453,7 +453,7 @@ impl RemoteService {
                     SlackIndex::Unscoped { _chats: chats } => chats.into_values().collect(),
                 };
                 for id in ids {
-                    self.mark_slack_root(id).await?;
+                    self.mark_external_root(id).await?;
                 }
             }
             *imported = true;
@@ -461,15 +461,15 @@ impl RemoteService {
         Ok(())
     }
 
-    pub(crate) async fn mark_slack_root(&self, id: SessionId) -> fleet_store::Result<()> {
-        let key = format!("remote.slack-root/{id}");
+    pub(crate) async fn mark_external_root(&self, id: SessionId) -> fleet_store::Result<()> {
+        let key = format!("remote.external-root/{id}");
         let write = WriteCmd::PutKv { key, value: vec![] };
         self.store.write(write).await.map(|_| ())
     }
 
-    pub(crate) async fn is_slack_session(&self, id: SessionId) -> ServiceResult<bool> {
+    pub(crate) async fn is_external_root(&self, id: SessionId) -> ServiceResult<bool> {
         self.import_slack_roots().await?;
-        let key = format!("remote.slack-root/{id}");
+        let key = format!("remote.external-root/{id}");
         let row = self
             .store
             .read(move |db| fleet_store::kv::get(db, &key))
@@ -861,7 +861,7 @@ impl RemoteService {
                 disabled_skills: Vec::new(),
             };
             let id = SessionId::new();
-            self.mark_slack_root(id).await.map_err(|_| REFUSED)?;
+            self.mark_external_root(id).await.map_err(|_| REFUSED)?;
             ctx.create_id = Some(id);
             let id = match sessions.create(&ctx, request).await {
                 Ok(row) => row.id,

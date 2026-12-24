@@ -2637,9 +2637,9 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         ctx.list_peer = None;
         assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
         let remote = rig.kernel.remote_control();
-        remote.mark_slack_root(rig.id).await.unwrap();
+        remote.mark_external_root(rig.id).await.unwrap();
         assert_eq!(read(&rig.ctx).await, ErrorCode::Unauthorized);
-        remote.mark_slack_root(SessionId::new()).await.unwrap();
+        remote.mark_external_root(SessionId::new()).await.unwrap();
         rig.kernel
             .deps
             .credentials
