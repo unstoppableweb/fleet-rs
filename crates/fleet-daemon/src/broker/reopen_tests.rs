@@ -126,7 +126,7 @@ async fn run_tool_refusal(case: &str) {
     };
     match case {
         "send_write" | "send_commit" => Box::pin(tokio::time::timeout(WAIT, async {
-            use fleet_protocol::request::RequestMeta;
+            use fleet_protocol::request::{RequestMeta, SendOptions, SendTurnIfBusy};
             enable_cutover(&rig).await;
             let target = rig.root().await;
             let send = async |key: &str| {
@@ -135,9 +135,9 @@ async fn run_tool_refusal(case: &str) {
                 let body = RequestBody::SendTurn {
                     session: target,
                     input: TurnInput::text(key),
-                    options: Default::default(),
+                    options: SendOptions::default(),
                     source_label: None,
-                    if_busy: Default::default(),
+                    if_busy: SendTurnIfBusy::default(),
                 };
                 rig.kernel.handle(&ctx, body).await
             };
