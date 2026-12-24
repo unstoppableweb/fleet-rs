@@ -6633,18 +6633,23 @@ async fn a_steered_notice_without_an_echo_gets_one_marked_turn() {
     assert_eq!(entries[0]["outcome"], "report_accepted");
     assert!(delegation.notified);
     rig.wait_idle(root.id).await;
-    rig.run(root.id, "continue without a report").await;
-    let sent = crate::send_records::wait_sent(&rig.kernel.deps.store, root.id, |sent| {
-        crate::send_records::parts(sent).contains(&(
-            fleet_core::handoff::InputOrigin::Person,
-            Some("continue without a report"),
-        ))
-    })
-    .await;
-    assert!(!crate::send_records::has(
-        &sent,
-        fleet_core::handoff::InputOrigin::Report
-    ));
+    let later = rig.run(root.id, "continue without a report").await;
+    {
+        use crate::send_records::{has, parts, wait_sent};
+        use fleet_core::handoff::InputOrigin::{Person, Report};
+        let mut sent = wait_sent(&rig.kernel.deps.store, root.id, |sent| {
+            sent.iter().any(|input| input.turn == later)
+        })
+        .await;
+        let reports: Vec<_> = sent
+            .iter()
+            .filter(|input| has(std::slice::from_ref(*input), Report))
+            .map(|input| input.turn)
+            .collect();
+        assert_eq!(reports, [repeat], "only the marked repeat has a report");
+        sent.retain(|input| input.turn == later);
+        assert_eq!(parts(&sent), [(Person, Some("continue without a report"))]);
+    }
     assert_eq!(events.notice_turns(root.id), [delegation.child]);
     let texts = rig.user_texts(root.id).await.join("\n");
     let mark = "This result may have reached you before";

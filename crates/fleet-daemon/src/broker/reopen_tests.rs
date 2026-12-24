@@ -18440,7 +18440,7 @@ async fn cutover_unresolved_steer_does_not_fail_a_completed_wait() {
         let receipt = accepted_test_report(store, report).await.unwrap();
         assert_ne!(receipt.target.turn, turn);
         assert_eq!(receipt.target.steer, None);
-        assert!(store.read(move |conn| steer::unresolved(conn, parent, None, 10)).await.unwrap().is_empty());
+        assert_eq!(store.read(move |conn| steer::unresolved(conn, parent, None, 10)).await.unwrap(), [] as [GenerationId; 0]);
         let key = GenerationId { parent: root, child: parent, generation: 1 };
         let result = store.read(move |conn| generation(conn, key)).await.unwrap().unwrap();
         release_parent.send(()).unwrap();
