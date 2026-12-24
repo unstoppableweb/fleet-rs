@@ -333,7 +333,7 @@ async fn reuse_and_its_retry_keep_new_work() -> TestResult {
     for file in ["README", "1", "2", "3", "4", "5", "6"] {
         assert_eq!(std::fs::read_to_string(path.join(file))?, "late\n");
     }
-    assert!(std::fs::read(path.join("scratch.log"))? == b"ignored");
+    assert_eq!(std::fs::read(path.join("scratch.log"))?, b"ignored");
     let mut rows = svc
         .list(Some(project.id), PageRequest::default())
         .await?
