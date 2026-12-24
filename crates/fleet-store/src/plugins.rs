@@ -58,8 +58,10 @@ type Counts = std::collections::HashMap<(ProjectId, String), (usize, usize)>;
 
 fn visit_approvals(
     conn: &Connection,
+    check: impl Fn() -> Result<()>,
     mut visit: impl FnMut(ApprovalRow, Option<ProjectId>) -> Result<()>,
 ) -> Result<()> {
+    check()?;
     let catalog: std::collections::HashMap<_, _> = list(conn)?
         .into_iter()
         .map(|entry| (entry.name.clone(), entry))
@@ -75,6 +77,7 @@ fn visit_approvals(
          (s.id IS NOT NULL OR (p.scope='project' AND pr.id IS NOT NULL))")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
+        check()?;
         let id = Uuid::from_bytes(row.get(1)?);
         let project = row
             .get::<_, Option<[u8; 16]>>(3)?
@@ -141,7 +144,7 @@ fn check_limit(found: usize, limit: usize, unit: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn approvals(conn: &Connection) -> Result<VecDeque<Box<[u8]>>> {
+pub fn approvals(conn: &Connection, check: impl Fn() -> Result<()>) -> Result<VecDeque<Box<[u8]>>> {
     const MAX_ROWS: usize = 16_384;
     const MAX_BYTES: usize = 16 * 1024 * 1024;
     let snapshot = conn.unchecked_transaction()?;
@@ -151,7 +154,7 @@ pub fn approvals(conn: &Connection) -> Result<VecDeque<Box<[u8]>>> {
     let mut counts = Counts::new();
     let mut found = 0;
     let mut bytes = 0;
-    visit_approvals(&snapshot, |mut row, owner| {
+    visit_approvals(&snapshot, &check, |mut row, owner| {
         found += 1;
         if found > MAX_ROWS || bytes > MAX_BYTES {
             return Ok(());
@@ -192,6 +195,7 @@ pub fn approvals(conn: &Connection) -> Result<VecDeque<Box<[u8]>>> {
     };
     let mut used = 0;
     for (mut row, mut len) in rows.into_values().rev() {
+        check()?;
         if let ApprovalScope::Project(project) = row.key.scope {
             row.session_copies = Some(summary(&counts, project, &row.key.id));
             len = serde_json::to_vec(&row)?.len();
@@ -227,10 +231,14 @@ pub fn summary(counts: &Counts, project: ProjectId, id: &str) -> String {
 pub fn session_approval_counts(conn: &Connection) -> Result<Counts> {
     let snapshot = conn.unchecked_transaction()?;
     let mut counts = Counts::new();
-    visit_approvals(&snapshot, |row, owner| {
-        count(&mut counts, &row, owner);
-        Ok(())
-    })?;
+    visit_approvals(
+        &snapshot,
+        || Ok(()),
+        |row, owner| {
+            count(&mut counts, &row, owner);
+            Ok(())
+        },
+    )?;
     Ok(counts)
 }
 

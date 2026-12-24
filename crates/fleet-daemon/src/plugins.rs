@@ -1569,9 +1569,16 @@ impl PluginService {
                 return Err(closed());
             }
             ApprovalList::reserve(&mut self.approval_lists.lock(), ctx.conn)?;
+            let cancel = ctx.cancel.clone();
+            let check = move || {
+                if cancel.is_cancelled() {
+                    return Err(fleet_store::StoreError::ReadTask("cancelled".into()));
+                }
+                Ok(())
+            };
             built = Some(
                 self.db
-                    .read(move |conn| Ok((guard, fleet_store::plugins::approvals(conn)?)))
+                    .read(move |conn| Ok((guard, fleet_store::plugins::approvals(conn, check)?)))
                     .await
                     .map_err(|error| match error {
                         fleet_store::StoreError::Exhausted(message) => {
@@ -3080,13 +3087,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reclaim_only_the_oldest_idle_approval_list() {
+        let scope = ApprovalScope::Session(SessionId::new());
         let list = |conn| ApprovalList {
             conn,
-            next: (
-                None,
-                ApprovalScope::Session(SessionId::new()),
-                "notes".into(),
-            ),
+            next: (None, scope, "notes".into()),
             last_read: tokio::time::Instant::now(),
             pages: VecDeque::new(),
         };

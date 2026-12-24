@@ -1559,18 +1559,14 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
         assert_eq!(count < 32, more);
     }
     source.title = "Before".into();
-    store
-        .write(WriteCmd::UpsertSession(source.clone()))
-        .await
-        .unwrap();
+    let before = WriteCmd::UpsertSession(source.clone());
+    store.write(before).await.unwrap();
     let mut off = record.clone();
     off.selection.enabled.clear();
-    let put = |scope, record| WriteCmd::PutPluginSelection { scope, record };
-    store.write(put(switches[1], off.clone())).await.unwrap();
-    store
-        .write(put(SelectionScope::Project(project), record.clone()))
-        .await
-        .unwrap();
+    let put = |scope, record| store.write(WriteCmd::PutPluginSelection { scope, record });
+    let owner = SelectionScope::Project(project);
+    put(switches[1], off.clone()).await.unwrap();
+    put(owner, record.clone()).await.unwrap();
     let first = approvals(kernel, person).await;
     assert_eq!(first.rows.len(), 32);
     assert_eq!(first.session_totals, Some((31, 1)));
@@ -1583,12 +1579,10 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
         disabled_skills: vec![],
         mcp_servers: None,
     };
-    tokio::time::timeout(WAIT, kernel.handle(person, ordinary))
-        .await
-        .unwrap()
-        .unwrap();
-    store.write(put(switches[0], off)).await.unwrap();
-    store.write(put(switches[1], record.clone())).await.unwrap();
+    let reply = tokio::time::timeout(WAIT, kernel.handle(person, ordinary)).await;
+    reply.unwrap().unwrap();
+    put(switches[0], off).await.unwrap();
+    put(switches[1], record.clone()).await.unwrap();
     source.title = "After".into();
     store.write(WriteCmd::UpsertSession(source)).await.unwrap();
     let legacy: (Option<fleet_core::Timestamp>, ApprovalScope, String) =
@@ -1598,11 +1592,11 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
     let foreign = kernel.handle(&other, request.clone()).await.unwrap_err();
     assert_eq!(foreign.code, ErrorCode::Conflict);
     assert!(foreign.message.contains("list is no longer open"));
-    let ResponseBody::ExtensionApprovals(last) =
-        kernel.handle(person, request.clone()).await.unwrap()
-    else {
-        panic!()
+    let read = async |request| match kernel.handle(person, request).await.unwrap() {
+        ResponseBody::ExtensionApprovals(page) => page,
+        _ => panic!(),
     };
+    let last = read(request.clone()).await;
     assert!(last.next.is_none());
     assert_eq!(last.session_totals, first.session_totals);
     assert_eq!(last.unseen, first.unseen);
@@ -1610,28 +1604,17 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
     assert_eq!(last.rows[0].key.scope, ApprovalScope::Project(project));
     assert_eq!(last.rows[0].session_copies.as_deref(), Some("1 on, 0 off"));
     assert_eq!(last.rows[0].requester.as_deref(), Some("Before"));
-    assert_eq!(
-        kernel.handle(person, request).await.unwrap_err().code,
-        ErrorCode::Conflict
-    );
+    let replay = kernel.handle(person, request).await.unwrap_err();
+    assert_eq!(replay.code, ErrorCode::Conflict);
     let fresh = approvals(kernel, person).await;
-    let ResponseBody::ExtensionApprovals(last) = kernel
-        .handle(person, List { after: fresh.next })
-        .await
-        .unwrap()
-    else {
-        panic!()
-    };
+    let last = read(List { after: fresh.next }).await;
     assert_eq!(last.rows[0].session_copies.as_deref(), Some("0 on, 1 off"));
     assert_eq!(last.rows[0].requester.as_deref(), Some("After"));
     let mut oversized = record;
     oversized.selection.extensions[0].stamp.origin = Some("x".repeat(65_536).into());
-    let write = put(SelectionScope::Project(project), oversized);
-    store.write(write).await.unwrap();
-    let error = kernel
-        .handle(person, List { after: None })
-        .await
-        .unwrap_err();
+    put(owner, oversized).await.unwrap();
+    let request = List { after: None };
+    let error = kernel.handle(person, request).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::ResourceExhausted);
     assert!(error.message.contains("65536 bytes per row"));
     assert!(error.message.contains("--disable-extension"));

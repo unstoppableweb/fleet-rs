@@ -1037,7 +1037,7 @@ impl CreateSubscription {
 /// - A panic in a service becomes an `Internal` error response instead of a
 ///   client waiting forever.
 /// - `meta.deadline_ms`: when it elapses the client gets `Timeout` right
-///   away, but the work is **not** cancelled mid-flight (service futures are
+///   away. Except for approval lists, work continues (service futures are
 ///   not required to be cancellation-safe, and a half-applied mutation is
 ///   worse than a late one); its result is discarded. So `Timeout` means
 ///   "may have been applied": mutations that must not repeat carry an
@@ -1068,6 +1068,7 @@ async fn run_request(
         .filter(|_| list.is_none())
         .map(Duration::from_millis);
     let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
+    let listing = matches!(body, RequestBody::ListExtensionApprovals { .. });
     let subscribed_create = match subscribed_create {
         Some(watch) => {
             let Some(started) = watch.start(id).await else {
@@ -1096,7 +1097,7 @@ async fn run_request(
                     outcome = &mut work => outcome,
                     () = tokio::time::sleep(limit) => {
                         drop(subscribed_create);
-                        if observing {
+                        if observing || listing {
                             ctx.cancel.cancel();
                         }
                         let error = ProtoError::new(
@@ -1104,6 +1105,9 @@ async fn run_request(
                             format!("deadline of {} ms exceeded", limit.as_millis()),
                         );
                         let _ = out.send(Outbound::response(Response::err(id, error))).await;
+                        if listing {
+                            return;
+                        }
                         // Let the work finish (see above); nobody is waiting.
                         let _ = work.await;
                         return;
