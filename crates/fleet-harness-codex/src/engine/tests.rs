@@ -1638,7 +1638,8 @@ fn mcp_approval_prefers_item_then_metadata_then_marks_missing_arguments() {
     assert_eq!(call(&item, display.clone())["argumentsInRequest"][0], "arg");
     assert_eq!(call(&Value::Null, display)["arguments"], json!(["arg"]));
     let missing = call(&Value::Null, json!({}));
-    assert_eq!(missing["! Not shown"], "Codex did not send the arguments");
+    assert_eq!(missing["! Not shown"], true);
+    assert_eq!(missing["arguments"], "Codex did not send the arguments");
     assert_eq!(missing["messageFromAgent"], "Read?");
     let message = "m".repeat(150 * 1024);
     let params = json!({"message":message,"_meta":{"codex_approval_kind":"mcp_tool_call"}});
@@ -1664,7 +1665,8 @@ fn legacy_approvals_missing_changes_and_shortened_diffs() {
     assert_eq!(input["changes"], expected);
     let method = "item/fileChange/requestApproval";
     let unknown = card(method, json!({}), &Value::Null, None);
-    assert_eq!(unknown["! Not shown"], "Codex did not send the changes");
+    assert_eq!(unknown["! Not shown"], true);
+    assert_eq!(unknown["changes"], "Codex did not send the changes");
     let mut item = json!({"type":"fileChange", "id":"f", "status":"inProgress", "changes":[{
         "path":"a", "kind":{"type":"add"}, "diff":"new"}]});
     let label = Some("For this session: allow any later edit of these files");
