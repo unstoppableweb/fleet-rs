@@ -1100,14 +1100,26 @@ fn ends_with_ascii_ignore_case(units: &[u16], suffix: &[u8]) -> bool {
         .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
 }
 
-fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
+fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> io::Result<PathBuf> {
     use std::path::{Component::Prefix, Prefix as P};
     let Some(dir) = cwd else {
-        return path.to_path_buf();
+        return Ok(path.to_path_buf());
     };
+    let inv = |m| io::Error::new(io::ErrorKind::InvalidInput, m);
+    if let Some(Prefix(x)) = dir.components().next()
+        && let P::Verbatim(s) | P::DeviceNS(s) = x.kind()
+        && let Some(b) = s.as_encoded_bytes().get(..7)
+        && b.eq_ignore_ascii_case(b"volume{")
+    {
+        return Err(inv("volume GUID working directory is not supported"));
+    }
     let mut wide = path.as_os_str().encode_wide();
     let sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
-    if wide.next().is_some_and(sep) && !wide.next().is_some_and(sep) {
+    let [u0, u1, u2, u3] = [wide.next(), wide.next(), wide.next(), wide.next()];
+    if u0.is_some_and(sep) && u1 == Some(u16::from(b'?')) && u2 == u1 && u3.is_some_and(sep) {
+        return Ok(path.to_path_buf());
+    }
+    if u0.is_some_and(sep) && !u1.is_some_and(sep) {
         let root = std::path::absolute(dir).ok().and_then(|abs| {
             let Prefix(p) = abs.components().next()? else {
                 return None;
@@ -1127,14 +1139,14 @@ fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
             }
         });
         return root.map_or_else(
-            || path.to_path_buf(),
-            |mut r| (r.push(path.as_os_str()), PathBuf::from(r)).1,
+            || Err(inv("working directory prefix is not supported")),
+            |mut r| Ok((r.push(path.as_os_str()), PathBuf::from(r)).1),
         );
     }
     if path.is_relative() && !path.as_os_str().encode_wide().any(|u| u == u16::from(b':')) {
-        dir.join(path)
+        Ok(dir.join(path))
     } else {
-        path.to_path_buf()
+        Ok(path.to_path_buf())
     }
 }
 
@@ -1177,7 +1189,7 @@ fn resolve_program(
         .iter()
         .any(|&u| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':'));
     if has_path_component {
-        let base = anchor_to_cwd(Path::new(program), cwd);
+        let base = anchor_to_cwd(Path::new(program), cwd)?;
         if let Some(found) = find_native_executable_at(&base, true) {
             return finalize_resolved_program(&found);
         }
@@ -1201,7 +1213,7 @@ fn resolve_program(
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let candidate = anchor_to_cwd(&dir, cwd).join(program);
+        let candidate = anchor_to_cwd(&dir, cwd)?.join(program);
         if let Some(found) = find_native_executable_at(&candidate, false) {
             return finalize_resolved_program(&found);
         }
@@ -1624,15 +1636,18 @@ mod tests {
 
     #[test]
     fn resolve_program_anchors_drive_root_paths_to_cwd_prefix() {
+        use std::path::{Component::Prefix, Prefix as P};
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("app.exe");
         std::fs::write(&exe, b"x").unwrap();
         let ad = std::path::absolute(dir.path()).unwrap();
         let ae = std::path::absolute(&exe).unwrap();
-        let (ds, es) = (ad.to_str().unwrap(), ae.to_str().unwrap());
-        let alt = ['Q', 'R'][usize::from(ds.as_bytes()[0].eq_ignore_ascii_case(&b'Q'))];
+        let (c, root) = (ad.components().next(), ad.ancestors().last().unwrap());
+        let q = |p: P<'_>| matches!(p, P::Disk(b'Q') | P::VerbatimDisk(b'Q'));
+        let alt = ['Q', 'R'][usize::from(matches!(c, Some(Prefix(p)) if q(p.kind())))];
         let other = PathBuf::from(format!("{alt}:\\work"));
-        let (rd, re) = (OsStr::new(&ds[2..]), OsStr::new(&es[2..]));
+        let [rd, re] = [&ad, &ae].map(|p| Path::new(r"\").join(p.strip_prefix(root).unwrap()));
+        let (rd, re) = (rd.as_os_str(), re.as_os_str());
         let nf = |r: io::Result<PathBuf>| r.unwrap_err().kind() == io::ErrorKind::NotFound;
         assert_eq!(resolve_program(re, Some(&ad), None).unwrap(), ae);
         assert!(nf(resolve_program(re, Some(&other), None)));
@@ -1652,11 +1667,16 @@ mod tests {
             ("//srv/sh/a.exe", r"Q:\w", "//srv/sh/a.exe"),
             (r"\\.\pipe\a", r"Q:\w", r"\\.\pipe\a"),
             (r"\\?\D:\a", r"Q:\w", r"\\?\D:\a"),
+            (r"\??\D:\a.exe", r"Q:\w", r"\??\D:\a.exe"),
+            (r"\??\D:\bin", r"Q:\w", r"\??\D:\bin"),
         ] {
             assert_eq!(
-                anchor_to_cwd(Path::new(p), Some(Path::new(c))),
+                anchor_to_cwd(Path::new(p), Some(Path::new(c))).unwrap(),
                 PathBuf::from(want)
             );
         }
+        let v = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\w");
+        let err = resolve_program(re, Some(v), None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

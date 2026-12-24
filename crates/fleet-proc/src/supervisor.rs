@@ -1087,7 +1087,7 @@ mod busy_tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn windows_drain_keeps_job_handle_until_stderr_finishes_or_aborts() {
         use crate::gate::Gate;
         use std::io::Write as _;
@@ -1108,8 +1108,9 @@ mod busy_tests {
             let (r, mut w) = std::io::pipe().unwrap();
             let err = ChildStderr::from_std(OwnedHandle::from(r).into()).unwrap();
             let (buf, (tx, mut rx)) = (StderrBuf::new(1024, false), watch::channel(None));
+            let sup = Supervisor::new();
             let dereg = Deregister {
-                inner: Supervisor::new().inner,
+                inner: Arc::clone(&sup.inner),
                 id: mode,
                 pid: 0,
                 orphan_token: None,
@@ -1131,10 +1132,17 @@ mod busy_tests {
             if mode == 2 {
                 t.abort();
             } else {
+                let hold = sup.inner.children.lock();
                 if mode == 0 {
                     w.write_all(b"tail\n").unwrap();
                     drop(w);
                 }
+                while Arc::strong_count(&job) != 1 {
+                    assert!(tokio::time::Instant::now() < end);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(!rx.has_changed().unwrap() && !t.is_finished());
+                drop(hold);
                 rx.changed().await.unwrap();
                 assert!(Arc::strong_count(&job) == 1 && (mode != 0 || buf.tail().contains("tail")));
             }
