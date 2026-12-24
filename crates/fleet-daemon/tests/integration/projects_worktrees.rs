@@ -281,7 +281,7 @@ fn project_state_label(state: &fleet_core::model::ProjectState) -> String {
         fleet_core::model::ProjectState::Preparing { step, .. } => {
             format!("Preparing({step:?})")
         }
-        fleet_core::model::ProjectState::Failed { .. } => "Failed".to_owned(),
+        fleet_core::model::ProjectState::Failed { reason } => format!("Failed({reason})"),
         fleet_core::model::ProjectState::Unknown => "Unknown".to_owned(),
     }
 }
