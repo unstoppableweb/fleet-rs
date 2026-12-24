@@ -40,8 +40,29 @@ impl Ring {
         self.buf.extend(chunk);
     }
 
-    pub(crate) fn replace(&mut self, tail: String) {
-        self.buf = tail.into_bytes().into();
+    pub(crate) fn bounded(
+        &self,
+        mut tail: String,
+        markers: &[std::ops::Range<usize>],
+    ) -> (String, usize) {
+        if tail.len() <= self.capacity {
+            return (tail, 0);
+        }
+        let mut skip = tail.ceil_char_boundary(tail.len() - self.capacity);
+        if let Some(marker) = markers
+            .iter()
+            .find(|range| range.start < skip && skip < range.end)
+        {
+            skip = marker.end;
+        }
+        tail.drain(..skip);
+        (tail, skip)
+    }
+
+    pub(crate) fn replace(&mut self, tail: &str, dropped: usize) {
+        self.dropped += dropped as u64;
+        self.buf.clear();
+        self.push(tail.as_bytes());
     }
 
     /// Bytes discarded so far because the ring was full.
@@ -68,7 +89,7 @@ impl Ring {
         {
             start = nl + 1;
         }
-        if self.dropped > 0 && start == 0 {
+        if trim_partial && self.dropped > 0 && start == 0 {
             while bytes.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
                 start += 1;
             }

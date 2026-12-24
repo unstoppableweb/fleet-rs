@@ -21,7 +21,13 @@ const WINDOW: Duration = Duration::from_secs(1);
 struct Values(Vec<(String, String)>);
 
 impl Values {
-    fn redact(&self, text: &str, cut: bool, limit: usize) -> String {
+    fn redact(
+        &self,
+        text: &str,
+        cut: bool,
+        limit: usize,
+        mut mark: impl FnMut(std::ops::Range<usize>),
+    ) -> String {
         let end = text.floor_char_boundary(limit);
         if self.0.is_empty() {
             return text[..end].to_owned();
@@ -46,9 +52,11 @@ impl Values {
             if let Some((name, len)) = matches.max_by_key(|&(_, len)| len) {
                 if start >= through {
                     output.push_str(&text[through..start]);
+                    let begin = output.len();
                     output.push_str("[value of ");
                     output.push_str(name);
                     output.push(']');
+                    mark(begin..output.len());
                 }
                 through = through.max(start + len);
             }
@@ -64,12 +72,15 @@ struct Capture {
 }
 
 impl Capture {
-    fn tail(&self, private: bool) -> String {
+    fn tail(&self) -> (String, usize) {
         let Some(values) = &self.values else {
-            return self.ring.to_tail_string(false);
+            return (self.ring.to_tail_string(false), 0);
         };
-        let text = self.ring.to_tail_string(!private);
-        values.redact(&text, self.ring.dropped() > 0, text.len())
+        let text = self.ring.to_tail_string(true);
+        let mut markers = Vec::new();
+        let cut = self.ring.dropped() > 0;
+        let tail = values.redact(&text, cut, text.len(), |range| markers.push(range));
+        self.ring.bounded(tail, &markers)
     }
 }
 
@@ -106,8 +117,8 @@ impl StderrBuf {
 
     pub(crate) fn finish(&self) {
         let mut capture = self.capture.lock();
-        let tail = capture.tail(self.private);
-        capture.ring.replace(tail);
+        let (tail, dropped) = capture.tail();
+        capture.ring.replace(&tail, dropped);
         capture.values = None;
     }
 
@@ -116,7 +127,7 @@ impl StderrBuf {
     }
 
     pub(crate) fn tail(&self) -> String {
-        self.capture.lock().tail(self.private)
+        self.capture.lock().tail().0
     }
 
     pub(crate) fn dropped(&self) -> u64 {
@@ -226,7 +237,7 @@ impl LineLogger {
         }
         self.emitted += 1;
         let text = String::from_utf8_lossy(line);
-        let line = self.values.redact(&text, false, MAX_LOG_LINE);
+        let line = self.values.redact(&text, false, MAX_LOG_LINE, |_| {});
         tracing::debug!(target: STDERR_TARGET, child = %self.label, line = %&line[..line.floor_char_boundary(MAX_LOG_LINE)]);
     }
 }

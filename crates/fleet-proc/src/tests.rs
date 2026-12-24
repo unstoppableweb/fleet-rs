@@ -403,13 +403,33 @@ async fn stderr_masks_cut_values_but_keeps_short_ones() {
     let child = Supervisor::new()
         .spawn(
             sh(r#"printf '%s %s' "$COLOR" "$SHORT" >&2"#)
-                .set_env("COLOR", "fake-turquoise")
+                .set_env("COLOR", "fake-αβγδεζηθ")
                 .set_env("SHORT", "ééééééé")
-                .stderr_tail_bytes("urquoise ééééééé".len()),
+                .stderr_tail_bytes("αβγδεζηθ ééééééé".len()),
         )
         .unwrap();
     child.wait().await.unwrap();
     assert_eq!(child.stderr_tail(), "[value of COLOR] ééééééé");
+}
+
+#[tokio::test]
+async fn stderr_expansion_drops_whole_markers() {
+    let spec = sh("printf %s $DYE$DYE >&2")
+        .set_env("DYE", "lavender")
+        .stderr_tail_bytes(16);
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "[value of DYE]");
+    assert_eq!(child.stderr_dropped_bytes(), 14);
+    assert!(child.stderr_truncated());
+}
+
+#[tokio::test]
+async fn private_stderr_keeps_command_output() {
+    let spec = sh("echo $DYE >&2").set_env("DYE", "lavender");
+    let child = Supervisor::new().spawn(spec.private_stderr()).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "lavender\n");
 }
 
 #[tokio::test]

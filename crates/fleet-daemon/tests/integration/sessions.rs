@@ -3655,7 +3655,7 @@ async fn agent_stderr(kind: HarnessKind, name: &str) {
         HarnessKind::Fake => unreachable!(),
     };
     let config = DaemonConfig {
-        agent_env: vec![("FIXTURE_COLOR".into(), Some("fake-blue-magenta".into()))],
+        agent_env: vec![("FIXTURE_COLOR".into(), Some("fake-blue1\nmagenta!".into()))],
         ..Default::default()
     };
     let drivers = DriverRegistry::new().with(driver);

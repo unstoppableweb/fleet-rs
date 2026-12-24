@@ -537,9 +537,7 @@ impl Supervisor {
             })
         });
         let log = spec.log_stderr.then_some(label);
-        let env = stderr
-            .as_ref()
-            .map_or_else(EnvPolicy::clean, |_| spec.into_owned().env);
+        let env = (stderr.is_some() && !buf.private).then(|| spec.into_owned().env);
         runtime.spawn(run_child(leader, stderr, buf, tx, deregister, log, env));
         tracing::debug!(label = %shared.label, pid, "spawned child");
         Ok(Child {
@@ -663,9 +661,9 @@ async fn run_child(
     tx: watch::Sender<Option<ExitResult>>,
     deregister: Deregister,
     mut log: Option<Arc<str>>,
-    policy: EnvPolicy,
+    mut env: Option<EnvPolicy>,
 ) {
-    let mut env = Some(policy);
+    let diagnostic = env.is_some();
     let mut lines: Option<LineLogger> = None;
     let mut chunk = vec![0u8; READ_BUF];
     let mut exit: Option<ExitResult> = None;
@@ -719,7 +717,7 @@ async fn run_child(
     if let Some(mut lines) = lines {
         lines.finish();
     }
-    if env.is_none() {
+    if diagnostic && env.is_none() {
         buf.finish();
     }
     // Deregister before publishing so that `wait()` returning implies the

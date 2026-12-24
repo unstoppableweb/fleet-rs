@@ -87,10 +87,14 @@ impl EnvPolicy {
         ];
         let mut values = Vec::new();
         let mut add = |name: OsString, value: OsString, inherited: bool| {
-            let name = name.to_string_lossy();
-            if READABLE.contains(&name.as_ref()) {
+            #[cfg(windows)]
+            let readable = |key: &str| crate::windows_env_key_eq(&name, OsStr::new(key));
+            #[cfg(not(windows))]
+            let readable = |key: &str| name == key;
+            if READABLE.iter().copied().any(readable) {
                 return;
             }
+            let name = name.to_string_lossy();
             if inherited {
                 let lower = name.to_ascii_lowercase();
                 if !["key", "token", "secret", "password", "credential"]
@@ -104,6 +108,11 @@ impl EnvPolicy {
                 .into_string()
                 .unwrap_or_else(|raw| raw.to_string_lossy().into_owned());
             if value.chars().nth(7).is_some() {
+                if value.contains('\n') {
+                    for line in value.lines().filter(|line| line.chars().nth(7).is_some()) {
+                        values.push((name.to_string(), line.to_owned()));
+                    }
+                }
                 values.push((name.into_owned(), value));
             }
         };
@@ -469,6 +478,12 @@ impl SpawnSpec {
                 .into_owned()
         })
     }
+}
+
+#[test]
+fn readable_path_uses_platform_case() {
+    let policy = EnvPolicy::clean().set("Path", "/fixture/bin");
+    assert_eq!(policy.stderr_values().is_empty(), cfg!(windows));
 }
 
 #[cfg(all(test, unix))]
