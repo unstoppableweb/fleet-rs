@@ -2154,7 +2154,7 @@ async fn interrupted_create_preserves_checkout_on_read_error() -> TestResult {
         std::fs::rename(saved, blocked)?;
         assert!(wt.path.join("README").exists());
         let state = kernel.worktrees.get(wt.id).await?.state;
-        let what = if admin { "admin" } else { ".git" };
+        let what = if admin { "registration" } else { ".git" };
         assert!(matches!(state, WorktreeState::Failed { reason } if reason.contains(what)));
     }
     Ok(())
