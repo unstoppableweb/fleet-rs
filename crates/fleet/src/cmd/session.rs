@@ -2268,9 +2268,11 @@ fn decide(
         };
         return Ok(Decision::Answered { text });
     }
+    let fits = found.options.iter().filter(|o| o.effect.allows() == allow);
     let option = match &args.option {
         Some(id) => found.options.iter().find(|o| o.id == id.as_str()),
-        None => found.options.iter().find(|o| o.effect.allows() == allow),
+        // Not a lasting denial if the agent offers one for this time.
+        None => fits.min_by_key(|o| o.effect == DecisionEffect::DenyAlways),
     };
     let Some(option) = option else {
         if !allow && args.option.is_none() && found.subject.questions().is_none() {
@@ -2713,6 +2715,10 @@ mod tests {
         req.options.pop();
         let decision = decide(false, Some(&req), &args(None), req.id).unwrap();
         assert_eq!(decision, Decision::Cancelled);
+        let mut req = request();
+        req.options[0].effect = DecisionEffect::DenyAlways;
+        let decision = decide(false, Some(&req), &args(None), req.id).unwrap();
+        assert!(matches!(decision, Decision::Selected { option, .. } if option == "deny"));
     }
 
     #[test]

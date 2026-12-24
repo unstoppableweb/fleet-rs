@@ -2142,6 +2142,30 @@ async fn regression_manual_move_keeps_announced_input_when_omitted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_request_has_what_only_its_content_or_locations_say() {
+    run_in_mode(PermissionMode::Ask, async |peer| {
+        let edit = json!([{"type":"diff", "path":PATH, "oldText":"a", "newText":"b"}]);
+        let paths = ["/w/1", "/w/2", "/w/3", "/w/4", "/w/5"];
+        let places = paths.map(|path| json!({"path":path}));
+        let cases = json!([
+            [{"content":edit}, {"contentInRequest":edit}],
+            [{"content":edit, "rawInput":[PATH, "a", "b"]}, [PATH, "a", "b"]],
+            [{"content":edit, "rawInput":"a"}, {"input":"a", "contentInRequest":edit}],
+            [{"locations":places}, {"pathsInRequest":paths}],
+            [{"locations":places[1..]}, null],
+            [{"content":[{"type":"diff", "path":PATH, "newText":"b".repeat(65536)}]}, "cut"],
+        ]);
+        for (id, case) in (1..).zip(cases.as_array().unwrap()) {
+            peer.ask(id, &format!("tool-{id}"), case[0].clone(), false);
+            let input = &json!(peer.manual(id, None).await.subject)["input"];
+            let cut = case[1] == "cut" && input["! Not shown"].is_string();
+            assert!(cut || *input == case[1], "{input}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_request_says_that_the_words_of_a_choice_are_cut() {
     run_in_mode(PermissionMode::Ask, async |peer| {
         peer.announce(TOOL, "write_file").await;

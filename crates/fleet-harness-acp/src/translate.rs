@@ -80,6 +80,8 @@ struct ToolEntry {
     raw_preview: Option<String>,
     agent_title: String,
     locations: Vec<String>,
+    /// The content, and the paths if the title does not have all, for [`asked`].
+    said: serde_json::Map<String, Value>,
     /// Already in [`Normalizer::settled`].
     queued: bool,
 }
@@ -790,6 +792,7 @@ impl Normalizer {
                 raw_preview: None,
                 agent_title: "tool call".to_owned(),
                 locations: Vec::new(),
+                said: serde_json::Map::new(),
                 queued: false,
             })
     }
@@ -869,7 +872,7 @@ impl Normalizer {
             name: entry.call.name.clone(),
             kind: entry.call.kind,
             title: entry.call.title.clone(),
-            input: entry.call.input.clone(),
+            input: asked(entry),
         }
     }
 
@@ -1002,6 +1005,10 @@ fn apply_fields(entry: &mut ToolEntry, fields: ToolCallUpdateFields, meta: Optio
         entry.agent_title = truncate_inline(title, MAX_TOOL_TITLE_BYTES);
     }
     if let Some(locations) = locations {
+        let more = locations.len() > MAX_SHOWN_LOCATIONS;
+        let paths = locations.iter().filter(|_| more);
+        let paths = bound_input(paths.map(|it| it.path.display().to_string()).collect());
+        entry.said.insert("pathsInRequest".into(), paths);
         entry.locations = locations
             .iter()
             .take(MAX_SHOWN_LOCATIONS)
@@ -1028,6 +1035,11 @@ fn apply_fields(entry: &mut ToolEntry, fields: ToolCallUpdateFields, meta: Optio
     if let Some(content) = content {
         let text = render_content(&content);
         entry.content_preview = (!text.is_empty()).then(|| truncate_preview(text));
+        // A terminal shows the output of a command.
+        let asks = |block: &&ToolCallContent| !matches!(block, ToolCallContent::Terminal(_));
+        let blocks = serde_json::to_value(content.iter().filter(asks).collect::<Vec<_>>());
+        let blocks = bound_input(blocks.unwrap_or(Value::Bool(false)));
+        entry.said.insert("contentInRequest".into(), blocks);
     }
     if let Some(raw) = raw_output {
         entry.raw_preview = render_value(&raw).map(truncate_preview);
@@ -1041,6 +1053,33 @@ fn apply_fields(entry: &mut ToolEntry, fields: ToolCallUpdateFields, meta: Optio
     }
     if entry.call.name.starts_with("mcp__fleet__") {
         entry.call.kind = ToolKind::Fleet;
+    }
+}
+
+/// The input that a person approves, with the content and the paths if it has not all their texts.
+fn asked(entry: &ToolEntry) -> Value {
+    let own = &entry.call.input;
+    let mut input = own.clone();
+    for (key, part) in entry.said.iter().filter(|it| !has(own, it.1)) {
+        if !(input.is_null() || input.is_object()) {
+            input = serde_json::json!({ "input": input });
+        }
+        input[key] = part.clone();
+        if part.is_object() {
+            input["! Not shown"] = "the request is longer than 64 KiB".into();
+        }
+    }
+    input
+}
+
+/// Whether each text of `part` is a text of `input`, too.
+fn has(input: &Value, part: &Value) -> bool {
+    match (part, input) {
+        (Value::Array(parts), _) => parts.iter().all(|part| has(input, part)),
+        (Value::Object(map), _) => map.iter().all(|(k, v)| k == "type" || has(input, v)),
+        (_, Value::Array(own)) => own.iter().any(|own| has(own, part)),
+        (_, Value::Object(own)) => own.values().any(|own| has(own, part)),
+        _ => part == input,
     }
 }
 

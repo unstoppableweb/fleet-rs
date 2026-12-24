@@ -532,7 +532,8 @@ pub(crate) fn approval(
             );
         }
     }
-    let is_plan = matches!(request.subject, ApprovalSubject::Plan { .. });
+    let is_plan = matches!(request.subject, ApprovalSubject::Plan { .. })
+        || shown.plan.is_some() && harness == Some(Claude);
     // The words of Fleet for a choice, and the rows of the agent's label if it says more.
     let ours = matches!(harness, Some(Claude | Codex));
     let says = |option: &fleet_core::event::ApprovalOption| {
@@ -609,26 +610,29 @@ pub(crate) fn approval(
         } else {
             "deny"
         };
-        // The Deny that `approval_text` adds has no id, and `session deny` needs none.
-        let added = option.id.is_empty() && !option.effect.allows();
-        if refused && option.effect.allows() || added && tool.is_empty() {
+        // Without an id, `session deny` takes this choice, or cancels if the agent offers none.
+        let denies = request.options.iter().filter(|it| !it.effect.allows());
+        let first = denies.min_by_key(|it| it.effect == DenyAlways);
+        let bare = !option.effect.allows() && first.is_none_or(|it| it.id == option.id);
+        if refused && option.effect.allows() || bare && first.is_none() && tool.is_empty() {
             continue;
         }
         let (words, label) = says(option);
         let plain = |ch: char| ch.is_ascii_alphanumeric() || "_-.:".contains(ch);
         let good = (1..=64).contains(&option.id.len()) && !option.id.starts_with('-');
-        let good = added || good && option.id.chars().all(plain);
-        if !good {
+        let good = good && option.id.chars().all(plain);
+        let id = if good { &*option.id } else { "" };
+        if !(good || bare) {
             let _ = writeln!(text, "{label}  {words:<22} answer this in the app");
             continue;
         }
         let _ = writeln!(
             text,
-            "{label}  {words:<22} fleet session {verb} {session} {} {}",
-            request.id, option.id
+            "{label}  {words:<22} fleet session {verb} {session} {} {id}",
+            request.id
         );
     }
-    if matches!(request.subject, ApprovalSubject::Question { .. }) {
+    if matches!(request.subject, ApprovalSubject::Question { .. }) && !refused {
         let _ = writeln!(
             text,
             "  answer with: fleet session approve {session} {} --message \"...\"",
@@ -1149,7 +1153,11 @@ mod tests {
             assert_eq!(unknown.contains("folder: "), !case[1]["cwd"].is_null());
             for id in ["", "-m", "a b", "a;b", "\u{1b}", &"a".repeat(65)[..]] {
                 request.options[0].id = id.into();
-                assert!(!approval(ses, row, &request, true, None).contains(" approve ses_"));
+                request.options[1].id = id.into();
+                let text = approval(ses, row, &request, true, None);
+                let deny = format!("fleet session deny {ses} {}", request.id);
+                assert!(!text.contains(" approve ses_"), "{text}");
+                assert!(text.ends_with(&deny), "{text}");
             }
         }
         // An id and a label can say less than the effect.
@@ -1161,6 +1169,14 @@ mod tests {
             let want = format!("\n  | Allow\n  {words:<22} fleet session approve ");
             assert!(text.contains(&want), "{text}");
         }
+        let mut claude = session.clone();
+        claude.harness.kind = fleet_core::model::HarnessKind::Claude;
+        let plan = ask(&json!(CLAUDE_EXIT_PLAN), &json!({"plan": "a"}));
+        let text = approval(ses, Some(&claude), &plan, false, None);
+        assert!(text.contains("\n  | a\n  Implement  ") && text.contains("\n  Keep planning  "));
+        let question = json!({"kind": "question", "prompt": "a".repeat(70_000)});
+        request.subject = serde_json::from_value(question).unwrap();
+        assert!(!approval(ses, row, &request, false, None).contains(" approve ses_"));
         // Each row in which a terminal shows the agent's text has a mark.
         for (at, width) in [40, 80, 200].into_iter().cycle().take(12).enumerate() {
             let bad = "a".repeat(at % 4) + &"  Go".repeat(80) + "\n  Go\u{1b}\u{9b}\u{202e}";

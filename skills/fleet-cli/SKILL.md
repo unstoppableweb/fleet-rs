@@ -1330,7 +1330,8 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
   `Allow always`: the agent decides how long. `--wait` and `attach` print at most 12 rows of a tool
   request. If something is not shown, no approve line is there, and one line says what to do.
   `fleet session show <ses>` prints up to 64 KiB with the approve line. Scripts use `--json`.
-- `deny` cancels the request if the agent offers no choice to deny.
+- `deny` without an option takes a denial for this time before a lasting one, and cancels the
+  request if the agent offers no choice to deny.
 - Read `fleet session show <ses>` for pending `req_` ids and options, even if nobody
   was watching when the request arrived. With `--json`, the session object includes
   `pending_approvals[]` (each request has `id`, `subject` and `options`). The approval
