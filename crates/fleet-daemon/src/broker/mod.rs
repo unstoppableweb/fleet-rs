@@ -879,26 +879,6 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn report_steer_unresolved(
-        &self,
-        session: SessionId,
-        turn: TurnId,
-        reports: &[fleet_store::broker_delivery::GenerationId],
-    ) {
-        if let Some(inner) = self.0.upgrade() {
-            let mut st = inner.state.lock();
-            if let Some(run) = st.runs.get_mut(&session)
-                && let Some(stamp) = run.observed_turn().filter(|stamp| stamp.turn == turn)
-            {
-                inner.record_unresolved_steer(
-                    run,
-                    stamp,
-                    reports.iter().map(|id| (id.child, id.generation)),
-                );
-            }
-        }
-    }
-
     fn native_wait_started(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
             inner.native_wait_started(session);
@@ -1246,9 +1226,7 @@ impl Broker {
         let page = self.list(parent, page).await?;
         let overdue = self.inner.overdue_receivers(&page.items).await;
         Ok(page.map_items(|delegation| fleet_protocol::DelegationRow {
-            notice_overdue: overdue
-                .contains(&delegation.child)
-                .then(|| read::NOTICE_OVERDUE.to_owned()),
+            notice_overdue: overdue.get(&delegation.child).cloned(),
             delegation,
         }))
     }

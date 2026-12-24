@@ -176,6 +176,10 @@ report is stored on a turn, not necessarily read by the agent. Use the row's `ch
 A storage error means no settlement report committed for that generation. An unresolved
 delivery is not retried. Inspection does not accept a report or change its wake.
 
+`Report in flight` on a finished child's row gives the batch age in seconds.
+If waiting for that child, read its result now by generation with `fleet_delegate_output`.
+Without a turn end the claim stays until echo, a person's Stop or restart.
+
 Rows in the other views carry `status`
 (`queued`, `running`, `completed`, `failed`, `stopped`), `phase` (`queued`, `starting`,
 `running`, `idle`), `generation`, `depth`, `result_available`, `notified`, and, once the

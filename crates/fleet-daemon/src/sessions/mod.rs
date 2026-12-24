@@ -1674,6 +1674,7 @@ impl SessionManager {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn end_report_wait(
         &self,
         id: SessionId,
