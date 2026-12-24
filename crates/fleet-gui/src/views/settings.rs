@@ -465,6 +465,15 @@ fn daemon(app: &AppState, state: &Entity<AppState>, t: &Theme, cx: &App) -> Vec<
         .on_click(on_state(state, AppState::request_restart_daemon));
     status = status.fact(Fact::element("Restart fleetd", restart));
     let mut out: Vec<AnyElement> = vec![status.into_any_element()];
+    if app.daemon.as_ref().is_some_and(|d| d.in_job) {
+        out.push(
+            InlineNote::new(
+                NoteTone::Warning,
+                "fleetd runs in this window's job; it can end when you close this window.",
+            )
+            .into_any_element(),
+        );
+    }
     out.push(
         InlineNote::new(
             NoteTone::Info,

@@ -50,6 +50,17 @@ struct Started {
     in_job: bool,
 }
 
+async fn started_in_job<Fut, E>(
+    already_running: bool,
+    query: bool,
+    fetch: impl FnOnce() -> Fut,
+) -> bool
+where
+    Fut: std::future::Future<Output = std::result::Result<bool, E>>,
+{
+    query && !already_running && fetch().await.unwrap_or(false)
+}
+
 /// Refuses, inside an agent session, to start (or restart) a daemon above it:
 /// that is the person's to do.
 fn refuse_if_session_home(ctx: &Ctx, what: &str) -> Result<()> {
@@ -147,7 +158,10 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
         }
     };
     let pid = client.daemon().pid;
-    let in_job = client.daemon_status().await?.in_job;
+    let in_job = started_in_job(already_running, cfg!(windows), || async {
+        client.daemon_status().await.map(|s| s.in_job)
+    })
+    .await;
     if ctx.json {
         json(&Started {
             running: true,
@@ -280,7 +294,7 @@ pub(crate) async fn status(ctx: &Ctx, spawn: bool) -> Result<ExitCode> {
 
 async fn status_with_budget(ctx: &Ctx, spawn: bool, budget: Duration) -> Result<ExitCode> {
     let (client, starting) = if spawn {
-        (Some(ctx.client().await?), None)
+        (Some(ctx.client_with_spawn_status().await?.0), None)
     } else {
         #[cfg(windows)]
         {
@@ -1751,6 +1765,21 @@ mod tests {
         updater.await.unwrap();
         assert!(srv.await.unwrap().unwrap(), "stop must send Shutdown");
         drop((lf, dir_h));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn start_in_job_probe_ignores_status_error_and_skips_when_unneeded() {
+        let mut called = 0usize;
+        assert!(!started_in_job(false, true, || async { Err::<bool, _>(()) }).await);
+        assert!(started_in_job(false, true, || async { Ok::<_, ()>(true) }).await);
+        for (already, query) in [(true, true), (false, false)] {
+            let f = || {
+                called += 1;
+                async { Ok::<_, ()>(true) }
+            };
+            assert!(!started_in_job(already, query, f).await);
+        }
+        assert_eq!(called, 0);
     }
 
     #[cfg(windows)]

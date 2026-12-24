@@ -31,6 +31,7 @@ fn child_probe() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn early_agents_job_cleans_up_on_failed_start() {
+    let _lock = super::FLEETD_LOCK.lock().await;
     let [t0, t1, t2] = [0, 1, 2].map(|_| tempfile::tempdir().unwrap());
     let fd = env!("CARGO_BIN_EXE_fleetd");
     let ren = t0.path().join("custom-daemon.exe");
