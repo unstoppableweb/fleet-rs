@@ -460,15 +460,17 @@ pub(crate) const OPEN_OPERATIONS: [(&str, &str); 9] = [
 /// The open Git operation in a checkout, and the commands that end it.
 fn open_operation(checkout: &Path) -> Option<String> {
     let crate::attach::CheckoutLink::GitDir(dir) = crate::attach::resolve_link(checkout) else {
-        return Some("could not check for an open Git operation: no Git registration".into());
+        // Without a checkout, the proof of ownership refuses.
+        let why = "could not check for an open Git operation: no Git registration";
+        return checkout.exists().then(|| why.into());
     };
     let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let there = |name: &str| !dir.join(name).symlink_metadata().is_err_and(missing);
     let (name, operation) = OPEN_OPERATIONS.into_iter().find(|(name, _)| there(name))?;
-    let todo = || std::fs::read_to_string(dir.join("sequencer/todo")).unwrap_or_default();
+    let todo = || std::fs::read(dir.join("sequencer/todo")).unwrap_or_default();
     let git = match name {
         "rebase-apply" if there("rebase-apply/applying") => "am",
-        "sequencer" if todo().starts_with("revert") => "revert",
+        "sequencer" if todo().starts_with(b"revert") => "revert",
         _ => operation,
     };
     let end = match name {

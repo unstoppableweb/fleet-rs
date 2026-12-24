@@ -394,6 +394,8 @@ async fn an_open_git_operation_stays_until_its_owner_ends_it() -> TestResult {
         let removed = svc.remove(wt.id, false).await.expect_err(row);
         for text in [reused.message, recycled.message, removed.message] {
             assert!(text.contains(name) && text.contains(end), "{row}: {text}");
+            let go_on = text.find(&end.replace("--quit", "--continue"));
+            assert!(go_on.is_some() && go_on <= text.find(end), "{row}: {text}");
         }
         assert!(admin.join(name).exists(), "{row}");
         assert!(run(end)?.status.success(), "{row}");

@@ -5467,8 +5467,8 @@ updates instead:
      run a locked pre-reset holder sweep, run the reset steps under the held
      lock, and run a locked post-reset holder sweep before dropping the lock
      and marking the row `Ready`. Without force, `check_reset` looks at files and
-     commits again first and refuses new work. Then, with force, quit any in-progress
-     operation, disable a sparse checkout and
+     commits again first and refuses new work. Then quit any in-progress
+     operation (only with force). In each mode, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
      (per-worktree state `switch` keeps), `switch` (`--discard-changes` only with
      force, so that Git refuses to overwrite a later edit),
