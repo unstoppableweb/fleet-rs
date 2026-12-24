@@ -4704,6 +4704,7 @@ impl Actor {
                 }
             }
             let conditions = broker_delivery::InputConditions {
+                send: None,
                 compaction: matches!(dispatch, Dispatch::Compact { .. }),
                 deadline: deadline.map(Instant::into_std),
                 handoff,

@@ -3921,8 +3921,10 @@ that harness is gone or at its usage limit and costs no model call.
   exists; once that receipt is gone, a freed key starts a new send.
   Otherwise the binding lasts until seven days after the turn ends, when
   the key can be reused. Without an end it does not expire. Removing the
-  receiver clears it. Ordinary originals and uncharged queue entries do
-  not create a binding.
+  receiver clears it. The store can bind a key at ordinary input acceptance;
+  callers do not yet supply one. Uncharged queue entries create no binding.
+  A steer joins a running turn rather than starting one, so it has no such
+  receipt. If that turn continues after restart, a repeated steer can arrive twice.
   Clients advertising `send_turn.replayed_reply` get `TurnReplayed` with
   the live turn, its exact native outcome or `EndUnknown`; others get `TurnStarted`.
   With an older daemon, `--wait` still waits on a repeat of an already ended turn.

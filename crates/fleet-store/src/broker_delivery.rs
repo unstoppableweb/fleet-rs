@@ -220,8 +220,15 @@ struct OwnedAcceptanceData<'a> {
     handoff_input: HandoffInput,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SendBinding {
+    pub key: [u8; 32],
+    pub request: [u8; 32],
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InputConditions {
+    pub send: Option<SendBinding>,
     pub compaction: bool,
     pub waiting: Option<WaitingTurn>,
     pub superseding: Option<TurnStamp>,
