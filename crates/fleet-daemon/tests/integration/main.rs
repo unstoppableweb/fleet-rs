@@ -7,19 +7,19 @@ mod attach;
 // Uses Unix file-mode and symlink test helpers.
 #[cfg(unix)]
 mod attachments;
-// Uses Unix path test setup for git worktrees.
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod branch_follow;
 // Uses Unix process and socket test helpers.
 #[cfg(unix)]
 mod broker;
-// Uses Unix file-read and path test setup.
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod canopy;
 // Shares helpers from the Unix-only plugins module.
 #[cfg(unix)]
 mod catalog_events;
-// Uses Unix plugin link-farm test setup.
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod commands;
 #[path = "../common/mod.rs"]
@@ -94,10 +94,10 @@ mod setting_sources;
 #[cfg(unix)]
 mod settings;
 mod shutdown_resume;
-// Uses Unix path test setup for repositories.
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod tabs_transcripts;
-// Uses Unix path test setup for worktrees.
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod turn_outcomes;
 #[path = "../common/wait.rs"]
