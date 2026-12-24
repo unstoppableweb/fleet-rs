@@ -1,0 +1,120 @@
+use wasmtime::wasmparser::{
+    ComponentAlias as Alias, ComponentExternalKind::Component, ComponentInstance,
+    ComponentOuterAliasKind, Instance, Parser, Payload,
+};
+
+use crate::Failure;
+use crate::limits::{MAX_COMPONENT_INSTANCES, MAX_CORE_INSTANCES};
+
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    components: usize,
+    cores: usize,
+}
+
+#[derive(Default)]
+struct Level {
+    definitions: Vec<Counts>,
+    total: Counts,
+}
+
+impl Level {
+    fn definition(&self, index: u32) -> Result<Counts, Failure> {
+        self.definitions
+            .get(index as usize)
+            .copied()
+            .ok_or(Failure::Compile)
+    }
+
+    fn add(&mut self, components: usize, cores: usize) -> Result<(), Failure> {
+        self.total.components = self.total.components.saturating_add(components);
+        self.total.cores = self.total.cores.saturating_add(cores);
+        if self.total.components > MAX_COMPONENT_INSTANCES || self.total.cores > MAX_CORE_INSTANCES
+        {
+            return Err(Failure::Capacity);
+        }
+        Ok(())
+    }
+}
+
+pub fn check(bytes: &[u8]) -> Result<(), Failure> {
+    let mut current = Level::default();
+    let mut parents = Vec::new();
+    let mut in_module = false;
+    let malformed = |_| Failure::Compile;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.map_err(malformed)? {
+            Payload::ModuleSection { .. } => in_module = true,
+            Payload::End(_) if in_module => in_module = false,
+            Payload::ComponentSection { .. } => {
+                if parents.len() >= MAX_COMPONENT_INSTANCES {
+                    return Err(Failure::Capacity);
+                }
+                parents.push(std::mem::take(&mut current));
+            }
+            Payload::End(_) => {
+                let Some(mut parent) = parents.pop() else {
+                    return Ok(());
+                };
+                parent.definitions.push(current.total);
+                current = parent;
+            }
+            Payload::InstanceSection(section) => {
+                for item in section {
+                    if matches!(item.map_err(malformed)?, Instance::Instantiate { .. }) {
+                        current.add(0, 1)?;
+                    }
+                }
+            }
+            Payload::ComponentInstanceSection(section) => {
+                for item in section {
+                    if let ComponentInstance::Instantiate {
+                        component_index, ..
+                    } = item.map_err(malformed)?
+                    {
+                        let nested = current.definition(component_index)?;
+                        current.add(nested.components + 1, nested.cores)?;
+                    }
+                }
+            }
+            Payload::ComponentAliasSection(section) => {
+                for alias in section {
+                    match alias.map_err(malformed)? {
+                        Alias::Outer {
+                            kind: ComponentOuterAliasKind::Component,
+                            count,
+                            index,
+                        } => {
+                            let mut scopes = std::iter::once(&current).chain(parents.iter().rev());
+                            let outer = scopes.nth(count as usize).ok_or(Failure::Compile)?;
+                            let counts = outer.definition(index)?;
+                            current.definitions.push(counts);
+                        }
+                        Alias::InstanceExport {
+                            kind: Component, ..
+                        } => return Err(Failure::Import),
+                        _ => {}
+                    }
+                }
+            }
+            Payload::ComponentImportSection(section) => {
+                for item in section {
+                    if item.map_err(malformed)?.ty.kind() == Component {
+                        return Err(Failure::Import);
+                    }
+                }
+            }
+            Payload::ComponentExportSection(section) => {
+                for item in section {
+                    let export = item.map_err(malformed)?;
+                    if export.kind == Component {
+                        let counts = current.definition(export.index)?;
+                        current.definitions.push(counts);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(Failure::Compile)
+}

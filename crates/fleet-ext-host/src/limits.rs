@@ -1,0 +1,13 @@
+pub const MAX_FRAME: usize = 1024 * 1024;
+pub const MAX_COMPONENT: usize = 16 * 1024 * 1024;
+pub const MAX_STORES: usize = 4;
+pub const MAX_MEMORY: usize = 64 * 1024 * 1024;
+pub const MAX_MEMORIES: usize = 1;
+pub const MAX_TABLES: usize = 4;
+pub const MAX_TABLE_ELEMENTS: usize = 10_000;
+pub const MAX_CORE_INSTANCES: usize = 16;
+pub const MAX_COMPONENT_INSTANCES: usize = 16;
+pub const MAX_LIFT: usize = 256 * 1024;
+pub const FUEL: u64 = 10_000_000;
+pub const TICK_MS: u64 = 10;
+pub const DEADLINE_MS: u64 = 2_000;

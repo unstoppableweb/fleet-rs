@@ -198,10 +198,8 @@ fn rejects_truncated_or_non_json_frames() {
 fn counts_nested_components_before_compilation() {
     let pair = "(component $pair (component $leaf) (instance (instantiate $leaf)))";
     let sixteen = "(instance (instantiate $pair))".repeat(8);
-    check_expansion(
-        &format!("{pair}{sixteen}"),
-        "(component $one) (instance (instantiate $one))",
-    );
+    let extra = "(component $one) (instance (instantiate $one))";
+    check_expansion(&format!("{pair}{sixteen}"), extra);
 }
 
 #[test]
@@ -209,10 +207,8 @@ fn counts_repeated_core_instantiations_before_compilation() {
     let modules = "(core instance (instantiate $empty))".repeat(5);
     let group = format!("(component $group (core module $empty) {modules})");
     let fifteen = "(instance (instantiate $group))".repeat(3);
-    check_expansion(
-        &format!("{group}{fifteen}"),
-        "(core module $more) (core instance (instantiate $more))",
-    );
+    let extra = "(core module $more) (core instance (instantiate $more))";
+    check_expansion(&format!("{group}{fifteen}"), extra);
 }
 
 fn check_expansion(at_limit: &str, extra: &str) {
