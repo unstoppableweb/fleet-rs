@@ -2061,7 +2061,7 @@ impl Kernel {
             },
         };
         let work = Box::pin(self.dispatch(ctx, body, create_id, lifecycle_caller, list));
-        crate::plugins::attributed(ctx, origin, work)
+        crate::plugins::attributed(ctx, None, origin, work)
     }
 
     async fn dispatch(

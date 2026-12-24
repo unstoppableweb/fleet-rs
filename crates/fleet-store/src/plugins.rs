@@ -34,20 +34,41 @@ pub fn list(conn: &Connection) -> Result<Vec<PluginEntry>> {
     )
 }
 
+pub(crate) fn revoke_pending(conn: &Connection, project: ProjectId, next: &str) -> Result<()> {
+    let mut removed = conn.prepare_cached(
+        "SELECT item.value->>'id' FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
+         WHERE p.scope='project' AND p.scope_id=?1
+         EXCEPT SELECT value->>'id' FROM json_each(?2,'$.selection.extensions')")?;
+    let mut ids = removed.query(rusqlite::params![project.as_bytes(), next])?;
+    while let Some(row) = ids.next()? {
+        conn.prepare_cached(
+            "UPDATE plugin_selections AS pending SET data=json_remove(pending.data, copy.fullkey)
+             FROM (SELECT p.scope_id, item.fullkey FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
+                   WHERE p.scope='session' AND NOT EXISTS(SELECT 1 FROM sessions WHERE id=p.scope_id)
+                   AND item.value->>'inherited_from'=?1 AND item.value->>'id'=?2) copy
+             WHERE pending.scope='session' AND pending.scope_id=copy.scope_id")?
+            .execute(rusqlite::params![project.to_string(), row.get::<_, String>(0)?])?;
+    }
+    Ok(())
+}
+
 fn visit_approvals(
     conn: &Connection,
     mut visit: impl FnMut(ApprovalRow, Option<ProjectId>),
 ) -> Result<()> {
-    let snapshot = conn.unchecked_transaction()?;
-    let catalog: std::collections::HashMap<_, _> = list(&snapshot)?
+    let catalog: std::collections::HashMap<_, _> = list(conn)?
         .into_iter()
         .map(|entry| (entry.name.clone(), entry))
         .collect();
-    let mut stmt = snapshot.prepare_cached(
-        "SELECT p.scope, p.scope_id, p.data, s.project_id FROM plugin_selections p
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.scope, p.scope_id, p.data, s.project_id,
+         CASE WHEN p.scope='project' THEN 'project ' || pr.slug ELSE
+         'session ' || (s.data->>'title') || coalesce(' in project ' || pr.slug, '') END
+         FROM plugin_selections p
          LEFT JOIN sessions s ON p.scope='session' AND s.id=p.scope_id
+         LEFT JOIN projects pr ON pr.id=CASE WHEN p.scope='project' THEN p.scope_id ELSE s.project_id END
          WHERE json_array_length(p.data,'$.selection.extensions') > 0 AND
-         (s.id IS NOT NULL OR (p.scope='project' AND EXISTS(SELECT 1 FROM projects WHERE id=p.scope_id)))")?;
+         (s.id IS NOT NULL OR (p.scope='project' AND pr.id IS NOT NULL))")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let id = Uuid::from_bytes(row.get(1)?);
@@ -64,7 +85,8 @@ fn visit_approvals(
             generation,
         } = json_col(row, 2)?;
         for approval in std::mem::take(&mut selection.extensions) {
-            if (matches!(scope, ApprovalScope::Project(_)) || selection.is_enabled(&approval.id))
+            let enabled = selection.is_enabled(&approval.id);
+            if (matches!(scope, ApprovalScope::Project(_)) || enabled)
                 && catalog
                     .get(&approval.id)
                     .is_some_and(|entry| approval.matches(entry))
@@ -74,7 +96,18 @@ fn visit_approvals(
                     id: approval.id.clone(),
                     generation,
                 };
-                visit(ApprovalRow { key, approval }, project);
+                let scope_label = row.get(4)?;
+                let requester = None;
+                visit(
+                    ApprovalRow {
+                        key,
+                        approval,
+                        enabled,
+                        scope_label,
+                        requester,
+                    },
+                    project,
+                );
             }
         }
     }
@@ -82,9 +115,10 @@ fn visit_approvals(
 }
 
 pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<ApprovalPage> {
+    let snapshot = conn.unchecked_transaction()?;
     let mut page = ApprovalPage::default();
     let mut rows = std::collections::BTreeMap::new();
-    visit_approvals(conn, |row, _| {
+    visit_approvals(&snapshot, |row, _| {
         page.unseen += usize::from(!row.approval.stamp.seen);
         let key = (
             row.approval.stamp.changed_at,
@@ -100,12 +134,22 @@ pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<Ap
         }
     })?;
     page.rows = rows.into_values().rev().collect();
+    for row in &mut page.rows {
+        if let Some(session) = row.approval.stamp.session {
+            row.requester = query_opt(
+                &snapshot,
+                "SELECT data->>'title' FROM sessions WHERE id=?1",
+                vec![blob(session.as_bytes())],
+                |row| Ok(row.get(0)?),
+            )?;
+        }
+    }
     Ok(page)
 }
 
 pub fn session_approval_count(conn: &Connection, project: ProjectId, id: &str) -> Result<usize> {
     let mut count = 0;
-    visit_approvals(conn, |row, owner| {
+    visit_approvals(&conn.unchecked_transaction()?, |row, owner| {
         if owner == Some(project) && row.key.id == id {
             count += 1;
         }

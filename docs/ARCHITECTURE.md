@@ -11330,13 +11330,17 @@ publish `session_plugins`. Projects publish `catalog_changed` for `project_plugi
 
 The daemon stamps added, changed, inherited and newly active approvals with
 `changed_at`, `changed_by`, the caller session if known, and the origin.
+Stored and returned stamped modes have a `stamped_` prefix. Older readers
+see an unknown mode. Requests still use only the original mode names.
 The notice reports a change but does not prove who made it.
 The list includes all matching project approvals and only matching session
 approvals with the plugin on. Missing stamps mean unknown time and unseen.
 Marking a row seen changes only the new count. Disable removes that approval
 and reports remaining session approvals for the same project and extension
 when applied to a project. Both actions check the selection generation under
-the selection lock. Removals do not create notices.
+the selection lock. Project take-back also removes unpublished copies in
+the same transaction. The count includes copies published before that
+transaction. Removals do not create notices.
 
 New sessions, forks and delegated children copy only valid project approvals
 under the selection lock after admission, before opening the harness. This also

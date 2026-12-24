@@ -1437,6 +1437,7 @@ async fn approval_switch_on() {
     let mut person = RequestCtx::internal();
     person.caller = Caller::Person;
     let mut request = rig.req("fake", Some(vec![]), &[]);
+    request.title = Some("Notes editor".into());
     request.permission_mode = Some(fleet_core::model::PermissionMode::Plan);
     let session = kernel.sessions.create(&person, request).await.unwrap().id;
     let mut agent = person.clone();
@@ -1461,6 +1462,9 @@ async fn approval_switch_on() {
     let page = approvals(kernel, &person).await;
     assert_eq!(page.unseen, 1);
     let row = &page.rows[0];
+    assert!(row.enabled && row.scope_label.contains("Notes editor"));
+    assert_eq!(row.requester.as_deref(), Some("Notes editor"));
+    assert!(!row.to_string().contains(&session.to_string()));
     let stamp = &row.approval.stamp;
     assert!(stamp.changed_at.unwrap() >= start);
     assert_eq!(stamp.changed_by.as_deref(), Some("session"));
@@ -1482,14 +1486,32 @@ async fn approval_switch_on() {
             ErrorCode::Conflict
         );
     }
-    assert_eq!(approvals(kernel, &person).await.unseen, 1);
+    let mut saved = approvals(kernel, &person).await;
+    assert_eq!(saved.unseen, 1);
+    let mark = Request::EditExtensionApproval {
+        key: saved.rows[0].key.clone(),
+        action: ApprovalAction::Seen,
+    };
+    kernel.handle(&person, mark).await.unwrap();
+    saved.rows[0].approval.stamp.seen = true;
+    saved.unseen = 0;
+    kernel.shutdown().await;
+    let reopened = fleet_daemon::test_support::open(
+        Paths::new(&rig.home),
+        rig.config.clone(),
+        registry(&rig.log, &Options::default()),
+        Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approvals(&reopened, &person).await, saved);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consent_scope() {
     use fleet_core::plugins::{ApprovalAction, ApprovalScope};
     use fleet_protocol::RequestBody as Request;
-    use serde_json::{json, to_value};
+    use serde_json::json;
 
     let rig = rig().await;
     let kernel = &rig.kernel;
@@ -1519,8 +1541,9 @@ async fn consent_scope() {
     req.cwd = None;
     let source = kernel.sessions.create(&person, req.clone()).await.unwrap();
     let session = source.id;
-    let mode =
-        |selection: PluginSelection| to_value(selection).unwrap()["extensions"][0]["mode"].clone();
+    let mode = |selection: PluginSelection| {
+        json!(selection.consent("notes").map(|item| item.mode.as_str()))
+    };
     let ordinary = PluginPatch {
         enable: vec!["notes".into()],
         ..Default::default()
@@ -1597,6 +1620,7 @@ async fn consent_scope() {
     tokio::time::timeout(WAIT, settled).await.unwrap().unwrap();
     release.send(()).unwrap();
     let (admitted, release) = kernel.sessions.fork_admitted_pause().arm(session);
+    let (copied, publish) = kernel.sessions.fork_copy_pause().arm(session);
     let fork = kernel.sessions.fork(&person, session);
     let change = async {
         tokio::time::timeout(WAIT, admitted).await.unwrap().unwrap();
@@ -1605,6 +1629,8 @@ async fn consent_scope() {
             .await
             .unwrap();
         release.send(()).unwrap();
+        tokio::time::timeout(WAIT, copied).await.unwrap().unwrap();
+        publish.send(()).unwrap();
     };
     let (fork, ()) = tokio::join!(fork, change);
     let fork = rig.info(fork.unwrap().id).await.selection;
@@ -1623,21 +1649,44 @@ async fn consent_scope() {
         mode(service.project_selection(project).await.unwrap().selection),
         "panel_only"
     );
-    let rows = approvals(kernel, &person).await.rows;
-    let project_row =
-        |row: &fleet_core::plugins::ApprovalRow| row.key.scope == ApprovalScope::Project(project);
-    let key = rows.into_iter().find(project_row).unwrap().key;
-    let action = ApprovalAction::Disable;
-    let request = Request::EditExtensionApproval { key, action };
-    let result = kernel.handle(&person, request).await.unwrap();
-    let fleet_protocol::ResponseBody::ExtensionApprovalEdited(message) = result else {
-        panic!()
-    };
-    assert!(
-        message.contains("2 session") && message.contains("Disable"),
-        "{message}"
-    );
-    assert_eq!(approvals(kernel, &person).await.rows.len(), 2);
+    for pause in [
+        kernel.sessions.fork_copy_pause(),
+        kernel.sessions.fork_held_pause(),
+    ] {
+        kernel
+            .handle(&person, project_patch("panel_only"))
+            .await
+            .unwrap();
+        let rows = approvals(kernel, &person).await.rows;
+        let project_row = |row: &fleet_core::plugins::ApprovalRow| {
+            row.key.scope == ApprovalScope::Project(project)
+        };
+        let default = rows.into_iter().find(project_row).unwrap();
+        assert!(!default.enabled && default.to_string().contains("off"));
+        let key = default.key;
+        let action = ApprovalAction::Disable;
+        let request = Request::EditExtensionApproval { key, action };
+        let (held, resume) = pause.arm(session);
+        let revoke = async {
+            tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
+            let result = kernel.handle(&person, request).await.unwrap();
+            resume.send(()).unwrap();
+            result
+        };
+        let pending = Box::pin(kernel.sessions.fork(&person, session));
+        let (child, result) = tokio::join!(pending, revoke);
+        let child = rig.info(child.unwrap().id).await.selection;
+        assert!(child.is_enabled("notes"));
+        assert!(child.consent("notes").is_none());
+        let fleet_protocol::ResponseBody::ExtensionApprovalEdited(message) = result else {
+            panic!()
+        };
+        assert!(
+            message.contains("2 session") && message.contains("Disable"),
+            "{message}"
+        );
+        assert_eq!(approvals(kernel, &person).await.rows.len(), 2);
+    }
     kernel.handle(&person, set(stored.selection)).await.unwrap();
     assert!(mode(service.project_selection(project).await.unwrap().selection).is_null());
 }

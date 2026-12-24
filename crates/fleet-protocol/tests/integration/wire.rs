@@ -4318,6 +4318,9 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
             "project":project_id(),"selection":{"extensions":[value]}}}))
     };
     assert!(replace(&row).is_err());
+    let mut stamped_mode = row.clone();
+    stamped_mode["mode"] = json!("stamped_declared");
+    assert!(replace(&stamped_mode).is_err());
     for op in ["enable", "set_mode"] {
         let mut change = row.clone();
         change["op"] = json!(op);

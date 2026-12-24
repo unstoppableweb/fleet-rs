@@ -198,25 +198,39 @@ pub enum ExtensionMode {
     Declared,
     ToolsOnly,
     PanelOnly,
+    StampedDeclared,
+    StampedToolsOnly,
+    StampedPanelOnly,
     #[serde(untagged)]
     Unknown(String),
 }
 
 impl ExtensionMode {
+    pub fn mark_stamped(&mut self) {
+        match self {
+            Self::Declared => *self = Self::StampedDeclared,
+            Self::ToolsOnly => *self = Self::StampedToolsOnly,
+            Self::PanelOnly => *self = Self::StampedPanelOnly,
+            _ => {}
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Declared => "declared",
-            Self::ToolsOnly => "tools_only",
-            Self::PanelOnly => "panel_only",
+            Self::Declared | Self::StampedDeclared => "declared",
+            Self::ToolsOnly | Self::StampedToolsOnly => "tools_only",
+            Self::PanelOnly | Self::StampedPanelOnly => "panel_only",
             Self::Unknown(_) => "unknown",
         }
     }
 
     fn permits(&self, grants: &[String]) -> bool {
         match self {
-            Self::Declared => true,
-            Self::ToolsOnly => grants.iter().any(|grant| grant == "tools"),
-            Self::PanelOnly => grants.iter().any(|grant| grant == "ui.session_panel"),
+            Self::Declared | Self::StampedDeclared => true,
+            Self::ToolsOnly | Self::StampedToolsOnly => grants.iter().any(|grant| grant == "tools"),
+            Self::PanelOnly | Self::StampedPanelOnly => {
+                grants.iter().any(|grant| grant == "ui.session_panel")
+            }
             Self::Unknown(_) => false,
         }
     }
@@ -225,6 +239,8 @@ impl ExtensionMode {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApprovalStamp {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherited_from: Option<ProjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,25 +280,30 @@ pub type ApprovalCursor = (Option<Timestamp>, ApprovalScope, CompactString);
 pub struct ApprovalRow {
     pub key: ApprovalKey,
     pub approval: ExtensionConsent,
+    pub enabled: bool,
+    pub scope_label: String,
+    pub requester: Option<String>,
 }
 
 impl fmt::Display for ApprovalRow {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let scope = match self.key.scope {
-            ApprovalScope::Project(id) => format!("project {id}"),
-            ApprovalScope::Session(id) => format!("session {id}"),
-        };
+        let scope = &self.scope_label;
+        let state = if self.enabled { "on" } else { "off" };
         let stamp = &self.approval.stamp;
         let time = stamp
             .changed_at
             .map_or_else(|| "unknown time".to_owned(), Timestamp::utc);
         let actor = stamp.changed_by.as_deref().unwrap_or("unknown");
-        let session = stamp.session.map(|id| format!(" {id}")).unwrap_or_default();
+        let session = self
+            .requester
+            .as_ref()
+            .map(|name| format!(" {name}"))
+            .unwrap_or_default();
         let origin = stamp.origin.as_deref().unwrap_or("unknown");
         let new = if stamp.seen { "" } else { "new: " };
         write!(
             formatter,
-            "{new}{} ({}) · {scope} · {time} · {actor}{session} · {origin}",
+            "{new}{} ({}, {state}) · {scope} · {time} · {actor}{session} · {origin}",
             self.key.id,
             self.approval.mode.as_str()
         )
@@ -343,7 +364,10 @@ fn strict_consent<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ExtensionCo
         stale: bool,
     }
     let review = Review::deserialize(de)?;
-    if matches!(review.mode, ExtensionMode::Unknown(_)) {
+    if !matches!(
+        review.mode,
+        ExtensionMode::Declared | ExtensionMode::ToolsOnly | ExtensionMode::PanelOnly
+    ) {
         return Err(serde::de::Error::custom("unsupported extension approval"));
     }
     Ok(ExtensionConsent {

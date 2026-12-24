@@ -1272,6 +1272,7 @@ impl Env {
             });
             crate::plugins::attributed(
                 ctx,
+                session.parent,
                 "inheritance",
                 Box::pin(self.deps.plugins.put_session_selection_for_target(
                     id,

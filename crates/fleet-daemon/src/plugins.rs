@@ -72,16 +72,26 @@ tokio::task_local! {
 
 pub(crate) fn attributed<F: Future>(
     ctx: &crate::ctx::RequestCtx,
+    parent: Option<SessionId>,
     origin: &'static str,
     work: F,
 ) -> impl Future<Output = F::Output> {
-    let source = (ctx.caller.kind(), ctx.caller.session().copied(), origin);
+    let session = parent.or_else(|| ctx.caller.session().copied());
+    let caller = if parent.is_some() {
+        "session"
+    } else {
+        ctx.caller.kind()
+    };
+    let source = (caller, session, origin);
     SOURCE.scope(source, work)
 }
 
 fn stamp(approval: &mut ExtensionConsent, previous: Option<&ExtensionConsent>, activated: bool) {
     if let Some(old) = previous {
         approval.stamp.clone_from(&old.stamp);
+        if old.stamp.changed_at.is_some() {
+            approval.mode.mark_stamped();
+        }
         if !activated && approval == old {
             return;
         }
@@ -89,7 +99,9 @@ fn stamp(approval: &mut ExtensionConsent, previous: Option<&ExtensionConsent>, a
     let (caller, session, origin) = SOURCE
         .try_with(|source| *source)
         .unwrap_or(("internal", None, "catalog"));
+    approval.mode.mark_stamped();
     approval.stamp = ApprovalStamp {
+        inherited_from: None,
         changed_at: Some(Timestamp::now()),
         changed_by: Some(caller.into()),
         session,
@@ -1375,6 +1387,7 @@ impl PluginService {
         };
         for approval in &mut record.selection.extensions {
             stamp(approval, None, false);
+            approval.stamp.inherited_from = project;
         }
         if record.selection == PluginSelection::none() {
             return Ok(());
@@ -1479,7 +1492,6 @@ impl PluginService {
             .await?
             .filter(|row| row.generation == key.generation)
             .ok_or_else(conflict)?;
-        let mut message = "Marked as seen".to_owned();
         let selection = &mut record.selection;
         let index = selection
             .extensions
@@ -1496,23 +1508,28 @@ impl PluginService {
             ApprovalAction::Disable => {
                 selection.extensions.remove(index);
                 record.generation = record.generation.checked_add(1).ok_or_else(conflict)?;
-                message = match scope {
-                    SelectionScope::Session(_) => "Session approval disabled".to_owned(),
-                    SelectionScope::Project(project) => {
-                        let count = self
-                            .db
-                            .read(move |conn| {
-                                fleet_store::plugins::session_approval_count(conn, project, &key.id)
-                            })
-                            .await?;
-                        format!(
-                            "Project approval disabled. {count} session approvals still count. Select Disable for each session to remove them."
-                        )
-                    }
-                };
             }
         }
         self.save_selection(scope, record, true).await?;
+        let message = match (action, scope) {
+            (ApprovalAction::Seen, _) => "Marked as seen".to_owned(),
+            (_, SelectionScope::Session(_)) => "Session approval disabled".to_owned(),
+            (_, SelectionScope::Project(project)) => {
+                let count = self
+                    .db
+                    .read(move |conn| {
+                        fleet_store::plugins::session_approval_count(conn, project, &key.id)
+                    })
+                    .await;
+                let remaining = count.map_or_else(
+                    |_| "Could not count remaining session approvals".to_owned(),
+                    |count| format!("{count} session approvals still count"),
+                );
+                format!(
+                    "Project approval disabled. {remaining}. Select Disable for each session to remove them."
+                )
+            }
+        };
         drop(guard);
         match scope {
             SelectionScope::Project(project) => {

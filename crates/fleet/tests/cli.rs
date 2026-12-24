@@ -6383,6 +6383,21 @@ fn revoke_consent_after_skill_removal() {
 
 #[test]
 fn consent_json() {
+    #[derive(serde::Deserialize, PartialEq)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyMode {
+        Declared,
+        ToolsOnly,
+        PanelOnly,
+        #[serde(other)]
+        Unknown,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyApproval {
+        mode: LegacyMode,
+        #[serde(default)]
+        stale: bool,
+    }
     let fleet = Fleet::new_as_person();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -6412,7 +6427,7 @@ fn consent_json() {
     assert_eq!(
         info["selection"]["extensions"],
         serde_json::json!([{
-            "id":"notes", "digest":root, "grants":["tools"], "mode":"declared",
+            "id":"notes", "digest":root, "grants":["tools"], "mode":"stamped_declared",
             "changed_at":time, "changed_by":"person", "origin":"cli"
         }])
     );
@@ -6421,6 +6436,8 @@ fn consent_json() {
     assert!(text.contains("inactive"), "{text}");
     let enabled = change("--enable", "notes");
     let current = &enabled["selection"]["extensions"][0];
+    let legacy: LegacyApproval = serde_json::from_value(current.clone()).unwrap();
+    assert!(legacy.mode == LegacyMode::Unknown && !legacy.stale);
     let listed = fleet.json(&["plugin", "approvals"]);
     assert_eq!(listed[0]["approval"], *current);
     assert!(current["changed_at"].is_number());
@@ -6440,7 +6457,7 @@ fn consent_json() {
     );
     assert_eq!(
         restricted["selection"]["extensions"][0]["mode"],
-        "tools_only"
+        "stamped_tools_only"
     );
     let bad = format!("notes:{root}:tools:panel_only");
     assert!(
