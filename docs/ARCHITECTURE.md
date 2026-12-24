@@ -11541,6 +11541,11 @@ content**: nothing refers to the other tool's files afterwards.
 * A name already in the catalog that the importer did not create is a
   **conflict**: the item is skipped with a reason and the plugin is never
   replaced. "Already imported" needs the ledger and the catalog entry.
+* Explicit removal of a catalog-owned Canopy wrapper preserves the folder
+  at `$FLEET_HOME/imports/canopy/.retired-<uuid>/`. Import ignores these
+  folders; the user may delete them by hand. A failed catalog removal
+  restores the original name without replacing another folder. If that
+  fails, the error identifies the preserved folder.
 * Import adds to the catalog only. Only the owner can change project defaults
   (`fleet project plugins`). Callers set `fleet_session_create.plugins` only
   when the user, task or brief requests a per-session override.
