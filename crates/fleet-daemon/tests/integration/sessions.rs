@@ -14108,7 +14108,7 @@ async fn fork_uses_the_lower_permission_mode_after_admission() {
         let (waiting, release) = sessions.fork_admission_pause().arm(source);
         let ctx = RequestCtx::internal();
         let (result, ()) = tokio::time::timeout(WAIT, async {
-            tokio::join!(sessions.fork(&ctx, source), async {
+            tokio::join!(Box::pin(sessions.fork(&ctx, source)), async {
                 waiting.await.unwrap();
                 if stop {
                     sessions.stop(source).await.unwrap();
@@ -14183,7 +14183,7 @@ async fn assert_fork_launch_refusal(lower_source: bool) {
     let ctx = RequestCtx::internal();
     let sessions = &rig.kernel.sessions;
     let (result, ()) = tokio::time::timeout(WAIT, async {
-        tokio::join!(sessions.fork(&ctx, source), async {
+        tokio::join!(Box::pin(sessions.fork(&ctx, source)), async {
             gate.wait().await;
             sessions
                 .update_settings(target, Keep, Keep, Some(Plan), None)
@@ -14202,7 +14202,7 @@ async fn assert_fork_launch_refusal(lower_source: bool) {
     assert!(probe.opened_forks.lock().unwrap().is_empty());
     gate.release.add_permits(1);
     let expected = if lower_source { Plan } else { Ask };
-    sessions.fork(&ctx, source).await.unwrap();
+    Box::pin(sessions.fork(&ctx, source)).await.unwrap();
     assert_eq!(probe.opened_modes.lock().unwrap().last(), Some(&expected));
     rig.kernel.shutdown().await;
 }
