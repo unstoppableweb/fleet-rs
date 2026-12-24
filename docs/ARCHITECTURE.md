@@ -11437,8 +11437,9 @@ The daemon stamps added, changed, inherited and newly active approvals with
 Stored and returned stamped modes have a `stamped_` prefix. Older readers
 see an unknown mode. Requests still use only the original mode names.
 The notice reports a change but does not prove who made it.
-The list includes all matching project approvals and only matching session
-approvals with the plugin on. Missing stamps mean unknown time and unseen.
+The list and project replies count matching session approvals separately
+for plugins on and off. Each page counts all sessions in the same locked read.
+Pages do not share a snapshot. Missing stamps mean unknown time and unseen.
 Marking a row seen changes only the new count. Disable removes that approval
 and reports remaining session approvals for the same project and extension
 when applied to a project. Both actions check the selection generation under

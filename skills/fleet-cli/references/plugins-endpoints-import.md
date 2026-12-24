@@ -116,6 +116,10 @@ For example, the person can use `fleet session plugins <ses> --disable-extension
 time, caller class and source. Text shows session IDs beside titles. JSON puts
 the known requesting session ID in `approval.session`. The notice reports a change but
 does not prove who made it. A project change does not revoke session copies.
+`fleet project plugins <project> --disable-extension ID` reports copies with the
+plugin on and off (`copies` in JSON). The list includes both. Text quotes titles.
+Totals come from the last page. If the rows do not match, run the list again.
+An older daemon shows available rows and a notice instead of totals. Only the owner restarts Fleet.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.
 New project sessions, forks and delegated children copy current project approvals

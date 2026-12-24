@@ -1567,7 +1567,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             sessions_live: 1,
         }]),
         ResponseBody::SessionPlugins(session_plugins_info()),
-        ResponseBody::ProjectPlugins(plugin_selection()),
+        ResponseBody::ProjectPlugins(plugin_selection().into()),
         ResponseBody::Harnesses(vec![HarnessInfo {
             kind: HarnessKind::Acp,
             agents: vec![
