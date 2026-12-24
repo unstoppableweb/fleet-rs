@@ -246,6 +246,7 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::RunTool { .. }
         | R::ListSessionMcpServers
         | R::CallSessionMcpTool(_)
+        | R::GithubPrView { .. }
         | R::GetSession { .. }
         | R::BackgroundJob {
             action: fleet_protocol::request::BackgroundAction::Get { .. },

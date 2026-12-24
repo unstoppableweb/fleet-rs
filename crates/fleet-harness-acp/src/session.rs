@@ -88,7 +88,7 @@ use fleet_core::{ItemId, OperationId, RequestId, TurnId};
 use fleet_harness::acp::{AcpExit, AcpFailure, AcpWork};
 use fleet_harness::attachments::{self, InlineImage};
 use fleet_harness::sink::{HarnessEvent, ModelChoiceFence, ModelReportOrigin};
-use fleet_harness::spi::{OpenCheck, check_admission};
+use fleet_harness::spi::{OpenCheck, StartVerdict, check_admission};
 
 use crate::lifecycle::{
     BoundJournal, Claim, DispatchProof, ForkClaim, Lifecycle, STORE_TIMEOUT, Settlement,
@@ -852,6 +852,7 @@ enum ModeSettled {
 #[derive(Default)]
 struct TurnState {
     active: Option<ActiveTurn>,
+    start_verdict: Option<(TurnId, StartVerdict)>,
     prompt: Option<(PendingPrompt, PromptReceipt)>,
     last_cancel: Option<CancelTicket>,
     stop_reservation: Option<CloseReservation>,
@@ -881,6 +882,10 @@ struct TurnState {
 }
 
 impl TurnState {
+    fn record_start(&mut self, turn: TurnId, verdict: StartVerdict) {
+        self.start_verdict.get_or_insert((turn, verdict));
+    }
+
     fn register_mode_edit(&mut self) -> u64 {
         self.next_mode_edit += 1;
         self.mode_edits.insert(self.next_mode_edit, None);
@@ -992,6 +997,7 @@ impl TurnState {
     }
 
     fn activate(&mut self, id: TurnId, sequence: u64, compacting: bool, overlapping: bool) {
+        self.start_verdict = None;
         self.active = Some(ActiveTurn {
             id,
             overlapping,
@@ -2538,6 +2544,7 @@ impl Launch {
             shared,
             sink: self.sink.clone(),
             norm: Normalizer::default(),
+            noted_prompt_work: false,
             out: Output {
                 raw: Vec::with_capacity(8),
                 ..Output::default()
@@ -6039,6 +6046,13 @@ impl HarnessSession for AcpSession {
         *self.shared.history_started_turn.lock() == Some(turn)
     }
 
+    fn start_verdict(&self, turn: TurnId) -> StartVerdict {
+        match self.shared.turns.lock().start_verdict {
+            Some((id, verdict)) if id == turn => verdict,
+            _ => StartVerdict::Unknown,
+        }
+    }
+
     fn history_fork_point(&self, turn: TurnId) -> Option<String> {
         (*self.shared.history_latest_fork.lock() == Some(turn)).then(|| turn.to_string())
     }
@@ -6616,6 +6630,7 @@ struct Actor {
     shared: Arc<Shared>,
     sink: EventSink,
     norm: Normalizer,
+    noted_prompt_work: bool,
     out: Output,
     /// Prompts sent for inputs the daemon gave an echo id, by sequence,
     /// until the agent's response to each (see `await_response`).
@@ -7240,6 +7255,18 @@ impl Actor {
         }
     }
 
+    fn note_prompt_work(&mut self) {
+        if !self.noted_prompt_work
+            && let Some(turn) = self.norm.turn()
+        {
+            let mut turns = self.shared.turns.lock();
+            if turns.active.as_ref().map(|active| active.id) == Some(turn) {
+                turns.record_start(turn, StartVerdict::Taken);
+                self.noted_prompt_work = true;
+            }
+        }
+    }
+
     fn on_update(&mut self, raw: &serde_json::Value, progress: &mut bool) {
         if let Ok(update) = SessionUpdate::deserialize(raw) {
             match &update {
@@ -7247,7 +7274,10 @@ impl Actor {
                 | SessionUpdate::AgentThoughtChunk(_)
                 | SessionUpdate::ToolCall(_)
                 | SessionUpdate::ToolCallUpdate(_)
-                | SessionUpdate::Plan(_) => *progress = true,
+                | SessionUpdate::Plan(_) => {
+                    self.note_prompt_work();
+                    *progress = true;
+                }
                 SessionUpdate::AvailableCommandsUpdate(u) => {
                     self.record_commands(u);
                 }
@@ -7719,6 +7749,7 @@ impl Actor {
         self.norm.flush_text(&mut self.out);
         self.usage_attribution = attribution;
         self.norm.begin_turn(turn, echo);
+        self.noted_prompt_work = false;
         *self.shared.history_started_turn.lock() = Some(turn);
         self.shared.history_latest_fork.lock().take();
         self.out.push(EventKind::TurnStarted {
@@ -7874,6 +7905,7 @@ impl Actor {
             self.account_refusal(refusal);
         }
         if refused.without_details > 0 {
+            self.note_prompt_work();
             self.norm.note_other_output();
             Self::count_permissions(
                 &mut self.shared.turns.lock(),
@@ -7966,6 +7998,7 @@ impl Actor {
         if self.norm.turn().is_none() {
             return false;
         }
+        self.note_prompt_work();
         self.norm.note_other_output();
         let turns = &mut *self.shared.turns.lock();
         let before_cap = Self::count_permissions(turns, 1, &mut self.out);
@@ -8395,7 +8428,7 @@ impl Actor {
             return self.then_flush().await;
         }
         {
-            let turns = self.shared.turns.lock();
+            let mut turns = self.shared.turns.lock();
             let Some(active) = turns
                 .active
                 .as_ref()
@@ -8415,6 +8448,7 @@ impl Actor {
                 charge,
                 prompt,
             ) {
+                turns.record_start(turn, StartVerdict::Taken);
                 self.norm.flush_text(&mut self.out);
                 self.out.push(EventKind::ApprovalRequested { request });
             } else {
@@ -8474,6 +8508,23 @@ impl Actor {
     ) -> Flow {
         // Only the response to this sequence can settle this input.
         let lost = prompt_transport_lost(&result);
+        if sequence == first_sequence {
+            let auth = matches!(&result, Err(err) if err.code == ErrorCode::AUTH_REQUIRED);
+            let mut turns = self.shared.turns.lock();
+            if let Some(active) = &turns.active
+                && active.first_sequence == first_sequence
+            {
+                let verdict = if lost {
+                    StartVerdict::Unknown
+                } else if result.is_ok() || (active.cancelled && !auth) {
+                    StartVerdict::Taken
+                } else {
+                    StartVerdict::Refused
+                };
+                let id = active.id;
+                turns.record_start(id, verdict);
+            }
+        }
         if let Some(at) = self.awaiting_response.iter().position(|waiting| {
             waiting.first_sequence == first_sequence && waiting.sequence == sequence
         }) {

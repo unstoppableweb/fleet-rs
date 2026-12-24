@@ -238,9 +238,10 @@ tokio::task_local! {
     pub(crate) static DURING_LIVENESS: Box<dyn Fn() -> Liveness>;
 }
 
-/// [`Liveness`] from the OS. A missing start time is `Gone` only when
-/// `kill(pid, 0)` proves the pid absent (`ESRCH`); any other failure to read
-/// it is `Unknown`, never taken for an exit.
+/// [`Liveness`] from the OS. A missing start time is `Gone` only when the OS
+/// proves the pid absent (`ESRCH` on Unix, `process_exists == Some(false)` on
+/// Windows); any other failure to read it is `Unknown`, never taken for an
+/// exit.
 pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
     #[cfg(test)]
     if let Ok(answer) = DURING_LIVENESS.try_with(|check| check()) {
@@ -274,11 +275,23 @@ pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
                     _ => Liveness::Unknown,
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                missing_start_liveness(fleet_proc::process_exists(identity.pid))
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 Liveness::Unknown
             }
         }
+    }
+}
+
+#[cfg(windows)]
+const fn missing_start_liveness(exists: Option<bool>) -> Liveness {
+    match exists {
+        Some(false) => Liveness::Gone,
+        Some(true) | None => Liveness::Unknown,
     }
 }
 
@@ -1681,8 +1694,8 @@ mod tests {
     fn an_inherited_credential_is_the_person_only_for_another_home() {
         let nonce = Nonce::random();
         let inherited = SessionCredential::generate(SessionId::new());
-        let mine = Path::new("/fleet/test/home").to_path_buf();
-        let other = Path::new("/fleet/test/other-home").to_path_buf();
+        let mine = std::path::absolute(Path::new("/fleet/test/home")).unwrap();
+        let other = std::path::absolute(Path::new("/fleet/test/other-home")).unwrap();
         let check = |registry: &Credentials| registry.check(&proof(&inherited, &nonce), &nonce);
         // A test daemon an agent started for another root: its creator is its
         // person, and its own agents learn the whole chain above them.
@@ -1717,5 +1730,37 @@ mod tests {
             registry.check(&proof(&stranger, &nonce), &nonce),
             ProofCheck::Unknown
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_liveness_recognizes_exited_process_and_fails_closed() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        assert_eq!(super::missing_start_liveness(Some(false)), Liveness::Gone);
+        assert_eq!(super::missing_start_liveness(Some(true)), Liveness::Unknown);
+        assert_eq!(super::missing_start_liveness(None), Liveness::Unknown);
+
+        let mut child = Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        let start_time = fleet_proc::process_start_time(pid).expect("child start time");
+        let identity = ProcessIdentity { pid, start_time };
+        let registry = Credentials::new();
+        let _binding =
+            registry.bind_process(pid, start_time, SessionId::new(), PermissionMode::Ask);
+        assert_eq!(super::os_liveness(identity), Liveness::Current);
+        drop(child.stdin.take());
+        let _ = child.wait().expect("wait child");
+        drop(child);
+        assert_eq!(super::os_liveness(identity), Liveness::Gone);
+        assert_eq!(registry.process_authority(identity), None);
     }
 }

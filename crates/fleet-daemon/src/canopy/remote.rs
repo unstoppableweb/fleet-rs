@@ -434,6 +434,21 @@ impl RemoteService {
         self.inner.lock().messaging.clone()
     }
 
+    pub(crate) fn is_slack_session(&self, id: SessionId) -> bool {
+        let inner = self.inner.lock();
+        let mut threads = inner.slack.threads.values();
+        threads.any(|map| map.values().any(|&session| session == id))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn map_slack_session(&self, id: SessionId) {
+        self.inner
+            .lock()
+            .slack
+            .threads
+            .insert("fixture".into(), HashMap::from([("thread".into(), id)]));
+    }
+
     pub fn messaging_active_for_run(&self, run: u64, channel: MessagingChannel) -> bool {
         let inner = self.inner.lock();
         Self::live(&inner) && inner.generation == run && inner.messaging.active(channel)

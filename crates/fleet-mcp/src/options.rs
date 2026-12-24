@@ -111,6 +111,7 @@ impl McpOptions {
             paths,
             connect: ConnectOptions::new(kind, name)
                 .queued_turn_replies()
+                .held_turn_replies()
                 .request_timeout(Some(REQUEST_TIMEOUT)),
             spawn: Some(SpawnOptions::default()),
             limits: Limits::default(),

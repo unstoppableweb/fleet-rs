@@ -609,7 +609,7 @@ impl HarnessSession for CodexSession {
     }
 
     fn start_was_refused(&self, turn: TurnId) -> bool {
-        self.shared.lock().history_refused_turn == Some(turn)
+        matches!(&self.shared.lock().history_refused_turn, Some((id, _)) if *id == turn)
     }
 
     fn history_turn_started(&self, turn: TurnId) -> bool {
@@ -1927,8 +1927,9 @@ impl Actor {
                         retryable: may_have_started,
                     }
                 };
+                let refusal = (!may_have_started).then_some(err);
                 self.core
-                    .turn_start_failed(fleet, outcome, may_have_started, &mut self.out);
+                    .turn_start_failed(fleet, outcome, refusal, &mut self.out);
                 if !may_have_started {
                     self.core.forget_provisional_end(fleet);
                 }
@@ -1949,7 +1950,7 @@ impl Actor {
                         message: "Codex turn/start timed out".into(),
                         retryable: true,
                     },
-                    true,
+                    None,
                     &mut self.out,
                 );
                 self.retain_turn_start_reply(fleet, submitted, late_deadline);
@@ -2309,13 +2310,14 @@ impl Actor {
                 fleet,
                 result: Err(err),
             } => {
+                let refused = !turn_may_have_started(&err);
                 self.core.turn_start_failed(
                     fleet,
                     TurnOutcome::Interrupted,
-                    turn_may_have_started(&err),
+                    refused.then_some(err),
                     &mut self.out,
                 );
-                if !turn_may_have_started(&err) {
+                if refused {
                     self.core.forget_provisional_end(fleet);
                 }
             }
