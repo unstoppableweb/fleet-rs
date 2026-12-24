@@ -34,6 +34,7 @@ use fleet_core::event::{
     ContentBlock, Delta, EventKind, Item, ItemBody, Notice, PlanEntry, PlanStatus, Role, Severity,
     ToolCall, ToolKind, ToolStatus, Usage, UsageScope,
 };
+use fleet_core::session_credential::{cut_end, cut_start};
 use fleet_core::{ItemId, TurnId};
 use fleet_harness::attachments::split_preamble;
 use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
@@ -299,7 +300,7 @@ impl Normalizer {
                     Some(Entry {
                         kind: EntryKind::Reasoning(streamed),
                         ..
-                    }) if parts.iter().all(String::is_empty) => streamed.join("\n\n"),
+                    }) if parts.iter().all(String::is_empty) => joined(streamed),
                     _ => parts.join("\n\n"),
                 };
                 let body = ItemBody::Reasoning { text };
@@ -885,13 +886,14 @@ impl Normalizer {
                     self.upsert_tool(turn, &codex_id, call, out);
                 }
                 EntryKind::Message(text) if !text.is_empty() => {
+                    let text = capped(text).to_owned();
                     out.push(EventKind::ItemUpserted {
                         item: Item {
                             id: entry.id,
                             turn,
                             body: ItemBody::Message {
                                 role: Role::Assistant,
-                                content: vec![ContentBlock::Text { text: text.clone() }],
+                                content: vec![ContentBlock::Text { text }],
                             },
                             native_id: Some(codex_id.clone()),
                             parent: None,
@@ -907,7 +909,7 @@ impl Normalizer {
                             id: entry.id,
                             turn,
                             body: ItemBody::Reasoning {
-                                text: parts.join("\n\n"),
+                                text: joined(parts),
                             },
                             native_id: Some(codex_id.clone()),
                             parent: None,
@@ -1072,6 +1074,17 @@ fn push_capped(acc: &mut String, text: &str) {
     }
 }
 
+/// A streamed text as an item shows it: at the limit, [`push_capped`] dropped
+/// what followed.
+fn capped(acc: &str) -> &str {
+    &acc[..cut_end(acc, acc.len().max(MAX_TEXT_BYTES))]
+}
+
+fn joined(parts: &[String]) -> String {
+    let shown: Vec<_> = parts.iter().map(|part| capped(part)).collect();
+    shown.join("\n\n")
+}
+
 fn map_status(status: ItemStatus) -> ToolStatus {
     match status {
         ItemStatus::InProgress => ToolStatus::Running,
@@ -1186,7 +1199,7 @@ fn usage_from(b: &TokenBreakdown, scope: UsageScope, context: Option<u64>) -> Us
 fn first_line(s: &str, max: usize) -> String {
     let line = s.lines().next().unwrap_or("");
     match line.char_indices().nth(max) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
+        Some((cut, _)) => format!("{}…", &line[..cut_end(line, cut)]),
         None => line.to_owned(),
     }
 }
@@ -1198,22 +1211,16 @@ pub(crate) fn preview(s: &str) -> Cow<'_, str> {
     if s.len() <= OUTPUT_PREVIEW_BYTES {
         return Cow::Borrowed(s);
     }
-    let omitted_estimate = s.len() - OUTPUT_PREVIEW_BYTES;
-    let marker = format!("\n… [{omitted_estimate} bytes truncated] …\n");
-    let budget = OUTPUT_PREVIEW_BYTES.saturating_sub(marker.len());
+    let marker = |omitted: usize| format!("\n… [{omitted} bytes truncated] …\n");
+    // Room for the longest count there can be.
+    let budget = OUTPUT_PREVIEW_BYTES.saturating_sub(marker(s.len()).len());
     let head_len = budget / 2;
     let tail_len = budget - head_len;
-    let mut head_end = head_len;
-    while !s.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = s.len() - tail_len;
-    while !s.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
+    let head_end = cut_end(s, head_len);
+    let tail_start = cut_start(s, s.len() - tail_len);
     let mut out = String::with_capacity(OUTPUT_PREVIEW_BYTES);
     out.push_str(&s[..head_end]);
-    out.push_str(&marker);
+    out.push_str(&marker(tail_start - head_end));
     out.push_str(&s[tail_start..]);
     Cow::Owned(out)
 }

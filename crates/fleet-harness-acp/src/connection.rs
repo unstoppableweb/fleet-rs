@@ -33,7 +33,9 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Agent, Channel, Client};
 use fleet_core::model::PermissionMode;
-use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV, SessionCredential};
+use fleet_core::session_credential::{
+    SESSION_CREDENTIAL_ENV, SESSION_ID_ENV, SessionCredential, cut_start,
+};
 use fleet_harness::HarnessError;
 use fleet_harness::agent_build::OLD_SLOT_PREFIX;
 use fleet_harness::endpoint::{GatewayEnvBinding, Secret};
@@ -1231,7 +1233,7 @@ fn crash_message(
         publications.redact(&mut msg);
         publications.redact(&mut tail);
     }
-    let tail = tail_of(tail.trim_end(), STDERR_IN_MESSAGE);
+    let tail = tail_of(&tail, STDERR_IN_MESSAGE).trim_end();
     if !tail.is_empty() {
         msg.push_str("; stderr: ");
         msg.push_str(tail);
@@ -1242,14 +1244,7 @@ fn crash_message(
 
 /// The last `max` bytes of `s`, on a char boundary.
 fn tail_of(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut start = s.len() - max;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
+    &s[cut_start(s, s.len().saturating_sub(max))..]
 }
 
 /// Longest `_meta` vendor key fleet keeps from an agent's `initialize`.

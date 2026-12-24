@@ -25,6 +25,7 @@ use fleet_core::event::{
     ContentBlock, Delta, EventKind, Item, ItemBody, Notice, PlanEntry, PlanStatus, Role, Severity,
     ToolCall, ToolKind, ToolStatus, TurnOutcome, Usage, UsageScope,
 };
+use fleet_core::session_credential::cut_end;
 use serde_json::Value;
 
 use crate::wire::{
@@ -204,9 +205,9 @@ pub(crate) fn title_for(name: &str, input: &Value) -> String {
 /// First line of `s`, at most `max` characters, with an ellipsis when cut.
 pub(crate) fn one_line(s: &str, max: usize) -> String {
     let first = s.lines().next().unwrap_or("");
-    let cut = first.chars().count() > max || s.lines().nth(1).is_some();
-    let mut out: String = first.chars().take(max).collect();
-    if cut {
+    let cut = first.char_indices().nth(max).map(|(at, _)| at);
+    let mut out = first[..cut.map_or(first.len(), |at| cut_end(first, at))].to_owned();
+    if cut.is_some() || s.lines().nth(1).is_some() {
         out.push('\u{2026}');
     }
     out
@@ -517,7 +518,12 @@ impl Normalizer {
                     // The final block often carries an empty string (display
                     // "updates"); keep what was streamed.
                     let (item, text) = match slot {
-                        Some((item, streamed)) if text.is_empty() => (item, streamed),
+                        Some((item, mut streamed)) if text.is_empty() => {
+                            // At the limit, later deltas were dropped.
+                            let max = streamed.len().max(MAX_REASONING_BYTES);
+                            streamed.truncate(cut_end(&streamed, max));
+                            (item, streamed)
+                        }
                         Some((item, _)) => (item, text),
                         None if text.is_empty() => continue,
                         None => (ItemId::new(), text),

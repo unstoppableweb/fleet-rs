@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use fleet_core::Capabilities;
 use fleet_core::capabilities::{ModelInfo, UsageReporting};
 use fleet_core::model::{HarnessKind, NativeRef, PermissionMode};
+use fleet_core::session_credential::cut_start;
 use fleet_harness::endpoint::{GatewayEnvBinding, GatewayEnvNames};
 use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
 use fleet_harness::{
@@ -692,17 +693,12 @@ fn describe_exit(kind: ExitKind) -> String {
     }
 }
 
-/// The last `max` bytes of `s`, cut on a char boundary, trimmed.
+/// The last `max` bytes of `s` (see [`cut_start`]), trimmed after the cut: a
+/// full stderr buffer can itself start inside a credential.
 fn tail_of(s: &str, max: usize) -> String {
-    let s = s.trim();
-    if s.len() <= max {
-        return s.to_owned();
-    }
-    let mut start = s.len() - max;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("...{}", s[start..].trim_start())
+    let start = cut_start(s, s.len().saturating_sub(max));
+    let mark = if start == 0 { "" } else { "..." };
+    format!("{mark}{}", s[start..].trim())
 }
 
 fn launch_error(cfg: &ClaudeConfig, error: &ProcError) -> HarnessError {

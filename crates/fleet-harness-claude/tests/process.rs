@@ -472,14 +472,18 @@ async fn a_turn_runs_end_to_end_and_close_reaps_the_process() {
 
 #[tokio::test]
 async fn a_crash_mid_turn_reports_exit_code_and_stderr_tail() {
-    let body = r#"
+    // The cut at 2000 bytes falls inside the secret.
+    let credential = SessionCredential::new(SessionId::new(), [0xab; 32]).to_env_value();
+    let long = format!("{credential} {}", "y".repeat(1930));
+    let body = &r#"
 while IFS= read -r line; do
   case "$line" in
     *'"subtype":"initialize"'*) reply_ok "$line" ;;
-    *'"type":"user"'*) echo "fatal: something broke" >&2; exit 3 ;;
+    *'"type":"user"'*) echo "LONG" >&2; echo "fatal: something broke" >&2; exit 3 ;;
   esac
 done
-"#;
+"#
+    .replace("LONG", &long);
     let (fx, driver) = Fixture::new(body);
     let (sink, mut stream) = channel(256);
     let session = driver.open(fx.spec(), sink).await.unwrap();
@@ -502,6 +506,7 @@ done
     assert!(*retryable);
     assert!(message.contains("exit code 3"), "{message}");
     assert!(message.contains("fatal: something broke"), "{message}");
+    assert!(message.contains("stderr: ...yyy"), "{message}");
     let Some(HarnessEvent::Exited { error: Some(e) }) = evs.last() else {
         panic!("exit with error expected");
     };

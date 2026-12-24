@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fleet_core::model::PermissionMode;
+use fleet_core::session_credential::cut_start;
 use fleet_harness::EnvInherit;
 use fleet_harness::endpoint::GatewayEnvNames;
 #[cfg(any(not(windows), test))]
@@ -622,16 +623,13 @@ impl ExitProbe for ChildProbe {
             Err(_) => "still running".to_owned(),
         };
         let tail = self.0.stderr_tail();
-        let tail = tail.trim();
+        // Keep the last ~1 KiB. Trim after the cut: a full stderr buffer can
+        // itself start inside a credential.
+        let tail = tail[cut_start(&tail, tail.len().saturating_sub(1024))..].trim();
         if tail.is_empty() {
             return status;
         }
-        // Keep the last ~1 KiB, on a char boundary.
-        let mut cut = tail.len().saturating_sub(1024);
-        while !tail.is_char_boundary(cut) {
-            cut += 1;
-        }
-        format!("{status}; stderr: …{}", &tail[cut..])
+        format!("{status}; stderr: …{tail}")
     }
 }
 

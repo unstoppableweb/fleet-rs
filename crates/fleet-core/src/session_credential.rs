@@ -213,10 +213,52 @@ pub fn same_dir_checked_with(
 /// Secret length in bytes.
 pub const SESSION_SECRET_LEN: usize = 32;
 
+const PREFIX: &str = "ses_";
+/// Length of the session ID before the dot.
+const ID_LEN: usize = PREFIX.len() + crate::ids::ENCODED_LEN;
+/// Length of a complete credential in text.
+const CREDENTIAL_LEN: usize = ID_LEN + 1 + SESSION_SECRET_LEN * 2;
+
+/// Whether a credential can have this byte (either case, as the parser).
+fn is_credential_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.')
+}
+
+/// Where to end a text that is cut at `max` bytes: on a char boundary and
+/// before a possible credential that goes over the cut, because
+/// [`display_text`] finds only complete ones. A `max` equal to the length
+/// means that the text after it is already gone; a longer one cuts nothing.
+#[must_use]
+pub fn cut_end(text: &str, max: usize) -> usize {
+    if max > text.len() {
+        return text.len();
+    }
+    let end = text.floor_char_boundary(max);
+    (end.saturating_sub(CREDENTIAL_LEN - 1)..end)
+        .find(|&at| text.as_bytes()[at..].starts_with(PREFIX.as_bytes()))
+        .unwrap_or(end)
+}
+
+/// Where to start a text whose first `from` bytes are cut away: on a char
+/// boundary and after what can be the rest of a credential, but not after the
+/// start of the next one. The caller may no longer have the bytes before.
+#[must_use]
+pub fn cut_start(text: &str, from: usize) -> usize {
+    if from == 0 {
+        return 0;
+    }
+    let start = text.ceil_char_boundary(from);
+    let rest = &text.as_bytes()[start..];
+    let part = rest.iter().take(CREDENTIAL_LEN - 1);
+    let run = part.take_while(|b| is_credential_byte(**b)).count();
+    let next = (0..run).find(|&at| rest[at..].starts_with(PREFIX.as_bytes()));
+    start + next.unwrap_or(run)
+}
+
 fn secrets(text: &str, mut visit: impl FnMut()) -> impl Iterator<Item = std::ops::Range<usize>> {
-    text.match_indices("ses_").filter_map(move |(start, _)| {
+    text.match_indices(PREFIX).filter_map(move |(start, _)| {
         visit();
-        let dot = start + SessionId::PREFIX.len() + 1 + crate::ids::ENCODED_LEN;
+        let dot = start + ID_LEN;
         let range = dot + 1..dot + 1 + SESSION_SECRET_LEN * 2;
         let bytes = text.as_bytes();
         (bytes.get(dot) == Some(&b'.')
@@ -558,6 +600,53 @@ pub(crate) mod tests {
             display_text(&format!("λ{value}{value}0 {id}")),
             format!("λ{id}.[redacted]{id}.[redacted]0 {id}")
         );
+    }
+
+    #[test]
+    fn a_credential_fits_the_cut_constants() {
+        let value = SessionCredential::generate(SessionId::new()).to_env_value();
+        assert_eq!(value.len(), CREDENTIAL_LEN);
+        assert!(value.bytes().all(is_credential_byte));
+        assert_eq!(value.rfind(PREFIX), Some(0));
+    }
+
+    #[test]
+    fn no_cut_leaves_a_part_of_a_credential() {
+        let [a, b] = [(); 2].map(|()| SessionCredential::generate(SessionId::new()).to_env_value());
+        let (pad, glue) = ("é ".repeat(40), "b".repeat(100));
+        for text in [
+            format!("{pad}{a}{pad}"),
+            format!("{glue}{a}{glue}"),
+            format!("{pad}{a}{b}{pad}"),
+        ] {
+            for (limit, value) in (1..text.len()).flat_map(|n| [(n, &a), (n, &b)]) {
+                let (end, start) = (cut_end(&text, limit), cut_start(&text, limit));
+                assert!(limit - end <= CREDENTIAL_LEN && start - limit <= CREDENTIAL_LEN);
+                if let Some(at) = text.find(value) {
+                    let kept = [&text[..end], &text[start..]].map(|part| part.contains(value));
+                    assert_eq!(kept, [limit >= at + CREDENTIAL_LEN, limit <= at], "{limit}");
+                }
+                for part in [&text[..end], &text[start..]] {
+                    // Only a credential has a dot in these texts.
+                    let left = display_text(part).replace(".[redacted]", "");
+                    let run = |i: usize| left.contains(&value[i..i + 9]);
+                    let secret_left = (ID_LEN + 1..=CREDENTIAL_LEN - 9).any(run);
+                    assert!(!left.contains('.') && !secret_left, "{limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_moves_only_near_a_possible_credential() {
+        let plain = format!("{}{}", SessionId::new(), " word".repeat(40));
+        assert_eq!([94, 95, 999].map(|max| cut_end(&plain, max)), [0, 95, 230]);
+        assert_eq!([0, 29, 30].map(|from| cut_start(&plain, from)), [0, 30, 30]);
+        let hex = "a1".repeat(5_000);
+        assert_eq!(cut_end(&hex, 9_000), 9_000);
+        assert_eq!(cut_start(&hex, 1_000), 1_094);
+        // The mark stays when the whole text goes away.
+        assert_eq!(crate::commands::one_line(&plain, 60), "…");
     }
 
     #[test]
