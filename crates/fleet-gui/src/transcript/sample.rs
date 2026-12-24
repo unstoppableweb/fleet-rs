@@ -468,13 +468,14 @@ pub(crate) fn changes(count: usize) -> serde_json::Value {
 pub(crate) fn approval_with(input: serde_json::Value) -> ApprovalRequest {
     use ToolKind::{Edit, Execute};
     let command = input["command"].as_str().unwrap_or("Run the build");
+    let edit = ["Write", "apply_patch"][usize::from(input["changes"].is_array())];
     let files = input["changes"].is_array() || input["file_path"].is_string();
     ApprovalRequest {
         id: RequestId::new(),
         turn: TurnId::new(),
         item: None,
         subject: ApprovalSubject::Tool {
-            name: if files { "Edit" } else { "Bash" }.into(),
+            name: if files { edit } else { "Bash" }.into(),
             tool_kind: if files { Edit } else { Execute },
             title: command.into(),
             input,
