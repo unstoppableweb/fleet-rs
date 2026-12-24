@@ -204,6 +204,7 @@ pub(crate) enum Lost {
 pub(crate) enum ConnectError {
     Launch { program: String, message: String },
     Protocol(String),
+    Refused(String),
     Timeout(&'static str),
     Closed,
 }
@@ -216,6 +217,7 @@ impl From<&ConnectError> for HarnessError {
                 message: message.clone(),
             },
             ConnectError::Protocol(msg) => Self::Protocol(msg.clone()),
+            ConnectError::Refused(msg) => Self::AgentRefused(msg.clone()),
             ConnectError::Timeout(what) => Self::Timeout(what),
             ConnectError::Closed => Self::Closed,
         }
@@ -1248,6 +1250,12 @@ pub(crate) fn routed_rpc_error(method: &str, code: i32) -> String {
     format!("{method} failed (code {code})")
 }
 
+/// Whether a request failed because the connection ended.
+pub(crate) fn connection_closed(error: &agent_client_protocol::Error) -> bool {
+    agent_client_protocol::is_connection_terminated(error)
+        || agent_client_protocol::is_incoming_transport_closed(error)
+}
+
 /// Sends `initialize` (protocol v1, no fs, no terminal) and records what the
 /// agent advertises.
 async fn initialize(
@@ -1268,8 +1276,12 @@ async fn initialize(
     let response = match tokio::time::timeout(timeout, cx.send_request(request).block_task()).await
     {
         Err(_) => return Err(ConnectError::Timeout("initialize")),
+        Ok(Err(error)) if connection_closed(&error) => {
+            let message = "ACP connection closed before the agent answered";
+            return Err(ConnectError::Protocol(message.into()));
+        }
         Ok(Err(error)) if routed => {
-            return Err(ConnectError::Protocol(routed_rpc_error(
+            return Err(ConnectError::Refused(routed_rpc_error(
                 "initialize",
                 error.code.into(),
             )));
@@ -1278,7 +1290,7 @@ async fn initialize(
             if let Some(publications) = &conn.publications {
                 publications.redact(&mut error.message);
             }
-            return Err(ConnectError::Protocol(format!(
+            return Err(ConnectError::Refused(format!(
                 "initialize failed: {}",
                 error.message
             )));
