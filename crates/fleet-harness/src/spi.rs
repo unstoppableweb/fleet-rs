@@ -435,6 +435,9 @@ pub enum HarnessError {
     /// History could not be loaded before opening. Only Fleet-authored, public text.
     #[error("{0}")]
     HistoryUnavailable(String),
+    /// The agent refused a request of an open, or its reply was unreadable.
+    #[error("protocol error: {0}")]
+    AgentRefused(String),
     /// The adapter refused the input before submitting it to the harness.
     #[error(transparent)]
     NotDispatched(Box<Self>),

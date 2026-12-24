@@ -423,8 +423,18 @@ async fn eof_fails_pending_requests() {
 
 #[tokio::test]
 async fn methods_missing_from_the_manifest_are_unsupported_and_never_sent() {
-    let script = Script::default().without_method("interrupt");
+    let script = Script::default()
+        .without_method("interrupt")
+        .without_method("dismiss_plan");
     let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let request = fleet_core::RequestId::new();
+    let result = client.dismiss_plan(SessionId::new(), request).await;
+    assert!(matches!(
+        result,
+        Err(ClientError::Unsupported {
+            method: "dismiss_plan"
+        })
+    ));
     let error = client.interrupt(SessionId::new()).await.unwrap_err();
     assert!(
         matches!(
@@ -1741,8 +1751,11 @@ async fn project_source_is_gated_even_when_an_old_daemon_serves_update_project()
     let mut script = Script::default();
     script.manifest.features.retain(|feature| {
         feature != fleet_protocol::handshake::feature::UPDATE_PROJECT_ALLOW_UNRELATED_HISTORY
+            && feature != fleet_protocol::handshake::feature::REMOVE_PROJECT_FORCE
     });
     let (old, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let error = old.remove_project(project, true).await.unwrap_err();
+    assert!(error.to_string().contains("remove_project.force"));
     let error = old
         .set_project_source_with_options(project, url.into(), None, true)
         .await

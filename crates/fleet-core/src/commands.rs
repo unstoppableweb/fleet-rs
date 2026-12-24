@@ -203,7 +203,7 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
             .char_indices()
             .nth(max.saturating_sub(1))
             .map_or(out.len(), |(i, _)| i);
-        out.truncate(keep);
+        out.truncate(crate::session_credential::cut_end(&out, keep));
         out.push('…');
     }
     out

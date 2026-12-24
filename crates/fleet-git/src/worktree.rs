@@ -531,14 +531,23 @@ pub async fn trash_path_with_deletion(
     move_path(path, trash_dir, deleted, None).await
 }
 
-async fn last_removal_check(runner: &GitRunner, path: &Path) -> Result<(), GitError> {
+async fn last_removal_check(runner: &GitRunner, path: &Path, admin: &Path) -> Result<(), GitError> {
+    let modules = crate::status::has_submodules(runner, path, admin).await;
     let (status, names) = crate::status::status_for_removal(runner, path)
         .await
-        .map_err(|_| GitError::RemovalRefused("could not read git status".into()))?;
+        .map_err(|e| match e {
+            GitError::RemovalRefused(_) => e,
+            _ => GitError::RemovalRefused("could not read git status".into()),
+        })?;
     if status.is_dirty() {
         return Err(GitError::RemovalRefused(format!(
             "uncommitted changes: {names:?}"
         )));
+    }
+    if modules {
+        return Err(GitError::RemovalRefused(
+            "it has or may have local submodule data".into(),
+        ));
     }
     Ok(())
 }
@@ -560,7 +569,10 @@ async fn move_path(
         .map_err(|e| GitError::io(format!("create {}", trash_dir.display()), e))?;
     let dest = trash_dir.join(unique_trash_name(path));
     let pin = if let Some((runner, pin)) = check {
-        last_removal_check(runner, path).await?;
+        let admin = pin
+            .worktree_admin()
+            .ok_or_else(|| GitError::RemovalRefused("missing registration".into()))?;
+        last_removal_check(runner, path, admin).await?;
         Some(pin)
     } else {
         None
@@ -1018,6 +1030,15 @@ pub async fn admin_for_path(mirror: &Path, path: &Path) -> io::Result<Option<Com
 /// Every `(admin name, checkout path)` registered in the mirror, read
 /// straight from `<mirror>/worktrees/*/gitdir` without spawning git.
 pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, PathBuf)>> {
+    read_admin_dirs(mirror, false).await
+}
+
+/// [`list_admin_dirs`]; `strict` fails on a registration that names no
+/// checkout. Git and the other callers leave it out.
+pub(crate) async fn read_admin_dirs(
+    mirror: &Path,
+    strict: bool,
+) -> io::Result<Vec<(CompactString, PathBuf)>> {
     let mut dir = match tokio::fs::read_dir(mirror.join("worktrees")).await {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1028,6 +1049,9 @@ pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, Pa
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(path) = path_for_admin(mirror, &name).await? {
             out.push((CompactString::from(name), path));
+        } else if strict && entry.file_type().await?.is_dir() {
+            let why = format!("registration {name} has no readable gitdir");
+            return Err(io::Error::other(why));
         }
     }
     out.sort_unstable();

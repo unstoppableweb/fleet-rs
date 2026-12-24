@@ -49,6 +49,8 @@ pub struct ServiceError {
     pub actual_state: Option<fleet_protocol::SessionStateKind>,
     /// Unavailable option or capability on an unsupported error.
     pub unsupported_feature: Option<String>,
+    /// What only a project's mirror has, when that refused its removal.
+    pub local_work: Vec<fleet_core::model::LocalWork>,
     /// Nothing was handed to a session or harness before this error, so a
     /// retry cannot deliver twice (a scheduled send cut off by shutdown this
     /// way stays pending). Never on the wire.
@@ -58,6 +60,8 @@ pub struct ServiceError {
     /// opposed to the setup before it (sign-in, endpoint, admission): only
     /// then did a resume of an earlier conversation fail. Never on the wire.
     pub harness_open: bool,
+    /// A fixed text. The second reference keeps this type small.
+    pub(crate) resume_reply: Option<&'static &'static str>,
     pub(crate) acp_admission_deferred: bool,
     pub(crate) stale_settings: bool,
 }
@@ -80,9 +84,11 @@ impl ServiceError {
             holder: None,
             actual_state: None,
             unsupported_feature: None,
+            local_work: Vec::new(),
             not_sent: false,
             unsent_cause: None,
             harness_open: false,
+            resume_reply: None,
             acp_admission_deferred: false,
             stale_settings: false,
         }
@@ -163,15 +169,23 @@ impl ServiceError {
     }
 }
 
+/// The reply to a resume or a message when the agent lost the conversation.
+pub(crate) const SESSION_GONE: &str = "The agent does not list this conversation, so Fleet did not open it. Start a new session to go on.";
+/// The reply to a resume when it is not known who wrote the error.
+pub(crate) const OPEN_UNKNOWN: &str =
+    "Fleet could not open this session; the cause is unknown. Resume again or start a new one.";
+
 impl From<ServiceError> for ProtoError {
     fn from(e: ServiceError) -> Self {
+        let gone = e.resume_reply.filter(|reply| **reply == SESSION_GONE);
         ProtoError {
             code: e.code,
-            message: e.message,
+            message: gone.map_or(e.message, |text| (*text).to_owned()),
             retry_after_ms: e.retry_after_ms,
             holder: e.holder,
             actual_state: e.actual_state,
             unsupported_feature: e.unsupported_feature,
+            local_work: e.local_work,
         }
     }
 }
