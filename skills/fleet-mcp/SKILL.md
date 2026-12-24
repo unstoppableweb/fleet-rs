@@ -590,6 +590,7 @@ Destructive (confirm with the user first):
   Fleet checks Git status again before the move and reports up to five changed paths.
   Without `force`, commits of a detached `HEAD` that are on no branch, tag, stash or known remote
   branch refuse removal, recycling and reuse. Run the `git branch` command in the message first.
+  A file or folder that Git cannot read and a changed `skip-worktree` or `assume-unchanged` file refuse, too.
   An open merge, rebase, `am`, cherry-pick, revert or bisect refuses them, too. The message names the
   command that ends it. End only your own operation, never one of somebody else.
   Local submodule data requires `force: true`, even after deinitialization.
