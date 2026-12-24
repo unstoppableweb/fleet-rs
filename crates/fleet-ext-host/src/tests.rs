@@ -211,13 +211,67 @@ fn counts_repeated_core_instantiations_before_compilation() {
     check_expansion(&format!("{group}{fifteen}"), extra);
 }
 
+fn compile_with(fields: &str) -> Value {
+    let source = SOURCE.replacen("(component", &format!("(component {fields}"), 1);
+    exchange(&upload(&wat::parse_str(source).unwrap()))[2].clone()
+}
+
 fn check_expansion(at_limit: &str, extra: &str) {
-    let compile = |suffix: &str| {
-        let source = SOURCE.replacen("(component", &format!("(component {at_limit}{suffix}"), 1);
-        exchange(&upload(&wat::parse_str(source).unwrap()))[2].clone()
-    };
-    assert_eq!(compile(""), json!({"ok":true}));
-    assert_eq!(compile(extra), json!({"error":"capacity"}));
+    assert_eq!(compile_with(at_limit), json!({"ok":true}));
+    let over = format!("{at_limit}{extra}");
+    assert_eq!(compile_with(&over), json!({"error":"capacity"}));
+}
+
+#[test]
+fn definition_depth_does_not_count_as_instances() {
+    let deep = format!("{}{}", "(component ".repeat(17), ")".repeat(17));
+    assert_eq!(compile_with(&deep), json!({"ok":true}));
+}
+
+#[test]
+fn charges_a_definition_only_when_instantiated() {
+    let many = "(instance (instantiate $leaf))".repeat(17);
+    let unused = format!("(component $unused (component $leaf) {many})");
+    check_expansion(&unused, "(instance (instantiate $unused))");
+}
+
+#[test]
+fn refuses_indirect_component_values_even_when_local() {
+    for fields in [
+        r#"(component $leaf)
+           (component $wrap (import "leaf" (component $arg)) (instance (instantiate $arg)))
+           (instance (instantiate $wrap (with "leaf" (component $leaf))))"#,
+        r#"(component $leaf) (instance $local (export "leaf" (component $leaf)))
+           (alias export $local "leaf" (component $alias)) (instance (instantiate $alias))"#,
+    ] {
+        assert_eq!(compile_with(fields), json!({"error":"import"}));
+    }
+}
+
+#[test]
+fn store_counts_generated_adapters_at_open() {
+    let shim = r#"(component $shim
+        (core module $provider (func (export "notify")))
+        (core instance $impl (instantiate $provider))
+        (func (export "notify") (canon lift (core func $impl "notify"))))
+      (instance $shim-instance (instantiate $shim))
+      (alias export $shim-instance "notify" (func $lifted))
+      (core func $notify (canon lower (func $lifted))) (core module $empty)"#;
+    for (count, expected) in [
+        (13, json!({"ok":true})),
+        (14, json!({"error":"instantiate"})),
+    ] {
+        let padding = "(core instance (instantiate $empty))".repeat(count);
+        let source = SOURCE.replace(
+            "(core func $notify (canon lower (func $invalidate)))",
+            &format!("{shim}{padding}"),
+        );
+        let mut requests = upload(&wat::parse_str(source).unwrap());
+        requests.push(open(1, 1));
+        let replies = exchange(&requests);
+        assert_eq!(replies[2], json!({"ok":true}));
+        assert_eq!(replies[3], expected);
+    }
 }
 
 fn check_tables(at_limit: &str, over_limit: &str) {
