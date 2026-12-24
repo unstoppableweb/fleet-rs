@@ -19,6 +19,7 @@ use fleet_protocol::response::{BackgroundJob, JobStatus};
 use fleet_protocol::{ErrorCode, EventBody};
 use futures::FutureExt as _;
 use parking_lot::Mutex;
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -238,6 +239,7 @@ struct Claim {
 }
 
 struct Seat {
+    reason: Option<&'static str>,
     jobs: HashMap<Key, Claim>,
     epoch: u64,
     worktree: Option<WorktreeId>,
@@ -279,7 +281,14 @@ impl Pool {
     }
 
     pub(super) fn revoke(&self, id: SessionId) {
-        if let Some(seat) = self.owners.lock().get(&id) {
+        self.cancel_for(id, "revoked");
+    }
+
+    pub(super) fn cancel_for(&self, id: SessionId, reason: &'static str) {
+        if let Some(seat) = self.owners.lock().get_mut(&id)
+            && !seat.stop.is_cancelled()
+        {
+            seat.reason = Some(reason);
             seat.stop.cancel();
         }
     }
@@ -539,6 +548,7 @@ impl SessionManager {
                     let (tx, rx) = mpsc::channel(OPEN_LIMIT);
                     tokio::spawn(registry.serve(Arc::clone(self), rx));
                     Seat {
+                        reason: None,
                         jobs: HashMap::new(),
                         epoch,
                         worktree: lease.worktree_id(),
@@ -738,6 +748,7 @@ impl Registry {
         seat.epoch = seat.epoch.wrapping_add(1);
         self.owner.1 = seat.epoch;
         self.stop = stop.clone();
+        seat.reason = None;
         seat.stop = stop;
         seat.tx = tx;
         Some(rx)
@@ -850,10 +861,17 @@ impl Registry {
             let delay: Option<oneshot::Receiver<()>> = None;
             let delayed = delay.is_some();
             let (ready, observed) = oneshot::channel();
+            let (done, outcome) = oneshot::channel();
             let (permit, sent) = if let Some(record) = record.clone() {
-                record.write().await?;
+                let (prepared, receipt) = oneshot::channel();
                 let (send, start) = oneshot::channel::<fleet_proc::Started>();
                 tokio::spawn(async move {
+                    let result = record.write().await;
+                    let refused = result.is_err();
+                    let _ = prepared.send(result);
+                    if refused {
+                        return;
+                    }
                     let Ok(start) = start.await else {
                         record.end();
                         drop(permit);
@@ -862,6 +880,11 @@ impl Registry {
                     };
                     record.started(start.pid);
                     let _ = ready.send(());
+                    let pid = start.pid;
+                    let start_time = fleet_proc::process_start_time(pid);
+                    let identity = json!({"state": "unknown", "pid": pid, "start": start_time});
+                    let pending = record.clone();
+                    tokio::spawn(async move { pending.persist(identity).await });
                     if let Some(delay) = delay {
                         let _ = delay.await;
                     }
@@ -869,11 +892,17 @@ impl Registry {
                         let _ = record.proof.set(exit.into());
                         record.end();
                         drop(permit);
+                        let fallback = outcome.await.unwrap_or("error");
+                        let cause = record.cause.get().map_or(fallback, |pair| pair.0);
+                        let exit = JobStatus::from(Status::Exit(exit.into()));
+                        let end = json!({"state": "finished", "cause": cause, "exit": exit});
+                        record.persist(end).await;
                     } else {
                         tracing::warn!(job = %record.key.id, "background job exit proof unavailable");
                         permit.forget();
                     }
                 });
+                receipt.await.map_err(|_| failed())??;
                 (None, Some(send))
             } else {
                 (Some(permit), None)
@@ -931,7 +960,9 @@ impl Registry {
                 record,
                 delayed,
             };
-            collect(child, pipe, deadline, job, pool, agent).await
+            let result = collect(child, pipe, deadline, job, pool, agent).await;
+            let _ = done.send("exit");
+            result
         });
         self.active.push(Slot {
             key: key.clone(),
@@ -1106,7 +1137,7 @@ fn clip(text: &mut String) -> bool {
 
 struct Record {
     proof: OnceLock<ExitKind>,
-    cause: OnceLock<Status>,
+    cause: OnceLock<(&'static str, Option<Status>)>,
     key: Key,
     store: fleet_store::Store,
     pool: Pool,
@@ -1116,24 +1147,43 @@ struct Record {
 impl Record {
     fn confirmed(&self) -> Option<Status> {
         let exit = *self.proof.get()?;
-        Some(self.cause.get().copied().unwrap_or(Status::Exit(exit)))
+        let cause = self.cause.get().and_then(|pair| pair.1);
+        Some(cause.unwrap_or(Status::Exit(exit)))
     }
 
     fn name(&self) -> String {
         format!("agent-job:{}:{}", self.key.owner.0, self.key.id)
     }
 
+    fn apply(&self, data: serde_json::Value) -> fleet_store::WriteCmd {
+        fleet_store::WriteCmd::AgentJob(self.key.owner.0, self.key.id.clone(), data)
+    }
+
     async fn write(&self) -> ServiceResult<()> {
-        self.store
-            .write(fleet_store::WriteCmd::PutKv {
-                key: self.name(),
-                value: fleet_core::Timestamp::now()
-                    .as_millis()
-                    .to_le_bytes()
-                    .into(),
-            })
-            .await?;
+        let worktree = self.update(|seat| seat.worktree).ok_or_else(stopped)?;
+        let intent = json!({
+            "version": 1, "state": "intent", "worktree": worktree,
+            "since": fleet_core::Timestamp::now(), "epoch": self.key.owner.1
+        });
+        self.store.write(self.apply(intent)).await?;
         Ok(())
+    }
+
+    async fn persist(&self, data: serde_json::Value) {
+        let command = self.apply(data);
+        let retry = async {
+            while let Err(error) = self.store.write(command.clone()).await {
+                tracing::warn!(%error, job = %self.key.id, "could not save background job state");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = timeout(Duration::from_secs(5), retry) => if result.is_err() {
+                tracing::warn!(job = %self.key.id, "background job write timed out");
+            },
+            () = self.pool.shutdown.cancelled() => (),
+        }
     }
 
     async fn discard(&self) {
@@ -1212,7 +1262,7 @@ impl RunningJob {
         shutdown_for(child, cause, self.record.as_deref()).await
     }
 
-    async fn finish(self, child: Child, result: &ServiceResult<Status>) {
+    fn finish(self, child: Child, result: &ServiceResult<Status>) {
         let Self { permit, record, .. } = self;
         if matches!(result, Ok(Status::ReapUnconfirmed)) {
             tracing::warn!("background job reap unconfirmed; retaining both capacity slots");
@@ -1226,13 +1276,10 @@ impl RunningJob {
                     record.end();
                 }
             });
-        } else if let Some(record) = record {
-            if permit.is_some() {
-                record.end();
-            }
-            if matches!(result, Ok(Status::Stopped)) {
-                record.discard().await;
-            }
+        } else if let Some(record) = record
+            && permit.is_some()
+        {
+            record.end();
         }
     }
 }
@@ -1242,6 +1289,15 @@ async fn shutdown_for(
     cause: ServiceResult<Status>,
     record: Option<&Record>,
 ) -> ServiceResult<Status> {
+    let reason = record.map(|record| match &cause {
+        Ok(Status::Stopped) => "stopped",
+        Ok(_) => "timed_out",
+        Err(_) => match record.update(|seat| seat.reason).flatten() {
+            Some(reason) => reason,
+            None if record.pool.shutdown.is_cancelled() => "shutdown",
+            None => "closed",
+        },
+    });
     let result = child.shutdown(ShutdownLadder::default()).await;
     let prior_exit = match &result {
         Ok(outcome) if outcome.stage == ShutdownStage::AlreadyExited => {
@@ -1252,8 +1308,8 @@ async fn shutdown_for(
         }
         _ => false,
     };
-    if !prior_exit && let (Some(record), Ok(status)) = (record, &cause) {
-        let _ = record.cause.set(*status);
+    if !prior_exit && let Some((record, reason)) = record.zip(reason) {
+        let _ = record.cause.set((reason, cause.as_ref().ok().copied()));
     }
     if result.is_err() {
         let Ok(Ok(exit)) = timeout(Duration::from_millis(250), child.wait()).await else {
@@ -1299,7 +1355,7 @@ async fn collect(
         .record
         .clone()
         .filter(|_| status == Ok(Status::ReapUnconfirmed));
-    job.finish(child, &status).await;
+    job.finish(child, &status);
     let status = status?;
     Ok(Output {
         expires: Instant::now() + RETENTION,

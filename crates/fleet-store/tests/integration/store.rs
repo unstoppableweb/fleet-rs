@@ -45,19 +45,18 @@ async fn session_deletion_needs_proof_for_each_unfinished_job() {
             kept.push(id);
         }
     }
-    let rows = store
-        .read(|conn| kv::entries_with_prefix(conn, "agent-job:"))
+    store
+        .read(move |conn| {
+            let rows = kv::entries_with_prefix(conn, "agent-job:")?;
+            assert_eq!(rows.len(), 2);
+            for id in kept {
+                assert!(rows.iter().any(|(key, _)| key.contains(&id.to_string())));
+                assert!(sessions::get(conn, id)?.is_some());
+            }
+            Ok(())
+        })
         .await
         .unwrap();
-    assert_eq!(rows.len(), 2);
-    for id in kept {
-        assert!(rows.iter().any(|(key, _)| key.contains(&id.to_string())));
-        let session = store
-            .read(move |conn| sessions::get(conn, id))
-            .await
-            .unwrap();
-        assert!(session.is_some());
-    }
 }
 
 #[tokio::test]

@@ -3124,6 +3124,7 @@ impl Actor {
             // A downgrade withdraws automatic authority before anything else.
             self.automatic_withdrawn = true;
             self.live.jobs_revoked.store(true, Ordering::Release);
+            self.env.jobs.revoke(self.id);
             self.env.jobs.stop(self.id).await;
         }
         let deferred_mode = match patch.permission_mode {
@@ -11875,6 +11876,9 @@ impl Actor {
         self.drop_background();
         if terminal != SessionState::Parked || requested.is_none() {
             self.live.jobs_revoked.store(true, Ordering::Release);
+            if requested.is_none() {
+                self.env.jobs.cancel_for(self.id, "harness_ended");
+            }
             self.env.jobs.stop(self.id).await;
         }
         if terminal == SessionState::Parked

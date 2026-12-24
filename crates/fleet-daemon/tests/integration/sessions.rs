@@ -16932,7 +16932,20 @@ mod leases {
                         .unwrap()
                         .status;
                     if status != JobStatus::Running {
-                        break status;
+                        let rows = records().await.unwrap();
+                        let (_, data) = rows.iter().find(|(key, _)| key.ends_with(&id)).unwrap();
+                        let value: serde_json::Value = serde_json::from_slice(data).unwrap();
+                        if value["state"] == "finished" {
+                            assert!(value["worktree"].is_string());
+                            assert!(!value.to_string().contains("untrusted-output"));
+                            if status == JobStatus::Stopped {
+                                assert_eq!(value["cause"], "stopped");
+                            } else {
+                                assert_eq!(value["exit"], serde_json::json!({"exited": 0}));
+                                assert_eq!(value["cause"], "exit");
+                            }
+                            break status;
+                        }
                     }
                     assert!(started.elapsed() < WAIT);
                 }
@@ -16960,32 +16973,8 @@ mod leases {
                     .status,
                 JobStatus::Exited(0)
             );
-            let rows = tokio::time::timeout(WAIT, async {
-                loop {
-                    let rows = records().await.unwrap();
-                    assert_eq!(rows.len(), 3);
-                    if rows.iter().all(|(_, data)| {
-                        serde_json::from_slice::<serde_json::Value>(data).unwrap()["state"]
-                            == "finished"
-                    }) {
-                        break rows;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            for (name, data) in &rows {
-                let value: serde_json::Value = serde_json::from_slice(data).unwrap();
-                assert!(value["worktree"].is_string());
-                assert!(!value.to_string().contains("untrusted-output"));
-                if name.ends_with(&quick.id) {
-                    assert_eq!(value["exit"], serde_json::json!({"exited": 0}));
-                    assert_eq!(value["cause"], "exit");
-                } else {
-                    assert_eq!(value["cause"], "stopped");
-                }
-            }
+            let rows = records().await.unwrap();
+            assert_eq!(rows.len(), 3);
             sessions.park(owner).await.unwrap();
             assert_eq!(records().await.unwrap(), rows);
             assert!(call(blocked()).await.is_err());

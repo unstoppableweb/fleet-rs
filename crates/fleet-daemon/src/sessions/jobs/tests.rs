@@ -481,13 +481,11 @@ async fn exit_observation_outlives_the_worker() {
         drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
         assert_eq!(rig.pool.slots.available_permits(), 64);
         assert!(rig.pool.blocking_job(rig.owner.0).is_none());
-        let name = format!("agent-job:{}:{}", rig.owner.0, key.id);
+        let rows = || store.read(|conn| fleet_store::kv::entries_with_prefix(conn, "agent-job:"));
         let result = timeout(Duration::from_secs(5), async {
             loop {
-                let row = name.clone();
-                let read = move |conn: &fleet_store::Connection| fleet_store::kv::get(conn, &row);
-                let data = store.read(read).await.unwrap().unwrap();
-                let value: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                let data = rows().await.unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&data[0].1).unwrap();
                 if value["state"] == "finished" {
                     break value;
                 }
@@ -498,6 +496,13 @@ async fn exit_observation_outlives_the_worker() {
         .unwrap();
         assert_eq!(result["cause"], if lost { "error" } else { "stopped" });
         delete().await.unwrap();
+        let retry = |state: &str| {
+            let data = json!({"state": state});
+            let command = fleet_store::WriteCmd::AgentJob(rig.owner.0, key.id.clone(), data);
+            store.write(command)
+        };
+        assert_eq!(retry("finished").await.unwrap().rows, 0);
+        assert!(retry("intent").await.is_err());
         assert!(!recorded(&store).await);
         if !lost {
             assert_eq!(
@@ -523,6 +528,7 @@ async fn recorded_pool(rig: &Rig) -> fleet_store::Store {
     rig.pool.owners.lock().insert(
         rig.owner.0,
         Seat {
+            reason: None,
             epoch: rig.owner.1,
             worktree: None,
             stop: rig.revoked.clone(),
@@ -583,7 +589,7 @@ async fn completed_child_keeps_its_result_and_record() {
     job.owner_stop.cancel();
     let result = shutdown_for(&child, Ok(Status::Stopped), job.record.as_deref()).await;
     assert!(matches!(result, Ok(Status::Exit(ExitKind::Code(7)))));
-    job.finish(child, &result).await;
+    job.finish(child, &result);
     assert!(recorded(&store).await);
     assert!(rig.pool.blocking_job(rig.owner.0).is_none());
     rig.drained();
@@ -614,7 +620,7 @@ async fn first_shutdown_cause_decides_the_record() {
         assert!(child.try_status().is_some());
         rig.revoked.cancel();
         rig.pool.close();
-        job.finish(child, &result).await;
+        job.finish(child, &result);
         assert_eq!(result, expected);
         assert!(recorded(&store).await);
         assert!(rig.pool.blocking_job(rig.owner.0).is_none());
@@ -851,6 +857,7 @@ async fn queued_wake_rechecks_owner_epoch_and_revocation() {
     let (tx, _rx) = mpsc::channel(1);
     let stop = rig.revoked.clone();
     let seat = Seat {
+        reason: None,
         jobs: HashMap::new(),
         epoch,
         worktree: None,

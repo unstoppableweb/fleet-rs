@@ -1360,6 +1360,10 @@ impl Kernel {
         })
         .await
         .map_err(|error| ServiceError::internal(format!("store open task failed: {error}")))??;
+        let warnings = store.read(|conn| fleet_store::kv::job_warnings(conn, "agent-job:*"));
+        for message in warnings.await? {
+            tracing::warn!("{message}");
+        }
         let delivery = recover_broker_delivery(&store, restart_children_gone).await?;
         let started_at = Timestamp::now();
         let epoch = Epoch(u64::try_from(started_at.as_millis()).unwrap_or(0));
