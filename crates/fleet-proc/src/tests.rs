@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::sync::oneshot;
 
 use crate::{
     EnvPolicy, ExitKind, OrphanRegistry, Priority, ProcError, ReaperKind, ShutdownLadder,
@@ -172,6 +173,100 @@ async fn ladder_escalates_to_sigkill_when_term_is_ignored() {
     assert_eq!(out.kind(), ExitKind::Signal(9));
     assert!(start.elapsed() < Duration::from_secs(4));
     assert_eq!(sup.live_count(), 0);
+}
+
+#[tokio::test]
+async fn guarded_start_distinguishes_pipe_setup_from_refusal() {
+    let supervisor = Supervisor::new();
+    let spec = sh("exit 7").stdin(StdioMode::Null);
+    let spawn = |permit: bool, notify| {
+        supervisor.spawn_guarded_with_env_removals(&spec, None, Some(notify), |start| {
+            if !permit {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            start();
+            Ok(())
+        })
+    };
+    crate::reaper::FAIL_PIPE.set(true);
+    let (notify, refused) = oneshot::channel();
+    assert!(matches!(spawn(false, notify), Err(ProcError::Spawn { .. })));
+    assert!(refused.await.is_err());
+    let (notify, started) = oneshot::channel();
+    let error = spawn(true, notify).unwrap_err();
+    assert!(!crate::reaper::FAIL_PIPE.get());
+    assert!(matches!(error, ProcError::Registration(_)));
+    let proof = started.await.unwrap().reaped;
+    let exit = tokio::time::timeout(Duration::from_secs(5), proof)
+        .await
+        .unwrap()
+        .unwrap();
+    let kind = ExitKind::from(exit);
+    assert!(matches!(kind, ExitKind::Code(7) | ExitKind::Signal(9)));
+}
+
+thread_local! {
+    pub(crate) static UNKNOWN_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[tokio::test]
+async fn shutdown_keeps_its_cause_when_the_gate_has_no_exit_evidence() {
+    let supervisor = with_reaper(ReaperKind::Tokio);
+    let mut stages = Vec::new();
+    for closed in [false, true] {
+        let mut child = supervisor.spawn(sh("read -r line")).unwrap();
+        let input = child.take_stdin().unwrap();
+        if closed {
+            child.shared.gate.close();
+        } else {
+            UNKNOWN_ONCE.set(true);
+        }
+        let ladder = quick_ladder().grace_term(Duration::from_secs(5));
+        let (outcome, ()) = tokio::join!(biased; child.shutdown(ladder), async { drop(input) });
+        assert!(!UNKNOWN_ONCE.get());
+        stages.push(outcome.unwrap().stage);
+    }
+    assert_eq!(stages, [ShutdownStage::Terminated; 2]);
+}
+
+#[tokio::test]
+async fn shutdown_after_leader_exit_preserves_the_status() {
+    let supervisor = with_reaper(ReaperKind::Tokio);
+    let spec = sh("exit 7").stdin(StdioMode::Null);
+    let (notify, mut started) = oneshot::channel();
+    let child = supervisor
+        .spawn_guarded_with_env_removals(&spec, None, Some(notify), |start| {
+            start();
+            Ok(())
+        })
+        .unwrap();
+    let notice = started.try_recv().unwrap();
+    assert_eq!(notice.pid, child.pid());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sys::child_state(child.pid()) == sys::ChildState::Running {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(sys::child_state(child.pid()), sys::ChildState::Exited);
+    assert!(child.try_status().is_none());
+    let (resume, pause) = oneshot::channel();
+    crate::reaper::DRAIN.set(Some(pause));
+    let during_drain = async {
+        let exit = tokio::time::timeout(Duration::from_secs(5), notice.reaped)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit.code(), Some(7));
+        assert!(child.try_status().is_none());
+        tokio::spawn(async move { resume.send(()).unwrap() });
+        child.shutdown(quick_ladder()).await.unwrap()
+    };
+    let (first, closed) = tokio::join!(biased; child.shutdown(quick_ladder()), during_drain);
+    let first = first.unwrap();
+    assert_eq!(first.kind(), ExitKind::Code(7));
+    assert_eq!(first.stage, ShutdownStage::AlreadyExited);
+    assert_eq!(closed, first);
+    assert_eq!(child.shutdown(quick_ladder()).await.unwrap(), first);
 }
 
 #[tokio::test]
