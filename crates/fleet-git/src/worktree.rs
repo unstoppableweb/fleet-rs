@@ -1013,6 +1013,15 @@ pub async fn admin_for_path(mirror: &Path, path: &Path) -> io::Result<Option<Com
 /// Every `(admin name, checkout path)` registered in the mirror, read
 /// straight from `<mirror>/worktrees/*/gitdir` without spawning git.
 pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, PathBuf)>> {
+    read_admin_dirs(mirror, false).await
+}
+
+/// [`list_admin_dirs`]; `strict` fails on a registration that names no
+/// checkout. Git and the other callers leave it out.
+pub(crate) async fn read_admin_dirs(
+    mirror: &Path,
+    strict: bool,
+) -> io::Result<Vec<(CompactString, PathBuf)>> {
     let mut dir = match tokio::fs::read_dir(mirror.join("worktrees")).await {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1023,6 +1032,9 @@ pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, Pa
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(path) = path_for_admin(mirror, &name).await? {
             out.push((CompactString::from(name), path));
+        } else if strict && entry.file_type().await?.is_dir() {
+            let why = format!("registration {name} has no readable gitdir");
+            return Err(io::Error::other(why));
         }
     }
     out.sort_unstable();

@@ -5972,8 +5972,12 @@ Implementation notes:
   `fleet_git::mirror::local_work` and answers `Conflict` with
   `ProtoError::local_work` when a local ref, a worktree `HEAD` or an index in the
   mirror has work that no `refs/remotes/*` branch has, or `Conflict` when that
-  cannot be read. Only the person's `force` skips the check; clients send it only
-  to a daemon with the manifest feature `remove_project.force`.
+  cannot be read: a Git error or time-out, a ready project whose mirror is not
+  there, or a registration without a readable `gitdir`. The removal holds the
+  project's prepare lock, then its update lock, from before the check until the
+  mirror is moved: no fetch runs in between. After 10 seconds without them it
+  answers `Conflict`. Only the person's `force` skips the check and the update
+  lock; clients send it only to a daemon with the feature `remove_project.force`.
 
 ## 7. Harness layer (`fleet-harness` + adapters)
 

@@ -84,7 +84,8 @@ async fn refuse_unnamed_commits(git: &GitRunner, path: &Path) -> Result<(), GitE
         "--glob=refs/stash*",
         "--",
     ];
-    let call = worktree_call(path, Priority::Interactive, args);
+    // Git before 2.34 skips a broken ref without this.
+    let call = worktree_call(path, Priority::Interactive, args).env("GIT_REF_PARANOIA", "1");
     let found = git.run(call).await.map_err(|e| {
         GitError::RemovalRefused(format!("could not check for commits on no branch: {e}"))
     })?;

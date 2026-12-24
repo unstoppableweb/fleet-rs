@@ -871,6 +871,54 @@ async fn project_removal_takes_pushed_work_but_not_an_unreadable_mirror() -> Tes
     Ok(())
 }
 
+/// A fetch can prune the branch that made the check pass.
+#[tokio::test]
+async fn project_removal_keeps_a_fetch_out_from_the_check_to_the_move() -> TestResult {
+    let env = Env::new().await?;
+    let id = env.add_project(&env.source("repo", 2)?).await?.id;
+    let svc = &env.kernel.projects;
+    let (order, waits) = svc.hold_order().await;
+    let kernel = Arc::clone(&env.kernel);
+    let removal = tokio::spawn(async move { kernel.projects.remove(id).await });
+    eventually("the mirror is checked", || async { waits() }).await?;
+    assert!(!svc.fetch_can_start(id));
+    drop(order);
+    removal.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_removal_refuses_a_ready_project_whose_mirror_is_not_there() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let offline = project.mirror_path.with_extension("offline");
+    std::fs::rename(&project.mirror_path, &offline)?;
+    let refused = env.kernel.projects.remove(project.id).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert!(refused.message.contains("could not check"), "{refused:?}");
+    assert!(refused.message.contains("--force"), "{refused:?}");
+    std::fs::rename(&offline, &project.mirror_path)?;
+    env.kernel.projects.remove(project.id).await?;
+    Ok(())
+}
+
+/// Git does not list such a registration, and its `HEAD` can have commits.
+#[tokio::test]
+async fn project_removal_refuses_a_registration_without_a_gitdir() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    git(&wt.path, &["checkout", "-q", "--detach"])?;
+    git(&wt.path, &["commit", "-q", "--allow-empty", "-m", "mine"])?;
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    std::fs::rename(&wt.path, wt.path.with_extension("offline"))?;
+    env.kernel.worktrees.remove(wt.id, false).await?;
+    std::fs::remove_file(admin.join("gitdir"))?;
+    let refused = env.kernel.projects.remove(project.id).await.unwrap_err();
+    assert!(refused.message.contains("readable gitdir"), "{refused:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn periodic_fetch_picks_up_new_upstream_commits() -> TestResult {
     let env = Env::with_config(DaemonConfig {

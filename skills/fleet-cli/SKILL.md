@@ -949,7 +949,8 @@ fleet project rm app                              # refused while only Fleet has
   Its uncommitted diff still measures changes against its own `HEAD`.
 - `project rm` deletes the project's mirror. It refuses when the mirror has work that no known
   remote branch has: commits of a branch, a tag, the stash or a detached worktree `HEAD`, and
-  files staged in an offline worktree. It also refuses when it cannot read the mirror. The text
+  files staged in an offline worktree. It also refuses when it cannot read the mirror or all of its
+  worktree registrations, or when a fetch or source change runs for more than 10 seconds. The text
   names the 10 newest; `--json` prints an error object on stderr (exit 1, `code` `conflict`) with
   all in `local_work`: `kind`, `name`, `commits` (only the newest stash). Fleet does not fetch, so
   squash-merged branches count too. Only a person can use `--force` to remove it anyway; for an
