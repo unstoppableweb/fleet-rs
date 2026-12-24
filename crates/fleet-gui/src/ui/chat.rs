@@ -407,6 +407,8 @@ pub struct ApprovalCard {
     detail: Option<SharedString>,
     pub(crate) warning: Option<AnyElement>,
     pub(crate) input: Option<AnyElement>,
+    /// The buttons keep their places but do nothing until the card is measured.
+    pub(crate) measuring: bool,
     preview: Option<AnyElement>,
     field: Option<AnyElement>,
     choices: SmallVec<[(ApprovalChoice, ClickHandler); 4]>,
@@ -421,6 +423,7 @@ impl ApprovalCard {
             detail: None,
             warning: None,
             input: None,
+            measuring: false,
             preview: None,
             field: None,
             choices: SmallVec::new(),
@@ -464,15 +467,20 @@ impl RenderOnce for ApprovalCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = *cx.global::<Theme>();
         let hw = hairline(window);
-        let buttons = self
-            .choices
+        // A long label takes rows of its own: last, so that the short ones share a row.
+        let mut choices: Vec<_> = self.choices.into_iter().enumerate().collect();
+        choices.sort_by_key(|(_, (choice, _))| choice.label.len() > 40);
+        let buttons = choices
             .into_iter()
-            .enumerate()
+            // The number in the id stays the place in which the choice was added.
             .map(|(ix, (choice, on_click))| {
-                Button::new((choice.id, ix), choice.label)
+                let mut button = Button::new((choice.id, ix), choice.label)
                     .variant(choice.variant)
                     .size(ButtonSize::Compact)
-                    .on_click(on_click)
+                    .disabled(self.measuring)
+                    .on_click(on_click);
+                button.wraps = true;
+                button
             });
         let title = div().medium().truncate().text_color(t.fg_primary);
         div()

@@ -1543,6 +1543,184 @@ fn turn_started_frame() -> Value {
 }
 
 #[test]
+fn recheck_session_grants_on_codex_upgrade() {
+    let pin: Value = serde_json::from_str(crate::protocol::methods::PINNED_METHODS_JSON).unwrap();
+    assert_eq!(pin["codex_cli_version"], "0.164.0");
+}
+
+fn card(method: &str, mut params: Value, item: &Value, label: Option<&str>) -> Value {
+    let mut replay = Replay::new(true, &[]);
+    replay.feed_recorded(&turn_started_frame());
+    if !item.is_null() {
+        replay.feed(&json!({"method":"item/started", "params":{
+            "threadId":"t", "turnId":"u", "item":item, "startedAtMs":1}}));
+    }
+    params["threadId"] = json!("t");
+    replay.feed(&json!({"id":1, "method":method, "params":params}));
+    let (_, _, title, input) = requested_subject(&replay);
+    if let Some(text) = input["messageFromAgent"].as_str() {
+        let said = [text, "MCP tool call"][usize::from(text.trim().is_empty())];
+        assert!(!title.is_empty() && said.starts_with(title.trim_end_matches('…')));
+    }
+    let Some(EventKind::ApprovalRequested { request }) = replay.events.last() else {
+        panic!("missing approval");
+    };
+    assert!(serde_json::to_vec(request).unwrap().len() <= 256 * 1024);
+    let options = replay.shared.take_all_pending().remove(0).1.options;
+    assert_eq!(options, request.options);
+    if input["! Not shown"].is_string() || input["! Not shown"]["commandBytes"].is_number() {
+        assert_eq!(options.len(), 1);
+    } else {
+        assert_eq!(options[0].effect, DecisionEffect::AllowOnce);
+    }
+    assert_eq!(options.last().unwrap().effect, DecisionEffect::DenyOnce);
+    let found = options.iter().find(|opt| opt.id == "allow_session");
+    let want = label.map(|text| (text, DecisionEffect::AllowAlways));
+    assert_eq!(found.map(|opt| (opt.label.as_str(), opt.effect)), want);
+    assert_eq!(input["forThisSession"].is_string(), label.is_some());
+    input
+}
+
+#[test]
+fn session_choices_name_the_command_network_or_permission_grant() {
+    let method = "item/commandExecution/requestApproval";
+    let check = |params, label| card(method, params, &Value::Null, label);
+    let mut command = json!({"command":"ls", "cwd":"/work", "environmentId":"remote"});
+    let label = Some("For this session: allow this command in /work");
+    assert_eq!(check(command.clone(), label)["environmentId"], "remote");
+    command["additionalPermissions"] = json!({"network":{"enabled":true}});
+    let wider = "For this session: allow this command in /work with network access";
+    check(command, Some(wider));
+    let mut net = json!({"command":"ls","cwd":"/w","networkApprovalContext":{}});
+    check(net.clone(), None);
+    net["networkApprovalContext"]["host"] = json!("a.test");
+    check(net, Some("For this session: allow a.test for any command"));
+    check(json!({"command":"ls","cwd":"/w","kind":"writeStdin"}), None);
+    let plain = check(json!({"command":"ls","cwd":"x".repeat(121)}), None);
+    assert!(plain.get("environmentId").is_none() && plain.get("additionalPermissions").is_none());
+    check(json!({"command":"ls","cwd":"a\nb"}), None);
+    check(json!({"command":"ls","cwd":"a\u{202e}b"}), None);
+    let cut = check(json!({"command":"\n".repeat(300_000),"cwd":"/work"}), None);
+    assert_eq!(cut["! Not shown"]["commandBytes"], 300_000);
+    assert_eq!(cut["cwd"], "/work");
+    let note = check(json!({"command":"ls","reason":"x".repeat(300_000)}), None);
+    assert!(note["! Not shown"].get("commandBytes").is_none());
+    let rights = json!({"fileSystem":{"write":["x".repeat(300_000)]}});
+    let params = json!({"command":"ls","cwd":"/work","additionalPermissions":rights});
+    let denied = check(params, None);
+    assert!(denied["! Not shown"].as_str().unwrap().contains("Deny"));
+    let params = json!({"cwd":"/work", "permissions":{"network":{"enabled":true}}});
+    let label = Some("For this session: allow these permissions");
+    let method = "item/permissions/requestApproval";
+    let input = card(method, params, &Value::Null, label);
+    assert_eq!(input["permissions"]["network"]["enabled"], true);
+    assert_eq!(input["cwd"], "/work");
+}
+
+#[test]
+fn mcp_approval_prefers_item_then_metadata_then_marks_missing_arguments() {
+    let call = |item, mut meta: Value| {
+        meta["codex_approval_kind"] = json!("mcp_tool_call");
+        let params = json!({"serverName":"demo", "message":"Read?", "_meta":meta});
+        card("mcpServer/elicitation/request", params, item, None)
+    };
+    let item = json!({"type":"mcpToolCall", "id":"mc", "server":"demo", "tool":"read",
+        "arguments":{"path":"file"}, "status":"inProgress"});
+    let mut meta = json!({"codex_mcp_tool_call_id":"mc", "tool_params":{"path":"file"}});
+    assert!(!call(&item, meta.clone()).to_string().contains("InRequest"));
+    (meta["tool_params"]["path"], meta["tool_name"]) = (json!("other"), json!("write"));
+    let both = call(&item, meta.clone());
+    assert_eq!(both["arguments"]["path"], "file");
+    assert_eq!(both["argumentsInRequest"]["path"], "other");
+    assert!(both["tool"] == "read" && both["toolInRequest"] == "write");
+    assert_eq!(call(&Value::Null, meta)["arguments"]["path"], "other");
+    let display = json!({"codex_mcp_tool_call_id":"mc", "tool_params_display":["arg"]});
+    assert_eq!(call(&item, display.clone())["argumentsInRequest"][0], "arg");
+    assert_eq!(call(&Value::Null, display)["arguments"], json!(["arg"]));
+    let missing = call(&Value::Null, json!({}));
+    assert_eq!(missing["arguments"], "Codex did not send the arguments");
+    assert_eq!(missing["messageFromAgent"], "Read?");
+    let message = "m".repeat(150 * 1024);
+    let params = json!({"message":message,"_meta":{"codex_approval_kind":"mcp_tool_call"}});
+    let input = card("mcpServer/elicitation/request", params, &Value::Null, None);
+    assert_eq!(input["messageFromAgent"], message);
+    let blank = json!({"message":" \n","_meta":{"codex_approval_kind":"mcp_tool_call"}});
+    card("mcpServer/elicitation/request", blank, &Value::Null, None);
+    let args = json!({"text":"🦀\"".repeat(50000)});
+    let input = call(&Value::Null, json!({"tool_params":args}));
+    let hidden = args.to_string().len() - input["arguments"].as_str().unwrap().len();
+    assert_eq!(input["! Not shown"]["bytesNotShown"], hidden);
+    assert_eq!(input["! Not shown"]["textsCut"][0], "arguments");
+}
+
+#[test]
+fn legacy_approvals_missing_changes_and_shortened_diffs() {
+    let params = json!({"conversationId":"t", "command":["ls"], "fileChanges":{
+        "a":{"type":"add", "content":"new"}, "b":{"type":"update", "unified_diff":"+b"}}});
+    card("execCommandApproval", params.clone(), &Value::Null, None);
+    let input = card("applyPatchApproval", params, &Value::Null, None);
+    let expected = json!([{"path":"a","kind":"add","diff":"new"},
+        {"path":"b","kind":"update","diff":"+b"}]);
+    assert_eq!(input["changes"], expected);
+    let method = "item/fileChange/requestApproval";
+    let unknown = card(method, json!({}), &Value::Null, None);
+    assert_eq!(unknown["changes"], "Codex did not send the changes");
+    let mut item = json!({"type":"fileChange", "id":"f", "status":"inProgress", "changes":[{
+        "path":"a", "kind":{"type":"add"}, "diff":"new"}]});
+    let label = Some("For this session: allow any later edit of these files");
+    card(method, json!({"itemId":"f"}), &item, label);
+    card(method, json!({"itemId":"f","grantRoot":"/w"}), &item, None);
+    item["changes"][0]["diff"] = json!("X\n".repeat(10000));
+    let input = card(method, json!({"itemId":"f"}), &item, None);
+    let change = &input["changes"][0];
+    let shown = change["diff"].as_str().unwrap().matches('X').count();
+    assert_eq!(change["linesNotShown"], 10000 - shown);
+    let file = |path| json!({"path":format!("{path:0128}"), "kind":{}, "diff":"X\n".repeat(1024)});
+    item["changes"] = json!((0..2000).map(file).collect::<Vec<_>>());
+    let root = "/root".repeat(10_000);
+    let reason = "Rename the module in all crates";
+    let params = json!({"itemId":"f", "grantRoot":root, "reason":reason});
+    let input = card(method, params, &item, None);
+    assert_eq!(input["reason"], reason);
+    assert_eq!(input["! Not shown"]["textsCut"], json!([]));
+    assert_eq!(input["grantRoot"], root);
+    assert_eq!(input["! Not shown"]["linesNotShown"], 2000 * 1024);
+    let files = input["changes"].as_array().unwrap();
+    assert!(!files.is_empty() && files.len() < 2000);
+    assert_eq!(input["! Not shown"]["filesNotShown"], 2000 - files.len());
+    for (index, file) in files.iter().enumerate() {
+        assert_eq!(file["path"], format!("{index:0128}"));
+    }
+    item["changes"] = json!([file(1)]);
+    let params = json!({"itemId":"f", "reason":root.repeat(10)});
+    let input = card(method, params, &item, None);
+    assert!(input["changes"][0]["path"].is_string());
+}
+
+#[test]
+fn each_text_of_a_request_is_whole_or_named() {
+    let (line, lines) = ("x".repeat(300_000), "y\n".repeat(1000));
+    let command = "For this session: allow this command in /w";
+    let rights = "For this session: allow these permissions";
+    for (kind, sent, label) in [
+        ("commandExecution", "command", Some(command)),
+        ("commandExecution", "reason", None),
+        ("fileChange", "reason", None),
+        ("permissions", "reason", Some(rights)),
+    ] {
+        for text in ["", " \n", &line, &lines] {
+            let whole = text.len() < line.len();
+            let label = label.filter(|_| whole && (sent == "reason" || !text.trim().is_empty()));
+            let params = json!({"cwd":"/w", (sent):text});
+            let method = format!("item/{kind}/requestApproval");
+            let input = card(&method, params, &Value::Null, label);
+            let named = input["! Not shown"]["textsCut"] == json!([sent]);
+            assert!(if whole { input[sent] == text } else { named }, "{kind}");
+        }
+    }
+}
+
+#[test]
 fn network_approval_shows_the_destination_host_and_protocol() {
     // Regression (Gate 2b #11): the prompt for a managed-network approval
     // showed only the command, hiding what was actually being granted.

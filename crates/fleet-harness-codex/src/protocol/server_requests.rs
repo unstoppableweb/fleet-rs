@@ -11,6 +11,8 @@ use super::methods::server_request as m;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandApproval {
+    pub additional_permissions: Option<Value>,
+    pub environment_id: Option<String>,
     /// Thread.
     pub thread_id: String,
     /// Turn.
@@ -87,6 +89,8 @@ pub struct FileChangeApproval {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionsApproval {
+    pub cwd: Option<String>,
+    pub environment_id: Option<String>,
     /// Thread.
     pub thread_id: String,
     /// Turn.
@@ -232,6 +236,9 @@ pub struct LegacyExecApproval {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyPatchApproval {
+    #[serde(default)]
+    pub file_changes: std::collections::BTreeMap<String, Value>,
+    pub grant_root: Option<String>,
     /// Thread (named `conversationId` on the wire).
     pub conversation_id: String,
     /// Call id.

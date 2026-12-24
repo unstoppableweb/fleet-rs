@@ -1195,8 +1195,12 @@ fn first_line(s: &str, max: usize) -> String {
 /// (the end of command output is usually the interesting part) and marking
 /// the cut. Always splits on char boundaries.
 pub(crate) fn preview(s: &str) -> Cow<'_, str> {
+    preview_and_omitted(s).0
+}
+
+fn preview_and_omitted(s: &str) -> (Cow<'_, str>, &str) {
     if s.len() <= OUTPUT_PREVIEW_BYTES {
-        return Cow::Borrowed(s);
+        return (Cow::Borrowed(s), "");
     }
     let omitted_estimate = s.len() - OUTPUT_PREVIEW_BYTES;
     let marker = format!("\n… [{omitted_estimate} bytes truncated] …\n");
@@ -1215,7 +1219,7 @@ pub(crate) fn preview(s: &str) -> Cow<'_, str> {
     out.push_str(&s[..head_end]);
     out.push_str(&marker);
     out.push_str(&s[tail_start..]);
-    Cow::Owned(out)
+    (Cow::Owned(out), &s[head_end..tail_start])
 }
 
 fn file_change_title(changes: &[FileUpdateChange]) -> String {
@@ -1226,12 +1230,116 @@ fn file_change_title(changes: &[FileUpdateChange]) -> String {
     }
 }
 
+pub(crate) fn change_input(path: &str, kind: &Value, diff: &str) -> Value {
+    let (text, omitted) = preview_and_omitted(diff);
+    let mut change = json!({"path":path, "kind":kind["type"], "diff":text});
+    if !omitted.is_empty() {
+        change["linesNotShown"] = json!(omitted.lines().count());
+        change["totalLines"] = json!(diff.lines().count());
+    }
+    if !kind["move_path"].is_null() {
+        change["movePath"] = kind["move_path"].clone();
+    }
+    change
+}
+
 fn file_change_input(changes: &[FileUpdateChange]) -> Value {
     let changes: Vec<Value> = changes
         .iter()
-        .map(|c| json!({ "path": c.path, "kind": c.kind_name(), "diff": preview(&c.diff) }))
+        .map(|change| change_input(&change.path, &change.kind, &change.diff))
         .collect();
     json!({ "changes": changes })
+}
+
+pub(crate) fn fit(input: &mut Value, envelope: usize) -> Option<bool> {
+    let limit = MAX_TEXT_BYTES - 1024;
+    let (mut files, mut lines, mut bytes, mut size) = (0, 0, 0, envelope + 1);
+    let command = input["command"].as_str().map(str::len);
+    let fields = input.as_object_mut()?;
+    let optional = ["environmentId", "additionalPermissions"];
+    fields.retain(|key, value| !value.is_null() || !optional.contains(&key.as_str()));
+    let mut order = [
+        "changes",
+        "arguments",
+        "argumentsInRequest",
+        "reason",
+        "messageFromAgent",
+        "command",
+    ];
+    let (mut parts, mut sizes, mut texts) = (HashMap::new(), Vec::new(), Vec::new());
+    for (key, value) in fields.iter() {
+        size += key.len() + 4;
+        if let Some(changes) = value.as_array().filter(|_| key == "changes") {
+            sizes.extend(changes.iter().map(|file| file.to_string().len()));
+            size += 2 + sizes.iter().sum::<usize>() + sizes.len().saturating_sub(1);
+        } else {
+            let text = value.to_string();
+            size += text.len();
+            if !value.is_null() && order.contains(&key.as_str()) {
+                parts.insert(key.clone(), text);
+            }
+        }
+    }
+    if let Some(Value::Array(changes)) = fields.get_mut("changes") {
+        for (file, cost) in changes.iter_mut().zip(&mut sizes).rev() {
+            if size > limit
+                && let Value::Object(map) = file
+                && let Some(Value::String(text)) = map.remove("diff")
+            {
+                let total = file["totalLines"].as_u64();
+                file["linesNotShown"] = json!(total.unwrap_or_else(|| text.lines().count() as u64));
+                size -= std::mem::replace(cost, file.to_string().len());
+                size += *cost;
+            }
+            lines += file["linesNotShown"].as_u64().unwrap_or(0);
+        }
+    }
+    // Files go before texts, but not for a text that is too long without them.
+    if size.saturating_sub(sizes.iter().sum()) > limit {
+        order[..5].rotate_left(1);
+    }
+    for key in order {
+        if size <= limit {
+            break;
+        }
+        if key == "changes" {
+            if let Some(Value::Array(changes)) = fields.get_mut(key) {
+                while size > limit && !changes.is_empty() {
+                    files += 1;
+                    changes.pop();
+                    size -= sizes[changes.len()] + usize::from(!changes.is_empty());
+                }
+            }
+        } else if let Some(encoded) = parts.get(key) {
+            let value = fields.get_mut(key)?;
+            let raw = value.as_str().filter(|_| key != "arguments");
+            let text = raw.unwrap_or(encoded);
+            let room = limit.saturating_sub(size - encoded.len() + 2);
+            let end = text.floor_char_boundary(room / if raw.is_some() { 6 } else { 2 });
+            bytes += text.len() - end;
+            texts.push(key);
+            *value = json!(&text[..end]);
+            size = size - encoded.len() + value.to_string().len();
+        }
+    }
+    if size > limit {
+        let warning = "The requested rights are too large to show. Only Deny is available.";
+        *input = json!({"! Not shown":warning});
+        return None;
+    }
+    let cut = files + lines > 0 || bytes > 0;
+    if cut {
+        let mut notice = json!({"filesNotShown":files, "linesNotShown":lines,
+            "bytesNotShown":bytes, "textsCut":texts,
+            "see":"Check the agent's files or tool call."});
+        let rest = std::mem::take(fields);
+        if rest.get("command").and_then(Value::as_str).map(str::len) != command {
+            notice["commandBytes"] = json!(command);
+        }
+        fields.insert("! Not shown".into(), notice);
+        fields.extend(rest);
+    }
+    Some(cut)
 }
 
 fn file_change_summary(changes: &[FileUpdateChange]) -> String {
