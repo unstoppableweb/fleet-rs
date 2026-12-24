@@ -695,9 +695,15 @@ impl Registry {
                 },
                 Some(command) = rx.recv() => match command {
                     Command::Start(argv, check, lease, refusal, reply) => {
-                        if refusal.is_none() { hold.get_or_insert(lease); }
+                        if refusal.is_none() { hold.get_or_insert(lease); } else { drop(lease); }
                         match self.start(argv, check) {
-                            Ok(key) => { replies.insert(key.id, reply); }
+                            Ok(key) => {
+                                #[cfg(feature = "test-support")]
+                                if !sessions.env.close_pauses.job_reply.released(session, key.id.clone()).await {
+                                    continue;
+                                }
+                                replies.insert(key.id, reply);
+                            }
                             Err(error) => {
                                 let result = match refusal {
                                     Some(access) if error == full() => self.capacity_error(&access),
