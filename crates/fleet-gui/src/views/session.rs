@@ -4364,6 +4364,9 @@ mod tests {
         assert!(allow && all.contains("Not shown before: content, 1,200 characters: x\\n"));
         let (_, all) = show("write_file", &json!({"Content":long}), false);
         assert!(all.starts_with("title: Run the build\n(Content, 600 lines)"));
+        // The name of a tool alone hides no title: only a patch from Codex does.
+        let (_, all) = show("apply_patch", &json!({"text":"a"}), false);
+        assert!(all.starts_with("title: Run the build\n"), "{all}");
     }
 
     #[test]
