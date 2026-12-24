@@ -15686,6 +15686,7 @@ mod leases {
         enum Race {
             Retention,
             Restart,
+            Fork,
             DelayedReap,
             CloseRead,
             ReplaceRead,
@@ -15697,6 +15698,11 @@ mod leases {
         #[tokio::test]
         async fn settings_restart_keeps_the_job_and_parent_stop_ends_it() {
             Box::pin(exercise(Race::Restart)).await;
+        }
+
+        #[tokio::test]
+        async fn refused_park_preserves_a_captured_fork() {
+            Box::pin(exercise(Race::Fork)).await;
         }
 
         #[tokio::test]
@@ -15904,7 +15910,8 @@ mod leases {
             });
             let cwd = rig.path.join("subdir");
             std::fs::create_dir(&cwd).unwrap();
-            let short = matches!(race, Race::DelayedReap | Race::CloseRead | Race::CloseStart);
+            let delayed = matches!(race, Race::DelayedReap | Race::Fork);
+            let short = delayed || matches!(race, Race::CloseRead | Race::CloseStart);
             let input = if short { "/dev/null" } else { "gate" };
             let start = |dir: &Path| BackgroundCommand::Start {
                 argv: vec!["/bin/cat".into(), input.into()],
@@ -15948,8 +15955,7 @@ mod leases {
             let (request, pause) = if matches!(race, Race::CloseStart) {
                 (start(&cwd), pauses.job_start.as_ref())
             } else {
-                let delay = matches!(race, Race::DelayedReap)
-                    .then(|| kernel.sessions.delay_next_job_reap());
+                let delay = delayed.then(|| kernel.sessions.delay_next_job_reap());
                 let job = run(start(&cwd)).await.unwrap();
                 assert_eq!(job.status, JobStatus::Running);
                 let get = || run(BackgroundCommand::Get(job.id.clone()));
@@ -16034,9 +16040,36 @@ mod leases {
                     assert!(started.elapsed() < WAIT);
                 }
                 if let Some(release) = delay {
+                    use fleet_core::Change::Keep;
                     assert_eq!(get().await.unwrap().status, JobStatus::ReapUnconfirmed);
                     kernel.sessions.park(other).await.unwrap();
                     assert!(kernel.sessions.park(owner).await.is_err());
+                    let sessions = &kernel.sessions;
+                    if matches!(race, Race::Fork) {
+                        let turn = sessions
+                            .send_turn(&person, owner, TurnInput::text("history"))
+                            .await
+                            .unwrap();
+                        wait::turn_ended(kernel, owner, turn).await;
+                        let (captured, resume) = sessions.fork_copy_pause().arm(owner);
+                        let (child, ()) =
+                            tokio::join!(Box::pin(sessions.fork(&person, owner)), async {
+                                tokio::time::timeout(WAIT, captured).await.unwrap().unwrap();
+                                let error = sessions.park(owner).await.unwrap_err();
+                                assert!(error.message.contains(&job.id));
+                                resume.send(()).unwrap();
+                            });
+                        release.send(()).unwrap();
+                        child.unwrap();
+                        kernel.shutdown().await;
+                        return;
+                    }
+                    sessions
+                        .update_settings(owner, Keep, Keep, Some(PermissionMode::Ask), None)
+                        .await
+                        .unwrap();
+                    let error = sessions.park(owner).await.unwrap_err();
+                    assert!(error.message.contains(&job.id));
                     kernel
                         .handle(&hold_person(), RequestBody::ParkSession { id: owner })
                         .await
@@ -16077,7 +16110,9 @@ mod leases {
                         tokio::join!(kernel.sessions.park(owner), check).0.unwrap();
                         return (extra, replacement);
                     }
-                    Race::DelayedReap | Race::Restart | Race::Retention => unreachable!(),
+                    Race::DelayedReap | Race::Fork | Race::Restart | Race::Retention => {
+                        unreachable!()
+                    }
                     Race::LowerStop => credentials.lower_floor(root, PermissionMode::Ask),
                     Race::ReplaceRead => replacement = Some(credentials.issue(owner).1),
                     Race::ShareTree => {
