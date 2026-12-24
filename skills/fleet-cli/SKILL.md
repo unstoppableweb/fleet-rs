@@ -276,7 +276,7 @@ For session callers: This works only in Claude sessions now. Support for Codex a
 The session needs a matching credential and process tree. It still needs full access when the answer starts.
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
-Fleet refuses sessions mapped to Slack threads and all their delegates. This rule does not cover independent sessions they start.
+Fleet refuses reads from Slack-created session trees and forks that carry their root mark.
 Do not supply GitHub credentials.
 
 One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.

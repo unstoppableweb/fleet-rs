@@ -15423,6 +15423,286 @@ mod leases {
         id
     }
 
+    struct ReadClaude(FakeDriver);
+
+    #[async_trait]
+    impl HarnessDriver for ReadClaude {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+
+        fn capabilities(&self, agent: Option<&str>) -> Capabilities {
+            self.0.capabilities(agent)
+        }
+
+        async fn open(
+            &self,
+            spec: SessionSpec,
+            sink: EventSink,
+        ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+            spec.on_process.as_ref().unwrap()(std::process::id());
+            self.0.open(spec, sink).await
+        }
+    }
+
+    fn slack_read_drivers() -> DriverRegistry {
+        slack_drivers().with(Arc::new(ReadClaude(FakeDriver::default())))
+    }
+
+    fn full_access_claude(rig: &WtRig) -> CreateSession {
+        let mut request = rig.create_in_worktree(None);
+        request.harness = HarnessRef::new(HarnessKind::Claude);
+        request.permission_mode = Some(PermissionMode::FullAccess);
+        request
+    }
+
+    async fn github_read_code(kernel: &Kernel, id: SessionId) -> ErrorCode {
+        fleet_daemon::server::github_session_read_fixture(kernel, id)
+            .await
+            .unwrap_err()
+            .code
+    }
+
+    async fn reopen_slack(kernel: &Kernel, drivers: DriverRegistry) -> Arc<Kernel> {
+        kernel.shutdown().await;
+        fleet_daemon::test_support::open(
+            Paths::new(&kernel.deps.paths.home),
+            (*kernel.deps.config).clone(),
+            drivers,
+            Supervisor::new(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn check_slack_delegate_read(restart: bool) {
+        let provider = Provider::new().await;
+        let rig = wt_rig_at(
+            Limits::default(),
+            slack_read_drivers(),
+            provider.origin.clone(),
+        )
+        .await;
+        let kernel = &rig.kernel;
+        let root = slack_thread(kernel, rig.worktree).await;
+        let ctx = RequestCtx::internal();
+        let child = kernel
+            .sessions
+            .create_child(&ctx, root, full_access_claude(&rig))
+            .await
+            .unwrap();
+        assert_eq!(child.root, root);
+        assert_eq!(
+            github_read_code(kernel, child.id).await,
+            ErrorCode::Unauthorized
+        );
+
+        kernel.sessions.stop(root).await.unwrap();
+        let remote = kernel.remote_control();
+        remote.advance_slack_time();
+        let next = remote
+            .deliver_slack("two", "thread", "next", "hi", || true)
+            .await
+            .unwrap();
+        assert_ne!(next["entityId"].as_str().unwrap(), root.to_string());
+        slack_idle(kernel, &next, None).await;
+        assert!(remote.slack_slots_match(1).await);
+        let kernel = if restart {
+            let reopened = reopen_slack(kernel, slack_read_drivers()).await;
+            reopened
+                .sessions
+                .resume(&ctx, child.id, StopScope::Session)
+                .await
+                .unwrap();
+            reopened
+        } else {
+            kernel.clone()
+        };
+        assert_eq!(
+            github_read_code(&kernel, child.id).await,
+            ErrorCode::Unauthorized
+        );
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_delegate_read_uses_the_root_mark() {
+        check_slack_delegate_read(false).await;
+    }
+
+    #[tokio::test]
+    async fn slack_delegate_read_uses_the_root_mark_after_restart() {
+        check_slack_delegate_read(true).await;
+    }
+
+    async fn write_fixture_kv(kernel: &Kernel, key: String, value: Vec<u8>) {
+        kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::PutKv { key, value })
+            .await
+            .unwrap();
+    }
+
+    async fn has_slack_root_mark(kernel: &Kernel, id: SessionId) -> bool {
+        let key = format!("remote.slack-root/{id}");
+        kernel
+            .deps
+            .store
+            .read(move |db| fleet_store::kv::get(db, &key))
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn slack_root_marks_import_at_start() {
+        let (rig, _provider) = slack_rig().await;
+        let scoped = SessionId::new();
+        let unscoped = SessionId::new();
+        for (origin, value) in [
+            ("scoped", serde_json::json!({"account":{"thread":scoped}})),
+            ("unscoped", serde_json::json!({"thread":unscoped})),
+        ] {
+            write_fixture_kv(
+                &rig.kernel,
+                format!("remote.slack/{origin}"),
+                value.to_string().into_bytes(),
+            )
+            .await;
+        }
+        let kernel = reopen_slack(&rig.kernel, slack_drivers()).await;
+        assert!(has_slack_root_mark(&kernel, scoped).await);
+        assert!(has_slack_root_mark(&kernel, unscoped).await);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_root_mark_import_retries_after_repair() {
+        let provider = Provider::new().await;
+        let rig = wt_rig_at(
+            Limits::default(),
+            slack_read_drivers(),
+            provider.origin.clone(),
+        )
+        .await;
+        let key = "remote.slack/fixture".to_owned();
+        write_fixture_kv(&rig.kernel, key.clone(), b"[".to_vec()).await;
+        let kernel = reopen_slack(&rig.kernel, slack_read_drivers()).await;
+        let session = kernel
+            .sessions
+            .create(&RequestCtx::internal(), full_access_claude(&rig))
+            .await
+            .unwrap();
+        assert_eq!(
+            github_read_code(&kernel, session.id).await,
+            ErrorCode::Unauthorized
+        );
+        write_fixture_kv(&kernel, key, b"{}".to_vec()).await;
+        assert_eq!(
+            github_read_code(&kernel, session.id).await,
+            ErrorCode::Unavailable
+        );
+        kernel.shutdown().await;
+    }
+
+    async fn mark_fixture_root(kernel: &Kernel, id: SessionId) {
+        write_fixture_kv(kernel, format!("remote.slack-root/{id}"), Vec::new()).await;
+    }
+
+    async fn fork_source(rig: &WtRig) -> SessionId {
+        let ctx = RequestCtx::internal();
+        let mut request = full_access_claude(rig);
+        request.initial_prompt = Some(TurnInput::text("hello"));
+        let session = rig.kernel.sessions.create(&ctx, request).await.unwrap();
+        let turn = wait_for("Source turn", || async {
+            let row = rig.kernel.sessions.get(session.id).await.unwrap();
+            row.last_turn
+                .filter(|_| row.state == SessionState::Idle)
+                .map(|turn| turn.turn)
+        })
+        .await;
+        wait::turn_ended(&rig.kernel, session.id, turn).await;
+        rig.kernel.sessions.park(session.id).await.unwrap();
+        mark_fixture_root(&rig.kernel, session.id).await;
+        session.id
+    }
+
+    #[tokio::test]
+    async fn slack_root_mark_follows_native_fork() {
+        let origin = DaemonConfig::default().canopy_origin;
+        let rig = wt_rig_at(Limits::default(), slack_read_drivers(), origin).await;
+        let source = fork_source(&rig).await;
+        let fork = rig
+            .kernel
+            .sessions
+            .fork(&RequestCtx::internal(), source)
+            .await
+            .unwrap();
+        assert_eq!(
+            github_read_code(&rig.kernel, fork.id).await,
+            ErrorCode::Unauthorized
+        );
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_root_mark_follows_keyed_fork_replay() {
+        let rig = rig(Limits::default(), FakeConfig::default()).await;
+        let source = rig.create(None, None).await.id;
+        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        db.execute(
+            "INSERT INTO session_dispatch_repair_fences (session_id, turn_id, generation) VALUES (?1, ?2, ?3)",
+            [source.into_uuid().as_bytes(), TurnId::new().into_uuid().as_bytes(), fleet_core::OperationId::new().into_uuid().as_bytes()],
+        ).unwrap();
+        drop(db);
+        let mut ctx = fleet_daemon::test_support::local_repair_ctx();
+        ctx.meta = fleet_protocol::request::RequestMeta::idempotent("fresh-fork");
+        let create = || {
+            rig.kernel
+                .handle(&ctx, RequestBody::ForkFreshHistory { id: source })
+        };
+        let ResponseBody::Session(fork) = create().await.unwrap() else {
+            panic!("expected fork");
+        };
+        mark_fixture_root(&rig.kernel, source).await;
+        let ResponseBody::Session(replayed) = create().await.unwrap() else {
+            panic!("expected replay");
+        };
+        assert_eq!(replayed.id, fork.id);
+        assert!(has_slack_root_mark(&rig.kernel, replayed.id).await);
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_root_mark_write_failure_refuses_fork() {
+        let origin = DaemonConfig::default().canopy_origin;
+        let rig = wt_rig_at(Limits::default(), slack_read_drivers(), origin).await;
+        let source = fork_source(&rig).await;
+        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_root_mark BEFORE INSERT ON kv
+            WHEN NEW.key LIKE 'remote.slack-root/%' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+        drop(db);
+        assert!(
+            rig.kernel
+                .sessions
+                .fork(&RequestCtx::internal(), source)
+                .await
+                .is_err()
+        );
+        let rows = rig
+            .kernel
+            .sessions
+            .list(SessionFilter::default(), PageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.items.len(), 1);
+        rig.kernel.shutdown().await;
+    }
+
     #[tokio::test]
     async fn slack_status_tracks_thread_changes() {
         let (rig, _provider) = slack_rig().await;

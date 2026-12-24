@@ -104,7 +104,7 @@ pub(crate) struct ChildLaunch {
 
 pub(super) enum ChoiceSource {
     Requested,
-    Stored,
+    Stored(SessionId),
 }
 
 #[derive(Default)]
@@ -212,7 +212,7 @@ impl Env {
         ctx: &RequestCtx,
         req: (CreateSession, ChoiceSource),
     ) -> ServiceResult<Session> {
-        Box::pin(self.create_session_inner(ctx, req, None, None, "create_session"))
+        Box::pin(self.create_session_inner(ctx, req, None, ctx.create_id, "create_session"))
             .await
             .map(|receipt| receipt.session)
     }
@@ -475,6 +475,7 @@ impl Env {
                 match op.state {
                     OperationState::Succeeded => {
                         let sid = recorded_session(&op).ok_or_else(indeterminate_create)?;
+                        self.mark_fork_root(&source, sid).await?;
                         let initial_turn = match op.data.get("initial_turn") {
                             Some(value) => serde_json::from_value(value.clone())
                                 .map_err(|_| indeterminate_create())?,
@@ -619,7 +620,7 @@ impl Env {
     pub(super) async fn create_fork(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        req: (CreateSession, ChoiceSource),
         driver: Arc<dyn HarnessDriver>,
         (source, source_native_id): (SessionId, Option<String>),
         guard: Option<SendGuard>,
@@ -631,7 +632,7 @@ impl Env {
         let mut task = tokio::spawn(async move {
             env.create_inner(
                 &ctx,
-                (req, ChoiceSource::Stored),
+                req,
                 driver,
                 SessionId::new(),
                 None,
@@ -659,6 +660,15 @@ impl Env {
         .map_err(|error| ServiceError::internal(format!("fork task failed: {error}")))?
     }
 
+    async fn mark_fork_root(&self, choice: &ChoiceSource, id: SessionId) -> ServiceResult<()> {
+        let remote = self.deps.canopy.remote_control();
+        match *choice {
+            ChoiceSource::Stored(root) if remote.is_slack_session(root).await? => {
+                Ok(remote.mark_slack_root(id).await?)
+            }
+            _ => Ok(()),
+        }
+    }
     async fn create_inner(
         self: &Arc<Self>,
         ctx: &RequestCtx,
@@ -668,6 +678,7 @@ impl Env {
         lineage: Option<&Lineage>,
         options: CreateOptions<'_>,
     ) -> ServiceResult<CreatedSession> {
+        self.mark_fork_root(&choice_source, id).await?;
         let CreateOptions {
             fork: fork_request,
             guard,

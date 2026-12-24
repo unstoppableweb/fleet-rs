@@ -1198,7 +1198,7 @@ impl Env {
                 disabled_skills: selection.disabled_skills,
             };
             Ok::<_, ServiceError>((
-                req,
+                (req, super::create::ChoiceSource::Stored(source.root)),
                 driver,
                 guard,
                 checkout_hold,
@@ -1213,7 +1213,6 @@ impl Env {
                     ServiceError::unavailable("fork preflight did not finish in time")
                 })??;
         let created = if fresh {
-            let req = (req, super::create::ChoiceSource::Stored);
             self.create_session(ctx, req).await?
         } else {
             self.create_fork(ctx, req, driver, (id, native_id), guard, admission_deadline)

@@ -310,6 +310,7 @@ pub struct RemoteService {
     catalogs: CatalogEvents,
     canopy: OnceLock<Weak<CanopyService>>,
     commit: tokio::sync::Mutex<()>,
+    slack_imported: tokio::sync::Mutex<bool>,
     tasks: TaskTracker,
     inner: Mutex<Inner>,
     run: watch::Sender<Option<RemoteRun>>,
@@ -348,7 +349,8 @@ impl RemoteService {
                 .filter(|stored| !stored.staged)
                 .map(|stored| stored.pin)
                 .collect();
-        let threads = match load(&store, format!("remote.slack/{}", origin.key())).await? {
+        let slack_key = format!("remote.slack/{}", origin.key());
+        let threads = match load(&store, slack_key).await.unwrap_or_default() {
             Some(SlackIndex::Accounts(map)) => map,
             _ => HashMap::new(),
         };
@@ -367,6 +369,7 @@ impl RemoteService {
             catalogs,
             canopy: OnceLock::new(),
             commit: tokio::sync::Mutex::new(()),
+            slack_imported: tokio::sync::Mutex::new(false),
             tasks: TaskTracker::new(),
             run: watch::channel(None).0,
             name: watch::channel(settings.name.clone()).0,
@@ -396,6 +399,7 @@ impl RemoteService {
                 stopped: false,
             }),
         });
+        let _ = service.import_slack_roots().await;
         if service.inner.lock().settings.enabled {
             service.load_identity().await;
         }
@@ -434,19 +438,43 @@ impl RemoteService {
         self.inner.lock().messaging.clone()
     }
 
-    pub(crate) fn is_slack_session(&self, id: SessionId) -> bool {
-        let inner = self.inner.lock();
-        let mut threads = inner.slack.threads.values();
-        threads.any(|map| map.values().any(|&session| session == id))
+    async fn import_slack_roots(&self) -> fleet_store::Result<()> {
+        let mut imported = self.slack_imported.lock().await;
+        if !*imported {
+            let maps = self
+                .store
+                .read(|db| fleet_store::kv::entries_with_prefix(db, "remote.slack/"))
+                .await?;
+            for (_, bytes) in maps {
+                let ids: Vec<_> = match serde_json::from_slice(&bytes)? {
+                    SlackIndex::Accounts(map) => {
+                        map.into_values().flat_map(HashMap::into_values).collect()
+                    }
+                    SlackIndex::Unscoped { _chats: chats } => chats.into_values().collect(),
+                };
+                for id in ids {
+                    self.mark_slack_root(id).await?;
+                }
+            }
+            *imported = true;
+        }
+        Ok(())
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) fn map_slack_session(&self, id: SessionId) {
-        self.inner
-            .lock()
-            .slack
-            .threads
-            .insert("fixture".into(), HashMap::from([("thread".into(), id)]));
+    pub(crate) async fn mark_slack_root(&self, id: SessionId) -> fleet_store::Result<()> {
+        let key = format!("remote.slack-root/{id}");
+        let write = WriteCmd::PutKv { key, value: vec![] };
+        self.store.write(write).await.map(|_| ())
+    }
+
+    pub(crate) async fn is_slack_session(&self, id: SessionId) -> ServiceResult<bool> {
+        self.import_slack_roots().await?;
+        let key = format!("remote.slack-root/{id}");
+        let row = self
+            .store
+            .read(move |db| fleet_store::kv::get(db, &key))
+            .await?;
+        Ok(row.is_some())
     }
 
     pub fn messaging_active_for_run(&self, run: u64, channel: MessagingChannel) -> bool {
@@ -727,6 +755,7 @@ impl RemoteService {
         use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
         use fleet_core::model::{PermissionMode::Ask, SessionState::Parked};
         use fleet_protocol::error::ErrorCode::NotFound;
+        self.import_slack_roots().await.map_err(|_| REFUSED)?;
         let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(REFUSED)?;
         sessions.wait_for_worktrees().await.map_err(|_| REFUSED)?;
         let commit = self.commit.lock().await;
@@ -831,6 +860,9 @@ impl RemoteService {
                 plugins: None,
                 disabled_skills: Vec::new(),
             };
+            let id = SessionId::new();
+            self.mark_slack_root(id).await.map_err(|_| REFUSED)?;
+            ctx.create_id = Some(id);
             let id = match sessions.create(&ctx, request).await {
                 Ok(row) => row.id,
                 Err(error) if error.code == NotFound => return Err(MISSING),

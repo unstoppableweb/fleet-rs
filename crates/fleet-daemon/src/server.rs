@@ -54,6 +54,9 @@
 
 #[cfg(any(unix, windows))]
 mod conn;
+#[cfg(all(unix, feature = "test-support"))]
+#[doc(hidden)]
+pub use conn::github_session_read_fixture;
 #[cfg(all(test, unix))]
 pub(crate) use conn::queued_run_tool_response_for_test;
 #[cfg(any(unix, windows))]
