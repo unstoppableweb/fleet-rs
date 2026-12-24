@@ -25,7 +25,7 @@ use fleet_core::event::{
     ContentBlock, Delta, EventKind, Item, ItemBody, Notice, PlanEntry, PlanStatus, Role, Severity,
     ToolCall, ToolKind, ToolStatus, TurnOutcome, Usage, UsageScope,
 };
-use fleet_core::session_credential::cut_end;
+use fleet_core::session_credential::{cut_end, push_capped};
 use serde_json::Value;
 
 use crate::wire::{
@@ -457,10 +457,8 @@ impl Normalizer {
                     ("text_delta", SlotKind::Text) => delta.text.as_deref(),
                     ("thinking_delta", SlotKind::Thinking) => {
                         let t = delta.thinking.as_deref();
-                        if let Some(t) = t
-                            && slot.streamed.len() < MAX_REASONING_BYTES
-                        {
-                            slot.streamed.push_str(t);
+                        if let Some(t) = t {
+                            push_capped(&mut slot.streamed, t, MAX_REASONING_BYTES);
                         }
                         t
                     }
@@ -518,12 +516,7 @@ impl Normalizer {
                     // The final block often carries an empty string (display
                     // "updates"); keep what was streamed.
                     let (item, text) = match slot {
-                        Some((item, mut streamed)) if text.is_empty() => {
-                            // At the limit, later deltas were dropped.
-                            let max = streamed.len().max(MAX_REASONING_BYTES);
-                            streamed.truncate(cut_end(&streamed, max));
-                            (item, streamed)
-                        }
+                        Some((item, streamed)) if text.is_empty() => (item, streamed),
                         Some((item, _)) => (item, text),
                         None if text.is_empty() => continue,
                         None => (ItemId::new(), text),

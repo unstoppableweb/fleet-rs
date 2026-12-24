@@ -255,6 +255,27 @@ pub fn cut_start(text: &str, from: usize) -> usize {
     start + next.unwrap_or(run)
 }
 
+/// The last `max` bytes of an output without the white space around them, and
+/// whether the start is missing: cut away here, or `lost` before.
+#[must_use]
+pub fn cut_tail(text: &str, max: usize, lost: bool) -> (&str, bool) {
+    let text = text.trim_end();
+    let from = text.len().saturating_sub(max).max(usize::from(lost));
+    (text[cut_start(text, from)..].trim_start(), from > 0)
+}
+
+/// Adds `piece` to `text`, or drops it if `text` has `max` bytes. Then white
+/// space replaces a possible start of a credential: the length must stay.
+pub fn push_capped(text: &mut String, piece: &str, max: usize) {
+    let len = text.len();
+    if len < max {
+        text.push_str(piece);
+    } else if !piece.is_empty() {
+        text.truncate(cut_end(text, len));
+        text.extend(std::iter::repeat_n(' ', len - text.len()));
+    }
+}
+
 fn secrets(text: &str, mut visit: impl FnMut()) -> impl Iterator<Item = std::ops::Range<usize>> {
     text.match_indices(PREFIX).filter_map(move |(start, _)| {
         visit();
@@ -645,6 +666,17 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_tail_and_a_stream_are_cut_only_where_text_is_missing() {
+        let part = "ab".repeat(20) + &" ".repeat(200);
+        assert_eq!(cut_tail(&part, 100, true), ("", true));
+        let mut text = "x".repeat(100) + " ses_";
+        push_capped(&mut text, "", 100);
+        assert!(text.ends_with("x ses_"));
+        push_capped(&mut text, "more", 100);
+        assert_eq!(text, "x".repeat(100) + &" ".repeat(5));
     }
 
     #[test]

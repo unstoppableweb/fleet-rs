@@ -33,9 +33,7 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Agent, Channel, Client};
 use fleet_core::model::PermissionMode;
-use fleet_core::session_credential::{
-    SESSION_CREDENTIAL_ENV, SESSION_ID_ENV, SessionCredential, cut_start,
-};
+use fleet_core::session_credential::{SESSION_CREDENTIAL_ENV, SESSION_ID_ENV, SessionCredential};
 use fleet_harness::HarnessError;
 use fleet_harness::agent_build::OLD_SLOT_PREFIX;
 use fleet_harness::endpoint::{GatewayEnvBinding, Secret};
@@ -1229,22 +1227,18 @@ fn crash_message(
         let _ = write!(msg, "; transport error: {}", error.message);
     }
     let mut tail = child.stderr_tail();
+    let lost = child.stderr_dropped_bytes() > 0;
     if let Some(publications) = &conn.publications {
         publications.redact(&mut msg);
         publications.redact(&mut tail);
     }
-    let tail = tail_of(&tail, STDERR_IN_MESSAGE).trim_end();
-    if !tail.is_empty() {
+    let (tail, cut) = fleet_core::session_credential::cut_tail(&tail, STDERR_IN_MESSAGE, lost);
+    if cut || !tail.is_empty() {
         msg.push_str("; stderr: ");
-        msg.push_str(tail);
+        msg.push_str(if tail.is_empty() { "…" } else { tail });
     }
     // The exit text and the stderr tail reach failure events.
     fleet_core::private_paths::hide(&msg)
-}
-
-/// The last `max` bytes of `s`, on a char boundary.
-fn tail_of(s: &str, max: usize) -> &str {
-    &s[cut_start(s, s.len().saturating_sub(max))..]
 }
 
 /// Longest `_meta` vendor key fleet keeps from an agent's `initialize`.

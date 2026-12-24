@@ -300,7 +300,7 @@ impl Normalizer {
                     Some(Entry {
                         kind: EntryKind::Reasoning(streamed),
                         ..
-                    }) if parts.iter().all(String::is_empty) => joined(streamed),
+                    }) if parts.iter().all(String::is_empty) => streamed.join("\n\n"),
                     _ => parts.join("\n\n"),
                 };
                 let body = ItemBody::Reasoning { text };
@@ -886,14 +886,13 @@ impl Normalizer {
                     self.upsert_tool(turn, &codex_id, call, out);
                 }
                 EntryKind::Message(text) if !text.is_empty() => {
-                    let text = capped(text).to_owned();
                     out.push(EventKind::ItemUpserted {
                         item: Item {
                             id: entry.id,
                             turn,
                             body: ItemBody::Message {
                                 role: Role::Assistant,
-                                content: vec![ContentBlock::Text { text }],
+                                content: vec![ContentBlock::Text { text: text.clone() }],
                             },
                             native_id: Some(codex_id.clone()),
                             parent: None,
@@ -909,7 +908,7 @@ impl Normalizer {
                             id: entry.id,
                             turn,
                             body: ItemBody::Reasoning {
-                                text: joined(parts),
+                                text: parts.join("\n\n"),
                             },
                             native_id: Some(codex_id.clone()),
                             parent: None,
@@ -1069,20 +1068,7 @@ fn notice(severity: Severity, code: &str, message: &str) -> EventKind {
 }
 
 fn push_capped(acc: &mut String, text: &str) {
-    if acc.len() < MAX_TEXT_BYTES {
-        acc.push_str(text);
-    }
-}
-
-/// A streamed text as an item shows it: at the limit, [`push_capped`] dropped
-/// what followed.
-fn capped(acc: &str) -> &str {
-    &acc[..cut_end(acc, acc.len().max(MAX_TEXT_BYTES))]
-}
-
-fn joined(parts: &[String]) -> String {
-    let shown: Vec<_> = parts.iter().map(|part| capped(part)).collect();
-    shown.join("\n\n")
+    fleet_core::session_credential::push_capped(acc, text, MAX_TEXT_BYTES);
 }
 
 fn map_status(status: ItemStatus) -> ToolStatus {
