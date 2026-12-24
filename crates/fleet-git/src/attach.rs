@@ -458,7 +458,7 @@ pub fn resolve_link(checkout: &Path) -> CheckoutLink {
 /// The path named by the first line of the `.git` file at `path`
 /// (`gitdir: <path>`), or `None` when it is not a small regular file with
 /// such a line.
-fn read_gitdir(path: &Path) -> Option<String> {
+pub(crate) fn read_gitdir(path: &Path) -> Option<String> {
     let bytes = read_small_file(path)?;
     // Git reads the first line only.
     let line = bytes.split(|b| *b == b'\n').next()?;

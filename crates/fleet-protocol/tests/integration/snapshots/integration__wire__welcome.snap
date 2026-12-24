@@ -195,6 +195,7 @@ expression: "serde_json::to_string_pretty(&welcome).unwrap()"
         "endpoint.api_extensions",
         "endpoint.details",
         "extensions.consent",
+        "extensions.copies",
         "item.focused_response",
         "mcp_servers.catalog",
         "mcp_servers.oauth",

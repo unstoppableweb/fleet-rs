@@ -542,7 +542,8 @@ daemon restart without a persisted counter or deleted-child records.
     Every record change publishes `SessionUpserted`; indexed interrupted
     listings visit only recorded rows and filter by `cause`
     (`interrupted_cause`). A person's resume, message, Stop or tab close
-    clears it, including lifecycle no-ops. Dismiss checks reach and permission
+    clears it, including lifecycle no-ops. A message that is refused during the
+    worktree load keeps it. Dismiss checks reach and permission
     inside the row edit that clears each record. It cancels the session's
     usage-limit retry only after the clear succeeds. A failed interrupted
     resume keeps the record with `resume_error` only if its timestamp still
@@ -4998,8 +4999,9 @@ updates instead:
   `GIT_CONFIG_GLOBAL=/dev/null` on Unix and `GIT_CONFIG_GLOBAL=nul` on Windows.
   On Windows, `attach.rs`, `worktree.rs`, and `watch.rs` keep canonical
   verbatim (`\\?\`) paths for ownership checks, protected-root comparisons,
-  and filesystem watching so repository and worktree roots past `MAX_PATH`
-  work end to end, stripping `\\?\` only for Git CLI options such as
+  and filesystem watching, while `git_path_arg` strips `\\?\` and enforces a
+  200-character limit on plain paths for `worktree add`, `clone`, and mirror
+  seeding, and strips `\\?\` without that cap for Git CLI options such as
   `--git-dir` and `GIT_CEILING_DIRECTORIES`. Every spawn is counted (metric).
   Quick calls default to 60 s; checkout, clone, fetch, and local mirror seeding
   use a one-hour budget (`RunnerConfig::long_timeout`): their cost grows with
@@ -5236,17 +5238,16 @@ updates instead:
   registration, rollback checks for a deliberate lock. If git never started,
   rollback keeps the path and every registration, on every platform.
   Failed/timed-out/cancelled checkouts remove their partial directory only if
-  Git linked it to a registration in the mirror and that registration points
-  back (it can have the initialization lock). Git refuses a registered path
+  it and a registration in the mirror name each other with absolute links, and
+  the registration has Git's own lock and no index. Git refuses a registered path
   and makes this link before it fills the directory, so the link proves that
   this call made it. Without the proof the directory stays, and the error says
   `rollback incomplete; check <path>`. Rollback clears only the registration
-  (never one with a relative link, and recovery neither)
-  of the removed or missing directory, and
+  of the removed directory, or of a missing one with the same proof, and
   compare-deletes only the branch this call created at its recorded OID,
   provided no checkout or symbolic ref uses it. Existing branches
   survive failed reattachment. If rollback cannot verify or clear the
-  registration, it logs a warning and preserves the original add error.
+  registration, it logs a warning and adds the path to the add error.
   A keyed create retry first settles the recorded worktree. It returns the
   ready worktree or reports a conflict with the recorded failure or pending
   operation. It can reserve again after deletion. For a `Failed` row, a new
@@ -5256,9 +5257,15 @@ updates instead:
   returns the original error. It does not inspect or clean the reserved path.
   A retry of a missing checkout path or its branch recovers stale registrations
   (including Git's temporary `initializing` lock) and reattaches the branch.
-  Interrupted create cleanup and missing checkout recovery clear only a
-  uniquely matched registration. They recheck its identity, backlink, lock
+  A start deletes no registration. Missing checkout recovery clears only a
+  uniquely matched registration. It rechecks its identity, backlink, lock
   and checkout absence under the mirror lock before deleting it.
+  It clears one with an absolute link if the add never ended (Git's own lock and
+  no index), or if all of these are true: no lock; the parent directory can be
+  read and is on the disk of the project's worktrees; the index equals `HEAD`; a
+  branch or a remote reaches `HEAD`; no open Git operation, submodule data or own
+  refs. An unknown file is logged. Otherwise the create is refused with the path
+  and the reason. Only a direct person gets the Git command; others are told to ask.
   Recovery is triggered by a git collision, so fresh adds do not scan all
   worktrees. Existing directories and deliberately locked missing worktrees
   are refused with an explanation. Retrying with an existing branch requires
@@ -5338,7 +5345,9 @@ updates instead:
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
   sessions all count); `remove` marks the worktree *draining* (no new leases)
-  atomically with checking the lease count. Without force it checks fresh
+  atomically with checking the lease count. While the start loads the index,
+  a lease or forced drain of a worktree that is not loaded gets a retryable
+  `unavailable`; a delegate follow-up waits. Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
   When `HEAD` is detached, one more Git call asks for commits that no branch,
@@ -5457,11 +5466,13 @@ updates instead:
   7. The reset: on Windows, acquire the mirror lock first, re-prove ownership,
      run a locked pre-reset holder sweep, run the reset steps under the held
      lock, and run a locked post-reset holder sweep before dropping the lock
-     and marking the row `Ready`. Quit any in-progress
+     and marking the row `Ready`. Without force, `check_reset` looks at files and
+     commits again first and refuses new work. Then quit any in-progress
      operation, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
-     (per-worktree state `switch` keeps), `switch --discard-changes`,
-     `clean -ffdx -e /target/ [-e /<keep>…]`, then `status --ignored` must
+     (per-worktree state `switch` keeps), `switch` (`--discard-changes` only with
+     force, so that Git refuses to overwrite a later edit),
+     `clean -ffdx -e /target [-e /<keep>…]`, then `status --ignored` must
      show only the kept paths.
   8. `Ready`.
 
@@ -5480,7 +5491,12 @@ updates instead:
   kept. Recovery of a `Creating` reuse row never adopts it on `.git` alone
   and never deletes it: it re-proves ownership, checks that the branch
   still points at the recorded commit, and resets again, or settles
-  `Failed`.
+  `Failed`. A retry by name needs the mark of a failed reuse
+  (`recyclable_since`); a failed or interrupted removal ends it. Any
+  other `Failed` row needs force. Nobody can tell the rest of an interrupted
+  reset from new work, so recovery and retry refuse each changed, untracked or
+  ignored file outside the kept roots, and commits of a detached `HEAD` on no
+  ref. They do so before a process is stopped, and the reason names the path.
 
   **What survives the reset:** only `target/` by default, so a reused
   checkout equals a fresh one plus its build caches. Ignored scratch
@@ -5488,6 +5504,7 @@ updates instead:
   state. A project can keep more top-level caches with `Project.reuse.keep`,
   e.g. `references/` or `node_modules/` (≤ 16 relative paths, no `..`,
   never `.git`).
+  A file or a link with a kept name stays, too, also with force. An ignored file that a program writes while Fleet stops it goes away.
 
   **Warm pool and pruning:** `Project.reuse.warm_pool = N` is a hint, never a
   deletion. Fleet removes nothing for it. `worktree_hints` (one read of the
@@ -10393,7 +10410,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     descendants of a tree stop `ancestor_stopped`; a client's plain stop
     `stopped`; an interrupted turn `interrupted`; work left running by a
     previous daemon, or a delegate cut off by the shutdown, `daemon_restarted`
-    (status `stopped` for interrupted turns); a child that could not
+    (status `stopped` for interrupted turns), or `daemon_restarted_waiting` for
+    one that waited with no turn of its own; a child that could not
     start `launch_failed: …`. The stopper's own parent is not sent a notice,
     unless it is a delegate waiting for its delegates (its turn over) and this
     was its last one: nothing else would ever wake it to end its run, so it
@@ -10417,6 +10435,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     resume) settles with the same reason. Before it closes the store, shutdown
     drains queued session hooks and commits their settlements. When recovery
     settles a retry wait, it reports `failed` with reason `daemon_restarted`.
+    Recovery also ends every other open wait, because no run in memory would
+    hear the reports it waits for. The waited-for delegates are not stopped, and
+    their reports lead the next turn that its parent or a person starts. The
+    parent hears of the end only
+    if the wait began in the last run (`broker.run-started` in `kv`, else within
+    24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
+    that was idle at the restart gets one turn for these reports. A turn cut under
+    a wait whose end nobody hears is not continued automatically, but by a message.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
 
@@ -11414,8 +11440,9 @@ The daemon stamps added, changed, inherited and newly active approvals with
 Stored and returned stamped modes have a `stamped_` prefix. Older readers
 see an unknown mode. Requests still use only the original mode names.
 The notice reports a change but does not prove who made it.
-The list includes all matching project approvals and only matching session
-approvals with the plugin on. Missing stamps mean unknown time and unseen.
+The list and project replies count matching session approvals separately
+for plugins on and off. Each page counts all sessions in the same locked read.
+Pages do not share a snapshot. Missing stamps mean unknown time and unseen.
 Marking a row seen changes only the new count. Disable removes that approval
 and reports remaining session approvals for the same project and extension
 when applied to a project. Both actions check the selection generation under

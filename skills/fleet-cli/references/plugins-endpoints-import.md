@@ -116,6 +116,10 @@ For example, the person can use `fleet session plugins <ses> --disable-extension
 time, caller class and source. Text shows session IDs beside titles. JSON puts
 the known requesting session ID in `approval.session`. The notice reports a change but
 does not prove who made it. A project change does not revoke session copies.
+`fleet project plugins <project> --disable-extension ID` reports copies with the
+plugin on and off (`copies` in JSON). The list includes both. Text quotes titles.
+Totals come from the last page. If the rows do not match, run the list again.
+An older daemon shows available rows and a notice instead of totals. Only the owner restarts Fleet.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.
 New project sessions, forks and delegated children copy current project approvals
@@ -243,8 +247,8 @@ fleet session route <ses>                              # requests, rejections, s
   named by a gateway credential or a proxy client or management key, even for sessions
   with no endpoint. Explicit session assignments still apply. ACP also keeps explicit
   agent or preset values unless the session overrides them.
-  After removing or changing every entry that names the variable, restart the daemon to
-  restore normal inheritance.
+  After removing or changing every entry that names the variable, normal
+  inheritance returns after the person restarts Fleet.
 - A session picks its route once per open. A resumed session gets a fresh route from its
   recorded profile, or native sign-in when none is recorded; defaults are not reapplied.
   `session set --endpoint` (name or id) and `--no-endpoint` change that selection on a
