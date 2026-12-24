@@ -628,7 +628,14 @@ mod tests {
             let m = hide(&format!("in {}\\x", sh.display()));
             assert_eq!(m, r"in $FLEET_HOME\x");
         } else {
-            eprintln!("short_8_3_active=false");
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none_or(|v| v != "true"),
+                "this disk makes no 8.3 short names; set TEMP to a folder on a disk that creates 8.3 short names"
+            );
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"SKIPPED: 8.3 short-path check (this disk makes no 8.3 short names; set TEMP to a disk with 8.3 names enabled)\n",
+            );
             assert!(verified.is_some());
         }
         assert_eq!(local_short_path_with(&dir, |_| Some(other.clone())), None);
