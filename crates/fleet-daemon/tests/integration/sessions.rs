@@ -15653,7 +15653,11 @@ mod leases {
         let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
         db.execute(
             "INSERT INTO session_dispatch_repair_fences (session_id, turn_id, generation) VALUES (?1, ?2, ?3)",
-            [source.into_uuid().as_bytes(), TurnId::new().into_uuid().as_bytes(), fleet_core::OperationId::new().into_uuid().as_bytes()],
+            [
+                source.as_uuid().as_bytes(),
+                TurnId::new().as_uuid().as_bytes(),
+                fleet_core::OperationId::new().as_uuid().as_bytes(),
+            ],
         ).unwrap();
         drop(db);
         let mut ctx = fleet_daemon::test_support::local_repair_ctx();
