@@ -638,6 +638,12 @@ async fn tabs_open_reorder_rename_close_and_reopen() {
     // Live rows carry the new order too (a state change must not undo it).
     assert_eq!(rig.kernel.sessions.get(c.id).await.unwrap().tab_order, 0);
 
+    // A title that an agent sets shows no session credential.
+    let title = format!("t {}.{}", a.id, "ab".repeat(32));
+    let sessions = &rig.kernel.sessions;
+    let row = sessions.update(a.id, Some(title.into()), None, None).await;
+    assert_eq!(row.unwrap().title, format!("t {}.[redacted]", a.id));
+
     // Rename, as the tab's live actor sees it.
     let renamed = rig
         .kernel
@@ -1611,17 +1617,21 @@ impl Rig {
         }
     }
 
-    /// Forks a source whose last turn is done. The daemon settles the history
-    /// just after the committed row reads idle; until then a fork is refused.
-    async fn fork_settled(&self, id: SessionId) -> Session {
+    /// The answer to a fork of a source whose last turn is done. The daemon
+    /// settles the history just after the committed row reads idle; until then
+    /// a fork is refused for that reason.
+    async fn fork_when_settled(&self, id: SessionId) -> Result<Session, ServiceError> {
         wait::wait_for("fork of a settled history", || async {
             match self.fork(id).await {
-                Ok(fork) => Some(fork),
                 Err(error) if error.message.contains("unsettled history") => None,
-                Err(error) => panic!("fork refused: {error}"),
+                answer => Some(answer),
             }
         })
         .await
+    }
+
+    async fn fork_settled(&self, id: SessionId) -> Session {
+        self.fork_when_settled(id).await.expect("fork refused")
     }
 
     /// A tab that has finished one turn.
@@ -1897,7 +1907,7 @@ async fn a_fork_is_refused_with_the_reason_when_it_is_not_possible() {
     assert!(message.contains("no history"), "{message}");
 
     let cannot = rig.tab_with_history("fake:fork=0", "hi").await;
-    let (code, message) = refused(rig.fork(cannot.id).await);
+    let (code, message) = refused(rig.fork_when_settled(cannot.id).await);
     assert_eq!(code, ErrorCode::Unsupported);
     assert!(message.contains("cannot fork"), "{message}");
 
@@ -1996,7 +2006,7 @@ async fn open_session_returns_the_tail_and_pages_back_to_the_start() {
     }
 
     // Live: a new turn shows up as new entries through the subscription.
-    client
+    let again = client
         .send_turn(session.id, TurnInput::text("again"))
         .await
         .unwrap();
@@ -2008,7 +2018,7 @@ async fn open_session_returns_the_tail_and_pages_back_to_the_start() {
             .unwrap()
             .expect("subscription alive");
         ended = matches!(item, fleet_client::SubscriptionItem::Event(e)
-            if matches!(&e.body, EventBody::Session { event, .. } if matches!(event.kind, EventKind::TurnEnded { .. })));
+            if matches!(&e.body, EventBody::Session { event, .. } if matches!(event.kind, EventKind::TurnEnded { turn, .. } if turn == again)));
     }
     assert!(
         changes

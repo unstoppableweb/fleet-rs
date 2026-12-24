@@ -970,6 +970,8 @@ A failed, timed-out, or cancelled checkout removes its partial directory and
 registration (including Git's initialization lock) and deletes only a branch
 created by that attempt which has not moved and is unused. Existing branches
 survive failed reattachment. Cleanup failures are included in the error.
+A folder that Git did not link to Fleet's copy of the repository stays at the
+path, and the error names it.
 
 To retry debris from an older failed add, run `fleet wt new <project> --slug <slug>
 --branch <same-branch>` **without `--base`**: the retained branch is reattached,
@@ -1004,6 +1006,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch.
   Keep them with the `git branch <name> <commit>` command in the message, then try again.
   `--force` can discard uncommitted work. Confirm with the user first.
+  If a daemon stop interrupts a create or a removal, files at the path stay and the worktree is
+  `failed` with the path in its reason. Run `fleet wt rm <wt>` again.
   A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").

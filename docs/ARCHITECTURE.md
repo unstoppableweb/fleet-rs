@@ -4859,8 +4859,10 @@ For new transcript items, Fleet replaces the secret in a printed Fleet session
 credential with `[redacted]` before storing or publishing the whole item.
 This applies to complete values from any session, so an adapter that shortens
 text first cuts beside a value, never inside it (`cut_end`, `cut_start`). The
-check does not cover the reason a session failed to start or live streaming
-pieces. A live view can show the value briefly.
+same check covers harness errors (the reason a session failed to start), job
+output, titles, model faults, background task and command descriptions, and
+the log of `fleetd`. It does not cover live streaming pieces. A live view can
+show the value briefly.
 
 Canopy's transcript path is a known performance failure (whole-history JSON
 files parsed on polling paths, a single reducer folding every message, multi-GB
@@ -5186,6 +5188,11 @@ updates instead:
 - **Worktree create** (two-phase, crash-safe): insert row `Creating{op}` →
   create the branch (`git branch <branch> <base>`) →
   `git --git-dir=<mirror> worktree add <path> <branch>` → `Ready`.
+  A restart or replay adopts a folder that Git linked to its registration
+  (Git writes that link before it fills the folder). It never deletes a
+  folder: without the link nothing proves that Fleet made it. The row becomes
+  `Failed` and its reason names the path; `fleet wt rm --force` clears both.
+  A lookup error fails the row, too.
   Failures → `Failed`, never auto-adopt orphans (report them). Creating the
   branch separately proves ownership for rollback; its local OID is recorded
   after creation, because a concurrent fetch can advance the base ref between
@@ -5205,12 +5212,17 @@ updates instead:
   registration untouched. Otherwise,
   a task retains the mirror lock through rollback even if its caller drops
   the reply. Before removing a checkout or
-  registration, rollback checks for a deliberate lock. Cancellation before
-  git starts keeps any older protected registration intact.
-  Failed/timed-out/cancelled checkouts remove their
-  partial directory with `remove_dir_all_repairing` (on every platform),
-  clear only its verified registration (including an initialization lock), and
-  compare-delete only the branch this call created at its recorded OID,
+  registration, rollback checks for a deliberate lock. If git never started,
+  rollback keeps the path and every registration, on every platform.
+  Failed/timed-out/cancelled checkouts remove their partial directory only if
+  Git linked it to a registration in the mirror and that registration points
+  back (it can have the initialization lock). Git refuses a registered path
+  and makes this link before it fills the directory, so the link proves that
+  this call made it. Without the proof the directory stays, and the error says
+  `rollback incomplete; check <path>`. Rollback clears only the registration
+  (never one with a relative link, and recovery neither)
+  of the removed or missing directory, and
+  compare-deletes only the branch this call created at its recorded OID,
   provided no checkout or symbolic ref uses it. Existing branches
   survive failed reattachment. If rollback cannot verify or clear the
   registration, it logs a warning and preserves the original add error.
@@ -5330,8 +5342,12 @@ updates instead:
   Callers setting `meta.include_removal_warning` receive `RemovalWarning`
   instead of `Ok`, distinguishing a removed checkout from a row removed alone.
   Startup does not retry registration cleanup for deleted rows.
-  If deleting the row fails, the same daemon retries only the row cleanup.
-  Only a restart calls for a fresh decision on an interrupted removal.
+  If deleting the row fails, the same daemon retries only the row cleanup,
+  also when `remove_worktree` is called again, with or without force.
+  A restart finishes an interrupted removal only when the checkout is missing.
+  Otherwise the checkout stays, the row becomes `Failed` and its reason names
+  the path: the checkout can have come back after the move, so a new order is
+  necessary.
   A forced removal (kernel) drains first, then stops the sessions — cancelling
   those still queued and stopping those still opening as soon as their open
   returns — waits for the leases to clear, and only then removes; if it fails

@@ -1,5 +1,6 @@
 //! Service-level errors, mapped onto wire [`ProtoError`]s at the dispatcher.
 
+use fleet_core::session_credential::display_text;
 use fleet_protocol::error::{ErrorCode, ProtoError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,26 +217,31 @@ impl From<fleet_git::GitError> for ServiceError {
     }
 }
 
+/// Harness texts reach rows, events and replies: no private path and no
+/// session credential.
+fn shown(text: &str) -> String {
+    fleet_core::private_paths::hide(&display_text(text))
+}
+
 impl From<fleet_harness::HarnessError> for ServiceError {
     fn from(e: fleet_harness::HarnessError) -> Self {
         use fleet_harness::HarnessError as H;
         match e {
             H::Unsupported(what) => Self::unsupported(what),
-            H::InvalidSetting(reason) => Self::invalid(fleet_core::private_paths::hide(&reason)),
+            H::InvalidSetting(reason) => Self::invalid(shown(&reason)),
             H::StartupEffortRefused(error) => {
                 Self::from(*error).unsent(UnsentCause::StartupEffortRefused)
             }
             H::RestoreRefused(source) => Self::from(*source).not_sent(),
             H::HistoryUnavailable(message) => {
-                Self::unavailable(fleet_core::private_paths::hide(&message))
-                    .unsent(UnsentCause::HistoryUnavailable)
+                Self::unavailable(shown(&message)).unsent(UnsentCause::HistoryUnavailable)
             }
             H::Busy => Self::conflict("session busy"),
             H::UnknownRequest(id) => Self::not_found(id),
             H::Closed => Self::unavailable("session closed"),
-            H::Auth(m) => Self::new(ErrorCode::Unauthorized, fleet_core::private_paths::hide(&m)),
+            H::Auth(m) => Self::new(ErrorCode::Unauthorized, shown(&m)),
             H::Timeout(what) => Self::new(ErrorCode::Timeout, what),
-            H::Unavailable(why) => Self::unavailable(why),
+            H::Unavailable(why) => Self::unavailable(display_text(&why)),
             H::LaunchCancelled => Self::conflict(e.to_string()).not_sent(),
             H::NotDispatched(error) => Self::from(*error).not_sent(),
             // Refused like a reach check: an autonomy floor was
@@ -246,8 +252,7 @@ impl From<fleet_harness::HarnessError> for ServiceError {
                  check, so it was not sent. Check whether it is still allowed, and send it again \
                  if it is.",
             ),
-            // Harness texts reach events and replies: no private path.
-            other => Self::internal(fleet_core::private_paths::hide(&other.to_string())),
+            other => Self::internal(shown(&other.to_string())),
         }
     }
 }
@@ -258,6 +263,30 @@ pub type ServiceResult<T> = Result<T, ServiceError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harness_errors_hide_session_credentials() {
+        use fleet_harness::HarnessError as H;
+        let id = fleet_core::SessionId::new();
+        let text = format!("quoted {id}.{}", "ab".repeat(32));
+        let launch = |message| H::Launch {
+            program: "agent".into(),
+            message,
+        };
+        for error in [
+            launch(text.clone()),
+            H::NotDispatched(Box::new(launch(text.clone()))),
+            H::Protocol(text.clone()),
+            H::Auth(text.clone()),
+            H::Auth(format!("agent: exit code 1; stderr: {text}")),
+            H::InvalidSetting(text.clone()),
+            H::Unavailable(text.clone()),
+            H::HistoryUnavailable(text),
+        ] {
+            let message = ServiceError::from(error).message;
+            assert!(message.ends_with(&format!("quoted {id}.[redacted]")));
+        }
+    }
 
     /// Gate re-check item 6: harness texts carry no private absolute path.
     #[test]
