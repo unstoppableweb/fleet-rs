@@ -507,6 +507,7 @@ impl Conn {
         } else {
             self.cancel.cancel();
         }
+        self.shared.kernel.deps.plugins.close_approvals(self.id);
         drop(self);
         let _ = close.send(Some(mode));
     }

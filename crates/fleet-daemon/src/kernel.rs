@@ -3065,13 +3065,12 @@ impl Kernel {
                     "Only the local person can manage extension approvals.",
                 ))
             }
-            R::ListExtensionApprovals { after } => Ok(S::ExtensionApprovals({
-                let _guard = self.deps.plugins.selection_lock().lock_owned().await;
-                self.deps
-                    .store
-                    .read(move |conn| fleet_store::plugins::approvals(conn, after.as_ref()))
-                    .await?
-            })),
+            R::ListExtensionApprovals { after } => self
+                .deps
+                .plugins
+                .approvals(ctx, after)
+                .await
+                .map(S::ExtensionApprovals),
             R::EditExtensionApproval { key, action } => self
                 .deps
                 .plugins

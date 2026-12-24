@@ -1588,13 +1588,16 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
         .unwrap()
         .unwrap();
     store.write(put(switches[0], off)).await.unwrap();
-    store.write(put(switches[1], record)).await.unwrap();
+    store.write(put(switches[1], record.clone())).await.unwrap();
     source.title = "After".into();
     store.write(WriteCmd::UpsertSession(source)).await.unwrap();
     let legacy: (Option<fleet_core::Timestamp>, ApprovalScope, String) =
         serde_json::from_value(serde_json::to_value(first.next).unwrap()).unwrap();
     let after = serde_json::from_value(serde_json::to_value(legacy).unwrap()).unwrap();
     let request = List { after };
+    let foreign = kernel.handle(&other, request.clone()).await.unwrap_err();
+    assert_eq!(foreign.code, ErrorCode::Conflict);
+    assert!(foreign.message.contains("list is no longer open"));
     let ResponseBody::ExtensionApprovals(last) =
         kernel.handle(person, request.clone()).await.unwrap()
     else {
@@ -1621,6 +1624,18 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
     };
     assert_eq!(last.rows[0].session_copies.as_deref(), Some("0 on, 1 off"));
     assert_eq!(last.rows[0].requester.as_deref(), Some("After"));
+    let mut oversized = record;
+    oversized.selection.extensions[0].stamp.origin = Some("x".repeat(65_536).into());
+    let write = put(SelectionScope::Project(project), oversized);
+    store.write(write).await.unwrap();
+    let error = kernel
+        .handle(person, List { after: None })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ResourceExhausted);
+    assert!(error.message.contains("65536 bytes per row"));
+    assert!(error.message.contains("--disable-extension"));
+    assert!(error.message.contains("fleet plugin rm"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

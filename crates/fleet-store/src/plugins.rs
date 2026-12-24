@@ -1,8 +1,9 @@
 //! Read helpers for the `plugins` catalog and `plugin_selections` tables.
 
+use std::collections::VecDeque;
+
 use fleet_core::plugins::{
-    ApprovalCursor, ApprovalKey, ApprovalPage, ApprovalRow, ApprovalScope, PluginEntry,
-    SelectionRecord,
+    ApprovalKey, ApprovalPage, ApprovalRow, ApprovalScope, PluginEntry, SelectionRecord,
 };
 use fleet_core::source::clean_label_with_limit;
 use fleet_core::{ProjectId, SessionId};
@@ -10,7 +11,7 @@ use rusqlite::Connection;
 use rusqlite::types::Value;
 use uuid::Uuid;
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use crate::repo::{blob, json_col, query_opt, query_rows};
 use crate::types::SelectionScope;
 
@@ -57,7 +58,7 @@ type Counts = std::collections::HashMap<(ProjectId, String), (usize, usize)>;
 
 fn visit_approvals(
     conn: &Connection,
-    mut visit: impl FnMut(ApprovalRow, Option<ProjectId>),
+    mut visit: impl FnMut(ApprovalRow, Option<ProjectId>) -> Result<()>,
 ) -> Result<()> {
     let catalog: std::collections::HashMap<_, _> = list(conn)?
         .into_iter()
@@ -114,7 +115,7 @@ fn visit_approvals(
                         session_copies: None,
                     },
                     project,
-                );
+                )?;
             }
         }
     }
@@ -129,13 +130,32 @@ fn count(counts: &mut Counts, row: &ApprovalRow, owner: Option<ProjectId>) {
     }
 }
 
-pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<ApprovalPage> {
+fn check_limit(found: usize, limit: usize, unit: &str) -> Result<()> {
+    if found > limit {
+        return Err(StoreError::Exhausted(format!(
+            "Approval list limit: {limit} {unit}. Found at least {found} {unit}. \
+             `fleet project plugins <project> --disable-extension <id>` removes the project approval, \
+             not existing session copies. `fleet plugin rm <name>` removes the plugin and its approvals everywhere."
+        )));
+    }
+    Ok(())
+}
+
+pub fn approvals(conn: &Connection) -> Result<VecDeque<Box<[u8]>>> {
+    const MAX_ROWS: usize = 16_384;
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
     let snapshot = conn.unchecked_transaction()?;
     let mut page = ApprovalPage::default();
     let mut totals = (0, 0);
     let mut rows = std::collections::BTreeMap::new();
     let mut counts = Counts::new();
-    visit_approvals(&snapshot, |row, owner| {
+    let mut found = 0;
+    let mut bytes = 0;
+    visit_approvals(&snapshot, |mut row, owner| {
+        found += 1;
+        if found > MAX_ROWS || bytes > MAX_BYTES {
+            return Ok(());
+        }
         count(&mut counts, &row, owner);
         if matches!(row.key.scope, ApprovalScope::Session(_)) {
             totals.0 += usize::from(row.enabled);
@@ -144,20 +164,6 @@ pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<Ap
         page.unseen += usize::from(!row.approval.stamp.seen);
         let id = row.key.id.clone();
         let key = (row.approval.stamp.changed_at, row.key.scope, id);
-        if after.is_none_or(|cursor| &key < cursor) {
-            rows.insert(key, row);
-            if rows.len() > 33 {
-                rows.pop_first();
-            }
-        }
-    })?;
-    page.session_totals = Some(totals);
-    let mut bytes = 0;
-    let mut last = None;
-    for (key, mut row) in rows.into_iter().rev() {
-        if let ApprovalScope::Project(project) = row.key.scope {
-            row.session_copies = Some(summary(&counts, project, &row.key.id));
-        }
         if let Some(session) = row.approval.stamp.session {
             row.requester = query_opt(
                 &snapshot,
@@ -166,16 +172,50 @@ pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<Ap
                 |row| Ok(clean_label_with_limit(&row.get::<_, String>(0)?, 512).into()),
             )?;
         }
-        let json = serde_json::to_vec(&row)?.len();
-        bytes += json.max(rmp_serde::to_vec_named(&row)?.len()) + 1;
-        if page.rows.len() == 32 || (bytes > 64 * 1024 && !page.rows.is_empty()) {
-            page.next = last;
-            break;
+        let len = serde_json::to_vec(&row)?.len();
+        bytes += len;
+        rows.insert(key, (row, len));
+        Ok(())
+    })?;
+    check_limit(found, MAX_ROWS, "rows")?;
+    check_limit(bytes, MAX_BYTES, "bytes")?;
+    drop(snapshot);
+    page.session_totals = Some(totals);
+    let mut pages = VecDeque::new();
+    let mut encoded = 0;
+    let mut save = |page: &ApprovalPage| -> Result<()> {
+        let data = serde_json::to_vec(page)?;
+        encoded += data.len().max(rmp_serde::to_vec_named(page)?.len());
+        check_limit(encoded, MAX_BYTES, "bytes")?;
+        pages.push_back(data.into_boxed_slice());
+        Ok(())
+    };
+    let mut used = 0;
+    for (mut row, mut len) in rows.into_values().rev() {
+        if let ApprovalScope::Project(project) = row.key.scope {
+            row.session_copies = Some(summary(&counts, project, &row.key.id));
+            len = serde_json::to_vec(&row)?.len();
         }
+        let size = len.max(rmp_serde::to_vec_named(&row)?.len()) + 1;
+        check_limit(size, 64 * 1024, "bytes per row")?;
+        if page.rows.len() == 32 || used + size > 64 * 1024 {
+            if let Some(last) = page.rows.last() {
+                page.next = Some((
+                    last.approval.stamp.changed_at,
+                    last.key.scope,
+                    Uuid::now_v7().to_string().into(),
+                ));
+            }
+            save(&page)?;
+            page.rows.clear();
+            page.next = None;
+            used = 0;
+        }
+        used += size;
         page.rows.push(row);
-        last = Some(key);
     }
-    Ok(page)
+    save(&page)?;
+    Ok(pages)
 }
 
 pub fn summary(counts: &Counts, project: ProjectId, id: &str) -> String {
@@ -187,7 +227,10 @@ pub fn summary(counts: &Counts, project: ProjectId, id: &str) -> String {
 pub fn session_approval_counts(conn: &Connection) -> Result<Counts> {
     let snapshot = conn.unchecked_transaction()?;
     let mut counts = Counts::new();
-    visit_approvals(&snapshot, |row, owner| count(&mut counts, &row, owner))?;
+    visit_approvals(&snapshot, |row, owner| {
+        count(&mut counts, &row, owner);
+        Ok(())
+    })?;
     Ok(counts)
 }
 
