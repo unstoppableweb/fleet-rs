@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::attachments::{InitialCopies, Resolved};
-use crate::ctx::{Caller, OpenOrigin};
+use crate::ctx::{Caller, HoldPolicy, OpenOrigin};
 use crate::reach::{Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::{ApprovalRequest, ContentBlock, ItemBody};
@@ -57,6 +57,7 @@ const BUSY_POLL: Duration = Duration::from_millis(250);
 
 /// The turn an opening session starts as its first act.
 pub(super) struct FirstTurnSpec {
+    send: Option<super::OwnedSend>,
     initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -94,6 +95,7 @@ impl From<FirstTurn> for FirstTurnSpec {
     fn from(turn: FirstTurn) -> Self {
         Self {
             initial_copies: turn.initial_copies,
+            send: turn.send,
             turn: turn.turn,
             input: turn.input,
             preflight_input: turn.preflight_input,
@@ -365,7 +367,8 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
-    pub(super) hold_if_busy: bool,
+    pub(super) send: Option<super::OwnedSend>,
+    pub(super) hold_policy: HoldPolicy,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
     pub(super) guard: Option<SendGuard>,
@@ -495,7 +498,8 @@ impl Env {
                                     Command::StartTurn(Box::new(StartTurnCmd {
                                         turn,
                                         input: input.clone(),
-                                        hold_if_busy: plan.hold_if_busy,
+                                        hold_policy: plan.hold_policy,
+                                        send: plan.send.clone(),
                                         provenance: provenance.clone(),
                                         origin: request.origin,
                                         options: options.cloned(),
@@ -658,7 +662,7 @@ impl Env {
                                 self.close_session(
                                     id,
                                     CloseMode::Park,
-                                    ClosePolicy::RequestPark(request.origin),
+                                    ClosePolicy::Restart(request.origin),
                                     false,
                                     None,
                                     None,
@@ -1137,6 +1141,7 @@ impl Env {
             .clone()
             .filter(|_| plan.explicit && reopening.is_none());
         let first = FirstTurnSpec {
+            send: plan.send,
             initial_copies,
             turn,
             input: prepared.input,
@@ -1284,7 +1289,7 @@ impl Env {
             .close_session(
                 id,
                 CloseMode::Park,
-                ClosePolicy::RequestPark(request.origin),
+                ClosePolicy::Restart(request.origin),
                 false,
                 None,
                 None,
@@ -1745,6 +1750,7 @@ impl Env {
             caps,
             notices: open_notices,
             first_turn: first.map(|f| FirstTurn {
+                send: f.send,
                 initial_copies: f.initial_copies,
                 turn: f.turn,
                 input: f.input,
@@ -2207,7 +2213,7 @@ impl Env {
             Some(request),
             decision,
             None,
-            "answer the plan again",
+            self.claim_cold(id, "answer the plan again").await?,
             Some(saw_record),
         )
         .await
@@ -2308,7 +2314,8 @@ impl Env {
         notice: Option<Notice>,
         retry: &str,
     ) -> ServiceResult<bool> {
-        self.settle_kept(id, request, decision, notice, retry, None)
+        let claim = self.claim_cold(id, retry).await?;
+        self.settle_kept(id, request, decision, notice, claim, None)
             .await
     }
 
@@ -2375,16 +2382,15 @@ impl Env {
         Ok(())
     }
 
-    async fn settle_kept(
+    pub(super) async fn settle_kept(
         self: &Arc<Self>,
         id: SessionId,
         request: Option<RequestId>,
         decision: Decision,
         notice: Option<Notice>,
-        retry: &str,
+        _claim: Claim,
         answer: Option<bool>,
     ) -> ServiceResult<bool> {
-        let _claim = self.claim_cold(id, retry).await?;
         let mut row = self.load(id).await?;
         let Some(pending) = row
             .pending_plan
@@ -2494,12 +2500,13 @@ impl Env {
     pub(super) async fn park(
         self: &Arc<Self>,
         id: SessionId,
+        policy: ClosePolicy,
         expected: Option<&super::index::Generation>,
     ) -> ServiceResult<()> {
         self.close_session(
             id,
             CloseMode::Park,
-            ClosePolicy::IdleOnly,
+            policy,
             false,
             None,
             None,

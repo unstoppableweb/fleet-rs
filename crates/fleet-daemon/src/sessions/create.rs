@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use compact_str::CompactString;
+use fleet_core::capabilities::HarnessSelection;
 use fleet_core::event::{ContentBlock, Provenance, TurnInput};
 use fleet_core::model::{
     HarnessKind, HarnessRef, NativeRef, PermissionMode, Session, SessionState,
 };
+use fleet_core::session_credential::display_text;
 use fleet_core::{OperationId, ProjectId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::{HarnessDriver, LaunchCancellation, ResumeMode};
 use fleet_protocol::ProtoError;
@@ -100,6 +102,11 @@ pub(crate) struct ChildLaunch {
     pub(crate) admission: Option<Box<fleet_store::broker_delivery::LaunchAdmission>>,
 }
 
+pub(super) enum ChoiceSource {
+    Requested,
+    Stored,
+}
+
 #[derive(Default)]
 struct CreateOptions<'a> {
     fork: Option<ForkRequest>,
@@ -189,7 +196,7 @@ fn default_title(harness: &HarnessRef, prompt: Option<&TurnInput>) -> CompactStr
             ContentBlock::Text { text } => text.lines().map(str::trim).find(|l| !l.is_empty()),
             _ => None,
         })
-        .map(|line| line.chars().take(TITLE_CHARS).collect::<CompactString>());
+        .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
     from_prompt.unwrap_or_else(|| harness_name(harness))
 }
 
@@ -203,7 +210,7 @@ impl Env {
     pub(super) async fn create_session(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        req: (CreateSession, ChoiceSource),
     ) -> ServiceResult<Session> {
         Box::pin(self.create_session_inner(ctx, req, None, None, "create_session"))
             .await
@@ -218,6 +225,7 @@ impl Env {
         create_id: Option<SessionId>,
         method: &'static str,
     ) -> ServiceResult<SessionCreateReceipt> {
+        let req = (req, ChoiceSource::Requested);
         self.create_session_inner(ctx, req, Some(authority), create_id, method)
             .await
     }
@@ -225,7 +233,7 @@ impl Env {
     async fn create_session_inner(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        mut req: CreateSession,
+        (mut req, source): (CreateSession, ChoiceSource),
         authority: Option<CreateAuthority<'_>>,
         create_id: Option<SessionId>,
         method: &'static str,
@@ -241,7 +249,7 @@ impl Env {
                 let (driver, guard) = self.standalone_driver(ctx, &mut req, authority).await?;
                 self.create_standalone_attempt(
                     ctx,
-                    req,
+                    (req, source),
                     driver,
                     create_id.unwrap_or_default(),
                     None,
@@ -258,7 +266,7 @@ impl Env {
                         "a keyed session create requires a verified caller and request",
                     )
                 })?;
-                self.create_idempotent(ctx, key, req, &binding, authority)
+                self.create_idempotent(ctx, key, (req, source), &binding, authority)
                     .await
             }
         }
@@ -401,7 +409,7 @@ impl Env {
         let id = spec.id.unwrap_or_default();
         self.create_inner(
             ctx,
-            req,
+            (req, ChoiceSource::Requested),
             driver,
             id,
             Some(&lineage),
@@ -421,7 +429,7 @@ impl Env {
         self: &Arc<Self>,
         ctx: &RequestCtx,
         key: &str,
-        mut req: CreateSession,
+        (mut req, source): (CreateSession, ChoiceSource),
         binding: &str,
         authority: Option<CreateAuthority<'_>>,
     ) -> ServiceResult<SessionCreateReceipt> {
@@ -539,6 +547,7 @@ impl Env {
         };
 
         let id = recorded_session(&op).ok_or_else(indeterminate_create)?;
+        let req = (req, source);
         self.create_standalone_attempt(ctx, req, driver, id, Some(op), launch_guard)
             .await
     }
@@ -546,7 +555,7 @@ impl Env {
     async fn create_standalone_attempt(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        req: (CreateSession, ChoiceSource),
         driver: Arc<dyn HarnessDriver>,
         id: SessionId,
         op: Option<Operation>,
@@ -622,7 +631,7 @@ impl Env {
         let mut task = tokio::spawn(async move {
             env.create_inner(
                 &ctx,
-                req,
+                (req, ChoiceSource::Stored),
                 driver,
                 SessionId::new(),
                 None,
@@ -653,7 +662,7 @@ impl Env {
     async fn create_inner(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        (req, choice_source): (CreateSession, ChoiceSource),
         driver: Arc<dyn HarnessDriver>,
         id: SessionId,
         lineage: Option<&Lineage>,
@@ -786,10 +795,21 @@ impl Env {
                                    no_endpoint,
                                    model: Option<&str>,
                                    effort: Option<&str>,
+                                   select: Option<&HarnessSelection>,
                                    speed| {
             let endpoint = endpoint::prepare(self, endpoint, no_endpoint, harness, model).await?;
             let endpoint_id = endpoint.as_ref().map(crate::endpoints::Prepared::id);
-            if let Some(choice) = &select
+            if matches!(choice_source, ChoiceSource::Requested)
+                && matches!(select, Some(HarnessSelection::DisableNativeSubagents(_)))
+                && !driver
+                    .capabilities_for_route(harness.agent.as_deref(), endpoint_id)
+                    .native_subagents
+            {
+                return Err(ServiceError::unsupported(
+                    "this harness does not support disable_native_subagents",
+                ));
+            }
+            if let Some(HarnessSelection::Acp(choice)) = select
                 && (harness.kind != HarnessKind::Acp
                     || !choice.offered_by(&self.deps.endpoints.select_options(
                         driver,
@@ -838,6 +858,7 @@ impl Env {
                 no_endpoint,
                 model.as_deref(),
                 reasoning_effort.as_deref(),
+                select.as_deref(),
                 speed,
             )
             .await?
@@ -945,6 +966,12 @@ impl Env {
             } else {
                 (None, None, None)
             };
+            let select = match &mut fork {
+                Some(source) => source.select.take().filter(|choice| {
+                    matches!(**choice, HarnessSelection::DisableNativeSubagents(_))
+                }),
+                None => select,
+            };
             let latest_only = harness.kind == HarnessKind::Acp;
             let mut fork_mode = None;
             let (model, reasoning_effort, speed, endpoint) = if let Some(source) = &mut fork {
@@ -963,6 +990,7 @@ impl Env {
                     source_endpoint.is_none(),
                     model.as_deref(),
                     effort.as_deref(),
+                    select.as_deref(),
                     speed,
                 )
                 .await?;
@@ -1115,9 +1143,10 @@ impl Env {
                 });
 
             let now = Timestamp::now();
-            let title = title
+            let mut title = title
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| default_title(&harness, initial_prompt.as_ref()));
+            fleet_core::session_credential::redact(&mut title);
             let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);
             let session = Session {
                 pinned: false,
@@ -1147,7 +1176,7 @@ impl Env {
                 harness,
                 model,
                 reasoning_effort,
-                select: select.clone(),
+                select,
                 speed: speed.unwrap_or_default(),
                 permission_mode: permission_mode.unwrap_or(PermissionMode::Ask),
                 endpoint: endpoint_id,
@@ -1220,6 +1249,7 @@ impl Env {
                     }
                 }
                 FirstTurn {
+                    send: None,
                     initial_copies: initial_copies.clone(),
                     turn: TurnId::new(),
                     input,
@@ -1532,6 +1562,22 @@ impl Drop for InflightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_create_binding_is_byte_stable() {
+        for raw in [
+            r#"{"harness":{"kind":"claude"},"title":"old"}"#,
+            r#"{"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"},"title":"old"}"#,
+        ] {
+            let request = serde_json::from_str(raw).unwrap();
+            assert_eq!(serde_json::to_vec(&request).unwrap(), raw.as_bytes());
+            let bytes = format!(r#"["fleet.create.v2",["person"],"create_session",{raw}]"#);
+            assert_eq!(
+                create_binding(&Caller::Person, "create_session", &request),
+                Some(data_encoding::HEXLOWER.encode(&Sha256::digest(bytes.as_bytes())))
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

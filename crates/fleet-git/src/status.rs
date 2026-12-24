@@ -51,10 +51,54 @@ pub async fn status(
         .map(|(status, _)| status)
 }
 
-pub async fn status_for_removal(git: &GitRunner, path: &Path) -> Result<WorktreeStatus, GitError> {
-    status_snapshot(git, path, Priority::Interactive, true)
-        .await
-        .map(|(status, _)| status)
+/// The status that decides whether a checkout may be removed or reused.
+/// Refuses a clean one whose detached `HEAD` has commits that no ref has.
+pub async fn status_for_removal(
+    git: &GitRunner,
+    path: &Path,
+) -> Result<(WorktreeStatus, Vec<PathBuf>), GitError> {
+    let (status, raw) = status_snapshot(git, path, Priority::Interactive, true).await?;
+    if !raw.starts_with(b"# branch.oid ") || !raw.ends_with(&[0]) {
+        return Err(GitError::InvalidInput("incomplete git status".into()));
+    }
+    let mut paths = status_paths(&raw)?.paths;
+    paths.truncate(5);
+    if status.branch.is_none() && !status.is_dirty() {
+        refuse_unnamed_commits(git, path).await?;
+    }
+    Ok((status, paths))
+}
+
+/// Refuses when `HEAD` reaches a commit that no branch, tag, stash or known
+/// remote branch reaches. The refs are listed one kind at a time because
+/// `--all` includes the `HEAD` of every worktree, and those keep nothing.
+async fn refuse_unnamed_commits(git: &GitRunner, path: &Path) -> Result<(), GitError> {
+    let args = [
+        "rev-list",
+        "--abbrev-commit",
+        "HEAD",
+        "--not",
+        "--branches",
+        "--tags",
+        "--remotes",
+        "--glob=refs/stash*",
+        "--",
+    ];
+    // Git before 2.34 skips a broken ref without this.
+    let call = worktree_call(path, Priority::Interactive, args).env("GIT_REF_PARANOIA", "1");
+    let found = git.run(call).await.map_err(|e| {
+        GitError::RemovalRefused(format!("could not check for commits on no branch: {e}"))
+    })?;
+    let found = found.stdout_lossy();
+    // `HEAD` itself comes first: every other commit here is its ancestor.
+    let Some(newest) = found.lines().next() else {
+        return Ok(());
+    };
+    Err(GitError::RemovalRefused(format!(
+        "its detached HEAD has commits on no branch, tag, stash or known remote branch \
+         (number: {}, newest: {newest}). To keep them, run `git branch <name> {newest}` there",
+        found.lines().count()
+    )))
 }
 
 /// Whether a removal of this checkout would drop local submodule data. Uses

@@ -1128,6 +1128,16 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
             steer::Verdict::CodexTransportNotReached,
             steer::Verdict::NativeWaitNotSubmitted,
         ),
+        (
+            steer::Method::CodexTransport,
+            steer::Verdict::CodexEndedWithoutEcho,
+            steer::Verdict::NativeWaitNotSubmitted,
+        ),
+        (
+            steer::Method::NativeWait,
+            steer::Verdict::NativeWaitNotSubmitted,
+            steer::Verdict::CodexEndedWithoutEcho,
+        ),
     ] {
         let identity = steer_identity(claim, method);
         write(
@@ -1985,6 +1995,7 @@ async fn unused_wake_restores_the_predecessor_wait_on_a_new_actor_life() {
         reservation: grant.id(),
     };
     let claim = Write::ClaimWake {
+        person: None,
         wake,
         proof: grant.proof(),
     };
@@ -2123,6 +2134,7 @@ async fn unused_wake_restores_the_predecessor_wait_on_a_new_actor_life() {
     write(
         &store,
         Write::ClaimWake {
+            person: None,
             wake: next_wake,
             proof: next_grant.proof(),
         },
@@ -2714,6 +2726,156 @@ async fn owned_acceptance_rolls_back_when_the_reservation_was_replaced() {
             Ok(())
         })
         .unwrap();
+    close(store).await;
+}
+
+async fn keyed_input(
+    store: &Store,
+    session: SessionId,
+    owner: InputOwner,
+    operation: Uuid,
+    turn: TurnId,
+    text: &str,
+) -> cutover::InputCommit {
+    cutover::commit_owned_input(
+        store,
+        operation,
+        Acceptance {
+            parent: session,
+            target: InputTarget { turn, steer: None },
+            input: TurnInput::text(text),
+            reports: Vec::new(),
+        },
+        owner,
+        InputConditions {
+            send: Some(SendBinding {
+                key: [7; 32],
+                request: ownership::fingerprint(text).unwrap(),
+            }),
+            ..InputConditions::default()
+        },
+        || true,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn keyed_input_binding_failure_rolls_back_the_input_and_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let session = SessionId::new();
+    drop(fixture(&path, 36, &[session]));
+    let store = open(&path);
+    cutover::activate_store(&store).await.unwrap();
+    let owner = install_input_life(&store, session).await;
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_key BEFORE INSERT ON broker_delivery_owner_operations
+         WHEN NEW.person_key IS NOT NULL BEGIN SELECT RAISE(ABORT, 'key failed'); END;
+         CREATE TRIGGER fail_late_key BEFORE UPDATE OF person_key ON broker_delivery_owner_operations
+         WHEN NEW.person_key IS NOT NULL BEGIN SELECT RAISE(ABORT, 'key failed'); END;",
+    )
+    .unwrap();
+    let operation = Uuid::now_v7();
+    let result = keyed_input(&store, session, owner, operation, TurnId::new(), "one").await;
+    assert!(acceptance_receipt(&db, operation).unwrap().is_none());
+    let current = owner_snapshot(&db, session).unwrap().unwrap();
+    assert_eq!(current.phase, OwnerPhase::Idle);
+    let verdict = person_verdict(&db, session, [7; 32], [0; 32]).unwrap();
+    assert!(verdict.is_none());
+    assert_eq!(result, cutover::InputCommit::Rejected);
+    close(store).await;
+}
+
+#[tokio::test]
+async fn keyed_input_replays_only_its_receiver_and_request_until_seven_days_after_end() {
+    use cutover::InputCommit;
+    use ownership::wake::person_verdict_at;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let (first, second) = (SessionId::new(), SessionId::new());
+    drop(fixture(&path, 36, &[first, second]));
+    let store = open(&path);
+    cutover::activate_store(&store).await.unwrap();
+    let db = Connection::open(&path).unwrap();
+    let request = ownership::fingerprint("one").unwrap();
+    let lookup = |session| person_verdict(&db, session, [7; 32], request).unwrap();
+    for session in [first, second] {
+        let owner = install_input_life(&store, session).await;
+        let operation = Uuid::now_v7();
+        let turn = TurnId::new();
+        assert!(lookup(session).is_none());
+        assert_eq!(
+            keyed_input(&store, session, owner, operation, turn, "one").await,
+            InputCommit::Committed
+        );
+        assert!(matches!(lookup(session), Some(PersonVerdict::Unknown)));
+        let changed = ownership::fingerprint("two").unwrap();
+        assert!(matches!(
+            person_verdict(&db, session, [7; 32], changed).unwrap(),
+            Some(PersonVerdict::Mismatch)
+        ));
+        let stamp = owner_snapshot(&db, session).unwrap().unwrap().turn.unwrap();
+        let dispatch = DispatchOwner {
+            operation: Uuid::now_v7(),
+            session,
+            owner,
+            turn: stamp,
+            attempt: DispatchAttempt::First,
+            update: DispatchUpdate::Submit,
+        };
+        write(&store, Write::DispatchOwner(Box::new(dispatch)))
+            .await
+            .unwrap();
+        if session == second {
+            write_cmd(&store, WriteCmd::ConfirmPersonStart(session, turn))
+                .await
+                .unwrap();
+        }
+        let end = EndOwner {
+            operation: Uuid::now_v7(),
+            session,
+            owner,
+            turn: stamp,
+            evidence: EndEvidence::Confirmed(DispatchAttempt::First),
+            disposition: EndDisposition::Idle,
+        };
+        write(&store, Write::EndOwner(Box::new(end))).await.unwrap();
+        if session == first {
+            assert!(matches!(lookup(session), Some(PersonVerdict::Unknown)));
+        } else {
+            assert!(matches!(lookup(session), Some(PersonVerdict::Sent(id)) if id == turn));
+        }
+    }
+    write_cmd(&store, WriteCmd::DeleteSession(first))
+        .await
+        .unwrap();
+    assert!(lookup(first).is_none());
+    let owner = owner_snapshot(&db, second).unwrap().unwrap().key;
+    let operation = Uuid::now_v7();
+    let turn = TurnId::new();
+    let retry = || keyed_input(&store, second, owner, operation, turn, "two");
+    assert!(matches!(retry().await, InputCommit::Refused(_)));
+    assert!(acceptance_receipt(&db, operation).unwrap().is_none());
+    let ended: i64 = db
+        .query_row(
+            "SELECT person_ended_at FROM broker_delivery_owner_operations WHERE person_key IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let expiry = ended + 604_800_000;
+    let at = |now| person_verdict_at(&db, second, [7; 32], request, Timestamp(now)).unwrap();
+    assert!(matches!(at(expiry - 1), Some(PersonVerdict::Sent(_))));
+    assert!(at(expiry).is_none());
+    db.execute(
+        "UPDATE broker_delivery_owner_operations SET person_ended_at = 1 WHERE person_key IS NOT NULL",
+        [],
+    )
+    .unwrap();
+    assert_eq!(retry().await, InputCommit::Committed);
+    assert!(matches!(lookup(second), Some(PersonVerdict::Mismatch)));
     close(store).await;
 }
 
@@ -3386,6 +3548,7 @@ async fn restart_undoes_an_unused_charged_wake_and_restores_its_wait_once() {
     write(
         &store,
         Write::ClaimWake {
+            person: None,
             wake: WakeReservation {
                 operation: Uuid::now_v7(),
                 receiver: child,
@@ -3759,6 +3922,7 @@ async fn confirmed_owned_end_releases_charge_and_retains_exact_wait_for_settleme
     write(
         &store,
         Write::ClaimWake {
+            person: None,
             wake,
             proof: grant.proof(),
         },
@@ -4595,6 +4759,7 @@ mod parked_timeout {
         write(
             &parked.store,
             Write::ClaimWake {
+                person: None,
                 wake: WakeReservation {
                     operation: Uuid::now_v7(),
                     receiver: parked.id.child,

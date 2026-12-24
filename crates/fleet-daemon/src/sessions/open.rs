@@ -10,16 +10,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use fleet_core::capabilities::HarnessSelection;
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::event::{EventKind, Notice};
 use fleet_core::model::{
     HarnessKind, HarnessRef, ModelChoiceAttempt, ModelChoicePhase, NativeRef, Session, SessionState,
 };
 use fleet_core::{Capabilities, OperationId, Timestamp};
+use fleet_harness::acp::is_fleet_reason;
 use fleet_harness::agent_build::reserved_var;
 use fleet_harness::sink::{DEFAULT_SINK_CAPACITY, EventStream, channel};
 use fleet_harness::{
-    CloseMode, HarnessDriver, HarnessError, ProcessHook, ResumeMode, SessionSpec,
+    CloseMode, HarnessDriver, HarnessError, NativeSubagents, ProcessHook, ResumeMode, SessionSpec,
     StartupEffortCheck,
 };
 use fleet_protocol::event::EventBody;
@@ -692,6 +694,17 @@ async fn open_session_inner(
         process_bindings.bind(pid);
     });
     let check_open = agent_build.open_check();
+    let (select, native_subagents) = match session.select.as_deref() {
+        Some(HarnessSelection::DisableNativeSubagents(true)) => (None, NativeSubagents::Disabled),
+        Some(HarnessSelection::DisableNativeSubagents(false)) => {
+            (None, NativeSubagents::Unrestricted)
+        }
+        Some(HarnessSelection::Acp(choice)) if is_new => (
+            Some(Box::new(choice.clone())),
+            NativeSubagents::HarnessDefault,
+        ),
+        None | Some(HarnessSelection::Acp(_)) => (None, NativeSubagents::HarnessDefault),
+    };
     let mut spec = SessionSpec {
         session: session.id,
         parent: session.parent,
@@ -722,7 +735,8 @@ async fn open_session_inner(
         open_authority: None,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
-        select: if is_new { session.select.clone() } else { None },
+        select,
+        native_subagents,
         startup_effort_check: match &first_turn {
             Some(first) if first.confirm_startup_effort => StartupEffortCheck::FirstPrompt(first.turn),
             None if guarded_new && session.parent.is_none() && session.reasoning_effort.is_some() => {
@@ -1025,7 +1039,31 @@ async fn open_session_inner(
                 && (matches!(e, HarnessError::Auth(_))
                     || matches!(&e, HarnessError::RestoreRefused(source)
                         if matches!(source.as_ref(), HarnessError::Auth(_))));
+            let mut cause = &e;
+            while let HarnessError::RestoreRefused(inner) | HarnessError::NotDispatched(inner) =
+                cause
+            {
+                cause = inner;
+            }
+            let resume_reply = match (session.harness.kind, cause) {
+                (HarnessKind::Acp, HarnessError::Protocol(why))
+                    if why.starts_with(fleet_harness::acp::SESSION_UNLISTED) =>
+                {
+                    Some(&crate::error::SESSION_GONE)
+                }
+                (HarnessKind::Acp, HarnessError::Protocol(why)) if !is_fleet_reason(why) => {
+                    Some(&crate::error::OPEN_UNKNOWN)
+                }
+                (HarnessKind::Acp, HarnessError::AgentRefused(_)) => Some(
+                    &"The agent refused to open this session or sent a reply that Fleet could not read. Check the agent, then resume again.",
+                ),
+                (HarnessKind::Acp, HarnessError::Auth(_)) => Some(
+                    &"The agent needs you to sign in. Sign in with the agent's own program, then resume again.",
+                ),
+                _ => None,
+            };
             let mut error = ServiceError::from(e);
+            error.resume_reply = resume_reply;
             if provider_refusal {
                 error = error.unsent(UnsentCause::WakeOpenRefused);
             } else if known_refusal && first_turn.is_some() {
@@ -2282,6 +2320,9 @@ mod tests {
         assert_eq!(env, agent_env(&configured, &homes));
         // A root the path list cannot hold makes the chain unknown, never
         // absent, so agents (with a credential or not) start no daemon.
+        #[cfg(windows)]
+        let unlistable = vec![std::path::PathBuf::from(r#"/fleet/test/a"b"#)];
+        #[cfg(not(windows))]
         let unlistable = vec![std::path::PathBuf::from("/fleet/test/a:b")];
         let env = agent_env(&configured, &unlistable);
         let chain = env

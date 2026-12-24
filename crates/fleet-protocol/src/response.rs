@@ -39,10 +39,20 @@ pub enum JobStatus {
     Signaled(i32),
     Unknown,
     TimedOut,
+    Stopped,
     ReapUnconfirmed,
 }
 
-/// Owner-only result. Output tails are empty until completion.
+impl std::fmt::Display for JobStatus {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReapUnconfirmed => fmt.write_str("end not known"),
+            status => std::fmt::Debug::fmt(status, fmt),
+        }
+    }
+}
+
+/// Owner-only result. Jobs return empty tails until completion.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJob {
     pub id: String,
@@ -101,6 +111,25 @@ pub struct SessionMcpToolResult {
 impl std::fmt::Debug for SessionMcpToolResult {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("SessionMcpToolResult(<redacted>)")
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GithubRead {
+    View {
+        login: String,
+        fields: serde_json::Map<String, serde_json::Value>,
+    },
+    Quota {
+        retry_at: fleet_core::Timestamp,
+    },
+    HeadChanged,
+}
+
+impl std::fmt::Debug for GithubRead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("GithubRead(<redacted>)")
     }
 }
 
@@ -799,6 +828,17 @@ pub struct AcpFencePage {
     pub next: Option<OperationId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TurnReplay {
+    Running,
+    Ended {
+        outcome: fleet_core::event::TurnOutcome,
+    },
+    /// Handed to the adapter; neither agent acceptance nor execution is known.
+    EndUnknown,
+}
+
 /// Successful result of a request. Wire shape:
 /// `{"type": "sessions", "data": {..}}`; payload-less variants omit `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -867,6 +907,10 @@ pub enum ResponseBody {
         /// The new turn.
         turn: TurnId,
     },
+    TurnReplayed {
+        turn: TurnId,
+        state: TurnReplay,
+    },
     /// Answer to `send_turn` when it is queued for a delegation slot. Only
     /// sent to a client that lists `send_turn.queued_reply` in its hello.
     TurnQueued {
@@ -927,12 +971,16 @@ pub enum ResponseBody {
     /// Durable session totals and a bounded page of turn usage.
     SessionUsage(SessionUsage),
     /// The broker's JSON result, including any tool error.
-    ToolResult { text: String, is_error: bool },
+    ToolResult {
+        text: String,
+        is_error: bool,
+    },
     /// Answer to `list_session_mcp_servers`.
     SessionMcpServers(SessionMcpServers),
     SessionMcpToolResult(
         #[serde(deserialize_with = "crate::decode_mcp_payload")] SessionMcpToolResult,
     ),
+    GithubRead(GithubRead),
     /// Answer to `list_harnesses`.
     Harnesses(Vec<HarnessInfo>),
     /// Answer to `list_endpoints`.
@@ -1019,8 +1067,11 @@ pub enum ResponseBody {
     McpServers(Vec<McpServerEntry>),
     /// Answer to managed MCP server read and mutation requests.
     McpServer(McpServerEntry),
+    RemovalWarning(String),
 }
 
+pub const HANDOFF_NOTE: &str =
+    "Fleet gave this to the agent, but does not know if it ran. Look at the chat first.";
 pub const HELD_TURN_MESSAGE: &str = "Message accepted. Fleet sends it when its turn can start. If a notice says Fleet did not send the message, it was not sent. Otherwise, check the session before you send the message again.";
 
 impl ResponseBody {
