@@ -932,7 +932,8 @@ impl Inner {
                             "it is not the checkout that fleet made for this worktree",
                         ));
                     }
-                    Err(GitError::RemovalRefused(why)) => why,
+                    // Only after a good status, so the checkout was there.
+                    Err(GitError::RemovalRefused(why)) => return Err(refuse(&why)),
                     Err(e) => format!("could not read git status: {e}"),
                 }
             }

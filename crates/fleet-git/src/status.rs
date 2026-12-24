@@ -405,7 +405,14 @@ async fn status_snapshot(
         return Err(GitError::InvalidInput("incomplete git status".into()));
     }
     if !extra.is_empty() {
-        refuse_unseen_changes(runner, worktree, &out.stderr).await?;
+        // The status was good: an error here never means a missing checkout.
+        let seen = refuse_unseen_changes(runner, worktree, &out.stderr).await;
+        seen.map_err(|e| match e {
+            GitError::RemovalRefused(_) => e,
+            e => GitError::RemovalRefused(format!(
+                "could not check for changes that Git status does not show: {e}"
+            )),
+        })?;
     }
     st.observed_at = Some(started);
     if st.branch.is_none() {

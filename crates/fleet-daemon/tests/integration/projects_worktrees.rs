@@ -1986,15 +1986,25 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     let script = std::fs::read_to_string(&log.wrapper)?;
     let (setup, command) = script.split_once("exec ").expect("git wrapper");
     let held = wt.path.with_extension("held");
+    let last = log.wrapper.with_extension("last");
     std::fs::write(
         &log.wrapper,
         format!(
-            "{setup}if [ \"$PWD\" = '{path}' ]; then\n  {command} || exit $?\n  mv '{path}' '{held}'\n  exit $?\nfi\nexec {command}\n",
+            "{setup}case \"$PWD $*\" in '{path} '*\"$(cat '{last}')\"*)\n  {command} || exit $?\n  mv '{path}' '{held}'\n  exit $?;;\nesac\nexec {command}\n",
             path = wt.path.display(),
+            last = last.display(),
             held = held.display(),
             command = command.trim_end(),
         ),
     )?;
+    // Gone directly after the status, then after the last call of its check.
+    std::fs::write(&last, " status ")?;
+    let early = kernel.worktrees.remove(wt.id, false).await;
+    let early = early.expect_err("the check did not end");
+    assert_eq!(early.code, ErrorCode::Conflict);
+    assert!(early.message.contains("could not check"), "{early}");
+    std::fs::rename(&held, &wt.path)?;
+    std::fs::write(&last, " ls-files -s -v ")?;
     let err = kernel
         .worktrees
         .remove(wt.id, false)
