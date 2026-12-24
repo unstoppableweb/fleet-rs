@@ -205,6 +205,30 @@ async fn guarded_start_distinguishes_pipe_setup_from_refusal() {
     assert!(matches!(kind, ExitKind::Code(7) | ExitKind::Signal(9)));
 }
 
+thread_local! {
+    pub(crate) static UNKNOWN_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[tokio::test]
+async fn shutdown_keeps_its_cause_when_the_gate_has_no_exit_evidence() {
+    let supervisor = with_reaper(ReaperKind::Tokio);
+    let mut stages = Vec::new();
+    for closed in [false, true] {
+        let mut child = supervisor.spawn(sh("read -r line")).unwrap();
+        let input = child.take_stdin().unwrap();
+        if closed {
+            child.shared.gate.close();
+        } else {
+            UNKNOWN_ONCE.set(true);
+        }
+        let ladder = quick_ladder().grace_term(Duration::from_secs(5));
+        let (outcome, ()) = tokio::join!(biased; child.shutdown(ladder), async { drop(input) });
+        assert!(!UNKNOWN_ONCE.get());
+        stages.push(outcome.unwrap().stage);
+    }
+    assert_eq!(stages, [ShutdownStage::Terminated; 2]);
+}
+
 #[tokio::test]
 async fn shutdown_after_leader_exit_preserves_the_status() {
     let supervisor = with_reaper(ReaperKind::Tokio);

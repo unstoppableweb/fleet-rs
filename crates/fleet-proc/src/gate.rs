@@ -228,6 +228,12 @@ fn send(leader: &mut Option<u32>, sig: Sig) -> (bool, Result<()>) {
         return (false, Ok(()));
     };
     let state = sys::child_state(pid);
+    #[cfg(all(test, unix))]
+    let state = if crate::tests::UNKNOWN_ONCE.replace(false) {
+        ChildState::Unknown
+    } else {
+        state
+    };
     let leads_group =
         matches!(state, ChildState::Running | ChildState::Exited) && sys::leads_own_group(pid);
     let decision = sys::decide(Some(pid), state, leads_group);
