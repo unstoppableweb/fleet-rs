@@ -522,9 +522,11 @@ impl Client {
         expect!(self, RequestBody::UpdateProject { id, local_repo: None, source: Some(source), allow_unrelated_history, reuse }, ResponseBody::Project(project) => project)
     }
 
-    /// Removes a project.
-    pub async fn remove_project(&self, id: ProjectId) -> Result<()> {
-        self.acknowledged(RequestBody::RemoveProject { id }).await
+    /// Removes a project; `force` (the person only) also removes one whose
+    /// mirror has work that no known remote branch has.
+    pub async fn remove_project(&self, id: ProjectId, force: bool) -> Result<()> {
+        self.acknowledged(RequestBody::RemoveProject { id, force })
+            .await
     }
 
     // -- worktrees ------------------------------------------------------------
@@ -1756,6 +1758,12 @@ impl Client {
             decision,
         })
         .await
+    }
+
+    /// Withdraw an unanswered plan without resuming its session.
+    pub async fn dismiss_plan(&self, session: SessionId, request: RequestId) -> Result<()> {
+        self.acknowledged(RequestBody::DismissPlan { session, request })
+            .await
     }
 
     /// Start a daemon-owned job or read its private result.

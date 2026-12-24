@@ -51,6 +51,9 @@ fleet plugin rm ud-rust                                # also removes it from ev
   before re-adding it.
 - Run `fleet plugin usage NAME` before `plugin rm` to see who is affected; live sessions
   keep their loaded copy until their next turn.
+- Removing an imported Canopy wrapper preserves its files under
+  `$FLEET_HOME/imports/canopy/.retired-<uuid>/`. Fleet skips these folders
+  during import. You may remove them by hand when you no longer need them.
 - By default, Fleet keeps an unpinned root until its modification time is at least 24 hours old.
   A path in a prompt does not pin the root.
 - `fleet plugin skills` marks a valid extension as `executable`. In JSON,
@@ -320,6 +323,8 @@ fleet import canopy --all                # everything the app would pre-select
   fleet label when it is newly tracked (`fleet wt label` changes it; never overwritten).
 - Skills become small **wrapper plugins** under `$FLEET_HOME/imports/`
   (`canopy-custom-skills`, ...). Content is copied; nothing keeps pointing at Canopy.
+  If a wrapper folder exists without a catalog entry, scan reports a conflict.
+  Inspect the folder, move it aside and rescan before importing.
 - MCP configurations become managed server records, carrying `source: import`
   provenance. Enable them afterwards with `fleet project plugins --enable-mcp NAME`
   or `fleet session new --mcp-server NAME`.

@@ -80,6 +80,27 @@ fn completed_command_output_is_truncated_to_the_preview_limit() {
 }
 
 #[test]
+fn a_cut_output_holds_no_part_of_a_credential_and_counts_right() {
+    use fleet_core::session_credential::{SessionCredential, display_text};
+    let value = SessionCredential::new(fleet_core::SessionId::new(), [0xab; 32]).to_env_value();
+    for shift in 0..=value.len() {
+        let huge = " ".repeat(shift) + &format!("{value} ").repeat(400);
+        let mut out = Vec::new();
+        Normalizer::default().item_completed(
+            None,
+            &command("c", ItemStatus::Completed, Some(huge.clone()), Some(0)),
+            &mut out,
+        );
+        let output = tool_of(&out[0]).output.as_ref().unwrap();
+        assert!(!display_text(output).contains("abababab"), "shift {shift}");
+        let (head, rest) = output.split_once("\n… [").unwrap();
+        let (omitted, tail) = rest.split_once(" bytes truncated] …\n").unwrap();
+        let omitted: usize = omitted.parse().unwrap();
+        assert_eq!(head.len() + omitted + tail.len(), huge.len());
+    }
+}
+
+#[test]
 fn upserts_for_one_codex_item_share_one_fleet_item_id() {
     let mut n = Normalizer::default();
     let mut out = Vec::new();

@@ -583,6 +583,8 @@ Destructive (confirm with the user first):
 - `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
   A Git worktree lock stops ordinary removal. Check the reason before retrying.
   Fleet checks Git status again before the move and reports up to five changed paths.
+  Without `force`, commits of a detached `HEAD` that are on no branch, tag, stash or known remote
+  branch refuse removal, recycling and reuse. Run the `git branch` command in the message first.
   Local submodule data requires `force: true`, even after deinitialization.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.

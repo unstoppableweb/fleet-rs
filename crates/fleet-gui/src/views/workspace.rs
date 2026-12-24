@@ -532,6 +532,12 @@ impl Workspace {
                 self.track(&e, cx);
                 (e.into(), Placement::Center, focus)
             }
+            OverlayRequest::ConfirmDismissPlan(plan) => {
+                let e = cx.new(|cx| super::overlay::ConfirmDismissPlan::new(state, plan, cx));
+                let focus = e.focus_handle(cx);
+                self.track(&e, cx);
+                (e.into(), Placement::Center, focus)
+            }
             OverlayRequest::ConfirmRemoveSession { session } => {
                 let e = cx.new(|cx| ConfirmRemoveSession::new(state, session, cx));
                 let focus = e.focus_handle(cx);

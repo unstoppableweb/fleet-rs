@@ -148,5 +148,6 @@ expression: "lines.join(\"\\n\")"
 {"type":"request","data":{"id":144,"body":{"method":"background_job","params":{"session":"ses_0000000000000000000000030c","action":{"kind":"start","argv":["true"]}}}}}
 {"type":"request","data":{"id":145,"body":{"method":"call_session_mcp_tool","params":{"server":"docs","tool":"search","arguments":{}}}}}
 {"type":"request","data":{"id":146,"body":{"method":"github_pr_view","params":{"repo":"acme/widgets","number":42,"fields":["title"]}}}}
-{"type":"request","data":{"id":147,"body":{"method":"list_extension_approvals","params":{"after":null}}}}
-{"type":"request","data":{"id":148,"body":{"method":"edit_extension_approval","params":{"key":{"scope":{"project":"prj_00000000000000000000000104"},"id":"notes","generation":1},"action":"seen"}}}}
+{"type":"request","data":{"id":147,"body":{"method":"dismiss_plan","params":{"session":"ses_0000000000000000000000030c","request":"req_0000000000000000000000060o"}}}}
+{"type":"request","data":{"id":148,"body":{"method":"list_extension_approvals","params":{"after":null}}}}
+{"type":"request","data":{"id":149,"body":{"method":"edit_extension_approval","params":{"key":{"scope":{"project":"prj_00000000000000000000000104"},"id":"notes","generation":1},"action":"seen"}}}}
