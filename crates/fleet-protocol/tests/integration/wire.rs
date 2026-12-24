@@ -4341,7 +4341,7 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
         serde_json::to_value(&selection).unwrap()["extensions"][0],
         row
     );
-    round_trip(&ResponseBody::ProjectPlugins(selection));
+    round_trip(&ResponseBody::ProjectPlugins(selection.into()));
     row["mode"] = json!("declared");
     let selection: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
@@ -4359,7 +4359,7 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
     let restricted: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
     assert!(restricted.active_extension(&entry).is_none());
-    round_trip(&ResponseBody::ProjectPlugins(restricted));
+    round_trip(&ResponseBody::ProjectPlugins(restricted.into()));
     assert!(replace(&row).is_err());
     round_trip(&RequestBody::SetProjectPlugins {
         project: project_id(),
@@ -4397,7 +4397,7 @@ fn consent_wire() {
     info.selection = selection.clone();
     round_trip(&EventBody::SessionPlugins(info.clone()));
     round_trip(&ResponseBody::SessionPlugins(info));
-    round_trip(&ResponseBody::ProjectPlugins(selection));
+    round_trip(&ResponseBody::ProjectPlugins(selection.into()));
     for old in [
         to_value(plugin_selection()).unwrap(),
         to_value(plugin_patch()).unwrap(),

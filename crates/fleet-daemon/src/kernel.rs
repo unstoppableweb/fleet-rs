@@ -3065,12 +3065,13 @@ impl Kernel {
                     "Only the local person can manage extension approvals.",
                 ))
             }
-            R::ListExtensionApprovals { after } => Ok(S::ExtensionApprovals(
+            R::ListExtensionApprovals { after } => Ok(S::ExtensionApprovals({
+                let _guard = self.deps.plugins.selection_lock().lock_owned().await;
                 self.deps
                     .store
                     .read(move |conn| fleet_store::plugins::approvals(conn, after.as_ref()))
-                    .await?,
-            )),
+                    .await?
+            })),
             R::EditExtensionApproval { key, action } => self
                 .deps
                 .plugins
@@ -3166,7 +3167,8 @@ impl Kernel {
                         .plugins
                         .project_selection(project)
                         .await?
-                        .selection,
+                        .selection
+                        .into(),
                 ))
             }
             R::SetProjectPlugins {
@@ -3185,15 +3187,15 @@ impl Kernel {
                         },
                     )
                     .await
-                    .map(|record| S::ProjectPlugins(record.selection))
+                    .map(|record| S::ProjectPlugins(record.selection.into()))
             }
             R::UpdateProjectPlugins { project, patch } => {
                 self.projects.get(project).await?;
                 self.deps
                     .plugins
-                    .change_project_selection(project, SelectionChange::Patch(patch))
+                    .patch_project(project, patch)
                     .await
-                    .map(|record| S::ProjectPlugins(record.selection))
+                    .map(S::ProjectPlugins)
             }
             R::DetectImports {
                 source,

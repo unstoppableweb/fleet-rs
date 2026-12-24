@@ -1724,22 +1724,21 @@ async fn consent_scope() {
         let fleet_protocol::ResponseBody::ExtensionApprovalEdited(message) = result else {
             panic!()
         };
-        assert!(message.contains("2 on, 2 off"), "{message}");
+        assert!(
+            message.contains("2 on, 2 off") && message.contains("fleet plugin approvals"),
+            "{message}"
+        );
         let rows = approvals(kernel, &person).await.rows;
         assert_eq!(rows.len(), 4);
         assert_eq!(rows.iter().filter(|row| row.enabled).count(), 2);
     }
-    let session = inherited.id;
     let rows = approvals(kernel, &person).await.rows;
-    let copy = rows
-        .into_iter()
-        .find(|row| row.key.scope == ApprovalScope::Session(session))
-        .unwrap();
-    assert!(!copy.enabled);
-    let disable = Request::EditExtensionApproval {
-        key: copy.key,
-        action: ApprovalAction::Disable,
-    };
+    let session = inherited.id;
+    let scope = ApprovalScope::Session(session);
+    let copy = rows.iter().find(|row| row.key.scope == scope).unwrap();
+    let key = copy.key.clone();
+    let action = ApprovalAction::Disable;
+    let disable = Request::EditExtensionApproval { key, action };
     kernel.handle(&person, disable).await.unwrap();
     let mut agent = person.clone();
     agent.caller = Caller::Session(SessionCaller {

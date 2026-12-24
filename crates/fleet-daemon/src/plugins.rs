@@ -55,6 +55,7 @@ use fleet_plugins::{
     read_catalog_dir, strip_extension_files, stub_root, validate_extension,
 };
 use fleet_protocol::event::Catalog;
+use fleet_store::plugins::{session_approval_counts, summary};
 use fleet_store::{SelectionScope, Store, WriteCmd};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -1544,9 +1545,7 @@ impl PluginService {
             .iter()
             .position(|item| item.id == key.id)
             .ok_or_else(conflict)?;
-        if matches!(scope, SelectionScope::Session(_)) && !selection.is_enabled(&key.id)
-            || !selection.extensions[index].matches(&self.get(&key.id).await?)
-        {
+        if !selection.extensions[index].matches(&self.get(&key.id).await?) {
             return Err(conflict());
         }
         match action {
@@ -1569,21 +1568,7 @@ impl PluginService {
         let message = match (action, scope) {
             (ApprovalAction::Seen, _) => "Marked as seen".to_owned(),
             (_, SelectionScope::Session(_)) => "Session approval disabled".to_owned(),
-            (_, SelectionScope::Project(project)) => {
-                let count = self
-                    .db
-                    .read(move |conn| {
-                        fleet_store::plugins::session_approval_count(conn, project, &key.id)
-                    })
-                    .await;
-                let remaining = count.map_or_else(
-                    |_| "Could not count remaining session approvals".to_owned(),
-                    |count| format!("{count} session approvals still count"),
-                );
-                format!(
-                    "Project approval disabled. {remaining}. Select Disable for each session to remove them."
-                )
-            }
+            (_, SelectionScope::Project(project)) => self.copy_report(project, vec![key.id]).await,
         };
         drop(guard);
         match scope {
@@ -1597,6 +1582,20 @@ impl PluginService {
             }
         }
         Ok(message)
+    }
+
+    async fn copy_report(&self, project: ProjectId, ids: Vec<CompactString>) -> String {
+        if ids.is_empty() {
+            return String::new();
+        }
+        let counts = self.db.read(session_approval_counts).await;
+        ids.into_iter().map(|id| {
+            let copies = counts.as_ref().map_or_else(
+                |_| "count unavailable".to_owned(),
+                |map| summary(map, project, &id),
+            );
+            format!("{id}: session approvals: {copies}. List: fleet plugin approvals. Remove each: fleet session plugins <session> --disable-extension {id}")
+        }).collect::<Vec<_>>().join("\n")
     }
 
     async fn check_extension_changes(
@@ -1678,6 +1677,33 @@ impl PluginService {
         change: SelectionChange,
     ) -> ServiceResult<SelectionRecord> {
         let _guard = self.selection_lock.lock().await;
+        self.change_project_locked(project, change).await
+    }
+
+    pub(crate) async fn patch_project(
+        &self,
+        project: ProjectId,
+        patch: PluginPatch,
+    ) -> ServiceResult<fleet_protocol::response::ProjectPluginsReply> {
+        let disabled = |change: &ExtensionChange| match change {
+            ExtensionChange::Disable { id } => Some(id.clone()),
+            _ => None,
+        };
+        let ids = patch.extensions.iter().filter_map(disabled).collect();
+        let _guard = self.selection_lock.lock().await;
+        let change = SelectionChange::Patch(patch);
+        let record = self.change_project_locked(project, change).await?;
+        Ok(fleet_protocol::response::ProjectPluginsReply {
+            selection: record.selection,
+            copies: self.copy_report(project, ids).await,
+        })
+    }
+
+    async fn change_project_locked(
+        &self,
+        project: ProjectId,
+        change: SelectionChange,
+    ) -> ServiceResult<SelectionRecord> {
         let current = self.project_record(project).await?;
         let exists = current.is_some();
         let current = current.unwrap_or_default();

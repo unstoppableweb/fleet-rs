@@ -56,9 +56,16 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
             } else if rows.is_empty() {
                 line("No current extension approvals")?;
             } else {
+                use fleet_core::plugins::ApprovalScope::Session;
+                let (mut on, mut off) = (0, 0);
                 for row in rows {
+                    if matches!(row.key.scope, Session(_)) {
+                        on += usize::from(row.enabled);
+                        off += usize::from(!row.enabled);
+                    }
                     line(&crate::render::terminal_safe(&row.to_string()))?;
                 }
+                line(&format!("Session approvals: {on} on, {off} off"))?;
             }
         }
         PluginCommand::List => {
@@ -375,13 +382,15 @@ pub(crate) async fn project(
         Change::None => client
             .project_plugins(id)
             .await
-            .context("get project plugins")?,
+            .context("get project plugins")?
+            .into(),
         Change::Replace(selection) => client
             .set_project_plugins_with_mcp(id, selection, None)
             .await
-            .context("set project plugins")?,
+            .context("set project plugins")?
+            .into(),
         Change::Patch(patch) => client
-            .update_project_plugins(id, patch)
+            .patch_project_plugins(id, patch)
             .await
             .context("update project plugins")?,
     };
@@ -391,8 +400,11 @@ pub(crate) async fn project(
         line(&format!(
             "default plugins of project {project} (new sessions start with these):"
         ))?;
-        for text in selection_lines(&selection) {
+        for text in selection_lines(&selection.selection) {
             line(&format!("  {text}"))?;
+        }
+        for text in selection.copies.lines() {
+            line(text)?;
         }
     }
     Ok(())

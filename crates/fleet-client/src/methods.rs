@@ -1560,7 +1560,7 @@ impl Client {
 
     /// A project's default plugin selection.
     pub async fn project_plugins(&self, project: ProjectId) -> Result<PluginSelection> {
-        expect!(self, RequestBody::GetProjectPlugins { project }, ResponseBody::ProjectPlugins(selection) => selection)
+        expect!(self, RequestBody::GetProjectPlugins { project }, ResponseBody::ProjectPlugins(reply) => reply.selection)
     }
 
     /// Replaces a project's default plugin selection.
@@ -1582,7 +1582,7 @@ impl Client {
         mcp_servers: Option<Vec<CompactString>>,
     ) -> Result<PluginSelection> {
         selection.extensions.clear();
-        expect!(self, RequestBody::SetProjectPlugins { project, selection, mcp_servers }, ResponseBody::ProjectPlugins(selection) => selection)
+        expect!(self, RequestBody::SetProjectPlugins { project, selection, mcp_servers }, ResponseBody::ProjectPlugins(reply) => reply.selection)
     }
 
     /// Changes a project's default plugin selection incrementally.
@@ -1591,7 +1591,15 @@ impl Client {
         project: ProjectId,
         patch: PluginPatch,
     ) -> Result<PluginSelection> {
-        expect!(self, RequestBody::UpdateProjectPlugins { project, patch }, ResponseBody::ProjectPlugins(selection) => selection)
+        Ok(self.patch_project_plugins(project, patch).await?.selection)
+    }
+
+    pub async fn patch_project_plugins(
+        &self,
+        project: ProjectId,
+        patch: PluginPatch,
+    ) -> Result<fleet_protocol::response::ProjectPluginsReply> {
+        expect!(self, RequestBody::UpdateProjectPlugins { project, patch }, ResponseBody::ProjectPlugins(reply) => reply)
     }
 
     /// Creates a session (and starts its first turn if
