@@ -153,10 +153,11 @@ pub enum CompactResult {
 }
 
 /// Where a send is on a connection that understands queued replies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnSubmission {
     /// The adapter accepted the turn or steer.
     Started(TurnId),
+    Replayed(TurnId, fleet_protocol::response::TurnReplay),
     Held(TurnId),
     /// The request is in the tree's slot queue and has not started a turn.
     Queued {
@@ -521,9 +522,11 @@ impl Client {
         expect!(self, RequestBody::UpdateProject { id, local_repo: None, source: Some(source), allow_unrelated_history, reuse }, ResponseBody::Project(project) => project)
     }
 
-    /// Removes a project.
-    pub async fn remove_project(&self, id: ProjectId) -> Result<()> {
-        self.acknowledged(RequestBody::RemoveProject { id }).await
+    /// Removes a project; `force` (the person only) also removes one whose
+    /// mirror has work that no known remote branch has.
+    pub async fn remove_project(&self, id: ProjectId, force: bool) -> Result<()> {
+        self.acknowledged(RequestBody::RemoveProject { id, force })
+            .await
     }
 
     // -- worktrees ------------------------------------------------------------
@@ -1630,7 +1633,7 @@ impl Client {
         source_label: Option<CompactString>,
     ) -> Result<TurnSubmission> {
         self.check_attachments(&input, "send_turn")?;
-        let hold = meta.hold_if_busy && meta.idempotency_key.is_none();
+        let hold = (meta.next_turn || meta.hold_if_busy) && meta.idempotency_key.is_none();
         if hold {
             meta.delegate_fallback_key
                 .get_or_insert_with(|| TurnId::new().to_string().into());
@@ -1647,6 +1650,7 @@ impl Client {
         };
         match self.request_with(meta, body).await? {
             ResponseBody::TurnStarted { turn } => Ok(TurnSubmission::Started(turn)),
+            ResponseBody::TurnReplayed { turn, state } => Ok(TurnSubmission::Replayed(turn, state)),
             ResponseBody::TurnHeld { turn, .. } if hold => Ok(TurnSubmission::Held(turn)),
             ResponseBody::TurnQueued {
                 turn,
@@ -1739,6 +1743,12 @@ impl Client {
             decision,
         })
         .await
+    }
+
+    /// Withdraw an unanswered plan without resuming its session.
+    pub async fn dismiss_plan(&self, session: SessionId, request: RequestId) -> Result<()> {
+        self.acknowledged(RequestBody::DismissPlan { session, request })
+            .await
     }
 
     /// Start a daemon-owned job or read its private result.

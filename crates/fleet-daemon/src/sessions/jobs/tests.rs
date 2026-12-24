@@ -118,6 +118,37 @@ async fn private_tails_survive_reap_without_trace_output() {
 }
 
 #[tokio::test]
+async fn output_hides_session_credentials_also_at_the_cut() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let id = SessionId::new();
+    let value = format!("{id}.{}", "ab".repeat(32));
+    // The cut keeps the last 35 characters of the first value.
+    let pad = " ".repeat(TAIL - 35 - 1 - value.len());
+    let text = format!("{value} {value}{pad}");
+    let script = "printf %s \"$1\"; printf %s \"$1\" >&2";
+    let argv = ["sh", "-c", script, "sh", &text];
+    let key = rig.start(&mut jobs, &argv).unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+    let Some(Lookup::Complete(output)) = jobs.lookup(&key) else {
+        panic!("missing output")
+    };
+    let shown = format!(" {id}.[redacted]{pad}");
+    assert!(output.stdout == shown && output.stderr == shown);
+    assert!(output.stdout_cut && output.stderr_cut);
+
+    let key = start_agent(&rig, &mut jobs, &argv);
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+    let reply = jobs.agent_snapshot(&key, false).unwrap();
+    assert_eq!(reply.status, JobStatus::Exited(0));
+    assert!(reply.stdout == shown && reply.stderr == shown);
+    assert!(reply.stdout_cut && reply.stderr_cut);
+    rig.drained();
+}
+
+#[tokio::test]
 async fn child_gets_only_the_fixed_path() {
     let rig = Rig::new();
     let mut jobs = rig.open();
@@ -334,20 +365,17 @@ async fn agent_job_returns_status_until_exit_and_stops_only_the_selected_job() {
     rig.drained();
 }
 
+fn start_agent(rig: &Rig, jobs: &mut Registry, argv: &[&str]) -> Key {
+    let cwd = rig.home.path().to_owned();
+    let launch = Launch::agent(cwd, &DaemonConfig::default(), None, LIFETIME).unwrap();
+    jobs.start(args(argv), move |_| Ok(launch)).unwrap()
+}
+
 #[tokio::test]
 async fn completed_worker_still_reports_spawn_before_exit() {
     let rig = Rig::new();
     let mut jobs = rig.open();
-    let launch = Launch::agent(
-        rig.home.path().to_owned(),
-        &DaemonConfig::default(),
-        None,
-        LIFETIME,
-    )
-    .unwrap();
-    let key = jobs
-        .start(args(&["/bin/sh", "-c", "exit 7"]), move |_| Ok(launch))
-        .unwrap();
+    let key = start_agent(&rig, &mut jobs, &["/bin/sh", "-c", "exit 7"]);
     timeout(Duration::from_secs(10), async {
         while !jobs.active[0].worker.is_finished() {
             tokio::task::yield_now().await;

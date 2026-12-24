@@ -328,9 +328,13 @@ pub mod feature {
     /// `TurnStarted` when a person's send needs a delegate slot.
     /// A daemon advertising this feature also honours `send_turn.if_busy`.
     pub const QUEUED_TURN_REPLIES: &str = "send_turn.queued_reply";
+    pub const REPLAYED_TURN_REPLIES: &str = "send_turn.replayed_reply";
 
     /// The peer supports held replies to `send_turn`.
     pub const HELD_TURN_REPLIES: &str = "send_turn.held_reply";
+
+    /// `send_turn` supports explicit `meta.next_turn` on every harness.
+    pub const NEXT_TURN: &str = "send_turn.next_turn";
 
     /// `send_turn` and `steer` honour `TurnInput::attachments` (and
     /// `stage_attachment` takes uploads). An older daemon ignores the field
@@ -340,6 +344,7 @@ pub mod feature {
 
     /// Session rows, creation and settings honour inference speed.
     pub const SESSION_SPEED: &str = "session.speed";
+    pub const SESSION_NATIVE_SUBAGENTS: &str = "session.disable_native_subagents";
     pub const SESSION_SELECT: &str = "session.select";
     pub const SESSION_ROUTED_SELECT: &str = "session.routed_select";
 
@@ -353,6 +358,8 @@ pub mod feature {
     /// `config.toml` says, fixed for the daemon's life.
     pub const CLAUDE_SETTING_SOURCES: &str = "claude.setting_sources";
 
+    /// `remove_project` refuses to delete local work, and honours `force`.
+    pub const REMOVE_PROJECT_FORCE: &str = "remove_project.force";
     /// `update_project` honours `source` (a git URL of the same repository).
     pub const UPDATE_PROJECT_SOURCE: &str = "update_project.source";
     /// `update_project` accepts an explicit opt-in for unrelated source history.
@@ -555,6 +562,7 @@ pub mod feature {
     /// Every feature this build serves.
     pub const ALL: &[&str] = &[
         ADD_PROJECT_SEED_FROM,
+        REMOVE_PROJECT_FORCE,
         UPDATE_PROJECT_SOURCE,
         UPDATE_PROJECT_ALLOW_UNRELATED_HISTORY,
         RETRY_PROJECT_DEFAULT_BRANCH,
@@ -564,9 +572,12 @@ pub mod feature {
         TURN_ATTACHMENTS,
         SEND_TURN_OPTIONS,
         QUEUED_TURN_REPLIES,
+        REPLAYED_TURN_REPLIES,
         HELD_TURN_REPLIES,
+        NEXT_TURN,
         SESSION_SETTINGS_PERMISSION_MODE,
         SESSION_SPEED,
+        SESSION_NATIVE_SUBAGENTS,
         SESSION_SELECT,
         SESSION_ROUTED_SELECT,
         CLAUDE_SETTING_SOURCES,

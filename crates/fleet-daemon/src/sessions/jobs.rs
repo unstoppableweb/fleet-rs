@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use fleet_core::event::{Provenance, TurnInput};
 use fleet_core::model::PermissionMode;
+use fleet_core::session_credential::{cut_start, redact};
 use fleet_core::{SessionId, WorktreeId};
 use fleet_proc::{
     Child, ExitKind, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode, Supervisor,
@@ -34,6 +35,8 @@ mod agent;
 use agent::Launch;
 
 const TAIL: usize = 4096;
+/// One byte more than a reply shows, so that `clip` sees a cut start.
+const KEEP: usize = TAIL + 1;
 const LIFETIME: Duration = Duration::from_mins(30);
 const RETENTION: Duration = Duration::from_mins(15);
 const REAP_GRACE: Duration = Duration::from_mins(15);
@@ -778,7 +781,7 @@ impl Registry {
                     .label("background job")
                     .stdin(StdioMode::Null)
                     .env(env)
-                    .stderr_tail_bytes(TAIL)
+                    .stderr_tail_bytes(KEEP)
                     .private_stderr()
                     .args(argv);
                 let mut refused = false;
@@ -985,7 +988,7 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, bytes: &mut Vec<u8>) -> bool {
             Ok(0) => return cut,
             Err(_) => return true,
             Ok(count) => {
-                let excess = (bytes.len() + count).saturating_sub(TAIL);
+                let excess = (bytes.len() + count).saturating_sub(KEEP);
                 cut |= excess > 0;
                 bytes.drain(..excess);
                 bytes.extend_from_slice(&chunk[..count]);
@@ -996,7 +999,8 @@ async fn drain(mut pipe: impl AsyncRead + Unpin, bytes: &mut Vec<u8>) -> bool {
 
 fn clip(text: &mut String) -> bool {
     let excess = text.len().saturating_sub(TAIL);
-    text.drain(..text.ceil_char_boundary(excess));
+    text.drain(..cut_start(text, excess));
+    redact(text);
     excess > 0
 }
 
@@ -1149,7 +1153,7 @@ async fn collect(
     agent: bool,
 ) -> ServiceResult<Output> {
     let pipe = child.take_stdout().ok_or_else(failed)?;
-    let mut bytes = Vec::with_capacity(TAIL);
+    let mut bytes = Vec::with_capacity(KEEP);
     let (status, stdout_cut) = {
         let wait = job.wait(&child, &pool, deadline);
         let read = drain(pipe, &mut bytes);

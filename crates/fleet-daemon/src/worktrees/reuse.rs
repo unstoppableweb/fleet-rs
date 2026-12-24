@@ -208,12 +208,20 @@ impl Inner {
                     row.slug
                 )));
             }
-            let status = fleet_git::status(&self.deps.git, &row.path, Priority::Interactive)
-                .await
-                .map_err(map_git)?;
-            if !status.is_dirty() {
-                return Ok(Some((claim, row)));
-            }
+            let checked = fleet_git::status::status_for_removal(&self.deps.git, &row.path).await;
+            let refused = match checked {
+                Ok((status, _)) if !status.is_dirty() => return Ok(Some((claim, row))),
+                Ok((status, _)) => format!(
+                    "worktree {} changed since it was recycled ({} staged, {} unstaged, \
+                     {} untracked, {} conflicted); pass force to reset it, deleting those changes",
+                    row.slug, status.staged, status.unstaged, status.untracked, status.conflicted
+                ),
+                Err(GitError::RemovalRefused(why)) => format!(
+                    "worktree {} was not reused: {why}. Pass force to reset it anyway",
+                    row.slug
+                ),
+                Err(e) => return Err(map_git(e)),
+            };
             if req.worktree.is_none() {
                 // Edited since it was recycled: leave it for a person, and
                 // after a few of those answer "none recyclable", so the caller
@@ -225,11 +233,7 @@ impl Inner {
                 }
                 continue;
             }
-            return Err(ServiceError::conflict(format!(
-                "worktree {} changed since it was recycled ({} staged, {} unstaged, {} untracked, \
-                 {} conflicted); pass force to reset it, deleting those changes",
-                row.slug, status.staged, status.unstaged, status.untracked, status.conflicted
-            )));
+            return Err(ServiceError::conflict(refused));
         }
     }
 
@@ -320,7 +324,7 @@ impl Inner {
         else {
             return Ok(None);
         };
-        self.settle_interrupted(id).await;
+        self.settle_recorded(id, &op).await?;
         if let Some(entry) = self.ready_entry(id) {
             return Ok(Some(entry));
         }
@@ -859,6 +863,14 @@ impl Inner {
                     "reuse intent does not match checkout",
                 ));
             }
+            // The reset needs the absolute registration that Fleet wrote.
+            let link = project.mirror_path.join("worktrees").join(&intent.admin);
+            let link = tokio::fs::read_to_string(link.join("gitdir")).await;
+            if !link.is_ok_and(|link| Path::new(&link).is_absolute()) {
+                return Err(ServiceError::conflict(
+                    "reuse registration is not absolute; checkout left untouched",
+                ));
+            }
             crate::projects::validate_reuse(&fleet_core::model::WorktreeReuse {
                 warm_pool: None,
                 keep: intent
@@ -907,7 +919,7 @@ impl Inner {
         }
         .await;
         if let Err(error) = recovered {
-            // Never discard_partial: the directory contains the warm build cache.
+            // The directory stays: it contains the warm build cache.
             if !self
                 .state
                 .read()
