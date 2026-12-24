@@ -139,13 +139,13 @@ impl Broker {
         }
         match stored? {
             None if original.is_none() => Ok(None),
-            verdict => Self::claimed_turn(verdict).map(Some),
+            verdict => Self::claimed_turn(verdict.as_ref()).map(Some),
         }
     }
 
-    fn claimed_turn(verdict: Option<PersonVerdict>) -> ServiceResult<TurnId> {
+    fn claimed_turn(verdict: Option<&PersonVerdict>) -> ServiceResult<TurnId> {
         match verdict {
-            Some(PersonVerdict::Sent(turn)) => Ok(turn),
+            Some(PersonVerdict::Sent(turn)) => Ok(*turn),
             Some(PersonVerdict::Mismatch) => Err(mismatch()),
             None | Some(PersonVerdict::Unknown) => Err(ServiceError::unavailable(
                 "submission of the earlier send is not confirmed; look at the transcript, then send again with a new key",
@@ -561,7 +561,7 @@ impl Inner {
             let verdict = store
                 .read(move |conn| person_verdict(conn, child, wake.key, wake.request))
                 .await?;
-            return Broker::claimed_turn(verdict);
+            return Broker::claimed_turn(verdict.as_ref());
         }
         sent
     }
