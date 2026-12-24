@@ -1739,8 +1739,8 @@ async fn consent_scope() {
     let rows = approvals(kernel, &person).await.rows;
     let session = inherited.id;
     let scope = ApprovalScope::Session(session);
-    let copy = rows.iter().find(|row| row.key.scope == scope).unwrap();
-    let key = copy.key.clone();
+    let copy = rows.into_iter().find(|row| row.key.scope == scope).unwrap();
+    let key = copy.key;
     let action = ApprovalAction::Disable;
     let disable = Request::EditExtensionApproval { key, action };
     kernel.handle(&person, disable).await.unwrap();

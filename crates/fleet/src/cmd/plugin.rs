@@ -41,6 +41,10 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
         PluginCommand::Update(args) => return update(ctx, &client, args).await,
         PluginCommand::Usage { name } => usage(ctx, &client, name.as_deref()).await?,
         PluginCommand::Approvals => {
+            if let Some(notice) = client.approval_copy_notice() {
+                crate::out::note(notice);
+                return Ok(ExitCode::FAILURE);
+            }
             let mut after = None;
             let mut rows = Vec::new();
             loop {
@@ -403,9 +407,7 @@ pub(crate) async fn project(
         for text in selection_lines(&selection.selection) {
             line(&format!("  {text}"))?;
         }
-        for text in selection.copies.lines() {
-            line(text)?;
-        }
+        selection.copies.lines().try_for_each(line)?;
     }
     Ok(())
 }

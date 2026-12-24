@@ -677,6 +677,13 @@ pub struct PluginPatch {
 }
 
 impl PluginPatch {
+    pub fn disabled_extensions(&self) -> impl Iterator<Item = &CompactString> {
+        self.extensions.iter().filter_map(|change| match change {
+            ExtensionChange::Disable { id } => Some(id),
+            _ => None,
+        })
+    }
+
     /// Whether the patch changes nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {

@@ -6408,7 +6408,6 @@ fn revoke_consent_after_skill_removal() {
 
 #[tokio::test]
 async fn approval_copies_on_an_older_daemon() {
-    use fleet_core::plugins::{ExtensionChange, PluginPatch, PluginSelection};
     use fleet_protocol::RequestBody::UpdateProjectPlugins;
     let mut old = fleet_protocol::Manifest::current();
     old.features.retain(|name| name != "extensions.copies");
@@ -6416,18 +6415,16 @@ async fn approval_copies_on_an_older_daemon() {
     let project = fleet_core::ProjectId::new();
     let id = project.to_string();
     let args = ["project", "plugins", &id, "--disable-extension", "notes"];
-    let mut patch = PluginPatch::default();
-    let disable = ExtensionChange::Disable { id: "notes".into() };
-    patch.extensions.push(disable);
+    let patch = serde_json::json!({"extensions":[{"op":"disable","id":"notes"}]});
+    let patch = serde_json::from_value(patch).unwrap();
     let request = UpdateProjectPlugins { project, patch };
-    let data = PluginSelection::none();
-    let reply = serde_json::json!({"ok":{"type":"project_plugins","data":data}});
+    let reply = serde_json::json!({"ok":{"type":"project_plugins","data":{}}});
     let run = async |mut cmd: tokio::process::Command| cmd.output().await.unwrap();
     let out = run_with_contract_daemon(&args, old.clone(), [(request, reply)], run).await;
     let answer = String::from_utf8(out.stdout).unwrap();
     assert_eq!(answer.lines().next_back(), Some(notice));
     let out = run_with_contract_daemon(&["plugin", "approvals"], old, [], run).await;
-    assert!(out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains(notice));
+    assert!(out.stdout.is_empty() && out.stderr == format!("{notice}\n").as_bytes());
 }
 
 #[test]

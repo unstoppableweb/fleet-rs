@@ -3190,12 +3190,16 @@ impl Kernel {
                     .map(|record| S::ProjectPlugins(record.selection.into()))
             }
             R::UpdateProjectPlugins { project, patch } => {
+                use fleet_protocol::response::ProjectPluginsReply;
                 self.projects.get(project).await?;
-                self.deps
-                    .plugins
-                    .patch_project(project, patch)
-                    .await
-                    .map(S::ProjectPlugins)
+                let plugins = &self.deps.plugins;
+                let ids = patch.disabled_extensions().cloned().collect();
+                let change = SelectionChange::Patch(patch);
+                let _guard = plugins.selection_lock().lock_owned().await;
+                let record = plugins.change_project_locked(project, change).await?;
+                let selection = record.selection;
+                let copies = plugins.copy_report(project, ids).await;
+                Ok(S::ProjectPlugins(ProjectPluginsReply { selection, copies }))
             }
             R::DetectImports {
                 source,

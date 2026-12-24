@@ -383,6 +383,7 @@ pub mod feature {
     pub const MCP_SERVERS_SELECTION: &str = "mcp_servers.selection";
     /// Person-only changes to session and project extension approvals.
     pub const EXTENSION_CONSENT: &str = "extensions.consent";
+    pub const EXTENSION_COPIES: &str = "extensions.copies";
     /// The daemon stores a catalog of managed MCP servers and supports the
     /// catalog read and mutation requests.
     pub const MCP_SERVERS_CATALOG: &str = "mcp_servers.catalog";
@@ -598,6 +599,7 @@ pub mod feature {
         MCP_SERVERS_OAUTH,
         MCP_SERVERS_SELECTION,
         EXTENSION_CONSENT,
+        EXTENSION_COPIES,
         WORKTREE_DIFF_STATS,
         WORKTREE_CREATED_BY,
         WORKTREE_CREATED_BY_SESSION,

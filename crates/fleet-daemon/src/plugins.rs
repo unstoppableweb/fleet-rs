@@ -1584,7 +1584,7 @@ impl PluginService {
         Ok(message)
     }
 
-    async fn copy_report(&self, project: ProjectId, ids: Vec<CompactString>) -> String {
+    pub(crate) async fn copy_report(&self, project: ProjectId, ids: Vec<CompactString>) -> String {
         if ids.is_empty() {
             return String::new();
         }
@@ -1680,26 +1680,7 @@ impl PluginService {
         self.change_project_locked(project, change).await
     }
 
-    pub(crate) async fn patch_project(
-        &self,
-        project: ProjectId,
-        patch: PluginPatch,
-    ) -> ServiceResult<fleet_protocol::response::ProjectPluginsReply> {
-        let disabled = |change: &ExtensionChange| match change {
-            ExtensionChange::Disable { id } => Some(id.clone()),
-            _ => None,
-        };
-        let ids = patch.extensions.iter().filter_map(disabled).collect();
-        let _guard = self.selection_lock.lock().await;
-        let change = SelectionChange::Patch(patch);
-        let record = self.change_project_locked(project, change).await?;
-        Ok(fleet_protocol::response::ProjectPluginsReply {
-            selection: record.selection,
-            copies: self.copy_report(project, ids).await,
-        })
-    }
-
-    async fn change_project_locked(
+    pub(crate) async fn change_project_locked(
         &self,
         project: ProjectId,
         change: SelectionChange,

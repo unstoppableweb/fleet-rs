@@ -118,6 +118,7 @@ the known requesting session ID in `approval.session`. The notice reports a chan
 does not prove who made it. A project change does not revoke session copies.
 `fleet project plugins <project> --disable-extension ID` reports copies with the
 plugin on and off (`copies` in JSON). The list includes both. Text quotes titles.
+An older daemon cannot list switched-off copies. Only the owner restarts Fleet.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.
 New project sessions, forks and delegated children copy current project approvals
@@ -245,7 +246,7 @@ fleet session route <ses>                              # requests, rejections, s
   named by a gateway credential or a proxy client or management key, even for sessions
   with no endpoint. Explicit session assignments still apply. ACP also keeps explicit
   agent or preset values unless the session overrides them.
-  After removing or changing every entry that names the variable, restart the daemon to
+  After all references to the variable are gone, the owner restarts the daemon to
   restore normal inheritance.
 - A session picks its route once per open. A resumed session gets a fresh route from its
   recorded profile, or native sign-in when none is recorded; defaults are not reapplied.

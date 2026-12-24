@@ -1407,10 +1407,18 @@ impl Client {
 
     // -- plugins ----------------------------------------------------------------
 
+    pub fn approval_copy_notice(&self) -> Option<&'static str> {
+        use fleet_protocol::handshake::feature::EXTENSION_COPIES;
+        (!self.manifest().has_feature(EXTENSION_COPIES)).then_some("The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.")
+    }
+
     pub async fn extension_approvals(
         &self,
         after: Option<fleet_core::plugins::ApprovalCursor>,
     ) -> Result<fleet_core::plugins::ApprovalPage> {
+        if let Some(notice) = self.approval_copy_notice() {
+            return Err(fleet_protocol::ProtoError::unsupported(notice).into());
+        }
         expect!(self, RequestBody::ListExtensionApprovals { after }, ResponseBody::ExtensionApprovals(page) => page)
     }
 
@@ -1419,7 +1427,10 @@ impl Client {
         key: fleet_core::plugins::ApprovalKey,
         action: fleet_core::plugins::ApprovalAction,
     ) -> Result<String> {
-        expect!(self, RequestBody::EditExtensionApproval { key, action }, ResponseBody::ExtensionApprovalEdited(message) => message)
+        use fleet_core::plugins::{ApprovalAction::Disable, ApprovalScope::Project};
+        let removing = matches!((key.scope, action), (Project(_), Disable));
+        let notice = self.approval_copy_notice().filter(|_| removing);
+        expect!(self, RequestBody::EditExtensionApproval { key, action }, ResponseBody::ExtensionApprovalEdited(message) => notice.map_or(message, str::to_owned))
     }
 
     /// The plugin catalog with each plugin's inventory.
@@ -1599,7 +1610,12 @@ impl Client {
         project: ProjectId,
         patch: PluginPatch,
     ) -> Result<fleet_protocol::response::ProjectPluginsReply> {
-        expect!(self, RequestBody::UpdateProjectPlugins { project, patch }, ResponseBody::ProjectPlugins(reply) => reply)
+        let removing = patch.disabled_extensions().next().is_some();
+        let mut reply = expect!(self, RequestBody::UpdateProjectPlugins { project, patch }, ResponseBody::ProjectPlugins(reply) => reply)?;
+        if removing && let Some(notice) = self.approval_copy_notice() {
+            reply.copies = notice.into();
+        }
+        Ok(reply)
     }
 
     /// Creates a session (and starts its first turn if
