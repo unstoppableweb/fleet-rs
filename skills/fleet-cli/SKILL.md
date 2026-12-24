@@ -517,6 +517,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   must support generation xattrs, directory fsync and atomic no-replace rename.
   The private namespace defends operator and cooperative races; deliberate
   same-UID tampering inside it is outside the contract.
+  On Windows, `in_job: true` means fleetd runs in the job of this window: it can end when the
+  window closes. Start and status say so.
 
 - Inside an agent session (fleet sets `FLEET_SESSION_CREDENTIAL` and
   `FLEET_SESSION_HOME`, the chain of data roots above you), a command never
