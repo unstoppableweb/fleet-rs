@@ -344,16 +344,49 @@ const GIT_CFG_OUT_LIMIT: usize = 4 * 1024 * 1024;
 #[cfg(windows)]
 const GIT_CFG_CACHE_BYTES_LIMIT: usize = 8 * 1024 * 1024;
 #[cfg(windows)]
-type GitConfigCacheState = (
-    std::collections::HashMap<fleet_core::win_fs::StableFileId, Option<Vec<u8>>>,
-    usize,
-);
+type GitConfigCacheState = (std::collections::HashMap<Vec<u8>, bool>, usize);
+#[cfg(windows)]
+static GIT_CFG_SLOT: std::sync::OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
 #[cfg(windows)]
 thread_local! {
     static GIT_CFG_CACHE: std::cell::RefCell<Option<GitConfigCacheState>> =
         const { std::cell::RefCell::new(None) };
     #[cfg(test)]
     static GIT_CFG_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(windows)]
+struct GitConfigSlotGuard;
+
+#[cfg(windows)]
+impl Drop for GitConfigSlotGuard {
+    fn drop(&mut self) {
+        let (mu, cv) = GIT_CFG_SLOT.get_or_init(Default::default);
+        *mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        cv.notify_one();
+    }
+}
+
+#[cfg(windows)]
+fn acquire_git_config_slot(deadline: std::time::Instant) -> Option<GitConfigSlotGuard> {
+    let (mu, cv) = GIT_CFG_SLOT.get_or_init(Default::default);
+    let mut busy = mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *busy {
+        let rem = deadline.checked_duration_since(std::time::Instant::now())?;
+        if rem.is_zero() {
+            return None;
+        }
+        let (g, res) = cv
+            .wait_timeout_while(busy, rem, |b| *b)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        busy = g;
+        if *busy && res.timed_out() {
+            return None;
+        }
+    }
+    *busy = true;
+    Some(GitConfigSlotGuard)
 }
 
 /// Scoped per-pass deduplication guard for Windows Git config checks.
@@ -435,20 +468,11 @@ fn check_git_config_bytes_with(
     extra_env: &[(&str, &std::ffi::OsStr)],
     limit: usize,
 ) -> bool {
-    use std::io::{Read as _, Write as _};
-    use std::os::windows::process::CommandExt as _;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
     #[cfg(test)]
     GIT_CFG_SPAWNS.with(|n| n.set(n.get() + 1));
 
-    let mut cmd = Command::new("git");
-    cmd.args(["config", "--file", "-", "--no-includes", "--null", "--list"])
-        .creation_flags(0x0800_0000)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["config", "--file", "-", "--no-includes", "--null", "--list"]);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -457,6 +481,29 @@ fn check_git_config_bytes_with(
     if tmp.is_dir() {
         cmd.current_dir(tmp);
     }
+    check_git_config_cmd(&mut cmd, bytes, limit, std::time::Duration::from_secs(10))
+}
+
+#[cfg(windows)]
+fn check_git_config_cmd(
+    cmd: &mut std::process::Command,
+    bytes: &[u8],
+    limit: usize,
+    timeout: std::time::Duration,
+) -> bool {
+    use std::io::{Read as _, Write as _};
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + timeout;
+    let Some(_slot) = acquire_git_config_slot(deadline) else {
+        return false;
+    };
+    cmd.creation_flags(0x0800_0000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
@@ -468,22 +515,27 @@ fn check_git_config_bytes_with(
         return false;
     };
     let input = bytes.to_vec();
-    let Ok(w) = std::thread::Builder::new().spawn(move || {
-        let _ = sin.write_all(&input);
-    }) else {
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = sin.write_all(&input);
+        })
+        .is_err()
+    {
         stop(&mut child);
         return false;
-    };
+    }
     let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    let Ok(r) = std::thread::Builder::new().spawn(move || {
-        let mut out = Vec::new();
-        sout.take(cap).read_to_end(&mut out).map(|_| out)
-    }) else {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let mut out = Vec::new();
+            let _ = tx.send(sout.take(cap).read_to_end(&mut out).map(|_| out));
+        })
+        .is_err()
+    {
         stop(&mut child);
-        let _ = w.join();
         return false;
-    };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    }
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -494,11 +546,13 @@ fn check_git_config_bytes_with(
             }
         }
     };
-    let _ = w.join();
-    let Ok(Ok(out)) = r.join() else {
+    if !status.is_some_and(|st| st.success()) {
+        return false;
+    }
+    let Ok(Ok(out)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
         return false;
     };
-    status.is_some_and(|s| s.success()) && validate_git_config_list(&out, limit)
+    validate_git_config_list(&out, limit)
 }
 
 #[cfg(windows)]
@@ -514,35 +568,31 @@ fn check_owned_git_config(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
         Err(e) => return Err(dat(e)),
     };
     wf::ensure_handle_on_local_disk(&file).map_err(map_local_disk_err)?;
-    let id = wf::file_identity(&file)
-        .map_err(dat)?
-        .stable_id()
-        .map_err(dat)?;
-    if let Some(hit) =
-        GIT_CFG_CACHE.with(|c| c.borrow().as_ref().and_then(|(m, _)| m.get(&id).cloned()))
-    {
-        return hit.map_or_else(|| Err(refuse()), |b| Ok(Some(b)));
-    }
     let mut bytes = Vec::new();
     file.take(CONFIG_LIMIT + 1)
         .read_to_end(&mut bytes)
         .map_err(dat)?;
-    let ok = bytes.len() as u64 <= CONFIG_LIMIT
-        && check_git_config_bytes_with(&bytes, &[], GIT_CFG_OUT_LIMIT);
-    GIT_CFG_CACHE.with(|c| {
-        if let Some((m, used)) = c.borrow_mut().as_mut() {
-            if !ok {
-                m.insert(id, None);
-            } else if used.saturating_add(bytes.len()) <= GIT_CFG_CACHE_BYTES_LIMIT {
-                *used += bytes.len();
-                m.insert(id, Some(bytes.clone()));
-            }
-        }
-    });
-    if !ok {
+    if bytes.len() as u64 > CONFIG_LIMIT {
         return Err(refuse());
     }
-    Ok(Some(bytes))
+    if let Some(ok) = GIT_CFG_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|(m, _)| m.get(&bytes).copied())
+    }) {
+        return if ok { Ok(Some(bytes)) } else { Err(refuse()) };
+    }
+    let ok = check_git_config_bytes_with(&bytes, &[], GIT_CFG_OUT_LIMIT);
+    GIT_CFG_CACHE.with(|c| {
+        if let Some((m, used)) = c.borrow_mut().as_mut()
+            && !m.contains_key(&bytes)
+            && used.saturating_add(bytes.len()) <= GIT_CFG_CACHE_BYTES_LIMIT
+        {
+            *used += bytes.len();
+            m.insert(bytes.clone(), ok);
+        }
+    });
+    if ok { Ok(Some(bytes)) } else { Err(refuse()) }
 }
 
 #[cfg(windows)]
@@ -1190,6 +1240,11 @@ mod tests {
             let second = chk(&fresh).unwrap().unwrap();
             assert!(first == second && !first.is_empty() && is_dat(&pr) && is_dat(&pr));
             assert_eq!(GIT_CFG_SPAWNS.with(std::cell::Cell::get), 2);
+            let fc = fresh.join(".git/config");
+            let saved = fs::read(&fc).unwrap();
+            fs::write(&fc, "[include]\n\tpath = x\n").unwrap();
+            assert!(is_dat(&fresh) && GIT_CFG_SPAWNS.with(std::cell::Cell::get) == 3);
+            fs::write(&fc, &saved).unwrap();
         }
         GIT_CFG_SPAWNS.with(|n| n.set(0));
         assert!(chk(&fresh).is_ok() && GIT_CFG_SPAWNS.with(std::cell::Cell::get) == 1);
@@ -1233,6 +1288,83 @@ mod tests {
             }
         }
         assert!(g_ok > 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_git_cfg_grandchild_stdout_helper() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+        let Some(gate) = std::env::var_os("FLEET_TEST_HOLD_GATE") else {
+            return;
+        };
+        match std::env::var("FLEET_TEST_HOLD_STDOUT").ok().as_deref() {
+            Some("parent") => {
+                let mut child = Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "canopy::projects::tests::windows_git_cfg_grandchild_stdout_helper",
+                    ])
+                    .env("FLEET_TEST_HOLD_STDOUT", "child")
+                    .env("FLEET_TEST_HOLD_GATE", gate)
+                    .creation_flags(0x0800_0000)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::null());
+                #[allow(
+                    clippy::zombie_processes,
+                    reason = "grandchild holds stdout open after parent exits"
+                )]
+                let _ = child.spawn().unwrap();
+            }
+            Some("child") => {
+                let gate = std::path::PathBuf::from(gate);
+                let _ = std::fs::write(gate.with_extension("up"), b"");
+                for _ in 0..150 {
+                    if !gate.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_git_config_bounds_reader_and_slot() {
+        use std::time::{Duration, Instant};
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = tmp.path().join("hold.gate");
+        std::fs::write(&gate, b"").unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "canopy::projects::tests::windows_git_cfg_grandchild_stdout_helper",
+        ])
+        .env("FLEET_TEST_HOLD_STDOUT", "parent")
+        .env("FLEET_TEST_HOLD_GATE", &gate);
+        let t0 = Instant::now();
+        let ok = check_git_config_cmd(&mut cmd, b"", GIT_CFG_OUT_LIMIT, Duration::from_millis(600));
+        let elapsed = t0.elapsed();
+        let ready = gate.with_extension("up").exists();
+        let _ = std::fs::remove_file(&gate);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!ok && ready && elapsed < Duration::from_millis(1800));
+        let hold = acquire_git_config_slot(Instant::now() + Duration::from_secs(5)).unwrap();
+        let t1 = Instant::now();
+        assert!(acquire_git_config_slot(Instant::now() + Duration::from_millis(80)).is_none());
+        assert!(!check_git_config_cmd(
+            &mut std::process::Command::new("git"),
+            b"",
+            GIT_CFG_OUT_LIMIT,
+            Duration::from_millis(80),
+        ));
+        assert!(t1.elapsed() < Duration::from_millis(800));
+        drop(hold);
+        assert!(acquire_git_config_slot(Instant::now() + Duration::from_secs(5)).is_some());
     }
 
     #[cfg(windows)]
