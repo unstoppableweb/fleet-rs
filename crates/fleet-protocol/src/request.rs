@@ -507,10 +507,15 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_branch: Option<CompactString>,
     },
-    /// Answered with `Ok`.
+    /// Answered with `Ok`. `Conflict` with `ProtoError::local_work` when the
+    /// project's mirror has work that no known remote branch has.
     RemoveProject {
         /// Project to remove.
         id: ProjectId,
+        /// Remove it with that work. Only the person's is honoured. Requires
+        /// the manifest feature `remove_project.force`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     /// Updates a project's source or local checkout. Without `source`, sets
     /// (`Some`) or clears (`None`) the local repository. With `source`, an

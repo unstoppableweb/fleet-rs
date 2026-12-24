@@ -45,7 +45,8 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use fleet_core::model::{
-    PrepareStep, Project, ProjectSource, ProjectState, WorktreeReuse, WorktreeState,
+    LocalWork, LocalWorkKind, PrepareStep, Project, ProjectSource, ProjectState, WorktreeReuse,
+    WorktreeState,
 };
 use fleet_core::{Change, OperationId, ProjectId, Slug, Timestamp};
 use fleet_git::mirror::CloneOutcome;
@@ -473,17 +474,24 @@ impl ProjectService {
         .await
     }
 
-    /// Removes a project. Refused while it has worktrees. Sessions are not
+    /// Removes a project. Refused while it has worktrees, or work that no
+    /// known remote branch has. Sessions are not
     /// consulted here: whether live sessions block a project removal is the
     /// kernel's call (Gate 2a #17 tracks a `live_in_project` check there).
     pub async fn remove(&self, id: ProjectId) -> ServiceResult<()> {
-        self.remove_as(id, &Caller::Internal).await
+        self.remove_as(id, false, &Caller::Internal).await
     }
 
-    pub(crate) async fn remove_as(&self, id: ProjectId, caller: &Caller) -> ServiceResult<()> {
+    /// Only the person's `force` counts: an agent gets the refusal.
+    pub(crate) async fn remove_as(
+        &self,
+        id: ProjectId,
+        force: bool,
+        caller: &Caller,
+    ) -> ServiceResult<()> {
         let inner = Arc::clone(&self.inner);
         let person = matches!(caller, Caller::Person);
-        ledger::detached(async move { inner.remove(id, person).await }).await
+        ledger::detached(async move { inner.remove(id, person, force && person).await }).await
     }
 }
 
@@ -1700,11 +1708,10 @@ impl Inner {
 
     // ---- remove ---------------------------------------------------------
 
-    async fn remove(&self, id: ProjectId, person: bool) -> ServiceResult<()> {
+    async fn remove(&self, id: ProjectId, person: bool, force: bool) -> ServiceResult<()> {
         // Its last step takes the same lock as the removal below, so one of
         // them goes first.
         let _serial = self.locks.lock(prepare_lock_key(id)).await;
-        let project_order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
         let project = self
             .find(id)
             .await?
@@ -1747,6 +1754,11 @@ impl Inner {
                 project.slug
             )));
         }
+        if !force {
+            self.refuse_local_work(&project).await?;
+        }
+        // Not held for the git calls above: every project shares it.
+        let project_order = self.locks.lock(PROJECT_ORDER_LOCK.to_owned()).await;
         let mut cmds = Vec::new();
         if !person {
             cmds.push(WriteCmd::RequireNoProjectApprovals(id));
@@ -1787,6 +1799,42 @@ impl Inner {
         Ok(())
     }
 
+    /// Refuses when the mirror has work that no known remote branch has, or
+    /// when Fleet cannot find out. Reads only.
+    async fn refuse_local_work(&self, project: &Project) -> ServiceResult<()> {
+        let mirror = &project.mirror_path;
+        let found = tokio::fs::symlink_metadata(mirror).await;
+        let gone = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        // A project that was never ready never had a worktree.
+        if gone
+            || matches!(
+                project.state,
+                ProjectState::Preparing { .. } | ProjectState::Failed { .. }
+            )
+        {
+            return Ok(());
+        }
+        let refuse = |why: String| {
+            let slug = &project.slug;
+            ServiceError::conflict(format!(
+                "project {slug} was not removed: {why}\nOnly a person can remove it anyway: \
+                 `fleet project rm {slug} --force`"
+            ))
+        };
+        let work = mirror::local_work(&self.deps.git, mirror).await;
+        let work = work.map_err(|e| {
+            refuse(format!(
+                "Fleet could not check its mirror for commits that no remote has: {e}"
+            ))
+        })?;
+        if work.is_empty() {
+            return Ok(());
+        }
+        let mut refused = refuse(describe_local_work(&work));
+        refused.local_work = work;
+        Err(refused)
+    }
+
     /// Moves the mirror into the trash (one rename) and queues it for
     /// background deletion. The row is already gone, so a failure here only
     /// leaks disk, never state.
@@ -1815,6 +1863,38 @@ impl Inner {
             }
         }
     }
+}
+
+/// The counts and the 10 newest entries, for a refusal.
+fn describe_local_work(work: &[LocalWork]) -> String {
+    let count = |kind| work.iter().filter(|w| w.kind == kind).count();
+    let (branches, tags) = (count(LocalWorkKind::Branch), count(LocalWorkKind::Tag));
+    let other = work.len() - branches - tags;
+    let mut lines = vec![format!(
+        "its mirror has work that no known remote branch has \
+         (branches: {branches}, tags: {tags}, other: {other}).",
+    )];
+    lines.extend(work.iter().take(10).map(|w| {
+        let kind = match w.kind {
+            LocalWorkKind::Branch => "branch",
+            LocalWorkKind::Tag => "tag",
+            LocalWorkKind::Stash => "newest stash",
+            LocalWorkKind::DetachedCommit => "detached commit",
+            LocalWorkKind::StagedFile | LocalWorkKind::Unknown => "staged file",
+        };
+        format!("  {kind} {} (commits: {})", w.name, w.commits)
+    }));
+    if work.len() > 10 {
+        lines.push(format!(
+            "  and {} more; `--json` lists all",
+            work.len() - 10
+        ));
+    }
+    lines.push("Some of them can be merged already; Fleet cannot tell.".to_owned());
+    if tags > 0 {
+        lines.push("A tag can also come from the remote.".to_owned());
+    }
+    lines.join("\n")
 }
 
 /// Prepares again every project a previous run left `Preparing` (the daemon

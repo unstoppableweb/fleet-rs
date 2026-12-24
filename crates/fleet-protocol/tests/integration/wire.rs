@@ -2610,8 +2610,9 @@ fn golden_json_events() {
 #[test]
 fn golden_json_deltas_and_meta() {
     insta::assert_snapshot!("deltas", json(&ServerMessage::Deltas(delta_batch())));
+    let (id, force) = (project_id(), false);
     let create = ClientMessage::Request(
-        Request::new(3, RequestBody::RemoveProject { id: project_id() }).with_meta(RequestMeta {
+        Request::new(3, RequestBody::RemoveProject { id, force }).with_meta(RequestMeta {
             idempotency_key: Some("k-1".into()),
             deadline_ms: Some(2_500),
             trace_id: None,
@@ -4750,6 +4751,25 @@ fn unsupported_delivery_features_are_optional_typed_error_details() {
     assert_eq!(
         serde_json::to_value(&error).unwrap()["unsupported_feature"],
         "steer_mid_turn"
+    );
+    round_trip(&ServerMessage::Response(Response::err(1, error)));
+}
+
+#[test]
+fn refused_project_removal_wire_contract() {
+    use fleet_core::model::{LocalWork, LocalWorkKind};
+    let (id, force) = (project_id(), true);
+    let request = serde_json::to_value(RequestBody::RemoveProject { id, force }).unwrap();
+    assert_eq!(request["params"]["force"], true);
+    let mut error = ProtoError::conflict("not removed");
+    error.local_work.push(LocalWork {
+        kind: LocalWorkKind::Branch,
+        name: "fleet/a".into(),
+        commits: 2,
+    });
+    assert_eq!(
+        serde_json::to_value(&error).unwrap()["local_work"],
+        serde_json::json!([{"kind": "branch", "name": "fleet/a", "commits": 2}])
     );
     round_trip(&ServerMessage::Response(Response::err(1, error)));
 }

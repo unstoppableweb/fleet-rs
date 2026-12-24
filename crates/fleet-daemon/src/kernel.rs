@@ -2163,7 +2163,7 @@ impl Kernel {
                 )
                 .await
                 .map(S::Project),
-            R::RemoveProject { id } => {
+            R::RemoveProject { id, force } => {
                 // Sessions bound to a worktree of the project are normally
                 // caught by "the project still has worktrees"; this also
                 // covers ones that are only queued or opening.
@@ -2172,7 +2172,7 @@ impl Kernel {
                         "sessions are live in this project; stop them first",
                     ));
                 }
-                self.projects.remove_as(id, &ctx.caller).await?;
+                self.projects.remove_as(id, force, &ctx.caller).await?;
                 self.sessions.acp_binding_released();
                 sweep_attachments(&self.attachments, &self.deps.store);
                 Ok(S::Ok)

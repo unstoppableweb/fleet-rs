@@ -615,7 +615,10 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             id: project_id(),
             default_branch: None,
         },
-        RequestBody::RemoveProject { id: project_id() },
+        RequestBody::RemoveProject {
+            id: project_id(),
+            force: false,
+        },
         RequestBody::UpdateProject {
             source: Some("https://example.com/demo.git".into()),
             allow_unrelated_history: false,
