@@ -234,9 +234,10 @@ fn check_expansion(at_limit: &str, extra: &str) {
 }
 
 #[test]
-fn definition_depth_does_not_count_as_instances() {
-    let deep = format!("{}{}", "(component ".repeat(17), ")".repeat(17));
-    assert_eq!(compile_with(&deep), json!({"ok":true}));
+fn bounds_definition_depth_separately_from_instances() {
+    let nested = |depth| format!("{}{}", "(component ".repeat(depth), ")".repeat(depth));
+    assert_eq!(compile_with(&nested(64)), json!({"ok":true}));
+    assert_eq!(compile_with(&nested(65)), json!({"error":"capacity"}));
 }
 
 #[test]
