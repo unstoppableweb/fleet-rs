@@ -1,12 +1,4 @@
-//! Debounced `git worktree prune`.
-//!
-//! Removing a checkout leaves a stale admin directory in the mirror that only
-//! `git worktree prune` deletes, and prune costs O(worktrees in the mirror)
-//! (about 9 s at 1,000). Running it once per removal would make removing N
-//! worktrees O(N^2), so removals only *request* a prune: the first request
-//! per mirror arms a short timer, every request inside the window rides the
-//! same prune, and requests that arrive while it runs trigger exactly one
-//! more.
+//! Debounced cleanup of pinned registrations from interrupted creates.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_core::ProjectId;
-use fleet_git::{Priority, worktree};
+use fleet_git::worktree::Registration;
 use parking_lot::Mutex;
 
 use crate::kernel::Deps;
@@ -25,8 +17,7 @@ const WINDOW: Duration = Duration::from_millis(400);
 #[derive(Debug)]
 struct Slot {
     mirror: PathBuf,
-    /// A prune is owed.
-    dirty: bool,
+    pending: Vec<Registration>,
 }
 
 /// Per-mirror prune scheduling. A slot's presence means its timer task runs.
@@ -44,19 +35,18 @@ impl Pruner {
         }
     }
 
-    /// Records that `mirror` has stale admin directories.
-    pub(super) fn request(&self, project: ProjectId, mirror: PathBuf) {
+    pub(super) fn request(&self, project: ProjectId, mirror: PathBuf, admin: Registration) {
         let arm = {
             let mut slots = self.slots.lock();
             if let Some(slot) = slots.get_mut(&project) {
-                slot.dirty = true;
+                slot.pending.push(admin);
                 false
             } else {
                 slots.insert(
                     project,
                     Slot {
                         mirror,
-                        dirty: true,
+                        pending: vec![admin],
                     },
                 );
                 true
@@ -74,17 +64,20 @@ impl Pruner {
             let mut slots = self.slots.lock();
             slots
                 .get_mut(&project)
-                .and_then(|slot| std::mem::take(&mut slot.dirty).then(|| slot.mirror.clone()))
+                .map(|slot| (slot.mirror.clone(), std::mem::take(&mut slot.pending)))
         };
         if let Some(mirror) = mirror {
-            run(&self.deps, &mirror, Priority::Interactive).await;
+            run(&self.deps, mirror).await;
         }
     }
 }
 
-async fn run(deps: &Deps, mirror: &std::path::Path, priority: Priority) {
-    if let Err(e) = worktree::prune(&deps.git, mirror, priority).await {
-        tracing::warn!(mirror = %mirror.display(), error = %e, "git worktree prune failed");
+async fn run(deps: &Deps, (mirror, pending): (PathBuf, Vec<Registration>)) {
+    let guard = deps.git.lock_repo(&mirror).await;
+    for admin in pending {
+        if !admin.clear_missing(&guard).await {
+            tracing::warn!(mirror = %mirror.display(), "kept interrupted worktree registration");
+        }
     }
 }
 
@@ -98,9 +91,8 @@ async fn timer(deps: Deps, slots: Arc<Mutex<HashMap<ProjectId, Slot>>>, project:
         let mirror = {
             let mut slots = slots.lock();
             match slots.get_mut(&project) {
-                Some(slot) if slot.dirty => {
-                    slot.dirty = false;
-                    Some(slot.mirror.clone())
+                Some(slot) if !slot.pending.is_empty() => {
+                    Some((slot.mirror.clone(), std::mem::take(&mut slot.pending)))
                 }
                 _ => {
                     slots.remove(&project);
@@ -109,7 +101,7 @@ async fn timer(deps: Deps, slots: Arc<Mutex<HashMap<ProjectId, Slot>>>, project:
             }
         };
         let Some(mirror) = mirror else { return };
-        run(&deps, &mirror, Priority::Background).await;
+        run(&deps, mirror).await;
         if deps.shutdown.is_cancelled() {
             slots.lock().remove(&project);
             return;

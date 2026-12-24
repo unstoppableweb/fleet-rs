@@ -321,6 +321,7 @@ pub(super) struct Live {
     /// autonomy until the turn ends ([`Live::autonomy`]). Only the actor
     /// writes it.
     pub(super) turn_mode: Mutex<Option<fleet_core::model::PermissionMode>>,
+    pub(super) replay_turn: Mutex<Option<fleet_core::TurnId>>,
     /// The endpoint profile's model renaming (requested model -> upstream
     /// id) as of the open; `None` when the session has no endpoint or the
     /// profile renames nothing. A model switched in place goes through it
@@ -541,6 +542,7 @@ impl Live {
             plugins,
             settings: Mutex::new(settings),
             turn_mode: Mutex::new(None),
+            replay_turn: Mutex::new(None),
             endpoint_models,
             route_digest: None,
             commands: Mutex::new(None),
@@ -609,7 +611,12 @@ impl Live {
     }
 
     pub(super) fn set_phase(&self, phase: Phase) {
+        let _claim = (phase == Phase::Closing).then(|| self.job_claim());
         self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    pub(super) fn job_claim(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.process_bindings.credentials.job_claim()
     }
 
     pub(super) fn set_mailbox_close(&self, cause: MailboxClose) {

@@ -88,7 +88,7 @@ use fleet_core::{ItemId, OperationId, RequestId, TurnId};
 use fleet_harness::acp::{AcpExit, AcpFailure, AcpWork, SESSION_UNLISTED};
 use fleet_harness::attachments::{self, InlineImage};
 use fleet_harness::sink::{HarnessEvent, ModelChoiceFence, ModelReportOrigin};
-use fleet_harness::spi::{OpenCheck, check_admission};
+use fleet_harness::spi::{OpenCheck, StartVerdict, check_admission};
 
 use crate::lifecycle::{
     BoundJournal, Claim, DispatchProof, ForkClaim, Lifecycle, STORE_TIMEOUT, Settlement,
@@ -852,6 +852,7 @@ enum ModeSettled {
 #[derive(Default)]
 struct TurnState {
     active: Option<ActiveTurn>,
+    start_verdict: Option<(TurnId, StartVerdict)>,
     prompt: Option<(PendingPrompt, PromptReceipt)>,
     last_cancel: Option<CancelTicket>,
     stop_reservation: Option<CloseReservation>,
@@ -881,6 +882,10 @@ struct TurnState {
 }
 
 impl TurnState {
+    fn record_start(&mut self, turn: TurnId, verdict: StartVerdict) {
+        self.start_verdict.get_or_insert((turn, verdict));
+    }
+
     fn register_mode_edit(&mut self) -> u64 {
         self.next_mode_edit += 1;
         self.mode_edits.insert(self.next_mode_edit, None);
@@ -992,6 +997,7 @@ impl TurnState {
     }
 
     fn activate(&mut self, id: TurnId, sequence: u64, compacting: bool, overlapping: bool) {
+        self.start_verdict = None;
         self.active = Some(ActiveTurn {
             id,
             overlapping,
@@ -2556,6 +2562,7 @@ impl Launch {
             shared,
             sink: self.sink.clone(),
             norm: Normalizer::default(),
+            noted_prompt_work: false,
             out: Output {
                 raw: Vec::with_capacity(8),
                 ..Output::default()
@@ -2731,7 +2738,8 @@ pub(crate) async fn open(
         };
         HarnessError::Protocol(format!("{method}: ACP route closed during restore"))
     };
-    let (meta, dirs) = plugin_injection(&spec, &launch.agent, &launch.caps, &mut events, prepared)?;
+    let (meta, dirs) =
+        plugin_injection(&spec, &launch.agent, &launch.caps, &mut events, prepared).await?;
     let meta = system_prompt_meta(meta, &spec, &launch.caps, &origin, &mut events);
     let (tx, rx) = mpsc::channel::<Inbound>(SESSION_INBOX);
     let required = launch.agent.require_model;
@@ -2847,6 +2855,7 @@ pub(crate) async fn open(
                             slot,
                             ForkDispatch {
                                 source,
+                                guard: &guard,
                                 late: late_fork.clone(),
                                 proof,
                             },
@@ -2854,7 +2863,7 @@ pub(crate) async fn open(
                         .await
                     }
                     _ => Ok((
-                        new_session(&launch, &cwd, mcp_servers, meta, &dirs).await?,
+                        new_session(&launch, &cwd, mcp_servers, meta, &dirs, &guard).await?,
                         slot,
                     )),
                 }
@@ -3431,6 +3440,7 @@ async fn new_session(
     mcp_servers: Vec<McpServer>,
     meta: Option<acp::Meta>,
     dirs: &[CheckedDir],
+    guard: &NewGuard,
 ) -> Result<Opened, HarnessError> {
     let Launch {
         cx,
@@ -3439,22 +3449,22 @@ async fn new_session(
         tuning,
         ..
     } = launch;
-    // Built (and the plugin folders checked) again for the retry after
-    // authentication.
-    let request = || -> Result<_, HarnessError> {
-        Ok(NewSessionRequest::new(cwd.to_path_buf())
-            .additional_directories(sent_dirs(dirs)?)
+    // Check folders, ingress, and admission before each session/new send.
+    let send_new = || async {
+        let additional = sent_dirs_blocking(dirs).await?;
+        guard.confirm_ingress()?;
+        let req = NewSessionRequest::new(cwd.to_path_buf())
+            .additional_directories(additional)
             .mcp_servers(mcp_servers.clone())
-            .meta(meta.clone()))
+            .meta(meta.clone());
+        rpc_with_variants::<acp::NewSessionResponse>(launch, "session/new", &req, None).await
     };
-    let new = |request| async move {
-        rpc_with_variants::<acp::NewSessionResponse>(launch, "session/new", &request, None).await
-    };
-    let (response, variants) = match new(request()?).await {
+    let (response, variants) = match send_new().await {
         Err(HarnessError::Auth(message)) if agent.auth_method.is_some() => {
             // An agent-type method that needs no human (API key in env, ...):
             // authenticate once and retry.
             let method = agent.auth_method.clone().unwrap_or_default();
+            guard.confirm_ingress()?;
             check_admission(launch.open_check.as_ref())?;
             rpc(
                 tuning.new_session_timeout,
@@ -3470,7 +3480,7 @@ async fn new_session(
                 }
                 other => other,
             })?;
-            new(request()?).await?
+            send_new().await?
         }
         other => other?,
     };
@@ -3494,11 +3504,15 @@ async fn fork_session(
 ) -> Result<(Opened, Slot), HarnessError> {
     let ForkDispatch {
         source,
+        guard,
         late,
         proof,
     } = dispatch;
+    let additional = sent_dirs_blocking(dirs).await?;
+    guard.confirm_ingress()?;
+    check_admission(launch.open_check.as_ref())?;
     let request = ForkSessionRequest::new(source.to_owned(), cwd.to_path_buf())
-        .additional_directories(sent_dirs(dirs)?)
+        .additional_directories(additional)
         .mcp_servers(mcp_servers)
         .meta(meta);
     let request = launch.cx.prepare_request(request);
@@ -3580,6 +3594,7 @@ async fn fork_session(
 
 struct ForkDispatch<'a> {
     source: &'a str,
+    guard: &'a NewGuard,
     late: Option<Arc<LateFork>>,
     proof: Arc<DispatchProof>,
 }
@@ -3775,7 +3790,7 @@ async fn resume_request(
 ) -> Result<Opened, HarnessError> {
     let (modes, config_options, variants, plan) = if launch.restore_uses_resume() {
         let request = ResumeSessionRequest::new(id.clone(), cwd.to_path_buf())
-            .additional_directories(sent_dirs(dirs)?)
+            .additional_directories(sent_dirs_blocking(dirs).await?)
             .mcp_servers(mcp_servers)
             .meta(meta);
         let (r, variants) = rpc_with_variants::<acp::ResumeSessionResponse>(
@@ -3789,7 +3804,7 @@ async fn resume_request(
         (r.modes, r.config_options, variants, plan)
     } else if launch.caps.load_session {
         let request = LoadSessionRequest::new(id.clone(), cwd.to_path_buf())
-            .additional_directories(sent_dirs(dirs)?)
+            .additional_directories(sent_dirs_blocking(dirs).await?)
             .mcp_servers(mcp_servers)
             .meta(meta);
         let (r, variants) = rpc_with_variants::<acp::LoadSessionResponse>(
@@ -3902,6 +3917,26 @@ fn sent_dirs(dirs: &[CheckedDir]) -> Result<Vec<PathBuf>, HarnessError> {
         .collect()
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static SENT_DIRS_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+async fn sent_dirs_blocking(dirs: &[CheckedDir]) -> Result<Vec<PathBuf>, HarnessError> {
+    #[cfg(test)]
+    if let Ok((hit, go)) = SENT_DIRS_GATE.try_with(Clone::clone) {
+        hit.notify_one();
+        go.notified().await;
+    }
+    if dirs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owned = dirs.to_vec();
+    tokio::task::spawn_blocking(move || sent_dirs(&owned))
+        .await
+        .map_err(|e| HarnessError::Protocol(format!("plugins_failed: {e}")))?
+}
+
 /// The plugin folder projected for a session before its process is chosen
 /// ([`prepare_plugins`]); `None` when the agent has no `.agents/` injection
 /// or the session has no plugins.
@@ -3954,7 +3989,7 @@ static PROJECTIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2
 /// Any other agent gets a `plugins_unsupported` warning and the roots are
 /// not used. A live toggle is a new `session/load` or `session/resume`
 /// carrying the new set (the daemon parks and resumes the session).
-fn plugin_injection(
+async fn plugin_injection(
     spec: &SessionSpec,
     agent: &crate::agents::AcpAgentConfig,
     caps: &AgentCaps,
@@ -4012,7 +4047,7 @@ fn plugin_injection(
             }
             match projected.dir {
                 // Checked again right before the path goes to the agent.
-                Some((dir, id)) if crate::plugin_dir::is_same_folder(&dir, id) => {
+                Some((dir, id)) if sent_dirs_blocking(&[(dir.clone(), id)]).await.is_ok() => {
                     Ok((None, vec![(dir, id)]))
                 }
                 Some(_) => refuse("the plugin folder changed after fleet checked it"),
@@ -6047,6 +6082,13 @@ impl HarnessSession for AcpSession {
         *self.shared.history_started_turn.lock() == Some(turn)
     }
 
+    fn start_verdict(&self, turn: TurnId) -> StartVerdict {
+        match self.shared.turns.lock().start_verdict {
+            Some((id, verdict)) if id == turn => verdict,
+            _ => StartVerdict::Unknown,
+        }
+    }
+
     fn history_fork_point(&self, turn: TurnId) -> Option<String> {
         (*self.shared.history_latest_fork.lock() == Some(turn)).then(|| turn.to_string())
     }
@@ -6624,6 +6666,7 @@ struct Actor {
     shared: Arc<Shared>,
     sink: EventSink,
     norm: Normalizer,
+    noted_prompt_work: bool,
     out: Output,
     /// Prompts sent for inputs the daemon gave an echo id, by sequence,
     /// until the agent's response to each (see `await_response`).
@@ -7248,6 +7291,18 @@ impl Actor {
         }
     }
 
+    fn note_prompt_work(&mut self) {
+        if !self.noted_prompt_work
+            && let Some(turn) = self.norm.turn()
+        {
+            let mut turns = self.shared.turns.lock();
+            if turns.active.as_ref().map(|active| active.id) == Some(turn) {
+                turns.record_start(turn, StartVerdict::Taken);
+                self.noted_prompt_work = true;
+            }
+        }
+    }
+
     fn on_update(&mut self, raw: &serde_json::Value, progress: &mut bool) {
         if let Ok(update) = SessionUpdate::deserialize(raw) {
             match &update {
@@ -7255,7 +7310,10 @@ impl Actor {
                 | SessionUpdate::AgentThoughtChunk(_)
                 | SessionUpdate::ToolCall(_)
                 | SessionUpdate::ToolCallUpdate(_)
-                | SessionUpdate::Plan(_) => *progress = true,
+                | SessionUpdate::Plan(_) => {
+                    self.note_prompt_work();
+                    *progress = true;
+                }
                 SessionUpdate::AvailableCommandsUpdate(u) => {
                     self.record_commands(u);
                 }
@@ -7727,6 +7785,7 @@ impl Actor {
         self.norm.flush_text(&mut self.out);
         self.usage_attribution = attribution;
         self.norm.begin_turn(turn, echo);
+        self.noted_prompt_work = false;
         *self.shared.history_started_turn.lock() = Some(turn);
         self.shared.history_latest_fork.lock().take();
         self.out.push(EventKind::TurnStarted {
@@ -7882,6 +7941,7 @@ impl Actor {
             self.account_refusal(refusal);
         }
         if refused.without_details > 0 {
+            self.note_prompt_work();
             self.norm.note_other_output();
             Self::count_permissions(
                 &mut self.shared.turns.lock(),
@@ -7974,6 +8034,7 @@ impl Actor {
         if self.norm.turn().is_none() {
             return false;
         }
+        self.note_prompt_work();
         self.norm.note_other_output();
         let turns = &mut *self.shared.turns.lock();
         let before_cap = Self::count_permissions(turns, 1, &mut self.out);
@@ -8403,7 +8464,7 @@ impl Actor {
             return self.then_flush().await;
         }
         {
-            let turns = self.shared.turns.lock();
+            let mut turns = self.shared.turns.lock();
             let Some(active) = turns
                 .active
                 .as_ref()
@@ -8423,6 +8484,7 @@ impl Actor {
                 charge,
                 prompt,
             ) {
+                turns.record_start(turn, StartVerdict::Taken);
                 self.norm.flush_text(&mut self.out);
                 self.out.push(EventKind::ApprovalRequested { request });
             } else {
@@ -8482,6 +8544,23 @@ impl Actor {
     ) -> Flow {
         // Only the response to this sequence can settle this input.
         let lost = prompt_transport_lost(&result);
+        if sequence == first_sequence {
+            let auth = matches!(&result, Err(err) if err.code == ErrorCode::AUTH_REQUIRED);
+            let mut turns = self.shared.turns.lock();
+            if let Some(active) = &turns.active
+                && active.first_sequence == first_sequence
+            {
+                let verdict = if lost {
+                    StartVerdict::Unknown
+                } else if result.is_ok() || (active.cancelled && !auth) {
+                    StartVerdict::Taken
+                } else {
+                    StartVerdict::Refused
+                };
+                let id = active.id;
+                turns.record_start(id, verdict);
+            }
+        }
         if let Some(at) = self.awaiting_response.iter().position(|waiting| {
             waiting.first_sequence == first_sequence && waiting.sequence == sequence
         }) {
@@ -10010,8 +10089,8 @@ mod tests {
     /// Gate re-check 2 item 5: a late identity failure (or an agent that
     /// takes no additional directories) after the process was chosen for a
     /// folder aborts the open; it never opens without the folder there.
-    #[test]
-    fn a_late_folder_failure_aborts_the_open() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_folder_failure_aborts_the_open() {
         use fleet_core::SessionId;
         use fleet_core::model::HarnessKind;
         let tmp = tempfile::tempdir().unwrap();
@@ -10033,18 +10112,30 @@ mod tests {
             ..AgentCaps::default()
         };
         let mut events = Vec::new();
-        let changed = plugin_injection(&spec, &agent, &with_dirs, &mut events, prepared((0, 0)));
+        let changed =
+            plugin_injection(&spec, &agent, &with_dirs, &mut events, prepared((0, 0))).await;
         assert!(
             matches!(&changed, Err(HarnessError::Protocol(m)) if m.contains("plugins_failed")),
             "{changed:?}"
         );
+        let _ = sent_dirs_blocking(&[(tmp.path().to_path_buf(), (0, 0))]).await;
+        let tids: Vec<_> = crate::plugin_dir::SAME_FOLDER_TIDS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == tmp.path())
+            .map(|(_, t)| *t)
+            .collect();
+        assert_eq!(tids.len(), 2, "{tids:?}");
+        assert!(tids.iter().all(|&t| t != std::thread::current().id()));
         let unsupported = plugin_injection(
             &spec,
             &agent,
             &AgentCaps::default(),
             &mut events,
             prepared((0, 0)),
-        );
+        )
+        .await;
         assert!(unsupported.is_err(), "{unsupported:?}");
         // A failed publish keys no folder: the session opens without plugins.
         let failed = plugin_injection(
@@ -10053,7 +10144,8 @@ mod tests {
             &with_dirs,
             &mut events,
             Some(Err("no".to_owned())),
-        );
+        )
+        .await;
         assert!(matches!(failed, Ok((None, ref dirs)) if dirs.is_empty()));
     }
 

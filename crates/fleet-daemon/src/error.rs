@@ -13,11 +13,24 @@ pub(crate) enum UnsentCause {
     AntigravityLaunchDisabled,
     WakeOpenRefused,
     OpenFailed,
+    HistoryUnavailable,
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
+    HeldSenderRefused,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
+    /// A reopen found an earlier turn that is not settled.
+    EarlierTurn(EarlierTurn),
+}
+
+/// What Fleet does not know about the earlier turn that blocks a reopen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlierTurn {
+    Delivery,
+    End,
+    NotSubmitted,
+    Settling,
 }
 
 /// An error a service returns to a request.
@@ -36,6 +49,8 @@ pub struct ServiceError {
     pub actual_state: Option<fleet_protocol::SessionStateKind>,
     /// Unavailable option or capability on an unsupported error.
     pub unsupported_feature: Option<String>,
+    /// What only a project's mirror has, when that refused its removal.
+    pub local_work: Vec<fleet_core::model::LocalWork>,
     /// Nothing was handed to a session or harness before this error, so a
     /// retry cannot deliver twice (a scheduled send cut off by shutdown this
     /// way stays pending). Never on the wire.
@@ -68,6 +83,7 @@ impl ServiceError {
             holder: None,
             actual_state: None,
             unsupported_feature: None,
+            local_work: Vec::new(),
             not_sent: false,
             unsent_cause: None,
             harness_open: false,
@@ -168,6 +184,7 @@ impl From<ServiceError> for ProtoError {
             holder: e.holder,
             actual_state: e.actual_state,
             unsupported_feature: e.unsupported_feature,
+            local_work: e.local_work,
         }
     }
 }
@@ -184,7 +201,9 @@ impl From<fleet_store::StoreError> for ServiceError {
                 5_000,
             ),
             fleet_store::StoreError::Closed => Self::unavailable(e.to_string()),
-            fleet_store::StoreError::Constraint(_) => Self::conflict(e.to_string()),
+            fleet_store::StoreError::Constraint(_) | fleet_store::StoreError::SelectionMissing => {
+                Self::conflict(e.to_string())
+            }
             other => Self::internal(other.to_string()),
         }
     }
@@ -206,6 +225,10 @@ impl From<fleet_harness::HarnessError> for ServiceError {
                 Self::from(*error).unsent(UnsentCause::StartupEffortRefused)
             }
             H::RestoreRefused(source) => Self::from(*source).not_sent(),
+            H::HistoryUnavailable(message) => {
+                Self::unavailable(fleet_core::private_paths::hide(&message))
+                    .unsent(UnsentCause::HistoryUnavailable)
+            }
             H::Busy => Self::conflict("session busy"),
             H::UnknownRequest(id) => Self::not_found(id),
             H::Closed => Self::unavailable("session closed"),

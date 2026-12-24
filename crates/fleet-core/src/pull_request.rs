@@ -1,12 +1,34 @@
-//! A worktree branch's GitHub pull request, as the daemon last saw it.
-//!
-//! Read by clients from cached daemon state only: nothing here is fetched on
-//! demand. `fleet-github` documents where each field comes from.
+//! GitHub pull request projections and the fields available for live reads.
 
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
+
+pub const PR_VIEW_FIELDS: &[&str] = &[
+    "number",
+    "state",
+    "isDraft",
+    "headRefOid",
+    "baseRefName",
+    "mergeable",
+    "mergeStateStatus",
+    "mergeCommit",
+    "statusCheckRollup",
+    "url",
+    "title",
+];
+
+pub fn github_repo_parts(repo: &str) -> Option<(&str, &str)> {
+    let (owner, name) = repo.split_once('/')?;
+    let valid = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    (valid(owner) && valid(name)).then_some((owner, name))
+}
 
 /// Most characters of a pull request body kept for the tooltip.
 pub const BODY_PREVIEW_CHARS: usize = 240;

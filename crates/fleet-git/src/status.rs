@@ -51,10 +51,17 @@ pub async fn status(
         .map(|(status, _)| status)
 }
 
-pub async fn status_for_removal(git: &GitRunner, path: &Path) -> Result<WorktreeStatus, GitError> {
-    status_snapshot(git, path, Priority::Interactive, true)
-        .await
-        .map(|(status, _)| status)
+pub async fn status_for_removal(
+    git: &GitRunner,
+    path: &Path,
+) -> Result<(WorktreeStatus, Vec<PathBuf>), GitError> {
+    let (status, raw) = status_snapshot(git, path, Priority::Interactive, true).await?;
+    if !raw.starts_with(b"# branch.oid ") || !raw.ends_with(&[0]) {
+        return Err(GitError::InvalidInput("incomplete git status".into()));
+    }
+    let mut paths = status_paths(&raw)?.paths;
+    paths.truncate(5);
+    Ok((status, paths))
 }
 
 /// Whether a removal of this checkout would drop local submodule data. Uses
@@ -70,6 +77,7 @@ pub async fn has_submodules(runner: &GitRunner, worktree: &Path, admin: &Path) -
         return true;
     }
     let call = worktree_call(worktree, Priority::Interactive, ["ls-files", "-s", "-z"]);
+    // If index output exceeds the limit, refuse removal rather than use partial results.
     let Ok(out) = runner.run(call).await else {
         return true;
     };

@@ -181,6 +181,7 @@ impl Inner {
                 holder: e.holder,
                 actual_state: e.actual_state,
                 unsupported_feature: e.unsupported_feature,
+                local_work: e.local_work,
                 not_sent: false,
                 unsent_cause: None,
                 harness_open: false,

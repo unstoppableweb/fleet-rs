@@ -310,6 +310,7 @@ async fn rewatch_scenario(fx: &common::Fixture) -> Result<bool> {
             Priority::Interactive,
         )
         .await?;
+        std::fs::remove_dir(fx.mirror.join("worktrees"))?;
         // The watcher rebuilds the stream before it delivers the `Overflow` for
         // the loss of `worktrees/`, so a worktree added after that is the
         // stream's own to report.
@@ -325,7 +326,7 @@ async fn rewatch_scenario(fx: &common::Fixture) -> Result<bool> {
         .is_ok())
 }
 
-/// Removing the last worktree makes git delete `worktrees/` itself; the watcher
+/// After the fixture deletes the empty `worktrees/` directory, the watcher
 /// rebuilds its stream (probed like the first) and still sees the next one.
 ///
 /// What this needs from the host is more than the other tests do: the deletion

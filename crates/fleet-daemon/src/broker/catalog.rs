@@ -273,6 +273,8 @@ Send a message to another session in your project, e.g. to hand over information
 you found with `fleet_sessions`. The recipient receives it as a message from you and answers in its own \
 conversation; this tool returns only an acceptance receipt (`delivery`: `started_turn`, `steered`, \
 `queued` behind its current turn, or `held_until_next_turn`), never its reply. \
+With `next_turn: true`, queue behind a busy turn instead of steering, even on Claude and Codex. \
+An idle recipient starts immediately. This does not change `wake` or delegate slot admission. \
 A peer message wakes an eligible parked top-level session by default. With `wake: false`, or when \
 the recipient is a parked delegate, the tool holds the message for the recipient’s next turn. \
 If a wake is in progress and the recipient still shows as parked, the tool holds the message and \
@@ -326,6 +328,11 @@ mod tests {
             .iter()
             .find(|tool| tool.name == SEND_MESSAGE)
             .expect("peer send tool");
+        assert_eq!(
+            send.input_schema["properties"]["next_turn"]["type"],
+            "boolean"
+        );
+        assert!(send.description.contains("next_turn: true"));
         assert!(
             send.description.split(". ").any(|clause| {
                 clause.contains("wake")

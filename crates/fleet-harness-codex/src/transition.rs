@@ -132,6 +132,10 @@ pub(crate) fn extra_with_dynamic_tools(extra: Value, names: &[CompactString]) ->
 /// Why a conversation could not be read for replay.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SeedError {
+    #[error("Cannot carry over history: the file name has an invalid date or time.")]
+    InvalidTime,
+    #[error("Cannot carry over history: the first record does not identify this thread.")]
+    InvalidHeader,
     /// The rollout could not be read.
     #[error("reading the thread's history: {0}")]
     Io(#[from] io::Error),
@@ -300,9 +304,14 @@ fn seed_from_reader_limited<R: BufRead>(mut reader: R, max_bytes: u64) -> Result
 
 /// Reads a bounded raw stream into a [`Seed`], refusing inputs larger than
 /// `max_file_bytes` even if the file grows while being read.
-fn seed_from_bounded_reader<R: Read>(reader: R, max_file_bytes: u64) -> Result<Seed, SeedError> {
+fn seed_from_bounded_reader<R: Read>(
+    reader: R,
+    max_file_bytes: u64,
+    thread_id: &str,
+) -> Result<Seed, SeedError> {
     let cap = max_file_bytes.saturating_add(1);
     let mut buffered = BufReader::with_capacity(256 * 1024, reader.take(cap));
+    check_header(&mut buffered, thread_id)?;
     let seed = seed_from_reader(&mut buffered)?;
     let read_bytes = cap - buffered.get_ref().limit();
     if read_bytes > max_file_bytes {
@@ -312,6 +321,17 @@ fn seed_from_bounded_reader<R: Read>(reader: R, max_file_bytes: u64) -> Result<S
         });
     }
     Ok(seed)
+}
+
+fn check_header(reader: &mut impl BufRead, thread_id: &str) -> Result<(), SeedError> {
+    // Codex 0.80 writes the child's metadata first; a fork may include its parent's later.
+    let mut first = Vec::new();
+    read_line(reader, &mut first)?;
+    let header: Value = serde_json::from_slice(&first).map_err(|_| SeedError::InvalidHeader)?;
+    if header["type"] != "session_meta" || header["payload"]["id"] != thread_id {
+        return Err(SeedError::InvalidHeader);
+    }
+    Ok(())
 }
 
 fn validated_relative_components(relative: &Path) -> io::Result<Vec<&std::ffi::OsStr>> {
@@ -366,7 +386,20 @@ fn read_seed_limited(home: &Path, path: &Path, max_file_bytes: u64) -> Result<Se
             limit: max_file_bytes,
         });
     }
-    seed_from_bounded_reader(file, max_file_bytes)
+    let (stamp, suffix) = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(ROLLOUT_PREFIX))
+        .and_then(|name| name.split_at_checked(ROLLOUT_STAMP_LEN))
+        .ok_or(SeedError::InvalidTime)?;
+    let format = "%Y-%m-%dT%H-%M-%S";
+    let time =
+        jiff::civil::DateTime::strptime(format, stamp).map_err(|_| SeedError::InvalidTime)?;
+    if time.strftime(format).to_string() != stamp {
+        return Err(SeedError::InvalidTime);
+    }
+    let thread_id = suffix.strip_prefix('-').ok_or(SeedError::InvalidHeader)?;
+    seed_from_bounded_reader(file, max_file_bytes, thread_id)
 }
 
 #[cfg(unix)]

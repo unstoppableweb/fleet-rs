@@ -552,9 +552,28 @@ impl Connection {
         let canonical_edits = env.to_edits();
         let mut child = gateway_env
             .spawn_session(&supervisor, spec, &[], &canonical_edits)
-            .map_err(|e| HarnessError::Launch {
-                program: agent.command.display().to_string(),
-                message: e.to_string(),
+            .map_err(|e| {
+                let program = agent.command.display().to_string();
+                let message = e.to_string();
+                #[cfg(windows)]
+                let (program, message) = {
+                    let redact = |text: String| {
+                        let masked = if launch.home_forms.is_empty() {
+                            text
+                        } else {
+                            let via_home =
+                                crate::plugin_dir::hide_home_forms(&text, &launch.home_forms);
+                            fleet_core::private_paths::hide_with(
+                                &via_home,
+                                &launch.home_forms,
+                                None,
+                            )
+                        };
+                        fleet_core::private_paths::hide(&masked)
+                    };
+                    (redact(program), redact(message))
+                };
+                HarnessError::Launch { program, message }
             })?;
         #[cfg(windows)]
         drop(launch);

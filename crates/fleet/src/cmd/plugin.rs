@@ -616,8 +616,8 @@ fn selection_lines(selection: &PluginSelection) -> Vec<String> {
     for approval in &selection.extensions {
         let state = if approval.stale {
             "stale, review again"
-        } else if approval.mode == fleet_core::plugins::ExtensionMode::Unknown {
-            "inactive, unknown mode"
+        } else if !approval.is_supported() {
+            "inactive, unsupported approval"
         } else if !selection.is_enabled(&approval.id) {
             "inactive, plugin off"
         } else {

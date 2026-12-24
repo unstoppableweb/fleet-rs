@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use fleet_core::SessionId;
 use fleet_store::broker_delivery::{
-    EndEvidence, InputOwner, OwnerPhase, OwnerSnapshot, ReopenOwner, ReopenUpdate, WaitingTurn,
-    WakeReservation, Write, owner_snapshot,
+    EndEvidence, InputOwner, OwnerPhase, OwnerSnapshot, PersonWake, ReopenOwner, ReopenUpdate,
+    WaitingTurn, WakeReservation, Write, owner_snapshot,
 };
 use fleet_store::{Store, StoreError, WriteCmd};
 use tokio::sync::{mpsc, oneshot};
@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::state::{Continuation, ExpiryPhase, WakeUndo};
 use super::{Inner, ResumeAttempt};
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{EarlierTurn, ServiceError, ServiceResult, UnsentCause};
 
 const WAKE_RETRY_DELAY: Duration = Duration::from_millis(50);
 
@@ -178,7 +178,12 @@ impl Inner {
                 .await
             {
                 retry_reopened(&retry_broker, session, begun.wait);
-                return Err(continuation_error(error));
+                let error = continuation_error(error);
+                return Err(if error.message == "receiver_busy" {
+                    error.unsent(UnsentCause::EarlierTurn(earlier_turn(expected)))
+                } else {
+                    error
+                });
             }
             if let Some(run) = inner.state.lock().runs.get_mut(&session) {
                 let open = matches!(run.timed_wait(), Some(super::state::WaitView::Open(_)));
@@ -268,6 +273,15 @@ impl Inner {
         attempt: ResumeAttempt,
         source: Option<Continuation<'_>>,
     ) -> ServiceResult<Option<WakeReservation>> {
+        self.claim_wake(attempt, source, None).await
+    }
+
+    pub(super) async fn claim_wake(
+        &self,
+        attempt: ResumeAttempt,
+        source: Option<Continuation<'_>>,
+        person: Option<PersonWake>,
+    ) -> ServiceResult<Option<WakeReservation>> {
         let child = attempt.key.child;
         let (proof, end) = {
             let state = self.state.lock();
@@ -295,9 +309,13 @@ impl Inner {
             },
             reservation: attempt.reservation,
         };
-        self.write_continuation(Write::ClaimWake { wake, proof })
-            .await
-            .map_err(continuation_error)?;
+        self.write_continuation(Write::ClaimWake {
+            wake,
+            proof,
+            person,
+        })
+        .await
+        .map_err(continuation_error)?;
         Ok(Some(wake))
     }
 
@@ -337,12 +355,16 @@ impl Inner {
             if retry.is_closed() || self.closing() {
                 return Err(stale());
             }
-            let current = match self
-                .deps
-                .store
-                .read(move |conn| owner_snapshot(conn, session))
-                .await
-            {
+            #[cfg(test)]
+            self.gates.wake_probing.pause(session).await;
+            #[cfg(test)]
+            self.gates.wake_reading.signal(session);
+            let snapshot = tokio::select! {
+                biased;
+                () = self.deps.shutdown.cancelled() => return Err(stale()),
+                result = self.deps.store.read(move |conn| owner_snapshot(conn, session)) => result,
+            };
+            let current = match snapshot {
                 Ok(Some(current)) => current,
                 Ok(None) => return Err(stale()),
                 Err(error) => {
@@ -383,6 +405,8 @@ impl Inner {
                             | "reopen_in_progress"
                             | "reopen_revision_changed"
                             | "turn_owner_mismatch" => {
+                                let error = StoreError::Refused(reason);
+                                warn_wake_retry(session, &mut failures, &error);
                                 self.retry_wake(&mut delay, blocked.take()).await?;
                                 continue 'probe;
                             }
@@ -402,9 +426,9 @@ impl Inner {
             #[cfg(all(test, feature = "test-support"))]
             self.gates.wake_blocked.pause_bounded(session).await;
             let notice = retry.recv();
-            #[cfg(all(test, feature = "test-support"))]
+            #[cfg(test)]
             let mut pending = std::pin::pin!(notice);
-            #[cfg(all(test, feature = "test-support"))]
+            #[cfg(test)]
             let notice = std::future::poll_fn(|cx| {
                 let result = pending.as_mut().poll(cx);
                 self.gates.wake_waiting.signal(session);
@@ -554,6 +578,18 @@ fn continuation_error(error: StoreError) -> ServiceError {
         | StoreError::CommitFailed(_)
         | StoreError::DiskFull(_)) => ServiceError::from(error).not_sent(),
         error => error.into(),
+    }
+}
+
+fn earlier_turn(owner: OwnerSnapshot) -> EarlierTurn {
+    if owner.has_dispatch_fence() && owner.phase != OwnerPhase::Running {
+        EarlierTurn::Delivery
+    } else if owner.has_execution_fence() {
+        EarlierTurn::End
+    } else if owner.phase == OwnerPhase::InputCommitted {
+        EarlierTurn::NotSubmitted
+    } else {
+        EarlierTurn::Settling
     }
 }
 

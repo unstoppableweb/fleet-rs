@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use fleet_core::capabilities::HarnessSelection;
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::event::{EventKind, Notice};
 use fleet_core::model::{
@@ -20,7 +21,7 @@ use fleet_harness::acp::is_fleet_reason;
 use fleet_harness::agent_build::reserved_var;
 use fleet_harness::sink::{DEFAULT_SINK_CAPACITY, EventStream, channel};
 use fleet_harness::{
-    CloseMode, HarnessDriver, HarnessError, ProcessHook, ResumeMode, SessionSpec,
+    CloseMode, HarnessDriver, HarnessError, NativeSubagents, ProcessHook, ResumeMode, SessionSpec,
     StartupEffortCheck,
 };
 use fleet_protocol::event::EventBody;
@@ -693,6 +694,17 @@ async fn open_session_inner(
         process_bindings.bind(pid);
     });
     let check_open = agent_build.open_check();
+    let (select, native_subagents) = match session.select.as_deref() {
+        Some(HarnessSelection::DisableNativeSubagents(true)) => (None, NativeSubagents::Disabled),
+        Some(HarnessSelection::DisableNativeSubagents(false)) => {
+            (None, NativeSubagents::Unrestricted)
+        }
+        Some(HarnessSelection::Acp(choice)) if is_new => (
+            Some(Box::new(choice.clone())),
+            NativeSubagents::HarnessDefault,
+        ),
+        None | Some(HarnessSelection::Acp(_)) => (None, NativeSubagents::HarnessDefault),
+    };
     let mut spec = SessionSpec {
         session: session.id,
         parent: session.parent,
@@ -723,7 +735,8 @@ async fn open_session_inner(
         open_authority: None,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
-        select: if is_new { session.select.clone() } else { None },
+        select,
+        native_subagents,
         startup_effort_check: match &first_turn {
             Some(first) if first.confirm_startup_effort => StartupEffortCheck::FirstPrompt(first.turn),
             None if guarded_new && session.parent.is_none() && session.reasoning_effort.is_some() => {
@@ -1007,7 +1020,10 @@ async fn open_session_inner(
             let refused_restore = matches!(e, HarnessError::RestoreRefused(_));
             let known_refusal = matches!(
                 e,
-                HarnessError::Launch { .. } | HarnessError::Unsupported(_) | HarnessError::Auth(_)
+                HarnessError::Launch { .. }
+                    | HarnessError::Unsupported(_)
+                    | HarnessError::Auth(_)
+                    | HarnessError::HistoryUnavailable(_)
             ) || refused_restore
                 || matches!(e, HarnessError::MissingStartFile(_));
             let unchanged_history = known_refusal
@@ -2304,6 +2320,9 @@ mod tests {
         assert_eq!(env, agent_env(&configured, &homes));
         // A root the path list cannot hold makes the chain unknown, never
         // absent, so agents (with a credential or not) start no daemon.
+        #[cfg(windows)]
+        let unlistable = vec![std::path::PathBuf::from(r#"/fleet/test/a"b"#)];
+        #[cfg(not(windows))]
         let unlistable = vec![std::path::PathBuf::from("/fleet/test/a:b")];
         let env = agent_env(&configured, &unlistable);
         let chain = env
