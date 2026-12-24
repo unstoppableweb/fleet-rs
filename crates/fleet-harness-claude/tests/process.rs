@@ -518,7 +518,9 @@ async fn startup_failure_surfaces_stderr_in_the_launch_error() {
     let body = "echo 'No conversation found with session ID: x' >&2\nexit 1\n";
     let (fx, driver) = Fixture::new(body);
     let (sink, _stream) = channel(8);
-    let err = driver.open(fx.spec(), sink).await.unwrap_err();
+    let mut spec = fx.spec();
+    spec.env.push(("LOGIN".into(), Some("session ID".into())));
+    let err = driver.open(spec, sink).await.unwrap_err();
     assert!(
         matches!(&err, HarnessError::Launch { message, .. } if message.contains("No conversation found")),
         "{err:?}"
@@ -532,7 +534,9 @@ async fn a_login_word_at_the_cut_is_a_login_error() {
     let body = format!("printf '%15s %s' login {} >&2\nexit 1\n", "y".repeat(1994));
     let (fx, driver) = Fixture::new(&body);
     let (sink, _stream) = channel(8);
-    let err = driver.open(fx.spec(), sink).await.unwrap_err();
+    let mut spec = fx.spec();
+    spec.env.push(("NOTE".into(), Some("login yy".into())));
+    let err = driver.open(spec, sink).await.unwrap_err();
     assert!(matches!(err, HarnessError::Auth(_)), "{err:?}");
 }
 

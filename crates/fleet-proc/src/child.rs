@@ -311,6 +311,13 @@ impl Child {
         self.shared.stderr.tail()
     }
 
+    /// [`Self::stderr_tail`], and what `SpawnSpec::stderr_probe` answered
+    /// for the original text.
+    pub fn stderr_tail_with_match(&self) -> (String, bool) {
+        let mut ring = self.shared.stderr.ring.lock();
+        (ring.tail().0, ring.matched)
+    }
+
     /// Bytes of stderr discarded because the ring was full.
     #[must_use]
     pub fn stderr_dropped_bytes(&self) -> u64 {

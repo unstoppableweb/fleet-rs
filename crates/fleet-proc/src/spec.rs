@@ -87,18 +87,23 @@ impl EnvPolicy {
         ];
         let mut values = Vec::new();
         let mut add = |name: OsString, value: OsString, inherited: bool| {
-            if let Some((_, rest)) = value.to_str().and_then(|url| url.split_once("://"))
-                && let Some(authority) = rest.split(['/', '?', '#']).next()
-                && let Some((login, _)) = authority.rsplit_once('@')
-                && let Some((_, pass)) = login.split_once(':')
-                && !pass.is_empty()
-            {
+            let text = value.to_string_lossy();
+            let items = text.split(|ch: char| ch == ',' || ch.is_whitespace());
+            for (url, pass) in items.filter_map(|url| {
+                let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+                let (login, host) = rest.rsplit_once('@')?;
+                let (user, pass) = login.split_once(':')?;
+                let (host, port) = host.split_once(':').unwrap_or((host, "0"));
+                let ok = |ch: char| ch.is_alphanumeric() || ".-".contains(ch);
+                let dns = !host.is_empty() && host.chars().all(ok) && port.parse::<u16>().is_ok();
+                let credentials = !pass.is_empty() && !user.contains(['/', '?', '#']);
+                (credentials && (dns || !scheme.is_empty())).then_some((url, pass))
+            }) {
                 let key = name.to_string_lossy().into_owned();
                 if pass.chars().filter(|ch| !ch.is_whitespace()).count() >= 8 {
                     values.push((key.clone(), pass.to_owned()));
                 }
-                values.push((key, value.to_string_lossy().into_owned()));
-                return;
+                values.push((key, url.to_owned()));
             }
             #[cfg(windows)]
             let readable = |key: &str| crate::windows_env_key_eq(&name, OsStr::new(key));
@@ -329,6 +334,8 @@ pub enum Priority {
 /// Everything needed to start one child. Build with the chained setters.
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
+    /// Asked about the original stderr text; only the answer is kept.
+    pub stderr_probe: Option<fn(&str) -> bool>,
     pub(crate) program: OsString,
     pub(crate) args: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,
@@ -349,6 +356,7 @@ impl SpawnSpec {
     pub fn new(program: impl AsRef<OsStr>) -> Self {
         Self {
             program: program.as_ref().to_os_string(),
+            stderr_probe: None,
             args: Vec::new(),
             cwd: None,
             env: EnvPolicy::default(),

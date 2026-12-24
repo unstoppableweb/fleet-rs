@@ -446,9 +446,10 @@ async fn stderr_masks_inherited_credentials() {
             .env("HTTP_PROXY", "http://user:fake%40blue@host.test")
             .env("https_proxy", "http://host.test")
             .env("NO_PROXY", "localhost")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(status.status.success());
+        assert!(String::from_utf8_lossy(&status.stdout).contains("ok. 1 passed;"));
         return;
     }
     let spec = sh("echo $HTTP_PROXY fake%40blue $https_proxy $NO_PROXY >&2");
@@ -456,6 +457,16 @@ async fn stderr_masks_inherited_credentials() {
     child.wait().await.unwrap();
     let expected = "[value of HTTP_PROXY] [value of HTTP_PROXY] http://host.test localhost\n";
     assert_eq!(child.stderr_tail(), expected);
+    for (address, password) in [
+        ("http://user:Pa#ssword1@host.test", "Pa#ssword1"),
+        ("https://a.test,https://u:pa/ss?12@b.test", "pa/ss?12"),
+        ("user:password1@proxy.test:8080", "password1"),
+        ("https://host.test/a@b", ""),
+    ] {
+        let env = EnvPolicy::snapshot(&[("GOPROXY".into(), address.into())]);
+        let found = env.stderr_values().into_iter().next().unwrap_or_default();
+        assert_eq!(found.1, password);
+    }
     for policy in [EnvPolicy::inherit(), EnvPolicy::allowlist([NAME])] {
         let child = Supervisor::new()
             .spawn(sh("echo $FIXTURE_Credential >&2").env(policy))
