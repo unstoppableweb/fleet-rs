@@ -16,6 +16,7 @@ use fleet_core::model::{
     HarnessKind, HarnessRef, ModelChoiceAttempt, ModelChoicePhase, NativeRef, Session, SessionState,
 };
 use fleet_core::{Capabilities, OperationId, Timestamp};
+use fleet_harness::acp::is_fleet_reason;
 use fleet_harness::agent_build::reserved_var;
 use fleet_harness::sink::{DEFAULT_SINK_CAPACITY, EventStream, channel};
 use fleet_harness::{
@@ -1034,7 +1035,10 @@ async fn open_session_inner(
                 {
                     Some(crate::error::SESSION_GONE)
                 }
-                (HarnessKind::Acp, HarnessError::Protocol(_)) => Some(
+                (HarnessKind::Acp, HarnessError::Protocol(why)) if !is_fleet_reason(why) => {
+                    Some(crate::error::OPEN_UNKNOWN)
+                }
+                (HarnessKind::Acp, HarnessError::AgentRefused(_)) => Some(
                     "The agent refused to open this session or sent a reply that Fleet could not read. Check the agent, then resume again.",
                 ),
                 (HarnessKind::Acp, HarnessError::Auth(_)) => Some(

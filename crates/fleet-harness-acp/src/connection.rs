@@ -204,6 +204,7 @@ pub(crate) enum Lost {
 pub(crate) enum ConnectError {
     Launch { program: String, message: String },
     Protocol(String),
+    Refused(String),
     Timeout(&'static str),
     Closed,
 }
@@ -216,6 +217,7 @@ impl From<&ConnectError> for HarnessError {
                 message: message.clone(),
             },
             ConnectError::Protocol(msg) => Self::Protocol(msg.clone()),
+            ConnectError::Refused(msg) => Self::AgentRefused(msg.clone()),
             ConnectError::Timeout(what) => Self::Timeout(what),
             ConnectError::Closed => Self::Closed,
         }
@@ -1261,7 +1263,7 @@ async fn initialize(
     {
         Err(_) => return Err(ConnectError::Timeout("initialize")),
         Ok(Err(error)) if routed => {
-            return Err(ConnectError::Protocol(routed_rpc_error(
+            return Err(ConnectError::Refused(routed_rpc_error(
                 "initialize",
                 error.code.into(),
             )));
@@ -1270,7 +1272,7 @@ async fn initialize(
             if let Some(publications) = &conn.publications {
                 publications.redact(&mut error.message);
             }
-            return Err(ConnectError::Protocol(format!(
+            return Err(ConnectError::Refused(format!(
                 "initialize failed: {}",
                 error.message
             )));

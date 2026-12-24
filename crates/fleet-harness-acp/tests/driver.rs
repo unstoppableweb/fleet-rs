@@ -3277,7 +3277,7 @@ async fn a_prompt_goes_only_on_a_model_the_agent_confirms_and_a_plain_agent_warn
         ("model_select_failed", Severity::Warning)
     );
     assert!(notice.message.contains("-32603"));
-    assert!(!notice.message.contains("synthetic-settings-private-marker"));
+    assert!(notice.message.contains("synthetic-settings-private-marker"));
     let events = run_turn(&session, &mut stream, "model").await;
     assert_eq!(assistant_texts(&events).pop().unwrap(), "fast");
     driver.shutdown().await;

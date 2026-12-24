@@ -2135,6 +2135,14 @@ fn map_rpc_error(
     }
 }
 
+/// Types a failed request of an open. A local cancel (-32800) is no refusal.
+fn agent_refused(error: HarnessError) -> HarnessError {
+    match error {
+        HarnessError::Protocol(m) if !m.ends_with("(code -32800)") => HarnessError::AgentRefused(m),
+        other => other,
+    }
+}
+
 fn invalid_routed_reply(method: &str, caps: &AgentCaps) -> HarnessError {
     let error = agent_client_protocol::Error::invalid_params();
     map_rpc_error(&error, method, caps)
@@ -2161,7 +2169,9 @@ fn restore_failure(error: &HarnessError) -> AcpFailure {
         HarnessError::Auth(_) => "ACP restore requires authentication",
         HarnessError::Timeout(_) => "ACP restore reply timed out",
         HarnessError::Closed | HarnessError::Io(_) => "ACP restore transport closed",
-        HarnessError::Protocol(_) => "ACP restore did not receive a valid success reply",
+        HarnessError::Protocol(_) | HarnessError::AgentRefused(_) => {
+            "ACP restore did not receive a valid success reply"
+        }
         _ => "ACP restore was not confirmed",
     };
     AcpFailure {
@@ -2294,7 +2304,8 @@ async fn listed(launch: &Launch, id: &str) -> Result<Option<bool>, HarnessError>
             &launch.caps,
             request.block_task(),
         )
-        .await?;
+        .await
+        .map_err(agent_refused)?;
         if page.sessions.iter().any(|s| s.session_id.0.as_ref() == id) {
             return Ok(Some(true));
         }
@@ -2347,7 +2358,8 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
         &launch.caps,
         request.block_task(),
     )
-    .await?;
+    .await
+    .map_err(agent_refused)?;
     let variants = reply
         .pointer("/models/availableModels")
         .and_then(serde_json::Value::as_array)
@@ -2359,13 +2371,13 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
         .unwrap_or_default();
     let reply = serde_json::from_value(reply).map_err(|error| {
         if launch.caps.routed {
-            return invalid_routed_reply(method, &launch.caps);
+            return agent_refused(invalid_routed_reply(method, &launch.caps));
         }
         let mut message = format!("{method}: {error}");
         if let Some(publications) = &launch.conn.publications {
             publications.redact(&mut message);
         }
-        HarnessError::Protocol(message)
+        HarnessError::AgentRefused(message)
     })?;
     if let Some(restore) = restore {
         restore.slot.confirm_restore();
@@ -4685,7 +4697,7 @@ fn model_request(
     shared: &Shared,
     choice: &ModelChoice,
 ) -> BoxFuture<'static, Result<Vec<SessionConfigOption>, HarnessError>> {
-    let mut caps = shared.caps.clone();
+    let caps = shared.caps.clone();
     let timeout = shared.tuning.new_session_timeout;
     let sent = shared.cx.send_request(SetSessionConfigOptionRequest::new(
         shared.acp_id.clone(),
@@ -4696,8 +4708,6 @@ fn model_request(
     // answers (or the process is gone) it could still move the agent, so it
     // keeps the fence for the next request (see `confirm`).
     let bounded = !shared.agent.require_model;
-    // An unguarded setting before readiness reports failures as open warnings.
-    caps.routed |= bounded && !shared.ready.load(Ordering::Acquire);
     let guarded_connection = (!bounded).then(|| Arc::clone(&shared.conn));
     Box::pin(async move {
         let method = "session/set_config_option";
@@ -4900,7 +4910,7 @@ impl AcpSession {
                         modes.confirmed = Some(target);
                         Ok(())
                     }
-                    Err(error) if enforce => Err(error),
+                    Err(error) if enforce => Err(agent_refused(error)),
                     Err(error) => {
                         // Doubt at open: no automatic authority.
                         shared.turns.lock().withdraw();
@@ -5038,8 +5048,7 @@ impl AcpSession {
             true
         };
         let callback = complete.clone();
-        let mut caps = shared.caps.clone();
-        caps.routed |= what.is_some();
+        let caps = shared.caps.clone();
         let (sent, wait) = oneshot::channel();
         let registered = {
             let _turns = shared.turns.lock();

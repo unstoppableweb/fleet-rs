@@ -180,6 +180,8 @@ impl Env {
                         "sign_in"
                     } else if message == crate::error::SESSION_GONE {
                         "missing"
+                    } else if message == crate::error::OPEN_UNKNOWN {
+                        "unknown"
                     } else {
                         error
                             .message

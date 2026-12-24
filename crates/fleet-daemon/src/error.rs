@@ -154,6 +154,9 @@ impl ServiceError {
 
 /// The reply to a resume or a message when the agent lost the conversation.
 pub(crate) const SESSION_GONE: &str = "The agent does not list this conversation, so Fleet did not open it. Start a new session to go on.";
+/// The reply to a resume when it is not known who wrote the error.
+pub(crate) const OPEN_UNKNOWN: &str =
+    "Fleet could not open this session; the cause is unknown. Resume again or start a new one.";
 
 impl From<ServiceError> for ProtoError {
     fn from(e: ServiceError) -> Self {

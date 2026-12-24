@@ -122,6 +122,7 @@ struct Log {
     closing: AtomicBool,
     /// The Fake probe refuses to open.
     fake_fails: AtomicBool,
+    open_error: Mutex<Option<HarnessError>>,
     /// Each opened harness session's event sink, in open order.
     sinks: Mutex<Vec<EventSink>>,
 }
@@ -216,6 +217,7 @@ impl HarnessDriver for Probe {
         {
             return Err(HarnessError::Unavailable("probe refuses to open".into()));
         }
+        self.log.open_error.lock().take().map_or(Ok(()), Err)?;
         let mut spec = spec;
         // The inner fake is the Fake kind whatever this probe reports.
         spec.harness.kind = HarnessKind::Fake;
@@ -2127,6 +2129,23 @@ async fn acp_session_reopens_after_sign_in_without_a_restart() {
 }
 
 #[tokio::test]
+async fn acp_resume_shows_only_the_reasons_that_fleet_wrote() {
+    let rig = Rig::new().await;
+    let id = parked_acp_fixture(&rig).await;
+    let ctx = RequestCtx::internal();
+    let scope = fleet_protocol::StopScope::Session;
+    let unknown =
+        "Fleet could not open this session; the cause is unknown. Resume again or start a new one.";
+    let own = "plugins_failed: synthetic";
+    for (text, shown) in [(own, own), ("synthetic", unknown)] {
+        *rig.log.open_error.lock() = Some(HarnessError::Protocol(text.into()));
+        let result = rig.kernel.sessions.resume(&ctx, id, scope).await;
+        assert!(result.unwrap_err().message.ends_with(shown), "{text}");
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn acp_restore_mode_refusal_settles_the_confirmed_restore() {
     use fleet_store::acp_lifecycle;
     let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
@@ -2461,6 +2480,7 @@ async fn open_kernel(
             &Arc::new(AtomicBool::new(false)),
         ))
         .with(probe(HarnessKind::Claude, claude_resumes, claude_fails))
+        .with(probe(HarnessKind::Acp, true, &Arc::default()))
         // A second target, for a retarget between two forced handoffs.
         .with(probe(
             HarnessKind::Codex,
