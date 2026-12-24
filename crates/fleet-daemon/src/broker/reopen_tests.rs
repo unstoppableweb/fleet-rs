@@ -12077,7 +12077,12 @@ async fn stop_before_undo(person: Option<bool>) {
         claimed.await.unwrap();
         let (receipt, resume) = inner.gates.settlement_receipt_ready.arm(parent);
         let (published, finish) = inner.gates.settlement_published.arm(parent);
+        let (writing, write) = inner.persist.before_settle.arm(parent);
         rig.kernel.sessions.stop(parent).await.unwrap();
+        writing.await.unwrap();
+        let mut reopen = Box::pin(inner.settle_stopped_reopen(parent));
+        assert!(futures::poll!(&mut reopen).is_pending());
+        write.send(()).unwrap();
         receipt.await.unwrap();
         assert!(retry_owner(&rig, parent).await.slot_held);
         let mut proceed = Some(proceed);
@@ -12115,6 +12120,7 @@ async fn stop_before_undo(person: Option<bool>) {
             release.send(()).unwrap();
         }
         published.await.unwrap();
+        reopen.await.expect("first reopen survives the refusal");
         let result = retry_generation(&rig, root, parent).await;
         assert_eq!(result.record.status, DelegationStatus::Stopped);
         assert!(!retry_owner(&rig, parent).await.slot_held);
@@ -12168,7 +12174,7 @@ async fn cutover_refused_wait_exits_on_replacement_or_shutdown() {
     use fleet_store::broker_delivery::GenerationState;
 
     for change in 0..3 {
-        Box::pin(tokio::time::timeout(WAIT, async {
+        Box::pin(tokio::time::timeout(WAIT * 3, async {
             let rig = Rig::new().await;
             enable_cutover(&rig).await;
             let root = rig.root().await;
@@ -12180,6 +12186,12 @@ async fn cutover_refused_wait_exits_on_replacement_or_shutdown() {
             inner.settle_and_follow(parent, Outcome::new(DelegationStatus::Stopped, None));
             receipt.await.unwrap();
             if change == 0 {
+                tokio::time::pause();
+                let started = tokio::time::Instant::now();
+                assert!(inner.settle_stopped_reopen(parent).await.is_err());
+                assert_eq!(started.elapsed().as_secs(), 60, "reopen deadline");
+                assert_eq!(inner.state.lock().runs[&parent].settlement_waiters.len(), 0);
+                tokio::time::resume();
                 inner.deps.shutdown.cancel();
             } else {
                 native_end(&rig, parent, turn).await;

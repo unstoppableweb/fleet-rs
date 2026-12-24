@@ -1737,6 +1737,7 @@ impl Inner {
                     .runs
                     .get_mut(&child)
                     .filter(|run| same_run(run))
+                    .filter(|_| verdict != SettlementCommit::Refused || waiting.is_none())
                     .map(|run| std::mem::take(&mut run.settlement_waiters))
                     .unwrap_or_default();
                 for waiter in waiters {
@@ -2197,16 +2198,28 @@ impl Inner {
             Self::observe_settlement(&mut st, child)
         };
         if let Some(completion) = completion
-            && !matches!(
-                tokio::time::timeout(REOPEN_SETTLEMENT_BUDGET, completion).await,
-                Ok(Ok(true))
-            )
+            && !self.settlement_confirmed(child, completion).await
         {
             return Err(ServiceError::unavailable(
                 "could not confirm the queued delegation's settlement",
             ));
         }
         Ok(())
+    }
+
+    async fn settlement_confirmed(&self, child: SessionId, rx: oneshot::Receiver<bool>) -> bool {
+        struct Prune<'a>(&'a Inner, SessionId);
+        impl Drop for Prune<'_> {
+            fn drop(&mut self) {
+                if let Some(run) = self.0.state.lock().runs.get_mut(&self.1) {
+                    run.settlement_waiters.retain(|sender| !sender.is_closed());
+                }
+            }
+        }
+        let _prune = Prune(self, child);
+        let wait = tokio::time::timeout(REOPEN_SETTLEMENT_BUDGET, rx);
+        let verdict = self.deps.shutdown.run_until_cancelled(wait).await;
+        matches!(verdict, Some(Ok(Ok(true))))
     }
 
     fn observe_settlement(st: &mut State, child: SessionId) -> Option<oneshot::Receiver<bool>> {
@@ -2969,10 +2982,7 @@ impl Inner {
             (ended.map(|ended| ended.at), completion)
         };
         if let Some(completion) = completion
-            && !matches!(
-                tokio::time::timeout(REOPEN_SETTLEMENT_BUDGET, completion).await,
-                Ok(Ok(true))
-            )
+            && !self.settlement_confirmed(child, completion).await
         {
             return Err(ServiceError::unavailable(
                 "could not confirm the stopped delegation's settlement before reopen",
