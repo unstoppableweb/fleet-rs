@@ -1557,7 +1557,11 @@ fn card(method: &str, mut params: Value, item: &Value, label: Option<&str>) -> V
     }
     params["threadId"] = json!("t");
     replay.feed(&json!({"id":1, "method":method, "params":params}));
-    let input = requested_subject(&replay).3;
+    let (_, _, title, input) = requested_subject(&replay);
+    if let Some(text) = input["messageFromAgent"].as_str() {
+        let said = [text, "MCP tool call"][usize::from(text.trim().is_empty())];
+        assert!(!title.is_empty() && said.starts_with(title.trim_end_matches('…')));
+    }
     let Some(EventKind::ApprovalRequested { request }) = replay.events.last() else {
         panic!("missing approval");
     };
@@ -1595,6 +1599,7 @@ fn session_choices_name_the_command_network_or_permission_grant() {
     let plain = check(json!({"command":"ls","cwd":"x".repeat(121)}), None);
     assert!(plain.get("environmentId").is_none() && plain.get("additionalPermissions").is_none());
     check(json!({"command":"ls","cwd":"a\nb"}), None);
+    check(json!({"command":"ls","cwd":"a\u{202e}b"}), None);
     let cut = check(json!({"command":"\n".repeat(300_000),"cwd":"/work"}), None);
     assert_eq!(cut["! Not shown"]["commandBytes"], 300_000);
     assert_eq!(cut["cwd"], "/work");
@@ -1629,7 +1634,8 @@ fn mcp_approval_prefers_item_then_metadata_then_marks_missing_arguments() {
     assert_eq!(both["argumentsInRequest"]["path"], "other");
     assert!(both["tool"] == "read" && both["toolInRequest"] == "write");
     assert_eq!(call(&Value::Null, meta)["arguments"]["path"], "other");
-    let display = json!({"tool_params":null, "tool_params_display":["arg"]});
+    let display = json!({"codex_mcp_tool_call_id":"mc", "tool_params_display":["arg"]});
+    assert!(call(&item, display.clone())["argumentsInRequest"][0] == "arg");
     assert_eq!(call(&Value::Null, display)["arguments"], json!(["arg"]));
     let missing = call(&Value::Null, json!({}));
     assert_eq!(missing["arguments"], "Codex did not send the arguments");
@@ -1638,6 +1644,8 @@ fn mcp_approval_prefers_item_then_metadata_then_marks_missing_arguments() {
     let params = json!({"message":message,"_meta":{"codex_approval_kind":"mcp_tool_call"}});
     let input = card("mcpServer/elicitation/request", params, &Value::Null, None);
     assert_eq!(input["messageFromAgent"], message);
+    let blank = json!({"message":" \n","_meta":{"codex_approval_kind":"mcp_tool_call"}});
+    card("mcpServer/elicitation/request", blank, &Value::Null, None);
     let args = json!({"text":"🦀\"".repeat(50000)});
     let input = call(&Value::Null, json!({"tool_params":args}));
     let hidden = args.to_string().len() - input["arguments"].as_str().unwrap().len();

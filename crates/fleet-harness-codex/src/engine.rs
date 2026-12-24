@@ -2116,16 +2116,18 @@ impl Engine {
                     "tool":tool,
                     "arguments":arguments.unwrap_or(&json!("Codex did not send the arguments"))});
                 // The linked call and the request can disagree: show both.
-                for (key, sent) in [("tool", "tool_name"), ("arguments", "tool_params")] {
+                let raw = ["tool_params", "tool_params_display"][usize::from(sources[1].is_null())];
+                for (key, sent) in [("tool", "tool_name"), ("arguments", raw)] {
                     if !meta[sent].is_null() && meta[sent] != input[key] {
                         input[format!("{key}InRequest")] = meta[sent].clone();
                     }
                 }
+                let title = Some(e.message).filter(|text| !text.trim().is_empty());
                 let subject = ApprovalSubject::Tool {
                     name: format!("mcp__{}", e.server_name).into(),
                     tool_kind: ToolKind::Other,
                     input,
-                    title: "MCP tool call".to_owned(),
+                    title: title.unwrap_or_else(|| "MCP tool call".to_owned()),
                 };
                 self.approval(
                     wire,
@@ -2365,7 +2367,7 @@ fn session_grant(kind: &ApprovalKind, input: &mut Value, opt: &mut ApprovalOptio
         }
         _ => return None,
     };
-    let breaks = |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}');
+    let breaks = |ch: char| ch != ' ' && fleet_core::source::clean_label(&ch.to_string()).is_none();
     (opt.label.chars().count() <= 120 && !opt.label.contains(breaks)).then_some(())?;
     input["forThisSession"] = json!(scope);
     Some(())
