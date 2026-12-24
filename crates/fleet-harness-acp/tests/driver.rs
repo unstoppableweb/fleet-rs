@@ -5329,12 +5329,14 @@ async fn model_messages_hold_no_endpoint_secret() {
         let chosen = session.choose_settings(Some(model.into()), None).await;
         let replies = format!("{turn:?} {:?}", chosen.err());
         seen += &replies;
-        driver.shutdown().await;
+        let _ = session.close(CloseMode::Stop).await;
         let start = seen.len();
-        while !seen[start..].contains("Exited") {
+        // `Exited` or `UnconfirmedExit`.
+        while !seen[start..].contains("Exit") {
             let event = format!("{:?}", recv(&mut stream).await);
             seen += &event;
         }
+        driver.shutdown().await;
     }
     for text in [
         "asks for model `gone-[redacted]`, and the agent offers no model `gone-[redacted]`",
