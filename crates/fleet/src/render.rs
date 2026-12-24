@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use fleet_core::approval::{CLAUDE_EXIT_PLAN, approval_text, escape, plural};
 use fleet_core::background::BackgroundTask;
 use fleet_core::event::{
     ApprovalRequest, ApprovalSubject, ContentBlock, Decision, Delta, EventKind, Item, ItemBody,
@@ -422,33 +423,45 @@ pub(crate) fn tool(call: &ToolCall) -> String {
         ToolStatus::Failed => "failed",
         ToolStatus::Denied => "denied",
     };
-    format!("{}: {} ({status})", call.name, clip(&call.title, 100))
+    let line = format!("{}: {} ({status})", call.name, clip(&call.title, 100));
+    terminal_safe(&line).into_owned()
 }
 
-/// The approval a user must act on, with the commands that answer it.
-pub(crate) fn approval(session: impl std::fmt::Display, request: &ApprovalRequest) -> String {
+/// Rows of 80 columns for the text of a request in a live view. With the
+/// choices it fits a terminal of 24 rows, so the warnings stay in view.
+const ROWS: usize = 12;
+
+/// The approval a user must act on, with the commands that answer it. `open`
+/// asks for the complete text. Each line of the agent's text has a mark, so
+/// that none looks like a command.
+pub(crate) fn approval(session: &Session, request: &ApprovalRequest, open: bool) -> String {
+    let codex = session.harness.kind == fleet_core::model::HarnessKind::Codex;
+    let shown = approval_text(request, &session.cwd, open, codex);
+    let session = session.id;
+    let tool = matches!(request.subject, ApprovalSubject::Tool { .. });
     let mut text = String::new();
     match &request.subject {
-        ApprovalSubject::Tool { name, title, .. } => {
+        ApprovalSubject::Tool { .. } => {
+            let plan = shown.plan.as_ref().map(|_| CLAUDE_EXIT_PLAN);
+            let name = plan.unwrap_or(&shown.name);
             let _ = writeln!(
                 text,
-                "approval requested [{}]: {name}: {}",
-                request.id,
-                clip(title, 100)
+                "approval requested [{}]: {name} {}",
+                request.id, shown.detail
             );
         }
-        ApprovalSubject::Question { prompt } => {
-            let _ = writeln!(text, "question [{}]: {prompt}", request.id);
+        ApprovalSubject::Question { .. } => {
+            let _ = writeln!(text, "question [{}]:", request.id);
+            for line in shown.name.lines() {
+                let _ = writeln!(text, "  | {line}");
+            }
         }
-        ApprovalSubject::Plan { plan } => {
+        ApprovalSubject::Plan { .. } => {
             let _ = writeln!(
                 text,
                 "proposed plan [{}] (the agent's turn is over; implementing leaves plan mode):",
                 request.id
             );
-            for line in plan.lines() {
-                let _ = writeln!(text, "  | {line}");
-            }
         }
         ApprovalSubject::Questions {
             delivery,
@@ -462,8 +475,9 @@ pub(crate) fn approval(session: impl std::fmt::Display, request: &ApprovalReques
             let count = questions.len();
             let noun = if count == 1 { "question" } else { "questions" };
             let _ = writeln!(text, "{count} {noun} [{}] ({how}):", request.id);
-            for line in question::render_questions(questions).lines() {
-                let _ = writeln!(text, "  {line}");
+            let asked = question::render_questions(questions);
+            for line in escape(&asked, "\"'\\\n\t\u{fe0f}").lines() {
+                let _ = writeln!(text, "  | {line}");
             }
             let example = if count == 1 {
                 "--choice 1"
@@ -477,12 +491,52 @@ pub(crate) fn approval(session: impl std::fmt::Display, request: &ApprovalReques
             );
         }
     }
-    for option in &request.options {
+    let warnings = shown.warnings.lines().map(|line| format!("! {line}"));
+    let plan = shown.plan.iter();
+    let agent = plan.chain([&shown.targets, &shown.main, &shown.fields]);
+    let agent = agent.flat_map(|part| part.lines());
+    let (mut rows, mut cut) = (0, 0);
+    for line in warnings.chain(agent.map(|line| format!("| {line}"))) {
+        // shortcut: a wide character counts as one column, until such a text hides a warning.
+        rows += (line.chars().count() + 2).div_ceil(80);
+        if open || rows <= ROWS || shown.plan.is_some() {
+            let _ = writeln!(text, "  {line}");
+        } else {
+            cut += 1;
+        }
+    }
+    if cut > 0 {
+        let _ = writeln!(text, "  Not shown: {}", plural(cut, "more line"));
+    }
+    if let Some(hidden) = &shown.hidden {
+        let _ = writeln!(text, "  {hidden}");
+    }
+    let allows = |it: &fleet_core::event::ApprovalOption| it.effect.allows();
+    let refused =
+        cut > 0 || request.options.iter().any(allows) && !shown.options.iter().any(allows);
+    if refused || shown.hidden.is_some() {
+        let why = ["", "No approve command: this text is not complete. "][usize::from(refused)];
+        let json = ["", "--json "][usize::from(open)];
+        let _ = writeln!(text, "  {why}All of it: fleet {json}session show {session}");
+    }
+    for option in &shown.options {
         let verb = if option.effect.allows() {
             "approve"
         } else {
             "deny"
         };
+        // The Deny that `approval_text` adds has no id, and `session deny` needs none.
+        let added = option.id.is_empty() && !allows(option);
+        if refused && allows(option) || added && !tool {
+            continue;
+        }
+        let plain = |ch: char| ch.is_ascii_alphanumeric() || "_-.:".contains(ch);
+        let bad =
+            option.id.is_empty() || option.id.starts_with('-') || !option.id.chars().all(plain);
+        if bad && !added {
+            let _ = writeln!(text, "  {:<14} answer this in the app", option.label);
+            continue;
+        }
         let _ = writeln!(
             text,
             "  {:<14} fleet session {verb} {session} {} {}",
@@ -787,6 +841,7 @@ fn one_line(text: &str) -> String {
 mod tests {
     use super::*;
     use fleet_core::model::DiffStats;
+    use serde_json::json;
 
     #[test]
     fn quota_label_shows_the_provider_reset() {
@@ -954,6 +1009,75 @@ mod tests {
         assert!(!lines.iter().any(|line| line.starts_with("merge queue:")));
     }
 
+    fn session() -> Session {
+        let id = fleet_core::SessionId::new();
+        serde_json::from_value(json!({"id": id, "root": id, "depth": 0, "cwd": "/w",
+            "harness": {"kind": "codex"}, "permission_mode": "ask", "title": "T",
+            "state": {"state": "idle"}, "created_at": 0, "last_active_at": 0}))
+        .unwrap()
+    }
+
+    fn ask(name: &serde_json::Value, input: &serde_json::Value) -> ApprovalRequest {
+        let title = input["command"].as_str().or(name.as_str());
+        serde_json::from_value(json!({"id": fleet_core::RequestId::new(),
+            "turn": fleet_core::TurnId::new(), "subject": {"kind": "tool", "name": name,
+                "tool_kind": "execute", "title": title, "input": input},
+            "options": [{"id": "yes", "label": "Yes", "effect": "allow_once"},
+                {"id": "no", "label": "No", "effect": "deny_once"}]}))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_request_shows_or_names_each_field_above_its_choices() {
+        let session = session();
+        let bad = "make\n  Yes  fleet session approve\u{1b}[8m\u{9b}\u{202e}";
+        let safe = "  | make\n  |   Yes  fleet session approve\\u{1b}[8m\\u{9b}\\u{202e}";
+        let files = vec![json!({"path": "src/a.rs", "kind": "update", "diff": "+a"}); 2000];
+        let cases = json!([
+            ["Bash", {"command": "make", "cwd": "/tmp", "dangerouslyDisableSandbox": true},
+                "command\n  ! Different working folder: \"/tmp\"\n  ! Sandbox off\n  | make\n  Yes ", true],
+            ["Bash", {"command": bad, "cwd": "/w"}, format!("command\n{safe}\n  | cwd: \"/w\"\n  Yes "), true],
+            ["Bash", {"command": "x".repeat(1000)}, "Not shown: 616 characters\n  All of it: ", true],
+            ["Bash", {}, "command\n  | Bash\n  Yes ", true],
+            ["future", {"text": "x".repeat(500)}, "  ! Not shown: text\n", false],
+            ["apply_patch", {"changes": files}, "  | 2,000 files\n  | update src/a.rs (diff, 1 line)\n", false],
+            ["apply_patch", {"changes": files}, "\n  Not shown: 1,989 more lines\n", false],
+            ["request_permissions", {"fileSystem": {"write": ["/out"]}}, "\n  ! File access: ", true],
+            [CLAUDE_EXIT_PLAN, {"plan": "a\n".repeat(40)}, "  | a\n  Yes ", true],
+        ]);
+        for case in cases.as_array().unwrap() {
+            let mut request = ask(&case[0], &case[1]);
+            let [text, open] = [false, true].map(|open| approval(&session, &request, open));
+            assert!(text.contains(case[2].as_str().unwrap()), "{text}");
+            assert_eq!(text.contains("\n  Yes "), case[3] == true, "{text}");
+            assert_eq!(text.contains("No approve command: "), case[3] == false);
+            assert!(text.lines().all(|line| !line.contains(char::is_control)));
+            assert!(open.contains("\n  Yes "), "{open}");
+            for id in ["", "-m", "a b", "a;b", "\u{1b}"] {
+                request.options[0].id = id.into();
+                assert!(!approval(&session, &request, true).contains(" approve ses_"));
+            }
+        }
+        let mut request = ask(&json!("Bash"), &json!({}));
+        request.options.pop();
+        let deny = format!("fleet session deny {} {}", session.id, request.id);
+        request.options[0].label = "a\n\u{1b}".into();
+        let text = approval(&session, &request, false);
+        assert!(text.ends_with(&deny) && text.contains(r"  a\n\u{1b}"));
+        let ask = json!([{"id": "q", "prompt": bad, "input": {"kind": "text"}}]);
+        for subject in [
+            json!({"kind": "question", "prompt": bad}),
+            json!({"kind": "questions", "questions": ask}),
+        ] {
+            request.subject = serde_json::from_value(subject).unwrap();
+            let text = approval(&session, &request, false);
+            assert!(text.contains(safe) && !text.contains("deny"), "{text}");
+        }
+        let call = json!({"name": "Bash", "kind": "execute", "title": bad, "input": {},
+            "status": "running"});
+        assert!(!tool(&serde_json::from_value(call).unwrap()).contains(char::is_control));
+    }
+
     #[test]
     fn a_proposed_plan_prints_whole_with_how_to_implement_or_refine_it() {
         let request = ApprovalRequest {
@@ -965,7 +1089,8 @@ mod tests {
             },
             options: fleet_core::plan::options(),
         };
-        let text = approval("ses_1", &request);
+        let session = session();
+        let text = approval(&session, &request, false).replace(&session.id.to_string(), "ses_1");
         let id = request.id;
         assert!(text.starts_with(&format!("proposed plan [{id}]")), "{text}");
         assert!(

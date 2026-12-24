@@ -13,7 +13,7 @@ use fleet_client::{Client, Subscription, SubscriptionItem, TurnSubmission};
 use fleet_core::event::{
     ApprovalRequest, Delta, EventKind, ItemBody, Role, TurnInput, TurnOutcome,
 };
-use fleet_core::model::SessionState;
+use fleet_core::model::{Session, SessionState};
 use fleet_core::{ItemId, RequestId, SessionId, TurnId};
 use fleet_protocol::response::TurnReplay;
 use fleet_protocol::{DeltaBatch, EventBody, RequestMeta, SubscriptionFilter, Topics};
@@ -132,7 +132,7 @@ async fn follow_submission(
     as_json: bool,
     steering: bool,
 ) -> Result<ExitCode> {
-    let mut view = View::new();
+    let mut view = View::new(client.get_session(session).await?);
     let mut turn: Option<TurnId> = None;
     let mut gap = None;
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
@@ -235,7 +235,7 @@ async fn follow_submission(
         .collect();
     if !as_json {
         for request in waiting.iter().filter(|r| !view.offered.contains(&r.id)) {
-            note(&render::approval(session, request));
+            note(&render::approval(&view.session, request, false));
         }
     }
 
@@ -306,7 +306,7 @@ pub(crate) async fn attach(
         .await
         .context("open the session")?;
     let snapshot_seq = opened.model().snapshot_seq();
-    let mut view = View::new();
+    let mut view = View::new(opened.model().session().clone());
     if as_json {
         json(opened.model().session())?;
         for item in opened.model().iter() {
@@ -425,6 +425,8 @@ fn settled_event_exit(event: &SessionState, current: &SessionState) -> Option<Ex
 
 /// What has been printed so far, so streamed and final text do not repeat.
 struct View {
+    /// Its folder and harness decide which fields of a request are warnings.
+    session: Session,
     /// Bytes of each assistant message already written to stdout.
     printed: HashMap<ItemId, usize>,
     /// Last announced status of each tool call.
@@ -436,8 +438,9 @@ struct View {
 }
 
 impl View {
-    fn new() -> Self {
+    fn new(session: Session) -> Self {
         Self {
+            session,
             printed: HashMap::new(),
             tools: HashMap::new(),
             fresh_line: true,
@@ -526,7 +529,7 @@ impl View {
             EventKind::ApprovalRequested { request } => {
                 if self.offered.insert(request.id) && !as_json {
                     self.break_line()?;
-                    note(&render::approval(session, &request));
+                    note(&render::approval(&self.session, &request, false));
                 }
             }
             EventKind::Notice { notice } if !as_json => {

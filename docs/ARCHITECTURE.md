@@ -6385,7 +6385,7 @@ automatic decisions. Logs omit tool input, prompts, paths and permission
 suggestions. Tool items still contain the tool input.
 
 `get_session_detail` supplies the live pending approval snapshot independently of
-the bounded journal. CLI `session show` lists each `req_` id in text and adds
+the bounded journal. CLI `session show` prints each request in full (64 KiB at most) and adds
 `pending_approvals` to its otherwise unchanged session JSON object; MCP
 `fleet_session` lists `pending_approvals[].request`. The CLI approval commands use
 that snapshot first. Older daemons fall back to journal replay, which cannot

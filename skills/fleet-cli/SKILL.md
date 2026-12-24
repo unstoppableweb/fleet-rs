@@ -1306,7 +1306,9 @@ Otherwise, unless the send is held or queued, `--wait` blocks until the turn end
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
 ```
-approval requested [req_...]: Bash: echo step 0
+approval requested [req_...]: Bash wants permission to run a command
+  ! Different working folder: "/srv/prod"
+  | make deploy
   Allow          fleet session approve ses_... req_... allow
   Deny           fleet session deny ses_... req_... deny
 ```
@@ -1322,6 +1324,11 @@ fleet session deny <ses> <req> -m "use the test db instead"
 fleet session approve <ses> <req> <option> --effect allow-once   # journal no longer has it
 ```
 
+- `!` marks wider access or missing text, `|` marks text from the agent. `--wait` and `attach`
+  print at most 12 rows of a tool request. A `Not shown` line names what is missing. If a field
+  is missing or the rows are cut, there is no approve line: `fleet session show <ses>` prints
+  the complete text (up to 64 KiB) with the approve line below it. Scripts use `--json`.
+- `deny` cancels the request if the agent offers no choice to deny.
 - Read `fleet session show <ses>` for pending `req_` ids and options, even if nobody
   was watching when the request arrived. With `--json`, the session object includes
   `pending_approvals[]` (each request has `id`, `subject` and `options`). The approval
@@ -1378,16 +1385,16 @@ session is within its reach (see "Ground rules"). A borrowed credential does not
 ### Questions from the agent
 
 An agent can ask the person questions (Claude's `AskUserQuestion`, Codex's
-`requestUserInput` and its agent messages that ask in passing). `--wait`, `fleet watch`
-and `fleet session show` print them numbered, with their options:
+`requestUserInput` and its agent messages that ask in passing). `--wait` and
+`fleet session show` print them numbered, with their options (`fleet watch`: one line):
 
 ```
 2 questions [req_...] (the agent is waiting):
-  1. [Planet] Which planet is closest to the Sun? (optional)
-     1) Venus: Second planet
-     2) Mercury: First planet
-     or type your own answer
-  2. [Name] What should I call you? (optional)
+  | 1. [Planet] Which planet is closest to the Sun? (optional)
+  |    1) Venus: Second planet
+  |    2) Mercury: First planet
+  |    or type your own answer
+  | 2. [Name] What should I call you? (optional)
   answer with: fleet session answer ses_... req_... --choice 1=1 --text 2="..."  (--skip N, --dismiss)
 ```
 
@@ -1424,7 +1431,7 @@ fleet session answer <ses> <req> --dismiss                    # close them all u
 
 A Codex session in `plan` mode (`--mode plan`) investigates read-only and ends a turn with
 a proposed plan. The turn is over (the session is `idle`); the plan waits as a request that
-`--wait`, `fleet watch` and `fleet session show` print with the whole plan:
+`--wait` and `fleet session show` print with the whole plan (`fleet watch`: one line):
 
 ```
 proposed plan [req_...] (the agent's turn is over; implementing leaves plan mode):
