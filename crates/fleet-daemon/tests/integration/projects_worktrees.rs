@@ -1990,7 +1990,7 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     std::fs::write(
         &log.wrapper,
         format!(
-            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*' status '*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
+            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
             path = wt.path.display(),
             last = last.display(),
             held = held.display(),
@@ -2004,7 +2004,8 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     assert!(late.contains("uncommitted changes"), "{late}");
     assert_eq!(std::fs::read(wt.path.join("late"))?, b"mine\n");
     std::fs::remove_file(wt.path.join("late"))?;
-    // Gone directly after the status. First, the look before it also fails.
+    // Gone directly after the status of the removal, not of a refresh. First, the
+    // look before it also fails.
     std::fs::write(&last, "look")?;
     let early = kernel.worktrees.remove(wt.id, false).await;
     let early = early.expect_err("the check did not end");

@@ -1016,7 +1016,7 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch,
   when Git cannot read a folder, or when a file marked `skip-worktree` or `assume-unchanged` changed.
   Keep the commits with the `git branch <name> <commit>` command in the message. For a marked file,
-  run `git update-index --no-<mark> <file>` and commit it. Then try again.
+  clear the mark with `git update-index` and commit it. Then try again.
   An open merge, rebase, `am`, cherry-pick, revert or bisect also refuses removal, recycling and reuse.
   The message names the command that ends it. End only your own operation, never one of somebody else.
   `--force` can discard uncommitted work. Confirm with the user first.
