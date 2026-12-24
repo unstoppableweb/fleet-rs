@@ -89,9 +89,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
   work keeps a session from being parked; if the agent exits with tasks still listed
   the list is cleared and the transcript gets a `background_work_ended` notice. Only
   Claude Code reports background work today; Codex and ACP sessions never show `+bg`.
-- If a background command blocks an agent's `fleet session park <ses>`,
-  Fleet returns the job ID and stop instructions. A person can park the
-  session without stopping the command. `fleet session stop <ses>` ends it.
+- If an agent job blocks `fleet session park <ses>`, Fleet returns the job ID.
+  Wait for the job to exit, then retry. At the time limit, Fleet tries to
+  stop the job. A person can park the session without stopping the job.
+  To stop the whole session and request that its jobs stop, use
+  `fleet session stop <ses>`.
 - **Daemon jobs** (Linux and macOS) are separate from `+bg`. Use
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
   Only the local person or that session's verified full-access agent can do this.
