@@ -1679,7 +1679,7 @@ async fn returned_after_removal(env: &Env) -> TestResult<(Worktree, PathBuf)> {
          BEGIN SELECT RAISE(ABORT, 'test refused delete'); END;",
     )?;
     let refused = env.kernel.worktrees.remove(wt.id, false).await;
-    let error = refused.expect_err("DELETE must fail");
+    let error = refused.err().ok_or("DELETE must fail")?;
     assert!(error.message.contains("test refused delete"), "{error:?}");
     db.execute_batch("DROP TRIGGER refuse_delete")?;
     std::fs::rename(held, &wt.path)?;
