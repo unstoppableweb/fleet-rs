@@ -1449,13 +1449,16 @@ pub async fn github_session_read_fixture(
     let [identity] = kernel.sessions.harness_identities(id).identities[..] else {
         panic!("expected one harness process");
     };
+    let Some((parent, _)) = fleet_proc::identity::parent_and_start_time(identity.pid) else {
+        panic!("expected the harness process parent");
+    };
     let ctx = RequestCtx {
         caller: Caller::Session(SessionCaller {
             session: Some(id),
             harness: Some(identity),
             evidence: Evidence::Both,
         }),
-        list_peer: Some(crate::server::ListPeer(identity, u32::MAX - 1)),
+        list_peer: Some(crate::server::ListPeer(identity, parent)),
         tool_credential_generation: kernel.sessions.run_tool_generation(id),
         ..RequestCtx::internal()
     };
