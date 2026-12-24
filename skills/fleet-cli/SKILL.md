@@ -1306,11 +1306,12 @@ Otherwise, unless the send is held or queued, `--wait` blocks until the turn end
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
 ```
-approval requested [req_...]: Bash wants permission to run a command
+approval requested [req_...]: the agent wants permission to run a command
   ! Different working folder: "/srv/prod"
+  | tool: Bash
   | make deploy
-  Allow          fleet session approve ses_... req_... allow
-  Deny           fleet session deny ses_... req_... deny
+  Allow once             fleet session approve ses_... req_... allow
+  Deny                   fleet session deny ses_... req_... deny
 ```
 
 and the waiting process sits there until another process answers. So in automation run
@@ -1325,9 +1326,10 @@ fleet session approve <ses> <req> <option> --effect allow-once   # journal no lo
 ```
 
 - `!` marks wider access or missing text, `|` each row of the agent's text (80 columns at most; a
-  terminal that gets narrower can wrap old rows). `--wait` and `attach` print at most 12 rows of a
-  tool request. A `Not shown` line names what is missing. If a field is missing or rows are cut,
-  there is no approve line: `fleet session show <ses>` prints up to 64 KiB. Scripts use `--json`.
+  terminal that gets narrower can wrap old rows). The words in front of a command are Fleet's.
+  `Allow always`: the agent decides how long. `--wait` and `attach` print at most 12 rows of a tool
+  request. If something is not shown, no approve line is there, and one line says what to do.
+  `fleet session show <ses>` prints up to 64 KiB with the approve line. Scripts use `--json`.
 - `deny` cancels the request if the agent offers no choice to deny.
 - Read `fleet session show <ses>` for pending `req_` ids and options, even if nobody
   was watching when the request arrived. With `--json`, the session object includes
@@ -1437,8 +1439,8 @@ a proposed plan. The turn is over (the session is `idle`); the plan waits as a r
 proposed plan [req_...] (the agent's turn is over; implementing leaves plan mode):
   | # Clamp retry backoff
   | ...
-  Yes, implement this plan fleet session approve ses_... req_... implement
-  No, keep planning fleet session deny ses_... req_... keep_planning
+  Implement              fleet session approve ses_... req_... implement
+  Keep planning          fleet session deny ses_... req_... keep_planning
   or say what to change: fleet session deny ses_... req_... -m "..."
 ```
 

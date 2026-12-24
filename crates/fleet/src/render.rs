@@ -460,9 +460,9 @@ fn marked(mark: char, part: &str, width: usize) -> String {
     text + "\n"
 }
 
-/// The approval a user must act on, with the commands that answer it. `open`
-/// asks for the complete text. Each row of the agent's text has a mark, so
-/// that none looks like a command. Without a `row`, each folder and each right is a warning.
+/// The approval a user must act on, with the commands that answer it. Each row of the agent's
+/// text has a mark. A live view (not `open`) cuts a long text, and no command allows what is not
+/// complete. Without a `row`, more fields are warnings.
 pub(crate) fn approval(
     session: impl std::fmt::Display,
     row: Option<&Session>,
@@ -470,29 +470,28 @@ pub(crate) fn approval(
     open: bool,
     width: Option<usize>,
 ) -> String {
-    use fleet_core::model::HarnessKind::Codex;
+    use fleet_core::event::DecisionEffect::{AllowAlways, AllowOnce, DenyAlways, DenyOnce};
+    use fleet_core::model::HarnessKind::{Claude, Codex};
     // A wider terminal can get narrower, and a file has no width.
     let width = width.map_or(80, |width| width.min(80));
-    // Only Codex has this tool.
-    let codex = matches!(&request.subject, ApprovalSubject::Tool { name, .. }
+    // Only Codex has this tool. Its rights stay until the end of the turn.
+    let rights = matches!(&request.subject, ApprovalSubject::Tool { name, .. }
         if name == "request_permissions");
-    let codex = row.map_or(codex, |row| row.harness.kind == Codex);
+    let harness = row.map(|row| row.harness.kind);
+    let rights = rights && harness.is_none_or(|kind| kind == Codex);
     let cwd = row.map_or(std::path::Path::new(""), |row| row.cwd.as_path());
-    let mut shown = approval_text(request, cwd, open, codex);
-    let tool = matches!(request.subject, ApprovalSubject::Tool { .. });
+    let shown = approval_text(request, cwd, true, rights || harness == Some(Codex));
+    let (mut tool, mut part) = (String::new(), false);
     let mut text = String::new();
     match &request.subject {
-        ApprovalSubject::Tool { .. } => {
-            if shown.plan.is_some() {
-                CLAUDE_EXIT_PLAN.clone_into(&mut shown.name);
-            } else if !shown.name.chars().all(|ch| ch.is_ascii_graphic()) {
-                shown.targets = format!("tool: {}\n{}", shown.name, shown.targets);
-                "a tool".clone_into(&mut shown.name);
-            }
+        ApprovalSubject::Tool { input, .. } => {
+            let plan = shown.plan.as_ref().map(|_| CLAUDE_EXIT_PLAN);
+            tool = format!("tool: {}", plan.unwrap_or(&shown.name));
+            part = !input["! Not shown"].is_null();
             let _ = writeln!(
                 text,
-                "approval requested [{}]: {} {}",
-                request.id, shown.name, shown.detail
+                "approval requested [{}]: the agent {}",
+                request.id, shown.detail
             );
         }
         ApprovalSubject::Question { .. } => {
@@ -533,33 +532,66 @@ pub(crate) fn approval(
             );
         }
     }
-    let warnings = shown.warnings.lines().map(|line| marked('!', line, width));
-    let plan = shown.plan.iter();
-    let agent = plan.chain([&shown.targets, &shown.main, &shown.fields]);
-    let agent = agent.flat_map(|part| part.lines());
-    let (mut rows, mut cut) = (0, 0);
-    for line in warnings.chain(agent.map(|line| marked('|', line, width))) {
-        rows += line.lines().count();
-        if open || rows <= ROWS || shown.plan.is_some() {
-            text.push_str(&line);
-        } else {
-            cut += 1;
-        }
+    let is_plan = matches!(request.subject, ApprovalSubject::Plan { .. });
+    // The words of Fleet for a choice, and the rows of the agent's label if it says more.
+    let ours = matches!(harness, Some(Claude | Codex));
+    let says = |option: &fleet_core::event::ApprovalOption| {
+        let label = option.label.as_str();
+        let (words, same) = match option.effect {
+            AllowOnce if is_plan => ("Implement", label),
+            DenyOnce if is_plan => ("Keep planning", label),
+            AllowOnce if rights => ("Allow for this turn", "Allow"),
+            AllowOnce => ("Allow once", "Allow"),
+            AllowAlways if ours => ("Allow for this session", ""),
+            AllowAlways => ("Allow always", ""),
+            DenyOnce => ("Deny", "Deny"),
+            DenyAlways => ("Deny always", ""),
+        };
+        let label = label.lines().filter(|label| ![same, words].contains(label));
+        let label = label.map(|label| marked('|', label, width));
+        (words, label.collect::<String>())
+    };
+    let warnings = shown.warnings.lines();
+    let warnings = warnings.filter(|line| !line.starts_with("Not shown before: "));
+    let warnings: String = warnings.map(|line| marked('!', line, width)).collect();
+    let agent = std::iter::once(&tool).chain(&shown.plan);
+    let agent = agent.chain([&shown.targets, &shown.main, &shown.fields]);
+    let agent = agent.flat_map(|text| text.lines());
+    let agent: String = agent.map(|line| marked('|', line, width)).collect();
+    // The warnings stand where a person sees them: first if rows can be cut, else at the choices.
+    let whole = open || tool.is_empty() || shown.plan.is_some();
+    let mut first = agent;
+    let mut room = usize::MAX;
+    if !whole {
+        first.insert_str(0, &warnings);
+        let labels = shown.options.iter().map(|option| says(option).1);
+        room = ROWS.saturating_sub(labels.collect::<String>().lines().count());
     }
+    for row in first.lines().take(room) {
+        let _ = writeln!(text, "{row}");
+    }
+    let cut = first.lines().count().saturating_sub(room);
     if cut > 0 {
-        let _ = writeln!(text, "  Not shown: {}", plural(cut, "more line"));
+        let rows = plural(u32::try_from(cut).unwrap_or(u32::MAX), "row");
+        let _ = writeln!(text, "  Not shown: {rows}");
     }
     if let Some(hidden) = &shown.hidden {
         let _ = writeln!(text, "  {hidden}");
     }
-    let allows = |it: &fleet_core::event::ApprovalOption| it.effect.allows();
-    let refused = cut > 0
-        || shown.limited
-        || request.options.iter().any(allows) && !shown.options.iter().any(allows);
-    if refused || shown.hidden.is_some() {
-        let why = ["", "No approve command: this text is not complete. "][usize::from(refused)];
-        let json = ["", "--json "][usize::from(open || shown.limited)];
-        let _ = writeln!(text, "  {why}All of it: fleet {json}session show {session}");
+    let refused = part || cut > 0 || shown.hidden.is_some();
+    if refused {
+        let json = ["", "--json "][usize::from(shown.hidden.is_some())];
+        text.push_str("  No approve command: ");
+        let _ = if part {
+            let what = "Look at the files, or deny and ask the agent for smaller steps.";
+            writeln!(text, "Fleet has only a part of this request. {what}")
+        } else {
+            let all = format!("fleet {json}session show {session}");
+            writeln!(text, "this text is not complete. All of it: {all}")
+        };
+    }
+    if whole {
+        text.push_str(&warnings);
     }
     for option in &shown.options {
         let verb = if option.effect.allows() {
@@ -568,26 +600,21 @@ pub(crate) fn approval(
             "deny"
         };
         // The Deny that `approval_text` adds has no id, and `session deny` needs none.
-        let added = option.id.is_empty() && !allows(option);
-        if refused && allows(option) || added && !tool {
+        let added = option.id.is_empty() && !option.effect.allows();
+        if refused && option.effect.allows() || added && tool.is_empty() {
             continue;
         }
-        let mut label = option.label.as_str();
-        // It could wrap, or look like a warning: with a mark, above a word of Fleet.
-        if label.len() > 24 || !label.starts_with(char::is_alphanumeric) {
-            text.push_str(&marked('|', label, width));
-            label = ["Deny", "Allow"][usize::from(allows(option))];
-        }
+        let (words, label) = says(option);
         let plain = |ch: char| ch.is_ascii_alphanumeric() || "_-.:".contains(ch);
-        let bad =
-            option.id.is_empty() || option.id.starts_with('-') || !option.id.chars().all(plain);
-        if bad && !added {
-            let _ = writeln!(text, "  {label:<14} answer this in the app");
+        let good = (1..=64).contains(&option.id.len()) && !option.id.starts_with('-');
+        let good = added || good && option.id.chars().all(plain);
+        if !good {
+            let _ = writeln!(text, "{label}  {words:<22} answer this in the app");
             continue;
         }
         let _ = writeln!(
             text,
-            "  {label:<14} fleet session {verb} {session} {} {}",
+            "{label}  {words:<22} fleet session {verb} {session} {} {}",
             request.id, option.id
         );
     }
@@ -1070,8 +1097,8 @@ mod tests {
         serde_json::from_value(json!({"id": fleet_core::RequestId::new(),
             "turn": fleet_core::TurnId::new(), "subject": {"kind": "tool", "name": name,
                 "tool_kind": "execute", "title": title, "input": input},
-            "options": [{"id": "yes", "label": "Yes", "effect": "allow_once"},
-                {"id": "no", "label": "No", "effect": "deny_once"}]}))
+            "options": [{"id": "yes", "label": "Allow", "effect": "allow_once"},
+                {"id": "no", "label": "Deny", "effect": "deny_once"}]}))
         .unwrap()
     }
 
@@ -1080,34 +1107,47 @@ mod tests {
         let session = session();
         let (ses, row) = (session.id, Some(&session));
         let files = |no| vec![json!({"path": "src/a.rs", "kind": "update", "diff": "+a"}); no];
+        // Tool, input, words in a live view, approve command there, and in the complete text.
         let cases = json!([
             ["Bash", {"command": "make", "cwd": "/tmp", "dangerouslyDisableSandbox": true},
-                "command\n  ! Different working folder: \"/tmp\"\n  ! Sandbox off\n  | make\n  Yes ", true],
-            ["Bash", {"command": "x".repeat(1000), "cwd": "/w"}, "  | cwd: \"/w\"\n  Not shown: 616 characters\n", true],
-            ["Bash", {}, "command\n  | Bash\n  Yes ", true],
-            ["future", {"text": "x".repeat(500)}, "  ! Not shown: text\n", false],
-            ["apply_patch", {"changes": files(500)}, "\n  Not shown: 489 more lines\n", false],
-            ["apply_patch", {"changes": files(2000)}, "fleet --json ", false],
-            ["request_permissions", {"fileSystem": {"write": ["/out"]}}, "\n  ! File access: ", true],
-            [CLAUDE_EXIT_PLAN, {"plan": "a\n".repeat(40)}, "  | a\n  Yes ", true],
-            [CLAUDE_EXIT_PLAN, {"plan": "x".repeat(70_000)}, "fleet --json ", false],
-            ["Bash", {"command": "界".repeat(60)}, format!("  | {}\n  | 界", "界".repeat(38)), true],
+                "command\n  ! Different working folder: \"/tmp\"\n  ! Sandbox off\n  | tool: Bash\n  | make\n  Allow once ", true, true],
+            ["Bash", {"command": "x".repeat(2000), "cwd": "/w"},
+                "x\n  Not shown: 17 rows\n  No approve command: this text is not complete. All of it: fleet session show ", false, true],
+            ["future", {"text": "x".repeat(500)}, "x\"\n  Allow once ", true, true],
+            ["apply_patch", {"changes": files(1)}, "\"diff\":\"+a\"", true, true],
+            ["apply_patch", {"changes": files(2000)}, "fleet --json ", false, false],
+            ["acp", {"! Not shown": "a", "preview": "b"}, "only a part of this request. Look at the files", false, false],
+            ["request_permissions", {"fileSystem": {"write": ["/out"]}}, "\n  ! File access: fileSystem: {\"write\":[\"/out\"]}\n  | tool: request_permissions\n  Allow for this turn ", true, true],
+            [CLAUDE_EXIT_PLAN, {"plan": "a\n".repeat(40)}, "  | tool: ExitPlanMode\n  | a\n", true, true],
+            [CLAUDE_EXIT_PLAN, {"plan": "x".repeat(70_000)}, "fleet --json ", false, false],
+            ["Bash", {"command": "界".repeat(60), "cwd": "/w"}, format!("  | {}\n  | {}\n  | cwd: ", "界".repeat(38), "界".repeat(22)), true, true],
         ]);
         for case in cases.as_array().unwrap() {
             let mut request = ask(&case[0], &case[1]);
             let [text, open] = [false, true].map(|open| approval(ses, row, &request, open, None));
             assert!(text.contains(case[2].as_str().unwrap()), "{text}");
-            assert_eq!(text.contains("\n  Yes "), case[3] == true, "{text}");
-            assert_eq!(text.contains("No approve command: "), case[3] == false);
+            assert_eq!(text.contains(" approve ses_"), case[3] == true, "{text}");
+            assert_eq!(open.contains(" approve ses_"), case[4] == true, "{open}");
+            assert!(open.contains("  Deny ") && text.contains("  Deny "));
             assert!(text.lines().all(|line| !line.contains(char::is_control)));
-            assert_eq!(open.contains("\n  Yes "), case[2] != "fleet --json ");
+            let warnings = open.find("\n  ! ").map_or("", |at| &open[at..]);
+            assert!(!warnings.contains("\n  | "), "above the choices: {open}");
             let unknown = approval(ses, None, &request, false, None);
             assert!(unknown.matches("  ! ").count() >= text.matches("  ! ").count());
             assert_eq!(unknown.contains("folder: "), !case[1]["cwd"].is_null());
-            for id in ["", "-m", "a b", "a;b", "\u{1b}"] {
+            for id in ["", "-m", "a b", "a;b", "\u{1b}", &"a".repeat(65)[..]] {
                 request.options[0].id = id.into();
                 assert!(!approval(ses, row, &request, true, None).contains(" approve ses_"));
             }
+        }
+        // An id and a label can say less than the effect.
+        let mut request = ask(&json!("Bash"), &json!({}));
+        request.options[0].id = "allow_once".into();
+        request.options[0].effect = fleet_core::event::DecisionEffect::AllowAlways;
+        for (row, words) in [(row, "Allow for this session"), (None, "Allow always")] {
+            let text = approval(ses, row, &request, false, None);
+            let want = format!("\n  | Allow\n  {words:<22} fleet session approve ");
+            assert!(text.contains(&want), "{text}");
         }
         // Each row in which a terminal shows the agent's text has a mark.
         for (at, width) in [40, 80, 200].into_iter().cycle().take(12).enumerate() {
@@ -1115,7 +1155,7 @@ mod tests {
             let mut request = ask(&json!(bad[..150]), &json!({"command": bad, "cwd": bad}));
             request.options.pop();
             request.options[0].label = bad.as_str().into();
-            let deny = format!("  {:<14} fleet session deny {ses} {}", "Deny", request.id);
+            let deny = format!("  {:<22} fleet session deny {ses} {}", "Deny", request.id);
             let ask = json!([{"id": "q", "prompt": bad, "input": {"kind": "text"}}]);
             for (subject, tool) in [
                 (json!(request.subject), true),

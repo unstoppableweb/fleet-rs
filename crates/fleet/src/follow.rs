@@ -340,10 +340,13 @@ pub(crate) async fn attach(
     let mut changes = Vec::new();
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
     loop {
-        view.offer(client, session).await;
         changes.clear();
         let item = tokio::select! {
-            item = opened.next_item(&mut changes) => item,
+            // Together, so that Ctrl-C also ends the read of the session.
+            item = async {
+                view.offer(client, session).await;
+                opened.next_item(&mut changes).await
+            } => item,
             _ = tokio::signal::ctrl_c() => {
                 if until_settled {
                     bail!("attach wait canceled");
