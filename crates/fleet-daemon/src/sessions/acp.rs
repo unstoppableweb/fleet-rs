@@ -1,5 +1,6 @@
 use fleet_core::acp_lifecycle::{Namespace, NativeBinding, NativeKey};
 use fleet_core::model::{HarnessKind, NativeRef, Session, SessionState};
+use fleet_core::session_credential::display_text;
 use fleet_core::{EndpointId, ItemId, OperationId, SessionId, Timestamp};
 use fleet_harness::acp::{AcpFailure, AcpJournal, AcpWork, ForkCommitCheck, ForkDiscardProof};
 use fleet_harness::{HarnessError, SessionSpec};
@@ -399,7 +400,7 @@ fn fence_store_error(
 
 pub(super) fn failure(report: AcpFailure) -> OperationFailure {
     OperationFailure {
-        reason: report.reason,
+        reason: display_text(&report.reason).into(),
         settled: report.settled,
     }
 }

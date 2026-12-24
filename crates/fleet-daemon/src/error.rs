@@ -264,6 +264,7 @@ mod tests {
             H::NotDispatched(Box::new(launch(text.clone()))),
             H::Protocol(text.clone()),
             H::Auth(text.clone()),
+            H::Auth(format!("agent: exit code 1; stderr: {text}")),
             H::InvalidSetting(text.clone()),
             H::Unavailable(text.clone()),
             H::HistoryUnavailable(text),
