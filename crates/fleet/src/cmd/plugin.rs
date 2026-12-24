@@ -41,35 +41,42 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
         PluginCommand::Update(args) => return update(ctx, &client, args).await,
         PluginCommand::Usage { name } => usage(ctx, &client, name.as_deref()).await?,
         PluginCommand::Approvals => {
-            if let Some(notice) = client.approval_copy_notice() {
-                crate::out::note(notice);
-                return Ok(ExitCode::FAILURE);
-            }
+            use fleet_core::plugins::ApprovalScope::Session;
             let mut after = None;
             let mut rows = Vec::new();
+            let totals;
             loop {
                 let page = client.extension_approvals(after).await?;
                 rows.extend(page.rows);
                 after = page.next;
                 if after.is_none() {
+                    totals = page.session_totals;
                     break;
                 }
             }
+            let sessions = rows
+                .iter()
+                .filter(|row| matches!(row.key.scope, Session(_)));
+            let enabled = sessions.clone().filter(|row| row.enabled).count();
+            let listed = (enabled, sessions.count() - enabled);
             if ctx.json {
                 json(&rows)?;
-            } else if rows.is_empty() {
+            } else if rows.is_empty() && totals == Some((0, 0)) {
                 line("No current extension approvals")?;
             } else {
-                use fleet_core::plugins::ApprovalScope::Session;
-                let (mut on, mut off) = (0, 0);
                 for row in rows {
-                    if matches!(row.key.scope, Session(_)) {
-                        on += usize::from(row.enabled);
-                        off += usize::from(!row.enabled);
-                    }
                     line(&crate::render::terminal_safe(&row.to_string()))?;
                 }
-                line(&format!("Session approvals: {on} on, {off} off"))?;
+            }
+            if let Some(notice) = client.approval_copy_notice() {
+                crate::out::note(notice);
+            } else if let Some((on, off)) = totals {
+                if !ctx.json {
+                    line(&format!("Session approvals: {on} on, {off} off"))?;
+                }
+                if listed != (on, off) {
+                    crate::out::note("The list changed while it was read. Run it again.");
+                }
             }
         }
         PluginCommand::List => {

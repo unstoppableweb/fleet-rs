@@ -132,10 +132,15 @@ fn count(counts: &mut Counts, row: &ApprovalRow, owner: Option<ProjectId>) {
 pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<ApprovalPage> {
     let snapshot = conn.unchecked_transaction()?;
     let mut page = ApprovalPage::default();
+    let mut totals = (0, 0);
     let mut rows = std::collections::BTreeMap::new();
     let mut counts = Counts::new();
     visit_approvals(&snapshot, |row, owner| {
         count(&mut counts, &row, owner);
+        if matches!(row.key.scope, ApprovalScope::Session(_)) {
+            totals.0 += usize::from(row.enabled);
+            totals.1 += usize::from(!row.enabled);
+        }
         page.unseen += usize::from(!row.approval.stamp.seen);
         let id = row.key.id.clone();
         let key = (row.approval.stamp.changed_at, row.key.scope, id);
@@ -146,6 +151,7 @@ pub fn approvals(conn: &Connection, after: Option<&ApprovalCursor>) -> Result<Ap
             }
         }
     })?;
+    page.session_totals = Some(totals);
     let mut bytes = 0;
     let mut last = None;
     for (key, mut row) in rows.into_iter().rev() {
