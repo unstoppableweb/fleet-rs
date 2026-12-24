@@ -733,11 +733,20 @@ fn non_echild_wait_error_retains_handle() {
     );
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(crate) static FAIL_PIPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(unix)]
 fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
     // Wrapping the pipes registers them with the reactor and can fail; the
     // child must not be left running unwatched when it does.
     let pipes = (|| -> io::Result<Pipes> {
+        #[cfg(test)]
+        if FAIL_PIPE.replace(false) {
+            return Err(io::ErrorKind::Other.into());
+        }
         Ok((
             child.stdin.take().map(ChildStdin::from_std).transpose()?,
             child.stdout.take().map(ChildStdout::from_std).transpose()?,

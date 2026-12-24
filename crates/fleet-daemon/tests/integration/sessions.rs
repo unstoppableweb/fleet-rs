@@ -16592,7 +16592,14 @@ mod leases {
                     let sessions = &kernel.sessions;
                     let park = || RequestBody::ParkSession { id: owner };
                     let refusal = kernel.handle(&agent, park()).await.unwrap_err().message;
-                    for part in [&job.id[..], "--stop", "session stop", "ends the job"] {
+                    assert!(!refusal.contains("--stop"), "{refusal}");
+                    for part in [
+                        &job.id[..],
+                        "retry",
+                        "time limit, Fleet tries to stop the job",
+                        "whole session",
+                        &format!("fleet session stop {owner}"),
+                    ] {
                         assert!(refusal.contains(part), "{refusal}");
                     }
                     kernel.handle(&hold_person(), park()).await.unwrap();

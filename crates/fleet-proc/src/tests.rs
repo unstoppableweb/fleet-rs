@@ -175,6 +175,48 @@ async fn ladder_escalates_to_sigkill_when_term_is_ignored() {
 }
 
 #[tokio::test]
+async fn guarded_start_distinguishes_pipe_setup_from_refusal() {
+    let supervisor = Supervisor::new();
+    let spec = sh("exit 7").stdin(StdioMode::Null);
+    let spawn = |permit: bool| {
+        supervisor.spawn_guarded_with_env_removals(&spec, None, |start| {
+            if !permit {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            start();
+            Ok(())
+        })
+    };
+    crate::reaper::FAIL_PIPE.set(true);
+    assert!(matches!(spawn(false), Err(ProcError::Spawn { .. })));
+    let error = spawn(true).unwrap_err();
+    assert!(!crate::reaper::FAIL_PIPE.get());
+    assert!(!matches!(
+        error,
+        ProcError::Io { .. } | ProcError::Spawn { .. }
+    ));
+}
+
+#[tokio::test]
+async fn shutdown_after_leader_exit_preserves_the_status() {
+    let supervisor = with_reaper(ReaperKind::Tokio);
+    let child = supervisor
+        .spawn(sh("exit 7").stdin(StdioMode::Null))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sys::child_state(child.pid()) == sys::ChildState::Running {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(sys::child_state(child.pid()), sys::ChildState::Exited);
+    assert!(child.try_status().is_none());
+    let first = child.shutdown(quick_ladder()).await.unwrap();
+    assert_eq!(first.kind(), ExitKind::Code(7));
+    assert_eq!(first.stage, ShutdownStage::AlreadyExited);
+    assert_eq!(child.shutdown(quick_ladder()).await.unwrap(), first);
+}
+
+#[tokio::test]
 async fn shutdown_after_exit_reports_already_exited() {
     let sup = Supervisor::new();
     let child = sup.spawn(sh("exit 0")).unwrap();
