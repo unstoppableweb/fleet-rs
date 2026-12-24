@@ -1225,7 +1225,8 @@ Use `limit: 1` for a small cost report. The total still covers all recorded turn
 Each turn has an `outcome` when its end is known: `{"outcome": "completed"}`,
 `interrupted`, `limit_reached` (with `limit`) or `failed` (with `message` and
 `retryable`). The field is absent for a running turn, a `completed` end that
-only Fleet observed, and an older daemon. Do not read an absent `outcome` as
+only Fleet observed, an older `completed` turn without native evidence, and an
+older daemon. Do not read an absent `outcome` as
 completed. The injected tool leaves `message` empty for each session that is not
 the caller, also for its delegates.
 

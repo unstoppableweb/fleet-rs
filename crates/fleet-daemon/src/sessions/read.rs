@@ -555,13 +555,15 @@ impl Env {
                                 turn: row.turn,
                                 started_at: row.started_at,
                                 ended_at: row.ended_at,
-                                // A local end does not prove a native completion.
+                                // Only a native end proves a completion.
                                 outcome: row
                                     .outcome
                                     .filter(|outcome| {
                                         outcome.is_abnormal()
-                                            || row.native_end
-                                                != Some(fleet_store::NativeTurnEnd::Local)
+                                            || matches!(
+                                                row.native_end,
+                                                Some(fleet_store::NativeTurnEnd::Native { .. })
+                                            )
                                     })
                                     .map(|outcome| outcome.clipped()),
                                 usage: row.token_usage,

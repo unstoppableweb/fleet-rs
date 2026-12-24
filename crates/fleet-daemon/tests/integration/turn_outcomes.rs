@@ -1002,7 +1002,7 @@ async fn recovery_of_a_turn_the_daemon_died_in_leaves_the_failure_visible() {
 
     // The usage page gives each turn its stored outcome: none for an open
     // turn, and none for a completion that only Fleet observed.
-    let (open, local) = (TurnId::new(), TurnId::new());
+    let (open, local, legacy) = (TurnId::new(), TurnId::new(), TurnId::new());
     let open_record = fleet_store::TurnRecord {
         native_end: None,
         token_usage: None,
@@ -1019,7 +1019,10 @@ async fn recovery_of_a_turn_the_daemon_died_in_leaves_the_failure_visible() {
         outcome: Some(TurnOutcome::Completed),
         ..open_record.clone()
     };
-    for record in [open_record, local_record] {
+    let mut legacy_record = local_record.clone();
+    legacy_record.turn = legacy;
+    legacy_record.native_end = None;
+    for record in [open_record, local_record, legacy_record] {
         rig.kernel
             .deps
             .store
@@ -1033,12 +1036,13 @@ async fn recovery_of_a_turn_the_daemon_died_in_leaves_the_failure_visible() {
         .usage(id, PageRequest::default())
         .await
         .unwrap();
-    assert_eq!(usage.turns.items.len(), 4);
+    assert_eq!(usage.turns.items.len(), 5);
     for (turn, expected) in [
         (prior.turn, Some(prior.outcome)),
         (visible.turn, Some(restarted)),
         (open, None),
         (local, None),
+        (legacy, None),
     ] {
         let row = usage.turns.items.iter().find(|row| row.turn == turn);
         assert_eq!(row.unwrap().outcome, expected, "{turn}");

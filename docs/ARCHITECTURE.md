@@ -2369,7 +2369,8 @@ standard keyset cursor and 500-row maximum. A total counter is unknown if any
 recorded turn lacks it. Coverage counts distinguish recorded and reported turns.
 Each turn in a page has an optional `outcome`, read from the same stored row as
 `ended_at`. It is absent for a turn without a stored end, from an older daemon,
-and for a `completed` end that only Fleet observed (`NativeTurnEnd::Local`).
+and for a `completed` end that only Fleet observed (`NativeTurnEnd::Local`) or
+that has no evidence (`native_end` is null: older than migration 0026).
 The injected tool empties the failure `message` for any session but the caller.
 A model or effort is unknown in the total when reports disagree. Context
 metadata comes from the latest turn. The CLI's `session show` and MCP's
