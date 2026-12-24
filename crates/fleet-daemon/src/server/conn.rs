@@ -1747,6 +1747,27 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     }
 
     #[tokio::test]
+    async fn approval_deadline_cancels_the_read() {
+        let rig = Fixture::for_calls().await;
+        let kernel = &rig.kernel;
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Person;
+        ctx.meta.deadline_ms = Some(0);
+        let guard = kernel.deps.plugins.selection_lock().lock_owned().await;
+        let list = RequestBody::ListExtensionApprovals { after: None };
+        let change = None::<std::future::Ready<ServiceResult<()>>>;
+        let reply = queued_reply(Arc::clone(kernel), ctx.clone(), list, false, false, change);
+        tokio::select! {
+            _ = Box::pin(reply) => {},
+            () = ctx.cancel.cancelled() => {},
+            () = tokio::time::sleep(Duration::from_secs(2)) => {},
+        }
+        drop(guard);
+        assert!(ctx.cancel.is_cancelled());
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn list_peer_observation() {
         use crate::server::peer::{Change, OBSERVED, Observation};
 
