@@ -249,13 +249,17 @@ pub fn run_catalog_check() -> Result<Vec<CatalogStep>> {
         "plugin manager, 50 plugin changes",
         events(&[Catalog::Plugins], 50),
         Notify::Never,
-        &[Command::ListPlugins, Command::ListPluginUsage],
+        &[
+            Command::ListPlugins,
+            Command::ListPluginUsage,
+            Command::ListApprovals(None),
+        ],
     )?;
     check.expect_sent(
         "plugin manager, a project's defaults",
         events(&[Catalog::ProjectPlugins { project }], 3),
         Notify::Never,
-        &[Command::ListPluginUsage],
+        &[Command::ListPluginUsage, Command::ListApprovals(None)],
     )?;
     // What "used by" counts beyond the selections: a project going away
     // (with its defaults), a session starting or ending.
@@ -265,7 +269,7 @@ pub fn run_catalog_check() -> Result<Vec<CatalogStep>> {
             id: ProjectId::new(),
         })],
         Notify::Allowed,
-        &[Command::ListPluginUsage],
+        &[Command::ListPluginUsage, Command::ListApprovals(None)],
     )?;
     let live = check.app.with_state(|s, _| {
         s.model
@@ -290,7 +294,7 @@ pub fn run_catalog_check() -> Result<Vec<CatalogStep>> {
         "plugin manager, a session stopped",
         vec![Update::Event(EventBody::SessionUpserted(stopped))],
         Notify::Allowed,
-        &[Command::ListPluginUsage],
+        &[Command::ListPluginUsage, Command::ListApprovals(None)],
     )?;
 
     // The user removes a plugin here: the row is gone in the very update
