@@ -364,7 +364,8 @@ Highlight and cost:
 neutral surface (never tinted), the `NeedsYou` glyph, the tool and what it wants
 ("Bash wants permission to run a command"), the input in a `CodeBlock`, an
 optional one-line message field, then one button per offered option in the
-daemon's order. `Allow once` is the one `Primary`; `Always allow` is
+daemon's order; an option with a label of more than 40 bytes goes last and
+wraps. `Allow once` is the one `Primary`; `Always allow` is
 `Secondary`; denials are `GhostDestructive`. The message goes to the agent with
 a denial. While a request is pending the composer is disabled and says why
 (a proposed plan excepted: see the plan card).

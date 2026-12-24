@@ -409,7 +409,7 @@ fn approval_text(request: &ApprovalRequest, cwd: &Path, open: bool, codex: bool)
         let mut names: Vec<_> = unseen.iter().map(|field| field.0.as_str()).collect();
         names.dedup();
         let names = escape(&names.join(", "), LINE);
-        let _ = writeln!(text.warnings, "Not shown: {names}");
+        text.warnings = format!("Not shown: {names}\n") + &text.warnings;
         text.options.retain(|opt| !opt.effect.allows());
     }
     text.unseen = unseen;
@@ -2478,7 +2478,17 @@ impl SessionView {
                 .children((!text.targets.is_empty()).then_some(text.targets))
                 .children((!text.main.is_empty()).then(|| CodeBlock::new(text.main)))
                 .children((!text.fields.is_empty()).then_some(text.fields));
-            card.input = Some(input.into_any_element());
+            // A soft lower edge while text continues below it.
+            let soft = cx.global::<Theme>().bg_primary.opacity(0.7);
+            let more = canvas(
+                |_, _, window| window.content_mask().bounds,
+                move |end, mut edge, window, _| {
+                    let below = end.bottom() - edge.bottom();
+                    edge.origin.y = edge.bottom() - below.clamp(px(0.), px(12.));
+                    window.paint_quad(gpui::fill(edge, soft));
+                },
+            );
+            card.input = Some(input.child(more).into_any_element());
         }
         (card.field(body), text.options)
     }
@@ -4364,6 +4374,8 @@ mod tests {
         assert!(allow && all.contains("Not shown before: content, 1,200 characters: x\\n"));
         let (_, all) = show("write_file", &json!({"Content":long}), false);
         assert!(all.starts_with("title: Run the build\n(Content, 600 lines)"));
+        let (_, all) = show("other", &json!({"grantRoot":"/out","text":long}), false);
+        assert!(all.contains("Not shown: text\nWrite access: "));
         // The name of a tool alone hides no title: only a patch from Codex does.
         let (_, all) = show("apply_patch", &json!({"text":"a"}), false);
         assert!(all.starts_with("title: Run the build\n"), "{all}");
@@ -4451,6 +4463,8 @@ mod tests {
                 let card = visual.debug_bounds("approval-card").unwrap();
                 let first = visual.debug_bounds("Not shown before").unwrap();
                 assert!(first.is_contained_within(&card));
+                // The text that scrolls stands between: it is at least 36 px high.
+                assert!(first.bottom() + px(36.) < visual.debug_bounds("reason").unwrap().top());
                 assert_eq!(visual.debug_bounds("allow_once-0").is_some(), index != 7);
                 continue;
             }
@@ -4478,6 +4492,8 @@ mod tests {
                     assert!(bounds.is_contained_within(&card));
                     assert!(seen.iter().all(|other| !bounds.intersects(other)));
                 }
+                let mut top = |id| visual.debug_bounds(id).map(|it| it.top());
+                assert!(index != 4 || top("allow_always-1") > top("deny-2"));
                 if index >= 3 || step == 2 {
                     visual.simulate_resize(size(px(width), px(500.)));
                     visual.update(|window, cx| window.draw(cx).clear(cx));
