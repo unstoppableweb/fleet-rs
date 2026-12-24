@@ -398,7 +398,7 @@ fn read_verified_git_pointer(
     let text = std::str::from_utf8(rest).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     let raw = text.strip_suffix('\n').unwrap_or(text);
     let raw = raw.strip_suffix('\r').unwrap_or(raw);
-    if raw.is_empty() || raw.contains(['\r', '\n', '\0']) {
+    if raw.is_empty() || raw.contains(['\r', '\n', '\0']) || raw.ends_with(char::is_whitespace) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     Ok(Some(std::path::PathBuf::from(raw)))
@@ -976,5 +976,23 @@ mod tests {
             let r = verify_windows_git_entry_with(&ac, false, &mut is_local_windows_drive);
             assert_eq!(r.unwrap_err().kind(), k);
         }
+        let (lw, mut g_ok) = (tp.join("lw"), 0usize);
+        fs::create_dir_all(&lw).unwrap();
+        fs::write(adm.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(lw.join(".git"), "gitdir: ../a\n").unwrap();
+        fs::write(adm.join("commondir"), "../fresh/.git\n").unwrap();
+        assert!(git(&lw, &["rev-parse", "--git-common-dir"]) && chk(&lw).unwrap().is_some());
+        for s in [" ", "\t", "\n\n", "\r\n\n"] {
+            for (f, b, a) in [
+                (adm.join("commondir"), "../fresh/.git", "--git-common-dir"),
+                (lw.join(".git"), "gitdir: ../a", "--git-dir"),
+            ] {
+                fs::write(&f, format!("{b}{s}")).unwrap();
+                g_ok += usize::from(git(&lw, &["rev-parse", a]));
+                assert_eq!(chk(&lw).unwrap_err().kind(), ErrorKind::InvalidInput);
+                fs::write(&f, format!("{b}\n")).unwrap();
+            }
+        }
+        assert!(g_ok > 0);
     }
 }
