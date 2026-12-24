@@ -5208,16 +5208,16 @@ updates instead:
   rollback keeps the path and every registration, on every platform.
   Failed/timed-out/cancelled checkouts remove their partial directory only if
   Git linked it to a registration in the mirror and that registration points
-  back (it can have the initialization lock). Git refuses a registered path
+  back and has the initialization lock. Git refuses a registered path
   and makes this link before it fills the directory, so the link proves that
   this call made it. Without the proof the directory stays, and the error says
   `rollback incomplete; check <path>`. Rollback clears only the registration
   (never one with a relative link, and recovery neither)
-  of the removed or missing directory, and
+  of the removed directory, or of a missing one if that add never ended, and
   compare-deletes only the branch this call created at its recorded OID,
   provided no checkout or symbolic ref uses it. Existing branches
   survive failed reattachment. If rollback cannot verify or clear the
-  registration, it logs a warning and preserves the original add error.
+  registration, it logs a warning and adds the path to the add error.
   A keyed create retry first settles the recorded worktree. It returns the
   ready worktree or reports a conflict with the recorded failure or pending
   operation. It can reserve again after deletion. For a `Failed` row, a new

@@ -202,7 +202,7 @@ async fn checkout(
                     Ok(locked) => !locked,
                     Err(err) => {
                         tracing::warn!(path = %path.display(), %err, "could not verify worktree lock");
-                        return Ok(());
+                        return Err(err);
                     }
                 };
             let unproven = remove_partial && !remove_partial_checkout(guard, mirror, path).await?;
@@ -262,7 +262,7 @@ async fn checkout(
             }
             if unproven {
                 return Err(GitError::io(
-                    "folder kept",
+                    "kept",
                     io::Error::other("nothing proves that Fleet made it"),
                 ));
             }
@@ -369,7 +369,7 @@ async fn clear_registration(
 /// Deletes what a failed `worktree add` left at `path`, and its registration.
 /// Git refuses a path that is already registered, and it links the folder it
 /// makes to a new registration before it fills it. So that link proves that the
-/// add made the folder. Returns `false`, and keeps the folder, without it.
+/// add made the folder, while Git's lock is there. `false`: something is kept.
 async fn remove_partial_checkout(
     guard: &RepoGuard,
     mirror: &Path,
@@ -379,7 +379,10 @@ async fn remove_partial_checkout(
         .await
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
     let cleared = if missing {
-        clear_registration(guard, mirror, path, path).await.is_ok()
+        match Registration::missing(guard, mirror, path, path).await {
+            Ok(admin) if admin.initializing => admin.clear_missing(guard).await,
+            _ => matches!(admin_for_path(mirror, path).await, Ok(None)),
+        }
     } else {
         let (repo, target) = (mirror.to_owned(), path.to_owned());
         let removed = tokio::task::spawn_blocking(move || {
@@ -400,7 +403,7 @@ async fn remove_partial_checkout(
     if !cleared {
         tracing::warn!(path = %path.display(), "could not verify or clear registration");
     }
-    Ok(true)
+    Ok(cleared)
 }
 
 /// Whether a failed `worktree add` may have left a directory or an admin
@@ -704,7 +707,7 @@ impl Registration {
             return None;
         }
         Some(Self {
-            initializing,
+            initializing: lock.symlink_metadata().is_ok(),
             dir,
             pin,
             backlink,
@@ -818,7 +821,7 @@ impl Registration {
         {
             return None;
         }
-        let admin = Self::read(dir, initializing)?;
+        let admin = Self::read(dir, initializing).filter(|a| a.initializing == initializing)?;
         let back = std::str::from_utf8(&admin.backlink).ok()?.trim_end();
         (admin.dir.join(back).canonicalize().ok()? == dotgit.canonicalize().ok()?).then_some(admin)
     }

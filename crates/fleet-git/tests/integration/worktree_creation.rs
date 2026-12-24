@@ -65,6 +65,7 @@ async fn interrupted_add(mode: &str, existing: bool) -> Result<()> {
     // Make real git metadata and a checkout, then model a crash during checkout.
     let body = r#"
 case "$*" in *" worktree add "*)
+    case "$MODE" in back-never) git -c user.name=t -c user.email=t@t -C "$HELD" commit -qm t; echo $$ > "$STARTED"; sleep 300;; esac
     case "$MODE" in back*) mv "$HELD" "$CHECKOUT"; echo $$ > "$STARTED"; sleep 300;; esac
     git "$@" || exit $?
     git --git-dir="$MIRROR" worktree lock --reason initializing "$CHECKOUT" || exit $?
@@ -148,7 +149,8 @@ exec git "$@"
     // it is the completion signal, without repeatedly starting Git during cleanup.
     let _rollback_done = tokio::time::timeout(SIGNAL_WAIT, runner.lock_repo(&fx.mirror)).await?;
     if back {
-        let staged = git(&path, &["show", ":README"]).ok();
+        let at = if path.exists() { path } else { fx.path("held") };
+        let staged = git(&at, &["show", ":README"]).ok();
         assert_eq!(staged.as_deref(), Some("staged"), "{mode}: all must stay");
         return Ok(());
     }
@@ -208,6 +210,14 @@ async fn cancelled_creation_rolls_back() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_creation_keeps_a_returned_relative_checkout() -> Result<()> {
     interrupted_add("back-relative", true).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_creation_keeps_a_returned_checkout() -> Result<()> {
+    interrupted_add("back", true).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_creation_keeps_the_registration_of_a_missing_checkout() -> Result<()> {
+    interrupted_add("back-never", true).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_reattach_keeps_existing_branch() -> Result<()> {

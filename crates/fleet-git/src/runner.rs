@@ -342,8 +342,8 @@ impl RepoGuard {
     /// rollback under the same repository lock. When exit is unconfirmed
     /// after termination, a background task waits without the lock and
     /// retains the reap slot. The caller must skip rollback when
-    /// `cleanup.reap_pending` is set. On Windows, `cleanup.may_have_started`
-    /// becomes true only after the first `ResumeThread` call is made; when a
+    /// `cleanup.reap_pending` is set. `cleanup.may_have_started` becomes true
+    /// once git is spawned, on Windows after the first `ResumeThread` call; when a
     /// suspended child stops before any `ResumeThread` call, `reap_pending`
     /// stays clear and `may_have_started` stays false so rollback deletes
     /// only the created branch while leaving the target path untouched.
