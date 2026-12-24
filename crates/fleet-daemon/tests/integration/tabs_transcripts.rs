@@ -1030,12 +1030,20 @@ async fn reorder_and_update_validate_their_input() {
     let a = rig.tab("fake:chunks=2").await;
     let b = rig.tab("fake:chunks=2").await;
     let child = rig.child(a.id, "fake:chunks=2").await;
+    #[cfg(unix)]
+    let outside = Path::new("/tmp");
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "temp root outside the worktree on non-Unix"
+    )]
+    let outside = rig._tmp.path();
     let elsewhere = rig
         .kernel
         .sessions
         .create(
             &RequestCtx::internal(),
-            request("fake:chunks=2", None, Some(Path::new("/tmp"))),
+            request("fake:chunks=2", None, Some(outside)),
         )
         .await
         .unwrap();

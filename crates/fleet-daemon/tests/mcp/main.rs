@@ -74,13 +74,13 @@ mod auth;
 #[cfg(unix)]
 mod claude_managed;
 mod live_oauth;
-// Uses Unix plugin link-farm test setup.
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod migrations;
 // Uses Unix permission and symlink test helpers.
 #[cfg(unix)]
 mod oauth_injection;
-// Uses Unix path test setup for repositories.
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod selection;
 // Uses Unix permission test helpers.
