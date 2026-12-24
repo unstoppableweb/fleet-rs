@@ -667,6 +667,14 @@ async fn open_session_inner(
     admitted.replace_mcp_routes(plugins.route_guards);
     admitted.attach(Arc::clone(&plugins.state.lease));
     let plugin_state = plugins.state;
+    let external_origin = session.harness.kind == HarnessKind::Codex
+        && env
+            .deps
+            .canopy
+            .remote_control()
+            .is_external_root(session.root)
+            .await
+            .unwrap_or(true);
     // A credential for this open only: revoked with the admission (open
     // failure, park, stop, failure, shutdown), like the tool-route bearer.
     let (credential, credential_guard) = env.deps.credentials.issue(session.id);
@@ -712,6 +720,7 @@ async fn open_session_inner(
         harness: session.harness.clone(),
         model: session.model.clone().or(explicit.model),
         permission_mode: session.permission_mode,
+        external_origin,
         resume: resume.clone(),
         // Only a harness whose system prompt takes an append (Claude, an ACP
         // agent that advertises one). Codex's thread field overrides

@@ -2523,13 +2523,17 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     }
 
     async fn lower_parent(rig: &Fixture) -> ServiceResult<()> {
+        lower_mode(rig, rig.id).await
+    }
+
+    async fn lower_mode(rig: &Fixture, id: SessionId) -> ServiceResult<()> {
         use fleet_core::Change;
 
         let row = rig
             .kernel
             .sessions
             .update_settings(
-                rig.id,
+                id,
                 Change::Keep,
                 Change::Keep,
                 Some(PermissionMode::Ask),
@@ -2538,6 +2542,118 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             .await?;
         assert_eq!(row.permission_mode, PermissionMode::Ask);
         Ok(())
+    }
+
+    enum PoolChange {
+        Lower,
+        Reopen,
+        Join,
+    }
+
+    async fn pool_member(rig: &Fixture, marked: bool) -> SessionId {
+        let id = SessionId::new();
+        if marked {
+            rig.kernel
+                .remote_control()
+                .mark_external_root(id)
+                .await
+                .unwrap();
+        }
+        let ctx = RequestCtx {
+            create_id: Some(id),
+            ..RequestCtx::internal()
+        };
+        let request = serde_json::from_value(json!({
+            "harness":{"kind":"codex"}, "cwd":rig.dir.path(),
+            "permission_mode":"full_access", "no_endpoint":true
+        }))
+        .unwrap();
+        let sessions = &rig.kernel.sessions;
+        assert_eq!(sessions.create(&ctx, request).await.unwrap().id, id);
+        assert_eq!(sessions.harness_identities(id).identities, [rig.root]);
+        id
+    }
+
+    async fn pending_pool_reply(number: i32, change: PoolChange) {
+        use crate::github::tests::inflight::SlowGithub;
+        use fleet_protocol::StopScope;
+        use fleet_protocol::response::GithubRead;
+
+        let stub = SlowGithub::start().await.unwrap();
+        let rig = Fixture::open_with(
+            HarnessKind::Codex,
+            PermissionMode::FullAccess,
+            false,
+            false,
+            Some(stub.config()),
+        )
+        .await;
+        let kernel = &rig.kernel;
+        let sibling = pool_member(&rig, false).await;
+        let sessions = &kernel.sessions;
+        let read = || kernel.handle(&rig.ctx, github_view(number));
+        stub.allow_view();
+        let baseline = read().await;
+        if number == 99 {
+            assert!(matches!(baseline.unwrap(), ResponseBody::GithubRead(
+                GithubRead::View { fields, .. }) if fields["title"] == "Live view"));
+        } else {
+            assert_eq!(baseline.unwrap_err().code, ErrorCode::Unavailable);
+        }
+        let update = async {
+            match change {
+                PoolChange::Lower => lower_mode(&rig, sibling).await?,
+                PoolChange::Reopen => {
+                    sessions.park(rig.id).await?;
+                    sessions
+                        .resume(&RequestCtx::internal(), rig.id, StopScope::Session)
+                        .await?;
+                    assert_eq!(sessions.harness_identities(rig.id).identities, [rig.root]);
+                    assert_ne!(
+                        sessions.run_tool_generation(rig.id),
+                        rig.ctx.tool_credential_generation
+                    );
+                }
+                PoolChange::Join => {
+                    let member = pool_member(&rig, true).await;
+                    sessions.park(member).await?;
+                }
+            }
+            Ok(())
+        };
+        stub.allow_view();
+        let reply = Box::pin(queued_reply(
+            Arc::clone(kernel),
+            rig.ctx.clone(),
+            github_view(number),
+            false,
+            false,
+            Some(update),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(reply.result.unwrap_err().code, ErrorCode::Unauthorized);
+        stub.allow_view();
+        assert_eq!(read().await.unwrap_err().code, ErrorCode::Unauthorized);
+        kernel.shutdown().await;
+    }
+
+    macro_rules! pooled_replies {
+        ($($test:ident: $change:ident, $number:literal;)*) => {$(
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn $test() {
+                Box::pin(pending_pool_reply($number, PoolChange::$change)).await;
+            }
+        )*};
+    }
+
+    pooled_replies! {
+        queued_view_lower: Lower, 99;
+        queued_error_lower: Lower, 100;
+        queued_view_reopen: Reopen, 99;
+        queued_error_reopen: Reopen, 100;
+        queued_view_join: Join, 99;
+        queued_error_join: Join, 100;
     }
 
     async fn github_delegate(

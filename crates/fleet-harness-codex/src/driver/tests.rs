@@ -448,6 +448,17 @@ fn defaults_disable_ambient_mcp_and_map_the_permission_mode() {
 }
 
 #[test]
+fn process_profiles_distinguish_origins() {
+    let config = CodexConfig::default();
+    let mut session = spec();
+    let local = plan_open(&config, &session).unwrap();
+    session.external_origin = true;
+    let other = plan_open(&config, &session).unwrap();
+    assert_ne!(local.profile, other.profile);
+    assert_eq!(local.profile.env(), other.profile.env());
+}
+
+#[test]
 fn an_unconfigured_launch_disables_native_subagents_even_on_a_permissive_driver() {
     let config = CodexConfig {
         disable_native_subagents: false,
