@@ -448,8 +448,9 @@ Create and change things:
   app-server, the park waits for it to stop; if fleet cannot confirm the
   stop, the park fails and the session becomes `failed`.
   If an agent job prevents park, the conflict names the job ID. Wait for the
-  job to end or ask its owner to use `--stop <id>`. An authorized caller can
-  use `fleet_session_stop` to stop the session and its jobs instead.
+  job to exit, then retry. At the time limit, Fleet tries to stop the job.
+  An authorized caller can use `fleet_session_stop` to stop the whole
+  session and request that its jobs stop.
 - `fleet_session_interrupt` - stop the running turn; the session stays usable.
 - `fleet_session_resume` - bring a stopped session back with no turn sent. If no model
   choice blocks open, its agent starts on the same conversation with its selected auth. It clears any
