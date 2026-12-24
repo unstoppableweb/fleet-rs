@@ -13213,6 +13213,8 @@ controller code over the stub relay.
   Fleet matches password-bearing URLs and their passwords as written.
 - Counters: live processes, git spawns, events/s, store batch sizes, queue
   depths, dropped/coalesced deltas, RSS. Exposed via `fleet status --metrics`.
+- An OS thread of the store warns when the read pool is full for more than 2 s,
+  and when that ends. The line names each holder's code place and times.
 - D5 delivery gauges in `daemon_status.counters`: `canopy.signals_sent`
   (accepted POSTs), `canopy.signals_dropped` (bounded queues or invalidated
   generations), `canopy.signals_failed` (terminal failures), and
