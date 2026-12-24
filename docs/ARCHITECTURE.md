@@ -6550,7 +6550,7 @@ which the worker then shuts down.
 Shutdown starts on close or after 30 minutes. If the ladder fails,
 the worker waits up to 250 ms more for reap. If reap remains unconfirmed
 or the initial child wait errors, the worker reports `ReapUnconfirmed`
-(unless closing) and hands the child and both slots to a detached waiter.
+(unless closing). Only legacy jobs hand the child and slots to a detached waiter.
 Confirmed reap releases both slots. If the detached wait itself errors,
 both slots are permanently forfeited because the child may still live.
 Close does not join either detached waiter.
@@ -6591,7 +6591,10 @@ When the harness of the session itself lowers the mode, jobs follow from the mom
 | Close | Fleet starts supervised shutdown. | Refused. |
 | Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
 
-The detached waiter keeps the agent job's checkout lease with both slots.
+The agent job observer holds the checkout lease and both slots independently
+of the worker. It releases them only on exit proof. If the observation fails,
+it forfeits both slots and keeps the lease until fleetd exits. A separate
+start receipt prevents retry advice even if exit precedes a failed reply.
 Removal reports the checkout in use until Fleet confirms exit.
 After a fleetd crash, run `fleet status`. Check the survivor warnings for
 the PID and start time. A row marked `cannot be confirmed` is not proof.
@@ -6634,7 +6637,7 @@ After a permission downgrade, Fleet closes the old command channel. If an
 exit is unconfirmed, the pool keeps the timer and tracks the waiter by
 its original epoch and job ID, separate from new requests.
 A confirmed end stops blocking immediately. At cutoff Fleet logs the job ID
-and PID once if exit is still unconfirmed. The waiter keeps the checkout
+and PID once if exit is still unconfirmed. The observer keeps the checkout
 lease and both permits. A person can still park or restart the harness.
 The worker commits a `kv` record before spawn. Its key is
 `agent-job:<session ID>:<job ID>` and its value is the start time in Unix

@@ -3,6 +3,16 @@ use crate::DaemonConfig;
 use fleet_proc::{OrphanRegistry, SupervisorConfig};
 use std::path::Path;
 
+impl Registry {
+    fn start(
+        &mut self,
+        argv: Vec<String>,
+        authorize: impl FnOnce(CancellationToken) -> ServiceResult<Launch> + Send + 'static,
+    ) -> ServiceResult<Key> {
+        self.start_observed(argv, authorize, oneshot::channel().0)
+    }
+}
+
 struct Rig {
     home: crate::test_tempdir::TempDir,
     pool: Pool,
@@ -458,10 +468,8 @@ async fn exit_observation_outlives_the_worker() {
             jobs.active[0].worker.abort();
             assert!(matches!(event(&mut jobs).await, Event::Failed(..)));
             let error = jobs.agent_snapshot(&key, false).unwrap_err();
-            assert_eq!(
-                serde_json::to_value(error.code).unwrap(),
-                "started_cleanup_pending"
-            );
+            let code = serde_json::to_value(error.code).unwrap();
+            assert_eq!(code, "started_cleanup_pending");
         } else {
             jobs.agent_snapshot(&key, true).unwrap();
             assert!(matches!(
@@ -478,10 +486,8 @@ async fn exit_observation_outlives_the_worker() {
         assert_eq!(rig.pool.slots.available_permits(), 64);
         assert!(rig.pool.blocking_job(rig.owner.0).is_none());
         if !lost {
-            assert_eq!(
-                jobs.agent_snapshot(&key, false).unwrap().status,
-                JobStatus::Stopped
-            );
+            let job = jobs.agent_snapshot(&key, false).unwrap();
+            assert_eq!(job.status, JobStatus::Stopped);
         }
     }
 }

@@ -591,11 +591,8 @@ pub(crate) fn start(
 #[cfg(not(windows))]
 pub(crate) fn register(child: RawChild, kind: ReaperKind) -> io::Result<Spawned> {
     #[cfg(all(unix, feature = "test-support"))]
-    if child.proof.is_some()
-        && matches!(
-            kind,
-            ReaperKind::FailRegistration | ReaperKind::MissingStdout
-        )
+    if let ReaperKind::FailRegistration | ReaperKind::MissingStdout = kind
+        && child.proof.is_some()
     {
         let mut child = child;
         if let Some(mut pipe) = child.process.stdout.take() {
