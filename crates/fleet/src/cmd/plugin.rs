@@ -10,7 +10,8 @@ use compact_str::CompactString;
 use fleet_client::Client;
 use fleet_core::plugins::{
     CatalogEffect, EXTENSION_WARNING_PREFIX, ExtensionChange, MarketplacePreview, PluginEntry,
-    PluginLayoutKind, PluginPatch, PluginSelection, PluginSource, PluginUsage, SessionPluginsInfo,
+    PluginLayoutKind, PluginPatch, PluginSelection, PluginSource, PluginUsage,
+    STALE_APPROVAL_REASON, SessionPluginsInfo,
 };
 use fleet_core::{ProjectId, SessionId};
 use serde::Serialize;
@@ -45,12 +46,14 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
             let mut after = None;
             let mut rows = Vec::new();
             let totals;
+            let stale;
             loop {
-                let page = client.extension_approvals(after).await?;
-                rows.extend(page.rows);
-                after = page.next;
+                let mut page = client.extension_approvals(after).await?;
+                rows.append(&mut page.rows);
+                after = page.next.take();
                 if after.is_none() {
                     totals = page.session_totals;
+                    stale = page.stale_notice();
                     break;
                 }
             }
@@ -61,11 +64,14 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
             let listed = (enabled, sessions.count() - enabled);
             if ctx.json {
                 json(&rows)?;
-            } else if rows.is_empty() && totals == Some((0, 0)) {
+            } else if rows.is_empty() && totals == Some((0, 0)) && stale.is_none() {
                 line("No current extension approvals")?;
             } else {
                 for row in rows {
                     line(&crate::render::terminal_safe(&row.to_string()))?;
+                }
+                if let Some(notice) = stale {
+                    line(&notice)?;
                 }
             }
             if let Some(notice) = client.approval_copy_notice() {
@@ -672,6 +678,9 @@ fn selection_lines(selection: &PluginSelection) -> Vec<String> {
             grant_list(&approval.grants),
             approval.mode.as_str()
         ));
+        if approval.stale {
+            lines.push(format!("  reason: {STALE_APPROVAL_REASON}"));
+        }
     }
     let servers: Vec<String> = selection
         .mcp_servers
