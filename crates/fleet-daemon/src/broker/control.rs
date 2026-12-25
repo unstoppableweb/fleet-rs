@@ -1,7 +1,7 @@
 //! Controlling delegates and messaging peers: `fleet_delegate_message`,
 //! `fleet_delegate_stop`, `fleet_send_message`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -17,6 +17,7 @@ use fleet_store::WriteCmd;
 use fleet_store::broker_delivery::{GenerationId, GenerationState, Write, generation};
 use parking_lot::MutexGuard;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::Inner;
 use super::args::{
@@ -567,16 +568,31 @@ impl Inner {
         Ok(out)
     }
 
-    pub(super) fn report_unsent_followups(
-        &self,
-        authority: Option<&crate::reach::QueuedAuthority>,
-    ) {
-        let Some(authority) = authority.filter(|authority| !authority.followups.is_empty()) else {
+    /// A stop of `child` takes the messages that wait behind its run and in
+    /// the queue of its tree, so that nothing starts a run with them later,
+    /// and tells the senders. Whether one waited in the queue.
+    pub(super) fn drop_waiting_messages(&self, st: &mut State, child: SessionId) -> bool {
+        if let Some((_, _, Some(authority))) = st.take_followup(child) {
+            self.report_unsent(st, child, &authority.followups);
+        }
+        let queued = st.take_queued_message(child);
+        if let Some(job) = &queued {
+            self.report_unsent(st, child, job.followups());
+        }
+        queued.is_some()
+    }
+
+    /// Tells the senders of `followups` that `child` does not get them, and
+    /// names them in the answer of a `fleet_delegate_stop` that runs.
+    pub(super) fn report_unsent(&self, st: &State, child: SessionId, followups: &[Uuid]) {
+        if followups.is_empty() {
             return;
-        };
+        }
+        if let Some(answer) = st.stop_answers.get(&child).and_then(Weak::upgrade) {
+            answer.lock().extend(followups);
+        }
         let batch = WriteCmd::Batch(
-            authority
-                .followups
+            followups
                 .iter()
                 .map(|id| WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(*id))))
                 .collect(),
@@ -902,13 +918,23 @@ impl Inner {
         // `stopped_by_parent` (no session yet) or stops the session that came
         // up, with this scope (`run_spawn`). Its session is not stopped from
         // here: it may still be opening, which a plain stop refuses.
+        let unsent;
         let (was_queued, starting) = {
             let st = &mut *self.state.lock();
+            st.stop_answers
+                .retain(|_, answer| answer.strong_count() > 0);
+            let answer = st.stop_answers.entry(child).or_default();
+            unsent = answer.upgrade().unwrap_or_default();
+            *answer = Arc::downgrade(&unsent);
             let queued = st
                 .runs
                 .get(&child)
                 .is_some_and(|r| r.rec.phase == DelegationPhase::Queued);
-            let taken = queued && st.take_queued(rec.root, child).is_some();
+            let job = queued.then(|| st.take_queued(rec.root, child)).flatten();
+            if let Some(job) = &job {
+                self.report_unsent(st, child, job.followups());
+            }
+            let taken = job.is_some();
             let waiting = st.runs.get(&child).is_some_and(|r| r.live_ticket.is_some());
             let spawning = if taken {
                 None
@@ -927,8 +953,12 @@ impl Inner {
                 s.cancel_for_stop(child, &mut st.intents);
                 waiting
             });
+            if starting.is_some() {
+                self.drop_waiting_messages(st, child);
+            }
             (taken, starting)
         };
+        let unsent = || Some(unsent.lock().clone()).filter(|unsent| !unsent.is_empty());
         if was_queued {
             self.settle_stopped_queue(
                 child,
@@ -944,6 +974,7 @@ impl Inner {
                 "stopped": true,
                 "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
                 "was_queued": waiting,
+                "unsent_followups": unsent(),
             }));
         }
 
@@ -960,9 +991,8 @@ impl Inner {
                 row.state,
                 SessionState::Stopped | SessionState::Failed { .. }
             ) {
-                self.state
-                    .lock()
-                    .note_intent(child, "stopped_by_parent", silent);
+                let mut st = self.state.lock();
+                st.note_intent(child, "stopped_by_parent", silent);
             }
             let stop_scope = match scope {
                 ScopeArg::Session => StopScope::Session,
@@ -985,6 +1015,7 @@ impl Inner {
             "stopped": true,
             "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
             "was_queued": was_queued,
+            "unsent_followups": unsent(),
         }))
     }
 
@@ -1080,7 +1111,6 @@ impl Inner {
             ));
         }
 
-        let input = || mail_input(&me.id, &text);
         // Checked again where the message is delivered (an idle turn's start,
         // or a steer), with the processes captured above.
         let authority = crate::reach::QueuedAuthority {
@@ -1106,7 +1136,7 @@ impl Inner {
                     .send_turn_with_dispatch_fence(
                         &launch_ctx(self),
                         to,
-                        input(),
+                        mail_input(&me.id, &text),
                         Provenance::Agent { from: me.id },
                         Some(Arc::clone(&guard)),
                         None,
@@ -1156,8 +1186,15 @@ impl Inner {
                             });
                             self.hold_for_parked(&target, me.id, &text, &authority)?
                         } else if current.state.is_live() && e.code == ErrorCode::Conflict {
-                            self.deliver_to_busy(&target, me.id, &text, input(), &guard, &authority)
-                                .await?
+                            self.deliver_to_busy(
+                                &target,
+                                me.id,
+                                &text,
+                                args.next_turn,
+                                &guard,
+                                &authority,
+                            )
+                            .await?
                         } else {
                             return Err(e.into());
                         }
@@ -1165,7 +1202,7 @@ impl Inner {
                 }
             }
             _ => {
-                self.deliver_to_busy(&target, me.id, &text, input(), &guard, &authority)
+                self.deliver_to_busy(&target, me.id, &text, args.next_turn, &guard, &authority)
                     .await?
             }
         };
@@ -1203,27 +1240,29 @@ impl Inner {
         Ok("held_until_next_turn")
     }
 
-    /// A busy recipient: steer when its agent can be steered, else queue the
+    /// A busy recipient: steer by default when supported, else queue the
     /// message behind its turn.
     async fn deliver_to_busy(
         self: &Arc<Self>,
         target: &fleet_core::model::Session,
         from: SessionId,
         text: &str,
-        input: TurnInput,
+        next_turn: bool,
         guard: &crate::reach::SendGuard,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
-        let can_steer = self.drivers.get(target.harness.kind).is_some_and(|d| {
-            d.capabilities(target.harness.agent.as_deref())
-                .steer_mid_turn
-        });
-        if can_steer {
+        if !next_turn
+            && self.drivers.get(target.harness.kind).is_some_and(|driver| {
+                driver
+                    .capabilities(target.harness.agent.as_deref())
+                    .steer_mid_turn
+            })
+        {
             match self
                 .sessions
                 .steer_guarded(
                     target.id,
-                    input,
+                    mail_input(&from, text),
                     Provenance::Agent { from },
                     Some(Arc::clone(guard)),
                 )

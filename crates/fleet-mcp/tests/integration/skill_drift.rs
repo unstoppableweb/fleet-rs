@@ -130,6 +130,13 @@ async fn skill_and_tools_agree() {
             )),
             Some(row) => {
                 if name == "fleet_session_create" {
+                    let policy = &tool.input_schema["properties"]["disable_native_subagents"];
+                    assert!(
+                        policy["description"]
+                            .as_str()
+                            .unwrap()
+                            .contains("fleet_delegate")
+                    );
                     let rule = "Do not combine `select` and `prompt`.";
                     let arg = &tool.input_schema["properties"]["select"]["description"];
                     assert!(row.contains(rule));

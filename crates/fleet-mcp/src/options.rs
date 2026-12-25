@@ -107,11 +107,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl McpOptions {
     fn with_kind(paths: Paths, kind: ClientKind, name: &str) -> Self {
+        use fleet_protocol::handshake::feature::REPLAYED_TURN_REPLIES;
+        let mut connect = ConnectOptions::new(kind, name)
+            .queued_turn_replies()
+            .held_turn_replies()
+            .request_timeout(Some(REQUEST_TIMEOUT));
+        connect.features.push(REPLAYED_TURN_REPLIES.into());
         Self {
             paths,
-            connect: ConnectOptions::new(kind, name)
-                .queued_turn_replies()
-                .request_timeout(Some(REQUEST_TIMEOUT)),
+            connect,
             spawn: Some(SpawnOptions::default()),
             limits: Limits::default(),
             pool: PoolOptions::default(),

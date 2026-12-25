@@ -17,7 +17,9 @@
 //! | being reopened | held; what settles during the reopen is news once it is over. A reopen that fails or is abandoned leaves what it loaded in memory, held, until the next settlement or reopen for that parent (at most its unread reports) |
 //!
 //! A held notice survives a restart (the `notified` column), and nobody
-//! resumes a user's parked tab just to tell it something. Reports a tab
+//! resumes a user's parked tab just to tell it something. One is news after an automatic
+//! restart: a delegate's wait ended with it, and its tab was idle then, so
+//! nothing else would start a turn there. Reports a tab
 //! missed while it was stopped or parked stay held when it is reopened
 //! without a turn; one that settles *during* a reopen is news once the
 //! reopen is over. Each batch has a [`Life`]: a delivery or turn that took
@@ -46,7 +48,7 @@ use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
-use super::settle::{DAEMON_RESTARTED, Outcome};
+use super::settle::{DAEMON_RESTARTED, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_WAITING, Outcome};
 use super::state::{
     Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
 };
@@ -104,13 +106,34 @@ pub(super) enum Delivery {
 /// Whether the delegate was cut off by the daemon going down (it did not
 /// finish, fail or get stopped by anyone: it can simply be continued).
 fn restarted(e: &NoticeEntry) -> bool {
-    e.status == DelegationStatus::Stopped
-        && matches!(&e.reason, Some((reason, _)) if reason == DAEMON_RESTARTED)
+    e.status == DelegationStatus::Stopped && (left_by_restart(e) || because(e, DAEMON_RESTARTED))
+}
+
+fn because(e: &NoticeEntry, word: &str) -> bool {
+    matches!(&e.reason, Some((reason, _)) if reason == word)
+}
+
+/// Whether recovery does not continue it: it waited, with no turn of its own,
+/// or this restart cut the turn that the last one had continued.
+pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
+    because(e, DAEMON_RESTARTED_WAITING) || because(e, DAEMON_RESTARTED_AGAIN)
 }
 
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
-    let mut s = if restarted(e) {
+    let mut s = if because(e, DAEMON_RESTARTED_WAITING) {
+        format!(
+            "delegate {} ({}) was waiting for its own delegates or background tasks \
+             when the daemon restarted",
+            e.title, e.child
+        )
+    } else if because(e, DAEMON_RESTARTED_AGAIN) {
+        format!(
+            "delegate {} ({}) stopped: the daemon restarted two times while it worked, \
+             so Fleet does not continue it by itself",
+            e.title, e.child
+        )
+    } else if restarted(e) {
         format!(
             "delegate {} ({}) was interrupted before it finished: the daemon restarted",
             e.title, e.child
@@ -138,6 +161,9 @@ fn line(e: &NoticeEntry) -> String {
             "; its session is kept: call fleet_delegate_message to continue it, \
              or fleet_delegate_output to see how far it got",
         );
+        if because(e, DAEMON_RESTARTED_WAITING) {
+            s.push_str(". Stored reports of its delegates come first in its next turn");
+        }
     } else {
         s.push_str("; call fleet_delegate_output for details");
     }
@@ -1487,8 +1513,9 @@ impl Inner {
         let (entries, life, mail, mail_life, kids) = {
             let mut st = self.state.lock();
             let limits = self.limits();
+            let wait = matches!(from, TurnFrom::HeldPerson) && st.startup_wake_held(session);
             let (entries, life) = match st.notices.get_mut(&session) {
-                Some(n) if takes_notices && !n.is_empty() && !n.delivering => {
+                Some(n) if takes_notices && !wait && !n.is_empty() && !n.delivering => {
                     if matches!(from, TurnFrom::HeldPerson) && self.delivery.get().is_some() {
                         return PreparedTurn {
                             refused_for_reports: true,

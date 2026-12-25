@@ -3334,6 +3334,31 @@ async fn full_access_tool_permissions_finish_but_questions_remain_answerable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ended_send_replays_with_and_without_wait() {
+    let env = Env::new();
+    let cwd = tempfile::tempdir().unwrap();
+    let mcp = Mcp::connect(env.options()).await;
+    let create = json!({"harness":"fake", "cwd":cwd.path()});
+    let session = mcp.call("fleet_session_create", create).await.ok()["id"].clone();
+    let send = async |text: &str, wait: bool| {
+        let args =
+            json!({"session":session,"text":text,"idempotency_key":text,"wait":wait,"timeout_s":2});
+        mcp.call("fleet_session_send", args).await.ok()
+    };
+    let first = send("original", true).await;
+    assert_eq!(first["status"], "completed");
+    assert_ne!(send("later", true).await["turn"], first["turn"]);
+    for wait in [true, false] {
+        let replay = send("original", wait).await;
+        assert_eq!(replay["turn"], first["turn"]);
+        assert_eq!(replay["status"], "completed");
+        if let Some(reply) = replay["reply"].as_str() {
+            assert!(reply.contains("original") && !reply.contains("later"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conditional_send_returns_structured_mismatch_and_does_not_resume() {
     let env = Env::new();
     let cwd = tempfile::tempdir().unwrap();

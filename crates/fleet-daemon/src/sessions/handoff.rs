@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use compact_str::CompactString;
 use fleet_core::background::BackgroundTask;
+use fleet_core::capabilities::HarnessSelection::DisableNativeSubagents;
 use fleet_core::event::{Notice, Severity};
 use fleet_core::handoff::{HandoffFailure, PendingHandoff};
 use fleet_core::model::{HarnessKind, PermissionMode, Session, SessionState};
@@ -278,8 +279,7 @@ pub(super) fn failure_code(error: &ServiceError, resumed: bool) -> HandoffFailur
             HandoffFailure::Open
         }
         // The harness's own open failed while it resumed the earlier
-        // conversation (also as unsupported or timed out): that conversation
-        // is dropped, so the next try opens fresh instead of the same one.
+        // conversation (also as unsupported or timed out).
         _ if resumed && error.harness_open => HandoffFailure::Resume,
         ErrorCode::Unsupported => HandoffFailure::Unavailable,
         // A setup error (sign-in, endpoint, admission) is not a failed
@@ -651,7 +651,9 @@ impl Env {
         }
         let mut target = row.clone();
         target.harness = harness;
-        target.select = None;
+        target.select = target.select.filter(|choice| {
+            matches!(**choice, DisableNativeSubagents(disabled) if disabled || caps.native_subagents)
+        });
         target.model.clone_from(&pending.model);
         target
             .reasoning_effort
@@ -986,9 +988,9 @@ impl Env {
     }
 
     /// Records a handoff that did not open (owner answer Q3 A): the row keeps
-    /// the old harness and loses the pending record (and, after a failed
-    /// resume, the earlier conversation that would not open, so the next
-    /// try starts fresh), and the transcript gets a failed transition with a
+    /// the old harness and loses the pending record (and, when the agent said
+    /// that the earlier conversation does not exist, that conversation, so the
+    /// next try starts fresh), and the transcript gets a failed transition with a
     /// fixed code. The raw error goes to the log only. The caller holds the
     /// session's claim (`claimed`), or it is retaken here; an actor that owns
     /// the session by then owns its row, and only the marker is written.
@@ -1044,7 +1046,7 @@ impl Env {
                 state.applying = rebuilt.then_some(item_id);
                 // Listed by this failed transition.
                 state.stopped.clear();
-                if resumed && code == HandoffFailure::Resume {
+                if resumed && error.resume_reply == Some(&crate::error::SESSION_GONE) {
                     state.earlier.retain(|e| e.harness != pending.harness);
                 }
                 if fleet_core::handoff::is_absent(&row.handoff) {

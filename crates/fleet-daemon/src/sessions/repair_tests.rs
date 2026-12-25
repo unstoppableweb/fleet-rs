@@ -197,10 +197,12 @@ impl Rig {
     }
 
     async fn with_config(config: DaemonConfig) -> Self {
-        let home = tempfile::Builder::new()
-            .prefix("fl.")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("fl.");
+        #[cfg(windows)]
+        let home = builder.tempdir().unwrap();
+        #[cfg(not(windows))]
+        let home = builder.tempdir_in("/tmp").unwrap();
         let driver = Arc::new(Driver {
             fake: FakeDriver::new(FakeConfig::default()).recording(),
             exit_on_open: AtomicBool::new(false),
@@ -831,6 +833,15 @@ async fn review5_cold_send_does_not_resume_an_acceptance_only_turn() {
 
 #[tokio::test]
 async fn review5_disconnect_during_admission_keeps_pending_handoff() {
+    ended_admission_keeps_pending_handoff(false).await;
+}
+
+#[tokio::test]
+async fn stop_during_admission_keeps_pending_handoff() {
+    ended_admission_keeps_pending_handoff(true).await;
+}
+
+async fn ended_admission_keeps_pending_handoff(stop: bool) {
     use crate::config::Limits;
     use crate::ctx::{AdmissionQueue, AdmissionWatch};
     use crate::sessions::pool::Lane;
@@ -893,15 +904,92 @@ async fn review5_disconnect_during_admission_keeps_pending_handoff() {
             while !rig.env().queued_opens.lock().contains_key(&session) {
                 tokio::task::yield_now().await;
             }
-            ctx.cancel.cancel();
+            if stop {
+                rig.kernel.sessions.stop(session).await.unwrap();
+            } else {
+                ctx.cancel.cancel();
+            }
         })
     })
     .await
     .unwrap();
     drop(permit);
-    assert!(verdict.unwrap_err().not_sent);
+    let error = verdict.unwrap_err();
+    assert!(error.not_sent);
+    assert_eq!(error.message.contains("is being stopped"), stop);
     let row = rig.kernel.sessions.get(session).await.unwrap();
     assert_eq!(row.handoff.unwrap().pending, Some(pending));
+}
+
+/// A stop ends the reopen that waits for a live session and the one behind it.
+/// A reopen that comes after the stop goes on.
+#[tokio::test]
+async fn a_stop_ends_every_reopen_before_it_and_no_later_one() {
+    use crate::config::Limits;
+    use crate::sessions::pool::Lane;
+    use fleet_protocol::request::StopScope;
+
+    let rig = Rig::with_config(DaemonConfig {
+        limits: Limits {
+            max_live_sessions: 1,
+            ..Limits::default()
+        }
+        .into(),
+        ..DaemonConfig::default()
+    })
+    .await;
+    let session = rig.live_session().await;
+    let sessions = &rig.kernel.sessions;
+    sessions.park(session).await.unwrap();
+    let permit = rig.env().admission.live.enter(Lane::Interactive);
+    let permit = permit.ok().unwrap();
+    let ctx = RequestCtx::internal();
+    let reopen = || Box::pin(sessions.resume(&ctx, session, StopScope::Session));
+    let send = || Box::pin(sessions.send_turn(&ctx, session, TurnInput::text("before")));
+    // Waits until `count` reopens and stops came.
+    let came = |count: u64| {
+        let env = rig.env();
+        async move {
+            while env.reopen_lines.lock().get(&session).map(|line| line.next) != Some(count) {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let (first, second, later) = timeout(WAIT, async {
+        tokio::join!(send(), reopen(), async {
+            came(2).await;
+            while !rig.env().queued_opens.lock().contains_key(&session) {
+                tokio::task::yield_now().await;
+            }
+            let observed = &sessions.close_pauses().observed;
+            let (reached, go) = observed.arm(session);
+            let stop = async {
+                sessions.stop(session).await.unwrap();
+                assert_eq!(sessions.stats().resumes, 0, "no harness started");
+                drop(permit);
+            };
+            let later = async {
+                reached.await.unwrap();
+                let (cancelled, finish) = observed.arm(session);
+                go.send(()).unwrap();
+                cancelled.await.unwrap();
+                let release = async {
+                    came(4).await;
+                    finish.send(()).unwrap();
+                };
+                tokio::join!(reopen(), release).0
+            };
+            tokio::join!(stop, later).1
+        })
+    })
+    .await
+    .unwrap();
+    for error in [first.unwrap_err(), second.unwrap_err()] {
+        assert!(error.not_sent && error.message.contains("is being stopped"));
+    }
+    later.unwrap();
+    assert_eq!(sessions.stats().resumes, 1);
+    assert_eq!(rig.env().reopen_lines.lock().len(), 0);
 }
 
 #[tokio::test]
