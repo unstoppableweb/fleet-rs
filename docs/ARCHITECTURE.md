@@ -1490,7 +1490,7 @@ daemon restart without a persisted counter or deleted-child records.
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not
     steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
-    the turn ends. Unsupported steers wait in the same queue and check `if_state`
+    the turn ends. Unsupported or full-queue steers wait there and check `if_state`
     at delivery. Editing a pending occurrence preserves its wait for idle.
     A failed send an agent made posts one `scheduled_send_failed` notice with the
     reason to the session that made it
@@ -1696,7 +1696,22 @@ daemon restart without a persisted counter or deleted-child records.
     `if_busy` still controls only delegate slot admission on this path.
     No delegate can acquire a turn outside its broker generation this way.
 
-    The session actor owns one volatile FIFO for both explicit and implicit
+    *Steer overflow.* Claude tracks eight steers until the CLI folds them in
+    at a tool boundary or runs them later. Codex buffers eight while waiting
+    for the native turn ID from `turn/start`. Steers that Claude runs later get a
+    turn of their own; held messages start after its end. Until that turn starts, at
+    most ten seconds, the session counts as running for each new send. Only a definite `SteerFull`
+    refusal (including an exact ACP `full` receipt) permits fallback, never
+    a timeout, unknown outcome or generic busy error. A later steer from
+    the same sender cannot pass a held steer, even if a slot opens.
+    It may pass a message that the sender held for the next turn.
+    In either case `send_turn` may join the FIFO with `hold_if_busy`,
+    negotiated held replies and `if_busy: queue`. The same top-level, text,
+    key, deadline and idle requirements apply. Otherwise, including when
+    full, return `Conflict` marked not sent. Direct steers never acquire
+    a hold. Schedules, peer mail and reports retain their own retry paths.
+
+    The session actor owns one volatile FIFO for all
     holds, not a timer or a waiting client. Each entry retains the authenticated
     source, provenance, open origin, interactive-person status and send guard.
     Normal dispatch rechecks reach and the authority epoch; an agent cannot
@@ -1722,7 +1737,7 @@ daemon restart without a persisted counter or deleted-child records.
     after the matching normal end, before reading another mailbox command.
     A failed hold still returns the original state mismatch. No board label,
     prompt inspection, broker identity, interrupt or mid-turn steer is involved.
-    Both policies share one pool of 1 MiB of encoded input and 64 messages
+    All policies share one pool of 1 MiB of encoded input and 64 messages
     per daemon. Within that total, all callers other than the person together
     may hold at most 32 messages and 512 KiB. The actor checks both limits
     before enqueueing. Overflow refuses the send without changing the queue.
@@ -3773,7 +3788,7 @@ that harness is gone or at its usage limit and costs no model call.
   A separate park does not preserve the idle state.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
   and has no delivery side effects. `running`/`awaiting_approval` predicates require
-  `steer: true`. A steer returns the existing `TurnStarted { turn }` shape with
+  `steer: true`. A steer taken now returns `TurnStarted { turn }` with
   the active turn id; no new response variant or protocol bump. A busy plain
   send returns `Conflict` unless it qualifies for a hold. If Fleet holds it,
   the client receives `TurnHeld`.
@@ -5771,7 +5786,9 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   Fleet refuses the read when a session's `Session.root` has an external root mark.
   This includes every delegate in that tree. An independent session has a new
   root. The rule does not cover that session or restrict shell commands.
-  Only the caller check repeats on a pending first write.
+  The caller and root checks repeat on each pending first write, including
+  content errors. The first write poll and hosted input acceptance exclude each
+  other for that root. A failed root lookup refuses the read.
   The shared broker uses its background lane to respect the quota reserve
   and return a retry time instead of waiting through a rate stop. Each
   GraphQL page checks the canonical repository, PR number and head OID.
@@ -10157,9 +10174,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Every reopen and stop of a session has a place in its line (`ReopenLine`):
   a stop ends all reopens before it, and a later reopen waits until the stop is over.
   A session-scoped stop first checks the caller, as for a live session. It takes
-  each message that waits behind the run or in the queue of the tree, also from a
-  waiting reopen, so nothing starts a run with it later, and writes a notice to
-  the sender's transcript. A tree stop does the same. A pending handoff stays.
+  each message that waits behind the run or in the queue of the tree, or that is on
+  its way to the harness (the store has it as `held`), so nothing starts a run with
+  it later, and writes a notice to the sender's transcript. A tree stop does the
+  same. A message that was added to a task counts as taken when the session row of
+  the task exists. If a start fails without a stop, or fleetd shuts down, the next
+  start of fleetd writes the notice. A stop also ends a scheduled send that was due
+  and that Fleet already holds back for the session, as failed; a repeating one keeps
+  its next date. A pending handoff stays.
   The same `scope` applies to interrupt. Completion
   notices travel one level up (each parent hears only from its direct
   children), so fan-in is bounded per node; identity, depth and root come
@@ -10227,6 +10249,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     session per waiting parent. A delegate holding its own background tasks
     still cannot be parked or evicted (see section 7). The timeout limits only
     the delegation wait.
+    A final completed turn keeps its status and answer even if Fleet could not
+    confirm earlier child reports. The result stores up to eight children whose
+    results the delegate did not read with `fleet_delegate_output` in
+    `unconfirmed_children`, for the parent notice and `fleet_delegate_output`.
+    This does not release the reports for another delivery. When Fleet ends the
+    session in a report wait, the run is `resume_failed`, also if its turn completes.
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
@@ -11526,7 +11554,16 @@ transaction. Removals do not create notices.
 New sessions, forks and delegated children copy only valid project approvals
 under the selection lock after admission, before opening the harness. This also
 applies to an empty ordinary selection. A leased checkout alone does not give
-project membership. Later project changes do not affect existing sessions.
+project membership. An inherited approval is pending and inactive until the
+first Idle commit. The daemon reads the session selection again under the
+selection lock and commits only the remaining copies with Idle. If the read or
+the commit fails, the copies stay pending and the next Idle tries again. Project
+withdrawal removes pending copies and advances their session generations. An
+explicit approval of the session itself replaces a pending copy and is never
+pending, so a project withdrawal or a restart does not remove it. A plugin
+switch or a mode change keeps the copy pending.
+Ready copies are independent. Session withdrawal removes only that session's
+copy. A restart discards unfinished copies. Selection alone runs no extension.
 Resume, handoff and turn preparation check the session snapshot against the
 current catalog. They never renew consent or read a new project default.
 
@@ -12560,11 +12597,20 @@ an index update. Plan and Ask permit messages. Higher modes do not. A refusal st
 only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
 `remote.external-root/<session id>` marks a root created from outside input. Fleet writes the mark
 before it saves a Slack-created session or a fork that inherits the mark. A fork checks and writes
-the mark within its admission deadline. A keyed replay returns the same fork. Startup imports missing
+the mark within its admission deadline, and checks again after taking the source hold before saving
+the fork row. A keyed replay returns the same fork. Startup imports missing
 marks from Slack maps in the background. If a map cannot be decoded, Fleet logs its key once per start
 and marks forks permanently, not new local sessions. Fleet retries an unfinished
 import before it accepts a Slack message or checks a session's root mark for a live pull request
 read. The active thread map comes from the imported data.
+
+For hosted input a key is per chat, shared by all hosted agents of the admitted Canopy account on this installation.
+Agents of one account can see each other's first result for a known key.
+Retries match the command ID, message ID and exact text and wait for the same start before the busy check.
+Only a visible idle top-level chat can accept input. The acceptance transaction first writes the lifetime root mark.
+An earlier refusal leaves no new mark. The last authority check at dispatch can refuse after marking.
+Handoff does not prove execution. Check the chat if unsure. Fleet never resends. No hosted send channel is open.
+
 Pairing and first-party calls take an answer slot only when the reply is ready.
 One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
 three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.

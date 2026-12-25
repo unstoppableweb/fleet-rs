@@ -240,6 +240,8 @@ impl ExtensionMode {
 #[serde(default)]
 pub struct ApprovalStamp {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_from: Option<ProjectId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<ProjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_at: Option<Timestamp>,
@@ -776,6 +778,7 @@ impl PluginSelection {
     /// Only call for a plugin in the effective set. The catalog root must still match.
     pub fn active_extension(&self, entry: &PluginEntry) -> Option<&ExtensionConsent> {
         self.consent(&entry.name)
+            .filter(|approval| approval.stamp.pending_from.is_none())
             .filter(|approval| self.is_enabled(&entry.name) && approval.matches(entry))
     }
 

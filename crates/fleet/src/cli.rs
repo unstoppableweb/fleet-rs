@@ -1055,7 +1055,7 @@ pub(crate) enum GhCommand {
 pub(crate) enum GhPrCommand {
     /// Read a live pull request. Always includes headRefOid.
     #[command(
-        after_help = "Requires a running daemon and a local person or verified local session with full access.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.\nReads any repository the daemon GitHub account can read. Prints its login on stderr.\nWindows sessions are refused. A local person can still read on Windows.\nFleet refuses Slack sessions and their delegates, not independent sessions they start.\n\nOne read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.\n\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, detected token change, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
+        after_help = "Requires a running daemon and a local person or verified local session with full access.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.\nReads any repository the daemon GitHub account can read. Prints its login on stderr.\nWindows sessions are refused. A local person can still read on Windows.\nFleet refuses sessions with input from outside this computer (such as Slack or web messages), their delegates and their forks, not independent local sessions. Fleet checks this mark again before the first reply byte.\n\nOne read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.\n\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, detected token change, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
     )]
     View {
         #[arg(value_parser = clap::value_parser!(i32).range(1..))]
@@ -2283,7 +2283,7 @@ pub(crate) enum SessionCommand {
         /// Running and awaiting-approval require --steer.
         #[arg(long, value_enum, value_delimiter = ',', num_args = 1)]
         if_state: Option<Vec<StateArg>>,
-        /// Steer an active turn; otherwise start a turn (opt-in).
+        /// Steer if active, else start. A full steer queue may return held.
         #[arg(long)]
         steer: bool,
         /// Start now if idle; on a busy top-level session hold nonempty text for

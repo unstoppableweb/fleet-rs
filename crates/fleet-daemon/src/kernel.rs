@@ -551,6 +551,7 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
 #[derive(Debug)]
 pub(crate) struct LocalReadGuard {
     github: bool,
+    origin: Option<(Arc<crate::canopy::remote::RemoteService>, SessionId)>,
     call: Option<Arc<crate::reach::Reach>>,
     #[cfg(unix)]
     peer: Option<crate::server::ListPeer>,
@@ -702,11 +703,31 @@ impl LocalReadGuard {
         generation: Option<u64>,
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> ServiceResult<T> {
+        let origin = self.origin.clone();
+        let mut pending = None;
         self.retry_guarded(caller, |guard, cx, retry| {
-            ready!(guard.release(cx, retry, sessions, caller, generation, &mut write))?.map(Ok)
+            let mut _lock = None;
+            if let Some((remote, root)) = &origin {
+                let check = pending.get_or_insert_with(|| {
+                    Box::pin(async {
+                        let lock = remote.root_lock(*root).await;
+                        (lock, remote.is_external_root(*root).await)
+                    })
+                });
+                let (lock, marked) = ready!(check.as_mut().poll(cx));
+                pending = None;
+                if marked.map_err(|_| Self::github_refused())? {
+                    let message = fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL;
+                    let error = ServiceError::new(fleet_protocol::ErrorCode::Unauthorized, message);
+                    return Poll::Ready(Ok(Err(error)));
+                }
+                _lock = Some(lock);
+            }
+            let released = guard.release(cx, retry, sessions, caller, generation, &mut write);
+            ready!(released)?.map(|value| Ok(Ok(value)))
         })
         .await
-        .map_err(|error| self.request_error(error))
+        .map_err(|error| self.request_error(error))?
     }
 
     pub(crate) async fn spawn(
@@ -818,6 +839,7 @@ impl Kernel {
         };
         Some(LocalReadGuard {
             github: matches!(body, RequestBody::GithubPrView { .. }),
+            origin: None,
             call: matches!(
                 body,
                 RequestBody::CallSessionMcpTool(_) | RequestBody::GithubPrView { .. }
@@ -947,17 +969,7 @@ impl Kernel {
                 error = guard.stopped() => return Err(error),
                 row = self.sessions.get(id) => row.map_err(|_| LocalReadGuard::github_refused())?,
             };
-            let remote = self.remote_control();
-            let marked = tokio::select! {
-                error = guard.stopped() => return Err(error),
-                marked = remote.is_external_root(session.root) => marked,
-            };
-            if marked.is_err() {
-                tracing::warn!("Could not verify session origin");
-            }
-            if marked.unwrap_or(true) {
-                return Err(LocalReadGuard::github_refused());
-            }
+            guard.origin = Some((self.remote_control(), session.root));
             guard.epochs = Some((epoch, 0));
         }
         self.recheck_local_read(ctx, guard).await?;
@@ -969,7 +981,24 @@ impl Kernel {
         Ok(ResponseBody::GithubRead(result))
     }
 
-    async fn recheck_local_read(
+    #[cfg(all(unix, feature = "test-support"))]
+    pub(crate) async fn fixture_read(
+        &self,
+        ctx: &RequestCtx,
+        body: RequestBody,
+        change: impl Future,
+    ) -> ServiceResult<ResponseBody> {
+        let mut guard = self.local_read_guard(ctx, &body, &self.deps.shutdown);
+        let read = self.handle_with_create_id(ctx, body, None, None, guard.as_mut());
+        let result = read.await;
+        if let Some(mut guard) = guard.filter(LocalReadGuard::github_admitted) {
+            change.await;
+            self.recheck_local_read(ctx, &mut guard).await?;
+        }
+        result
+    }
+
+    pub(crate) async fn recheck_local_read(
         &self,
         ctx: &RequestCtx,
         guard: &mut LocalReadGuard,
@@ -3866,6 +3895,7 @@ async fn mcp_list_guard_stop_order() {
     ] {
         let guard = LocalReadGuard {
             github: false,
+            origin: None,
             call: None,
             #[cfg(unix)]
             peer: None,

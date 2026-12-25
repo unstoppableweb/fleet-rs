@@ -26,6 +26,7 @@ pub use ownership::dispatch::{
     TransportProcess, dispatch_receipt_matches,
 };
 pub use ownership::end::{EndDisposition, EndEvidence, EndOwner};
+pub use ownership::followup::held as held_followups;
 pub use ownership::launch::{LaunchGrant, LaunchLineage, lineage as launch_lineage};
 pub use ownership::legacy_recovery::{
     LegacyHarnessSession, LegacyReleaseEvidence, RecoveredCharge, ReleaseLegacyOwner, legacy_owner,
@@ -222,6 +223,8 @@ struct OwnedAcceptanceData<'a> {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct SendBinding {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hosted: bool,
     pub key: [u8; 32],
     pub request: [u8; 32],
 }

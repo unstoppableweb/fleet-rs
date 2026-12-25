@@ -6,6 +6,10 @@ use rusqlite::types::Value;
 use crate::error::Result;
 use crate::repo::query_opt;
 
+pub fn external_root_key(id: fleet_core::SessionId) -> String {
+    format!("remote.external-root/{id}")
+}
+
 /// Metadata key for a durable session transcript gap.
 pub fn transcript_gap_key(id: fleet_core::SessionId) -> String {
     format!("session-transcript-gap:{id}")

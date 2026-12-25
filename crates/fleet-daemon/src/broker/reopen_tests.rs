@@ -3142,6 +3142,7 @@ async fn cutover_restart_notifies_the_sender_once_for_a_held_followup() {
             assert_eq!(queued["followup_id"], json!(id.as_uuid()));
             assert!(message.contains(&child.to_string()));
             assert!(message.contains(&id.as_uuid().to_string()));
+            assert!(message.contains("not admitted before restart"));
             assert!(!message.contains("never replay this follow-up"));
             assert_eq!(*notice_id.get_or_insert(*id), *id);
             assert!(
@@ -7021,6 +7022,7 @@ impl OverdueReport {
         report.notified = false;
         report.updated_at = finished_at;
         report.push_result(fleet_core::model::DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: report.generation,
             status: report.status,
             item: None,
@@ -9621,6 +9623,7 @@ fn settled_delegate(parent: SessionId, child: SessionId) -> fleet_core::model::D
         tool_item: None,
         reason: None,
         results: vec![DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: 1,
             status: DelegationStatus::Completed,
             item: None,
@@ -11319,6 +11322,7 @@ async fn keyed_send_preserves_the_first_refusal() {
     let retry = retry_person_send(&rig, root).await.unwrap().unwrap_err();
     assert!(retry.message.contains("Look at the chat first") && !retry.not_sent);
     let unused = fleet_store::broker_delivery::SendBinding {
+        hosted: false,
         key: [9; 32],
         request: [0; 32],
     };
@@ -12553,6 +12557,146 @@ async fn cutover_stop_takes_a_message_that_waits_for_a_slot() {
     }
 }
 
+#[tokio::test]
+async fn cutover_stop_tells_of_a_message_on_its_way_to_the_harness() {
+    use QueuedStop::{Parent, Person, Tree};
+
+    for stop in [Person, Parent, Tree] {
+        Box::pin(stop_with_a_launched_message(stop)).await;
+    }
+}
+
+async fn stop_with_a_launched_message(stop: QueuedStop) {
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(quiet()).await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let child = rig.idle_waiting_delegate(root).await;
+        let (launched, send) = rig.inner().gates.resume_sending.arm(child);
+        let message = json!({"delegate": child, "message": "too late"});
+        let sent = rig.tool(root, "fleet_delegate_message", message).await;
+        launched.await.unwrap();
+        match stop {
+            QueuedStop::Person => rig.kernel.sessions.stop(child).await.unwrap(),
+            QueuedStop::Tree => {
+                let ctx = RequestCtx::internal();
+                let scope = StopScope::Tree;
+                let request = RequestBody::StopSession { id: child, scope };
+                rig.kernel.handle(&ctx, request).await.unwrap();
+            }
+            QueuedStop::Parent | QueuedStop::FirstSlot => {
+                let args = json!({"delegate": child});
+                let stopped = rig.tool(root, "fleet_delegate_stop", args).await;
+                let unsent = &stopped["unsent_followups"];
+                assert_eq!(unsent, &json!([sent["followup_id"]]), "{stop:?}");
+            }
+        }
+        wait_for_unsent(&rig, root, 1).await;
+        send.send(()).unwrap();
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Stopped, "{stop:?}");
+        let texts = rig.user_texts(child).await.concat();
+        assert!(!texts.contains("too late"), "{stop:?}");
+        wait_for_unsent(&rig, root, 1).await;
+        rig.kernel.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// The reopen that carries the message waits for a live session.
+#[tokio::test]
+async fn cutover_stop_names_a_message_that_waits_for_a_live_session() {
+    use QueuedStop::{Parent, Person};
+
+    for stop in [Parent, Person] {
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let rig = Rig::with(Limits {
+                max_live_sessions: 3,
+                idle_park_after: Duration::from_hours(1),
+                ..quiet()
+            })
+            .await;
+            let root = rig.root().await;
+            enable_cutover(&rig).await;
+            let child = rig.idle_waiting_delegate(root).await;
+            let sessions = &rig.kernel.sessions;
+            sessions.park(child).await.unwrap();
+            wait_for("the parked delegate to give its place back", || async {
+                (sessions.counters().live == 2).then_some(())
+            })
+            .await;
+            let blocker = rig.root_with(LONG).await;
+            rig.send(blocker, "keep busy").await;
+            let message = json!({"delegate": child, "message": "too late"});
+            let sent = rig.tool(root, "fleet_delegate_message", message).await;
+            wait_for("the reopen to wait for a live session", || async {
+                let ticket = rig.inner().state.lock().runs[&child].live_ticket;
+                ticket.map(|_| ())
+            })
+            .await;
+            if stop == Person {
+                sessions.stop(child).await.unwrap();
+            } else {
+                let args = json!({"delegate": child});
+                let stopped = rig.tool(root, "fleet_delegate_stop", args).await;
+                let unsent = &stopped["unsent_followups"];
+                assert_eq!(unsent, &json!([sent["followup_id"]]));
+            }
+            wait_for_unsent(&rig, root, 1).await;
+            sessions.stop(blocker).await.unwrap();
+            let texts = rig.user_texts(child).await.concat();
+            assert!(!texts.contains("too late"), "{stop:?}");
+            wait_for_unsent(&rig, root, 1).await;
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+}
+
+/// The message was added to a task that has a slot and no session yet.
+#[tokio::test]
+async fn cutover_tree_stop_tells_of_a_message_in_a_launch_without_a_session() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        rig.long_delegate(root).await;
+        let blocker = rig.long_delegate(root).await;
+        let inner = rig.inner();
+        let (granted, release) = inner.gates.launch_granted.arm(root);
+        let args = json!({"prompt": "never", "agent": LONG});
+        let queued = rig.tool(root, "fleet_delegate", args).await;
+        let child: SessionId = queued["delegate"].as_str().unwrap().parse().unwrap();
+        let message = json!({"delegate": child, "message": "too late"});
+        rig.tool(root, "fleet_delegate_message", message).await;
+        rig.finish(root, blocker).await;
+        assert_eq!(granted.await.unwrap(), child);
+        let ctx = RequestCtx::internal();
+        let scope = StopScope::Tree;
+        let stop = RequestBody::StopSession { id: root, scope };
+        let go = async {
+            wait_for("the stop to cancel the launch", || async {
+                let state = inner.state.lock();
+                let launch = &state.trees[&root].spawning[&child];
+                launch.cancel.is_cancelled().then_some(())
+            })
+            .await;
+            release.send(()).unwrap();
+        };
+        tokio::join!(rig.kernel.handle(&ctx, stop), go).0.unwrap();
+        wait_for_unsent(&rig, root, 1).await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
 async fn stop_with_a_queued_message(stop: QueuedStop) {
     tokio::time::timeout(WAIT, async {
         let rig = Rig::with(Limits {
@@ -13058,7 +13202,9 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
         assert!(!retry_owner(&rig, parent).await.slot_held);
         assert_eq!(record(&rig, root, parent).await.generation, 1);
-        wait_for_unsent(&rig, root, usize::from(stop)).await;
+        // The stop also ends the send of "continue", which had not begun.
+        let unsent = stop || status == DelegationStatus::Stopped;
+        wait_for_unsent(&rig, root, usize::from(unsent)).await;
         if status == DelegationStatus::Completed {
             assert_eq!(rig.queued(root), [parent]);
             assert_eq!(inner.deliver_now(root).await, Some(Delivery::Delivered));
@@ -13362,7 +13508,8 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
         assert_eq!((end.generation, end.results.len()), (1, 1), "{event:?}");
         assert_eq!(end.status, DelegationStatus::Stopped);
         assert_eq!(rig.queued(root), [parent], "one report: {event:?}");
-        wait_for_unsent(&rig, root, usize::from(!goes_on)).await;
+        // "one" was on its way at the first stop; "two" waited or came late.
+        wait_for_unsent(&rig, root, 1 + usize::from(!goes_on)).await;
         assert!(!retry_owner(&rig, parent).await.slot_held);
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 1);
         drop(proceed);
@@ -18881,6 +19028,7 @@ async fn cutover_confirmed_turn_end_survives_unconfirmed_report_wait_exit() {
             .unwrap()
             .record;
         assert_eq!(record.status, DelegationStatus::Failed);
+        // Its waiting reports can be gone, so it is no completion for the parent.
         assert_eq!(record.reason.as_deref(), Some("resume_failed"));
         assert!(
             record
@@ -18890,6 +19038,11 @@ async fn cutover_confirmed_turn_end_survives_unconfirmed_report_wait_exit() {
                 .contains(&child.to_string())
         );
         assert!(!inner.state.lock().runs.contains_key(&parent));
+        let text = {
+            let state = inner.state.lock();
+            super::notice::notice_text(state.notices[&root].entries())
+        };
+        assert!(text.contains("answer in its transcript"), "{text}");
         release_settle.send(()).unwrap();
         rig.kernel.shutdown().await;
     })
@@ -18930,6 +19083,8 @@ macro_rules! report_case { ($name:ident, $count:literal, $($cause:literal),+) =>
     #[tokio::test] async fn $name() { $(steer_exit($count, None, $cause).await;)+ }
 }; }
 report_case! { codex_report_close_parks_active_generation, 1, "close" }
+report_case! { codex_report_park_then_completion_warns_after_restart, 2, "unread" }
+report_case! { codex_report_park_then_completion_omits_read_report, 1, "read" }
 report_case! { codex_report_exit_waits_for_exact_proof, 1, "exit" }
 report_case! { codex_report_park_never_replays_unresolved_ids, 2, "close" }
 report_case! { codex_report_park_preserves_terminal_causes, 1, "no_id", "person", "parent", "fault", "background_wait_timeout" }
@@ -19077,6 +19232,53 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                     .unwrap()
             };
             assert_eq!(unresolved(store.clone()).await, expected);
+            if matches!(cause, "read" | "unread") {
+                let child = expected[0].child;
+                advance_retry_time(Duration::from_secs(25)).await;
+                rig.wait_state(parent, &SessionState::Parked).await;
+                background_idle(&rig, root, parent).await;
+                rig.resume(parent).await;
+                if cause == "read" {
+                    let args = json!({"delegate": child});
+                    let output = rig.tool(parent, "fleet_delegate_output", args).await;
+                    assert_eq!(output["result_generation"], 1);
+                }
+                let send = retry_person_send_input(&rig, parent, "finish");
+                send.await.unwrap().unwrap();
+                let mut rig = rig;
+                let unread: Vec<_> = expected.iter().map(|id| id.child.to_string()).collect();
+                let warning = format!("It may not have read the reports of {}.", unread.join(", "));
+                let extra = (cause == "unread").then_some(warning.as_str());
+                for restart in [false, true] {
+                    if restart {
+                        rig.restart().await;
+                        rig.resume(root).await;
+                    }
+                    wait_for("parent notice", || async {
+                        (rig.queued(root) == [parent]).then_some(())
+                    })
+                    .await;
+                    let record = retry_generation(&rig, root, parent).await.record;
+                    assert_eq!(record.status, DelegationStatus::Completed);
+                    let result = record.latest_result().unwrap();
+                    assert!(result.item.is_some());
+                    assert_eq!(result.excerpt, "echo: finish");
+                    let state = rig.inner().state.lock();
+                    let text = super::notice::notice_text(state.notices[&root].entries());
+                    assert!(text.contains("finished: completed;"));
+                    assert_eq!(text.lines().nth(1), extra);
+                    assert_eq!(text.lines().nth(2), None);
+                }
+                let args = json!({"delegate": parent});
+                let output = rig.tool(root, "fleet_delegate_output", args).await;
+                let named = output.get("unconfirmed_children");
+                let all = json!(unread);
+                assert_eq!(named, extra.map(|_| &all), "{cause}");
+                assert_eq!(unresolved(rig.inner().deps.store.clone()).await, expected);
+                assert!(attempts.try_recv().is_err());
+                rig.kernel.shutdown().await;
+                return;
+            }
             if kind == Codex {
                 let native = inner.sessions.get(parent).await.unwrap().native.id;
                 let sibling = rig.delegate(parent, "fake:steer=1", "!wait").await;
@@ -19315,7 +19517,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
 }
 
 #[tokio::test]
-async fn cutover_parent_wait_fails_when_only_an_unresolved_steer_remains() {
+async fn cutover_parent_completion_keeps_its_answer_with_an_unresolved_steer() {
     use fleet_core::event::EventKind;
     use fleet_protocol::event::{EventBody, SubscriptionFilter};
     use fleet_store::broker_delivery::{GenerationId, GenerationState, generation, steer};
@@ -19358,9 +19560,9 @@ async fn cutover_parent_wait_fails_when_only_an_unresolved_steer_remains() {
         release_parent.send(()).unwrap();
         rig.kernel.shutdown().await;
         assert_eq!(result.state, GenerationState::Settled);
-        assert_eq!(result.record.status, DelegationStatus::Failed, "an unresolved steer is not a completed wait");
-        assert_eq!(result.record.reason.as_deref(), Some("resume_failed"));
-        assert!(result.record.latest_result().unwrap().excerpt.contains(&child.to_string()));
+        assert_eq!(result.record.status, DelegationStatus::Completed);
+        assert_eq!(result.record.reason, None);
+        assert!(result.record.latest_result().unwrap().item.is_some());
     })
     .await
     .unwrap();
@@ -19935,6 +20137,7 @@ impl Rig {
         let limits = self.inner().limits();
         self.inner().state.lock().notices_of(root, at).add(
             super::state::NoticeEntry {
+                unconfirmed_children: Vec::new(),
                 child,
                 generation,
                 status: fleet_core::model::DelegationStatus::Completed,

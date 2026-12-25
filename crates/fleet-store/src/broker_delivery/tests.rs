@@ -68,6 +68,7 @@ fn record(
     status: DelegationStatus,
 ) -> Delegation {
     let result = DelegationResult {
+        unconfirmed_children: Vec::new(),
         generation,
         status,
         item: None,
@@ -2749,6 +2750,7 @@ async fn keyed_input(
         owner,
         InputConditions {
             send: Some(SendBinding {
+                hosted: false,
                 key: [7; 32],
                 request: ownership::fingerprint(text).unwrap(),
             }),
@@ -4780,6 +4782,7 @@ mod parked_timeout {
         stopped.reason = Some("stopped_by_parent".into());
         stopped.notified = true;
         stopped.push_result(DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: parked.id.generation,
             status: stopped.status,
             reason: stopped.reason.clone(),

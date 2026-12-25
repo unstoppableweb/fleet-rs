@@ -992,6 +992,88 @@ async fn a_stop_ends_every_reopen_before_it_and_no_later_one() {
     assert_eq!(rig.env().reopen_lines.lock().len(), 0);
 }
 
+/// A reopen that comes while a stop runs opens the session after it.
+#[tokio::test]
+async fn a_resume_during_a_stop_waits_for_its_end() {
+    use fleet_protocol::request::StopScope;
+
+    let rig = Rig::new().await;
+    let session = rig.live_session().await;
+    let sessions = &rig.kernel.sessions;
+    let running = rig.env().line_up(session, true);
+    let ctx = RequestCtx::internal();
+    let mut resume = Box::pin(sessions.resume(&ctx, session, StopScope::Session));
+    let early = timeout(Duration::from_millis(100), &mut resume).await;
+    assert!(early.is_err(), "no answer while the stop runs: {early:?}");
+    let place = rig.env().line_up(session, false);
+    sessions.park(session).await.unwrap();
+    drop(running);
+    timeout(WAIT, resume).await.unwrap().unwrap();
+    assert_eq!(sessions.stats().resumes, 1);
+    drop(place);
+    assert_eq!(rig.env().reopen_lines.lock().len(), 0);
+}
+
+/// The caller of a stop is checked until the stop ends the waiting reopen, and
+/// not again after it.
+#[tokio::test]
+async fn a_stop_that_ended_a_reopen_does_not_check_its_caller_again() {
+    use crate::config::Limits;
+    use crate::sessions::pool::Lane;
+
+    let rig = Rig::with_config(DaemonConfig {
+        limits: Limits {
+            max_live_sessions: 1,
+            ..Limits::default()
+        }
+        .into(),
+        ..DaemonConfig::default()
+    })
+    .await;
+    let session = rig.live_session().await;
+    let sessions = &rig.kernel.sessions;
+    sessions.park(session).await.unwrap();
+    let set_mode = async |mode| {
+        let mut row = sessions.get(session).await.unwrap();
+        row.permission_mode = mode;
+        let write = fleet_store::WriteCmd::UpsertSession(row);
+        rig.kernel.deps.store.write(write).await.unwrap();
+    };
+    let _permit = rig.env().admission.live.enter(Lane::Interactive).ok();
+    let ctx = RequestCtx::internal();
+    let send = Box::pin(sessions.send_turn(&ctx, session, TurnInput::text("before")));
+    let caller = Caller::Unverified {
+        conflicting_session_evidence: true,
+    };
+    let admission = Some((&*rig.kernel.reach, &caller));
+    let (sent, ()) = timeout(WAIT, async {
+        tokio::join!(send, async {
+            while !rig.env().queued_opens.lock().contains_key(&session) {
+                tokio::task::yield_now().await;
+            }
+            let refused = sessions.env.stop_with_admission(session, admission).await;
+            assert_eq!(refused.unwrap_err().code, ErrorCode::Unauthorized);
+            assert!(rig.env().queued_opens.lock().contains_key(&session));
+            set_mode(PermissionMode::Plan).await;
+            let observed = &sessions.close_pauses().observed;
+            let (reached, go) = observed.arm(session);
+            let raise = async {
+                reached.await.unwrap();
+                let (cancelled, finish) = observed.arm(session);
+                go.send(()).unwrap();
+                cancelled.await.unwrap();
+                set_mode(PermissionMode::FullAccess).await;
+                finish.send(()).unwrap();
+            };
+            let stop = sessions.env.stop_with_admission(session, admission);
+            tokio::join!(stop, raise).0.unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    assert!(sent.unwrap_err().message.contains("is being stopped"));
+}
+
 #[tokio::test]
 async fn review4_unread_send_at_stop_is_definitely_refused() {
     let rig = Rig::new().await;

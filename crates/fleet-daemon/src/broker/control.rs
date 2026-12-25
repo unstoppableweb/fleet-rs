@@ -14,7 +14,9 @@ use fleet_core::{Change, SessionId};
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::StopScope;
 use fleet_store::WriteCmd;
-use fleet_store::broker_delivery::{GenerationId, GenerationState, Write, generation};
+use fleet_store::broker_delivery::{
+    GenerationId, GenerationState, Write, generation, held_followups,
+};
 use parking_lot::MutexGuard;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -33,6 +35,14 @@ use crate::error::{ServiceError, ServiceResult, UnsentCause};
 #[cfg(test)]
 pub(super) static FAIL_DISCARD_HELD: std::sync::LazyLock<crate::test_gate::FailOnce> =
     std::sync::LazyLock::new(crate::test_gate::FailOnce::default);
+
+async fn fail_held(store: fleet_store::Store, followups: Vec<Uuid>) {
+    let fail = |id| WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(id)));
+    let batch = WriteCmd::Batch(followups.into_iter().map(fail).collect());
+    if let Err(error) = store.write(batch).await {
+        tracing::warn!(%error, "Could not record the unsent follow-up.");
+    }
+}
 
 /// The refusal of a message to a stopped delegate.
 const STOPPED_DELEGATE: &str =
@@ -591,18 +601,35 @@ impl Inner {
         if let Some(answer) = st.stop_answers.get(&child).and_then(Weak::upgrade) {
             answer.lock().extend(followups);
         }
-        let batch = WriteCmd::Batch(
-            followups
-                .iter()
-                .map(|id| WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(*id))))
-                .collect(),
-        );
+        tokio::spawn(fail_held(self.deps.store.clone(), followups.to_vec()));
+    }
+
+    /// The same for the messages that came until now and are on their way to
+    /// the harness: neither the run nor the queue has them.
+    pub(super) fn tell_held(self: &Arc<Self>, child: SessionId) {
+        tokio::spawn(Arc::clone(self).report_held(child, Uuid::now_v7()));
+    }
+
+    async fn report_held(self: Arc<Self>, child: SessionId, until: Uuid) {
+        // At a shutdown the next start tells the senders.
+        if self.closing() {
+            return;
+        }
         let store = self.deps.store.clone();
-        tokio::spawn(async move {
-            if let Err(error) = store.write(batch).await {
-                tracing::warn!(%error, "Could not record the unsent follow-up.");
-            }
+        let held = store.read(move |conn| held_followups(conn, child, until));
+        let held = held.await.unwrap_or_else(|error| {
+            tracing::warn!(%child, %error, "Could not read the unsent follow-ups.");
+            Vec::new()
         });
+        if held.is_empty() {
+            return;
+        }
+        // Before the write: a stop that reads the store after it finds none.
+        let answer = (self.state.lock().stop_answers.get(&child)).and_then(Weak::upgrade);
+        if let Some(answer) = answer {
+            answer.lock().extend(&held);
+        }
+        fail_held(store, held).await;
     }
 
     async fn discard_held_followup(
@@ -919,6 +946,7 @@ impl Inner {
         // up, with this scope (`run_spawn`). Its session is not stopped from
         // here: it may still be opening, which a plain stop refuses.
         let unsent;
+        let asked = Uuid::now_v7();
         let (was_queued, starting) = {
             let st = &mut *self.state.lock();
             st.stop_answers
@@ -958,7 +986,13 @@ impl Inner {
             }
             (taken, starting)
         };
-        let unsent = || Some(unsent.lock().clone()).filter(|unsent| !unsent.is_empty());
+        let unsent = async || {
+            Arc::clone(self).report_held(child, asked).await;
+            let mut ids = unsent.lock().clone();
+            ids.sort_unstable();
+            ids.dedup();
+            Some(ids).filter(|ids| !ids.is_empty())
+        };
         if was_queued {
             self.settle_stopped_queue(
                 child,
@@ -974,7 +1008,7 @@ impl Inner {
                 "stopped": true,
                 "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
                 "was_queued": waiting,
-                "unsent_followups": unsent(),
+                "unsent_followups": unsent().await,
             }));
         }
 
@@ -1015,7 +1049,7 @@ impl Inner {
             "stopped": true,
             "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
             "was_queued": was_queued,
-            "unsent_followups": unsent(),
+            "unsent_followups": unsent().await,
         }))
     }
 
