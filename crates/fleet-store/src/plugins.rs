@@ -60,8 +60,9 @@ fn visit_approvals(
     conn: &Connection,
     check: impl Fn() -> Result<()>,
     mut visit: impl FnMut(ApprovalRow, Option<ProjectId>) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
     check()?;
+    let mut stale_count = 0;
     let catalog: std::collections::HashMap<_, _> = list(conn)?
         .into_iter()
         .map(|entry| (entry.name.clone(), entry))
@@ -92,6 +93,10 @@ fn visit_approvals(
             generation,
         } = json_col(row, 2)?;
         for approval in std::mem::take(&mut selection.extensions) {
+            if approval.stale {
+                stale_count += 1;
+                continue;
+            }
             let enabled = selection.is_enabled(&approval.id);
             let entry = catalog.get(&approval.id);
             if entry.is_some_and(|entry| approval.matches(entry)) {
@@ -122,7 +127,7 @@ fn visit_approvals(
             }
         }
     }
-    Ok(())
+    Ok(stale_count)
 }
 
 fn count(counts: &mut Counts, row: &ApprovalRow, owner: Option<ProjectId>) {
@@ -154,7 +159,7 @@ pub fn approvals(conn: &Connection, check: impl Fn() -> Result<()>) -> Result<Ve
     let mut counts = Counts::new();
     let mut found = 0;
     let mut bytes = 0;
-    visit_approvals(&snapshot, &check, |mut row, owner| {
+    let stale_count = visit_approvals(&snapshot, &check, |mut row, owner| {
         found += 1;
         if found > MAX_ROWS || bytes > MAX_BYTES {
             return Ok(());
@@ -184,6 +189,7 @@ pub fn approvals(conn: &Connection, check: impl Fn() -> Result<()>) -> Result<Ve
     check_limit(bytes, MAX_BYTES, "bytes")?;
     drop(snapshot);
     page.session_totals = Some(totals);
+    page.stale_count = Some(stale_count);
     let mut pages = VecDeque::new();
     let mut encoded = 0;
     let mut save = |page: &ApprovalPage| -> Result<()> {

@@ -126,6 +126,8 @@ Read `rows`, `session_totals` (on, off) and `unseen`. Each project row has
 omits these counts and writes a notice to stderr. Without snapshot support,
 the command accepts only a complete first page. Otherwise it shows no rows
 and asks the owner to restart Fleet.
+Text counts stale approvals separately. A Fleet update or a change to the
+extension can require another review. JSON lists only current approvals.
 With `extensions.approval_snapshot`, a list over 16,384 rows, 16 MiB total or
 64 KiB per row returns no rows. The error gives the limit and the amount found.
 The project command above removes only the project approval, not session copies.

@@ -6616,7 +6616,18 @@ fn consent_json() {
     fleet.ok(&["plugin", "update", "notes"]);
     let stale = fleet.json(&["session", "plugins", id]);
     assert_eq!(stale["selection"]["extensions"][0]["stale"], true);
+    let reason = "approved before the update, or the extension changed";
+    let list = || fleet.ok(&["plugin", "approvals"]);
+    let text = list();
+    assert!(text.contains("Stale extension approvals: 1"), "{text}");
+    assert!(text.contains(reason), "{text}");
+    assert!(fleet.ok(&["session", "plugins", id]).contains(reason));
+    assert_eq!(
+        fleet.json(&["plugin", "approvals"]),
+        serde_json::json!({"rows": [], "session_totals": [0, 0], "unseen": 0})
+    );
     let disabled = change("--disable-extension", "notes");
+    assert!(!list().contains(reason));
     assert!(disabled["selection"].get("extensions").is_none());
     assert_eq!(
         disabled["selection"]["enabled"],
@@ -6633,13 +6644,14 @@ fn consent_json() {
     let member = fleet.json(&["plugin", "skills", "notes"]);
     let digest = member["root"].as_str().unwrap();
     let approval = format!("notes:{digest}:tools:declared");
-    let defaults = fleet.json(&[
+    let approve = [
         "project",
         "plugins",
         "demo",
         "--enable-extension",
         &approval,
-    ]);
+    ];
+    let defaults = fleet.json(&approve);
     assert_eq!(defaults["extensions"][0]["digest"], digest);
     assert_eq!(defaults["enabled"], serde_json::json!([]));
     fleet.ok(&["wt", "new", "demo", "--slug", "w1"]);
@@ -6649,6 +6661,13 @@ fn consent_json() {
     assert!(answer.contains("0 on, 1 off. List: fleet plugin approvals"));
     assert!(answer.contains("fleet session plugins <session> --disable-extension notes"));
     assert!(fleet.ok(&["plugin", "approvals"]).contains("0 on, 1 off"));
+    fleet.ok(&approve);
+    std::fs::write(dir.join("README"), "changed again").unwrap();
+    fleet.ok(&["plugin", "update", "notes"]);
+    assert!(fleet.ok(&["project", "plugins", "demo"]).contains(reason));
+    let text = list();
+    assert!(text.contains("Stale extension approvals: 2"), "{text}");
+    assert!(text.contains("0 on, 0 off"), "{text}");
 }
 
 #[test]
