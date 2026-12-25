@@ -5377,8 +5377,9 @@ updates instead:
   before moving the checkout. A lock or an unreadable result stops the move.
   Removal checks even ignored submodule changes and requires force for local submodule data.
   It repeats the submodule check directly before the final status.
-  Removal, recycle and reuse refuse a folder that Git cannot read, and a changed
-  file under `assume-unchanged` or `skip-worktree` (`refuse_unseen_changes`).
+  Removal, recycle and reuse refuse a folder that Git cannot read, a changed
+  file under `assume-unchanged` or `skip-worktree`, and an open Git operation
+  (`refuse_unseen_changes`; `OPEN_OPERATIONS` is also the list for a create).
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
@@ -5490,11 +5491,11 @@ updates instead:
      lock, and run a locked post-reset holder sweep before dropping the lock
      and marking the row `Ready`. Without force, `check_reset` looks at files and
      commits again first and refuses new work. Then quit any in-progress
-     operation, disable a sparse checkout and
+     operation (only with force). In each mode, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
      (per-worktree state `switch` keeps), `switch` (`--discard-changes` only with
      force, so that Git refuses to overwrite a later edit),
-     `clean -ffdx -e /target [-e /<keep>…]`, then `status --ignored` must
+     `clean -ffdx -e /target [-e /<keep>…]` (not in a retry or a recovery), then `status --ignored` must
      show only the kept paths.
   8. `Ready`.
 
@@ -5526,7 +5527,8 @@ updates instead:
   state. A project can keep more top-level caches with `Project.reuse.keep`,
   e.g. `references/` or `node_modules/` (≤ 16 relative paths, no `..`,
   never `.git`).
-  A file or a link with a kept name stays, too, also with force. An ignored file that a program writes while Fleet stops it goes away.
+  A file or a link with a kept name stays, too, also with force. In a recycled checkout, a new file that a program writes between the last check and `clean` goes away.
+  Without force, a retry and a recovery run no `clean`, so empty folders stay.
 
   **Warm pool and pruning:** `Project.reuse.warm_pool = N` is a hint, never a
   deletion. Fleet removes nothing for it. `worktree_hints` (one read of the

@@ -416,6 +416,12 @@ async fn status_snapshot(
             let why = format!("Git cannot read a folder or a file in it: {line}");
             return Err(GitError::RemovalRefused(why));
         }
+        let root = worktree.to_owned();
+        let open = tokio::task::spawn_blocking(move || open_operation(&root)).await;
+        let failed = |e| Some(format!("could not check for an open Git operation: {e}"));
+        if let Some(why) = open.unwrap_or_else(failed) {
+            return Err(GitError::RemovalRefused(why));
+        }
         // The status was good: an error here never means a missing checkout.
         unseen.map_err(|e| match e {
             GitError::RemovalRefused(_) => e,
@@ -435,6 +441,50 @@ async fn status_snapshot(
             .flatten();
     }
     Ok((st, out.stdout))
+}
+
+/// What Git keeps in a registration while an operation is open. The first one
+/// counts: a rebase can also have the names below it.
+pub(crate) const OPEN_OPERATIONS: [(&str, &str); 9] = [
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("MERGE_AUTOSTASH", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("sequencer", "cherry-pick"),
+    ("BISECT_LOG", "bisect"),
+    ("BISECT_START", "bisect"),
+];
+
+/// The open Git operation in a checkout, and the commands that end it.
+fn open_operation(checkout: &Path) -> Option<String> {
+    let crate::attach::CheckoutLink::GitDir(dir) = crate::attach::resolve_link(checkout) else {
+        // Without a checkout, the proof of ownership refuses.
+        let why = "could not check for an open Git operation: no Git registration";
+        return checkout.exists().then(|| why.into());
+    };
+    let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let there = |name: &str| !dir.join(name).symlink_metadata().is_err_and(missing);
+    let (name, operation) = OPEN_OPERATIONS.into_iter().find(|(name, _)| there(name))?;
+    let todo = || std::fs::read(dir.join("sequencer/todo")).unwrap_or_default();
+    let git = match name {
+        "rebase-apply" if there("rebase-apply/applying") => "am",
+        "sequencer" if todo().starts_with(b"revert") => "revert",
+        _ => operation,
+    };
+    let end = match name {
+        "BISECT_LOG" | "BISECT_START" => "`git bisect reset`".into(),
+        "MERGE_AUTOSTASH" => "`git commit` or `git merge --quit`".into(),
+        // After a `git commit` of one, the next ones are still missing.
+        "sequencer" => {
+            format!("`git {git} --continue` or, if no commit is missing, `git {git} --quit`")
+        }
+        _ => format!("`git {git} --continue` or `git {git} --abort`"),
+    };
+    Some(format!(
+        "a Git operation is open in it: {git} ({name}). Its owner ends it there with {end}"
+    ))
 }
 
 /// Refuses what a status before a deletion does not name: a changed file
