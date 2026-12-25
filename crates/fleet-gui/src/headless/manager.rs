@@ -526,7 +526,8 @@ fn approval_shots(
     use crate::bridge::Command;
     use fleet_core::plugins::{ApprovalAction, ApprovalPage, ApprovalRow, ApprovalScope};
     let mut capture = |app: &mut HeadlessApp, label: &str, page: &ApprovalPage| -> Result<()> {
-        app.push(&mut vec![Update::Approvals(None, Ok(page.clone()))]);
+        let read = app.with_state(|s, _| s.manager.approval_read);
+        app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
         shot(app, &format!("approvals-{label}-dark.png"))?;
         app.toggle_theme();
         shot(app, &format!("approvals-{label}-light.png"))?;
@@ -540,7 +541,7 @@ fn approval_shots(
     app.push(&mut vec![Update::PluginCatalog(demo_plugin_catalog())]);
     app.show_plugins_page(None);
     expect(
-        app.with_state(|s, _| s.commands.last() == Some(&Command::ListApprovals(None))),
+        app.with_state(|s, _| s.commands.last() == Some(&Command::ListApprovals(0, None))),
         "open must read approvals",
     )?;
     capture(app, "empty", &page)?;
@@ -581,11 +582,9 @@ fn approval_shots(
     for (index, action) in [(0, ApprovalAction::Seen), (1, ApprovalAction::Disable)] {
         let key = page.rows[index].key.clone();
         let cursor = Some((None, key.scope, "opaque".into()));
-        app.with_state(|s, cx| s.read_approvals(cursor.clone(), cx));
-        app.push(&mut vec![Update::Approvals(
-            cursor.clone(),
-            Ok(page.clone()),
-        )]);
+        app.with_state(|s, cx| s.read_approvals(cursor, cx));
+        let old = app.with_state(|s, _| s.manager.approval_read);
+        app.push(&mut vec![Update::Approvals(old, Ok(page.clone()))]);
         app.settle();
         app.with_state(|s, cx| s.request_approval(key.clone(), action, cx));
         if action == ApprovalAction::Disable {
@@ -614,16 +613,17 @@ fn approval_shots(
         app.settle();
         expect(
             app.with_state(|s, _| {
-                s.commands.last() == Some(&Command::ListApprovals(None))
+                s.commands.last() == Some(&Command::ListApprovals(0, None))
                     && s.manager.approvals.is_none()
                     && s.manager.disable.is_none()
                     && s.manager.approval_note.as_ref() == Some(&Ok(message.into()))
             }),
             "an edit must read page one again and keep the result",
         )?;
+        let read = app.with_state(|s, _| s.manager.approval_read);
         app.push(&mut vec![
-            Update::Approvals(None, Ok(page.clone())),
-            Update::Approvals(cursor, Err("old page".into())),
+            Update::Approvals(read, Ok(page.clone())),
+            Update::Approvals(old, Err("old page".into())),
         ]);
         app.settle();
         expect(

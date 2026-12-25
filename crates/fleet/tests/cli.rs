@@ -6442,8 +6442,9 @@ async fn approval_snapshot_output() {
     assert_eq!(list["unseen"], 2);
     let output = run_scripted_cli(&["plugin", "approvals"], replies).await;
     let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Session copies: 1 on, 0 off"), "{text}");
     assert!(text.ends_with("Session approvals: 1 on, 0 off\n"), "{text}");
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, b"");
 }
 
 #[tokio::test]
@@ -6463,11 +6464,18 @@ async fn older_approval_lists_stop_at_one_page() {
     assert_eq!(answer["session_totals"], serde_json::json!([1, 0]));
     let page = &mut reply["ok"]["data"];
     page["next"] = serde_json::json!([null, page["rows"][0]["key"]["scope"], "notes"]);
-    for args in [&args[..], &args[1..]] {
-        let replies = [(list.clone(), reply.clone())];
-        let out = run_with_contract_daemon(args, old.clone(), replies, run).await;
-        assert!(!out.status.success() && out.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("restart"));
+    for copies in [true, false] {
+        if !copies {
+            old.features.retain(|name| name != "extensions.copies");
+            let page = reply["ok"]["data"].as_object_mut().unwrap();
+            page.remove("session_totals");
+        }
+        for args in [&args[..], &args[1..]] {
+            let replies = [(list.clone(), reply.clone())];
+            let out = run_with_contract_daemon(args, old.clone(), replies, run).await;
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("restart"));
+        }
     }
 }
 

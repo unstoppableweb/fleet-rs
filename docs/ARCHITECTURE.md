@@ -3442,7 +3442,9 @@ that harness is gone or at its usage limit and costs no model call.
     (time, scope, string). Clients return it unchanged on the same connection.
     Each cursor works once. A missing list returns `Conflict`. Load it again
     from the first page. Earlier daemons use the extension ID as the string
-    and read the database again for each page.
+    and read the database again for each page. Without the snapshot feature,
+    clients accept only a first page with no continuation. Otherwise they
+    show no rows and ask the owner to restart Fleet.
   - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
     `config.toml` (off by default) lets a local agent session
     with a verified process root and session ID through the four methods on
@@ -11461,6 +11463,10 @@ a new list on that connection or disconnect releases the old list. If both
 slots are full, a new list replaces the least recently read list only after
 more than 60 seconds of inactivity. Otherwise the daemon reports busy.
 
+`fleet plugin approvals --json` returns an object instead of an array.
+It contains `rows`, `session_totals` (on, off) and `unseen`. Project rows
+include `session_copies` for the extension. The CLI omits all three counts
+if the daemon cannot list switched-off session copies.
 Without `extensions.copies`, the CLI reports: “The running Fleet daemon is
 older than this command and cannot list switched-off copies. They show after
 the owner restarts Fleet.” The earlier CLI can report “The list changed while

@@ -317,7 +317,7 @@ pub enum Update {
     },
     /// Where each catalog plugin is selected, as last listed.
     PluginUsage(Vec<PluginUsage>),
-    Approvals(Option<ApprovalCursor>, Result<ApprovalPage, String>),
+    Approvals(u64, Result<ApprovalPage, String>),
     ApprovalEdited(Result<String, String>),
     /// The answer to a catalog operation the plugin manager asked for
     /// ([`Command::Plugin`]): what the daemon did, or its reason for refusing.
@@ -1060,7 +1060,7 @@ pub enum Command {
     },
     /// List where each catalog plugin is selected.
     ListPluginUsage,
-    ListApprovals(Option<ApprovalCursor>),
+    ListApprovals(u64, Option<ApprovalCursor>),
     EditApproval(ApprovalKey, ApprovalAction),
     /// List the managed MCP servers (the answer is [`Update::McpServers`]).
     ListMcpServers,
@@ -1182,6 +1182,7 @@ impl Command {
     pub fn recorded(&self) -> Self {
         match self {
             Self::ListHarnesses(_) => Self::ListHarnesses(0),
+            Self::ListApprovals(_, after) => Self::ListApprovals(0, after.clone()),
             Self::SaveMcpServer { id, save } => Self::SaveMcpServer {
                 id: *id,
                 save: Box::new(save.redacted()),
@@ -1500,9 +1501,9 @@ impl Bridge {
                 Command::EditApproval(..) => {
                     self.mailbox.push(Update::ApprovalEdited(Err(busy.into())))
                 }
-                Command::ListApprovals(after) => self
-                    .mailbox
-                    .push(Update::Approvals(after, Err(busy.into()))),
+                Command::ListApprovals(read, _) => {
+                    self.mailbox.push(Update::Approvals(read, Err(busy.into())))
+                }
                 // The plugin manager's page is waiting for this one: answer it.
                 Command::Plugin { id, .. } => self.mailbox.push(Update::PluginDone {
                     id,
