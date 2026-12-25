@@ -10,6 +10,32 @@ pub fn external_root_key(id: fleet_core::SessionId) -> String {
     format!("remote.external-root/{id}")
 }
 
+/// Prefix of all hosted message ID entries belonging to `session`.
+pub fn hosted_message_prefix(session: fleet_core::SessionId) -> String {
+    format!("remote.hosted-message/{session}/")
+}
+
+/// Key for the remote client message ID of a hosted send turn.
+pub fn hosted_message_key(session: fleet_core::SessionId, turn: fleet_core::TurnId) -> String {
+    format!("remote.hosted-message/{session}/{turn}")
+}
+
+/// Reads the durable hosted message ID for `(session, turn)`, if any.
+/// Malformed or out-of-bounds values are ignored so reads still succeed.
+pub fn hosted_message(
+    conn: &Connection,
+    session: fleet_core::SessionId,
+    turn: fleet_core::TurnId,
+) -> Result<Option<String>> {
+    let Some(bytes) = get(conn, &hosted_message_key(session, turn))? else {
+        return Ok(None);
+    };
+    let Ok(id) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    Ok(fleet_core::remote::valid_hosted_message_id(&id).then_some(id))
+}
+
 /// Metadata key for a durable session transcript gap.
 pub fn transcript_gap_key(id: fleet_core::SessionId) -> String {
     format!("session-transcript-gap:{id}")

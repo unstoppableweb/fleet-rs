@@ -2491,7 +2491,9 @@ impl Kernel {
                     dispatch_unconfirmed: detail.dispatch_unconfirmed,
                     dispatch_repair: detail.dispatch_repair,
                     last_turn_user_item: detail.last_turn_user_item,
+                    last_turn_hosted_message_id: detail.last_turn_hosted_message_id,
                     running_turn_user_item: detail.running_turn_user_item,
+                    running_turn_hosted_message_id: detail.running_turn_hosted_message_id,
                 }))
             }),
             R::ListHarnesses => Ok(S::Harnesses(self.harnesses().await)),
@@ -2592,8 +2594,10 @@ impl Kernel {
                         ))
                         .await;
                         if let (Some((binding, _owner)), Err(error)) = (send, &result) {
-                            let stored =
-                                self.broker.stored_send(session, binding, Some(error)).await;
+                            let stored = self
+                                .broker
+                                .stored_send(session, &binding, Some(error))
+                                .await;
                             let reply = match stored {
                                 Ok(Some(turn)) => replay(turn).await,
                                 Ok(None) => Err(error.clone()),

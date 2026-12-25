@@ -7437,6 +7437,7 @@ impl Actor {
                 native_id: None,
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         });
     }
@@ -7920,6 +7921,7 @@ impl Actor {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         });
     }

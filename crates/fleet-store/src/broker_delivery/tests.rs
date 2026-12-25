@@ -2751,6 +2751,7 @@ async fn keyed_input(
         InputConditions {
             send: Some(SendBinding {
                 hosted: false,
+                hosted_message: None,
                 key: [7; 32],
                 request: ownership::fingerprint(text).unwrap(),
             }),
@@ -8608,6 +8609,82 @@ async fn rejected_settlement_preserves_prior_report_and_allows_quarantine() {
                 GenerationState::Quarantined
             );
             assert!(generation(conn, missing)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    close(store).await;
+}
+
+#[tokio::test]
+async fn non_hosted_send_binding_keeps_fingerprint_bytes_and_hosted_persists_in_kv() {
+    #[derive(serde::Serialize)]
+    struct LegacySendBinding {
+        key: [u8; 32],
+        request: [u8; 32],
+    }
+
+    let key = [3_u8; 32];
+    let request = [9_u8; 32];
+    let binding = SendBinding {
+        hosted: false,
+        hosted_message: None,
+        key,
+        request,
+    };
+    let legacy = LegacySendBinding { key, request };
+    assert_eq!(
+        serde_json::to_vec(&binding).unwrap(),
+        serde_json::to_vec(&legacy).unwrap(),
+        "non-hosted SendBinding must serialize to the exact legacy fingerprint bytes"
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let session = SessionId::new();
+    let turn = TurnId::new();
+    drop(fixture(&path, 36, &[session]));
+    let store = open(&path);
+    cutover::activate_store(&store).await.unwrap();
+    let owner = install_input_life(&store, session).await;
+    let committed = cutover::commit_owned_input(
+        &store,
+        Uuid::now_v7(),
+        Acceptance {
+            parent: session,
+            target: InputTarget { turn, steer: None },
+            input: TurnInput::text("hosted prompt"),
+            reports: Vec::new(),
+        },
+        owner,
+        InputConditions {
+            send: Some(SendBinding {
+                hosted: true,
+                hosted_message: Some("web-msg-99".into()),
+                key,
+                request,
+            }),
+            ..InputConditions::default()
+        },
+        || true,
+    )
+    .await;
+    assert_eq!(committed, cutover::InputCommit::Committed);
+    store
+        .read_blocking(move |conn| {
+            assert_eq!(
+                crate::kv::hosted_message(conn, session, turn)?,
+                Some("web-msg-99".into())
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    write_cmd(&store, WriteCmd::DeleteSession(session))
+        .await
+        .unwrap();
+    store
+        .read_blocking(move |conn| {
+            assert_eq!(crate::kv::hosted_message(conn, session, turn)?, None);
             Ok(())
         })
         .unwrap();

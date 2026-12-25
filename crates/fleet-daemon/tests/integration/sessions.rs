@@ -1318,6 +1318,7 @@ async fn focus_late_proof_without_an_item_releases_the_budget() {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         },
     })
     .await
@@ -9420,6 +9421,7 @@ async fn fork_with_probe_route_gate(probe: Arc<Probe>) -> (Rig, Arc<Probe>, Sess
                 native_id: None,
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         })
         .await
@@ -9545,6 +9547,7 @@ async fn model_guard_gate_fork_keeps_the_native_open_and_history_on_one_snapshot
                     native_id: None,
                     parent: None,
                     order: None,
+                    hosted_message_id: None,
                 },
             })
             .await
@@ -9837,6 +9840,7 @@ async fn acp_latest_fork_requires_the_cold_transcript_boundary_to_be_latest() {
                     order: None,
                     native_id: None,
                     parent: None,
+                    hosted_message_id: None,
                 },
             },
         ]))
@@ -10013,6 +10017,7 @@ async fn fork_checkpoint_recovers_a_dispatch_after_a_turnless_checkpoint_failure
                 native_id: None,
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         })
         .await
@@ -10594,6 +10599,7 @@ async fn fork_checkpoint_clean_end_keeps_a_failed_turnless_write_fence() {
                 native_id: None,
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         })
         .await
@@ -11086,6 +11092,7 @@ async fn fork_checkpoint_local_failure_waits_for_native_closure() {
                 native_id: Some("synthetic-teardown-item".into()),
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         })
         .await
@@ -13823,6 +13830,7 @@ async fn model_guard_review_fork_copies_the_turn_completed_during_route_validati
                     native_id: None,
                     parent: None,
                     order: None,
+                    hosted_message_id: None,
                 },
             })
             .await
@@ -16106,6 +16114,185 @@ mod leases {
         assert_eq!(web.send().await, Err(HostedError::NotRunning));
         assert!(!web.marked().await);
         kernel.shutdown().await;
+    }
+
+    async fn check_reads(kernel: &Kernel, chat: SessionId, prompt_id: fleet_core::ItemId) {
+        let detail = kernel.sessions.detail(chat).await.unwrap();
+        assert_eq!(detail.last_turn_user_item, Some(prompt_id));
+        assert_eq!(
+            detail.last_turn_hosted_message_id.as_deref(),
+            Some("hosted-msg-42")
+        );
+        assert_eq!(detail.running_turn_hosted_message_id, None);
+        let page = kernel
+            .sessions
+            .transcript(chat, PageRequest::first(50))
+            .await
+            .unwrap();
+        let hosted_items: Vec<_> = page
+            .items
+            .iter()
+            .filter(|item| item.hosted_message_id.is_some())
+            .collect();
+        assert_eq!(hosted_items.len(), 1);
+        assert_eq!(hosted_items[0].id, prompt_id);
+        assert_eq!(
+            hosted_items[0].hosted_message_id.as_deref(),
+            Some("hosted-msg-42")
+        );
+        assert_eq!(
+            hosted_items[0].source,
+            Some(fleet_core::source::SentSource::of(
+                fleet_core::source::MessageSource::Remote
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn hosted_message_id_persists_across_reads_retry_restart_and_stays_off_forks_and_items_data()
+     {
+        let mut web = Web::open(slack_read_drivers()).await;
+        web.request.message = "hosted-msg-42".into();
+        web.request.text = "hello from web\n!wait".into();
+        let chat = web.request.chat;
+        let turn = web.start().await;
+
+        let deadline = std::time::Instant::now() + WAIT;
+        let running = loop {
+            let detail = web.rig.kernel.sessions.detail(chat).await.unwrap();
+            if detail.running_turn_user_item.is_some() {
+                break detail;
+            }
+            assert!(std::time::Instant::now() < deadline, "turn never named");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let prompt_id = running.running_turn_user_item.unwrap();
+        assert_eq!(
+            running.running_turn_hosted_message_id.as_deref(),
+            Some("hosted-msg-42")
+        );
+        assert_eq!(running.last_turn_hosted_message_id, None);
+
+        // Steering adds a second user message in the same turn; only the opening
+        // user item carries the hosted message ID.
+        web.rig
+            .kernel
+            .sessions
+            .steer(chat, TurnInput::text("steer note"))
+            .await
+            .unwrap();
+        wait::turn_ended(&web.rig.kernel, chat, turn).await;
+
+        check_reads(&web.rig.kernel, chat, prompt_id).await;
+        // Second read and retry keep the same identity.
+        assert_eq!(web.send().await, Ok(Replay(turn)));
+        check_reads(&web.rig.kernel, chat, prompt_id).await;
+
+        // Hosted message ID must never be written into items.data.
+        let db = rusqlite::Connection::open(&web.rig.kernel.deps.paths.db).unwrap();
+        let mut stmt = db
+            .prepare("SELECT data FROM items WHERE session_id = ?1")
+            .unwrap();
+        let blobs: Vec<Vec<u8>> = stmt
+            .query_map([chat.as_bytes().as_slice()], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_ne!(blobs.len(), 0);
+        for raw in blobs {
+            let stored = fleet_store::codec::decode_item(&raw).unwrap();
+            assert_eq!(stored.hosted_message_id, None);
+        }
+        drop(stmt);
+        drop(db);
+
+        // Restart fleetd and read again.
+        web.rig.kernel = reopen_slack(&web.rig.kernel, slack_read_drivers()).await;
+        web.source = Web::connect(&web.rig.kernel).await;
+        check_reads(&web.rig.kernel, chat, prompt_id).await;
+        assert_eq!(web.send().await, Ok(Replay(turn)));
+
+        // A fork keeps normal Fleet item IDs without the original chat's hosted alias.
+        let forked = web
+            .rig
+            .kernel
+            .sessions
+            .fork(&RequestCtx::internal(), chat)
+            .await
+            .unwrap();
+        let fork_detail = web.rig.kernel.sessions.detail(forked.id).await.unwrap();
+        assert_eq!(fork_detail.last_turn_hosted_message_id, None);
+        let fork_page = web
+            .rig
+            .kernel
+            .sessions
+            .transcript(forked.id, PageRequest::first(50))
+            .await
+            .unwrap();
+        let fork_hosted: Vec<_> = fork_page
+            .items
+            .iter()
+            .filter(|item| item.hosted_message_id.is_some())
+            .collect();
+        assert_eq!(fork_hosted.len(), 0);
+
+        // A subsequent non-hosted local turn has no hosted message ID, while the
+        // earlier hosted turn keeps its alias in transcript history.
+        let local_turn = web
+            .rig
+            .kernel
+            .sessions
+            .send_turn(&RequestCtx::internal(), chat, TurnInput::text("local turn"))
+            .await
+            .unwrap();
+        wait::turn_ended(&web.rig.kernel, chat, local_turn).await;
+        let after_local = web.rig.kernel.sessions.detail(chat).await.unwrap();
+        assert!(after_local.last_turn_user_item.is_some());
+        assert_eq!(after_local.last_turn_hosted_message_id, None);
+        let full_page = web
+            .rig
+            .kernel
+            .sessions
+            .transcript(chat, PageRequest::first(50))
+            .await
+            .unwrap();
+        let hosted_after_local: Vec<_> = full_page
+            .items
+            .iter()
+            .filter(|item| item.hosted_message_id.is_some())
+            .collect();
+        assert_eq!(hosted_after_local.len(), 1);
+        assert_eq!(hosted_after_local[0].id, prompt_id);
+        web.rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_send_bounds_message_id_length_and_characters() {
+        let mut web = Web::open(slack_read_drivers()).await;
+        let max = fleet_core::remote::MAX_HOSTED_MESSAGE_ID_BYTES;
+        for bad in [
+            String::new(),
+            "   ".to_owned(),
+            "line1\nline2".to_owned(),
+            "x".repeat(max + 1),
+        ] {
+            web.request.message = bad;
+            assert_eq!(web.send().await, Err(Refused));
+            assert!(!web.marked().await);
+        }
+        let exact = "m".repeat(max);
+        web.request.message = exact.clone();
+        let turn = web.start().await;
+        wait::turn_ended(&web.rig.kernel, web.request.chat, turn).await;
+        let detail = web
+            .rig
+            .kernel
+            .sessions
+            .detail(web.request.chat)
+            .await
+            .unwrap();
+        assert_eq!(detail.last_turn_hosted_message_id, Some(exact));
+        web.rig.kernel.shutdown().await;
     }
 
     async fn github_read_code(kernel: &Kernel, id: SessionId) -> ErrorCode {
@@ -20907,6 +21094,7 @@ async fn probe_block_plan(rig: &Rig, probe: &Probe, id: SessionId) -> ApprovalRe
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     let request = ApprovalRequest {
         id: RequestId::new(),

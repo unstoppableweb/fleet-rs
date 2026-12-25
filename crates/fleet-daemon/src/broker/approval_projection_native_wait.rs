@@ -61,10 +61,14 @@ async fn approval_projection_preserves_main_raw_trace_native_wait() {
                     native_id: Some(format!("synthetic-wait-{index}").into()),
                     parent: None,
                     order: None,
+                    hosted_message_id: None,
                 };
                 let event = trace_approval_wait_event(item, projected.then_some(shown), raw_event);
                 match event {
-                    HarnessEvent::Event(_) => tokio::time::timeout(WAIT, sink.send(event)).await.unwrap().unwrap(),
+                    HarnessEvent::Event(_) => tokio::time::timeout(WAIT, sink.send(event))
+                        .await
+                        .unwrap()
+                        .unwrap(),
                     other => send_approval_projection(&sink, other).await,
                 }
                 let published = tokio::time::timeout(WAIT, async {

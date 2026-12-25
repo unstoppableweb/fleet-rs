@@ -2604,6 +2604,7 @@ async fn cutover_report_steer_waits_for_the_exact_provider_end() {
                 native_id: None,
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         })
         .await
@@ -11323,11 +11324,12 @@ async fn keyed_send_preserves_the_first_refusal() {
     assert!(retry.message.contains("Look at the chat first") && !retry.not_sent);
     let unused = fleet_store::broker_delivery::SendBinding {
         hosted: false,
+        hosted_message: None,
         key: [9; 32],
         request: [0; 32],
     };
     let busy = crate::error::ServiceError::conflict("receiver_busy").not_sent();
-    let stored = rig.kernel.broker.stored_send(root, unused, Some(&busy));
+    let stored = rig.kernel.broker.stored_send(root, &unused, Some(&busy));
     assert_eq!(stored.await.unwrap_err(), busy);
     assert!(attempts.try_recv().is_err());
     Box::pin(rig.kernel.shutdown()).await;
@@ -19659,6 +19661,7 @@ fn projected_tool(status: fleet_core::event::ToolStatus) -> fleet_core::event::I
         native_id: None,
         parent: None,
         order: None,
+        hosted_message_id: None,
     }
 }
 

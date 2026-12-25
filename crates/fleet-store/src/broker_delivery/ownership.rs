@@ -69,7 +69,7 @@ fn input_fingerprint(
     conditions: &InputConditions,
     acceptance: &Acceptance,
 ) -> Result<[u8; 32]> {
-    if let Some(send) = conditions.send {
+    if let Some(send) = &conditions.send {
         return fingerprint((
             owner,
             conditions.waiting,
@@ -213,11 +213,20 @@ pub(super) fn accept(
         }
     }
     followup::admit(conn, acceptance.parent, &conditions.followups)?;
-    if conditions.send.is_some_and(|send| send.hosted) {
+    if let Some(send) = conditions.send.as_ref().filter(|send| send.hosted) {
         conn.execute(
             "INSERT INTO kv(key,value) VALUES (?1,X'') ON CONFLICT(key) DO NOTHING",
             [crate::kv::external_root_key(acceptance.parent)],
         )?;
+        if let Some(message) = send.hosted_message.as_deref() {
+            conn.prepare_cached(
+                "INSERT INTO kv(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
+            )?
+            .execute(params![
+                crate::kv::hosted_message_key(acceptance.parent, acceptance.target.turn),
+                message.as_bytes(),
+            ])?;
+        }
     }
     super::accept(conn, operation, acceptance, data, false)?;
     let send = conditions.send.as_ref();
