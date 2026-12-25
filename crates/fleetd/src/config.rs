@@ -632,7 +632,8 @@ impl FileConfig {
             });
             let path = origin.display();
             let mut msg = error.message();
-            if msg.starts_with("invalid type:") || msg.starts_with("invalid value:") {
+            let variant = msg.starts_with("unknown variant ");
+            if variant || msg.starts_with("invalid type:") || msg.starts_with("invalid value:") {
                 msg = msg.rfind(", expected ").map_or("", |at| &msg[at + 2..]);
             }
             anyhow::anyhow!("invalid config {path}{position}: {msg}")
@@ -1180,6 +1181,8 @@ mod tests {
         assert!(!text.contains("fake-lavender"));
         let err = parse("[[acp.custom]]\nenv.COLOR = 12345678").unwrap_err();
         assert!(err.to_string().ends_with("column 13: expected a string"));
+        let err = parse("claude.setting_sources=['fake']").unwrap_err();
+        assert!(err.to_string().contains(": expected "));
     }
 
     #[test]

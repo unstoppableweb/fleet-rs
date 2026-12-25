@@ -488,6 +488,7 @@ impl Supervisor {
                 .unwrap_or(self.inner.config.stderr_tail_bytes),
             spec.private_stderr,
         );
+        buf.ring.lock().probe = spec.stderr_probe;
         let (tx, rx) = watch::channel(None);
         let shared = Arc::new(ChildShared {
             pid,
