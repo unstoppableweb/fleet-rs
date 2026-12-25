@@ -285,6 +285,7 @@ Use `fleet run gh pr view <number> -R OWNER/REPO --json <fields>` with a running
 For example, `fleet run gh pr view 42 --repo acme/widgets --json state,mergeCommit,statusCheckRollup`.
 You can read any repository the daemon GitHub account can read. The CLI prints the account login on stderr on success.
 Only a local person or a verified local session with full access can use this command.
+ACP sessions are refused.
 If Fleet refuses the read, use `gh` instead. Fleet does not run `gh` automatically.
 The session needs a matching credential and process tree. It still needs full access when the answer starts.
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.

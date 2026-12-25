@@ -61,6 +61,7 @@ fn run_gh_pr_view_usage_and_offline() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(help.contains("use `gh` instead"));
+    assert!(help.contains("ACP sessions are refused"));
     assert!(help.contains("Windows sessions are refused"));
     assert!(help.contains("any repository the daemon GitHub account can read"));
     for extra in [&["--json", "title"][..], &["--no-start", "--json", "title"]] {

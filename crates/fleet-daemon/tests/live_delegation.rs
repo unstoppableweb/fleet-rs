@@ -1,16 +1,17 @@
-//! Opt-in live test: a real Claude parent delegates to a real Codex child.
+//! Opt-in live tests: cross-provider delegation and Codex thread identity.
 //!
-//! Costs a few cents of tokens, so it is `#[ignore]`d and also gated on
-//! `FLEET_LIVE_TESTS=1`:
+//! Each test uses model tokens. Run only the approved test:
 //!
 //! ```text
-//! FLEET_LIVE_TESTS=1 cargo test -p fleet-daemon --features live --test live_delegation -- --ignored --nocapture
+//! FLEET_LIVE_TESTS=1 cargo test -p fleet-daemon --features live --test live_delegation -- --ignored --exact a_claude_parent_delegates_to_a_codex_child_and_hears_back --nocapture
+//! FLEET_LIVE_TESTS=1 FLEET_LIVE_CODEX_MODEL=gpt-6-luna cargo test -p fleet-daemon --features live --test live_delegation -- --ignored --exact codex_two_thread_identity --test-threads=1
 //! ```
 //!
 //! Nothing here can edit files: Claude runs with its built-in tools disabled
 //! (`--tools ""`, so the only tools it has are the fleet ones), Codex with an
 //! approval policy of `never` and a read-only sandbox, both in a scratch
-//! directory. `FLEET_LIVE_CODEX_MODEL` overrides the Codex model (default:
+//! directory. Only the identity test enables network access for the local
+//! daemon socket. `FLEET_LIVE_CODEX_MODEL` overrides the Codex model (default:
 //! the cheapest one on the author's account; empty = codex's own default).
 
 #![expect(clippy::print_stderr, reason = "live test: report what happened")]
@@ -284,7 +285,7 @@ async fn codex_two_thread_identity() {
     let read_only = ModePolicy {
         approval: fleet_harness_codex::protocol::ApprovalPolicy::Never,
         sandbox: fleet_harness_codex::protocol::SandboxMode::ReadOnly,
-        network_access: false,
+        network_access: true,
     };
     let driver = Arc::new(CodexDriver::with_supervisor(
         CodexConfig {
@@ -333,6 +334,7 @@ async fn codex_two_thread_identity() {
         sessions.create(&ctx, request).await.unwrap().id
     };
     let first = open("first").await;
+    let second = open("second").await;
     let command = format!(
         "FLEET_NO_START=1 fleet --home '{}' --json status | jq -er '.caller.session'",
         home.to_str().unwrap().replace('\'', "'\\''")
@@ -340,11 +342,10 @@ async fn codex_two_thread_identity() {
     let prompt = format!(
         "Run this exact command once in the shell: {command}\nDo nothing else. Reply only with OK."
     );
-    let check_pair = async |peer, name: &str| {
+    let check_pair = async |peer| {
         let process = sessions.harness_identities(peer);
         assert!(!process.unresolved);
         assert_eq!(process.identities.len(), 1);
-        let second = open(name).await;
         assert_ne!(peer, second);
         let check_process = || {
             assert_eq!(driver.pool().stats().leased, 2);
@@ -396,19 +397,31 @@ async fn codex_two_thread_identity() {
                 .and_then(|text| text.trim().parse::<fleet_core::SessionId>().ok());
             assert_eq!(observed, Some(id));
         }
-        sessions.park(second).await.unwrap();
     };
-    check_pair(first, "start-peer").await;
-    sessions.park(first).await.unwrap();
+    check_pair(first).await;
+    let second_thread = sessions.get(second).await.unwrap().native.id.unwrap();
+    let park_pair = async || {
+        sessions.park(second).await.unwrap();
+        sessions.park(first).await.unwrap();
+    };
+    let rejoin = async |peer| {
+        sessions
+            .resume(&ctx, second, StopScope::Session)
+            .await
+            .unwrap();
+        assert!(sessions.get(second).await.unwrap().native.id.as_ref() == Some(&second_thread));
+        check_pair(peer).await;
+    };
+    park_pair().await;
     sessions
         .resume(&ctx, first, StopScope::Session)
         .await
         .unwrap();
-    check_pair(first, "resume-peer").await;
-    sessions.park(first).await.unwrap();
+    rejoin(first).await;
+    park_pair().await;
     let fork = sessions.fork(&ctx, first).await.unwrap();
     assert_ne!(fork.id, first);
-    check_pair(fork.id, "fork-peer").await;
+    rejoin(fork.id).await;
     drop(stop);
     task.await.unwrap().unwrap();
 }

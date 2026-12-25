@@ -5725,6 +5725,7 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   A local person may read any repository the daemon GitHub account can read.
   Sessions must be local, with matching credential and live process
   evidence. Remote, internal and uncertain callers cannot use the method.
+  ACP sessions are refused.
   The CLI prints the GitHub login from `viewer.login` on stderr on success.
   Standard output contains only the requested JSON fields and `headRefOid`.
 
