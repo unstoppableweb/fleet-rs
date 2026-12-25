@@ -618,6 +618,15 @@ fn approval_shots(
             expect(kept && app.has_overlay(), "failed refresh lost approvals")?;
             let note = |app: &mut HeadlessApp| app.with_state(|s, _| s.manager.refresh_note);
             expect(note(app).is_some(), "explain the failed refresh")?;
+            let mut first = page.clone();
+            first.rows.remove(index);
+            first.next = Some((None, key.scope, "older".into()));
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(first)), next()]);
+            app.settle();
+            let staged = app.with_state(|s, _| s.manager.confirmation(&key));
+            let open = app.has_overlay() && staged.is_some();
+            expect(open, "keep the older approval open")?;
             let read = app.with_state(|s, _| s.manager.approval_read);
             app.push(&mut vec![Update::Approvals(read, Ok(page.clone())), next()]);
             app.settle();
