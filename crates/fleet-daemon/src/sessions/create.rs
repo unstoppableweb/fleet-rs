@@ -668,11 +668,22 @@ impl Env {
         lineage: Option<&Lineage>,
         options: CreateOptions<'_>,
     ) -> ServiceResult<CreatedSession> {
+        let mut notices = Vec::new();
         if let ChoiceSource::Stored(root, deadline) = choice_source {
             let remote = self.deps.canopy.remote_control();
             let mark = async {
-                if remote.is_external_root(root).await? {
+                let origin = remote.root_mark(root).await?;
+                if origin.unwrap_or(true) {
                     remote.mark_external_root(id).await?;
+                }
+                if origin.is_none() {
+                    notices.push(super::plugins::notice(
+                        fleet_core::event::Severity::Warning,
+                        "fork_origin_unknown",
+                        "Fleet cannot read a stored record. This fork keeps its external mark even after repair. \
+                         Its sessions cannot read live GitHub pull requests through Fleet. \
+                         To avoid the mark, start a new local session instead of a fork.",
+                    ));
                 }
                 Ok::<_, ServiceError>(())
             };
@@ -1407,7 +1418,7 @@ impl Env {
                 route_choice: lineage.map_or_default(|lineage| lineage.route_choice),
                 explicit: super::settings::Explicit::default(),
                 caps,
-                notices: Vec::new(),
+                notices,
                 first_turn,
                 on_failure: if attempt.is_some() {
                     OnFailure::DiscardFork

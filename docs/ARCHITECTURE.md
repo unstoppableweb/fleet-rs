@@ -12510,8 +12510,9 @@ an index update. Plan and Ask permit messages. Higher modes do not. A refusal st
 only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
 `remote.external-root/<session id>` marks a root created from outside input. Fleet writes the mark
 before it saves a Slack-created session or a fork that inherits the mark. A fork checks and writes
-the mark within its admission deadline. A keyed replay returns the same fork. Startup imports marks
-from stored Slack thread maps. Fleet retries an unfinished
+the mark within its admission deadline. A keyed replay returns the same fork. Startup imports missing
+marks from Slack maps in the background. If a map cannot be decoded, Fleet logs its key once per start
+and marks forks permanently, not new local sessions. Fleet retries an unfinished
 import before it accepts a Slack message or checks a session's root mark for a live pull request
 read. The active thread map comes from the imported data.
 Pairing and first-party calls take an answer slot only when the reply is ready.
