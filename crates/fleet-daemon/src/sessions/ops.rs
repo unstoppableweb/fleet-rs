@@ -1679,7 +1679,12 @@ impl Env {
             .await;
         let admitted = match admitted {
             Ok(admitted) => admitted,
-            Err(error) if caller.is_cancelled() || self.deps.shutdown.is_cancelled() => {
+            // A stop is not a failed handoff: the pending one stays.
+            Err(error)
+                if caller.is_cancelled()
+                    || self.deps.shutdown.is_cancelled()
+                    || error.unsent_cause == Some(UnsentCause::ReopenStopped) =>
+            {
                 return Err(error.not_sent());
             }
             Err(e) => {
