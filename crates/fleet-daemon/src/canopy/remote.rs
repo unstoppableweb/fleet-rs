@@ -479,7 +479,10 @@ impl RemoteService {
             if !complete {
                 return Ok(false);
             }
-            self.inner.lock().slack.set_threads(threads);
+            let mut inner = self.inner.lock();
+            if inner.slack.threads != threads {
+                inner.slack.set_threads(threads);
+            }
             *imported = true;
         }
         Ok(true)
