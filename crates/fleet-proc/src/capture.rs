@@ -13,7 +13,7 @@ pub(crate) const STDERR_TARGET: &str = "fleet_proc::stderr";
 
 /// Shared view of a child's captured stderr.
 pub(crate) struct StderrBuf {
-    ring: Mutex<Ring>,
+    pub(crate) ring: Mutex<Ring>,
     truncated: AtomicBool,
     pub(crate) private: bool,
 }

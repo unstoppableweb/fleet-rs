@@ -43,6 +43,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = { package = "fleet-test-tempdir", path = "../../tests/support" }
 
 [lints]

@@ -600,13 +600,18 @@ mod tests {
     async fn instance_lock_and_write_atomic_contract() {
         let dir = crate::test_tempdir::tempdir().expect("tempdir");
         let paths = Paths::new(dir.path());
-        let first = InstanceLock::acquire(&paths).await.expect("first lock");
+        let mut first = InstanceLock::acquire(&paths).await.expect("first lock");
+        let children = fleet_proc::OrphanRegistry::in_run_dir(&paths.run_dir).expect("list");
+        first.children = Some(children.clone());
         let marker = paths.run_dir.join("starting.json");
         assert!(marker.is_file());
         let second = InstanceLock::acquire(&paths).await.expect_err("second");
         assert!(matches!(second, ServerError::AlreadyRunning { .. }));
         drop(first);
         assert!(!marker.exists());
+        // The child list belongs to the next daemon now.
+        children.flush().await;
+        assert!(!children.path().exists());
         drop(InstanceLock::acquire(&paths).await.expect("reacquire"));
         let path = &paths.discovery;
         for b in [&b"first"[..], &b"second"[..]] {

@@ -27,6 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+use super::create::ChoiceSource;
 use super::env::Env;
 use super::source_use::SourceHold;
 use super::tabs::MAX_TITLE_CHARS;
@@ -1198,7 +1199,7 @@ impl Env {
                 disabled_skills: selection.disabled_skills,
             };
             Ok::<_, ServiceError>((
-                req,
+                (req, ChoiceSource::Stored(source.root, admission_deadline)),
                 driver,
                 guard,
                 checkout_hold,
@@ -1213,7 +1214,6 @@ impl Env {
                     ServiceError::unavailable("fork preflight did not finish in time")
                 })??;
         let created = if fresh {
-            let req = (req, super::create::ChoiceSource::Stored);
             self.create_session(ctx, req).await?
         } else {
             self.create_fork(ctx, req, driver, (id, native_id), guard, admission_deadline)

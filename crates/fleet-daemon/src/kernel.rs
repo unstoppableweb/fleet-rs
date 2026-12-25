@@ -943,7 +943,15 @@ impl Kernel {
                 error = guard.stopped() => return Err(error),
                 row = self.sessions.get(id) => row.map_err(|_| LocalReadGuard::github_refused())?,
             };
-            if self.remote_control().is_slack_session(session.root) {
+            let remote = self.remote_control();
+            let marked = tokio::select! {
+                error = guard.stopped() => return Err(error),
+                marked = remote.is_external_root(session.root) => marked,
+            };
+            if marked.is_err() {
+                tracing::warn!("Could not verify session origin");
+            }
+            if marked.unwrap_or(true) {
                 return Err(LocalReadGuard::github_refused());
             }
             guard.epochs = Some((epoch, 0));
@@ -3069,13 +3077,12 @@ impl Kernel {
                     "Only the local person can manage extension approvals.",
                 ))
             }
-            R::ListExtensionApprovals { after } => Ok(S::ExtensionApprovals({
-                let _guard = self.deps.plugins.selection_lock().lock_owned().await;
-                self.deps
-                    .store
-                    .read(move |conn| fleet_store::plugins::approvals(conn, after.as_ref()))
-                    .await?
-            })),
+            R::ListExtensionApprovals { after } => self
+                .deps
+                .plugins
+                .approvals(ctx, after)
+                .await
+                .map(S::ExtensionApprovals),
             R::EditExtensionApproval { key, action } => self
                 .deps
                 .plugins
