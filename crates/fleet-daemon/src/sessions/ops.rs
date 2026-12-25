@@ -57,6 +57,7 @@ const BUSY_POLL: Duration = Duration::from_millis(250);
 
 /// The turn an opening session starts as its first act.
 pub(super) struct FirstTurnSpec {
+    send: Option<super::OwnedSend>,
     initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -94,6 +95,7 @@ impl From<FirstTurn> for FirstTurnSpec {
     fn from(turn: FirstTurn) -> Self {
         Self {
             initial_copies: turn.initial_copies,
+            send: turn.send,
             turn: turn.turn,
             input: turn.input,
             preflight_input: turn.preflight_input,
@@ -365,6 +367,7 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
+    pub(super) send: Option<super::OwnedSend>,
     pub(super) hold_policy: HoldPolicy,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
@@ -496,6 +499,7 @@ impl Env {
                                         turn,
                                         input: input.clone(),
                                         hold_policy: plan.hold_policy,
+                                        send: plan.send.clone(),
                                         provenance: provenance.clone(),
                                         origin: request.origin,
                                         options: options.cloned(),
@@ -658,7 +662,7 @@ impl Env {
                                 self.close_session(
                                     id,
                                     CloseMode::Park,
-                                    ClosePolicy::RequestPark(request.origin),
+                                    ClosePolicy::Restart(request.origin),
                                     false,
                                     None,
                                     None,
@@ -1023,6 +1027,13 @@ impl Env {
         if let Some(guard) = &plan.guard {
             guard().await.map_err(refuse)?;
         }
+        // During the worktree load: refuse before the interruption is dismissed.
+        if let Some(worktree) = session.worktree_id
+            && let Err(error) = self.worktrees.lease(worktree)
+            && error.code == fleet_protocol::ErrorCode::Unavailable
+        {
+            return Err(refuse(error));
+        }
         // Held until the turn has started (or the start failed).
         let mut reopening = None;
         let mut reopen_history = None;
@@ -1070,8 +1081,12 @@ impl Env {
                     "session {id} failed: {reason}"
                 ))));
             }
+            // A parent's follow-up takes the held reports, too. A retry only repeats
+            // a turn, so it leaves them unread.
             SessionState::Parked
-                if matches!(provenance, Provenance::Human) || plan.held_first() =>
+                if matches!(provenance, Provenance::Human)
+                    || plan.held_first()
+                    || matches!(&plan.dispatch_fence, Some(fence) if fence.retry_cancel.is_none()) =>
             {
                 reopening = Some(
                     self.announce_reopened(id, false, None)
@@ -1137,6 +1152,7 @@ impl Env {
             .clone()
             .filter(|_| plan.explicit && reopening.is_none());
         let first = FirstTurnSpec {
+            send: plan.send,
             initial_copies,
             turn,
             input: prepared.input,
@@ -1284,7 +1300,7 @@ impl Env {
             .close_session(
                 id,
                 CloseMode::Park,
-                ClosePolicy::RequestPark(request.origin),
+                ClosePolicy::Restart(request.origin),
                 false,
                 None,
                 None,
@@ -1397,6 +1413,7 @@ impl Env {
         let saved_row = session.clone();
         let current = super::replay::family(&session.harness);
         let id = session.id;
+        let stopped = matches!(session.state, SessionState::Stopped);
         let applying_handoff = session.handoff.as_ref().is_some_and(|handoff| {
             handoff.applying.is_some()
                 || (handoff.pending.is_some() && first.as_ref().is_some_and(|turn| turn.hand_off))
@@ -1444,7 +1461,7 @@ impl Env {
         let hold = if let Some(worktree) = session.worktree_id {
             self.hold(Some(worktree))
                 .map_err(|e| {
-                    if applying_handoff {
+                    if applying_handoff || e.code == fleet_protocol::ErrorCode::Unavailable {
                         e
                     } else {
                         ServiceError::conflict(format!(
@@ -1650,12 +1667,24 @@ impl Env {
         )
         .await
         .map_err(refuse_preflight)?;
+        if stopped {
+            self.check_reopen_guard(reopen_guard)
+                .await
+                .map_err(refuse_preflight)?;
+        }
         // Nothing reaches the harness before admission: an admission that
         // shutdown (or the caller going away) ended sent nothing.
-        let admitted = self.admit_reopen(id, wait, hold, caller, gate).await;
+        let admitted = self
+            .admit_reopen(id, stopped, wait, hold, caller, gate)
+            .await;
         let admitted = match admitted {
             Ok(admitted) => admitted,
-            Err(error) if caller.is_cancelled() || self.deps.shutdown.is_cancelled() => {
+            // A stop is not a failed handoff: the pending one stays.
+            Err(error)
+                if caller.is_cancelled()
+                    || self.deps.shutdown.is_cancelled()
+                    || error.unsent_cause == Some(UnsentCause::ReopenStopped) =>
+            {
                 return Err(error.not_sent());
             }
             Err(e) => {
@@ -1745,6 +1774,7 @@ impl Env {
             caps,
             notices: open_notices,
             first_turn: first.map(|f| FirstTurn {
+                send: f.send,
                 initial_copies: f.initial_copies,
                 turn: f.turn,
                 input: f.input,
@@ -2494,12 +2524,13 @@ impl Env {
     pub(super) async fn park(
         self: &Arc<Self>,
         id: SessionId,
+        policy: ClosePolicy,
         expected: Option<&super::index::Generation>,
     ) -> ServiceResult<()> {
         self.close_session(
             id,
             CloseMode::Park,
-            ClosePolicy::IdleOnly,
+            policy,
             false,
             None,
             None,

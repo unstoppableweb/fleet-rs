@@ -132,8 +132,15 @@ plugins & skills panel ([overlays](overlays.md)).
 | --------- | ------- |
 | Header    | `Puzzle` glyph, **Plugins**, `n in the catalog`, refresh (icon), **Add marketplace** (`Secondary`, `Repo`), **Add plugin** (`Primary`, `Plus`) |
 | Status    | One `Notice` for the one catalog operation: while it runs, its progress line with a spinner at the end; afterwards its outcome (`Positive`, `Neutral` for "up to date", `Destructive` with the daemon's reason), a dismiss `X`, and, when the user came from a project's or session's panel, **Enable for ...** for what was just added |
+| Extension approvals | Paged `EntryList`, newest first, including switched-off copies. The heading shows the daemon's session totals. **Mark seen** changes the new count, not the list. **Remove approval** applies to one project or session. The project confirmation shows how many session copies stay approved, on and off. An older daemon shows available rows and a notice instead of counts. |
 | Catalog   | `EntryList` ([layout](layout.md#managed-lists)): per plugin its name (mono), version, one-line description, one quiet line (what it provides, where it is used, where it came from), **Refresh** (folder) or **Update** (repository) and a trash icon; the entry opens in place to Source (kind, path or URL with `@revision#subdirectory`, layouts, added, content id), Provides (skills, commands, agents, MCP servers, hooks) and Used by (rows that navigate to the project or session), then warnings |
 | Empty     | `EmptyState` with **Add marketplace** and **Add plugin** (`Secondary`: the header's `Primary` is the one on the view) |
+
+**Older** continues the same snapshot. **Newest** or an edit starts a new list.
+An expired cursor loads page one. A failed refresh keeps the page with a notice.
+Only a changed row or its absence from a complete list closes the **Remove approval**
+dialog, not a plugin removal dialog. Without snapshot support,
+the app accepts only a complete first page. Otherwise it asks for a daemon restart.
 
 While an operation runs every action on the page is disabled; the catalog is
 the daemon's, so another client's change shows after the refresh icon (or the

@@ -1407,6 +1407,46 @@ impl Client {
 
     // -- plugins ----------------------------------------------------------------
 
+    pub const APPROVAL_COPY_NOTICE: &str = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.";
+
+    pub fn approval_copy_notice(&self) -> Option<&'static str> {
+        use fleet_protocol::handshake::feature::EXTENSION_COPIES;
+        (!self.manifest().has_feature(EXTENSION_COPIES)).then_some(Self::APPROVAL_COPY_NOTICE)
+    }
+
+    pub async fn extension_approvals(
+        &self,
+        after: Option<fleet_core::plugins::ApprovalCursor>,
+    ) -> Result<fleet_core::plugins::ApprovalPage> {
+        use fleet_protocol::handshake::feature::EXTENSION_APPROVAL_SNAPSHOT;
+        let snapshot = self.manifest().has_feature(EXTENSION_APPROVAL_SNAPSHOT);
+        if !snapshot && after.is_some() {
+            return Err(ClientError::ApprovalSnapshotUnsupported);
+        }
+        let mut page = expect!(self, RequestBody::ListExtensionApprovals { after }, ResponseBody::ExtensionApprovals(page) => page)?;
+        if !snapshot && page.next.is_some() {
+            return Err(ClientError::ApprovalSnapshotUnsupported);
+        }
+        if self.approval_copy_notice().is_some() {
+            page.session_totals = None;
+            for row in &mut page.rows {
+                row.session_copies = None;
+            }
+        }
+        Ok(page)
+    }
+
+    pub async fn edit_extension_approval(
+        &self,
+        key: fleet_core::plugins::ApprovalKey,
+        action: fleet_core::plugins::ApprovalAction,
+    ) -> Result<String> {
+        use fleet_core::plugins::{ApprovalAction::Disable, ApprovalScope::Project};
+        let removing = matches!((key.scope, action), (Project(_), Disable));
+        let notice = self.approval_copy_notice().filter(|_| removing);
+        expect!(self, RequestBody::EditExtensionApproval { key, action }, ResponseBody::ExtensionApprovalEdited(message) => notice.map_or(message, str::to_owned))
+    }
+
     /// The plugin catalog with each plugin's inventory.
     pub async fn list_plugins(&self) -> Result<Vec<PluginEntry>> {
         expect!(self, RequestBody::ListPlugins, ResponseBody::Plugins(plugins) => plugins)
@@ -1545,7 +1585,7 @@ impl Client {
 
     /// A project's default plugin selection.
     pub async fn project_plugins(&self, project: ProjectId) -> Result<PluginSelection> {
-        expect!(self, RequestBody::GetProjectPlugins { project }, ResponseBody::ProjectPlugins(selection) => selection)
+        expect!(self, RequestBody::GetProjectPlugins { project }, ResponseBody::ProjectPlugins(reply) => reply.selection)
     }
 
     /// Replaces a project's default plugin selection.
@@ -1567,7 +1607,7 @@ impl Client {
         mcp_servers: Option<Vec<CompactString>>,
     ) -> Result<PluginSelection> {
         selection.extensions.clear();
-        expect!(self, RequestBody::SetProjectPlugins { project, selection, mcp_servers }, ResponseBody::ProjectPlugins(selection) => selection)
+        expect!(self, RequestBody::SetProjectPlugins { project, selection, mcp_servers }, ResponseBody::ProjectPlugins(reply) => reply.selection)
     }
 
     /// Changes a project's default plugin selection incrementally.
@@ -1576,7 +1616,20 @@ impl Client {
         project: ProjectId,
         patch: PluginPatch,
     ) -> Result<PluginSelection> {
-        expect!(self, RequestBody::UpdateProjectPlugins { project, patch }, ResponseBody::ProjectPlugins(selection) => selection)
+        Ok(self.patch_project_plugins(project, patch).await?.selection)
+    }
+
+    pub async fn patch_project_plugins(
+        &self,
+        project: ProjectId,
+        patch: PluginPatch,
+    ) -> Result<fleet_protocol::response::ProjectPluginsReply> {
+        let removing = patch.disabled_extensions().next().is_some();
+        let mut reply = expect!(self, RequestBody::UpdateProjectPlugins { project, patch }, ResponseBody::ProjectPlugins(reply) => reply)?;
+        if removing && let Some(notice) = self.approval_copy_notice() {
+            reply.copies = notice.into();
+        }
+        Ok(reply)
     }
 
     /// Creates a session (and starts its first turn if

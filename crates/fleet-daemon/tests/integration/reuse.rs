@@ -25,6 +25,7 @@ use fleet_harness::fake::{FakeConfig, FakeDriver};
 use fleet_proc::Supervisor;
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::event::{EventBody, SubscriptionFilter};
+use fleet_protocol::page::PageRequest;
 use fleet_protocol::request::{CreateSession, RequestBody};
 use fleet_protocol::response::ResponseBody;
 use fleet_store::{Operation, OperationState, Store, StoreConfig, WriteCmd};
@@ -280,6 +281,207 @@ impl Drop for ChildGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// A process that works in `path` until it is stopped.
+fn holder(path: &Path, script: &str) -> TestResult<ChildGuard> {
+    let mut sh = Command::new("/bin/sh");
+    sh.args(["-c", script]).current_dir(path).process_group(0);
+    Ok(ChildGuard(sh.spawn()?))
+}
+
+fn clean_up(path: &Path) -> TestResult {
+    git(path, &["checkout", "-q", "--", "."])?;
+    git(path, &["clean", "-ffdxq"])?;
+    Ok(())
+}
+
+/// Git status shows none of this work, and nothing takes it without force. A
+/// sparse checkout and a marked file without a change do not refuse.
+#[tokio::test]
+async fn work_that_git_status_does_not_show_stays() -> TestResult {
+    let env = Env::new(false, false).await?;
+    let project = env.project().await?;
+    let svc = &env.kernel.worktrees;
+    let wt = env.worktree(project.id).await?;
+    let index = git_admin(&wt.path)?.join("index");
+    let sh = |script: &str| -> TestResult {
+        let mut sh = Command::new("/bin/sh");
+        let ran = sh.args(["-ec", script]).current_dir(&wt.path).status()?;
+        assert!(ran.success(), "{script}");
+        Ok(())
+    };
+    let reuse = || {
+        let request = reuse_request(project.id, Some(wt.id), "hidden");
+        async move { svc.reuse(&Env::ctx(), reuse_origin(), request).await }
+    };
+    sh("mkdir old; echo x > old/x; git add old")?;
+    git(&wt.path, &["commit", "-qm", "folder"])?;
+    for case in ["new/", "old/", "old/x", "skip-worktree", "assume-unchanged"] {
+        let (name, hide, show) = if case == "old/x" {
+            let show = "chmod 700 old; grep mine old/x; git checkout old/x";
+            (case, "echo mine > old/x; chmod 400 old".into(), show.into())
+        } else if case.ends_with('/') {
+            let hide = format!("mkdir -p {case}; echo mine > {case}a; chmod 0 {case}");
+            let show = format!("chmod 700 {case}; grep mine {case}a; rm {case}a");
+            (case, hide, show)
+        } else {
+            let hide = format!("git update-index --{case} README; echo mine > README");
+            let show = format!("grep mine README; git update-index --no-{case} README");
+            ("README", hide, show + "; git checkout README")
+        };
+        svc.recycle(wt.id, true, false).await?;
+        sh(&hide)?;
+        let before = std::fs::read(&index)?;
+        let reused = reuse().await.expect_err(case);
+        svc.recycle(wt.id, false, false).await?;
+        let recycled = svc.recycle(wt.id, true, false).await.expect_err(case);
+        let removed = svc.remove(wt.id, false).await.expect_err(case);
+        assert_eq!(std::fs::read(&index)?, before, "{case}: the marks stay");
+        sh(&show)?;
+        for error in [reused, recycled, removed] {
+            assert!(error.message.contains(name), "{error}");
+        }
+    }
+    let harmless = "git update-index --assume-unchanged README
+        git sparse-checkout set --no-cone /README";
+    sh(harmless)?;
+    svc.recycle(wt.id, true, false).await?;
+    let next = reuse().await?.worktree;
+    sh(harmless)?;
+    svc.remove(next.id, false).await?;
+    Ok(())
+}
+
+/// A program saves files when Fleet stops it: the reset does not start. After
+/// that, a retry without force keeps all work and stops no process.
+#[tokio::test]
+async fn reuse_and_its_retry_keep_new_work() -> TestResult {
+    let env = Env::new(false, false).await?;
+    let project = env.project().await?;
+    let svc = &env.kernel.worktrees;
+    let wt = env.worktree(project.id).await?;
+    let path = &wt.path;
+    let reuse = |id, branch| {
+        let request = reuse_request(project.id, Some(id), branch);
+        async move { svc.reuse(&Env::ctx(), reuse_origin(), request).await }
+    };
+    std::fs::write(path.join("scratch.log"), "ignored")?;
+    svc.recycle(wt.id, true, false).await?;
+    let up = env.root.join("up");
+    let save = "for file in README 1 2 3 4 5 6; do echo late > $file; done; exit";
+    let script = format!("trap '{save}' TERM; : > {}; sleep 60 & wait", up.display());
+    let _saves = holder(path, &script)?;
+    tokio::time::timeout(WAIT, async {
+        while !up.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let text = reuse(wt.id, "first").await.unwrap_err().message;
+    for part in [
+        &*path.to_string_lossy(),
+        "README",
+        "and 2 more",
+        "force deletes them",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    for file in ["README", "1", "2", "3", "4", "5", "6"] {
+        assert_eq!(std::fs::read_to_string(path.join(file))?, "late\n");
+    }
+    assert_eq!(std::fs::read(path.join("scratch.log"))?, b"ignored");
+    let rows = svc.list(Some(project.id), PageRequest::default()).await?;
+    let failed = rows.items[0].worktree.clone();
+    assert!(matches!(failed.state, WorktreeState::Failed { .. }));
+    for case in ["new.txt", "scratch.log", "README", "git branch <name>"] {
+        clean_up(path)?;
+        if case.contains(' ') {
+            git(path, &["checkout", "-q", "--detach"])?;
+            git(path, &["commit", "-q", "--allow-empty", "-m", "mine"])?;
+        } else {
+            std::fs::write(path.join(case), "mine")?;
+        }
+        let mut idle = holder(path, "exec sleep 60")?;
+        let text = reuse(failed.id, "next").await.unwrap_err().message;
+        assert!(text.contains(case), "{case}: {text}");
+        assert!(idle.0.try_wait()?.is_none(), "{case}: stopped a process");
+        assert_eq!(svc.get(failed.id).await?.state, failed.state);
+        assert!(case.contains(' ') || std::fs::read(path.join(case))? == b"mine");
+    }
+    git(path, &["branch", "keep"])?;
+    std::fs::create_dir_all(path.join("target"))?;
+    std::fs::write(path.join("target/warm"), "kept")?;
+    let again = reuse(failed.id, "next").await?.worktree;
+    assert_eq!(again.state, WorktreeState::Ready);
+    assert!(path.join("target/warm").exists());
+    Ok(())
+}
+
+/// A removal after a failed reuse was interrupted: that ends each retry.
+#[tokio::test]
+async fn reuse_refuses_a_row_that_failed_in_another_way() -> TestResult {
+    let env = Env::new(false, false).await?;
+    let project = env.project().await?;
+    let old = env.worktree(project.id).await?;
+    let svc = &env.kernel.worktrees;
+    svc.recycle(old.id, true, false).await?;
+    let first = reuse_request(project.id, Some(old.id), "first");
+    let lock = git_admin(&old.path)?.join("index.lock");
+    std::fs::write(&lock, "")?;
+    assert!(svc.reuse(&Env::ctx(), reuse_origin(), first).await.is_err());
+    std::fs::remove_file(lock)?;
+    let rows = svc.list(Some(project.id), PageRequest::default()).await?;
+    let mut wt = rows.items[0].worktree.clone();
+    for file in ["README", "scratch.log"] {
+        std::fs::write(wt.path.join(file), "mine")?;
+    }
+    let op = OperationId::new();
+    wt.state = WorktreeState::Removing { op };
+    let row = WriteCmd::UpsertWorktree(wt.clone());
+    env.kernel.deps.store.write(row).await?;
+    env.kernel.shutdown().await;
+    let Env { _tmp, root, kernel } = env;
+    drop(kernel);
+    let kernel = Kernel::open_with_watch_source(
+        Paths::new(root.join("fleet")),
+        DaemonConfig::default(),
+        DriverRegistry::new(),
+        Supervisor::default(),
+        FakeWatchSource::new(),
+    )
+    .await?;
+    let svc = &kernel.worktrees;
+    let reason = tokio::time::timeout(WAIT, async {
+        loop {
+            if let WorktreeState::Failed { reason } = svc.get(wt.id).await?.state {
+                return Ok::<_, Box<dyn std::error::Error>>(reason);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    let kept = format!(
+        "removal interrupted; checkout kept at {}",
+        wt.path.display()
+    );
+    assert!(reason.starts_with(&kept), "{reason}");
+    let mut idle = holder(&wt.path, "exec sleep 60")?;
+    for clean in [false, true] {
+        if clean {
+            clean_up(&wt.path)?;
+        }
+        let request = reuse_request(project.id, Some(wt.id), "next");
+        let refused = svc.reuse(&Env::ctx(), reuse_origin(), request).await;
+        let text = refused.unwrap_err().message;
+        assert!(text.contains("did not fail in a reuse"), "{text}");
+        assert!(idle.0.try_wait()?.is_none(), "stopped a process");
+        for file in ["README", "scratch.log"] {
+            let mine = std::fs::read(wt.path.join(file)).is_ok_and(|text| text == b"mine");
+            assert_eq!(mine, !clean, "{file}");
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1005,6 +1207,29 @@ async fn reuse_refuses_tracked_keep_paths_and_replaced_gitfiles_without_touching
 
 #[tokio::test]
 async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResult {
+    restart_reuse("clean").await
+}
+
+#[tokio::test]
+async fn restart_keeps_the_files_of_a_reuse_with_a_relative_registration() -> TestResult {
+    restart_reuse("relative").await
+}
+
+#[tokio::test]
+async fn restart_keeps_work_in_an_interrupted_reuse() -> TestResult {
+    for case in [
+        "README",
+        "scratch.log",
+        "git branch <name>",
+        "registration ",
+    ] {
+        Box::pin(restart_reuse(case)).await?;
+    }
+    Ok(())
+}
+
+/// `case` is what the reason names if the checkout has to stay.
+async fn restart_reuse(case: &str) -> TestResult {
     use std::os::unix::fs::MetadataExt as _;
 
     let tmp = tempfile::tempdir()?;
@@ -1093,14 +1318,32 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
     let branch = "restart-reuse";
     git(&project.mirror_path, &["branch", branch, &base_oid])?;
 
-    std::fs::write(old.path.join("README"), "dirty tracked README\n")?;
-    std::fs::write(old.path.join("debris.tmp"), "untracked debris\n")?;
+    if case.contains("<name>") {
+        git(&old.path, &["checkout", "-q", "--detach"])?;
+        git(&old.path, &["commit", "-q", "--allow-empty", "-m", "mine"])?;
+    } else if case != "clean" {
+        let file = if case == "README" {
+            case
+        } else {
+            "scratch.log"
+        };
+        std::fs::write(old.path.join(file), "mine")?;
+    }
+    let mut idle = holder(&old.path, "exec sleep 60")?;
     let target = old.path.join("target/debug/x");
     let target_bytes = b"warm recovery cache".to_vec();
     std::fs::create_dir_all(target.parent().ok_or("cache file has no parent")?)?;
     std::fs::write(&target, &target_bytes)?;
     let target_inode = std::fs::metadata(&target)?.ino();
     std::fs::write(admin_path.join("MERGE_HEAD"), format!("{base_oid}\n"))?;
+    if case.contains("registration") {
+        std::fs::remove_file(admin_path.join("gitdir"))?;
+        std::os::unix::fs::symlink("gitdir", admin_path.join("gitdir"))?;
+    } else if case == "relative" {
+        let path = old.path.strip_prefix(&paths.home)?.display();
+        let link = format!("../../../../{path}/.git\n");
+        std::fs::write(admin_path.join("gitdir"), link)?;
+    }
 
     let op_id = OperationId::new();
     let now = Timestamp::now();
@@ -1169,6 +1412,20 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
         let row = kernel.worktrees.get(new.id).await?;
         match &row.state {
             WorktreeState::Ready => break row,
+            WorktreeState::Failed { reason } if case != "clean" => {
+                let named = if case == "relative" {
+                    "not absolute"
+                } else {
+                    case
+                };
+                assert!(reason.contains(named), "{case}: {reason}");
+                assert!(idle.0.try_wait()?.is_none(), "{case}: stopped a process");
+                let mine = ["README", "scratch.log"]
+                    .map(|file| std::fs::read(old.path.join(file)).unwrap_or_default());
+                assert!(case.contains("<name>") || mine.contains(&b"mine".to_vec()));
+                kernel.shutdown().await;
+                return Ok(());
+            }
             WorktreeState::Failed { reason } => {
                 return Err(format!("reuse recovery failed: {reason}").into());
             }
@@ -1178,6 +1435,7 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
             state => return Err(format!("reuse recovery timed out in {state:?}").into()),
         }
     };
+    assert_eq!(case, "clean", "the checkout must stay");
     assert_eq!(recovered.path, old.path);
     assert_eq!(recovered.branch, branch);
     assert_eq!(git(&recovered.path, &["rev-parse", "HEAD"])?, base_oid);
@@ -1189,7 +1447,6 @@ async fn restart_recovers_a_creating_reuse_from_its_durable_intent() -> TestResu
         std::fs::read_to_string(recovered.path.join("README"))?,
         "base\n"
     );
-    assert!(!recovered.path.join("debris.tmp").exists());
     assert_eq!(std::fs::read(&target)?, target_bytes);
     assert_eq!(std::fs::metadata(&target)?.ino(), target_inode);
     assert!(!admin_path.join("MERGE_HEAD").exists());

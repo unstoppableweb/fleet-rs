@@ -683,7 +683,8 @@ impl Env {
                     .await
                     .map_err(|_| gate_error())??;
                 self.check_reopen_guard(guard).await?;
-                self.settle_stopped_reopen(id).await?;
+                self.stoppable_reopen(id, self.settle_stopped_reopen(id))
+                    .await?;
                 let mut writer_reopen = match self.hooks() {
                     Some(hooks) => hooks.begin_writer_reopen(id).await?,
                     None => None,

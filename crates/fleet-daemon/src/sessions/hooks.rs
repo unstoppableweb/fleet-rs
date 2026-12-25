@@ -482,6 +482,11 @@ pub trait SessionHooks: Send + Sync + 'static {
         Box::pin(std::future::ready(Ok(())))
     }
 
+    /// A stop ends a reopen of the stopped `session` that still waits.
+    fn reopen_stopped(&self, session: SessionId) {
+        let _ = session;
+    }
+
     /// The reopen [`SessionHooks::session_resumed`] was called for (`id`)
     /// is over: the session is live or `parked`, or the reopen failed or was
     /// abandoned. Called exactly once per `session_resumed` (also when the

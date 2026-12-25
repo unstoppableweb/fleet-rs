@@ -1233,7 +1233,7 @@ mod win_tests {
         let no_wk = resolve_windows_startup(mp, false, false, Some(&[mp, 300]), || None, |_| None);
         assert_eq!(no_wk.0, uk);
 
-        let job = fleet_proc::create_agents_job().unwrap();
+        let job = fleet_proc::create_anonymous_job().unwrap();
         let sup = Supervisor::with_outer_job(SupervisorConfig::default(), Arc::clone(&job));
         let spec = SpawnSpec::new(std::env::current_exe().unwrap())
             .args(["--exact", HELPER_TEST, "--nocapture"])
@@ -1581,7 +1581,7 @@ mod win_tests {
         // SAFETY: `raw_q` is non-null and owned.
         let query_h = unsafe { OwnedHandle::from_raw_handle(raw_q.cast()) };
 
-        let job = fleet_proc::create_agents_job().unwrap();
+        let job = fleet_proc::create_anonymous_job().unwrap();
         let mut in_job = 0i32;
         // SAFETY: Both handles are valid kernel handles and `in_job` is writable.
         let job_ok = unsafe {

@@ -1607,6 +1607,8 @@ impl Inner {
             |st: &mut State| self.launch(self.undo_wake_locked(st, child, attempt.reservation));
         let mut conflicts = 0;
         let mut retry_deadline = None;
+        // An open during the worktree load is refused: it would fail the delegation.
+        let _ = self.worktrees.wait_ready().await;
         let sent = loop {
             if !self.can_send_resume(attempt) {
                 return;

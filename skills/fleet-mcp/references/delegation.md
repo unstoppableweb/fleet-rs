@@ -65,6 +65,8 @@ cannot grant consent or change an extension mode.
    and starts the next run when the current one ends. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
    their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
+   `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
+   on, and their reports come first in the turn that your message starts.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:
@@ -264,7 +266,7 @@ During the wait, Fleet reports plain peer messages as accepted and queued.
 These messages and all previously queued peer mail stay queued after the wait ends.
 Fleet delivers them at the next event that wakes the session, not at the end of the wait. Fleet gives no delivery time.
 
-An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
+An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A stop of the delegate or a daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
 A `steer` is your message, not the user's: it does not settle the delegate's open async
 questions or its offered plan, which stay for the user. A `steer` never alters the run in progress.
@@ -291,7 +293,10 @@ still applies.
 `tree`: it and everything below). Stopping is idempotent and, for
 you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
-stays readable.
+stays readable. A stop also ends a reopen that waits for the end of the last run or for
+a live session: the reopen gets `conflict`, and a pending harness switch stays. A message
+that waits behind the run is not sent: `unsent_followups` lists each `followup_id`, and
+the sender's transcript gets a notice.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
 `true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering
@@ -399,7 +404,8 @@ delegate is stopped or failed; start a new one), `capability_unavailable`,
 `lifetime_limit_reached`, `depth_limit_reached`, `parent_unavailable` (not your
 descendant), `launch_failed`, `runtime_error`. `retryable` says whether trying again can
 help. A settled delegation carries a `reason` such as `stopped_by_parent`,
-`ancestor_stopped`, `interrupted`, `daemon_restarted` or `launch_failed: ...`.
+`ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_waiting` or
+`launch_failed: ...`.
 
 ## Patterns
 

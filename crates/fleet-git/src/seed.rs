@@ -328,6 +328,8 @@ pub async fn seed_mirror(
     if !mirror.is_absolute() || !seed.is_absolute() {
         return Err(GitError::InvalidInput("seed and mirror paths must be absolute".into()).into());
     }
+    let git_seed = crate::git_path_arg(seed)?;
+    let git_mirror = crate::git_path_arg(mirror)?;
     let upstream = inspect(runner, url, seed).await?;
     let guard = runner.lock_repo(mirror).await;
     if tokio::fs::try_exists(mirror)
@@ -341,7 +343,16 @@ pub async fn seed_mirror(
             .await
             .map_err(|e| GitError::io(format!("create {}", parent.display()), e))?;
     }
-    let result = seed_steps(runner, &guard, url, seed, mirror, &upstream).await;
+    let result = seed_steps(
+        runner,
+        &guard,
+        url,
+        &git_seed,
+        &git_mirror,
+        mirror,
+        &upstream,
+    )
+    .await;
     if result.is_err() {
         let target = mirror.to_owned();
         match tokio::task::spawn_blocking(move || crate::reaper::remove_dir_all_repairing(&target))
@@ -363,7 +374,8 @@ async fn seed_steps(
     runner: &GitRunner,
     guard: &RepoGuard,
     url: &str,
-    seed: &Path,
+    git_seed: &Path,
+    git_mirror: &Path,
     mirror: &Path,
     upstream: &Upstream,
 ) -> Result<CloneOutcome, GitError> {
@@ -375,8 +387,8 @@ async fn seed_steps(
                 .arg("-c")
                 .arg("core.logAllRefUpdates=true")
                 .arg("--")
-                .arg(seed)
-                .arg(mirror)
+                .arg(git_seed)
+                .arg(git_mirror)
                 .priority(p)
                 .timeout(runner.config().long_timeout),
         )

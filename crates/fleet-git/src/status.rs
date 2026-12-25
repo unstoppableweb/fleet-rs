@@ -20,6 +20,7 @@ use crate::diffstat::{
 };
 use crate::error::GitError;
 use crate::parse::{TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, status_paths};
+use crate::reuse::{Reset, is_inside_kept_root};
 use crate::runner::{GitCall, GitRunner, Priority};
 use crate::untracked::{MAX_UNTRACKED_LISTING_BYTES, count_untracked, fingerprint};
 
@@ -46,10 +47,13 @@ pub async fn status(
     worktree: &Path,
     priority: Priority,
 ) -> Result<WorktreeStatus, GitError> {
-    status_snapshot(runner, worktree, priority, false)
+    status_snapshot(runner, worktree, priority, &[])
         .await
         .map(|(status, _)| status)
 }
+
+/// Status arguments of a check before a deletion.
+const REMOVAL: &[&str] = &["--ignore-submodules=none"];
 
 /// The status that decides whether a checkout may be removed or reused.
 /// Refuses a clean one whose detached `HEAD` has commits that no ref has.
@@ -57,16 +61,56 @@ pub async fn status_for_removal(
     git: &GitRunner,
     path: &Path,
 ) -> Result<(WorktreeStatus, Vec<PathBuf>), GitError> {
-    let (status, raw) = status_snapshot(git, path, Priority::Interactive, true).await?;
-    if !raw.starts_with(b"# branch.oid ") || !raw.ends_with(&[0]) {
-        return Err(GitError::InvalidInput("incomplete git status".into()));
-    }
+    let (status, raw) = status_snapshot(git, path, Priority::Interactive, REMOVAL).await?;
     let mut paths = status_paths(&raw)?.paths;
     paths.truncate(5);
     if status.branch.is_none() && !status.is_dirty() {
         refuse_unnamed_commits(git, path).await?;
     }
     Ok((status, paths))
+}
+
+/// Refuses a reset that would delete more than `reset` allows.
+pub async fn check_reset(
+    git: &GitRunner,
+    path: &Path,
+    keep: &[CompactString],
+    reset: Reset,
+) -> Result<(), GitError> {
+    let args: &[&str] = match reset {
+        Reset::Force => return Ok(()),
+        Reset::Recycled => REMOVAL,
+        Reset::Again => &["--ignore-submodules=none", "--ignored=matching"],
+    };
+    let (status, raw) = status_snapshot(git, path, Priority::Interactive, args).await?;
+    let names = raw.split(|byte| *byte == 0).filter_map(|record| {
+        let fields = match record.first()? {
+            b'#' => return None,
+            b'1' => 9,
+            b'u' => 11,
+            b'?' | b'!' => 2,
+            _ => 1,
+        };
+        record.splitn(fields, |byte| *byte == b' ').last()
+    });
+    let lost: Vec<_> = names
+        .filter(|name| reset != Reset::Again || !is_inside_kept_root(name, keep))
+        .map(String::from_utf8_lossy)
+        .collect();
+    if !lost.is_empty() {
+        let names = &lost[..lost.len().min(5)];
+        let more = match lost.len() - names.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        return Err(GitError::RemovalRefused(format!(
+            "a reset would delete files in it: {names:?}{more}"
+        )));
+    }
+    if status.branch.is_none() {
+        refuse_unnamed_commits(git, path).await?;
+    }
+    Ok(())
 }
 
 /// Refuses when `HEAD` reaches a commit that no branch, tag, stash or known
@@ -153,7 +197,7 @@ async fn scan_with_diff(
     priority: Priority,
     inputs: DiffInputs,
 ) -> Result<(WorktreeStatus, DiffCache, DiffScan), GitError> {
-    let (mut status, porcelain) = status_snapshot(runner, worktree, priority, false).await?;
+    let (mut status, porcelain) = status_snapshot(runner, worktree, priority, &[]).await?;
     let head = status.head.clone().unwrap_or_default();
     let (committed, committed_cache) = match committed_delta(
         runner,
@@ -339,7 +383,7 @@ async fn status_snapshot(
     runner: &GitRunner,
     worktree: &Path,
     priority: Priority,
-    removal: bool,
+    extra: &[&str],
 ) -> Result<(WorktreeStatus, Vec<u8>), GitError> {
     let started = Timestamp::now();
     let args = [
@@ -351,11 +395,35 @@ async fn status_snapshot(
         "--no-renames",
     ];
     let mut call = worktree_call(worktree, priority, args);
-    if removal {
-        call = call.arg("--ignore-submodules=none");
+    for arg in extra {
+        call = call.arg(arg);
     }
+    // Before the status, which then sees what is saved during this look.
+    let unseen = refuse_unseen_changes(runner, worktree, extra).await;
     let out = runner.run(call).await?;
     let mut st = parse_status_v2(&out.stdout)?;
+    let complete = out.stdout.starts_with(b"# branch.oid ") && out.stdout.ends_with(&[0]);
+    if !extra.is_empty() && !complete {
+        return Err(GitError::InvalidInput("incomplete git status".into()));
+    }
+    if !extra.is_empty() {
+        // A good status leaves out what Git cannot read: `<path>: <error>`.
+        let unread = |line: &&str| match line.split_once(": ") {
+            Some(("warning", why)) => why.starts_with("could not open directory"),
+            found => found.is_some_and(|(path, _)| path != "hint"),
+        };
+        if let Some(line) = String::from_utf8_lossy(&out.stderr).lines().find(unread) {
+            let why = format!("Git cannot read a folder or a file in it: {line}");
+            return Err(GitError::RemovalRefused(why));
+        }
+        // The status was good: an error here never means a missing checkout.
+        unseen.map_err(|e| match e {
+            GitError::RemovalRefused(_) => e,
+            e => GitError::RemovalRefused(format!(
+                "could not check for changes that Git status does not show: {e}"
+            )),
+        })?;
+    }
     st.observed_at = Some(started);
     if st.branch.is_none() {
         // Detached: say which branch a rebase in progress returns to. A few
@@ -367,6 +435,54 @@ async fn status_snapshot(
             .flatten();
     }
     Ok((st, out.stdout))
+}
+
+/// Refuses what a status before a deletion does not name: a changed file
+/// that Git is told not to look at. Only reads and only looks with `extra`. A
+/// marked file that is not there is no change: a sparse checkout has many.
+async fn refuse_unseen_changes(
+    git: &GitRunner,
+    path: &Path,
+    extra: &[&str],
+) -> Result<(), GitError> {
+    let refuse = |why| Err(GitError::RemovalRefused(why));
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let call = |args: &'static str| worktree_call(path, Priority::Interactive, args.split(' '));
+    let index = git.run(call("ls-files -s -v -z")).await?.stdout;
+    let root = path.to_owned();
+    // `<tag> <mode> <object> <stage>\t<name>`: `S` is skip-worktree, a small letter
+    // is assume-unchanged. A name that is not UTF-8 fails in `hash-object`.
+    let marked = move |record: &str| {
+        let (head, name) = record.split_once('\t')?;
+        let mark = head.starts_with(|tag: char| tag == 'S' || tag.is_ascii_lowercase());
+        let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        let found = || root.join(name).symlink_metadata();
+        let there = || name.contains('\u{fffd}') || !found().is_err_and(missing);
+        let object = head.split(' ').nth(2)?;
+        (mark && there()).then(|| (object.to_owned(), name.to_owned()))
+    };
+    let marked = tokio::task::spawn_blocking(move || {
+        let index = String::from_utf8_lossy(&index);
+        index.split('\0').filter_map(marked).collect::<Vec<_>>()
+    });
+    let marked = marked.await;
+    let marked = marked.map_err(|e| GitError::io("marked files", std::io::Error::other(e)))?;
+    if marked.is_empty() {
+        return Ok(());
+    }
+    let (objects, names): (Vec<_>, Vec<_>) = marked.into_iter().unzip();
+    let hashes = call("hash-object --stdin-paths").stdin(names.join("\n").into_bytes());
+    let hashes = git.run(hashes).await?.stdout;
+    let mut hashes = hashes.split(|byte| *byte == b'\n');
+    let changed = |(_, object): &(&String, String)| hashes.next() != Some(object.as_bytes());
+    let changed = names.iter().zip(objects).filter(changed);
+    let names: Vec<_> = changed.map(|(name, _)| name).take(5).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    refuse(format!("Git is told not to look at changes in: {names:?}"))
 }
 
 async fn committed_delta(

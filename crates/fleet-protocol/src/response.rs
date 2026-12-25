@@ -835,7 +835,23 @@ pub enum TurnReplay {
     Ended {
         outcome: fleet_core::event::TurnOutcome,
     },
+    /// Handed to the adapter; neither agent acceptance nor execution is known.
     EndUnknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectPluginsReply {
+    #[serde(flatten)]
+    pub selection: PluginSelection,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub copies: String,
+}
+
+impl From<PluginSelection> for ProjectPluginsReply {
+    fn from(selection: PluginSelection) -> Self {
+        let copies = String::new();
+        Self { selection, copies }
+    }
 }
 
 /// Successful result of a request. Wire shape:
@@ -992,6 +1008,8 @@ pub enum ResponseBody {
     SessionRoute(Option<SessionRoute>),
     /// Answer to `list_plugins` and `add_marketplace`.
     Plugins(Vec<PluginEntry>),
+    ExtensionApprovals(fleet_core::plugins::ApprovalPage),
+    ExtensionApprovalEdited(String),
     /// Answer to `add_plugin`.
     Plugin(PluginEntry),
     /// Answer to `preview_marketplace`.
@@ -1008,7 +1026,7 @@ pub enum ResponseBody {
     /// Answer to `get_session_commands`.
     SessionCommands(SessionCommands),
     /// Answer to the project-default requests.
-    ProjectPlugins(PluginSelection),
+    ProjectPlugins(ProjectPluginsReply),
     /// Answer to `detect_imports`.
     ImportInstalls(Vec<ImportInstall>),
     /// Answer to `scan_import`.
@@ -1069,6 +1087,8 @@ pub enum ResponseBody {
     RemovalWarning(String),
 }
 
+pub const HANDOFF_NOTE: &str =
+    "Fleet gave this to the agent, but does not know if it ran. Look at the chat first.";
 pub const HELD_TURN_MESSAGE: &str = "Message accepted. Fleet sends it when its turn can start. If a notice says Fleet did not send the message, it was not sent. Otherwise, check the session before you send the message again.";
 
 impl ResponseBody {

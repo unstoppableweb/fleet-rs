@@ -271,6 +271,8 @@ pub(super) enum ClosePolicy {
     IdleOnly,
     Unused,
     RequestPark(OpenOrigin),
+    Restart(OpenOrigin),
+    KeepJobs,
     /// Idle timeout: the same validation, counted before Parked is announced.
     IdleTimeout,
     /// Park the old harness of a harness handoff: an idle session only, but
@@ -296,6 +298,7 @@ pub(super) enum ClosePolicy {
 
 /// Start a turn.
 pub(super) struct StartTurnCmd {
+    pub(super) send: Option<super::OwnedSend>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
     pub(super) hold_policy: HoldPolicy,
@@ -860,6 +863,7 @@ struct KeptError {
 /// between it becoming idle and its first turn starting).
 #[derive(Clone)]
 pub(super) struct FirstTurn {
+    pub(super) send: Option<super::OwnedSend>,
     pub(super) initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -915,6 +919,7 @@ pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
 
 #[derive(Default)]
 struct TurnAdditions {
+    send: Option<super::OwnedSend>,
     commit_check: Option<crate::reach::CommitCheck>,
     riders: Vec<super::TurnRider>,
     delivery: Option<super::hooks::PendingTurnClaim>,
@@ -2495,6 +2500,7 @@ impl Actor {
             }
             Command::StartTurn(c) => {
                 let StartTurnCmd {
+                    send,
                     turn,
                     input,
                     hold_policy,
@@ -2538,6 +2544,7 @@ impl Actor {
                         (
                             guard,
                             TurnAdditions {
+                                send,
                                 commit_check,
                                 riders,
                                 delivery,
@@ -2741,7 +2748,9 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                     return;
                 }
-                let policy = if let ClosePolicy::RequestPark(origin) = policy {
+                let policy = if let ClosePolicy::RequestPark(origin)
+                | ClosePolicy::Restart(origin) = policy
+                {
                     if let Err(error) = self
                         .env
                         .check_harness_launch(&self.live.row.lock().harness, origin)
@@ -2749,7 +2758,11 @@ impl Actor {
                         let _ = reply.send(Err(error.into()));
                         return;
                     }
-                    ClosePolicy::IdleOnly
+                    if origin == OpenOrigin::Person || matches!(policy, ClosePolicy::Restart(_)) {
+                        ClosePolicy::KeepJobs
+                    } else {
+                        ClosePolicy::IdleOnly
+                    }
                 } else {
                     policy
                 };
@@ -2947,7 +2960,7 @@ impl Actor {
         }
         self.endpoint_change = Some(command);
         let (reply, mut result) = oneshot::channel();
-        self.close(CloseMode::Park, ClosePolicy::IdleOnly, reply, None, None)
+        self.close(CloseMode::Park, ClosePolicy::KeepJobs, reply, None, None)
             .await;
         if self.closing.is_none() && !self.finished {
             // A close failure leaves the old live process and row intact.
@@ -3929,6 +3942,7 @@ impl Actor {
             first.provenance,
             (None, guard),
             TurnAdditions {
+                send: first.send,
                 commit_check: first.commit_check,
                 riders: first.riders,
                 delivery: first.delivery,
@@ -4399,6 +4413,7 @@ impl Actor {
         provenance: Provenance,
         (restart, guard): (&mut RestartDispatch, Option<crate::reach::SendGuard>),
         TurnAdditions {
+            send,
             commit_check,
             riders,
             mut delivery,
@@ -4704,6 +4719,7 @@ impl Actor {
                 }
             }
             let conditions = broker_delivery::InputConditions {
+                send: send.as_ref().map(|owned| owned.0),
                 compaction: matches!(dispatch, Dispatch::Compact { .. }),
                 deadline: deadline.map(Instant::into_std),
                 handoff,
@@ -4764,7 +4780,7 @@ impl Actor {
                 }
                 dispatch_claim = Some(claim);
             }
-            if let Some(owner) = owner.filter(|_| !self.owns_committed_turn(turn)) {
+            if let Some(mut owner) = owner.filter(|_| !self.owns_committed_turn(turn)) {
                 if committed_input.is_none() {
                     if let Err(failed) = self
                         .commit_owned_turn(
@@ -4788,6 +4804,7 @@ impl Actor {
                     }
                     committed_input = Some(input.clone());
                 }
+                owner.confirm_start |= send.is_some();
                 self.owned_turn = Some(Box::new(owner));
                 self.background_grace = None;
                 if delegated
@@ -6979,7 +6996,7 @@ impl Actor {
         if failing {
             let _ = reply.send(Err(ServiceError::conflict("test: the park fails").into()));
         } else {
-            self.close(CloseMode::Park, ClosePolicy::IdleOnly, reply, None, None)
+            self.close(CloseMode::Park, ClosePolicy::KeepJobs, reply, None, None)
                 .await;
         }
         if let Ok(Err(error)) = refused.try_recv() {
@@ -7457,6 +7474,7 @@ impl Actor {
             (None, false, false),
             None,
             TurnAdditions {
+                send: None,
                 commit_check: None,
                 riders: prepared.riders,
                 mail: None,
@@ -7550,6 +7568,12 @@ impl Actor {
                 return;
             }
         }
+        let check_jobs = mode == CloseMode::Park
+            && matches!(policy, ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout);
+        let policy = match policy {
+            ClosePolicy::KeepJobs => ClosePolicy::IdleOnly,
+            other => other,
+        };
         if matches!(
             policy,
             ClosePolicy::Stop | ClosePolicy::IdleOnly | ClosePolicy::IdleTimeout
@@ -7634,7 +7658,11 @@ impl Actor {
         } else {
             None
         };
-        let history = self.env.source_uses.invalidate(self.id).await;
+        let history = self
+            .env
+            .source_uses
+            .reserve_close(self.id, check_jobs)
+            .await;
         let mut reclaimed = None;
         if self.reclaiming {
             let env = Arc::clone(&self.env);
@@ -7674,17 +7702,18 @@ impl Actor {
             return;
         }
         let stale = || reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at));
-        let closing = !stale()
-            && self.live.with_shown_row(|_| {
-                if stale() {
-                    return false;
-                }
-                self.live.set_phase(Phase::Closing);
-                true
-            });
-        if !closing {
-            let _ = reply.send(Err(crate::credentials::authority_unsettled().into()));
+        let closing = self.live.with_shown_row(|_| {
+            if stale() {
+                return Err(crate::credentials::authority_unsettled());
+            }
+            self.env.index.begin_close(&self.live, check_jobs)
+        });
+        if let Err(error) = closing {
+            let _ = reply.send(Err(error.into()));
             return;
+        }
+        if check_jobs {
+            history.abort_forks();
         }
         self.close_started = Some(started);
         self.closing = Some(Closing {
@@ -8620,8 +8649,13 @@ impl Actor {
             ended_at: None,
             outcome: None,
         });
+        let confirm_person_turn = self
+            .owned_turn
+            .as_ref()
+            .filter(|owner| owner.confirm_start)
+            .map(|owner| owner.stamp.turn);
         let record =
-            if self.charged_turn() == Some(turn) && self.live.handle.history_turn_started(turn) {
+            if confirm_person_turn == Some(turn) && self.live.handle.history_turn_started(turn) {
                 WriteCmd::Batch(vec![record, WriteCmd::ConfirmPersonStart(self.id, turn)])
             } else {
                 record

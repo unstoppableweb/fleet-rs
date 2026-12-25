@@ -20,6 +20,7 @@ fleet plugin list                                      # the same catalog (SOURC
 fleet plugin skills ud-rust                            # skills, commands, agents, MCP servers and extension
 fleet plugin update ud-rust                            # re-read from its recorded source (--all for every plugin)
 fleet plugin usage ud-rust                             # which project defaults and sessions select it
+fleet plugin approvals                                # local person only, all current approvals, newest first
 fleet plugin rm ud-rust                                # also removes it from every selection
 ```
 
@@ -97,6 +98,8 @@ creation, independently of `--plugin`.
 
 **Extension consent (person only).** Agents cannot approve, change mode or disable
 an extension. Ask the person. Installation and `--enable` do not grant consent.
+The store upgrade for extension approvals makes earlier approvals stale once.
+Only the person can approve the current content again for each project or session.
 The person can use these repeatable flags on `fleet session plugins` and
 `fleet project plugins`. Do not combine them with `--none` or `--only`.
 
@@ -111,6 +114,25 @@ The person can use these repeatable flags on `fleet session plugins` and
   makes an approval stale. Review the current member before enabling it again.
 
 For example, the person can use `fleet session plugins <ses> --disable-extension notes`.
+`fleet plugin approvals` reads all pages without marking rows seen. It shows the
+time, caller class and source. Text shows session IDs beside titles. JSON puts
+the known requesting session ID in `approval.session`. The notice reports a change but
+does not prove who made it. A project change does not revoke session copies.
+`fleet project plugins <project> --disable-extension ID` reports copies with the
+plugin on and off (`copies` in JSON). The list includes both. Text quotes titles.
+One snapshot supplies all pages. `--json` returns an object, not an array.
+Read `rows`, `session_totals` (on, off) and `unseen`. Each project row has
+`session_copies` for that extension. Without `extensions.copies`, the command
+omits these counts and writes a notice to stderr. Without snapshot support,
+the command accepts only a complete first page. Otherwise it shows no rows
+and asks the owner to restart Fleet.
+Text counts stale approvals separately. A Fleet update or a change to the
+extension can require another review. JSON lists only current approvals.
+With `extensions.approval_snapshot`, a list over 16,384 rows, 16 MiB total or
+64 KiB per row returns no rows. The error gives the limit and the amount found.
+The project command above removes only the project approval, not session copies.
+`fleet plugin rm <name>` removes the plugin and its approvals everywhere.
+If both lists are busy, wait and retry. If a list has closed, load it again.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.
 New project sessions, forks and delegated children copy current project approvals
@@ -238,8 +260,8 @@ fleet session route <ses>                              # requests, rejections, s
   named by a gateway credential or a proxy client or management key, even for sessions
   with no endpoint. Explicit session assignments still apply. ACP also keeps explicit
   agent or preset values unless the session overrides them.
-  After removing or changing every entry that names the variable, restart the daemon to
-  restore normal inheritance.
+  After removing or changing every entry that names the variable, normal
+  inheritance returns after the person restarts Fleet.
 - A session picks its route once per open. A resumed session gets a fresh route from its
   recorded profile, or native sign-in when none is recorded; defaults are not reapplied.
   `session set --endpoint` (name or id) and `--no-endpoint` change that selection on a
