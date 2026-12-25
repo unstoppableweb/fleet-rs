@@ -1647,7 +1647,8 @@ pub(crate) enum WorktreeCommand {
     },
     /// Remove a worktree.
     ///
-    /// Files that Git ignores are deleted with it, also without --force.
+    /// Without --force, a file that Git ignores directly in the main folder
+    /// refuses. Ignored files in folders are deleted with the worktree.
     #[command(visible_alias = "remove")]
     Rm {
         /// Worktree id, slug, or `<project>/<slug>`.

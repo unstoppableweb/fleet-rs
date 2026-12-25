@@ -10,7 +10,7 @@ use fleet_core::model::{
 };
 use fleet_core::{OperationId, ProjectId, Slug, Timestamp, WorktreeId};
 use fleet_git::reuse::Reset;
-use fleet_git::status::check_reset;
+use fleet_git::status::{check_reset, refuse_ignored_files};
 use fleet_git::{GitCall, GitError, Priority};
 use fleet_protocol::event::EventBody;
 use fleet_protocol::response::{
@@ -50,6 +50,16 @@ struct Intent {
     // Not stored: a recovery gets the default, which deletes the least.
     #[serde(skip)]
     reset: Reset,
+}
+
+/// The top-level paths that a reuse keeps, and that a check for ignored files
+/// does not name.
+pub(super) fn kept_roots(project: &Project) -> Vec<CompactString> {
+    let mut keep = vec![CompactString::from("target")];
+    let paths = project.reuse.keep.iter();
+    let paths = paths.map(|path| CompactString::from(path.trim_end_matches('/')));
+    keep.extend(paths.filter(|path| path != "target"));
+    keep
 }
 
 fn reset_failed(path: &Path, error: GitError) -> ServiceError {
@@ -236,7 +246,11 @@ impl Inner {
                     row.slug
                 )));
             }
-            let checked = check_reset(&self.deps.git, &row.path, &[], Reset::Recycled).await;
+            let mut checked = check_reset(&self.deps.git, &row.path, &[], Reset::Recycled).await;
+            if checked.is_ok() {
+                let keep = kept_roots(&self.project(req.project).await?);
+                checked = refuse_ignored_files(&self.deps.git, &row.path, &keep).await;
+            }
             let refused = match checked {
                 Ok(()) => return Ok(Some((claim, row))),
                 Err(GitError::RemovalRefused(why)) => format!(
@@ -450,15 +464,7 @@ impl Inner {
                 ServiceError::conflict("worktree has no recorded git admin directory")
             })?;
         self.prove_reuse_ownership(&project, &old, &admin).await?;
-        let mut keep = vec![CompactString::from("target")];
-        keep.extend(
-            project
-                .reuse
-                .keep
-                .iter()
-                .map(|path| CompactString::from(path.trim_end_matches('/')))
-                .filter(|path| path != "target"),
-        );
+        let keep = kept_roots(&project);
         fleet_git::reuse::preflight_keep(
             &self.deps.git,
             &project.mirror_path,
