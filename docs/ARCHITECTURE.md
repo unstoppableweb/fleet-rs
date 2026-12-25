@@ -494,7 +494,10 @@ daemon restart without a persisted counter or deleted-child records.
     parking and resume, and unconfirmed termination keeps the failed-close
     rule and refuses resume. The next resume opens a fresh process and reloads
     the conversation from Codex's rollout; an archive whose reply was lost is
-    handled by unarchiving before resume.
+    handled by unarchiving before resume. A log write that takes longer than the
+    500 ms goes on without the session: memory refuses the thread in this run,
+    and the sweep's survivors do in the next. No write replaces the log after
+    the pool's shutdown began.
   - *Stop* (`stop_session`, closing a tab, a tree stop, a forced worktree
     removal) is the **user's decision** to end the agent: a running turn is
     ended as `Interrupted` and the state is `Stopped`. The row still keeps
@@ -3434,7 +3437,12 @@ that harness is gone or at its usage limit and costs no model call.
     includes an `extensions` list. Clients check `extensions.consent` before
     sending extension changes. The existing selection events apply (§10).
     `list_extension_approvals` and `edit_extension_approval` require a local
-    person. The list uses a cursor (time, scope, ID) and returns up to 32 rows.
+    person. With `extensions.approval_snapshot`, the list returns up to 32 rows
+    and 64 KiB of row data per page. The cursor keeps its original wire shape
+    (time, scope, string). Clients return it unchanged on the same connection.
+    Each cursor works once. A missing list returns `Conflict`. Load it again
+    from the first page. Earlier daemons use the extension ID as the string
+    and read the database again for each page.
   - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
     `config.toml` (off by default) lets a local agent session
     with a verified process root and session ID through the four methods on
@@ -5732,7 +5740,7 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   4. Windows sessions are refused. The local person keeps the path of today.
   5. The entry condition: before a session runs for somebody who does not have this account (hosted, multi-user, Slack turns), this read gets its own permission or is off.
 
-  Fleet refuses a session if its `Session.root` is mapped to a Slack thread.
+  Fleet refuses the read when a session's `Session.root` has an external root mark.
   This includes every delegate in that tree. An independent session has a new
   root. The rule does not cover that session or restrict shell commands.
   Only the caller check repeats on a pending first write.
@@ -11415,7 +11423,11 @@ values. `declared` uses the manifest grants. `tools_only` requires `tools`.
 patch changes all choices together or none. Empty lists have no wire cost.
 Selection reads preserve unfamiliar approval fields and mode names. Such
 approvals stay inactive. Replacement helpers send only ordinary choices.
-An older daemon that writes to the same database can lose an unfamiliar approval.
+The extension approval migration marks existing approvals stale once, including
+session copies with the plugin off. It keeps the stamps and other fields. Each
+changed selection advances one generation. The same transaction advances the
+schema version, so earlier daemons refuse the upgraded store (§5). A person
+must approve the current content again. Later starts keep the new approvals.
 Requests reject unknown modes and restrictions. A new restriction on an approval must
 be a new mode, never only a new field: an older daemon then reads the
 approval as `Unknown` and permits nothing, instead of ignoring the field and
@@ -11438,8 +11450,22 @@ Stored and returned stamped modes have a `stamped_` prefix. Older readers
 see an unknown mode. Requests still use only the original mode names.
 The notice reports a change but does not prove who made it.
 The list and project replies count matching session approvals separately
-for plugins on and off. Each page counts all sessions in the same locked read.
-Pages do not share a snapshot. Missing stamps mean unknown time and unseen.
+for plugins on and off. One transaction supplies the ordered rows, titles,
+unseen count, session totals and session counts per project and extension
+for all pages. Closed sessions count while their records exist. Missing stamps
+mean unknown time and unseen. The selection lock covers preparation only.
+The daemon limits each list to 16,384 rows and 16 MiB (the larger encoding
+per page). If a limit fails, it returns an error before the first page.
+The daemon keeps two lists at most, one per connection. The last page,
+a new list on that connection or disconnect releases the old list. If both
+slots are full, a new list replaces the least recently read list only after
+more than 60 seconds of inactivity. Otherwise the daemon reports busy.
+
+Without `extensions.copies`, the CLI reports: “The running Fleet daemon is
+older than this command and cannot list switched-off copies. They show after
+the owner restarts Fleet.” The earlier CLI can report “The list changed while
+it was read. Run it again.” A successful snapshot needs no such warning.
+
 Marking a row seen changes only the new count. Disable removes that approval
 and reports remaining session approvals for the same project and extension
 when applied to a project. Both actions check the selection generation under
@@ -12482,6 +12508,12 @@ worker. Both require a registered Git admin directory. Enqueue holds the matchin
 daemon authority and both input locks through the queue write. A later external move is visible only after
 an index update. Plan and Ask permit messages. Higher modes do not. A refusal stops a new chat
 only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
+`remote.external-root/<session id>` marks a root created from outside input. Fleet writes the mark
+before it saves a Slack-created session or a fork that inherits the mark. A fork checks and writes
+the mark within its admission deadline. A keyed replay returns the same fork. Startup imports marks
+from stored Slack thread maps. Fleet retries an unfinished
+import before it accepts a Slack message or checks a session's root mark for a live pull request
+read. The active thread map comes from the imported data.
 Pairing and first-party calls take an answer slot only when the reply is ready.
 One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
 three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.

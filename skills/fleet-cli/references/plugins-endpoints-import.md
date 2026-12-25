@@ -98,6 +98,8 @@ creation, independently of `--plugin`.
 
 **Extension consent (person only).** Agents cannot approve, change mode or disable
 an extension. Ask the person. Installation and `--enable` do not grant consent.
+The store upgrade for extension approvals makes earlier approvals stale once.
+Only the person can approve the current content again for each project or session.
 The person can use these repeatable flags on `fleet session plugins` and
 `fleet project plugins`. Do not combine them with `--none` or `--only`.
 
@@ -120,6 +122,11 @@ does not prove who made it. A project change does not revoke session copies.
 plugin on and off (`copies` in JSON). The list includes both. Text quotes titles.
 Totals come from the last page. If the rows do not match, run the list again.
 An older daemon shows available rows and a notice instead of totals. Only the owner restarts Fleet.
+With `extensions.approval_snapshot`, a list over 16,384 rows, 16 MiB total or
+64 KiB per row returns no rows. The error gives the limit and the amount found.
+The project command above removes only the project approval, not session copies.
+`fleet plugin rm <name>` removes the plugin and its approvals everywhere.
+If both lists are busy, wait and retry. If a list has closed, load it again.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.
 New project sessions, forks and delegated children copy current project approvals
