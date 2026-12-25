@@ -137,7 +137,7 @@ plugins & skills panel ([overlays](overlays.md)).
 | Empty     | `EmptyState` with **Add marketplace** and **Add plugin** (`Secondary`: the header's `Primary` is the one on the view) |
 
 **Older** continues the same snapshot. **Newest** or an edit starts a new list.
-A background refresh keeps the current page until the next first page arrives,
+A background refresh replaces the current page with page one or an error,
 even if another refresh is queued. Replacing the page closes a pending Disable
 dialog, not a plugin removal dialog. Without snapshot support,
 the app accepts only a complete first page. Otherwise it asks for a daemon restart.
