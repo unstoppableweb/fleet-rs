@@ -4029,6 +4029,18 @@ async fn run_with_scripted_daemon<T>(
     output
 }
 
+/// The daemon is a fake with this test's own pid, so it never exits.
+#[tokio::test]
+async fn a_restart_that_runs_out_of_time_names_the_command_that_starts_fleet() {
+    let args = ["daemon", "restart", "--timeout", "1"];
+    let ok = serde_json::json!({"ok": {"type": "ok"}});
+    let output = run_scripted_cli(&args, [(fleet_protocol::RequestBody::Shutdown, ok)]).await;
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("after 1s; it is still stopping"), "{error}");
+    assert!(error.contains("Run `fleet --home \"/"), "{error}");
+    assert!(error.contains("\" daemon start`: it waits"), "{error}");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn session_new_wait_prints_fast_output_without_replay() {
