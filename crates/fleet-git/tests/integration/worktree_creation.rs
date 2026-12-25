@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use common::{add_wt, commit_file, fake_git, fixture, git, test_runner_with};
 use fleet_git::reuse::{Reset, reset};
+use fleet_git::status::status_for_removal;
 use fleet_git::{GitError, Priority, worktree};
 
 const P: Priority = Priority::Interactive;
@@ -645,10 +646,21 @@ exec git "$@""#;
         ("edit", "README", Reset::Recycled),
         ("again", "README", Reset::Again),
         ("new", "late.txt", Reset::Again),
+        ("ignored", "late.log", Reset::Again),
     ] {
         let path = add_wt(&fx, name).await?;
         let to = format!("to-{name}");
+        // The branch has a file that the checkout before it ignores.
+        if name == "ignored" {
+            std::fs::write(path.join(".gitignore"), "*.log")?;
+            std::fs::write(path.join(file), "tracked")?;
+            git(&path, &["add", "-f", "."])?;
+            git(&path, &["commit", "-qm", "tracked"])?;
+        }
         git(&path, &["branch", &to])?;
+        if name == "ignored" {
+            git(&path, &["rm", "-q", file])?;
+        }
         std::fs::write(path.join("README"), "next")?;
         git(&path, &["commit", "-qam", "next"])?;
         let late = path.join(file);
@@ -661,5 +673,21 @@ exec git "$@""#;
         assert!(error.contains(file), "{error}");
         assert_eq!(std::fs::read_to_string(late)?, "late\n");
     }
+    Ok(())
+}
+
+/// Fleet reads 1 MiB of errors. The rest can name a folder that Git cannot read.
+#[tokio::test]
+async fn a_removal_is_refused_when_the_errors_of_git_are_cut() -> Result<()> {
+    let fx = fixture().await?;
+    let path = add_wt(&fx, "errors").await?;
+    let body = r#"case "$*" in *"status "*) yes 'hint: one more line' | head -c 1100000 >&2;; esac
+exec git "$@""#;
+    let bin = fake_git(fx.tmp.path(), body)?;
+    status_for_removal(&test_runner_with(|_| ()), &path).await?;
+    let runner = test_runner_with(|c| c.git_bin = bin.clone());
+    let error = status_for_removal(&runner, &path).await;
+    let error = error.err().context("the cut text must refuse")?.to_string();
+    assert!(error.contains("more than 1 MiB of errors"), "{error}");
     Ok(())
 }

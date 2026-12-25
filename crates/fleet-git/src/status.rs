@@ -21,7 +21,7 @@ use crate::diffstat::{
 use crate::error::GitError;
 use crate::parse::{TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, status_paths};
 use crate::reuse::{Reset, is_inside_kept_root};
-use crate::runner::{GitCall, GitRunner, Priority};
+use crate::runner::{GitCall, GitRunner, Priority, STDERR_CAP};
 use crate::untracked::{MAX_UNTRACKED_LISTING_BYTES, count_untracked, fingerprint};
 
 /// Per-key lookup used by diff-aware [`StatusScheduler`] instances.
@@ -412,7 +412,10 @@ async fn status_snapshot(
             Some(("warning", why)) => why.starts_with("could not open directory"),
             found => found.is_some_and(|(path, _)| path != "hint"),
         };
-        if let Some(line) = String::from_utf8_lossy(&out.stderr).lines().find(unread) {
+        let errors = String::from_utf8_lossy(&out.stderr);
+        // The rest of a text that was cut can name one.
+        let cut = (out.stderr.len() >= STDERR_CAP).then_some("more than 1 MiB of errors");
+        if let Some(line) = errors.lines().find(unread).or(cut) {
             let why = format!("Git cannot read a folder or a file in it: {line}");
             return Err(GitError::RemovalRefused(why));
         }
