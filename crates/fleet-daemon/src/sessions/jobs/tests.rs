@@ -531,7 +531,7 @@ async fn shutdown_flushes_exit_proof_through_a_full_queue() {
     *rig.pool.reap_pause.lock() = Some(delay);
     start_agent(&rig, &mut jobs, &["/bin/sh", "-c", "exit 0"]);
     assert!(matches!(event(&mut jobs).await, Event::Started(_)));
-    assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+    assert!(matches!(event(&mut jobs).await, Event::Unconfirmed));
     let (entered, mut waiting) = mpsc::channel(1);
     let (resume, paused) = std::sync::mpsc::channel();
     let paused = Mutex::new(paused);

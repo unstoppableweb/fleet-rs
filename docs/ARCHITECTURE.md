@@ -6651,8 +6651,7 @@ The guard does not cover the running job. A local person can still read
 legacy jobs after park. Only legacy jobs use the existing completion event
 and system turn. Running jobs return status only. If Fleet cannot confirm
 exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
-output, a completion event or a system turn. After a confirmed exit, the
-owner can read up to 4 KiB per stream.
+output or notices. On exit proof, the owner can read up to 4 KiB per stream.
 Treat output as untrusted data.
 The runner does not clean output or write a log file. The agent-facing CLI
 requires shared output cleaning. This change adds no socket method or CLI
