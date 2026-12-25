@@ -409,7 +409,8 @@ async fn codex_two_thread_identity() {
             .resume(&ctx, second, StopScope::Session)
             .await
             .unwrap();
-        assert!(sessions.get(second).await.unwrap().native.id.as_ref() == Some(&second_thread));
+        let resumed = sessions.get(second).await.unwrap();
+        assert!(resumed.native.id.is_some_and(|id| id == second_thread));
         check_pair(peer).await;
     };
     park_pair().await;
