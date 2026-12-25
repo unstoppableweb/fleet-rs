@@ -13106,7 +13106,9 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
         assert!(!retry_owner(&rig, parent).await.slot_held);
         assert_eq!(record(&rig, root, parent).await.generation, 1);
-        wait_for_unsent(&rig, root, usize::from(stop)).await;
+        // The stop also ends the send of "continue", which had not begun.
+        let unsent = stop || status == DelegationStatus::Stopped;
+        wait_for_unsent(&rig, root, usize::from(unsent)).await;
         if status == DelegationStatus::Completed {
             assert_eq!(rig.queued(root), [parent]);
             assert_eq!(inner.deliver_now(root).await, Some(Delivery::Delivered));
@@ -13410,7 +13412,8 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
         assert_eq!((end.generation, end.results.len()), (1, 1), "{event:?}");
         assert_eq!(end.status, DelegationStatus::Stopped);
         assert_eq!(rig.queued(root), [parent], "one report: {event:?}");
-        wait_for_unsent(&rig, root, usize::from(!goes_on)).await;
+        // "one" was on its way at the first stop; "two" waited or came late.
+        wait_for_unsent(&rig, root, 1 + usize::from(!goes_on)).await;
         assert!(!retry_owner(&rig, parent).await.slot_held);
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 1);
         drop(proceed);
