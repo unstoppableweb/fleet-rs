@@ -297,9 +297,11 @@ you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
 stays readable. A stop also ends every reopen that waits for the end of the last run or for
 a live session: the reopen gets `conflict`, and a pending harness switch stays. A message
-that waits behind the run, for a slot, or with a task that has not started is not sent:
-`unsent_followups` lists each `followup_id` for `delegate`, and the sender's transcript gets
-a notice.
+that waits behind the run, for a slot or for a live session, or with a task that has no
+session yet, is not sent: `unsent_followups` lists each `followup_id` for `delegate`, and the
+sender's transcript gets a notice. A message that was added to a task counts as delivered
+when the session of the task exists. If a start fails without a stop, the notice comes after
+the next start of Fleet.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
 `true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering

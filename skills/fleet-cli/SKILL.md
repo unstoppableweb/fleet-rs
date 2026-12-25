@@ -839,6 +839,8 @@ Fleet waits until the running turn ends, with no limit. Fleet retries a send wit
 `--steer` if the harness refuses it as busy. With `--steer`, the send joins the running
 turn if the harness supports it, or waits to start a new turn. Fleet checks `--if-state`
 at delivery. The send fails `conflict` if the session is still starting.
+A stop of the session ends a due send that waits for it as `failed`; a repeating send keeps
+its next date.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
 When a send that an agent made ends `failed`, Fleet posts one `scheduled_send_failed` notice with the send ID and

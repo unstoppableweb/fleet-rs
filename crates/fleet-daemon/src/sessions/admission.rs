@@ -163,6 +163,28 @@ impl LinePlace<'_> {
     }
 }
 
+impl LinePlace<'_> {
+    /// Waits while a stop runs that came before this reopen, at most until
+    /// `until`.
+    ///
+    /// # Errors
+    ///
+    /// A stop came after it.
+    pub(super) async fn wait(
+        &self,
+        until: tokio::time::Instant,
+        caller: Option<&CancellationToken>,
+    ) -> ServiceResult<()> {
+        while !self.may_open()?
+            && tokio::time::Instant::now() < until
+            && !caller.is_some_and(CancellationToken::is_cancelled)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(())
+    }
+}
+
 impl Drop for LinePlace<'_> {
     fn drop(&mut self) {
         let mut lines = self.env.reopen_lines.lock();
@@ -327,6 +349,11 @@ impl Env {
         line.next += 1;
         if stop {
             line.last_stop = line.next;
+            if !self.is_closing()
+                && let Some(scheduled) = self.scheduled()
+            {
+                scheduled.refuse_waiting(id, reopen_stopped(id));
+            }
         }
         LinePlace {
             env: self,

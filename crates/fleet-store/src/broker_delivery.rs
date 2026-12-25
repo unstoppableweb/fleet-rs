@@ -26,6 +26,7 @@ pub use ownership::dispatch::{
     TransportProcess, dispatch_receipt_matches,
 };
 pub use ownership::end::{EndDisposition, EndEvidence, EndOwner};
+pub use ownership::followup::held as held_followups;
 pub use ownership::launch::{LaunchGrant, LaunchLineage, lineage as launch_lineage};
 pub use ownership::legacy_recovery::{
     LegacyHarnessSession, LegacyReleaseEvidence, RecoveredCharge, ReleaseLegacyOwner, legacy_owner,

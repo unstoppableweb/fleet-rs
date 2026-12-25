@@ -1149,6 +1149,7 @@ impl Inner {
             child,
             Outcome::new(DelegationStatus::Stopped, Some(reason)).silent(silent),
         );
+        self.tell_held(child);
         if let Some(reply) = reply {
             let _ = reply.send(Err(ToolError::conflict(message)));
         }
@@ -1286,6 +1287,9 @@ impl Inner {
                 )
                 .await
             {
+                if cancelled.is_some() {
+                    self.tell_held(child);
+                }
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(error.clone()));
                 }
