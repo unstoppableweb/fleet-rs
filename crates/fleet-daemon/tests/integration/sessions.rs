@@ -16770,6 +16770,7 @@ mod leases {
             let ctx = RequestCtx::internal();
             let sessions = &rig.kernel.sessions;
             let (queued, release) = sessions.close_pauses().job_reply.arm(session);
+            let baseline = rig.leases();
             let argv = ["sh", "-c", "printf x >> count"].map(String::from).into();
             let request = RequestBody::BackgroundJob {
                 session,
@@ -16777,6 +16778,7 @@ mod leases {
             };
             let check = async {
                 let id = queued.await.unwrap();
+                rig.wait_leases(baseline).await;
                 if reaper != fleet_proc::ReaperKind::Auto {
                     release.send(()).unwrap();
                 }
@@ -16787,7 +16789,6 @@ mod leases {
             })
             .await
             .unwrap();
-            rig.wait_leases(1).await;
             assert_eq!(std::fs::read(rig.path.join("count")).unwrap(), b"x");
             let error = result.unwrap_err();
             assert_eq!(error.code, ErrorCode::StartedCleanupPending);
