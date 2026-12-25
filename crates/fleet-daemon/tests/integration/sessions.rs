@@ -16738,7 +16738,9 @@ mod leases {
         use fleet_protocol::response::JobStatus;
 
         enum Race {
+            Handoff(fleet_proc::ReaperKind),
             Retention,
+            Cutoff,
             Restart,
             Reaffirm,
             Fork,
@@ -16763,6 +16765,20 @@ mod leases {
         #[tokio::test]
         async fn refused_park_preserves_a_captured_fork() {
             Box::pin(exercise(Race::Fork)).await;
+        }
+
+        #[tokio::test]
+        async fn start_error_after_exit_keeps_the_job_id() {
+            use fleet_proc::ReaperKind::{Auto, FailRegistration, MissingStdout};
+            for kind in [FailRegistration, MissingStdout, Auto] {
+                let run = Box::pin(exercise(Race::Handoff(kind)));
+                tokio::time::timeout(WAIT, run).await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn job_capacity_follows_exit_observation() {
+            Box::pin(exercise(Race::Cutoff)).await;
         }
 
         #[tokio::test]
@@ -16932,6 +16948,10 @@ mod leases {
         async fn exercise(race: Race) {
             let home = TempDir::new().unwrap();
             let supervisor = Supervisor::with_config(SupervisorConfig {
+                reaper: match race {
+                    Race::Handoff(kind) => kind,
+                    _ => fleet_proc::ReaperKind::from_env(),
+                },
                 orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
                 ..SupervisorConfig::default()
             });
@@ -16972,7 +16992,7 @@ mod leases {
             });
             let cwd = rig.path.join("subdir");
             std::fs::create_dir(&cwd).unwrap();
-            let delayed = matches!(race, Race::DelayedReap | Race::Fork);
+            let delayed = matches!(race, Race::DelayedReap | Race::Fork | Race::Cutoff);
             let short = delayed || matches!(race, Race::CloseRead | Race::CloseStart);
             let input = if short { "/dev/null" } else { "gate" };
             let start = |dir: &Path| BackgroundCommand::Start {
@@ -16991,6 +17011,29 @@ mod leases {
             assert!(run(start(&cwd)).await.is_err());
             let binding =
                 credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
+            if let Race::Handoff(kind) = race {
+                let (queued, release) = kernel.sessions.close_pauses().job_reply.arm(owner);
+                let baseline = rig.leases();
+                let mut request = start(&cwd);
+                if let BackgroundCommand::Start { argv, .. } = &mut request {
+                    *argv = vec!["/bin/sh".into(), "-c".into(), "printf x >> count".into()];
+                }
+                let check = async {
+                    let id = queued.await.unwrap();
+                    rig.wait_leases(baseline).await;
+                    if kind != fleet_proc::ReaperKind::Auto {
+                        release.send(()).unwrap();
+                    }
+                    id
+                };
+                let (result, id) = tokio::join!(run(request), check);
+                let error = result.unwrap_err();
+                assert_eq!(std::fs::read(cwd.join("count")).unwrap(), b"x");
+                assert_eq!(error.code, ErrorCode::StartedCleanupPending);
+                assert!(error.message.contains(&id) && error.message.contains("Do not retry"));
+                kernel.shutdown().await;
+                return;
+            }
             if matches!(race, Race::CloseStart) {
                 let sibling = kernel
                     .worktrees
@@ -17136,6 +17179,61 @@ mod leases {
                     kernel.sessions.park(other).await.unwrap();
                     assert!(kernel.sessions.park(owner).await.is_err());
                     let sessions = &kernel.sessions;
+                    if matches!(race, Race::Cutoff) {
+                        let mut releases = vec![release];
+                        let mut ids = vec![job.id];
+                        for _ in 1..4 {
+                            releases.push(sessions.delay_next_job_reap());
+                            let id = run(start(&cwd)).await.unwrap().id;
+                            let read = || run(BackgroundCommand::Get(id.clone()));
+                            while read().await.unwrap().status == JobStatus::Running {
+                                assert!(started.elapsed() < WAIT);
+                            }
+                            assert_eq!(read().await.unwrap().status, JobStatus::ReapUnconfirmed);
+                            ids.push(id);
+                        }
+                        let log = home.path().join("timer");
+                        let _guard = tracing::subscriber::set_default(
+                            tracing_subscriber::fmt()
+                                .with_ansi(false)
+                                .with_writer(std::fs::File::create(&log).unwrap())
+                                .finish(),
+                        );
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_mins(44)).await;
+                        tokio::time::resume();
+                        assert!(sessions.park(owner).await.is_err());
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_mins(1)).await;
+                        tokio::time::resume();
+                        let read_log = || std::fs::read_to_string(&log).unwrap();
+                        tokio::time::timeout(WAIT, async {
+                            while read_log().matches("park deadline").count() < 4 {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        let message = run(start(&cwd)).await.unwrap_err().message;
+                        assert!(message.contains("confirmed exit"), "{message}");
+                        let warnings = std::fs::read_to_string(&log).unwrap();
+                        for id in &ids {
+                            assert!(message.contains(id), "{message}");
+                            assert_eq!(warnings.matches(id).count(), 1);
+                        }
+                        sessions.park(owner).await.unwrap();
+                        assert_eq!(rig.leases(), 4);
+                        for release in releases {
+                            release.send(()).unwrap();
+                        }
+                        rig.wait_leases(0).await;
+                        let warnings = std::fs::read_to_string(log).unwrap();
+                        for id in ids {
+                            assert_eq!(warnings.matches(&id).count(), 1);
+                        }
+                        kernel.shutdown().await;
+                        return;
+                    }
                     if matches!(race, Race::Fork) {
                         let (idle, proceed) = sessions.turn_idle_pause().arm(owner);
                         sessions
@@ -17208,7 +17306,9 @@ mod leases {
                         tokio::join!(kernel.sessions.park(owner), check).0.unwrap();
                         return (extra, replacement);
                     }
-                    Race::DelayedReap
+                    Race::Handoff(_)
+                    | Race::DelayedReap
+                    | Race::Cutoff
                     | Race::Fork
                     | Race::Restart
                     | Race::Retention
