@@ -1,8 +1,7 @@
 //! Attachments end to end through `Kernel::handle` with the fake harness:
 //! files are checked and copied into the session's folder, the transcript
 //! keeps their metadata, refusals leave nothing behind, uploads are staged
-//! and moved, and folders go with the session's stop (uploads) and its
-//! worktree (everything).
+//! and moved, and folders go with the worktree.
 
 #![expect(
     clippy::unwrap_used,
@@ -505,7 +504,7 @@ async fn promotion_uses_the_selected_entry() {
         if !isolated {
             std::fs::rename(path, path.with_extension("saved")).unwrap();
             std::fs::write(path, b"other").unwrap();
-        } else if path.ends_with("occupied") {
+        } else if path.to_string_lossy().ends_with("occupied") {
             std::fs::write(path, b"later").unwrap();
         }
     });
@@ -719,7 +718,8 @@ async fn uploads_are_staged_then_moved_when_sent() {
     assert!(
         staged
             .path
-            .ends_with("staged/screenshot-2026-11-04-at-10-00-00.png")
+            .to_string_lossy()
+            .ends_with("_screenshot-2026-11-04-at-10-00-00.png")
     );
     assert_eq!(r.staged(s.id), 1);
 
@@ -779,7 +779,7 @@ async fn direct_send_keeps_its_staged_upload_until_delivery() {
     let session = r.create(None).await.id;
     let upload = r.stage(session, "direct-send.txt", vec![1]).await.unwrap();
     r.kernel.attachments.set_claim_hook(|path, isolated| {
-        if !isolated && path.ends_with("staged/direct-send.txt") {
+        if !isolated && path.to_string_lossy().ends_with("direct-send.txt") {
             CLAIM.notify_one();
             let wait = RELEASE.get().unwrap().lock().unwrap();
             wait.recv_timeout(WAIT).unwrap();
@@ -927,31 +927,29 @@ async fn cleanup_keeps_the_later_entry() {
 async fn cleanup_keeps_other_names() {
     let root = TempDir::new().unwrap();
     let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
-    for route in ["stop", "expiry", "orphan"] {
+    for route in ["expiry", "orphan"] {
         let id = SessionId::new();
         let label = format!(
             "{}-abc",
             "a".repeat(fleet_core::attachment::MAX_NAME_BYTES - 5)
         );
         let file = staged_file(&store, id, &label, 1).await;
-        let numbered = staged_file(&store, id, &label, 1).await;
+        // A name from before uploads got a unique part.
+        let numbered = file.with_file_name(label.replace("abc", "-2"));
+        std::fs::write(&numbered, [1]).unwrap();
         let dir = store.session_dir(id);
         let kept = [file.with_file_name("other name"), dir.join("other name")];
         for path in &kept {
             std::fs::write(path, [2]).unwrap();
         }
+        // A stored name that cannot be opened as a file.
+        std::fs::create_dir(file.with_file_name("blocked")).unwrap();
         let sent = dir.join("note");
         std::fs::write(&sent, [3]).unwrap();
         for path in [&file, &numbered, &kept[0]] {
             mark_old(path);
         }
-        if route == "stop" {
-            store.discard_staged(id).await;
-        } else {
-            store
-                .sweep_for_test(None, move |candidate| candidate != id || route == "expiry")
-                .await;
-        }
+        store.sweep_for_test(None, move |_| route == "expiry").await;
         for path in kept {
             assert_eq!(std::fs::read(path).unwrap(), [2]);
         }
@@ -966,7 +964,7 @@ async fn cleanup_keeps_the_redirected_session() {
     let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
     let outside = TempDir::new().unwrap();
     let id = SessionId::new();
-    store.stage(id, "note".into(), vec![1]).await.unwrap();
+    let note = staged_file(&store, id, "note", 1).await;
     let session = store.session_dir(id);
     let saved = session.with_file_name("previous");
     std::fs::rename(&session, &saved).unwrap();
@@ -974,27 +972,10 @@ async fn cleanup_keeps_the_redirected_session() {
     std::fs::create_dir(&staged).unwrap();
     std::fs::write(staged.join("note"), [2]).unwrap();
     std::os::unix::fs::symlink(outside.path(), &session).unwrap();
-    store.discard_staged(id).await;
-    assert_eq!(std::fs::read(saved.join("staged/note")).unwrap(), [1]);
+    store.sweep_for_test(None, |_| false).await;
+    let note = saved.join("staged").join(note.file_name().unwrap());
+    assert_eq!(std::fs::read(note).unwrap(), [1]);
     assert_eq!(std::fs::read(staged.join("note")).unwrap(), [2]);
-}
-
-#[tokio::test]
-async fn cleanup_contract_stop() {
-    let root = TempDir::new().unwrap();
-    let store = fleet_daemon::attachments::Attachments::new(&Paths::new(root.path()));
-    let id = SessionId::new();
-    store.discard_staged(id).await;
-    assert!(!store.session_dir(id).exists());
-    let staged = store.stage(id, "note".into(), vec![1]).await.unwrap();
-    store.discard_staged(id).await;
-    assert!(!staged.path.exists());
-    let staged = store.stage(id, "note".into(), vec![2]).await.unwrap();
-    let extra = staged.path.with_file_name("other");
-    std::fs::create_dir(&extra).unwrap();
-    std::fs::write(extra.join("sample"), [3]).unwrap();
-    store.discard_staged(id).await;
-    assert_eq!(std::fs::read(extra.join("sample")).unwrap(), [3]);
 }
 
 #[tokio::test]
@@ -1008,8 +989,9 @@ async fn cleanup_contract_expiry() {
     let selected = staged_file(&store, changed, "old", 3).await;
     let replacement = store.session_dir(changed).join("other");
     std::fs::create_dir(&replacement).unwrap();
-    std::fs::write(replacement.join("old"), [4]).unwrap();
-    for path in [&old, &selected, &replacement.join("old")] {
+    let leaf = selected.file_name().unwrap();
+    std::fs::write(replacement.join(leaf), [4]).unwrap();
+    for path in [&old, &selected, &replacement.join(leaf)] {
         mark_old(path);
     }
     let staged = selected.parent().unwrap().to_owned();
@@ -1024,11 +1006,9 @@ async fn cleanup_contract_expiry() {
         .await;
     assert!(!old.exists());
     assert_eq!(std::fs::read(fresh).unwrap(), [2]);
-    assert_eq!(std::fs::read(selected).unwrap(), [4]);
-    assert_eq!(
-        std::fs::read(store.session_dir(changed).join("previous/old")).unwrap(),
-        [3]
-    );
+    assert_eq!(std::fs::read(&selected).unwrap(), [4]);
+    let previous = store.session_dir(changed).join("previous");
+    assert_eq!(std::fs::read(previous.join(leaf)).unwrap(), [3]);
 }
 
 #[tokio::test]
@@ -1082,7 +1062,27 @@ async fn check_cleanup_snapshot(replace_root: bool) {
 }
 
 #[tokio::test]
-async fn stopping_discards_unsent_uploads_but_keeps_sent_files() {
+async fn uploads_expire_without_restart() {
+    let rig = rig().await;
+    let id = rig.create(None).await.id;
+    let fresh = rig.stage(id, "fresh", vec![1]).await.unwrap();
+    tokio::time::pause();
+    for name in ["first", "second"] {
+        let old = rig.stage(id, name, vec![2]).await.unwrap();
+        let folder = std::fs::File::open(rig.dir(id)).unwrap();
+        mark_old(&old.path);
+        tokio::time::advance(Duration::from_secs(3_601)).await;
+        let deadline = Instant::now() + WAIT;
+        while old.path.exists() || folder.try_lock_shared().is_err() {
+            assert!(Instant::now() < deadline, "{name} did not expire");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(std::fs::read(&fresh.path).unwrap(), [1]);
+    }
+}
+
+#[tokio::test]
+async fn stopping_keeps_uploads_for_resume() {
     let r = rig().await;
     let s = r.create(None).await;
     let file = r.file("keep.txt", b"keep");
@@ -1104,7 +1104,7 @@ async fn stopping_discards_unsent_uploads_but_keeps_sent_files() {
     assert_eq!(r.staged(s.id), 0);
     assert_eq!(r.stored(s.id), ["keep.txt"]);
     assert_eq!(std::fs::read(untouched.path).unwrap(), PNG);
-    r.stage(s.id, "never-sent.png", PNG.to_vec()).await.unwrap();
+    let upload = r.stage(s.id, "later.png", PNG.to_vec()).await.unwrap();
     r.kernel
         .handle(
             &RequestCtx::internal(),
@@ -1115,8 +1115,13 @@ async fn stopping_discards_unsent_uploads_but_keeps_sent_files() {
         )
         .await
         .expect("stopped");
+    let ctx = RequestCtx::internal();
+    let resume = r.kernel.sessions.resume(&ctx, s.id, StopScope::Session);
+    resume.await.unwrap();
+    let files = [AttachmentRequest::new(upload.path)];
+    r.send(s.id, "", files).await.unwrap();
     assert_eq!(r.staged(s.id), 0);
-    assert_eq!(r.stored(s.id), ["keep.txt"]);
+    assert_eq!(r.stored(s.id), ["keep.txt", "later.png"]);
 }
 
 fn git(dir: &Path, args: &[&str]) {

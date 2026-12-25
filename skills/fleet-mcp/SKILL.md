@@ -579,6 +579,7 @@ Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
+  Unsent uploads stay for a day; a person can remove them at once with `fleet session discard-staged-uploads <session>`.
   If fleet cannot confirm an ACP native close, Stop fails visibly and keeps the
   session record. Follow the refusal's instructions for retrying Stop.
   An agent cannot use this tool to release a `stale_legacy_owner`; ask the person to stop the named session.

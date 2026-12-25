@@ -500,18 +500,11 @@ async fn direct_live_request_obeys_reach() {
             call(&mut higher.io, action(session)).await.unwrap(),
             ResponseBody::Ok
         );
-        match action(session) {
-            RequestBody::Interrupt { .. } => {
-                assert_eq!(fixture.probe.interrupts.load(SeqCst), interrupts + 1);
-            }
-            RequestBody::StopSession { .. } => {
-                assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
-                assert!(!staged.exists());
-            }
-            _ => {
-                assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
-                assert!(staged.exists());
-            }
+        if matches!(action(session), RequestBody::Interrupt { .. }) {
+            assert_eq!(fixture.probe.interrupts.load(SeqCst), interrupts + 1);
+        } else {
+            assert_eq!(fixture.probe.closes.load(SeqCst), closes + 1);
+            assert!(staged.exists());
         }
     }
     let sessions = &fixture.rig.kernel.sessions;
@@ -892,7 +885,6 @@ async fn direct_close_keeps_main_order() {
         fixture.rig.kernel.sessions.get(target).await.unwrap().state,
         SessionState::Stopped
     );
-    assert!(!staged.exists());
     fixture.finish().await;
 }
 
@@ -1187,7 +1179,6 @@ async fn acp_close_controls(fixture: &Fixture, owner: &Session) {
         call(&mut control.io, stop(target)).await.unwrap(),
         ResponseBody::Ok
     );
-    assert!(!staged.exists());
     assert_eq!(fixture.probe.completed_closes.load(SeqCst), completed + 1);
 }
 

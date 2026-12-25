@@ -325,10 +325,11 @@ impl Drop for ClearWorktreeDraining {
 
 /// Removes, on a task of its own, the attachment folders of sessions that are
 /// gone (their row, or their worktree's) and uploads never sent for a day.
-fn sweep_attachments(attachments: &Attachments, store: &Store) {
+fn start_sweeps(attachments: &Attachments, store: &Store, shutdown: CancellationToken) {
+    let wake = attachments.sweep_requested.clone();
     let attachments = attachments.clone();
     let store = store.clone();
-    tokio::spawn(async move {
+    let sweep = async move || {
         let snapshot = attachments.sweep_snapshot().await;
         let folders: Vec<_> = snapshot.iter().map(|(id, _)| *id).collect();
         // Which of the sessions with a folder are gone, or their worktree
@@ -362,6 +363,17 @@ fn sweep_attachments(attachments: &Attachments, store: &Store) {
             .await;
         if removed > 0 {
             tracing::info!(removed, "removed attachments of sessions that are gone");
+        }
+    };
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_hours(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = wake.notified() => sweep().await,
+                _ = tick.tick() => sweep().await,
+            }
         }
     });
 }
@@ -1688,7 +1700,7 @@ impl Kernel {
             Arc::clone(&sessions),
         ));
         let attachments = sessions.attachment_store().clone();
-        sweep_attachments(&attachments, &deps.store);
+        start_sweeps(&attachments, &deps.store, deps.shutdown.clone());
         let build_id = deps.config.build_id.clone();
         Ok(Arc::new(Self {
             deps,
@@ -2249,7 +2261,7 @@ impl Kernel {
                 }
                 self.projects.remove_as(id, force, &ctx.caller).await?;
                 self.sessions.acp_binding_released();
-                sweep_attachments(&self.attachments, &self.deps.store);
+                self.attachments.sweep_requested.notify_one();
                 Ok(S::Ok)
             }
             R::ListWorktrees {
@@ -2320,7 +2332,7 @@ impl Kernel {
             R::RemoveWorktree { id, force } => {
                 let warning = self.remove_worktree(id, force).await?;
                 // Its sessions' attachments go with it.
-                sweep_attachments(&self.attachments, &self.deps.store);
+                self.attachments.sweep_requested.notify_one();
                 Ok(warning
                     .filter(|_| ctx.meta.include_removal_warning)
                     .map_or(S::Ok, S::RemovalWarning))
@@ -2405,7 +2417,7 @@ impl Kernel {
                 .map(S::WorktreesAttached),
             R::DetachWorktree { id, force } => {
                 self.detach_worktree(id, force).await?;
-                sweep_attachments(&self.attachments, &self.deps.store);
+                self.attachments.sweep_requested.notify_one();
                 Ok(S::Ok)
             }
             R::GithubPrView {
@@ -2690,8 +2702,6 @@ impl Kernel {
                 .map(|()| S::Ok),
             R::StopSession { id, scope } => {
                 Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
-                // Uploads it never sent will not be sent now.
-                self.attachments.discard_staged(id).await;
                 Ok(S::Ok)
             }
             R::ResumeSession { id, scope } => {
