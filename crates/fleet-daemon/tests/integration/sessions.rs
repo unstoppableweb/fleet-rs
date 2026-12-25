@@ -16748,6 +16748,9 @@ mod leases {
             CloseRead,
             ReplaceRead,
             LowerStop,
+            OtherStart,
+            OtherGet,
+            OtherStop,
             CloseStart,
             ShareTree,
         }
@@ -16799,6 +16802,21 @@ mod leases {
         #[tokio::test]
         async fn lower_before_stop() {
             Box::pin(exercise(Race::LowerStop)).await;
+        }
+
+        #[tokio::test]
+        async fn check_access_before_start() {
+            Box::pin(exercise(Race::OtherStart)).await;
+        }
+
+        #[tokio::test]
+        async fn check_access_before_get() {
+            Box::pin(exercise(Race::OtherGet)).await;
+        }
+
+        #[tokio::test]
+        async fn check_access_before_stop() {
+            Box::pin(exercise(Race::OtherStop)).await;
         }
 
         #[tokio::test]
@@ -17057,7 +17075,8 @@ mod leases {
                 return;
             }
             let pauses = kernel.sessions.close_pauses();
-            let (request, pause) = if matches!(race, Race::CloseStart) {
+            let starting = matches!(race, Race::CloseStart | Race::OtherStart);
+            let (request, pause) = if starting {
                 (start(&cwd), pauses.job_start.as_ref())
             } else {
                 let delay = delayed.then(|| kernel.sessions.delay_next_job_reap());
@@ -17290,13 +17309,17 @@ mod leases {
                     return;
                 }
                 let request = match race {
-                    Race::LowerStop => BackgroundCommand::Stop(job.id),
+                    Race::LowerStop | Race::OtherStop => BackgroundCommand::Stop(job.id),
                     _ => BackgroundCommand::Get(job.id),
                 };
                 (request, &pauses.job_inspection)
             };
             let before = supervisor.spawned_total();
             let (queued, release) = pause.arm(owner);
+            let inspect = match &request {
+                BackgroundCommand::Get(id) | BackgroundCommand::Stop(id) => Some(id.clone()),
+                _ => None,
+            };
             let act = run(request);
             let gate = match race {
                 Race::CloseStart => &pauses.job_closing,
@@ -17327,6 +17350,14 @@ mod leases {
                         unreachable!()
                     }
                     Race::LowerStop => credentials.lower_floor(root, PermissionMode::Ask),
+                    Race::OtherStart | Race::OtherGet | Race::OtherStop => {
+                        use fleet_core::Change::Keep;
+                        let mode = Some(PermissionMode::Ask);
+                        let change = kernel
+                            .sessions
+                            .update_settings(other, Keep, Keep, mode, None);
+                        change.await.unwrap();
+                    }
                     Race::ReplaceRead => replacement = Some(credentials.issue(owner).1),
                     Race::ShareTree => {
                         extra = Some(credentials.bind_process(
@@ -17345,12 +17376,20 @@ mod leases {
             if matches!(race, Race::CloseRead) {
                 assert_eq!(result.as_ref().unwrap_err().message, "session closed");
             }
-            assert_eq!(result.unwrap_err().code, ErrorCode::Unavailable);
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
             assert_eq!(supervisor.spawned_total(), before);
             assert_eq!(
                 supervisor.live_count(),
-                usize::from(!matches!(race, Race::CloseStart | Race::CloseRead))
+                usize::from(!starting && !matches!(race, Race::CloseRead))
             );
+            if matches!(race, Race::OtherStart | Race::OtherGet | Race::OtherStop) {
+                if let Some(id) = inspect {
+                    let job = run(BackgroundCommand::Get(id)).await.unwrap();
+                    assert_eq!(job.status, JobStatus::Running);
+                }
+                assert!(error.message.contains("access changed"), "{error}");
+            }
             kernel.shutdown().await;
         }
 

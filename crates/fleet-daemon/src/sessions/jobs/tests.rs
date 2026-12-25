@@ -791,16 +791,16 @@ async fn unconfirmed_reap_outlives_close() {
         let rig = Rig::new();
         let mut jobs = rig.open();
         jobs.pool.simulate_reap_timeout = true;
-        rig.blocked(&mut jobs).await;
+        let key = rig.blocked(&mut jobs).await;
         if !cancel {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(1801)).await;
             tokio::time::resume();
             let done = event(&mut jobs).await;
-            assert!(matches!(
-                done,
-                Event::Finished(_, Status::ReapUnconfirmed, false)
-            ));
+            assert!(!matches!(done, Event::Finished(..)));
+            let job = jobs.legacy_snapshot(&key).unwrap();
+            assert_eq!(job.status, JobStatus::ReapUnconfirmed);
+            assert!(job.stdout.is_empty() && job.stderr.is_empty());
         }
         jobs.cancel();
         assert!(matches!(event(&mut jobs).await, Event::Closed));
