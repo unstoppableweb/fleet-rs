@@ -101,6 +101,7 @@ pub(super) struct Pool {
     supervisor: Supervisor,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
+    observers: tokio_util::task::TaskTracker,
     #[cfg(test)]
     simulate_reap_timeout: bool,
     #[cfg(feature = "test-support")]
@@ -114,6 +115,7 @@ impl Pool {
             supervisor,
             slots: Arc::new(Semaphore::new(64)),
             shutdown: shutdown.child_token(),
+            observers: tokio_util::task::TaskTracker::new(),
             #[cfg(test)]
             simulate_reap_timeout: false,
             #[cfg(feature = "test-support")]
@@ -325,6 +327,8 @@ impl Pool {
         for tx in senders {
             tx.closed().await;
         }
+        self.observers.close();
+        self.observers.wait().await;
     }
 
     fn current(&self, (session, epoch): Owner) -> ServiceResult<()> {
@@ -885,7 +889,7 @@ impl Registry {
             let (permit, sent) = if let Some(record) = record.clone() {
                 let (prepared, written) = oneshot::channel();
                 let (send, start) = oneshot::channel::<fleet_proc::Started>();
-                tokio::spawn(async move {
+                pool.observers.spawn(async move {
                     let result = record.write().await;
                     let refused = result.is_err();
                     let _ = prepared.send(result);
@@ -902,7 +906,7 @@ impl Registry {
                     record.started(start.pid);
                     let _ = ready.send(());
                     let pid = start.pid;
-                    let start_time = fleet_proc::process_start_time(pid);
+                    let start_time = start.start;
                     let identity = json!({"state": "unknown", "pid": pid, "start": start_time});
                     let pending = record.clone();
                     tokio::spawn(async move { pending.persist(identity).await });
@@ -916,7 +920,10 @@ impl Registry {
                         let fallback = outcome.await.unwrap_or("error");
                         let cause = record.cause.get().map_or(fallback, |pair| pair.0);
                         let exit = JobStatus::from(Status::Exit(exit.into()));
-                        let end = json!({"state": "finished", "cause": cause, "exit": exit});
+                        let end = json!({
+                            "state": "finished", "cause": cause, "exit": exit,
+                            "pid": pid, "start": start_time,
+                        });
                         record.persist(end).await;
                     } else {
                         tracing::warn!(job = %record.key.id, "background job exit proof unavailable");
@@ -1192,15 +1199,18 @@ impl Record {
 
     async fn persist(&self, data: serde_json::Value) {
         let command = self.apply(data);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut result = self.store.write(command.clone()).await;
         let retry = async {
-            while let Err(error) = self.store.write(command.clone()).await {
+            while let Err(error) = result {
                 tracing::warn!(%error, job = %self.key.id, "could not save background job state");
                 tokio::time::sleep(Duration::from_millis(250)).await;
+                result = self.store.write(command.clone()).await;
             }
         };
         tokio::select! {
             biased;
-            result = timeout(Duration::from_secs(5), retry) => if result.is_err() {
+            result = timeout_at(deadline, retry) => if result.is_err() {
                 tracing::warn!(job = %self.key.id, "background job write timed out");
             },
             () = self.pool.shutdown.cancelled() => (),

@@ -465,6 +465,8 @@ async fn exit_observation_outlives_the_worker() {
         make_fifo(&rig.home.path().join("gate")).await;
         let key = start_agent(&rig, &mut jobs, &["/bin/cat", "gate"]);
         assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+        let pid = rig.pool.owners.lock()[&rig.owner.0].jobs[&key].pid.unwrap();
+        let start = fleet_proc::process_start_time(pid).unwrap();
         if lost {
             jobs.active[0].worker.abort();
             assert!(matches!(event(&mut jobs).await, Event::Failed(..)));
@@ -503,6 +505,8 @@ async fn exit_observation_outlives_the_worker() {
         .await
         .unwrap();
         assert_eq!(result["cause"], if lost { "error" } else { "stopped" });
+        assert_eq!(result["pid"], pid);
+        assert_eq!(result["start"], start);
         delete().await.unwrap();
         let retry = |state: &str| {
             let data = json!({"state": state});
@@ -551,8 +555,11 @@ async fn shutdown_flushes_exit_proof_through_a_full_queue() {
     rig.pool.close();
     release.send(()).unwrap();
     drop(jobs.slots.acquire_many(4).await.unwrap());
+    let drain = rig.pool.drain();
+    tokio::pin!(drain);
+    let pending = futures::poll!(&mut drain).is_pending();
     resume.send(()).unwrap();
-    rig.pool.drain().await;
+    drain.await;
     blocked.await.unwrap();
     store.clone().close().await.unwrap();
     let reopened = Store::open(rig.home.path().join("jobs.db"), StoreConfig::default()).unwrap();
@@ -562,6 +569,7 @@ async fn shutdown_flushes_exit_proof_through_a_full_queue() {
         .unwrap();
     let data: serde_json::Value = serde_json::from_slice(&rows[0].1).unwrap();
     assert_eq!(data["state"], "finished");
+    assert!(pending);
     let delete = WriteCmd::DeleteSession(rig.owner.0);
     reopened.write(delete).await.unwrap();
 }
