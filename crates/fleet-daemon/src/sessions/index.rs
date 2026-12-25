@@ -1134,23 +1134,20 @@ impl Index {
     }
 
     /// Idle sessions inactive since before `cutoff_ms` that can be parked,
-    /// each claimed. O(live).
-    pub(super) fn idle_candidates(&self, cutoff_ms: i64) -> Vec<EvictionClaim> {
-        self.map
-            .read()
-            .values()
-            .filter_map(|s| match s {
-                Slot::Live(l) => Some(l),
-                Slot::Opening(_) => None,
-            })
-            .filter(|l| {
+    /// each checked and claimed only when the iterator reaches it: until then
+    /// the reclaimer can evict it. O(live).
+    pub(super) fn idle_candidates(&self, cutoff_ms: i64) -> impl Iterator<Item = EvictionClaim> {
+        // Weak: a slow pass must not keep the handle of a session that ended.
+        let live: Vec<_> = self.live_snapshot().iter().map(Arc::downgrade).collect();
+        live.into_iter()
+            .filter_map(|l| l.upgrade())
+            .filter(move |l| {
                 l.phase() == Phase::Idle
                     && l.last_active.load(Ordering::Relaxed) <= cutoff_ms
                     && l.parkable_now()
                     && self.blocking_job(l.id).is_none()
             })
-            .filter_map(EvictionClaim::take)
-            .collect()
+            .filter_map(|l| EvictionClaim::take(&l))
     }
 
     // ---- holds -----------------------------------------------------------
@@ -1464,17 +1461,17 @@ mod tests {
             index.pick_victim().is_none(),
             "claimed: nobody else may take it"
         );
-        assert!(index.idle_candidates(i64::MAX).is_empty());
+        assert!(index.idle_candidates(i64::MAX).next().is_none());
 
         // The attempt ends however it likes (refused, timed out, cancelled):
         // dropping the claim is all it takes.
         drop(claim);
         let again = index.pick_victim().expect("candidate again");
         drop(again);
-        let scan = index.idle_candidates(i64::MAX);
+        let scan: Vec<_> = index.idle_candidates(i64::MAX).collect();
         assert_eq!(scan.len(), 1);
         assert!(
-            index.idle_candidates(i64::MAX).is_empty(),
+            index.idle_candidates(i64::MAX).next().is_none(),
             "claimed by the scan"
         );
         assert!(index.pick_victim().is_none());
@@ -1490,10 +1487,12 @@ mod tests {
 
         live.background.store(true, Ordering::Relaxed);
         assert!(index.pick_victim().is_none());
-        assert!(index.idle_candidates(i64::MAX).is_empty());
+        assert!(index.idle_candidates(i64::MAX).next().is_none());
         live.background.store(false, Ordering::Relaxed);
 
+        let mut pass = index.idle_candidates(i64::MAX);
         live.set_phase(Phase::Busy);
+        assert!(pass.next().is_none(), "checked when the pass reaches it");
         assert!(index.pick_victim().is_none());
         live.set_phase(Phase::Idle);
 
