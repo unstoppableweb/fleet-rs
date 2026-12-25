@@ -3315,7 +3315,7 @@ mod tests {
                         let id = pending.unwrap();
                         let saved = service.session_selection(id).await.unwrap().unwrap();
                         let early = service.selection_for_open(id).await.unwrap().unwrap();
-                        assert!(early.selection.extensions.is_empty());
+                        assert_eq!(early.selection.extensions.len(), 0);
                         assert!(saved.selection.active_extension(&entry).is_none());
                         let scope = if project_scope {
                             ApprovalScope::Project(project)
@@ -3335,7 +3335,7 @@ mod tests {
                     assert_eq!(row.id, id);
                     known.push(id);
                     let current = service.session_selection(id).await.unwrap().unwrap();
-                    assert!(current.selection.extensions.is_empty());
+                    assert_eq!(current.selection.extensions.len(), 0);
                     assert!(current.generation > saved.generation);
                     interrupted = Some((id, saved));
                     approve().await.unwrap();
@@ -3343,7 +3343,7 @@ mod tests {
                     let resume = sessions.resume(&ctx, id, fleet_protocol::StopScope::Session);
                     resume.await.unwrap();
                     let resumed = service.selection_for_open(id).await.unwrap().unwrap();
-                    assert!(resumed.selection.extensions.is_empty());
+                    assert_eq!(resumed.selection.extensions.len(), 0);
                 }
             }
             let (id, record) = interrupted.unwrap();
