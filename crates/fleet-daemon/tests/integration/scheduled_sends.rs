@@ -752,7 +752,7 @@ async fn exhaustion_warning(sub: &mut Subscription, id: SessionId) {
     panic!("The event stream ended before the retry warning.");
 }
 
-async fn pending_usage_retry(kernel: &Kernel, id: SessionId) -> Option<ScheduledSend> {
+pub(super) async fn pending_usage_retry(kernel: &Kernel, id: SessionId) -> Option<ScheduledSend> {
     usage_resumes(kernel, id)
         .await
         .into_iter()

@@ -84,6 +84,7 @@ pub(super) struct Sender {
     pub(super) provenance: Provenance,
     pub(super) guard: Option<SendGuard>,
     pub(super) interactive_person: bool,
+    pub(super) local_person: bool,
     pub(super) origin: OpenOrigin,
 }
 
@@ -187,7 +188,7 @@ impl Actor {
                     None,
                     false,
                     false,
-                    sender.interactive_person,
+                    (sender.interactive_person, sender.local_person),
                     false,
                     sender.origin,
                 ),

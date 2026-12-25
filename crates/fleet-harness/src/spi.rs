@@ -1224,6 +1224,7 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
         _turn: TurnId,
         _steer: RequestId,
         _input: TurnInput,
+        _epoch: Option<AuthorityEpoch>,
     ) -> Result<(), HarnessError> {
         Err(HarnessError::Unsupported("report steer"))
     }

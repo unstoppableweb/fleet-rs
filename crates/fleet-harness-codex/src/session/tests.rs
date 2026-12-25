@@ -2582,7 +2582,7 @@ async fn close_running_turn(report: bool) {
         server.send(start).await;
         wait_for_tool_item(&mut o.events).await;
         let input = TurnInput::text("report");
-        let call = o.session.steer_report(turn, RequestId::new(), input);
+        let call = o.session.steer_report(turn, RequestId::new(), input, None);
         let (result, ()) = tokio::join!(call, async {
             let request = server.expect("turn/steer").await;
             server.reply(&request, json!({"turnId": "turn-1"})).await;
@@ -6553,7 +6553,7 @@ async fn broker_steer_echo_uses_the_written_id_on_the_addressed_thread() {
     assert!(
         opened
             .session
-            .steer_report(TurnId::new(), steer, TurnInput::text("report"))
+            .steer_report(TurnId::new(), steer, TurnInput::text("report"), None)
             .await
             .is_err()
     );
@@ -6561,7 +6561,7 @@ async fn broker_steer_echo_uses_the_written_id_on_the_addressed_thread() {
     let session = Arc::clone(&opened.session);
     let call = tokio::spawn(async move {
         session
-            .steer_report(turn, steer, TurnInput::text("report"))
+            .steer_report(turn, steer, TurnInput::text("report"), None)
             .await
     });
     let request = server.expect("turn/steer").await;

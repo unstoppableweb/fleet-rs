@@ -4353,9 +4353,10 @@ impl HarnessSession for GatedHarness {
         turn: TurnId,
         steer: fleet_core::RequestId,
         input: TurnInput,
+        epoch: Option<fleet_harness::AuthorityEpoch>,
     ) -> Result<(), HarnessError> {
         let Some(gate) = &self.report_steer else {
-            return self.handle.steer_report(turn, steer, input).await;
+            return self.handle.steer_report(turn, steer, input, epoch).await;
         };
         let (reply, verdict) = tokio::sync::oneshot::channel();
         gate.send(ReportSteerAttempt { turn, steer, reply })
@@ -12012,7 +12013,7 @@ async fn cutover_stale_person_reservation_cannot_park_an_idle_waiter() {
         let ctx = RequestCtx::internal();
         let options = fleet_protocol::request::SendOptions::default();
         let send = sessions.send_person_continuation(
-            (&ctx, ctx.caller.open_origin()),
+            (&ctx, ctx.caller.open_origin(), false),
             receiver,
             TurnId::new(),
             TurnInput::text("obsolete input"),

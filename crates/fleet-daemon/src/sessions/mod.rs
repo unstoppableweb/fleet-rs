@@ -1007,11 +1007,27 @@ impl SessionManager {
                     dispatch_fence,
                     explicit,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
+                    local_person: ctx.is_direct_person(),
                     ..ops::TurnPlan::default()
                 },
             )
             .await
             .map(|(turn, _, life)| (turn, life))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn checked_test_send(&self, id: SessionId) -> ServiceResult<TurnId> {
+        let ctx = RequestCtx::internal();
+        let check = crate::reach::CommitCheck {
+            gate: Arc::new(|submit| {
+                submit();
+                true
+            }),
+            direct_slack: false,
+        };
+        let guard: crate::reach::SendGuard = Arc::new(|| Box::pin(async { Ok(()) }));
+        let input = TurnInput::text("pending");
+        self.send_checked(&ctx, id, input, guard, check).await
     }
 
     pub(crate) async fn send_checked(
@@ -1185,6 +1201,7 @@ impl SessionManager {
                     send,
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
+                    local_person: ctx.is_direct_person(),
                     ..ops::TurnPlan::default()
                 },
             )
@@ -1194,7 +1211,7 @@ impl SessionManager {
 
     pub(crate) async fn send_person_continuation(
         &self,
-        (ctx, origin): (&RequestCtx, OpenOrigin),
+        (ctx, origin, local_person): (&RequestCtx, OpenOrigin, bool),
         id: SessionId,
         turn: TurnId,
         input: TurnInput,
@@ -1212,7 +1229,8 @@ impl SessionManager {
                     turn: Some(turn),
                     dispatch_fence: Some(dispatch_fence),
                     explicit: true,
-                    interactive_person: true,
+                    interactive_person: origin == OpenOrigin::Person,
+                    local_person,
                     ..ops::TurnPlan::default()
                 },
             )
@@ -1297,6 +1315,7 @@ impl SessionManager {
                     explicit: false,
                     restarted_idle: false,
                     interactive_person: false,
+                    local_person: false,
                     hand_off: false,
                     handoff_deferred: false,
                     hold_policy: HoldPolicy::Never,
@@ -1616,7 +1635,7 @@ impl SessionManager {
 
     /// Injects a person's input into the running turn.
     pub async fn steer(&self, id: SessionId, input: TurnInput) -> ServiceResult<()> {
-        self.steer_with_guard(id, input, Provenance::Human, None, None, false)
+        self.steer_with_guard(id, input, Provenance::Human, None, None, (false, false))
             .await
     }
 
@@ -1631,7 +1650,7 @@ impl SessionManager {
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<()> {
-        self.steer_with_guard(id, input, provenance, None, guard, false)
+        self.steer_with_guard(id, input, provenance, None, guard, (false, false))
             .await
     }
 
@@ -1643,8 +1662,9 @@ impl SessionManager {
         input: TurnInput,
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
+        local_person: bool,
     ) -> ServiceResult<()> {
-        self.steer_with_guard(id, input, provenance, None, guard, true)
+        self.steer_with_guard(id, input, provenance, None, guard, (true, local_person))
             .await
     }
 
@@ -1658,7 +1678,7 @@ impl SessionManager {
         provenance: Provenance,
         turn: Option<TurnId>,
     ) -> ServiceResult<()> {
-        self.steer_with_guard(id, input, provenance, turn, None, false)
+        self.steer_with_guard(id, input, provenance, turn, None, (false, false))
             .await
     }
 
@@ -1721,7 +1741,7 @@ impl SessionManager {
         provenance: Provenance,
         turn: Option<TurnId>,
         guard: Option<crate::reach::SendGuard>,
-        explicit: bool,
+        (explicit, local_person): (bool, bool),
     ) -> ServiceResult<()> {
         if self.env.index.live(id).is_some_and(|l| l.row.lock().hidden) {
             return Err(tabs::hidden_conflict(id).not_sent());
@@ -1731,6 +1751,7 @@ impl SessionManager {
                 Command::Steer(Box::new(SteerCmd {
                     input,
                     explicit,
+                    local_person,
                     provenance,
                     turn,
                     guard,
@@ -1779,7 +1800,7 @@ impl SessionManager {
         decision: Decision,
     ) -> ServiceResult<()> {
         self.env
-            .respond(id, request, decision, (true, OpenOrigin::Internal))
+            .respond(id, request, decision, (true, OpenOrigin::Internal, false))
             .await
     }
 
@@ -1798,7 +1819,7 @@ impl SessionManager {
             OpenOrigin::Agent
         };
         self.env
-            .respond(id, request, decision, (by_person, origin))
+            .respond(id, request, decision, (by_person, origin, false))
             .await
     }
 
@@ -1807,16 +1828,14 @@ impl SessionManager {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        caller: &Caller,
+        ctx: &RequestCtx,
     ) -> ServiceResult<()> {
-        self.env
-            .respond(
-                id,
-                request,
-                decision,
-                (caller.is_person(), caller.open_origin()),
-            )
-            .await
+        let answer = (
+            ctx.caller.is_person(),
+            ctx.caller.open_origin(),
+            ctx.is_direct_person(),
+        );
+        self.env.respond(id, request, decision, answer).await
     }
 
     pub(crate) async fn dismiss_plan(

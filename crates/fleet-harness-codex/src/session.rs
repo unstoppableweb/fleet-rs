@@ -897,8 +897,9 @@ impl HarnessSession for CodexSession {
         turn: TurnId,
         steer: RequestId,
         input: TurnInput,
+        epoch: Option<AuthorityEpoch>,
     ) -> Result<(), HarnessError> {
-        self.steer_impl(input, None, Some((turn, steer))).await
+        self.steer_impl(input, epoch, Some((turn, steer))).await
     }
 
     async fn interrupt(&self) -> Result<(), HarnessError> {
