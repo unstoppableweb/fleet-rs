@@ -95,7 +95,9 @@ pub fn claim_sigchld() -> std::io::Result<()> {
     sys::claim_sigchld()
 }
 
-/// Creates an unnamed daemon-wide Windows Job Object configured with
+#[cfg(windows)]
+type WinJob = std::io::Result<std::sync::Arc<std::os::windows::io::OwnedHandle>>;
+/// Creates the per-daemon named Windows Job Object configured with
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` for passing to
 /// [`Supervisor::with_outer_job`].
 ///
@@ -103,8 +105,18 @@ pub fn claim_sigchld() -> std::io::Result<()> {
 ///
 /// Returns an I/O error if the Job Object cannot be created or configured.
 #[cfg(windows)]
-pub fn create_agents_job() -> std::io::Result<std::sync::Arc<std::os::windows::io::OwnedHandle>> {
-    win_job::JobHandle::create().map(|job| std::sync::Arc::new(job.into_owned_handle()))
+pub fn create_agents_job() -> WinJob {
+    win_job::JobHandle::create_agents_job().map(|j| std::sync::Arc::new(j.into_owned_handle()))
+}
+/// Creates a named owner-only Windows Job Object (`KILL_ON_JOB_CLOSE`), failing if `name` exists.
+#[cfg(windows)]
+pub fn create_named_agents_job(name: &str) -> WinJob {
+    win_job::JobHandle::create_named(name).map(|j| std::sync::Arc::new(j.into_owned_handle()))
+}
+/// Creates an anonymous Windows Job Object (`KILL_ON_JOB_CLOSE`).
+#[cfg(windows)]
+pub fn create_anonymous_job() -> WinJob {
+    win_job::JobHandle::create().map(|j| std::sync::Arc::new(j.into_owned_handle()))
 }
 
 pub use error::{HolderProcess, ProcError, Result};
@@ -123,7 +135,7 @@ pub use identity::{
 pub use orphan::{
     Incomplete, OrphanRecord, OrphanRegistry, RegistrationToken, RunningProcess, SweepReport,
 };
-pub use reaper::ReaperKind;
+pub use reaper::{ReaperKind, Started};
 pub use spec::{
     EnvPolicy, HARNESS_FALLBACK_DIRS, Priority, SAFE_ENV_ALLOWLIST, SpawnSpec, StdioMode,
     harness_path,
@@ -132,7 +144,10 @@ pub use supervisor::{
     ChildInfo, DEFAULT_STDERR_TAIL_BYTES, ShutdownAllReport, Supervisor, SupervisorConfig,
 };
 #[cfg(windows)]
-pub use win_job::{WinEnvKey, windows_env_key_cmp, windows_env_key_eq, windows_env_key_fold};
+pub use win_job::{
+    AgentsJobCheck, WinEnvKey, agents_job_exists, check_process_in_any_agents_job,
+    windows_env_key_cmp, windows_env_key_eq, windows_env_key_fold,
+};
 
 #[cfg(all(test, unix))]
 mod tests;

@@ -216,6 +216,11 @@ struct Inner {
     inherited: Mutex<Inherited>,
     dirty: AtomicBool,
     flusher_running: AtomicBool,
+    closed: AtomicBool,
+    changed: tokio::sync::Notify,
+    flushes: AtomicU64,
+    /// The last finished flush: the flushes asked for when it began, its result.
+    last_flush: Arc<tokio::sync::Mutex<(u64, bool)>>,
     write_lock: Mutex<()>,
 }
 
@@ -293,13 +298,26 @@ impl OrphanRegistry {
                 inherited: Mutex::new(inherited),
                 dirty: AtomicBool::new(false),
                 flusher_running: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                changed: tokio::sync::Notify::new(),
+                flushes: AtomicU64::new(0),
+                last_flush: Arc::default(),
                 write_lock: Mutex::new(()),
             }),
         })
     }
 
     /// Open `<run_dir>/children.json`.
+    /// Only for its next owner: it removes temporary files of earlier runs.
     pub fn in_run_dir(run_dir: impl AsRef<Path>) -> Result<Self> {
+        // Before the read: a late rename of an earlier run is in it, or fails.
+        for old in std::fs::read_dir(&run_dir).into_iter().flatten().flatten() {
+            let name = old.file_name();
+            let pid = name.to_str().and_then(|n| n.strip_prefix("children.tmp."));
+            if name == "children.json.tmp" || pid.is_some_and(|pid| pid.parse::<u32>().is_ok()) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
         Self::open(run_dir.as_ref().join("children.json"))
     }
 
@@ -411,6 +429,7 @@ impl OrphanRegistry {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            inner.changed.notify_one();
             return; // a flusher is already scheduled; it will see `dirty`.
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -425,18 +444,36 @@ impl OrphanRegistry {
     }
 
     /// Write a snapshot now (blocking). Used by tests, `sweep` and shutdown.
-    pub fn flush_now(&self) {
+    /// Returns whether it was written; a failed write is repeated later.
+    pub fn flush_now(&self) -> bool {
         self.inner.dirty.store(false, Ordering::Release);
-        self.inner.write_snapshot();
+        let written = self.inner.write_snapshot();
+        if !written {
+            self.mark_dirty();
+        }
+        written
     }
 
-    /// Write a snapshot now without blocking the async runtime.
-    pub async fn flush(&self) {
-        let inner = Arc::clone(&self.inner);
-        inner.dirty.store(false, Ordering::Release);
-        if let Err(error) = tokio::task::spawn_blocking(move || inner.write_snapshot()).await {
-            tracing::warn!(%error, "orphan registry flush task failed");
+    /// [`Self::flush_now`] on one blocking thread. Callers share a write that began after them.
+    pub async fn flush(&self) -> bool {
+        let asked = self.inner.flushes.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut last = Arc::clone(&self.inner.last_flush).lock_owned().await;
+        if last.0 >= asked {
+            return last.1;
         }
+        let registry = self.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let began = registry.inner.flushes.load(Ordering::Acquire);
+            *last = (began, registry.flush_now());
+            last.1
+        });
+        written.await.unwrap_or(false)
+    }
+
+    /// No write replaces the file any more: the next daemon may own it. The
+    /// instance lock does this before it is given up.
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
     }
 
     /// Looks again, read only, at what the earlier run left (the records
@@ -722,12 +759,17 @@ fn liveness(os: &impl Reads, pid: u32) -> Option<bool> {
 }
 
 async fn flush_loop(inner: Arc<Inner>) {
+    let mut pause = Duration::ZERO;
     loop {
         tokio::time::sleep(inner.coalesce).await;
         if inner.dirty.swap(false, Ordering::AcqRel) {
             let job = Arc::clone(&inner);
-            if let Err(error) = tokio::task::spawn_blocking(move || job.write_snapshot()).await {
-                tracing::warn!(%error, "orphan registry write task failed");
+            let written = tokio::task::spawn_blocking(move || job.write_snapshot()).await;
+            if !written.unwrap_or(false) {
+                inner.dirty.store(true, Ordering::Release);
+                pause = (pause * 2).clamp(DEFAULT_COALESCE, Duration::from_secs(30));
+                let _ = tokio::time::timeout(pause, inner.changed.notified()).await;
+                continue;
             }
         }
         // Go idle, then re-check to close the race with a concurrent `record`.
@@ -745,11 +787,13 @@ async fn flush_loop(inner: Arc<Inner>) {
 
 impl Inner {
     /// Atomically replace the file with `inherited ∪ live` and pending proofs.
-    fn write_snapshot(&self) {
+    /// Returns false when that failed and must be repeated.
+    fn write_snapshot(&self) -> bool {
         // A damaged file is the only evidence of what an earlier run left:
         // never write over it.
-        if self.problem.is_some() {
-            return;
+        let done = || self.closed.load(Ordering::Acquire);
+        if self.problem.is_some() || done() {
+            return true;
         }
         let _guard = self.write_lock.lock();
         let (mut all, gone) = {
@@ -764,13 +808,18 @@ impl Inner {
         })
         .map_err(std::io::Error::other)
         .and_then(|bytes| {
-            let tmp = self.path.with_extension("json.tmp");
+            let own = format!("tmp.{}", std::process::id());
+            let tmp = self.path.with_extension(own);
             std::fs::write(&tmp, bytes)?;
+            if done() {
+                return std::fs::remove_file(&tmp);
+            }
             std::fs::rename(&tmp, &self.path)
         });
-        if let Err(error) = result {
+        if let Err(error) = &result {
             tracing::warn!(path = %self.path.display(), %error, "orphan registry write failed");
         }
+        result.is_ok()
     }
 }
 
@@ -1095,6 +1144,46 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none(), "sleeper must survive");
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_write_is_repeated_and_a_closed_registry_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("children.json");
+        let reg = OrphanRegistry::open_with(&path, Duration::from_millis(1)).unwrap();
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        // A flush shares a write that began after it was asked for.
+        *reg.inner.last_flush.lock().await = (1, true);
+        assert!(reg.flush().await && !path.exists());
+        std::fs::create_dir(&tmp).unwrap();
+        reg.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::remove_dir(&tmp).unwrap();
+        // No further change: the registry repeats the write by itself.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(path.exists());
+        // After a minute of failures, a new child does not wait for the pause.
+        std::fs::create_dir(&tmp).unwrap();
+        reg.record(OrphanRecord::for_pid(100_000, 0, "x"));
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        std::fs::remove_dir(&tmp).unwrap();
+        reg.record(OrphanRecord::for_pid(100_001, 0, "x"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let last = std::fs::read(&path).unwrap();
+        reg.close();
+        reg.remove(std::process::id());
+        reg.flush().await;
+        assert_eq!(std::fs::read(&path).unwrap(), last);
+        // Only a start removes such files, before it reads the list (a link to one here).
+        std::fs::remove_file(&path).unwrap();
+        for name in ["children.tmp.1", "children.json.tmp", "children.tmp.backup"] {
+            std::fs::write(dir.path().join(name), &last).unwrap();
+        }
+        std::os::unix::fs::symlink("children.tmp.1", &path).unwrap();
+        assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 3);
+        let started = OrphanRegistry::in_run_dir(dir.path()).unwrap();
+        assert_eq!(started.inherited().len(), 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[tokio::test]

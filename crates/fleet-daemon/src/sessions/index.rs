@@ -180,9 +180,11 @@ impl ProcessBindings {
         })
     }
 
-    fn revoke(&self) {
+    /// Takes back every binding: `again` before the open's next attempt, else for good.
+    pub(super) fn revoke(&self, again: bool) {
         let mut state = self.state.lock();
-        state.active = false;
+        state.active &= again;
+        state.unresolved &= !again;
         let mut sweep = false;
         for (_, mut guard) in state.identities.drain() {
             sweep |= guard.unregister().is_some();
@@ -203,7 +205,7 @@ pub(super) struct ProcessBindingsAdmission(Arc<ProcessBindings>);
 
 impl Drop for ProcessBindingsAdmission {
     fn drop(&mut self) {
-        self.0.revoke();
+        self.0.revoke(false);
     }
 }
 
@@ -321,6 +323,7 @@ pub(super) struct Live {
     /// autonomy until the turn ends ([`Live::autonomy`]). Only the actor
     /// writes it.
     pub(super) turn_mode: Mutex<Option<fleet_core::model::PermissionMode>>,
+    pub(super) replay_turn: Mutex<Option<fleet_core::TurnId>>,
     /// The endpoint profile's model renaming (requested model -> upstream
     /// id) as of the open; `None` when the session has no endpoint or the
     /// profile renames nothing. A model switched in place goes through it
@@ -541,6 +544,7 @@ impl Live {
             plugins,
             settings: Mutex::new(settings),
             turn_mode: Mutex::new(None),
+            replay_turn: Mutex::new(None),
             endpoint_models,
             route_digest: None,
             commands: Mutex::new(None),
@@ -609,7 +613,12 @@ impl Live {
     }
 
     pub(super) fn set_phase(&self, phase: Phase) {
+        let _claim = (phase == Phase::Closing).then(|| self.job_claim());
         self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    pub(super) fn job_claim(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.process_bindings.credentials.job_claim()
     }
 
     pub(super) fn set_mailbox_close(&self, cause: MailboxClose) {
@@ -729,6 +738,7 @@ struct HoldInfo {
 /// The index plus the registry of holds.
 #[derive(Default)]
 pub(super) struct Index {
+    jobs: Option<super::jobs::Pool>,
     map: RwLock<HashMap<SessionId, Slot>>,
     /// Claim count and most recent live generation per session, even after the slot is released.
     claims: Mutex<HashMap<SessionId, (u64, Option<Generation>)>>,
@@ -744,6 +754,31 @@ pub(super) struct Index {
 }
 
 impl Index {
+    pub(super) fn with_jobs(jobs: super::jobs::Pool) -> Self {
+        Self {
+            jobs: Some(jobs),
+            ..Self::default()
+        }
+    }
+
+    fn blocking_job(&self, id: SessionId) -> Option<String> {
+        self.jobs.as_ref()?.blocking_job(id)
+    }
+
+    pub(super) fn begin_close(&self, live: &Live, check_jobs: bool) -> ServiceResult<()> {
+        let _claim = live.job_claim();
+        if check_jobs && let Some(id) = self.blocking_job(live.id) {
+            return Err(ServiceError::conflict(format!(
+                "Job {id} prevents park. Wait for the job to exit, then retry. \
+                 At the time limit, Fleet tries to stop the job. To stop the whole session \
+                 and request that its jobs stop, use fleet session stop {}.",
+                live.id
+            )));
+        }
+        live.phase.store(Phase::Closing as u8, Ordering::Release);
+        Ok(())
+    }
+
     #[cfg(feature = "test-support")]
     pub(super) fn arm_close_choice_check(&self, id: SessionId) -> oneshot::Receiver<bool> {
         let (send, receive) = oneshot::channel();
@@ -967,6 +1002,7 @@ impl Index {
                         l.phase() == Phase::Idle
                             && !l.evicting.load(Ordering::Relaxed)
                             && l.parkable_now()
+                            && self.blocking_job(l.id).is_none()
                     })
                     .min_by_key(|l| l.last_active.load(Ordering::Relaxed))
                     .map(Arc::clone)
@@ -1002,6 +1038,7 @@ impl Index {
                             && !l.evicting.load(Ordering::Relaxed)
                             && l.delegates.load(Ordering::Relaxed) > 0
                             && l.parkable_unpinned()
+                            && self.blocking_job(l.id).is_none()
                     })
                     .min_by_key(|l| {
                         (
@@ -1055,6 +1092,7 @@ impl Index {
                     if l.delegates.load(Ordering::Relaxed) == 0
                         && l.resumable.load(Ordering::Relaxed)
                         && !l.background.load(Ordering::Relaxed)
+                        && self.blocking_job(l.id).is_none()
                         && !l.handle.parkable()
                         && now_ms.saturating_sub(l.last_active.load(Ordering::Relaxed))
                             < settling_ms =>
@@ -1109,6 +1147,7 @@ impl Index {
                 l.phase() == Phase::Idle
                     && l.last_active.load(Ordering::Relaxed) <= cutoff_ms
                     && l.parkable_now()
+                    && self.blocking_job(l.id).is_none()
             })
             .filter_map(EvictionClaim::take)
             .collect()
@@ -1237,7 +1276,7 @@ mod tests {
 
         // Revoking sweeps with the binding state lock released.
         DURING_LIVENESS.sync_scope(make_probe(), || {
-            bindings.revoke();
+            bindings.revoke(false);
         });
         assert_eq!(receive.try_recv().unwrap(), (false, 0));
     }
@@ -1372,6 +1411,24 @@ mod tests {
         live.set_phase(Phase::Idle);
         assert!(index.promote(id, Arc::clone(&live)));
         live
+    }
+
+    #[test]
+    fn park_takes_the_job_claim_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::default();
+        let live = idle_live(&index, dir.path());
+        let (send, done) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            index.begin_close(&live, true).unwrap();
+            send.send(live.phase()).unwrap();
+        });
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Phase::Closing
+        );
+        worker.join().unwrap();
     }
 
     #[test]

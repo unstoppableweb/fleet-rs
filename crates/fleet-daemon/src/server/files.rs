@@ -93,11 +93,11 @@ pub(super) async fn acquire_lock(dir: &Path, socket: &Path) -> Result<File, Serv
 pub(super) const LOCK_RETRY_BUDGET: Duration = Duration::from_millis(250);
 
 #[cfg(windows)]
-fn already_running_socket(dir_h: &File, lock_path: &Path) -> PathBuf {
+fn already_running_socket(dir_h: &File, _lock_path: &Path) -> PathBuf {
     super::win_pipe::read_pipe_name_in_dir(dir_h)
         .ok()
         .flatten()
-        .unwrap_or_else(|| lock_path.to_owned())
+        .unwrap_or_else(|| PathBuf::from("run/fleetd.lock"))
 }
 
 #[cfg(windows)]
@@ -194,8 +194,11 @@ impl RangeUnlockGuard<'_> {
 #[cfg(windows)]
 impl Drop for RangeUnlockGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
-            let _ = fleet_core::win_ipc_acl::unlock_range(self.file, self.offset, self.len);
+        if self.active
+            && let Err(error) =
+                fleet_core::win_ipc_acl::unlock_range(self.file, self.offset, self.len)
+        {
+            tracing::warn!(%error, "could not release lock range guard");
         }
     }
 }
@@ -211,16 +214,17 @@ fn wait_lock_backoff(wait: Duration) {
 
 #[cfg(windows)]
 fn lock_range_exclusive_with(
-    path: &Path,
+    _path: &Path,
     deadline: std::time::Instant,
     mut now: impl FnMut() -> std::time::Instant,
     mut try_lock: impl FnMut() -> io::Result<bool>,
     mut wait: impl FnMut(Duration),
 ) -> Result<(), ServerError> {
+    let label = Path::new("run/fleetd.lock");
     let busy = || {
         ServerError::io(
             "lock record busy",
-            path,
+            label,
             io::Error::new(io::ErrorKind::WouldBlock, "lock record busy"),
         )
     };
@@ -243,7 +247,7 @@ fn lock_range_exclusive_with(
                     delay_ms = (delay_ms * 2).min(10);
                 }
             }
-            Err(e) => return Err(ServerError::io("lock run dir", path, e)),
+            Err(e) => return Err(ServerError::io("lock run dir", label, e)),
         }
     }
 }
@@ -343,6 +347,7 @@ where
     ) {
         let _ = file.set_len(0);
         let _ = io::Write::flush(&mut &*file);
+        let _ = file.sync_data();
         return Err(err);
     }
     Ok(())
@@ -595,13 +600,18 @@ mod tests {
     async fn instance_lock_and_write_atomic_contract() {
         let dir = crate::test_tempdir::tempdir().expect("tempdir");
         let paths = Paths::new(dir.path());
-        let first = InstanceLock::acquire(&paths).await.expect("first lock");
+        let mut first = InstanceLock::acquire(&paths).await.expect("first lock");
+        let children = fleet_proc::OrphanRegistry::in_run_dir(&paths.run_dir).expect("list");
+        first.children = Some(children.clone());
         let marker = paths.run_dir.join("starting.json");
         assert!(marker.is_file());
         let second = InstanceLock::acquire(&paths).await.expect_err("second");
         assert!(matches!(second, ServerError::AlreadyRunning { .. }));
         drop(first);
         assert!(!marker.exists());
+        // The child list belongs to the next daemon now.
+        children.flush().await;
+        assert!(!children.path().exists());
         drop(InstanceLock::acquire(&paths).await.expect("reacquire"));
         let path = &paths.discovery;
         for b in [&b"first"[..], &b"second"[..]] {

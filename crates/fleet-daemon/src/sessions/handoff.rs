@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use compact_str::CompactString;
 use fleet_core::background::BackgroundTask;
+use fleet_core::capabilities::HarnessSelection::DisableNativeSubagents;
 use fleet_core::event::{Notice, Severity};
 use fleet_core::handoff::{HandoffFailure, PendingHandoff};
 use fleet_core::model::{HarnessKind, PermissionMode, Session, SessionState};
@@ -651,7 +652,9 @@ impl Env {
         }
         let mut target = row.clone();
         target.harness = harness;
-        target.select = None;
+        target.select = target.select.filter(|choice| {
+            matches!(**choice, DisableNativeSubagents(disabled) if disabled || caps.native_subagents)
+        });
         target.model.clone_from(&pending.model);
         target
             .reasoning_effort

@@ -110,8 +110,9 @@ const COMPACTION_TAIL_BYTES: usize = 1024 * 1024;
 /// after it failed.
 const ARCHIVE_RETRY_PAUSE: Duration = Duration::from_secs(5);
 
-/// Longest a teardown waits for the thread's open lock before it quarantines
-/// (see [`Lease::quarantine`]); after it, it retires. Small, so the three
+/// Longest a teardown waits for the thread's open lock and the log write (see
+/// [`Lease::quarantine`]). After it, a missing lock retires the server, and a
+/// late write goes on. Small, so the three
 /// teardown steps, this wait and the stop ladder stay below the 16 s grace.
 const QUARANTINE_LOCK_WAIT: Duration = Duration::from_millis(500);
 
@@ -609,7 +610,7 @@ impl HarnessSession for CodexSession {
     }
 
     fn start_was_refused(&self, turn: TurnId) -> bool {
-        self.shared.lock().history_refused_turn == Some(turn)
+        matches!(&self.shared.lock().history_refused_turn, Some((id, _)) if *id == turn)
     }
 
     fn history_turn_started(&self, turn: TurnId) -> bool {
@@ -1927,8 +1928,9 @@ impl Actor {
                         retryable: may_have_started,
                     }
                 };
+                let refusal = (!may_have_started).then_some(err);
                 self.core
-                    .turn_start_failed(fleet, outcome, may_have_started, &mut self.out);
+                    .turn_start_failed(fleet, outcome, refusal, &mut self.out);
                 if !may_have_started {
                     self.core.forget_provisional_end(fleet);
                 }
@@ -1949,7 +1951,7 @@ impl Actor {
                         message: "Codex turn/start timed out".into(),
                         retryable: true,
                     },
-                    true,
+                    None,
                     &mut self.out,
                 );
                 self.retain_turn_start_reply(fleet, submitted, late_deadline);
@@ -2309,13 +2311,14 @@ impl Actor {
                 fleet,
                 result: Err(err),
             } => {
+                let refused = !turn_may_have_started(&err);
                 self.core.turn_start_failed(
                     fleet,
                     TurnOutcome::Interrupted,
-                    turn_may_have_started(&err),
+                    refused.then_some(err),
                     &mut self.out,
                 );
-                if !turn_may_have_started(&err) {
+                if refused {
                     self.core.forget_provisional_end(fleet);
                 }
             }
@@ -2774,13 +2777,10 @@ impl Actor {
         let reason = err.to_string();
         let lock_wait =
             QUARANTINE_LOCK_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+        // It ends at `lock_wait`: a limit here would stop the server for time alone.
         let quarantine = self
-            .rpc_draining(
-                tokio::time::timeout_at(deadline, lease.quarantine(&thread, &reason, lock_wait)),
-                |_| None,
-            )
-            .await
-            .unwrap_or_else(|_| Err("the exit deadline expired".into()));
+            .rpc_draining(lease.quarantine(&thread, &reason, lock_wait), |_| None)
+            .await;
         let quarantine = match quarantine {
             Ok(quarantine) => quarantine,
             // When in doubt, retire: a quarantine that is not safe or not

@@ -20,6 +20,7 @@ use crate::diffstat::{
 };
 use crate::error::GitError;
 use crate::parse::{TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, status_paths};
+use crate::reuse::{Reset, is_inside_kept_root};
 use crate::runner::{GitCall, GitRunner, Priority};
 use crate::untracked::{MAX_UNTRACKED_LISTING_BYTES, count_untracked, fingerprint};
 
@@ -46,15 +47,102 @@ pub async fn status(
     worktree: &Path,
     priority: Priority,
 ) -> Result<WorktreeStatus, GitError> {
-    status_snapshot(runner, worktree, priority, false)
+    status_snapshot(runner, worktree, priority, &[])
         .await
         .map(|(status, _)| status)
 }
 
-pub async fn status_for_removal(git: &GitRunner, path: &Path) -> Result<WorktreeStatus, GitError> {
-    status_snapshot(git, path, Priority::Interactive, true)
-        .await
-        .map(|(status, _)| status)
+/// Status arguments of a check before a deletion.
+const REMOVAL: &[&str] = &["--ignore-submodules=none"];
+
+/// The status that decides whether a checkout may be removed or reused.
+/// Refuses a clean one whose detached `HEAD` has commits that no ref has.
+pub async fn status_for_removal(
+    git: &GitRunner,
+    path: &Path,
+) -> Result<(WorktreeStatus, Vec<PathBuf>), GitError> {
+    let (status, raw) = status_snapshot(git, path, Priority::Interactive, REMOVAL).await?;
+    let mut paths = status_paths(&raw)?.paths;
+    paths.truncate(5);
+    if status.branch.is_none() && !status.is_dirty() {
+        refuse_unnamed_commits(git, path).await?;
+    }
+    Ok((status, paths))
+}
+
+/// Refuses a reset that would delete more than `reset` allows.
+pub async fn check_reset(
+    git: &GitRunner,
+    path: &Path,
+    keep: &[CompactString],
+    reset: Reset,
+) -> Result<(), GitError> {
+    let args: &[&str] = match reset {
+        Reset::Force => return Ok(()),
+        Reset::Recycled => REMOVAL,
+        Reset::Again => &["--ignore-submodules=none", "--ignored=matching"],
+    };
+    let (status, raw) = status_snapshot(git, path, Priority::Interactive, args).await?;
+    let names = raw.split(|byte| *byte == 0).filter_map(|record| {
+        let fields = match record.first()? {
+            b'#' => return None,
+            b'1' => 9,
+            b'u' => 11,
+            b'?' | b'!' => 2,
+            _ => 1,
+        };
+        record.splitn(fields, |byte| *byte == b' ').last()
+    });
+    let lost: Vec<_> = names
+        .filter(|name| reset != Reset::Again || !is_inside_kept_root(name, keep))
+        .map(String::from_utf8_lossy)
+        .collect();
+    if !lost.is_empty() {
+        let names = &lost[..lost.len().min(5)];
+        let more = match lost.len() - names.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        return Err(GitError::RemovalRefused(format!(
+            "a reset would delete files in it: {names:?}{more}"
+        )));
+    }
+    if status.branch.is_none() {
+        refuse_unnamed_commits(git, path).await?;
+    }
+    Ok(())
+}
+
+/// Refuses when `HEAD` reaches a commit that no branch, tag, stash or known
+/// remote branch reaches. The refs are listed one kind at a time because
+/// `--all` includes the `HEAD` of every worktree, and those keep nothing.
+async fn refuse_unnamed_commits(git: &GitRunner, path: &Path) -> Result<(), GitError> {
+    let args = [
+        "rev-list",
+        "--abbrev-commit",
+        "HEAD",
+        "--not",
+        "--branches",
+        "--tags",
+        "--remotes",
+        "--glob=refs/stash*",
+        "--",
+    ];
+    // Git before 2.34 skips a broken ref without this.
+    let call = worktree_call(path, Priority::Interactive, args).env("GIT_REF_PARANOIA", "1");
+    let found = git.run(call).await.map_err(|e| {
+        GitError::RemovalRefused(format!("could not check for commits on no branch: {e}"))
+    })?;
+    let found = found.stdout_lossy();
+    // `HEAD` itself comes first: every other commit here is its ancestor.
+    let Some(newest) = found.lines().next() else {
+        return Ok(());
+    };
+    Err(GitError::RemovalRefused(format!(
+        "its detached HEAD has commits on no branch, tag, stash or known remote branch \
+         (number: {}, newest: {newest}). To keep them, run `git branch <name> {newest}` there",
+        found.lines().count()
+    )))
 }
 
 /// Whether a removal of this checkout would drop local submodule data. Uses
@@ -109,7 +197,7 @@ async fn scan_with_diff(
     priority: Priority,
     inputs: DiffInputs,
 ) -> Result<(WorktreeStatus, DiffCache, DiffScan), GitError> {
-    let (mut status, porcelain) = status_snapshot(runner, worktree, priority, false).await?;
+    let (mut status, porcelain) = status_snapshot(runner, worktree, priority, &[]).await?;
     let head = status.head.clone().unwrap_or_default();
     let (committed, committed_cache) = match committed_delta(
         runner,
@@ -295,7 +383,7 @@ async fn status_snapshot(
     runner: &GitRunner,
     worktree: &Path,
     priority: Priority,
-    removal: bool,
+    extra: &[&str],
 ) -> Result<(WorktreeStatus, Vec<u8>), GitError> {
     let started = Timestamp::now();
     let args = [
@@ -307,11 +395,15 @@ async fn status_snapshot(
         "--no-renames",
     ];
     let mut call = worktree_call(worktree, priority, args);
-    if removal {
-        call = call.arg("--ignore-submodules=none");
+    for arg in extra {
+        call = call.arg(arg);
     }
     let out = runner.run(call).await?;
     let mut st = parse_status_v2(&out.stdout)?;
+    let complete = out.stdout.starts_with(b"# branch.oid ") && out.stdout.ends_with(&[0]);
+    if !extra.is_empty() && !complete {
+        return Err(GitError::InvalidInput("incomplete git status".into()));
+    }
     st.observed_at = Some(started);
     if st.branch.is_none() {
         // Detached: say which branch a rebase in progress returns to. A few
