@@ -87,6 +87,7 @@ pub(super) enum Lookup<'a> {
 pub(super) enum Event {
     Started(Key),
     Finished(Key, Status, bool),
+    Unconfirmed,
     Failed(Key, ServiceError),
     Expired,
     Closed,
@@ -182,7 +183,11 @@ enum JobAccess {
 }
 
 impl JobAccess {
-    fn checked<T>(&self, action: impl FnOnce() -> ServiceResult<T>) -> ServiceResult<T> {
+    fn checked<T>(
+        &self,
+        refusal: fn() -> ServiceError,
+        action: impl FnOnce() -> ServiceResult<T>,
+    ) -> ServiceResult<T> {
         let action = || {
             if let Self::Session { live, .. } | Self::LocalStart(live) = self
                 && !matches!(live.phase(), Phase::Idle | Phase::Busy)
@@ -207,7 +212,7 @@ impl JobAccess {
                 ..
             } => credentials
                 .with_job_authority(*session, *generation, *root, *tree_only, *epoch, action)
-                .ok_or_else(stopped)?,
+                .ok_or_else(refusal)?,
         }
     }
 }
@@ -615,7 +620,11 @@ impl Drop for Registry {
 }
 
 fn stopped() -> ServiceError {
-    ServiceError::unavailable("background job stopped")
+    ServiceError::unavailable("Background job request unavailable.")
+}
+
+fn access_changed() -> ServiceError {
+    ServiceError::unavailable("Job access changed or is unknown. Check access before you retry.")
 }
 
 fn failed() -> ServiceError {
@@ -633,9 +642,9 @@ fn full() -> ServiceError {
 
 impl Registry {
     fn capacity_error(&self, access: &JobAccess) -> ServiceResult<BackgroundJob> {
-        access.checked(|| {
+        access.checked(full, || {
             let owners = self.pool.owners.lock();
-            let seat = owners.get(&self.owner.0).ok_or_else(stopped)?;
+            let seat = owners.get(&self.owner.0).ok_or_else(full)?;
             if seat.stop.is_cancelled() || seat.jobs.len() != OPEN_LIMIT {
                 return Err(full());
             }
@@ -644,7 +653,6 @@ impl Registry {
                 "Jobs {ids} occupy all four slots. Each slot returns on confirmed exit. Park does not release it. Without proof, it stays occupied until fleetd exits."
             )))
         })
-        .map_err(|error| if error == stopped() { full() } else { error })
     }
 
     fn setup_error(&self, key: &Key, fallback: ServiceError, failed: bool) -> ServiceError {
@@ -702,7 +710,7 @@ impl Registry {
                         replies.clear();
                         rx = next;
                     }
-                    Event::Expired | Event::Finished(_, _, true) => (),
+                    Event::Expired | Event::Unconfirmed | Event::Finished(_, _, true) => (),
                     Event::Started(key) => {
                         if let Some(reply) = replies.remove(&key.id) {
                             let _ = reply.send(Ok(snapshot(key.id, Lookup::Running)));
@@ -744,7 +752,7 @@ impl Registry {
                         #[cfg(feature = "test-support")]
                         sessions.env.close_pauses.job_inspection.pause(session).await;
                         let key = Key { owner: self.owner, id };
-                        let result = access.checked(|| match kind {
+                        let result = access.checked(access_changed, || match kind {
                             Inspection::Legacy => self.legacy_snapshot(&key),
                             Inspection::Get => self.agent_snapshot(&key, false),
                             Inspection::Stop => self.agent_snapshot(&key, true),
@@ -945,7 +953,7 @@ impl Registry {
                     .private_stderr()
                     .args(argv)
                     .cwd(cwd);
-                let mut refused = false;
+                let mut refusal = None;
                 let mut deadline = None;
                 supervisor
                     .spawn_guarded_with_env_removals(&spec, removals.as_deref(), sent, |start| {
@@ -954,7 +962,7 @@ impl Registry {
                             tokio::runtime::Handle::current().block_on(pause.pause(*session));
                         }
                         access
-                            .checked(|| {
+                            .checked(access_changed, || {
                                 if cancel.is_cancelled() || closing.is_cancelled() {
                                     return Err(stopped());
                                 }
@@ -964,13 +972,13 @@ impl Registry {
                                 start();
                                 Ok(())
                             })
-                            .map_err(|_| {
-                                refused = true;
+                            .map_err(|error| {
+                                refusal = Some(error);
                                 std::io::ErrorKind::PermissionDenied.into()
                             })
                     })
                     .map(|child| (child, permit, deadline, notify))
-                    .map_err(|_| if refused { stopped() } else { failed() })
+                    .map_err(|_| refusal.unwrap_or_else(failed))
             })
             .await
             .unwrap_or_else(|_| Err(failed()));
@@ -1126,7 +1134,11 @@ impl Registry {
                         self.results.pop_front();
                     }
                     self.expire();
-                    Event::Finished(key, status, agent)
+                    if status == Status::ReapUnconfirmed {
+                        Event::Unconfirmed
+                    } else {
+                        Event::Finished(key, status, agent)
+                    }
                 }
             };
         }

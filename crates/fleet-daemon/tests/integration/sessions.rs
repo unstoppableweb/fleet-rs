@@ -17075,8 +17075,8 @@ mod leases {
                 return;
             }
             let pauses = kernel.sessions.close_pauses();
-            let starting = matches!(race, Race::CloseStart | Race::OtherStart);
-            let (request, pause) = if starting {
+            let mut inspect = None;
+            let (request, pause) = if matches!(race, Race::CloseStart | Race::OtherStart) {
                 (start(&cwd), pauses.job_start.as_ref())
             } else {
                 let delay = delayed.then(|| kernel.sessions.delay_next_job_reap());
@@ -17308,6 +17308,7 @@ mod leases {
                     kernel.shutdown().await;
                     return;
                 }
+                inspect = Some(BackgroundCommand::Get(job.id.clone()));
                 let request = match race {
                     Race::LowerStop | Race::OtherStop => BackgroundCommand::Stop(job.id),
                     _ => BackgroundCommand::Get(job.id),
@@ -17316,10 +17317,6 @@ mod leases {
             };
             let before = supervisor.spawned_total();
             let (queued, release) = pause.arm(owner);
-            let inspect = match &request {
-                BackgroundCommand::Get(id) | BackgroundCommand::Stop(id) => Some(id.clone()),
-                _ => None,
-            };
             let act = run(request);
             let gate = match race {
                 Race::CloseStart => &pauses.job_closing,
@@ -17353,9 +17350,8 @@ mod leases {
                     Race::OtherStart | Race::OtherGet | Race::OtherStop => {
                         use fleet_core::Change::Keep;
                         let mode = Some(PermissionMode::Ask);
-                        let change = kernel
-                            .sessions
-                            .update_settings(other, Keep, Keep, mode, None);
+                        let sessions = &kernel.sessions;
+                        let change = sessions.update_settings(other, Keep, Keep, mode, None);
                         change.await.unwrap();
                     }
                     Race::ReplaceRead => replacement = Some(credentials.issue(owner).1),
@@ -17381,12 +17377,11 @@ mod leases {
             assert_eq!(supervisor.spawned_total(), before);
             assert_eq!(
                 supervisor.live_count(),
-                usize::from(!starting && !matches!(race, Race::CloseRead))
+                usize::from(inspect.is_some() && !matches!(race, Race::CloseRead))
             );
             if matches!(race, Race::OtherStart | Race::OtherGet | Race::OtherStop) {
-                if let Some(id) = inspect {
-                    let job = run(BackgroundCommand::Get(id)).await.unwrap();
-                    assert_eq!(job.status, JobStatus::Running);
+                if let Some(get) = inspect {
+                    assert_eq!(run(get).await.unwrap().status, JobStatus::Running);
                 }
                 assert!(error.message.contains("access changed"), "{error}");
             }

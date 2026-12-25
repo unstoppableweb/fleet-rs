@@ -475,10 +475,7 @@ async fn exit_observation_outlives_the_worker() {
             assert_eq!(code, "started_cleanup_pending");
         } else {
             jobs.agent_snapshot(&key, true).unwrap();
-            assert!(matches!(
-                event(&mut jobs).await,
-                Event::Finished(_, Status::ReapUnconfirmed, true)
-            ));
+            assert!(matches!(event(&mut jobs).await, Event::Unconfirmed));
         }
         assert_eq!(rig.pool.slots.available_permits(), 63);
         assert_eq!(jobs.slots.available_permits(), 3);
@@ -797,7 +794,7 @@ async fn unconfirmed_reap_outlives_close() {
             tokio::time::advance(Duration::from_secs(1801)).await;
             tokio::time::resume();
             let done = event(&mut jobs).await;
-            assert!(!matches!(done, Event::Finished(..)));
+            assert!(matches!(done, Event::Unconfirmed));
             let job = jobs.legacy_snapshot(&key).unwrap();
             assert_eq!(job.status, JobStatus::ReapUnconfirmed);
             assert!(job.stdout.is_empty() && job.stderr.is_empty());
@@ -830,10 +827,7 @@ async fn unconfirmed_reaps_hold_open_capacity_until_reaped() {
     tokio::time::resume();
     for _ in 0..4 {
         let done = event(&mut jobs).await;
-        assert!(matches!(
-            done,
-            Event::Finished(_, Status::ReapUnconfirmed, false)
-        ));
+        assert!(matches!(done, Event::Unconfirmed));
     }
     assert_eq!(rig.pool.supervisor.live_count(), 4);
     assert_eq!(rig.pool.slots.available_permits(), 60);

@@ -106,7 +106,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   A shell profile, hook or earlier export in the same call does not supply
   variables to `fleet bg`. Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
   Keep the returned ID. Idle parking does not stop the job. `fleet watch`
-  reports completion and Fleet tries to wake the session with a system turn.
+  reports confirmed completion and Fleet tries to wake the session with a system turn.
+  If Fleet cannot confirm exit, it sends neither the event nor the turn.
   If busy, check `fleet bg <ses> --get <id>` (`--json` for status). Only a
   finished job returns output. If Fleet cannot confirm exit, it reports
   `end not known` (`reap_unconfirmed` in JSON) without output. Exit 0 means

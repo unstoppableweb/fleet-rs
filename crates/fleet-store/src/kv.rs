@@ -52,7 +52,7 @@ pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
             .and_then(|id| uuid::Uuid::parse_str(id).ok());
         let advice = match saved.filter(|id| !id.is_nil()).zip(boot) {
             Some((then, now)) if then != now => continue,
-            Some(_) => "After a restart of the computer you can delete this session.",
+            Some(_) => "After a restart of the computer, this job no longer blocks deletion.",
             None => "Fleet cannot confirm a restart because a boot ID is missing.",
         };
         let since = fleet_core::Timestamp(data["since"].as_i64().unwrap_or_default()).utc();
