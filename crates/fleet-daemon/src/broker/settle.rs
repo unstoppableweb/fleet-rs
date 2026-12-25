@@ -49,6 +49,8 @@ const MAX_REASON_CHARS: usize = 300;
 pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
 /// The same for one that waited, with no turn of its own to continue.
 pub(super) const DAEMON_RESTARTED_WAITING: &str = "daemon_restarted_waiting";
+/// Why a delegate that a restart cut in its restart continuation is settled.
+pub(super) const DAEMON_RESTARTED_AGAIN: &str = "daemon_restarted_again";
 /// Rows read per store query while recovering; recovery pages through all.
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
@@ -1444,7 +1446,9 @@ impl Inner {
                         Outcome::new(
                             DelegationStatus::Stopped,
                             Some(
-                                if shutting_down {
+                                if shutting_down && ev.continued {
+                                    DAEMON_RESTARTED_AGAIN
+                                } else if shutting_down {
                                     DAEMON_RESTARTED
                                 } else {
                                     "interrupted"
@@ -3076,7 +3080,7 @@ impl Inner {
             let now = tokio::time::Instant::now().into_std();
             for mut entry in page.iter().filter_map(durable_entry) {
                 Self::mark_released(&mut st, parent, &mut entry);
-                entry.hold = if wakes && super::notice::waited(&entry) {
+                entry.hold = if wakes && super::notice::left_by_restart(&entry) {
                     st.hold_startup_wake(parent);
                     Hold::UntilOpen
                 } else {
