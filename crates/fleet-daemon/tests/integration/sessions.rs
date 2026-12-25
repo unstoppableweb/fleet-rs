@@ -15786,7 +15786,8 @@ mod leases {
                 .then_some(())
         })
         .await;
-        let read = kernel.deps.store.read(move |db| fleet_store::kv::get(db, &key));
+        let store = &kernel.deps.store;
+        let read = store.read(move |db| fleet_store::kv::get(db, &key));
         assert_eq!(read.await.unwrap(), Some(vec![1]));
         kernel.shutdown().await;
     }
@@ -15807,7 +15808,7 @@ mod leases {
         rig.kernel.sessions.park(slack).await.unwrap();
         let key = "remote.slack/fixture".to_owned();
         write_fixture_kv(&rig.kernel, key.clone(), b"[".to_vec()).await;
-        rig.kernel = reopen_slack(&rig.kernel, slack_drivers()).await;
+        rig.kernel = reopen_slack(&rig.kernel, slack_read_drivers()).await;
         let kernel = &rig.kernel;
         let local = local_fork_source(&rig).await;
         assert!(!has_external_root_mark(kernel, local).await);
