@@ -1352,7 +1352,7 @@ impl Inner {
         st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
         if ev.state == SessionState::Stopped && !shutting_down {
             self.drop_waiting_messages(&mut st, ev.session);
-            tokio::spawn(self.report_held(ev.session));
+            self.tell_held(ev.session);
         }
         if delivery {
             st.senders.remove(&ev.session);
@@ -2528,7 +2528,7 @@ impl Inner {
     /// A stop ended a reopen of the stopped `session`. A run whose only work was
     /// a message in the queue ends with it: the session itself does not end again.
     pub(super) fn reopen_stopped(self: &Arc<Self>, session: SessionId) {
-        tokio::spawn(self.report_held(session));
+        self.tell_held(session);
         let mut st = self.state.lock();
         let queued = self.drop_waiting_messages(&mut st, session)
             && (st.runs.get(&session)).is_some_and(|run| run.rec.phase == DelegationPhase::Queued);

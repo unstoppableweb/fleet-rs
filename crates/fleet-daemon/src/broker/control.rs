@@ -606,22 +606,30 @@ impl Inner {
 
     /// The same for the messages that came until now and are on their way to
     /// the harness: neither the run nor the queue has them.
-    pub(super) fn report_held(
-        &self,
-        child: SessionId,
-    ) -> impl Future<Output = Vec<Uuid>> + Send + use<> {
-        let (store, until) = (self.deps.store.clone(), Uuid::now_v7());
-        async move {
-            let held = store.read(move |conn| held_followups(conn, child, until));
-            let held = held.await.unwrap_or_else(|error| {
-                tracing::warn!(%child, %error, "Could not read the unsent follow-ups.");
-                Vec::new()
-            });
-            if !held.is_empty() {
-                fail_held(store, held.clone()).await;
-            }
-            held
+    pub(super) fn tell_held(self: &Arc<Self>, child: SessionId) {
+        tokio::spawn(Arc::clone(self).report_held(child, Uuid::now_v7()));
+    }
+
+    async fn report_held(self: Arc<Self>, child: SessionId, until: Uuid) {
+        // At a shutdown the next start tells the senders.
+        if self.closing() {
+            return;
         }
+        let store = self.deps.store.clone();
+        let held = store.read(move |conn| held_followups(conn, child, until));
+        let held = held.await.unwrap_or_else(|error| {
+            tracing::warn!(%child, %error, "Could not read the unsent follow-ups.");
+            Vec::new()
+        });
+        if held.is_empty() {
+            return;
+        }
+        // Before the write: a stop that reads the store after it finds none.
+        let answer = (self.state.lock().stop_answers.get(&child)).and_then(Weak::upgrade);
+        if let Some(answer) = answer {
+            answer.lock().extend(&held);
+        }
+        fail_held(store, held).await;
     }
 
     async fn discard_held_followup(
@@ -938,6 +946,7 @@ impl Inner {
         // up, with this scope (`run_spawn`). Its session is not stopped from
         // here: it may still be opening, which a plain stop refuses.
         let unsent;
+        let asked = Uuid::now_v7();
         let (was_queued, starting) = {
             let st = &mut *self.state.lock();
             st.stop_answers
@@ -978,8 +987,8 @@ impl Inner {
             (taken, starting)
         };
         let unsent = async || {
-            let mut ids = self.report_held(child).await;
-            ids.extend(unsent.lock().iter());
+            Arc::clone(self).report_held(child, asked).await;
+            let mut ids = unsent.lock().clone();
             ids.sort_unstable();
             ids.dedup();
             Some(ids).filter(|ids| !ids.is_empty())

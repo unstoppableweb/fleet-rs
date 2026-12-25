@@ -12601,6 +12601,99 @@ async fn stop_with_a_launched_message(stop: QueuedStop) {
     .unwrap();
 }
 
+/// The reopen that carries the message waits for a live session.
+#[tokio::test]
+async fn cutover_stop_names_a_message_that_waits_for_a_live_session() {
+    use QueuedStop::{Parent, Person};
+
+    for stop in [Parent, Person] {
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let rig = Rig::with(Limits {
+                max_live_sessions: 3,
+                idle_park_after: Duration::from_hours(1),
+                ..quiet()
+            })
+            .await;
+            let root = rig.root().await;
+            enable_cutover(&rig).await;
+            let child = rig.idle_waiting_delegate(root).await;
+            let sessions = &rig.kernel.sessions;
+            sessions.park(child).await.unwrap();
+            wait_for("the parked delegate to give its place back", || async {
+                (sessions.counters().live == 2).then_some(())
+            })
+            .await;
+            let blocker = rig.root_with(LONG).await;
+            rig.send(blocker, "keep busy").await;
+            let message = json!({"delegate": child, "message": "too late"});
+            let sent = rig.tool(root, "fleet_delegate_message", message).await;
+            wait_for("the reopen to wait for a live session", || async {
+                let ticket = rig.inner().state.lock().runs[&child].live_ticket;
+                ticket.map(|_| ())
+            })
+            .await;
+            if stop == Person {
+                sessions.stop(child).await.unwrap();
+            } else {
+                let args = json!({"delegate": child});
+                let stopped = rig.tool(root, "fleet_delegate_stop", args).await;
+                let unsent = &stopped["unsent_followups"];
+                assert_eq!(unsent, &json!([sent["followup_id"]]));
+            }
+            wait_for_unsent(&rig, root, 1).await;
+            sessions.stop(blocker).await.unwrap();
+            let texts = rig.user_texts(child).await.concat();
+            assert!(!texts.contains("too late"), "{stop:?}");
+            wait_for_unsent(&rig, root, 1).await;
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+}
+
+/// The message was added to a task that has a slot and no session yet.
+#[tokio::test]
+async fn cutover_tree_stop_tells_of_a_message_in_a_launch_without_a_session() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        rig.long_delegate(root).await;
+        let blocker = rig.long_delegate(root).await;
+        let inner = rig.inner();
+        let (granted, release) = inner.gates.launch_granted.arm(root);
+        let args = json!({"prompt": "never", "agent": LONG});
+        let queued = rig.tool(root, "fleet_delegate", args).await;
+        let child: SessionId = queued["delegate"].as_str().unwrap().parse().unwrap();
+        let message = json!({"delegate": child, "message": "too late"});
+        rig.tool(root, "fleet_delegate_message", message).await;
+        rig.finish(root, blocker).await;
+        assert_eq!(granted.await.unwrap(), child);
+        let ctx = RequestCtx::internal();
+        let scope = StopScope::Tree;
+        let stop = RequestBody::StopSession { id: root, scope };
+        let go = async {
+            wait_for("the stop to cancel the launch", || async {
+                let state = inner.state.lock();
+                let launch = &state.trees[&root].spawning[&child];
+                launch.cancel.is_cancelled().then_some(())
+            })
+            .await;
+            release.send(()).unwrap();
+        };
+        tokio::join!(rig.kernel.handle(&ctx, stop), go).0.unwrap();
+        wait_for_unsent(&rig, root, 1).await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
 async fn stop_with_a_queued_message(stop: QueuedStop) {
     tokio::time::timeout(WAIT, async {
         let rig = Rig::with(Limits {

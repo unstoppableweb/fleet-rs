@@ -10155,8 +10155,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   each message that waits behind the run or in the queue of the tree, or that is on
   its way to the harness (the store has it as `held`), so nothing starts a run with
   it later, and writes a notice to the sender's transcript. A tree stop does the
-  same. It ends a scheduled send that was due and waits for the session, as failed;
-  a repeating one keeps its next date. A pending handoff stays.
+  same. A message that was added to a task counts as taken when the session row of
+  the task exists. If a start fails without a stop, or fleetd shuts down, the next
+  start of fleetd writes the notice. A stop also ends a scheduled send that was due
+  and that Fleet already holds back for the session, as failed; a repeating one keeps
+  its next date. A pending handoff stays.
   The same `scope` applies to interrupt. Completion
   notices travel one level up (each parent hears only from its direct
   children), so fan-in is bounded per node; identity, depth and root come

@@ -371,7 +371,13 @@ async fn a_stop_fails_the_sends_that_wait_for_the_session() {
         })
         .await;
     }
+    let (taken, finish) = kernel.scheduled.delivery_gate().arm();
     sessions.stop(target).await.unwrap();
+    taken.await.unwrap();
+    // The stop has it: a cancel now would be written over.
+    let cancelled = kernel.scheduled.cancel(repeating.id).await;
+    assert_eq!(cancelled.unwrap_err().code, ErrorCode::Conflict);
+    finish.send(()).unwrap();
     let failed = final_record(&kernel, waits.id).await;
     assert_eq!(failed.state, ScheduledState::Failed);
     assert!(failed.error.unwrap().message.contains("is being stopped"));
