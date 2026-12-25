@@ -12234,12 +12234,16 @@ impl Actor {
             cmd = WriteCmd::Batch(vec![cmd, WriteCmd::SettleCleanHistory(self.id, turn)]);
         }
         let mut selection_guard = None;
-        if idle && std::mem::take(&mut self.pending_copies) {
+        let mut copies_read = false;
+        if idle && self.pending_copies {
             let service = &self.env.deps.plugins;
             selection_guard = Some(service.selection_lock().lock_owned().await);
-            if self.env.store().flush().await.is_ok()
-                && let Ok(Some(mut record)) = service.session_selection(self.id).await
-            {
+            let selection = match self.env.store().flush().await {
+                Ok(()) => service.session_selection(self.id).await.ok(),
+                Err(_) => None,
+            };
+            copies_read = selection.is_some();
+            if let Some(mut record) = selection.flatten() {
                 let desired = &self.live.plugins.desired;
                 desired.fetch_max(record.generation, Ordering::AcqRel);
                 for copy in &mut record.selection.extensions {
@@ -12291,6 +12295,16 @@ impl Actor {
         };
         drop(selection_guard);
         let acknowledged = result.is_ok();
+        if idle && self.pending_copies {
+            self.pending_copies = !(copies_read && acknowledged);
+            if self.pending_copies {
+                tracing::warn!(
+                    session = %self.id,
+                    copies_read,
+                    "session approval copies stay pending until the next Idle"
+                );
+            }
+        }
         if let Err(e) = result {
             if settle.is_some() {
                 self.history_settlement_failed = true;

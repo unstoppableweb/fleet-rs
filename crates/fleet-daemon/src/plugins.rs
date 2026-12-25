@@ -1532,6 +1532,12 @@ impl PluginService {
                     .await?;
             }
         }
+        let mut approved = HashSet::new();
+        if let SelectionChange::Patch(patch) = &change {
+            let enabled = patch.extensions.iter();
+            let enabled = enabled.filter(|change| matches!(change, ExtensionChange::Enable(_)));
+            approved.extend(enabled.map(|change| CompactString::from(change.id())));
+        }
         let mut next = change.apply(current);
         if next.enabled == current.enabled
             && next.disabled_skills == current.disabled_skills
@@ -1550,7 +1556,13 @@ impl PluginService {
                 && next.enabled.contains(&approval.id)
                 && !approval.stale
                 && approval.matches(&self.get(&approval.id).await?);
-            stamp(approval, old, activated);
+            // The person's own approval is not a copy, also when the values are equal.
+            let replaces_copy = approved.contains(&approval.id)
+                && old.is_some_and(|old| old.stamp.pending_from.is_some());
+            stamp(approval, old, activated || replaces_copy);
+            if replaces_copy {
+                approval.stamp.pending_from = None;
+            }
         }
         Ok(next)
     }
@@ -3368,6 +3380,106 @@ mod tests {
                     assert_eq!(resumed.selection.extensions.len(), 0);
                 }
             }
+            // The person's own approval replaces a copy while the session opens.
+            let mut own = Vec::new();
+            for mode in ["tools_only", "declared"] {
+                approve().await.unwrap();
+                let (starting, resume) = sessions.starting_gate().arm_any();
+                let create = async { sessions.create(&ctx, req.clone()).await.unwrap().id };
+                let replace = async {
+                    starting.await.unwrap();
+                    let rows = service.approvals(&ctx, None).await.unwrap().rows;
+                    let mut ids = rows.iter().filter_map(|row| match row.key.scope {
+                        ApprovalScope::Session(id) => Some(id),
+                        ApprovalScope::Project(_) => None,
+                    });
+                    let id = ids.find(|id| *id != parent && !own.contains(id)).unwrap();
+                    let change = async |patch| {
+                        let patch = SelectionChange::Patch(from_value(patch).unwrap());
+                        let target = Target::for_kind(HarnessKind::Fake);
+                        let change = service.change_session_selection(id, target, patch);
+                        change.await.unwrap().0
+                    };
+                    let review = |op, mode| {
+                        json!({"extensions":[{"op":op, "id":"checklist", "mode":mode,
+                            "digest":entry.root, "grants":["tools"]}]})
+                    };
+                    for patch in [
+                        json!({"disable":["checklist"]}),
+                        json!({"enable":["checklist"]}),
+                        review("set_mode", "tools_only"),
+                    ] {
+                        let copy = change(patch).await.selection.extensions.remove(0);
+                        assert_eq!(copy.stamp.pending_from, Some(project));
+                    }
+                    let record = change(review("enable", mode)).await;
+                    assert_eq!(record.selection.extensions[0].stamp.pending_from, None);
+                    let withdraw = json!({"extensions":[{"op":"disable", "id":"checklist"}]});
+                    let withdraw = SelectionChange::Patch(from_value(withdraw).unwrap());
+                    let withdraw = service.change_project_selection(project, withdraw);
+                    withdraw.await.unwrap();
+                    let saved = service.session_selection(id).await.unwrap().unwrap();
+                    assert_eq!(saved, record);
+                    resume.send(()).unwrap();
+                    record
+                };
+                let both = async { tokio::join!(Box::pin(create), Box::pin(replace)) };
+                let (id, record) = Box::pin(tokio::time::timeout(wait, both)).await.unwrap();
+                let scope = SelectionScope::Session(id);
+                let restore = WriteCmd::PutPluginSelection { scope, record };
+                service.db.write(restore).await.unwrap();
+                own.push(id);
+            }
+
+            // A store failure at the first Idle leaves the copy for the next Idle.
+            let raw = rusqlite::Connection::open(Paths::new(tmp.path().join("home")).db).unwrap();
+            for (fail, heal) in [
+                (
+                    "CREATE TABLE saved AS SELECT * FROM plugin_selections;
+                     UPDATE plugin_selections SET data='{' WHERE scope='session';",
+                    "UPDATE plugin_selections SET data=(SELECT data FROM saved WHERE
+                        saved.scope=plugin_selections.scope
+                        AND saved.scope_id=plugin_selections.scope_id);
+                     DROP TABLE saved;",
+                ),
+                (
+                    "CREATE TRIGGER refuse_settle BEFORE UPDATE ON plugin_selections
+                     WHEN instr(OLD.data,'pending_from') AND NOT instr(NEW.data,'pending_from')
+                     BEGIN SELECT RAISE(ABORT,'refused'); END;",
+                    "DROP TRIGGER refuse_settle;",
+                ),
+            ] {
+                approve().await.unwrap();
+                let gate = sessions.starting_gate();
+                let (starting, resume) = gate.arm_any();
+                let create = async { sessions.create(&ctx, req.clone()).await.unwrap().id };
+                let refuse = async {
+                    starting.await.unwrap();
+                    let (ready, publish) = gate.arm_any();
+                    resume.send(()).unwrap();
+                    ready.await.unwrap();
+                    raw.execute_batch(fail).unwrap();
+                    publish.send(()).unwrap();
+                };
+                let both = async { tokio::join!(Box::pin(create), Box::pin(refuse)) };
+                let (id, ()) = Box::pin(tokio::time::timeout(wait, both)).await.unwrap();
+                service.db.flush().await.unwrap();
+                raw.execute_batch(heal).unwrap();
+                let saved = service.session_selection(id).await.unwrap().unwrap();
+                let copy = &saved.selection.extensions[0];
+                assert_eq!(copy.stamp.pending_from, Some(project));
+                let (settled, release) = sessions.turn_idle_pause().arm(id);
+                let input = fleet_core::event::TurnInput::text("retry");
+                sessions.send_turn(&ctx, id, input).await.unwrap();
+                tokio::time::timeout(wait, settled).await.unwrap().unwrap();
+                release.send(()).unwrap();
+                let saved = service.session_selection(id).await.unwrap().unwrap();
+                let copy = saved.selection.active_extension(&entry).unwrap();
+                assert_eq!(copy.stamp.inherited_from, Some(project));
+                own.push(id);
+            }
+            drop(raw);
+
             let (id, record) = interrupted.unwrap();
             let scope = SelectionScope::Session(id);
             let restore = WriteCmd::PutPluginSelection { scope, record };
@@ -3378,6 +3490,10 @@ mod tests {
             for id in known {
                 let saved = service.session_selection(id).await.unwrap().unwrap();
                 assert_eq!(saved.selection.extensions.is_empty(), id != parent);
+            }
+            for id in own {
+                let saved = service.session_selection(id).await.unwrap().unwrap();
+                assert!(saved.selection.active_extension(&entry).is_some());
             }
             restarted.shutdown().await;
         }
