@@ -2278,8 +2278,7 @@ impl Inner {
     ) -> Option<Delegation> {
         let run = st.runs.get(&child).filter(|run| !run.settlement_pending)?;
         let outcome = if !run.unresolved_delivery.is_empty()
-            && (outcome.status == DelegationStatus::Completed
-                || outcome.reason.as_deref() == Some("resume_failed"))
+            && outcome.reason.as_deref() == Some("resume_failed")
         {
             let mut failed = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
             failed.excerpt = steer::unresolved_detail(run.unresolved_delivery.iter().copied());
@@ -2314,6 +2313,11 @@ impl Inner {
             status: outcome.status,
             item: outcome.item,
             excerpt: outcome.excerpt,
+            unconfirmed_children: if outcome.status == DelegationStatus::Completed {
+                run.unread_unconfirmed()
+            } else {
+                Vec::new()
+            },
             reason: outcome.reason,
             finished_at: now,
         });
@@ -2405,6 +2409,10 @@ impl Inner {
                     status,
                     title: record.description.clone(),
                     reason: record.reason.clone().map(|reason| (reason, false)),
+                    unconfirmed_children: record
+                        .latest_result()
+                        .map(|result| result.unconfirmed_children.clone())
+                        .unwrap_or_default(),
                     retried: false,
                     timing: ReportTiming::Queued(self.deps.clock.now()),
                     busy_steer_at,
@@ -2428,6 +2436,7 @@ impl Inner {
                 run.dropped_reports.clear();
                 run.failed_reports.clear();
                 run.unresolved_delivery.clear();
+                run.read_reports.clear();
                 run.settling = false;
                 run.settlement_pending = false;
                 run.settlement_retry = None;
@@ -2566,6 +2575,7 @@ impl Inner {
             for mut rec in page {
                 let reason = CompactString::from(DAEMON_RESTARTED);
                 rec.push_result(DelegationResult {
+                    unconfirmed_children: Vec::new(),
                     generation: rec.generation,
                     status: DelegationStatus::Stopped,
                     item: None,
@@ -3230,6 +3240,7 @@ fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {
         status: result.status,
         title: rec.description.clone(),
         reason: result.reason.clone().map(|reason| (reason, false)),
+        unconfirmed_children: result.unconfirmed_children.clone(),
         retried: false,
         timing: ReportTiming::Recovered(result.finished_at),
         busy_steer_at: None,

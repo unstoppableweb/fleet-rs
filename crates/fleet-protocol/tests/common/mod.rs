@@ -442,6 +442,7 @@ pub(crate) fn delegation() -> Delegation {
         tool_item: Some(item_id()),
         reason: None,
         results: vec![DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: 1,
             status: DelegationStatus::Completed,
             item: Some(item_id()),

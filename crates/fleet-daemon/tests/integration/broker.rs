@@ -10915,6 +10915,7 @@ async fn activation_pages_through_legacy_delegations_without_replaying_reports()
     let settled = || {
         let mut d = rec(DelegationStatus::Completed, DelegationPhase::Idle, false);
         d.push_result(fleet_core::model::DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: 1,
             status: DelegationStatus::Completed,
             item: None,

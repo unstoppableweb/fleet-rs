@@ -7022,6 +7022,7 @@ impl OverdueReport {
         report.notified = false;
         report.updated_at = finished_at;
         report.push_result(fleet_core::model::DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: report.generation,
             status: report.status,
             item: None,
@@ -9622,6 +9623,7 @@ fn settled_delegate(parent: SessionId, child: SessionId) -> fleet_core::model::D
         tool_item: None,
         reason: None,
         results: vec![DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: 1,
             status: DelegationStatus::Completed,
             item: None,
@@ -19026,6 +19028,7 @@ async fn cutover_confirmed_turn_end_survives_unconfirmed_report_wait_exit() {
             .unwrap()
             .record;
         assert_eq!(record.status, DelegationStatus::Failed);
+        // Its waiting reports can be gone, so it is no completion for the parent.
         assert_eq!(record.reason.as_deref(), Some("resume_failed"));
         assert!(
             record
@@ -19035,6 +19038,11 @@ async fn cutover_confirmed_turn_end_survives_unconfirmed_report_wait_exit() {
                 .contains(&child.to_string())
         );
         assert!(!inner.state.lock().runs.contains_key(&parent));
+        let text = {
+            let state = inner.state.lock();
+            super::notice::notice_text(state.notices[&root].entries())
+        };
+        assert!(text.contains("answer in its transcript"), "{text}");
         release_settle.send(()).unwrap();
         rig.kernel.shutdown().await;
     })
@@ -19075,6 +19083,8 @@ macro_rules! report_case { ($name:ident, $count:literal, $($cause:literal),+) =>
     #[tokio::test] async fn $name() { $(steer_exit($count, None, $cause).await;)+ }
 }; }
 report_case! { codex_report_close_parks_active_generation, 1, "close" }
+report_case! { codex_report_park_then_completion_warns_after_restart, 2, "unread" }
+report_case! { codex_report_park_then_completion_omits_read_report, 1, "read" }
 report_case! { codex_report_exit_waits_for_exact_proof, 1, "exit" }
 report_case! { codex_report_park_never_replays_unresolved_ids, 2, "close" }
 report_case! { codex_report_park_preserves_terminal_causes, 1, "no_id", "person", "parent", "fault", "background_wait_timeout" }
@@ -19222,6 +19232,53 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                     .unwrap()
             };
             assert_eq!(unresolved(store.clone()).await, expected);
+            if matches!(cause, "read" | "unread") {
+                let child = expected[0].child;
+                advance_retry_time(Duration::from_secs(25)).await;
+                rig.wait_state(parent, &SessionState::Parked).await;
+                background_idle(&rig, root, parent).await;
+                rig.resume(parent).await;
+                if cause == "read" {
+                    let args = json!({"delegate": child});
+                    let output = rig.tool(parent, "fleet_delegate_output", args).await;
+                    assert_eq!(output["result_generation"], 1);
+                }
+                let send = retry_person_send_input(&rig, parent, "finish");
+                send.await.unwrap().unwrap();
+                let mut rig = rig;
+                let unread: Vec<_> = expected.iter().map(|id| id.child.to_string()).collect();
+                let warning = format!("It may not have read the reports of {}.", unread.join(", "));
+                let extra = (cause == "unread").then_some(warning.as_str());
+                for restart in [false, true] {
+                    if restart {
+                        rig.restart().await;
+                        rig.resume(root).await;
+                    }
+                    wait_for("parent notice", || async {
+                        (rig.queued(root) == [parent]).then_some(())
+                    })
+                    .await;
+                    let record = retry_generation(&rig, root, parent).await.record;
+                    assert_eq!(record.status, DelegationStatus::Completed);
+                    let result = record.latest_result().unwrap();
+                    assert!(result.item.is_some());
+                    assert_eq!(result.excerpt, "echo: finish");
+                    let state = rig.inner().state.lock();
+                    let text = super::notice::notice_text(state.notices[&root].entries());
+                    assert!(text.contains("finished: completed;"));
+                    assert_eq!(text.lines().nth(1), extra);
+                    assert_eq!(text.lines().nth(2), None);
+                }
+                let args = json!({"delegate": parent});
+                let output = rig.tool(root, "fleet_delegate_output", args).await;
+                let named = output.get("unconfirmed_children");
+                let all = json!(unread);
+                assert_eq!(named, extra.map(|_| &all), "{cause}");
+                assert_eq!(unresolved(rig.inner().deps.store.clone()).await, expected);
+                assert!(attempts.try_recv().is_err());
+                rig.kernel.shutdown().await;
+                return;
+            }
             if kind == Codex {
                 let native = inner.sessions.get(parent).await.unwrap().native.id;
                 let sibling = rig.delegate(parent, "fake:steer=1", "!wait").await;
@@ -19460,7 +19517,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
 }
 
 #[tokio::test]
-async fn cutover_parent_wait_fails_when_only_an_unresolved_steer_remains() {
+async fn cutover_parent_completion_keeps_its_answer_with_an_unresolved_steer() {
     use fleet_core::event::EventKind;
     use fleet_protocol::event::{EventBody, SubscriptionFilter};
     use fleet_store::broker_delivery::{GenerationId, GenerationState, generation, steer};
@@ -19503,9 +19560,9 @@ async fn cutover_parent_wait_fails_when_only_an_unresolved_steer_remains() {
         release_parent.send(()).unwrap();
         rig.kernel.shutdown().await;
         assert_eq!(result.state, GenerationState::Settled);
-        assert_eq!(result.record.status, DelegationStatus::Failed, "an unresolved steer is not a completed wait");
-        assert_eq!(result.record.reason.as_deref(), Some("resume_failed"));
-        assert!(result.record.latest_result().unwrap().excerpt.contains(&child.to_string()));
+        assert_eq!(result.record.status, DelegationStatus::Completed);
+        assert_eq!(result.record.reason, None);
+        assert!(result.record.latest_result().unwrap().item.is_some());
     })
     .await
     .unwrap();
@@ -20080,6 +20137,7 @@ impl Rig {
         let limits = self.inner().limits();
         self.inner().state.lock().notices_of(root, at).add(
             super::state::NoticeEntry {
+                unconfirmed_children: Vec::new(),
                 child,
                 generation,
                 status: fleet_core::model::DelegationStatus::Completed,
