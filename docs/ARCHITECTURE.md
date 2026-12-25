@@ -554,7 +554,8 @@ daemon restart without a persisted counter or deleted-child records.
     inside the row edit that clears each record. It cancels the session's
     usage-limit retry only after the clear succeeds. A failed interrupted
     resume keeps the record with `resume_error` only if its timestamp still
-    matches (a concurrent stop or dismiss wins).
+    matches (a concurrent stop or dismiss wins). If Fleet answers a refused
+    ACP open with a fixed text, `resume_error` holds that text.
     An explicit resume and a bulk restart resume check the caller's current
     reach and permission in the row edit that clears a stop. They check
     again after admission when they reopen the root. A stopped descendant

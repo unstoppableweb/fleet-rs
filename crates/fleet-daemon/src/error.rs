@@ -100,6 +100,13 @@ impl ServiceError {
         }
     }
 
+    /// The error of a failed resume, with the fixed text if there is one.
+    pub(crate) fn for_resume(mut self) -> Self {
+        let reply = self.resume_reply.take();
+        self.message = reply.map_or(self.message, |text| (*text).into());
+        self
+    }
+
     /// Marks that nothing was handed to a session or harness.
     #[must_use]
     pub const fn not_sent(mut self) -> Self {
