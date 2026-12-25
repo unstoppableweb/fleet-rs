@@ -1032,6 +1032,9 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   clear the mark with `git update-index` and commit it. Then try again.
   An open merge, rebase, `am`, cherry-pick, revert or bisect also refuses removal, recycling and reuse.
   The message names the command that ends it. End only your own operation, never one of somebody else.
+  **Files that Git ignores are deleted without a question, also without `--force`:** notes, `.env`, build
+  folders. Before you remove a worktree that you did not make, look with
+  `git status --porcelain --ignored` in it, and save what somebody needs.
   `--force` can discard uncommitted work. Confirm with the user first.
   After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. Move files that you want to
