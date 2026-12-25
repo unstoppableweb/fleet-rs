@@ -1093,7 +1093,8 @@ impl SessionManager {
                                 continued: should_continue,
                             })
                         }
-                        .await;
+                        .await
+                        .map_err(ServiceError::for_resume);
                         if let Err(error) = &result
                             && error.unsent_cause
                                 != Some(crate::error::UnsentCause::WaitExpiryCheck)

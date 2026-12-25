@@ -64,6 +64,8 @@ const REAPER_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A status that waits longer for the store reports the last project count: the
 /// connection that asked reads nothing else in this time.
 const PROJECT_COUNT_WAIT: Duration = Duration::from_millis(250);
+/// The longest time that the startup wakes wait for restart recovery to end.
+const RECOVERY_WAKE_LIMIT: Duration = Duration::from_mins(2);
 
 #[cfg(any(windows, test))]
 async fn open_shared_reaper_with<F>(probe: F, timeout: Duration) -> ServiceResult<fleet_git::Reaper>
@@ -289,6 +291,8 @@ pub struct Kernel {
     #[cfg(feature = "test-support")]
     steer_test_gate: SteerTestGate,
     restart_started: std::sync::atomic::AtomicBool,
+    /// Cancelled when restart recovery ends, in whatever way.
+    recovered: CancellationToken,
     /// The project count of the last status.
     projects_seen: parking_lot::Mutex<Option<i64>>,
     started: Instant,
@@ -1706,6 +1710,7 @@ impl Kernel {
             #[cfg(feature = "test-support")]
             steer_test_gate: SteerTestGate::default(),
             restart_started: std::sync::atomic::AtomicBool::new(false),
+            recovered: CancellationToken::new(),
             projects_seen: parking_lot::Mutex::new(None),
             started: Instant::now(),
             info: DaemonInfo {
@@ -3602,6 +3607,7 @@ impl Kernel {
         if self.restart_started.swap(true, Ordering::AcqRel) {
             return;
         }
+        let recovered = self.recovered.clone().drop_guard();
         let policy = self.deps.on_restart.info();
         tracing::info!(on_restart = ?policy.on_restart, stored = policy.stored, "restart recovery policy selected");
         if policy.on_restart != fleet_core::model::OnRestart::AutoResume {
@@ -3609,6 +3615,7 @@ impl Kernel {
         }
         let kernel = Arc::clone(self);
         tokio::spawn(async move {
+            let _recovered = recovered;
             let started = std::time::Instant::now();
             tracing::info!("restart recovery started; waiting for worktrees");
             let mut ctx = RequestCtx::internal();
@@ -3641,12 +3648,16 @@ impl Kernel {
         self.scheduled.start(Arc::clone(&self.worktrees));
     }
 
-    /// Releases orphan-recheck notices after the worktree lease index is ready.
+    /// Releases held notices when the worktrees are ready and a started recovery has ended.
     /// Call after publishing the per-session MCP route. Kernel open has already
     /// bound the gateway environment removal set. Embedded hosts without HTTP
     /// call this after kernel open. Repeated releases do nothing.
     pub async fn release_startup_wakes(&self) {
+        use std::sync::atomic::Ordering::Acquire;
         if self.worktrees.wait_ready().await.is_ok() {
+            if self.restart_started.load(Acquire) {
+                let _ = tokio::time::timeout(RECOVERY_WAKE_LIMIT, self.recovered.cancelled()).await;
+            }
             self.broker.release_startup_wakes();
         }
     }

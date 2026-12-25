@@ -556,8 +556,14 @@ pub async fn trash_path_with_deletion(
     move_path(path, trash_dir, deleted, None).await
 }
 
-async fn last_removal_check(runner: &GitRunner, path: &Path, admin: &Path) -> Result<(), GitError> {
+async fn last_removal_check(
+    runner: &GitRunner,
+    path: &Path,
+    admin: &Path,
+    keep: &[CompactString],
+) -> Result<(), GitError> {
     let modules = crate::status::has_submodules(runner, path, admin).await;
+    crate::status::refuse_ignored_files(runner, path, keep).await?;
     let (status, names) = crate::status::status_for_removal(runner, path)
         .await
         .map_err(|e| match e {
@@ -597,7 +603,7 @@ async fn move_path(
         let admin = pin
             .worktree_admin()
             .ok_or_else(|| GitError::RemovalRefused("missing registration".into()))?;
-        last_removal_check(runner, path, admin).await?;
+        last_removal_check(runner, path, admin, &pin.keep).await?;
         Some(pin)
     } else {
         None
@@ -799,13 +805,13 @@ impl Registration {
             return Err("its disk may not be connected");
         }
         // Submodules have their own repositories in `modules`.
-        let blocks = "rebase-merge rebase-apply sequencer MERGE_HEAD MERGE_AUTOSTASH \
-                      CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG BISECT_START index.lock modules";
+        let mut blocks = vec!["index.lock", "modules"];
+        blocks.extend(crate::status::OPEN_OPERATIONS.map(|(name, _)| name));
         let settled =
             "COMMIT_EDITMSG FETCH_HEAD HEAD MERGE_RR ORIG_HEAD commondir gitdir index logs refs";
         for entry in std::fs::read_dir(&self.dir).map_err(|_| UNCHECKED)? {
             let name = entry.map_err(|_| UNCHECKED)?.file_name();
-            if blocks.split(' ').any(|block| name == block) {
+            if blocks.iter().any(|block| name == *block) {
                 return Err("it holds an open Git operation or submodules");
             }
             if !settled.split(' ').any(|known| name == known) {

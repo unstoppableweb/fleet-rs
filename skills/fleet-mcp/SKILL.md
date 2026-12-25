@@ -361,8 +361,8 @@ Create and change things:
   worktree. The moving group accepts an id or label; an anchor is a worktree id, group id, group label, or
   worktree slug or label (a name matching both a group and a worktree is refused: use an id).
 - `fleet_worktree_recycle` - mark a finished owned worktree recyclable (`undo: true` clears the
-  mark). Refused while sessions are live or changes are uncommitted, unless `force`, which stops
-  the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
+  mark). Refused while sessions are live, changes are uncommitted or a file that Git ignores lies
+  directly in the main folder, unless `force`, which stops the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
   Use `fleet_delegate` for delegation. Pass `disable_native_subagents: true` to
   block native subagents, or `false` to leave the harness's tools alone. Omit
@@ -521,6 +521,7 @@ Create and change things:
 - `fleet_session_fork` - start a new session from a settled session's history, beside
   it in the same worktree; it ends idle, titled `<title> (fork)`. Refused, with the
   reason, mid-turn, with no history yet, or when the harness cannot fork.
+  If Fleet cannot read a stored origin map, the fork keeps an external mark even after repair. A new local session does not get this mark.
   The new row inherits the source's current `labels` map. The copied transcript
   omits all source `session_labels` items.
   A repaired source is refused with `Conflict`: MCP cannot fork it. A verified
@@ -591,10 +592,15 @@ Destructive (confirm with the user first):
   confirm termination, resume and fork refuse them because the old process
   can still use the conversations.
 - `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
+  Without `force`, a file that Git ignores directly in the main folder refuses. Ignored files in
+  folders, and the project's kept paths, are deleted without a question.
   A Git worktree lock stops ordinary removal. Check the reason before retrying.
   Fleet checks Git status again before the move and reports up to five changed paths.
   Without `force`, commits of a detached `HEAD` that are on no branch, tag, stash or known remote
   branch refuse removal, recycling and reuse. Run the `git branch` command in the message first.
+  A file or folder that Git cannot read and a changed `skip-worktree` or `assume-unchanged` file refuse, too.
+  An open merge, rebase, `am`, cherry-pick, revert or bisect refuses them, too. The message names the
+  command that ends it. End only your own operation, never one of somebody else.
   Local submodule data requires `force: true`, even after deinitialization.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.
@@ -603,8 +609,8 @@ Destructive (confirm with the user first):
   project's kept paths. On Unix, processes holding the checkout are stopped (TERM, then KILL)
   before the reset. On Windows, reuse detects active or unverifiable same-user checkout holders,
   reports each PID and executable image name, and returns conflict without terminating
-  processes. A named checkout can also be clean and idle without being
-  recycled; `force` stops its sessions and permits discarding uncommitted work. Without
+  processes. A named checkout must be recycled and unchanged since, and no file that Git ignores
+  may lie directly in its main folder; `force` stops its sessions and permits discarding all of it. Without
   `worktree` it takes the most recently recycled one. Requires the `worktree.reuse` daemon
   feature.
 
@@ -829,6 +835,9 @@ session stays on its harness; the transcript records each handoff (`harness_tran
 If Fleet cannot load Codex history, it keeps the conversation but clears the switch.
 Do not repeat the send, even with the same key: it can reach the current harness.
 Fix the cause and request the switch again with `fleet_session_set` before sending.
+If Fleet refuses each switch back because the history file is damaged, fork the session and
+switch the fork, or make a new session (the only way for a delegate, or for an agent that
+cannot fork).
 Fleet refuses handoffs to ACP agents that require an account proxy at queue time
 and on saved handoffs. It does not launch the target. Queue requests return `Unsupported`,
 also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.
@@ -1227,6 +1236,14 @@ share the caller's project or delegation tree. Both tools accept `cursor`
 and `limit` (default 100, maximum 500). Pass `turns.next` as the next `cursor`.
 `fleet_session` also includes the first usage page on a supporting daemon.
 Use `limit: 1` for a small cost report. The total still covers all recorded turns.
+
+Each turn has an `outcome` when its end is known: `{"outcome": "completed"}`,
+`interrupted`, `limit_reached` (with `limit`) or `failed` (with `message` and
+`retryable`). The field is absent for a running turn, a `completed` end that
+only Fleet observed, an older `completed` turn without native evidence, and an
+older daemon. Do not read an absent `outcome` as
+completed. The injected tool leaves `message` empty for each session that is not
+the caller, also for its delegates.
 
 Reports include input, output, cache-read, cache-write and reasoning counts,
 plus model, effort, context consumption and context capacity. Unknown values

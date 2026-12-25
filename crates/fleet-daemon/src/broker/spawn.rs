@@ -1853,6 +1853,7 @@ impl Inner {
                 return;
             }
         };
+        let sent = sent.map_err(|e| if restart.is_some() { e.for_resume() } else { e });
         if let Some(restart) = restart {
             if let Err(error) = &sent
                 && error.message != crate::sessions::USAGE_STOP_SUPERSEDED

@@ -3752,6 +3752,10 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
         "session": id, "turn": repaired_turn, "at": Timestamp(0),
         "state": "stopped", "parked": false, "fenced": true,
     });
+    let (completed, failed, open) = (TurnId::new(), TurnId::new(), TurnId::new());
+    let failure = serde_json::json!({
+        "outcome": "failed", "message": "synthetic failure", "retryable": false
+    });
     let replies = || {
         [
             (
@@ -3773,7 +3777,13 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
                     page: PageRequest::default(),
                 },
                 serde_json::json!({"ok": {"type": "session_usage", "data": {
-                    "total": {}, "recorded_turns": 0, "reported_turns": 0, "turns": {"items": []}
+                    "total": {}, "recorded_turns": 3, "reported_turns": 0, "turns": {"items": [
+                        {"turn": completed, "started_at": Timestamp(1), "ended_at": Timestamp(2),
+                         "outcome": {"outcome": "completed"}, "usage": null},
+                        {"turn": failed, "started_at": Timestamp(3), "ended_at": Timestamp(4),
+                         "outcome": failure, "usage": null},
+                        {"turn": open, "started_at": Timestamp(5), "ended_at": null, "usage": null},
+                    ]}
                 }}}),
             ),
         ]
@@ -3803,7 +3813,18 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
             assert_eq!(response["dispatch_blocked"], reason);
             assert_eq!(response["dispatch_unconfirmed"], turn.to_string());
             assert_eq!(response["dispatch_repair"], repair);
+            let turns = &response["usage"]["turns"]["items"];
+            assert_eq!(turns[0]["outcome"]["outcome"], "completed");
+            assert_eq!(turns[1]["outcome"], failure);
+            assert!(turns[2].get("outcome").is_none(), "{turns}");
         } else {
+            for (turn, word) in [
+                (completed, "completed"),
+                (failed, "failed"),
+                (open, "unknown"),
+            ] {
+                assert!(text.contains(&format!("{turn} outcome={word} ")), "{text}");
+            }
             assert!(
                 text.contains(&format!("dispatch blocked: {reason}")),
                 "{text}"
@@ -4027,6 +4048,18 @@ async fn run_with_scripted_daemon<T>(
     .await
     .unwrap();
     output
+}
+
+/// The daemon is a fake with this test's own pid, so it never exits.
+#[tokio::test]
+async fn a_restart_that_runs_out_of_time_names_the_command_that_starts_fleet() {
+    let args = ["daemon", "restart", "--timeout", "1"];
+    let ok = serde_json::json!({"ok": {"type": "ok"}});
+    let output = run_scripted_cli(&args, [(fleet_protocol::RequestBody::Shutdown, ok)]).await;
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("after 1s; it is still stopping"), "{error}");
+    assert!(error.contains("Run `fleet --home \"/"), "{error}");
+    assert!(error.contains("\" daemon start`: it waits"), "{error}");
 }
 
 #[cfg(unix)]
@@ -6415,30 +6448,76 @@ fn approval_reply() -> Value {
 }
 
 #[tokio::test]
-async fn approval_switch_between_pages() {
+async fn approval_snapshot_output() {
     use fleet_protocol::RequestBody::ListExtensionApprovals as List;
     use serde_json::json;
     let mut first = approval_reply();
     let page = &mut first["ok"]["data"];
-    let cursor = json!([null, page["rows"][0]["key"]["scope"], "notes"]);
+    page["rows"][0]["key"]["scope"] = json!({"project": fleet_core::ProjectId::new()});
+    page["rows"][0]["scope_label"] = json!("project editor");
+    page["rows"][0]["session_copies"] = json!("1 on, 0 off");
+    let cursor = json!([null, page["rows"][0]["key"]["scope"], "opaque"]);
     let after = serde_json::from_value(cursor.clone()).unwrap();
     page["next"] = cursor;
-    page["session_totals"] = json!([1, 1]);
-    let last = json!({"ok":{"type":"extension_approvals","data":{
-        "unseen":1,"next":null,"rows":[],"session_totals":[2,0]}}});
+    page["unseen"] = json!(2);
+    page["session_totals"] = json!([1, 0]);
+    let mut last = approval_reply();
+    last["ok"]["data"]["unseen"] = json!(2);
+    last["ok"]["data"]["session_totals"] = json!([1, 0]);
     let replies = [(List { after: None }, first), (List { after }, last)];
+    let out = run_scripted_cli(&["--json", "plugin", "approvals"], replies.clone()).await;
+    assert!(out.status.success() && out.stderr.is_empty());
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list.as_object().unwrap().len(), 3);
+    assert_eq!(list["rows"][0]["session_copies"], "1 on, 0 off");
+    assert_eq!(list["rows"][1]["scope_label"], "session editor");
+    assert_eq!(list["session_totals"], json!([1, 0]));
+    assert_eq!(list["unseen"], 2);
     let output = run_scripted_cli(&["plugin", "approvals"], replies).await;
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.ends_with("Session approvals: 2 on, 0 off\n"), "{text}");
-    let warning = "The list changed while it was read. Run it again.\n";
-    assert_eq!(output.stderr, warning.as_bytes());
+    assert!(text.contains("Session copies: 1 on, 0 off"), "{text}");
+    assert!(text.ends_with("Session approvals: 1 on, 0 off\n"), "{text}");
+    assert_eq!(output.stderr, b"");
+}
+
+#[tokio::test]
+async fn older_approval_lists_stop_at_one_page() {
+    let mut old = fleet_protocol::Manifest::current();
+    old.features
+        .retain(|name| name != "extensions.approval_snapshot");
+    let run = async |mut cmd: tokio::process::Command| cmd.output().await.unwrap();
+    let mut reply = approval_reply();
+    reply["ok"]["data"]["session_totals"] = serde_json::json!([1, 0]);
+    let list = fleet_protocol::RequestBody::ListExtensionApprovals { after: None };
+    let args = &["--json", "plugin", "approvals"];
+    let replies = [(list.clone(), reply.clone())];
+    let out = run_with_contract_daemon(args, old.clone(), replies, run).await;
+    assert!(out.status.success());
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["session_totals"], serde_json::json!([1, 0]));
+    let page = &mut reply["ok"]["data"];
+    page["next"] = serde_json::json!([null, page["rows"][0]["key"]["scope"], "notes"]);
+    for copies in [true, false] {
+        if !copies {
+            old.features.retain(|name| name != "extensions.copies");
+            let page = reply["ok"]["data"].as_object_mut().unwrap();
+            page.remove("session_totals");
+        }
+        for args in [&args[..], &args[1..]] {
+            let replies = [(list.clone(), reply.clone())];
+            let out = run_with_contract_daemon(args, old.clone(), replies, run).await;
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("restart"));
+        }
+    }
 }
 
 #[tokio::test]
 async fn approval_copies_on_an_older_daemon() {
     use fleet_protocol::RequestBody::UpdateProjectPlugins;
     let mut old = fleet_protocol::Manifest::current();
-    old.features.retain(|name| name != "extensions.copies");
+    old.features
+        .retain(|name| name != "extensions.copies" && name != "extensions.approval_snapshot");
     let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.";
     let project = fleet_core::ProjectId::new();
     let id = project.to_string();
@@ -6452,6 +6531,14 @@ async fn approval_copies_on_an_older_daemon() {
     let answer = String::from_utf8(out.stdout).unwrap();
     assert_eq!(answer.lines().next_back(), Some(notice));
     let list = fleet_protocol::RequestBody::ListExtensionApprovals { after: None };
+    let replies = [(list.clone(), approval_reply())];
+    let args = &["--json", "plugin", "approvals"];
+    let out = run_with_contract_daemon(args, old.clone(), replies, run).await;
+    assert!(out.status.success());
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer.as_object().unwrap().len(), 1);
+    assert_eq!(answer["rows"][0]["scope_label"], "session editor");
+    assert_eq!(out.stderr, format!("{notice}\n").as_bytes());
     let replies = [(list, approval_reply())];
     let out = run_with_contract_daemon(&["plugin", "approvals"], old, replies, run).await;
     let text = String::from_utf8(out.stdout).unwrap();
@@ -6522,7 +6609,7 @@ fn consent_json() {
     assert!(line.contains(&format!(r#""Notes \"editor\"" {id}"#)));
     assert!(!line.trim_end().contains(char::is_control));
     let listed = fleet.json(&["plugin", "approvals"]);
-    assert_eq!(listed[0]["approval"], *current);
+    assert_eq!(listed["rows"][0]["approval"], *current);
     assert!(current["changed_at"].is_number());
     info["selection"]["extensions"][0]["changed_at"].clone_from(&current["changed_at"]);
     let text = fleet.ok(&["session", "plugins", id]);
@@ -6568,7 +6655,10 @@ fn consent_json() {
     assert!(text.contains("Stale extension approvals: 1"), "{text}");
     assert!(text.contains(reason), "{text}");
     assert!(fleet.ok(&["session", "plugins", id]).contains(reason));
-    assert_eq!(fleet.json(&["plugin", "approvals"]), serde_json::json!([]));
+    assert_eq!(
+        fleet.json(&["plugin", "approvals"]),
+        serde_json::json!({"rows": [], "session_totals": [0, 0], "unseen": 0})
+    );
     let disabled = change("--disable-extension", "notes");
     assert!(!list().contains(reason));
     assert!(disabled["selection"].get("extensions").is_none());

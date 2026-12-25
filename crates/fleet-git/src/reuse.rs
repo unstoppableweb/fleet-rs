@@ -165,6 +165,10 @@ pub async fn reset_locked(
 ) -> Result<(), GitError> {
     crate::status::check_reset(runner, path, keep, reset).await?;
     for &args in QUIT_COMMANDS {
+        // Without force, the check has refused each open operation.
+        if reset != Reset::Force && !args.contains(&"sparse-checkout") {
+            continue;
+        }
         let _ = guard
             .run(
                 GitCall::new(args.iter().copied())
@@ -191,10 +195,12 @@ pub async fn reset_locked(
         }
     }
 
-    // Without force Git itself refuses to overwrite a change that is new now.
+    // Without force Git itself refuses to overwrite a change that is new now. A
+    // retry deletes nothing, so an ignored file that is new now stays, too.
     let switch: &[&str] = match reset {
         Reset::Force => &["switch", "--discard-changes", "--", branch],
-        _ => &["switch", "--", branch],
+        Reset::Recycled => &["switch", "--", branch],
+        Reset::Again => &["switch", "--no-overwrite-ignore", "--", branch],
     };
     guard
         .run(
@@ -221,14 +227,12 @@ pub async fn reset_locked(
         }
         clean_args.push(OsString::from(pattern));
     }
-    guard
-        .run(
-            GitCall::new(clean_args)
-                .cwd(path)
-                .priority(Priority::Interactive)
-                .timeout(guard.long_timeout()),
-        )
-        .await?;
+    // The check found nothing to delete: a new file fails the last status.
+    if reset != Reset::Again {
+        let clean = GitCall::new(clean_args).cwd(path);
+        let clean = clean.priority(Priority::Interactive);
+        guard.run(clean.timeout(guard.long_timeout())).await?;
+    }
 
     let status = guard
         .run(

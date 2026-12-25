@@ -104,6 +104,8 @@ async fn daemon_main() -> ExitCode {
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    let agents_job = fleet_proc::create_agents_job().context("create daemon agents Job Object")?;
     let paths = Paths::resolve(args.home.as_deref());
     // Before anything writes under the root (logs, database, mirrors): the
     // root and its subdirectories are private to this user.
@@ -175,10 +177,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     #[cfg(not(windows))]
     let supervisor = Supervisor::with_config(sup_cfg);
     #[cfg(windows)]
-    let supervisor = Supervisor::with_outer_job(
-        sup_cfg,
-        fleet_proc::create_agents_job().context("create daemon agents Job Object")?,
-    );
+    let supervisor = Supervisor::with_outer_job(sup_cfg, agents_job);
     // Codex app-servers of the previous run may still be exiting (on their
     // stdin EOF; the sweep signals nothing): Codex thread loads wait for
     // them, and for any the sweep could not prove gone.
@@ -241,6 +240,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
     #[cfg(not(windows))]
     let server = Server::bind_locked(std::sync::Arc::clone(&kernel), server_options, lock)?;
     signals::spawn(server.stop_token(), supervisor.clone())?;
+    // First, so that the release waits for the end of this recovery.
+    kernel.start_restart_recovery();
     tokio::spawn(async move { kernel.release_startup_wakes().await });
     let remote = remote::start(remote_service, remote_connector);
 

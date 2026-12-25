@@ -212,7 +212,8 @@ struct Inner {
     flushes: AtomicU64,
     /// The last finished flush: the flushes asked for when it began, its result.
     last_flush: Arc<tokio::sync::Mutex<(u64, bool)>>,
-    write_lock: Mutex<()>,
+    /// Held for one write: whether the log already names a failure to write.
+    write_lock: Mutex<bool>,
 }
 
 /// Handle to the on-disk orphan registry. Cheap to clone.
@@ -293,7 +294,7 @@ impl OrphanRegistry {
                 changed: tokio::sync::Notify::new(),
                 flushes: AtomicU64::new(0),
                 last_flush: Arc::default(),
-                write_lock: Mutex::new(()),
+                write_lock: Mutex::new(false),
             }),
         })
     }
@@ -305,7 +306,9 @@ impl OrphanRegistry {
         for old in std::fs::read_dir(&run_dir).into_iter().flatten().flatten() {
             let name = old.file_name();
             let pid = name.to_str().and_then(|n| n.strip_prefix("children.tmp."));
-            if name == "children.json.tmp" || pid.is_some_and(|pid| pid.parse::<u32>().is_ok()) {
+            // Only a pid as this file writes it: not `+1`, `001` or `0`.
+            let ours = |p: &str| p != "0" && p.parse::<u32>().is_ok_and(|n| n.to_string() == p);
+            if name == "children.json.tmp" || pid.is_some_and(ours) {
                 let _ = std::fs::remove_file(old.path());
             }
         }
@@ -758,13 +761,24 @@ impl Inner {
     /// Atomically replace the file with `inherited ∪ live` and pending proofs.
     /// Returns false when that failed and must be repeated.
     fn write_snapshot(&self) -> bool {
-        // A damaged file is the only evidence of what an earlier run left:
-        // never write over it.
         let done = || self.closed.load(Ordering::Acquire);
-        if self.problem.is_some() || done() {
+        if done() {
             return true;
         }
-        let _guard = self.write_lock.lock();
+        let mut failed = self.write_lock.lock();
+        // A damaged file is the only evidence of what an earlier run left:
+        // never write over it.
+        if let Some(why) = &self.problem {
+            if !std::mem::replace(&mut *failed, true) {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    why,
+                    "the child list is damaged and stays as it is: the children of this run are \
+                     not saved. If Fleet crashes now, the next start does not know them"
+                );
+            }
+            return true;
+        }
         let (mut all, gone) = {
             let inherited = self.inherited.lock();
             (inherited.children.clone(), inherited.gone.clone())
@@ -785,9 +799,17 @@ impl Inner {
             }
             std::fs::rename(&tmp, &self.path)
         });
-        if let Err(error) = &result {
-            tracing::warn!(path = %self.path.display(), %error, "orphan registry write failed");
+        // One line for the first failure and one for the recovery, none for a repeat.
+        match &result {
+            Err(error) if !*failed => {
+                tracing::warn!(path = %self.path.display(), %error, "orphan registry write failed");
+            }
+            Ok(()) if *failed && !done() => {
+                tracing::info!(path = %self.path.display(), "orphan registry is written again");
+            }
+            _ => {}
         }
+        *failed = result.is_err();
         result.is_ok()
     }
 }
@@ -801,6 +823,34 @@ mod tests {
     /// Long enough for a SIGKILL, had one been sent, to kill and for init to
     /// reap an orphan; far shorter than the children's own lifetimes.
     const KILL_LANDS: Duration = Duration::from_millis(500);
+
+    /// The level of each log line of one thread.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<tracing::Level>>>);
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::Id {
+            tracing::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::Id, _: &tracing::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            self.0.lock().push(*event.metadata().level());
+        }
+        fn enter(&self, _: &tracing::Id) {}
+        fn exit(&self, _: &tracing::Id) {}
+    }
+
+    fn logged(run: impl FnOnce()) -> Vec<tracing::Level> {
+        let lines = Lines::default();
+        // With one subscriber, another thread's test can turn a line off.
+        let _second = tracing::Dispatch::new(Lines::default());
+        tracing::subscriber::with_default(lines.clone(), run);
+        std::mem::take(&mut *lines.0.lock())
+    }
 
     #[allow(clippy::expect_used, reason = "test helper")]
     fn raw_sleeper() -> std::process::Child {
@@ -1145,14 +1195,33 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), last);
         // Only a start removes such files, before it reads the list (a link to one here).
         std::fs::remove_file(&path).unwrap();
-        for name in ["children.tmp.1", "children.json.tmp", "children.tmp.backup"] {
-            std::fs::write(dir.path().join(name), &last).unwrap();
+        for end in ["tmp.1", "json.tmp", "tmp.x", "tmp.+1", "tmp.001", "tmp.0"] {
+            std::fs::write(path.with_extension(end), &last).unwrap();
         }
         std::os::unix::fs::symlink("children.tmp.1", &path).unwrap();
         assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 3);
         let started = OrphanRegistry::in_run_dir(dir.path()).unwrap();
         assert_eq!(started.inherited().len(), 0);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
+    }
+
+    /// Without a runtime each write runs, and logs, on this thread.
+    #[test]
+    fn repeated_write_failures_log_the_first_one_and_the_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("children.json");
+        let reg = OrphanRegistry::open(&path).unwrap();
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let lines = logged(|| {
+            for _ in 0..2 {
+                std::fs::create_dir(&tmp).unwrap();
+                assert_eq!([reg.flush_now(), reg.flush_now()], [false; 2]);
+                std::fs::remove_dir(&tmp).unwrap();
+                assert_eq!([reg.flush_now(), reg.flush_now()], [true; 2]);
+            }
+        });
+        let once = [tracing::Level::WARN, tracing::Level::INFO];
+        assert_eq!(lines, [once, once].concat());
     }
 
     #[tokio::test]
@@ -1184,7 +1253,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("children.json");
         std::fs::write(&path, b"{not json").unwrap();
-        assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 0);
+        let reg = OrphanRegistry::open(&path).unwrap();
+        assert_eq!(reg.inherited().len(), 0);
+        let lines = logged(|| {
+            reg.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
+            assert_eq!([reg.flush_now(), reg.flush_now()], [true; 2]);
+        });
+        assert_eq!(lines, [tracing::Level::WARN]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
     }
 }
 

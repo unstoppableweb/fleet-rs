@@ -2376,7 +2376,11 @@ fn print_usage(usage: Option<&fleet_protocol::SessionUsage>) -> Result<()> {
             .usage
             .as_deref()
             .map_or_else(|| "unknown".to_owned(), counters);
-        line(&format!("  {} {text}", turn.turn))?;
+        let outcome = turn
+            .outcome
+            .as_ref()
+            .map_or("unknown", render::outcome_word);
+        line(&format!("  {} outcome={outcome} {text}", turn.turn))?;
     }
     if let Some(next) = &usage.turns.next {
         line(&format!(

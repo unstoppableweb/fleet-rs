@@ -49,6 +49,8 @@ const MAX_REASON_CHARS: usize = 300;
 pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
 /// The same for one that waited, with no turn of its own to continue.
 pub(super) const DAEMON_RESTARTED_WAITING: &str = "daemon_restarted_waiting";
+/// Why a delegate that a restart cut in its restart continuation is settled.
+pub(super) const DAEMON_RESTARTED_AGAIN: &str = "daemon_restarted_again";
 /// Rows read per store query while recovering; recovery pages through all.
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
@@ -741,8 +743,8 @@ impl Inner {
                 run.rec.updated_at = Timestamp::now();
                 inner.persist.upsert(run.rec.clone());
                 st.release_slot(child);
-                if retry_turn && let Some((_, _, authority)) = st.take_followup(child) {
-                    inner.report_unsent_followups(authority.as_ref());
+                if retry_turn && let Some((_, _, Some(authority))) = st.take_followup(child) {
+                    inner.report_unsent(&st, child, &authority.followups);
                 }
                 if retry_turn && let Some(ended) = st.ends.get(&child) {
                     let outcome =
@@ -1348,6 +1350,9 @@ impl Inner {
             return scope;
         }
         st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
+        if ev.state == SessionState::Stopped && !shutting_down {
+            self.drop_waiting_messages(&mut st, ev.session);
+        }
         if delivery {
             st.senders.remove(&ev.session);
             st.cancel_waiting_person_sends(ev.session);
@@ -1441,7 +1446,9 @@ impl Inner {
                         Outcome::new(
                             DelegationStatus::Stopped,
                             Some(
-                                if shutting_down {
+                                if shutting_down && ev.continued {
+                                    DAEMON_RESTARTED_AGAIN
+                                } else if shutting_down {
                                     DAEMON_RESTARTED
                                 } else {
                                     "interrupted"
@@ -2359,9 +2366,13 @@ impl Inner {
             .runs
             .get(&child)
             .is_some_and(|run| Self::can_follow(run, status));
-        let followup = st
-            .take_followup(child)
-            .filter(|_| can_follow && !matches!(durability, SettlementState::Quarantined));
+        let mut followup = st.take_followup(child);
+        if !can_follow || matches!(durability, SettlementState::Quarantined) {
+            // Not at a shutdown: the next start tells the sender.
+            if let Some((_, _, Some(authority))) = followup.take().filter(|_| !self.closing()) {
+                self.report_unsent(st, child, &authority.followups);
+            }
+        }
         let continues = followup.is_some();
         st.waiting.remove(&child);
         st.release_slot(child);
@@ -2496,13 +2507,32 @@ impl Inner {
     /// ancestor, past the stop's walk). Only that tree's state is touched.
     pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &[SessionId]) {
         let in_tree: HashSet<SessionId> = ids.iter().copied().collect();
-        let doomed = self.state.lock().cancel_in(tree, &in_tree);
-        for child in doomed {
+        let doomed = {
+            let mut st = self.state.lock();
+            let doomed = st.cancel_in(tree, &in_tree);
+            for job in &doomed {
+                self.report_unsent(&st, job.owner(), job.followups());
+            }
+            doomed
+        };
+        for job in doomed {
             self.settle_and_follow(
-                child,
+                job.owner(),
                 Outcome::new(DelegationStatus::Stopped, Some("ancestor_stopped".into()))
                     .silent(true),
             );
+        }
+    }
+
+    /// A stop ended a reopen of the stopped `session`. A run whose only work was
+    /// a message in the queue ends with it: the session itself does not end again.
+    pub(super) fn reopen_stopped(self: &Arc<Self>, session: SessionId) {
+        let mut st = self.state.lock();
+        let queued = self.drop_waiting_messages(&mut st, session)
+            && (st.runs.get(&session)).is_some_and(|run| run.rec.phase == DelegationPhase::Queued);
+        if queued {
+            let outcome = Outcome::new(DelegationStatus::Stopped, Some("stopped".into()));
+            self.settle_locked(st, session, outcome);
         }
     }
 
@@ -3073,7 +3103,8 @@ impl Inner {
             let now = tokio::time::Instant::now().into_std();
             for mut entry in page.iter().filter_map(durable_entry) {
                 Self::mark_released(&mut st, parent, &mut entry);
-                entry.hold = if wakes && super::notice::waited(&entry) {
+                entry.hold = if wakes && super::notice::left_by_restart(&entry) {
+                    st.hold_startup_wake(parent);
                     Hold::UntilOpen
                 } else {
                     Hold::ForPerson

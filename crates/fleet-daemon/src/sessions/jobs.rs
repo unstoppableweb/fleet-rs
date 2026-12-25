@@ -236,6 +236,7 @@ enum Command {
 }
 
 struct Claim {
+    agent: bool,
     deadline: Instant,
     pid: Option<u32>,
     failed: bool,
@@ -258,6 +259,7 @@ impl Pool {
             .get(&session)?
             .jobs
             .iter()
+            .filter(|(_, job)| job.agent)
             .find_map(|(key, job)| (now < job.deadline + REAP_GRACE).then(|| key.id.clone()))
     }
 
@@ -467,14 +469,9 @@ impl SessionManager {
                         "background jobs require full_access",
                     ));
                 }
-                let (cwd, checkout, project, harness) = live.with_shown_row(|row| {
-                    (
-                        row.cwd.clone(),
-                        row.worktree_id.or(row.checkout),
-                        row.project_id,
-                        row.harness.kind,
-                    )
-                });
+                let checkout = live.worktree;
+                let (cwd, project, harness) =
+                    live.with_shown_row(|row| (row.cwd.clone(), row.project_id, row.harness.kind));
                 let hold = Arc::new(self.env.hold(checkout)?);
                 let mut prepared = if let Some(mut launch) = launch {
                     let outside = || {
@@ -504,13 +501,20 @@ impl SessionManager {
                     launch.removals = Some(self.env.deps.endpoints.gateway_env_names_for(harness));
                     *launch
                 } else {
+                    let cwd = tokio::fs::canonicalize(cwd).await.map_err(|_| failed())?;
                     let dir = tokio::fs::metadata(&cwd).await.map_err(|_| failed())?;
                     if !dir.is_dir() {
                         return Err(failed());
                     }
+                    if !self.env.worktrees.job_directory_matches(&cwd, checkout) {
+                        return Err(ServiceError::invalid(
+                            "Fleet cannot match the job directory to the session's worktree. \
+                             Start a session in the target worktree.",
+                        ));
+                    }
                     Launch::legacy(cwd)
                 };
-                prepared.checkout = agent.then(|| Arc::clone(&hold));
+                prepared.checkout = Some(Arc::clone(&hold));
                 let refusal = agent.then(|| access.clone());
                 prepared.access = access;
                 #[cfg(feature = "test-support")]
@@ -543,7 +547,8 @@ impl SessionManager {
             }
             let seat = if let Command::Start(_, _, lease, ..) = &command {
                 let live = live.ok_or_else(stopped)?;
-                if !matches!(live.phase(), Phase::Idle | Phase::Busy)
+                if lease.cancel_token().is_cancelled()
+                    || !matches!(live.phase(), Phase::Idle | Phase::Busy)
                     || live.jobs_revoked.load(Ordering::Acquire)
                     || live.mode_edits_pending()
                 {
@@ -636,7 +641,10 @@ impl Registry {
         access.checked(|| {
             let owners = self.pool.owners.lock();
             let seat = owners.get(&self.owner.0).ok_or_else(stopped)?;
-            if seat.stop.is_cancelled() || seat.jobs.len() != OPEN_LIMIT {
+            if seat.stop.is_cancelled()
+                || seat.jobs.len() != OPEN_LIMIT
+                || seat.jobs.values().any(|job| !job.agent)
+            {
                 return Err(full());
             }
             let ids = seat.jobs.keys().map(|key| key.id.as_str()).collect::<Vec<_>>().join(", ");
@@ -647,10 +655,10 @@ impl Registry {
         .map_err(|error| if error == stopped() { full() } else { error })
     }
 
-    fn setup_error(&self, key: &Key, fallback: ServiceError, failed: bool) -> ServiceError {
+    fn setup_error(&self, key: &Key, fallback: ServiceError, reader: Option<bool>) -> ServiceError {
         if let Some(seat) = self.pool.owners.lock().get_mut(&key.owner.0)
             && let Some(job) = seat.jobs.get_mut(key)
-            && (failed || job.failed)
+            && reader.is_none_or(|agent| job.agent == agent && job.failed)
         {
             job.failed = true;
             return start_error(&key.id);
@@ -663,12 +671,8 @@ impl Registry {
         self.store = Some(sessions.env.store().clone());
         let changed = Arc::clone(&self.changed);
         let mut replies = HashMap::<String, Reply>::new();
-        let mut hold = None::<Arc<super::env::Hold>>;
         loop {
             self.expire();
-            if self.active.is_empty() {
-                hold = None;
-            }
             let cutoff = {
                 let mut owners = self.pool.owners.lock();
                 let jobs = &owners[&session].jobs;
@@ -687,7 +691,6 @@ impl Registry {
                     .filter_map(|job| job.pid.map(|_| job.deadline + REAP_GRACE))
                     .min()
             };
-            let removal = hold.as_ref().map(|lease| lease.cancel_token().cancelled());
             tokio::select! {
                 biased;
                 () = changed.notified() => sessions.env.admission.maybe_victim(),
@@ -695,7 +698,6 @@ impl Registry {
                     self.pool.advance(session, None);
                     sessions.env.admission.maybe_victim();
                 }
-                Some(()) = futures::future::OptionFuture::from(removal), if !self.closed() => self.cancel(),
                 event = self.next() => match event {
                     Event::Closed => {
                         let Some(next) = self.renew_for_waiters() else { break };
@@ -720,7 +722,7 @@ impl Registry {
                 },
                 Some(command) = rx.recv() => match command {
                     Command::Start(argv, check, lease, refusal, receipt, reply) => {
-                        if refusal.is_none() { hold.get_or_insert(lease); } else { drop(lease); }
+                        drop(lease);
                         match self.start_observed(argv, check, receipt) {
                             Ok(key) => {
                                 #[cfg(feature = "test-support")]
@@ -878,7 +880,6 @@ impl Registry {
                 pause,
             } = launch;
             let permit = Reservation { checkout, ..permit };
-            let record = record.filter(|_| agent);
             #[cfg(feature = "test-support")]
             let delay = pool.reap_pause.lock().take();
             #[cfg(not(feature = "test-support"))]
@@ -889,8 +890,11 @@ impl Registry {
             let (permit, sent) = if let Some(record) = record.clone() {
                 let (prepared, written) = oneshot::channel();
                 let (send, start) = oneshot::channel::<fleet_proc::Started>();
-                pool.observers.spawn(async move {
-                    let result = record.write().await;
+                // Only agent jobs have a record for the shutdown drain to save.
+                let saving = agent.then(|| pool.observers.token());
+                tokio::spawn(async move {
+                    let _saving = saving;
+                    let result = if agent { record.write().await } else { Ok(()) };
                     let refused = result.is_err();
                     let _ = prepared.send(result);
                     if refused {
@@ -899,7 +903,9 @@ impl Registry {
                     let Ok(start) = start.await else {
                         record.end();
                         drop(permit);
-                        record.discard().await;
+                        if agent {
+                            record.discard().await;
+                        }
                         return;
                     };
                     let _ = receipt.send(record.key.id.clone());
@@ -907,9 +913,11 @@ impl Registry {
                     let _ = ready.send(());
                     let pid = start.pid;
                     let start_time = start.start;
-                    let identity = json!({"state": "unknown", "pid": pid, "start": start_time});
-                    let pending = record.clone();
-                    tokio::spawn(async move { pending.persist(identity).await });
+                    if agent {
+                        let identity = json!({"state": "unknown", "pid": pid, "start": start_time});
+                        let pending = record.clone();
+                        tokio::spawn(async move { pending.persist(identity).await });
+                    }
                     if let Some(delay) = delay {
                         let _ = delay.await;
                     }
@@ -917,6 +925,9 @@ impl Registry {
                         let _ = record.proof.set(exit.into());
                         record.end();
                         drop(permit);
+                        if !agent {
+                            return;
+                        }
                         let fallback = outcome.await.unwrap_or("error");
                         let cause = record.cause.get().map_or(fallback, |pair| pair.0);
                         let exit = JobStatus::from(Status::Exit(exit.into()));
@@ -959,7 +970,7 @@ impl Registry {
                                     return Err(stopped());
                                 }
                                 if let Some(record) = &tracking {
-                                    deadline = Some(record.start(limit)?);
+                                    deadline = Some(record.start(limit, agent)?);
                                 }
                                 start();
                                 Ok(())
@@ -1021,7 +1032,7 @@ impl Registry {
         self.lookup(key)
             .filter(|found| !matches!(found, Lookup::Complete(output) if output.agent))
             .map(|found| snapshot(key.id.clone(), found))
-            .ok_or_else(missing)
+            .ok_or_else(|| self.setup_error(key, missing(), Some(false)))
     }
 
     fn agent_snapshot(&mut self, key: &Key, stop: bool) -> ServiceResult<BackgroundJob> {
@@ -1042,7 +1053,7 @@ impl Registry {
             Some(Lookup::Complete(output)) if output.agent => {
                 Ok(snapshot(key.id.clone(), Lookup::Complete(output)))
             }
-            _ => Err(self.setup_error(key, missing(), false)),
+            _ => Err(self.setup_error(key, missing(), Some(true))),
         }
     }
 
@@ -1112,7 +1123,7 @@ impl Registry {
             return match result {
                 None => Event::Started(key),
                 Some(Err(error)) => {
-                    let error = self.setup_error(&key, error, true);
+                    let error = self.setup_error(&key, error, None);
                     Event::Failed(key, error)
                 }
                 Some(Ok(output)) => {
@@ -1237,11 +1248,12 @@ impl Record {
             .map(action)
     }
 
-    fn start(&self, limit: Duration) -> ServiceResult<Instant> {
+    fn start(&self, limit: Duration, agent: bool) -> ServiceResult<Instant> {
         self.update(|seat| {
             seat.jobs
                 .entry(self.key.clone())
                 .or_insert_with(|| Claim {
+                    agent,
                     deadline: Instant::now() + limit,
                     pid: None,
                     failed: false,
