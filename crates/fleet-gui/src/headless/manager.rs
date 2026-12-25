@@ -546,6 +546,17 @@ fn approval_shots(
     let opened = app.with_state(|s, _| s.commands.last() == Some(&Command::ListApprovals(0, None)));
     expect(opened, "open must read approvals")?;
     capture(app, "empty", &page)?;
+    {
+        let empty = app.cx.capture_screenshot(app.window.into())?;
+        page.stale_count = Some(2);
+        capture(app, "stale", &page)?;
+        let stale = app.cx.capture_screenshot(app.window.into())?;
+        let changed = empty
+            .enumerate_pixels()
+            .any(|(col, row, pixel)| col > empty.width() / 2 && pixel != stale.get_pixel(col, row));
+        expect(changed, "stale approvals must change the empty page")?;
+        page.stale_count = None;
+    }
     let row = |scope: ApprovalScope, origin: &str| -> serde_json::Result<ApprovalRow> {
         let label = match scope {
             ApprovalScope::Project(_) => "project demo".to_owned(),
