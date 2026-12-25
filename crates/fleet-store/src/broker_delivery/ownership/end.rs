@@ -126,6 +126,8 @@ pub(in crate::broker_delivery) fn settle_unused(
     if changed != 1 {
         return Err(refused(super::mismatch(conn, session, owner)?));
     }
+    conn.prepare_cached("DELETE FROM session_restart_turns WHERE session_id = ?1")?
+        .execute([session.as_bytes().as_slice()])?;
     let same_parent = owner_snapshot(conn, record.parent)?
         .is_some_and(|parent| Some(parent.key.incarnation) == owner.parent_incarnation);
     if !settle(

@@ -3503,6 +3503,135 @@ async fn restart_settles_an_unused_charged_start_once() {
     close(store).await;
 }
 
+#[tokio::test]
+async fn restart_input_committed_ignores_unsent_continuation_mark() {
+    for (continued, expected) in [
+        (false, "daemon_restarted"),
+        (true, "daemon_restarted_again"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fleet.db");
+        let (store, _issuer, running, accepted) = charged_input_fixture(&path).await;
+        let key = GenerationId::from(&running);
+        let turn = accepted.turn.unwrap().turn;
+        assert_eq!(accepted.phase, OwnerPhase::InputCommitted);
+        write_cmd(&store, WriteCmd::ClaimRestartTurn(key.child, turn))
+            .await
+            .unwrap();
+        close(store).await;
+        let db = Connection::open(&path).unwrap();
+        let data = serde_json::json!({
+            "interrupted": { "mid_turn": true, "continued": continued }
+        })
+        .to_string();
+        db.execute(
+            "UPDATE sessions SET data = ?2 WHERE id = ?1",
+            params![key.child.as_bytes(), data],
+        )
+        .unwrap();
+        drop(db);
+
+        let store = open(&path);
+        let import = cutover::activate_store(&store).await.unwrap();
+        for now in [Timestamp(20), Timestamp(30)] {
+            let errors = cutover::recover_generations_after_restart(&store, import, now, [])
+                .await
+                .unwrap();
+            assert_eq!(errors, [], "continued={continued}");
+            store
+                .read_blocking(|conn| {
+                    let owner = owner_snapshot(conn, key.child)?.unwrap();
+                    assert_eq!(owner.phase, OwnerPhase::Idle);
+                    assert!(!owner.slot_held && owner.turn.is_none());
+                    assert_eq!(crate::sessions::restart_turn(conn, key.child)?, None);
+                    let receipt = generation(conn, key)?.unwrap();
+                    assert_eq!(receipt.state, GenerationState::Settled);
+                    assert_eq!(receipt.record.status, DelegationStatus::Stopped);
+                    assert_eq!(
+                        receipt.record.reason.as_deref(),
+                        Some(expected),
+                        "continued={continued}"
+                    );
+                    let reports = unread(conn, key.parent, None, 2)?;
+                    assert_eq!(reports.len(), 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        close(store).await;
+    }
+}
+
+#[tokio::test]
+async fn restart_unused_reservation_clears_unsent_continuation_mark() {
+    for (continued, expected) in [
+        (false, "daemon_restarted"),
+        (true, "daemon_restarted_again"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fleet.db");
+        let (store, _issuer, running, reserved) = charged_reservation_fixture(&path).await;
+        let key = GenerationId::from(&running);
+        let claimed = TurnId::new();
+        assert_eq!(reserved.phase, OwnerPhase::Reserved);
+        assert!(reserved.slot_held && reserved.turn.is_none());
+        write_cmd(&store, WriteCmd::ClaimRestartTurn(key.child, claimed))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .read_blocking(|conn| crate::sessions::restart_turn(conn, key.child))
+                .unwrap(),
+            Some(claimed)
+        );
+        close(store).await;
+        let db = Connection::open(&path).unwrap();
+        let data = serde_json::json!({
+            "interrupted": { "mid_turn": true, "continued": continued }
+        })
+        .to_string();
+        db.execute(
+            "UPDATE sessions SET data = ?2 WHERE id = ?1",
+            params![key.child.as_bytes(), data],
+        )
+        .unwrap();
+        drop(db);
+
+        let store = open(&path);
+        let import = cutover::activate_store(&store).await.unwrap();
+        for now in [Timestamp(20), Timestamp(30)] {
+            let errors = cutover::recover_generations_after_restart(&store, import, now, [])
+                .await
+                .unwrap();
+            assert_eq!(errors, [], "continued={continued}");
+            store
+                .read_blocking(|conn| {
+                    let owner = owner_snapshot(conn, key.child)?.unwrap();
+                    assert_eq!(owner.phase, OwnerPhase::Idle);
+                    assert!(!owner.slot_held && owner.turn.is_none());
+                    assert_eq!(
+                        crate::sessions::restart_turn(conn, key.child)?,
+                        None,
+                        "continued={continued}"
+                    );
+                    let receipt = generation(conn, key)?.unwrap();
+                    assert_eq!(receipt.state, GenerationState::Settled);
+                    assert_eq!(receipt.record.status, DelegationStatus::Stopped);
+                    assert_eq!(
+                        receipt.record.reason.as_deref(),
+                        Some(expected),
+                        "continued={continued}"
+                    );
+                    let reports = unread(conn, key.parent, None, 2)?;
+                    assert_eq!(reports.len(), 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        close(store).await;
+    }
+}
+
 /// A delegate whose turn ended while it waits (`wait`) for its own delegates.
 async fn charged_wait_fixture(
     path: &Path,

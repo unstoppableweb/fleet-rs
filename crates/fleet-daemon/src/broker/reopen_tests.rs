@@ -27049,6 +27049,15 @@ async fn second_restart_leaves_a_delegate(crash: bool) {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rig.user_texts(root).await, Vec::<String>::new());
 
+    let other = rig.root().await;
+    let ended_child = rig
+        .delegate(
+            other,
+            "fake:chunks=9000,interval_ms=100,resume=0",
+            &"x".repeat(6000),
+        )
+        .await;
+
     let copy = crash.then(|| TempDir::new().unwrap());
     Box::pin(next_daemon(&mut rig, copy.as_ref())).await;
     rig.kernel.release_startup_wakes().await;
@@ -27064,10 +27073,52 @@ async fn second_restart_leaves_a_delegate(crash: bool) {
     let ended = record(&rig, root, delegate).await;
     assert_eq!(ended.reason.as_deref(), Some("daemon_restarted_again"));
 
+    wait_for("the unresumable delegate's idle tab turn ends", || async {
+        let row = rig.kernel.sessions.get(other).await.unwrap();
+        (row.last_turn.is_some() && row.state == SessionState::Idle).then_some(())
+    })
+    .await;
+    let other_texts = rig.user_texts(other).await;
+    assert_eq!(other_texts.len(), 1, "crash={crash}: {other_texts:?}");
+    {
+        let ended_line = format!(
+            "({ended_child}) was interrupted before it finished: the daemon restarted; \
+             its session has ended, so it cannot be continued; \
+             call fleet_delegate_output to see how far it got"
+        );
+        assert_eq!(
+            other_texts[0].matches(&ended_line).count(),
+            1,
+            "crash={crash}: {other_texts:?}"
+        );
+        assert!(
+            !other_texts[0].contains("fleet_delegate_message"),
+            "crash={crash}: {other_texts:?}"
+        );
+        let ended_rec = record(&rig, other, ended_child).await;
+        assert_eq!(ended_rec.generation, 1);
+        assert_eq!(ended_rec.reason.as_deref(), Some("daemon_restarted"));
+        let child_state = rig.state(ended_child).await;
+        if crash {
+            assert!(
+                matches!(child_state, SessionState::Failed { .. }),
+                "{child_state:?}"
+            );
+        } else {
+            assert_eq!(child_state, SessionState::Stopped);
+        }
+    }
+
     Box::pin(next_daemon(&mut rig, None)).await;
     rig.kernel.release_startup_wakes().await;
+    wait_for("both tabs are back", || async {
+        let sessions = &rig.kernel.sessions;
+        (sessions.is_live(root) && sessions.is_live(other)).then_some(())
+    })
+    .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(rig.user_texts(root).await, texts);
+    assert_eq!(rig.user_texts(other).await, other_texts);
     let args = json!({"delegate": delegate, "message": "go on"});
     let sent = rig.tool(root, "fleet_delegate_message", args).await;
     assert_eq!(sent["generation"], 3, "{sent}");

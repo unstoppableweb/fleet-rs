@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use fleet_core::SessionId;
 use fleet_core::Timestamp;
-use fleet_core::model::{HarnessKind, Interruption, Session, SessionState};
+use fleet_core::model::{HarnessKind, Interruption, InterruptionCause, Session, SessionState};
 use fleet_protocol::event::EventBody;
 use fleet_protocol::request::StopScope;
 use fleet_protocol::response::{
@@ -918,6 +918,26 @@ impl Env {
             hooks.settle_stopped_reopen(id).await?;
         }
         Ok(())
+    }
+
+    /// Whether `row` has ended and automatic recovery will not continue it.
+    pub(super) fn ended_for_restart(&self, row: &Session) -> bool {
+        if matches!(row.state, SessionState::Failed { .. }) {
+            return true;
+        }
+        let continues = row.interrupted.as_deref().is_some_and(|r| {
+            r.cause != InterruptionCause::UsageLimit && r.mid_turn && !r.continued
+        });
+        let due = matches!(&row.handoff, Some(h) if h.applying.is_some() || h.due.is_some());
+        let acp = row.harness.kind == HarnessKind::Acp
+            && self.drivers.get(HarnessKind::Acp).is_some_and(|d| {
+                let fallback = d.default_agent();
+                let agent = row.harness.agent.as_deref().or(fallback.as_deref());
+                super::ops::foreign_acp_identity(row, agent)
+                    || (d.uses_acp_journal() && row.native.id.is_none())
+            });
+        row.state == SessionState::Stopped
+            && (!continues || (!due && !acp && self.resume_blocker(row).is_some()))
     }
 
     /// Why `session` cannot be resumed, or `None` when it can.

@@ -685,11 +685,15 @@ async fn interrupt(
     }) {
         let session = record.child;
         if reserved.turn.is_none() && reserved.wait.is_none() {
+            let Ok(again) = read(store, move |conn| continuation_cut(conn, session, None)).await
+            else {
+                return false;
+            };
             return retry(
                 store,
                 Write::SettleUnused {
                     operation: Uuid::now_v7(),
-                    record: interrupted_record(record, now, None, false),
+                    record: interrupted_record(record, now, None, again),
                     owner: reserved.key,
                     report: true,
                 },
@@ -761,9 +765,10 @@ async fn interrupt(
     }
     let id = GenerationId::from(&record);
     let turn = owner.and_then(|owner| owner.turn).map(|turn| turn.turn);
+    let sent = turn.filter(|_| !matches!(cessation, Some(EndEvidence::DefinitelyUnsent(_))));
     let Ok((unresolved, again)) = read(store, move |conn| {
         let unresolved = steer::unresolved_for_run(conn, id, turn)?;
-        Ok((unresolved, continuation_cut(conn, id.child, turn)?))
+        Ok((unresolved, continuation_cut(conn, id.child, sent)?))
     })
     .await
     else {

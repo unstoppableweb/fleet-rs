@@ -51,6 +51,8 @@ pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
 pub(super) const DAEMON_RESTARTED_WAITING: &str = "daemon_restarted_waiting";
 /// Why a delegate that a restart cut in its restart continuation is settled.
 pub(super) const DAEMON_RESTARTED_AGAIN: &str = "daemon_restarted_again";
+/// In-memory reason for a restart report whose delegate session has ended.
+pub(super) const DAEMON_RESTARTED_ENDED: &str = "daemon_restarted_ended";
 /// Rows read per store query while recovering; recovery pages through all.
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
@@ -3054,15 +3056,25 @@ impl Inner {
             if self.state.lock().notices_in(parent, life).is_none() {
                 return;
             }
-            let read = self
-                .deps
-                .store
-                .read(move |conn| unread(conn, parent, cursor, UNREAD_PAGE));
+            let sessions = Arc::clone(&self.sessions);
+            let read = self.deps.store.read(move |conn| {
+                let page = unread(conn, parent, cursor, UNREAD_PAGE)?;
+                let mut ended = HashSet::new();
+                for entry in page.iter().filter_map(durable_entry) {
+                    if super::notice::restarted(&entry)
+                        && let Some(row) = fleet_store::sessions::get(conn, entry.child)?
+                        && sessions.ended_for_restart(&row)
+                    {
+                        ended.insert(entry.child);
+                    }
+                }
+                Ok((page, ended))
+            });
             let page = tokio::select! {
                 () = self.deps.shutdown.cancelled() => return,
                 page = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, read) => page,
             };
-            let Ok(Ok(page)) = page else {
+            let Ok(Ok((page, ended))) = page else {
                 if delay == REPORT_READ_RETRY_MIN {
                     tracing::warn!(%parent, "retrying an unread delegation report page");
                 }
@@ -3080,6 +3092,9 @@ impl Inner {
             let now = tokio::time::Instant::now().into_std();
             for mut entry in page.iter().filter_map(durable_entry) {
                 Self::mark_released(&mut st, parent, &mut entry);
+                if super::notice::restarted(&entry) && ended.contains(&entry.child) {
+                    entry.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
+                }
                 entry.hold = if wakes && super::notice::left_by_restart(&entry) {
                     st.hold_startup_wake(parent);
                     Hold::UntilOpen

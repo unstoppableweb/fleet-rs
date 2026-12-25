@@ -2599,6 +2599,10 @@ impl SessionManager {
         matches!(self.env.index.get(id), Some(index::Slot::Opening(_)))
     }
 
+    pub(crate) fn ended_for_restart(&self, row: &Session) -> bool {
+        self.env.ended_for_restart(row)
+    }
+
     /// Stops every session in `worktree` for a forced removal (the
     /// architecture's "kill processes in sessions bound to it") and returns
     /// once none holds the checkout any more. Call it after

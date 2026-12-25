@@ -10483,8 +10483,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     parent hears of the end only
     if the wait began in the last run (`broker.run-started` in `kv`, else within
     24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
-    that was idle at the restart gets one turn for these reports, and for a
-    `daemon_restarted_again`, which recovery does not continue. A turn cut under
+    that was idle at the restart gets one turn for these reports, for a
+    `daemon_restarted_again`, and for a restart report whose delegate session
+    has ended (`Stopped` or `Failed`) and cannot be continued automatically. A turn cut under
     a wait whose end nobody hears is not continued automatically, but by a message.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
