@@ -10431,7 +10431,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     descendants of a tree stop `ancestor_stopped`; a client's plain stop
     `stopped`; an interrupted turn `interrupted`; work left running by a
     previous daemon, or a delegate cut off by the shutdown, `daemon_restarted`
-    (status `stopped` for interrupted turns), or `daemon_restarted_waiting` for
+    (status `stopped` for interrupted turns), `daemon_restarted_again` for a turn
+    that was itself a restart continuation, or `daemon_restarted_waiting` for
     one that waited with no turn of its own; a child that could not
     start `launch_failed: …`. The stopper's own parent is not sent a notice,
     unless it is a delegate waiting for its delegates (its turn over) and this
@@ -10462,7 +10463,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     parent hears of the end only
     if the wait began in the last run (`broker.run-started` in `kv`, else within
     24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
-    that was idle at the restart gets one turn for these reports. A turn cut under
+    that was idle at the restart gets one turn for these reports, and for a
+    `daemon_restarted_again`, which recovery does not continue. A turn cut under
     a wait whose end nobody hears is not continued automatically, but by a message.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
