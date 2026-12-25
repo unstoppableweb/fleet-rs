@@ -10745,7 +10745,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     gateway environment removal set. After fleetd publishes the per-session
     MCP route, it starts the release task. The task waits for the worktree
     lease index without delaying the server. Embedded hosts without HTTP
-    explicitly call the same release after kernel open.
+    explicitly call the same release after kernel open. If restart recovery has
+    started, the release also waits for its end, for at most 2 minutes.
 
     <details>
     <summary>Report-debt settlement design (not implemented)</summary>

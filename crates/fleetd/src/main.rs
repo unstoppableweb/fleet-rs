@@ -240,6 +240,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
     #[cfg(not(windows))]
     let server = Server::bind_locked(std::sync::Arc::clone(&kernel), server_options, lock)?;
     signals::spawn(server.stop_token(), supervisor.clone())?;
+    // First, so that the release waits for the end of this recovery.
+    kernel.start_restart_recovery();
     tokio::spawn(async move { kernel.release_startup_wakes().await });
     let remote = remote::start(remote_service, remote_connector);
 
