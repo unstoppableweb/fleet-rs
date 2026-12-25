@@ -1175,6 +1175,23 @@ async fn turn_end_during_the_archive_wait_quarantines_instead_of_retiring() {
         .expect("stop exceeded the Codex exit grace")
         .unwrap();
     assert_eq!(rig.state(late.id).await, SessionState::Stopped);
+    // That late end is proof only: the turn is recorded one time.
+    let id = late.id;
+    let turn = rig.kernel.sessions.get(id).await.unwrap().last_turn;
+    let turn = turn.unwrap().turn;
+    let record = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::turns::get(conn, id, turn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.started_at < record.ended_at.unwrap());
+    let page = fleet_protocol::page::PageRequest::default();
+    let page = rig.kernel.sessions.transcript(id, page).await.unwrap();
+    let is_end = |item: &&fleet_core::event::Item| matches!(item.body, ItemBody::TurnEnd(_));
+    assert_eq!(page.items.iter().filter(is_end).count(), 1);
     assert_eq!(factory.stops.load(Ordering::SeqCst), 0);
     assert!(matches!(
         rig.state(busy.id).await,

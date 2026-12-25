@@ -10234,9 +10234,10 @@ impl Actor {
         let native_end = source == TurnEndSource::Provider
             && !self.live.handle.start_was_refused(turn)
             && (history_proven || self.live.handle.history_turn_closed(turn));
+        // The proof of a turn that already ended here, while the session closes.
+        let drained = self.turn.is_none() && self.pending_turn.is_none();
+        let tail = history_proven && self.closing.is_some() && drained;
         if !known && (self.history_checkpoint == Some(turn) || self.owned_history.contains(&turn)) {
-            let drained = self.turn.is_none() && self.pending_turn.is_none();
-            let tail = history_proven && self.closing.is_some() && drained;
             if self.history_checkpoint == Some(turn) && native_end && (tail || !self.is_busy()) {
                 self.history_quiet = Some(turn);
                 Box::pin(self.env.note_history_closure(self.id, turn)).await;
@@ -10314,7 +10315,7 @@ impl Actor {
                     && !compacting
                     && matches!(outcome, TurnOutcome::Completed | TurnOutcome::Failed { .. })
             });
-        if !known && !self.state.is_busy() {
+        if !known && (tail || !self.state.is_busy()) {
             // A stray end for a turn we never saw: report it, change nothing.
             tracing::debug!(session = %self.id, %turn, "TurnEnded for unknown turn");
             self.emitter.emit(EventKind::TurnEnded {
