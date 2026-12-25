@@ -128,6 +128,13 @@ fn reply(result: Result<String, ToolError>) -> CallToolResult {
     match result {
         Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
         Err(ToolError::Client(fleet_client::ClientError::Daemon(error)))
+            if error.code == fleet_protocol::ErrorCode::Timeout && error.stop_accepted =>
+        {
+            CallToolResult::success(vec![ContentBlock::text(
+                r#"{"state":"Stopping","status":"in_progress"}"#,
+            )])
+        }
+        Err(ToolError::Client(fleet_client::ClientError::Daemon(error)))
             if error.code == fleet_protocol::ErrorCode::StateMismatch
                 || error.code == fleet_protocol::ErrorCode::Conflict && error.holder.is_some() =>
         {
@@ -963,7 +970,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_stop",
-        description = "DESTRUCTIVE: end a session's agent for good unless someone reopens it with fleet_session_resume (use fleet_session_park to keep it resumable). Its transcript is kept. scope=tree also stops every delegated descendant.",
+        description = "DESTRUCTIVE: end a session's agent for good unless someone reopens it with fleet_session_resume (use fleet_session_park to keep it resumable). Its transcript is kept. scope=tree also stops every delegated descendant. Stopping means the daemon accepted Stop but has not returned the result. Check the session before resuming.",
         annotations(
             title = "Stop session",
             read_only_hint = false,
@@ -2182,7 +2189,8 @@ impl FleetMcp {
 
     async fn session_stop(&self, args: SessionScopedArgs) -> Result<String, ToolError> {
         let id = parse_id::<SessionId>("session", "ses", &args.session)?;
-        let meta = meta(args.idempotency_key)?;
+        let mut meta = meta(args.idempotency_key)?;
+        meta.deadline_ms = Some(25_000);
         let client = self.client().await?;
         let body = RequestBody::StopSession {
             id,

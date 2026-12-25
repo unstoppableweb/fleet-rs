@@ -508,6 +508,7 @@ pub enum Update {
         /// The route the request was about.
         route: crate::model::FocusRoute,
     },
+    StopSettled(SessionId, Option<String>),
     /// An action on a session failed; shown as a notice on that session's
     /// page and no other.
     SessionActionFailed {
@@ -1238,6 +1239,7 @@ pub(crate) struct Inbox {
 /// Where a failed action is reported. Computed before the action is consumed.
 #[derive(Debug, Clone)]
 enum FailureTarget {
+    Stop(SessionId),
     Worktree(WorktreeId),
     Project(ProjectId),
     /// A rename of a worktree group, shown in its configure popover.
@@ -1317,8 +1319,8 @@ impl FailureTarget {
             Action::SendTurn { session, .. } | Action::Steer { session, .. } => {
                 Self::Message { session: *session }
             }
+            Action::Stop { session, .. } => Self::Stop(*session),
             Action::Interrupt { session, .. }
-            | Action::Stop { session, .. }
             | Action::Park(session)
             | Action::Resume(session)
             | Action::Fork(session)
@@ -1338,6 +1340,7 @@ impl FailureTarget {
     /// daemon's row (`session::run`).
     fn accepted(&self) -> Option<Update> {
         match self {
+            Self::Stop(session) => Some(Update::StopSettled(*session, None)),
             Self::Message { session } => Some(Update::MessageSettled {
                 session: *session,
                 result: Ok(()),
@@ -1352,6 +1355,7 @@ impl FailureTarget {
 
     fn refused(self, message: String, precondition: bool) -> Update {
         match self {
+            Self::Stop(session) => Update::StopSettled(session, Some(message)),
             Self::General => Update::ActionFailed(message),
             Self::Worktree(worktree) => Update::WorktreeActionFailed {
                 worktree,

@@ -2915,7 +2915,11 @@ impl SessionView {
             id: slot.id(),
             title: SharedString::from(row.title.to_string()),
             glyph: GlyphState::for_session(&s.model, row),
-            state_text: s.model.state_text(row),
+            state_text: if s.stopping.contains(&slot.id()) {
+                "Stopping".into()
+            } else {
+                s.model.state_text(row)
+            },
             state: row.state.clone(),
             rows: slot.len(),
             phase: slot.phase().clone(),

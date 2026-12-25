@@ -1567,6 +1567,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 - `stop` ends the agent (`--tree` also stops every descendant). Stopping only the
   parent ends pending retries for its delegates. Other delegate work continues.
   A stopped session is resumed by the next `send` (if it can resume).
+  `Stopping` means the command is waiting for the result. A second Stop
+  joins the active stop. Wait for the result before you resume the session.
   A Codex thread unload that is not confirmed is handled as for `park`: the
   session stops, its siblings keep running, and a resume or fork waits for the
   old process (retryable `unavailable` after 60 s). If the session's running
