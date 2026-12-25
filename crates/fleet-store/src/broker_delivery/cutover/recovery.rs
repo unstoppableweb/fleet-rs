@@ -284,7 +284,7 @@ async fn recover(
                 let outcome = commit_broker_settlement(
                     store,
                     Uuid::now_v7(),
-                    interrupted_record(record, now, None),
+                    interrupted_record(record, now, None, false),
                     true,
                 )
                 .await;
@@ -525,7 +525,8 @@ pub fn process_recovery_write(
                 .filter(|entry| entry.state == GenerationState::Active)
                 .ok_or_else(|| refused("reservation_stale"))?;
             let unresolved = steer::unresolved_for_run(conn, id, Some(turn.turn))?;
-            let mut record = interrupted_record(entry.record, now, unresolved);
+            let again = continuation_cut(conn, session, Some(turn.turn))?;
+            let mut record = interrupted_record(entry.record, now, unresolved, again);
             if expiry {
                 record.status = DelegationStatus::Failed;
                 record.reason = Some("background_wait_timeout".into());
@@ -760,10 +761,9 @@ async fn interrupt(
     }
     let id = GenerationId::from(&record);
     let turn = owner.and_then(|owner| owner.turn).map(|turn| turn.turn);
-    let ran = record.status == DelegationStatus::Running;
     let Ok((unresolved, again)) = read(store, move |conn| {
         let unresolved = steer::unresolved_for_run(conn, id, turn)?;
-        Ok((unresolved, ran && continuation_cut(conn, id.child, turn)?))
+        Ok((unresolved, continuation_cut(conn, id.child, turn)?))
     })
     .await
     else {
