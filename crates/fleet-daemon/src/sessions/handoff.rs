@@ -1046,7 +1046,7 @@ impl Env {
                 state.applying = rebuilt.then_some(item_id);
                 // Listed by this failed transition.
                 state.stopped.clear();
-                if resumed && error.conversation_gone {
+                if resumed && error.resume_reply == Some(&crate::error::SESSION_GONE) {
                     state.earlier.retain(|e| e.harness != pending.harness);
                 }
                 if fleet_core::handoff::is_absent(&row.handoff) {

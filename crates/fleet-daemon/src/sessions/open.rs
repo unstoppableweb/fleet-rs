@@ -1072,6 +1072,9 @@ async fn open_session_inner(
                 (HarnessKind::Acp, HarnessError::Auth(_)) => Some(
                     &"The agent needs you to sign in. Sign in with the agent's own program, then resume again.",
                 ),
+                _ if handoff.is_some() && cause.conversation_gone() => {
+                    Some(&crate::error::SESSION_GONE)
+                }
                 _ => None,
             };
             // Fleet ended the open itself: only its own checks make these two errors.
@@ -1079,7 +1082,6 @@ async fn open_session_inner(
                 cause,
                 HarnessError::LaunchCancelled | HarnessError::AuthorityChanged
             );
-            let gone = cause.conversation_gone();
             let mut error = refusal.lock().take().unwrap_or_else(|| match e {
                 _ if ended && caller.is_cancelled() => HarnessError::LaunchCancelled.into(),
                 e => e.into(),
@@ -1091,7 +1093,6 @@ async fn open_session_inner(
                 error = error.not_sent();
             }
             error.harness_open = !ended;
-            error.conversation_gone = gone;
             record_failed_open_model_choice(
                 &env,
                 &mut session,
