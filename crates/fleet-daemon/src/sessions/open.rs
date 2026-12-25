@@ -1072,6 +1072,9 @@ async fn open_session_inner(
                 (HarnessKind::Acp, HarnessError::Auth(_)) => Some(
                     &"The agent needs you to sign in. Sign in with the agent's own program, then resume again.",
                 ),
+                _ if handoff.is_some() && cause.conversation_gone() => {
+                    Some(&crate::error::SESSION_GONE)
+                }
                 _ => None,
             };
             // Fleet ended the open itself: only its own checks make these two errors.

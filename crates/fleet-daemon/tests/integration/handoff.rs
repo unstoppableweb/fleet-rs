@@ -125,6 +125,8 @@ struct Log {
     fake_fails: AtomicBool,
     history_limit: AtomicBool,
     open_error: Mutex<Option<HarnessError>>,
+    /// The next open reports here and never answers.
+    open_hangs: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Each opened harness session's event sink, in open order.
     sinks: Mutex<Vec<EventSink>>,
 }
@@ -227,6 +229,11 @@ impl HarnessDriver for Probe {
             return Err(HarnessError::Unavailable("probe refuses to open".into()));
         }
         self.log.open_error.lock().take().map_or(Ok(()), Err)?;
+        let hangs = self.log.open_hangs.lock().take();
+        if let Some(entered) = hangs {
+            entered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }
         let mut spec = spec;
         // The inner fake is the Fake kind whatever this probe reports.
         spec.harness.kind = HarnessKind::Fake;
@@ -3150,6 +3157,62 @@ async fn a_return_resumes_the_earlier_conversation() {
     );
     let items = rig.items(s.id).await;
     assert!(transitions(&items).last().unwrap().1.resumed);
+}
+
+/// Every other end of a return keeps the conversation for the next switch.
+#[tokio::test]
+async fn only_the_agents_own_answer_drops_the_earlier_conversation() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "first").await.unwrap();
+    let saved = Some(rig.get(id).await.native);
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "away").await.unwrap();
+    let earlier = async || {
+        let handoff = rig.get(id).await.handoff?;
+        handoff.earlier.first().map(|e| e.native.clone())
+    };
+    for end in [
+        HarnessError::Timeout("synthetic"),
+        HarnessError::Closed,
+        HarnessError::Busy,
+        HarnessError::Unavailable("synthetic".into()),
+        HarnessError::Unsupported("synthetic"),
+        HarnessError::Protocol("thread/resume: synthetic".into()),
+        HarnessError::Auth("no rollout found for thread id synthetic".into()),
+        HarnessError::Launch {
+            program: "claude".into(),
+            message: "exit code 1".into(),
+        },
+    ] {
+        let end_text = format!("{end:?}");
+        rig.queue(id, FAKE, None, false).await.unwrap();
+        *rig.log.open_error.lock() = Some(end);
+        rig.turn(id, "back").await.unwrap_err();
+        assert_eq!(earlier().await, saved, "{end_text}");
+    }
+    // Fleet's own limit of 120 seconds. The clock stops only inside the open.
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    let (entered, opening) = tokio::sync::oneshot::channel();
+    *rig.log.open_hangs.lock() = Some(entered);
+    let sending = send_guarded(&rig, id, TurnInput::text("back"), None);
+    opening.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::time::resume();
+    let error = sending.await.unwrap().unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Timeout);
+    assert_eq!(earlier().await, saved);
+    // The agent's own answer.
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    let gone = "thread/resume: no rollout found for thread id synthetic";
+    *rig.log.open_error.lock() = Some(HarnessError::Protocol(gone.into()));
+    rig.turn(id, "back").await.unwrap_err();
+    assert_eq!(earlier().await, None);
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    rig.turn(id, "fresh").await.unwrap();
+    let opens = rig.opens_of(HarnessKind::Fake);
+    assert_eq!(opens.last().unwrap().resume, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
