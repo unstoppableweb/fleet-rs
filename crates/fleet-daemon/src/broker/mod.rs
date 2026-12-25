@@ -143,7 +143,6 @@ use fleet_store::slot_reservation::ReservationIssuer;
 use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::AgentLimits;
@@ -984,17 +983,19 @@ impl SessionHooks for Hooks {
         })
     }
 
-    fn settle_stopped_reopen(
-        &self,
-        session: SessionId,
-        reopen: CancellationToken,
-    ) -> BoxFuture<'_, ServiceResult<()>> {
+    fn settle_stopped_reopen(&self, session: SessionId) -> BoxFuture<'_, ServiceResult<()>> {
         Box::pin(async move {
             if let Some(inner) = self.0.upgrade() {
-                inner.settle_stopped_reopen(session, reopen).await?;
+                inner.settle_stopped_reopen(session).await?;
             }
             Ok(())
         })
+    }
+
+    fn reopen_stopped(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.drop_held_followup(&mut inner.state.lock(), session);
+        }
     }
 
     fn reopen_ended(&self, session: SessionId, id: ReopenId) {

@@ -38,7 +38,6 @@ use fleet_protocol::response::{
 };
 use fleet_store::{SessionStateTag, WriteCmd};
 use futures::stream::{self, StreamExt as _};
-use tokio_util::sync::CancellationToken;
 
 use super::actor::Emitter;
 use super::admission::Wait;
@@ -684,9 +683,8 @@ impl Env {
                     .await
                     .map_err(|_| gate_error())??;
                 self.check_reopen_guard(guard).await?;
-                let stop = CancellationToken::new();
-                let settled = self.settle_stopped_reopen(id, stop.clone());
-                self.stoppable_reopen(id, stop, settled).await?;
+                self.stoppable_reopen(id, self.settle_stopped_reopen(id))
+                    .await?;
                 let mut writer_reopen = match self.hooks() {
                     Some(hooks) => hooks.begin_writer_reopen(id).await?,
                     None => None,
@@ -915,13 +913,9 @@ impl Env {
         Ok(())
     }
 
-    pub(super) async fn settle_stopped_reopen(
-        &self,
-        id: SessionId,
-        reopen: CancellationToken,
-    ) -> ServiceResult<()> {
+    pub(super) async fn settle_stopped_reopen(&self, id: SessionId) -> ServiceResult<()> {
         if let Some(hooks) = self.hooks() {
-            hooks.settle_stopped_reopen(id, reopen).await?;
+            hooks.settle_stopped_reopen(id).await?;
         }
         Ok(())
     }

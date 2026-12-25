@@ -28,7 +28,6 @@ use fleet_store::broker_delivery::{
 use fleet_store::delegations;
 use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
@@ -1349,6 +1348,9 @@ impl Inner {
             return scope;
         }
         st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
+        if ev.state == SessionState::Stopped && !shutting_down {
+            self.drop_held_followup(&mut st, ev.session);
+        }
         if delivery {
             st.senders.remove(&ev.session);
             st.cancel_waiting_person_sends(ev.session);
@@ -1582,7 +1584,7 @@ impl Inner {
             if outcome.reason.as_deref() == Some("cancelled_before_submission")
                 && let Some(run) = st.runs.get_mut(&child)
             {
-                run.resume_after_stop = Some(CancellationToken::new());
+                run.resume_after_stop = true;
             }
             self.begin_durable_settlement_proved(
                 st,
@@ -2316,11 +2318,7 @@ impl Inner {
 
     fn can_follow(run: &super::state::Run, status: DelegationStatus) -> bool {
         status == DelegationStatus::Completed
-            || (status == DelegationStatus::Stopped
-                && run
-                    .resume_after_stop
-                    .as_ref()
-                    .is_some_and(|reopen| !reopen.is_cancelled()))
+            || (status == DelegationStatus::Stopped && run.resume_after_stop)
     }
 
     fn continues(run: &super::state::Run, status: DelegationStatus) -> bool {
@@ -2424,7 +2422,7 @@ impl Inner {
                 run.settling = false;
                 run.settlement_pending = false;
                 run.settlement_retry = None;
-                run.resume_after_stop = None;
+                run.resume_after_stop = false;
                 run.pending_end = None;
                 run.reset_turns(false);
                 run.retry_wait = None;
@@ -2965,7 +2963,6 @@ impl Inner {
     pub(super) async fn settle_stopped_reopen(
         self: &Arc<Self>,
         child: SessionId,
-        reopen: CancellationToken,
     ) -> ServiceResult<()> {
         if self.delivery.get().is_none() {
             return Ok(());
@@ -2977,7 +2974,7 @@ impl Inner {
                 && let Some(run) = st.runs.get_mut(&child)
             {
                 if ended.status == DelegationStatus::Stopped {
-                    run.resume_after_stop = Some(reopen);
+                    run.resume_after_stop = true;
                 }
                 if !run.settling && run.pending_end.take().is_some() {
                     let outcome =
