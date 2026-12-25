@@ -759,10 +759,10 @@ impl Render for ConfirmRemovePlugin {
         let mut label = "Remove plugin";
         let mut disabled = busy;
         if let Some(key) = &self.approval {
-            label = "Disable approval";
+            label = "Remove approval";
             let message = self.state.read(cx).manager.confirmation(key);
             disabled |= message.is_none();
-            dialog = Dialog::new(format!("Disable approval for {}?", key.id)).subtitle(
+            dialog = Dialog::new(format!("Remove approval for {}?", key.id)).subtitle(
                 message.unwrap_or_else(|| "Approval unavailable. Check the list again.".into()),
             );
         } else if let Some(usage) = &usage

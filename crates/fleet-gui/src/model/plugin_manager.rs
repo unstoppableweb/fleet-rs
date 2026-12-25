@@ -241,6 +241,7 @@ pub struct ManagerModel {
     pub(crate) editing: bool,
     pub(crate) project_change: Option<String>,
     pub(crate) approval_note: Option<Result<String, String>>,
+    pub(crate) refresh_note: Option<&'static str>,
     usage: Option<Vec<PluginUsage>>,
     running: Option<Running>,
     finished: Option<Finished>,

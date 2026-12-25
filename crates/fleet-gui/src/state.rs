@@ -1162,9 +1162,27 @@ impl AppState {
                     if !(first..=latest).contains(&read) || (cursor && read != latest) {
                         continue;
                     }
+                    let closed = "The list is no longer open, load it again.";
+                    if cursor && result.as_ref().is_err_and(|error| error == closed) {
+                        self.read_approvals(None, cx);
+                        continue;
+                    }
+                    self.manager.refresh_note = None;
                     if read > first {
+                        if result.is_err() && matches!(self.manager.approvals, Some(Ok(_))) {
+                            self.manager.approval_floor = read;
+                            self.manager.refresh_note = Some("Could not refresh approvals.");
+                            changed = true;
+                            continue;
+                        }
                         self.manager.after = None;
-                        self.clear_approval_confirmation();
+                        if let Some(key) = &self.manager.disable
+                            && let Some(row) = self.manager.approval(key)
+                            && !result.as_ref().is_ok_and(|page| page.rows.contains(row))
+                        {
+                            self.clear_approval_confirmation();
+                            self.manager.refresh_note = Some("Approval changed. Check it again.");
+                        }
                     }
                     self.manager.approval_floor = read;
                     self.manager.approvals = Some(result);
@@ -1178,7 +1196,7 @@ impl AppState {
                             .split_once(": session approvals: ")
                             .and_then(|(_, rest)| rest.split_once('.'))
                             .map_or("count unavailable", |(counts, _)| counts);
-                        let next = "You can disable them below.";
+                        let next = "You can remove their approvals below.";
                         *text = format!("{change} Session copies stay approved: {copies}. {next}");
                     }
                     self.manager.approval_note = Some(result);
@@ -2433,6 +2451,7 @@ impl AppState {
         let read = self.manager.approval_read;
         self.manager.approval_floor = read;
         self.manager.after.clone_from(&after);
+        self.manager.refresh_note = Some("Loading approvals…");
         self.manager.approvals = None;
         self.clear_approval_confirmation();
         self.send_command(Command::ListApprovals(read, after), cx);

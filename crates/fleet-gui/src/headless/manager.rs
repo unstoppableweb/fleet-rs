@@ -580,19 +580,18 @@ fn approval_shots(
     page.rows.insert(0, new);
     page.unseen = 1;
     capture(app, "new", &page)?;
-    let expired = (None, page.rows[0].key.scope, "expired".into());
-    app.with_state(|s, cx| s.read_approvals(Some(expired), cx));
-    let read = app.with_state(|s, _| s.manager.approval_read);
-    let closed = "The list is no longer open, load it again.";
-    app.push(&mut vec![Update::Approvals(read, Err(closed.into()))]);
-    app.settle();
-    let first = Command::ListApprovals(0, None);
-    let restarted = app.with_state(|s, _| s.commands.last() == Some(&first));
-    expect(restarted, "an expired cursor must load page one")?;
-    let expected = "Approval for notes is off in project demo. Session copies stay approved: 1 on, 1 off. You can disable them below.";
+    let expected = "Approval for notes is off in project demo. Session copies stay approved: 1 on, 1 off. You can remove their approvals below.";
     for (index, action) in [(0, ApprovalAction::Seen), (1, ApprovalAction::Disable)] {
         let key = page.rows[index].key.clone();
         let cursor = Some((None, key.scope, "opaque".into()));
+        app.with_state(|s, cx| s.read_approvals(cursor.clone(), cx));
+        let read = app.with_state(|s, _| s.manager.approval_read);
+        let closed = "The list is no longer open, load it again.";
+        app.push(&mut vec![Update::Approvals(read, Err(closed.into()))]);
+        app.settle();
+        let first = Command::ListApprovals(0, None);
+        let restarted = app.with_state(|s, _| s.commands.last() == Some(&first));
+        expect(restarted, "an expired cursor must load page one")?;
         app.with_state(|s, cx| s.read_approvals(cursor, cx));
         let old = app.with_state(|s, _| s.manager.approval_read);
         app.push(&mut vec![Update::Approvals(old, Ok(page.clone()))]);
@@ -605,22 +604,28 @@ fn approval_shots(
             let both = counts.is_some_and(|text| text.contains("1 on, 1 off"));
             expect(!busy && both, "show both counts before confirmation")?;
             capture(app, "confirm", &page)?;
-            let refresh = |app: &mut HeadlessApp, result| {
-                let changed = EventBody::CatalogChanged(Catalog::Plugins);
-                app.push(&mut vec![Update::Event(changed)]);
-                app.settle();
-                let read = app.with_state(|s, _| s.manager.approval_read);
-                app.push(&mut vec![Update::Approvals(read, result)]);
-                app.settle();
-            };
-            refresh(app, Err("busy".into()));
+            let changed = EventBody::CatalogChanged(Catalog::Plugins);
+            app.push(&mut vec![Update::Event(changed)]);
+            app.settle();
+            let refresh = app.with_state(|state, _| state.manager.approval_read);
+            let next = || Update::Event(EventBody::CatalogChanged(Catalog::Plugins));
+            let failed = Update::Approvals(refresh, Err("busy".into()));
+            app.push(&mut vec![failed, next()]);
+            app.settle();
             let kept = app.with_state(|s, _| s.manager.approval(&key).is_some());
             expect(kept && app.has_overlay(), "failed refresh lost approvals")?;
-            refresh(app, Ok(page.clone()));
+            let note = |app: &mut HeadlessApp| app.with_state(|s, _| s.manager.refresh_note);
+            expect(note(app).is_some(), "explain the failed refresh")?;
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(page.clone())), next()]);
+            app.settle();
             expect(app.has_overlay(), "the same approval must keep its dialog")?;
             let mut changed = page.clone();
             changed.rows[index].session_copies = Some("2 on, 0 off".into());
-            refresh(app, Ok(changed));
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(changed))]);
+            app.settle();
+            expect(note(app).is_some(), "explain the changed approval")?;
             expect(
                 !app.has_overlay() && app.with_state(|state, _| state.manager.after.is_none()),
                 "new counts must close the dialog and replace the older page",
