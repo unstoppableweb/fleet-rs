@@ -414,6 +414,8 @@ pub fn render_manager_shots(dir: &Path) -> Result<Vec<PathBuf>> {
     // -- remove, with who uses it ---------------------------------------------
     app.with_state(|s, cx| s.request_remove_plugin("ud-perf".into(), cx));
     expect(app.has_overlay(), "Remove did not ask for a confirmation")?;
+    app.with_state(|s, cx| s.read_approvals(None, cx));
+    expect(app.has_overlay(), "refresh closed plugin removal")?;
     shot(&mut app, "plugins-remove-dark.png")?;
     app.toggle_theme();
     shot(&mut app, "plugins-remove-light.png")?;
@@ -594,6 +596,12 @@ fn approval_shots(
             let both = counts.is_some_and(|text| text.contains("1 on, 1 off"));
             expect(!busy && both, "show both counts before confirmation")?;
             capture(app, "confirm", &page)?;
+            app.with_state(|s, cx| s.read_approvals(None, cx));
+            expect(!app.has_overlay(), "refresh left Disable open")?;
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+            app.settle();
+            app.with_state(|s, cx| s.request_approval(key.clone(), action, cx));
             app.dismiss_overlay();
             app.with_state(|s, cx| s.edit_approval(key.clone(), action, cx));
         }

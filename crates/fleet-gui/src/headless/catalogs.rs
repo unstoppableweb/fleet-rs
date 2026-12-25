@@ -14,6 +14,7 @@ use std::rc::Rc;
 use anyhow::{Result, anyhow};
 use fleet_core::ProjectId;
 use fleet_core::model::{NativeRef, Session, SessionState};
+use fleet_core::plugins::ApprovalPage;
 use fleet_protocol::{Catalog, EventBody};
 
 use super::{HeadlessApp, expect};
@@ -245,6 +246,7 @@ pub fn run_catalog_check() -> Result<Vec<CatalogStep>> {
 
     // The plugin manager: the catalog and its usage, once for fifty events.
     check.app.with_state(|s, cx| s.open_plugins_page(None, cx));
+    let first = check.app.with_state(|s, _| s.manager.approval_read);
     check.expect_sent(
         "plugin manager, 50 plugin changes",
         events(&[Catalog::Plugins], 50),
@@ -255,11 +257,21 @@ pub fn run_catalog_check() -> Result<Vec<CatalogStep>> {
             Command::ListApprovals(0, None),
         ],
     )?;
+    check.deliver(
+        "plugin manager, page one while a refresh waits",
+        vec![Update::Approvals(first, Ok(ApprovalPage::default()))],
+    );
     check.expect_sent(
         "plugin manager, a project's defaults",
         events(&[Catalog::ProjectPlugins { project }], 3),
         Notify::Never,
         &[Command::ListPluginUsage, Command::ListApprovals(0, None)],
+    )?;
+    expect(
+        check
+            .app
+            .with_state(|s, _| matches!(s.manager.approvals, Some(Ok(_)))),
+        "a queued refresh must not hide the completed approval page",
     )?;
     // What "used by" counts beyond the selections: a project going away
     // (with its defaults), a session starting or ending.
