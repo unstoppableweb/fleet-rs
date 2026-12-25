@@ -567,6 +567,17 @@ impl Inner {
         Ok(out)
     }
 
+    /// A stop of `child` takes the message its run holds, so that no later end
+    /// can start a run with it, and tells the sender.
+    pub(super) fn drop_held_followup(&self, st: &mut State, child: SessionId) {
+        if let Some((_, _, authority)) = st.take_followup(child) {
+            self.report_unsent_followups(authority.as_ref());
+            if let Some((intent, authority)) = st.intents.get(&child).zip(authority) {
+                let _ = intent.unsent.set(authority.followups);
+            }
+        }
+    }
+
     pub(super) fn report_unsent_followups(
         &self,
         authority: Option<&crate::reach::QueuedAuthority>,
@@ -948,6 +959,7 @@ impl Inner {
         }
 
         // A delegate with a session: stop it (and, for the tree scope, what is below).
+        let mut unsent = None;
         if let Some(row) = self
             .sessions
             .get_optional(child)
@@ -960,9 +972,9 @@ impl Inner {
                 row.state,
                 SessionState::Stopped | SessionState::Failed { .. }
             ) {
-                self.state
-                    .lock()
-                    .note_intent(child, "stopped_by_parent", silent);
+                let mut st = self.state.lock();
+                st.note_intent(child, "stopped_by_parent", silent);
+                unsent = st.intents.get(&child).map(|i| Arc::clone(&i.unsent));
             }
             let stop_scope = match scope {
                 ScopeArg::Session => StopScope::Session,
@@ -985,6 +997,7 @@ impl Inner {
             "stopped": true,
             "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
             "was_queued": was_queued,
+            "unsent_followups": unsent.as_ref().and_then(|taken| taken.get()),
         }))
     }
 

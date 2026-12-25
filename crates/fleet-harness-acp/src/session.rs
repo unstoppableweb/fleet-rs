@@ -1970,6 +1970,14 @@ impl Shared {
         (outcome, dispatched)
     }
 
+    /// Takes the secrets of the session out of a message with an id of the agent.
+    fn clean(&self, mut text: String) -> String {
+        if let Some(publications) = &self.conn.publications {
+            publications.redact(&mut text);
+        }
+        text
+    }
+
     fn cancel_turn(&self) {
         self.cancel_running(&mut self.turns.lock());
     }
@@ -2145,6 +2153,13 @@ fn agent_refused(error: HarnessError) -> HarnessError {
         HarnessError::Protocol(m) if !m.ends_with("(code -32800)") => HarnessError::AgentRefused(m),
         other => other,
     }
+}
+
+/// Names the requested mode, never the agent's. `is_fleet_reason` accepts the start.
+fn no_mode(mode: PermissionMode) -> HarnessError {
+    HarnessError::Protocol(format!(
+        "ACP agent has no mode for the permission mode {mode:?}. Choose another permission mode."
+    ))
 }
 
 fn invalid_routed_reply(method: &str, caps: &AgentCaps) -> HarnessError {
@@ -3084,7 +3099,7 @@ pub(crate) async fn open(
                     Some(true) => {}
                     Some(false) => {
                         let error = HarnessError::Protocol(format!(
-                            "{SESSION_UNLISTED} `{id}` (it is not in session/list); \
+                            "{SESSION_UNLISTED} (it is not in session/list); \
                              restoring it would start an empty conversation"
                         ));
                         return Err(if verify_load {
@@ -3105,7 +3120,7 @@ pub(crate) async fn open(
                         Severity::Warning,
                         "session_unchecked",
                         format!(
-                            "session `{id}` was not found in the first {LIST_PAGES} pages of \
+                            "the session was not found in the first {LIST_PAGES} pages of \
                              session/list; restoring it unchecked"
                         ),
                     ))),
@@ -4805,12 +4820,7 @@ impl AcpSession {
                     "the agent exposes no session modes",
                 ));
             }
-            ModePlan::Unmapped => {
-                return Err(HarnessError::Protocol(format!(
-                    "no agent mode matches {mode:?} (agent offers: {})",
-                    surface.available.join(", ")
-                )));
-            }
+            ModePlan::Unmapped => return Err(no_mode(mode)),
         };
         let (reply, mut applied) = oneshot::channel();
         #[cfg(feature = "test-support")]
@@ -4979,22 +4989,13 @@ impl AcpSession {
                 }
             },
             ModePlan::Unmapped => {
-                let offered = surface.available.join(", ");
                 let current = surface
                     .current
                     .as_deref()
                     .and_then(|id| classify_mode(&shared.agent.mode_overrides, id));
                 match want {
-                    PermissionMode::FullAccess if enforce => Err(HarnessError::Protocol(format!(
-                        "no agent mode matches Ask, which FullAccess runs on for this agent \
-                         (agent offers: {offered})"
-                    ))),
-                    PermissionMode::AcceptEdits | PermissionMode::Plan => {
-                        Err(HarnessError::Protocol(format!(
-                            "no agent mode matches {want:?}, so it cannot be enforced \
-                             (agent offers: {offered})"
-                        )))
-                    }
+                    PermissionMode::FullAccess if enforce => Err(no_mode(want)),
+                    PermissionMode::AcceptEdits | PermissionMode::Plan => Err(no_mode(want)),
                     // Unknown mode names are not evidence of autonomy; a mode
                     // we recognise as more permissive is.
                     PermissionMode::Ask
@@ -5003,23 +5004,15 @@ impl AcpSession {
                             Some(PermissionMode::AcceptEdits | PermissionMode::FullAccess)
                         ) =>
                     {
-                        Err(HarnessError::Protocol(format!(
-                            "no agent mode matches Ask and the agent is already in the more \
-                             permissive mode `{}` (agent offers: {offered})",
-                            surface.current.as_deref().unwrap_or("?")
-                        )))
+                        Err(HarnessError::Protocol(
+                            "ACP agent has no mode for the permission mode Ask. The agent is already in a more permissive mode."
+                                .into(),
+                        ))
                     }
                     _ => {
                         // Doubt at open: no automatic authority.
                         shared.turns.lock().withdraw();
-                        warn(
-                            "permission_mode_unmapped",
-                            if shared.caps.routed {
-                                invalid_routed_reply("session/set_mode", &shared.caps).to_string()
-                            } else {
-                                format!("no agent mode matches {want:?} (agent offers: {offered})")
-                            },
-                        );
+                        warn("permission_mode_unmapped", no_mode(want).to_string());
                         if let Some(actual) = current.filter(|c| *c != want) {
                             shared.record_mode(actual);
                             events.push(HarnessEvent::PermissionMode(actual));
@@ -5027,12 +5020,6 @@ impl AcpSession {
                         Ok(())
                     }
                 }
-                .map_err(|error| match error {
-                    HarnessError::Protocol(_) if shared.caps.routed => {
-                        invalid_routed_reply("session/set_mode", &shared.caps)
-                    }
-                    other => other,
-                })
             }
         }
     }
@@ -5146,6 +5133,7 @@ impl AcpSession {
         events: &mut Vec<HarnessEvent>,
     ) -> Result<(), HarnessError> {
         let mut warn = |code: &str, message: String| {
+            let message = self.shared.clean(message);
             events.push(HarnessEvent::Event(notice_event(
                 Severity::Warning,
                 code,
@@ -5369,6 +5357,10 @@ impl AcpSession {
                     },
                 })
             })
+            .map_err(|mut error| {
+                error.reason = self.shared.clean(error.reason);
+                error
+            })
     }
 
     async fn confirm_startup_effort(
@@ -5400,6 +5392,7 @@ impl AcpSession {
     fn refuse(&self, why: &str, hold: bool) -> HarnessError {
         let mut options = self.shared.options.lock();
         let text = options.refusal(why, hold || options.hold.is_some());
+        let text = self.shared.clean(text);
         let mut events = vec![HarnessEvent::Event(notice_event(
             Severity::Error,
             "prompt_refused",
@@ -5423,10 +5416,10 @@ impl AcpSession {
         // Not `Unsupported`: that asks the daemon for a restart, which would
         // not make the agent offer it.
         let choice = what.find(&options.values, value).ok_or_else(|| {
-            HarnessError::Protocol(format!(
+            HarnessError::Protocol(self.shared.clean(format!(
                 "the agent offers no {} matching `{value}`",
                 what.noun()
-            ))
+            )))
         })?;
         if !choice.is_current {
             self.send_choice(&mut options, what, &choice, None);
@@ -6500,6 +6493,7 @@ impl HarnessSession for AcpSession {
                     "the agent did not take {asked}: {why}; prompts are refused until a model \
                      or effort is chosen"
                 );
+                let message = shared.clean(message);
                 let events = vec![
                     HarnessEvent::Event(notice_event(
                         Severity::Error,
@@ -7302,7 +7296,19 @@ impl Actor {
     }
 
     fn on_update(&mut self, raw: &serde_json::Value, progress: &mut bool) {
-        if let Ok(update) = SessionUpdate::deserialize(raw) {
+        if let Ok(mut update) = SessionUpdate::deserialize(raw) {
+            // The text of a routed agent can hold data of its endpoint.
+            if self.shared.caps.routed
+                && let SessionUpdate::Notice(notice) = &mut update
+            {
+                let what = match notice.severity {
+                    acp::NoticeSeverity::Error => "reported an error",
+                    _ => "sent a notice",
+                };
+                notice.title =
+                    format!("The agent {what}. Fleet does not show its text for this session.");
+                notice.description = None;
+            }
             match &update {
                 SessionUpdate::AgentMessageChunk(_)
                 | SessionUpdate::AgentThoughtChunk(_)

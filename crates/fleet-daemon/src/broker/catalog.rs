@@ -69,7 +69,7 @@ fn build() -> Vec<ToolDef> {
         def::<SessionsArgs>(SESSIONS, SESSIONS_DESC),
         def::<SessionUsageArgs>(
             SESSION_USAGE,
-            "Read durable session token totals and a bounded page of turn reports. Omit session to read your own usage. Other sessions must share your project or delegation tree. Counters include input, output, cache reads, cache writes and reasoning. Each turn includes model and effort. Unknown values are null. Category flags describe cache and reasoning overlap. Generic ACP flags are null. Forked history is excluded. Use cursor for the next page. A total counter is null if any recorded turn lacks it.",
+            "Read durable session token totals and a bounded page of turn reports. Omit session to read your own usage. Other sessions must share your project or delegation tree. Counters include input, output, cache reads, cache writes and reasoning. Each turn includes model and effort, and `outcome` if the turn has a known end. Unknown values are null. Category flags describe cache and reasoning overlap. Generic ACP flags are null. Forked history is excluded. Use cursor for the next page. A total counter is null if any recorded turn lacks it.",
         ),
         def::<GetBaseArgs>(GET_BASE_BRANCH, GET_BASE_DESC),
         def::<SetBaseArgs>(SET_BASE_BRANCH, SET_BASE_DESC),

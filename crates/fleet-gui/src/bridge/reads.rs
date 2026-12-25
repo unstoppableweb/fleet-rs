@@ -60,10 +60,11 @@ pub(super) enum List {
     Scheduled,
     /// `get_usage_resume`.
     UsageResume,
+    Approvals,
 }
 
 impl List {
-    const COUNT: usize = 11;
+    const COUNT: usize = 12;
 
     const fn index(self) -> usize {
         match self {
@@ -78,6 +79,7 @@ impl List {
             Self::OnRestart => 8,
             Self::Scheduled => 9,
             Self::UsageResume => 10,
+            Self::Approvals => 11,
         }
     }
 
@@ -88,7 +90,7 @@ impl List {
     /// change rarely.
     const fn min_gap(self) -> Duration {
         match self {
-            Self::Usage => Duration::from_secs(1),
+            Self::Usage | Self::Approvals => Duration::from_secs(1),
             _ => Duration::ZERO,
         }
     }

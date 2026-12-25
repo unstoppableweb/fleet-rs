@@ -11675,13 +11675,17 @@ async fn token_usage_is_durable_and_limited_to_the_callers_project_or_tree() {
         effort: Some("high".into()),
         ..fleet_core::usage::TokenUsage::default()
     }));
+    row.outcome = Some(TurnOutcome::Failed {
+        message: "synthetic failure".into(),
+        retryable: true,
+    });
     rig.kernel
         .deps
         .store
         .write(fleet_store::WriteCmd::UpsertTurn(row))
         .await
         .unwrap();
-    let (own, failed) = rig
+    let (mut own, failed) = rig
         .host_call(root.id, "fleet_session_usage", json!({}))
         .await;
     assert!(!failed, "{own}");
@@ -11694,6 +11698,10 @@ async fn token_usage_is_durable_and_limited_to_the_callers_project_or_tree() {
         .host_call(peer.id, "fleet_session_usage", json!({"session": root.id}))
         .await;
     assert!(!failed, "{peer_read}");
+    // A peer reads the same report without the failure text.
+    let message = &mut own["turns"]["items"][0]["outcome"]["message"];
+    assert_eq!(message.take(), "synthetic failure");
+    *message = json!("");
     assert_eq!(peer_read, own);
     let outside = tempfile::tempdir().unwrap();
     let mut request = create(FAST, rig.worktree);

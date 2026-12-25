@@ -204,8 +204,9 @@ pub(crate) const AUTHORITY_RECHECKS: u32 = 3;
 pub(crate) fn authority_unsettled() -> crate::error::ServiceError {
     crate::error::ServiceError::new(
         fleet_protocol::error::ErrorCode::Unauthorized,
-        "Refused: autonomy floors kept changing while this input's authority was checked, so it \
-         was not sent. Check whether it is still allowed, and send it again if it is.",
+        "Refused: the permissions of a Fleet session changed at the same moment, possibly of a \
+         session that has nothing to do with this request. The request was not completed, and no \
+         message was sent. Try again.",
     )
 }
 

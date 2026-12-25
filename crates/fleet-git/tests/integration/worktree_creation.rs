@@ -633,3 +633,33 @@ async fn a_reset_keeps_a_file_a_link_and_an_empty_folder_with_a_kept_name() -> R
     }
     Ok(())
 }
+
+/// A program writes a file directly after the check of a reset.
+#[tokio::test]
+async fn a_reset_keeps_a_file_that_is_newer_than_its_check() -> Result<()> {
+    let fx = fixture().await?;
+    let body = r#"case "$*" in *"sparse-checkout disable") echo late > "$LATE";; esac
+exec git "$@""#;
+    let bin = fake_git(fx.tmp.path(), body)?;
+    for (name, file, kind) in [
+        ("edit", "README", Reset::Recycled),
+        ("again", "README", Reset::Again),
+        ("new", "late.txt", Reset::Again),
+    ] {
+        let path = add_wt(&fx, name).await?;
+        let to = format!("to-{name}");
+        git(&path, &["branch", &to])?;
+        std::fs::write(path.join("README"), "next")?;
+        git(&path, &["commit", "-qam", "next"])?;
+        let late = path.join(file);
+        let runner = test_runner_with(|c| {
+            c.git_bin = bin.clone();
+            c.extra_env = vec![("LATE".into(), late.clone().into())];
+        });
+        let error = reset(&runner, &fx.mirror, &path, &to, &[], kind).await;
+        let error = error.err().context(name)?.to_string();
+        assert!(error.contains(file), "{error}");
+        assert_eq!(std::fs::read_to_string(late)?, "late\n");
+    }
+    Ok(())
+}

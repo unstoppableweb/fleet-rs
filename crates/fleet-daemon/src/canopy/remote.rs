@@ -81,6 +81,7 @@ struct SlackPending {
 
 #[derive(Default)]
 struct SlackState {
+    reported_maps: HashSet<String>,
     stale: Arc<AtomicBool>,
     turns: Arc<SlackTurns>,
     threads: SlackThreads,
@@ -431,7 +432,10 @@ impl RemoteService {
                 stopped: false,
             }),
         });
-        let _ = service.import_slack_roots().await;
+        let importer = Arc::clone(&service);
+        service.tasks.spawn(async move {
+            let _ = importer.import_slack_roots().await;
+        });
         if service.inner.lock().settings.enabled {
             service.load_identity().await;
         }
@@ -470,7 +474,7 @@ impl RemoteService {
         self.inner.lock().visible_messaging()
     }
 
-    async fn import_slack_roots(&self) -> fleet_store::Result<()> {
+    async fn import_slack_roots(&self) -> fleet_store::Result<bool> {
         let mut imported = self.slack_imported.lock().await;
         if !*imported {
             let maps = self
@@ -479,8 +483,16 @@ impl RemoteService {
                 .await?;
             let active = format!("remote.slack/{}", self.origin.key());
             let mut threads = SlackThreads::new();
+            let mut complete = true;
             for (key, bytes) in maps {
-                let ids: Vec<_> = match serde_json::from_slice(&bytes)? {
+                let Ok(index) = serde_json::from_slice(&bytes) else {
+                    if self.inner.lock().slack.reported_maps.insert(key.clone()) {
+                        tracing::warn!(%key, "Cannot read Slack thread map");
+                    }
+                    complete = false;
+                    continue;
+                };
+                let ids: Vec<_> = match index {
                     SlackIndex::Accounts(map) => {
                         let ids = map.values().flat_map(HashMap::values).copied().collect();
                         if key == active {
@@ -491,13 +503,21 @@ impl RemoteService {
                     SlackIndex::Unscoped { _chats: chats } => chats.into_values().collect(),
                 };
                 for id in ids {
-                    self.mark_external_root(id).await?;
+                    if !self.has_external_mark(id).await? {
+                        self.mark_external_root(id).await?;
+                    }
                 }
             }
-            self.inner.lock().slack.set_threads(threads);
+            if !complete {
+                return Ok(false);
+            }
+            let mut inner = self.inner.lock();
+            if inner.slack.threads != threads {
+                inner.slack.set_threads(threads);
+            }
             *imported = true;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) async fn mark_external_root(&self, id: SessionId) -> fleet_store::Result<()> {
@@ -507,7 +527,17 @@ impl RemoteService {
     }
 
     pub(crate) async fn is_external_root(&self, id: SessionId) -> ServiceResult<bool> {
-        self.import_slack_roots().await?;
+        Ok(self.root_mark(id).await?.unwrap_or(true))
+    }
+
+    pub(crate) async fn root_mark(&self, id: SessionId) -> ServiceResult<Option<bool>> {
+        if !self.import_slack_roots().await? {
+            return Ok(None);
+        }
+        Ok(Some(self.has_external_mark(id).await?))
+    }
+
+    async fn has_external_mark(&self, id: SessionId) -> fleet_store::Result<bool> {
         let key = format!("remote.external-root/{id}");
         let row = self
             .store
@@ -800,7 +830,9 @@ impl RemoteService {
         use fleet_core::event::TurnInput;
         use fleet_core::model::{HarnessKind, HarnessRef, SessionState::Parked, WorktreeState};
         use fleet_protocol::error::ErrorCode::NotFound;
-        self.import_slack_roots().await.map_err(|_| REFUSED)?;
+        if !self.import_slack_roots().await.map_err(|_| REFUSED)? {
+            return Err(REFUSED);
+        }
         let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(REFUSED)?;
         sessions.wait_for_worktrees().await.map_err(|_| REFUSED)?;
         let commit = self.commit.lock().await;

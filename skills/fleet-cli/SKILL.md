@@ -101,11 +101,15 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet session stop <ses>`.
 - **Daemon jobs** (Linux and macOS) are separate from `+bg`. Use
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
+  Under Fleet's worktree root or in an attached checkout, use a session
+  bound to that worktree. Other directories need no checkout.
   Only the local person or that session's verified full-access agent can do this.
   No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
   A shell profile, hook or earlier export in the same call does not supply
   variables to `fleet bg`. Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
-  Keep the returned ID. Idle parking does not stop the job. `fleet watch`
+  Keep the returned ID. If Fleet says the job may have started, do not retry.
+  Inspect the worktree. A missing result does not mean the command did not run.
+  Fleet holds the checkout until it confirms exit. Idle parking does not stop the job. `fleet watch`
   reports completion and Fleet tries to wake the session with a system turn.
   If busy, check `fleet bg <ses> --get <id>` (`--json` for status). Only a
   finished job returns output. If Fleet cannot confirm exit, it reports
@@ -290,6 +294,7 @@ The session needs a matching credential and process tree. It still needs full ac
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
 Fleet refuses reads from session trees with an external root mark, including Slack sessions and their forks.
+If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
 Do not supply GitHub credentials.
 
 One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
@@ -682,7 +687,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Stop a running turn | `fleet session interrupt <ses>` |
 | Free its process, keep it | `fleet session park <ses>` (next `send` resumes) |
 | Remove unsent uploads (person only) | `fleet session discard-staged-uploads <session>`. It removes the unsent staged uploads of that one session (`attachments/<session>/staged`). It keeps sent files and the files of other sessions. It refuses while an upload, another discard, or a send (direct or queued) or an explicit steer that names a staged upload is using that session's staged uploads. A send or an explicit steer that attaches only ordinary local files can proceed while a discard runs. On this refusal, it prints `staged uploads are in use` and exits with code 1. It returns an error if the removal fails. It removes all staged uploads of the session: there is no choice per file and no MCP tool. Use it when a full staged folder (32 files) blocks new uploads for up to 24 hours. A full folder does not block text sends or sends of files that are already staged. |
-| End it | `fleet session stop <ses> [--tree]` |
+| End it | `fleet session stop <ses> [--tree]`. It also ends a reopen that waits for the end of the last run or for a live session: the reopen gets `conflict`, and a pending harness switch stays. A message that still waits behind a delegate's run is not sent, and its sender's transcript gets a notice. |
 | Bring a stopped one back | `fleet session resume <ses> [--tree]` (nothing sent; reports any model choice still needed); or just `send` to it |
 | Try another direction from here | `fleet session fork <ses>` (new tab beside it, same history and settings) |
 | Free context, same session | `fleet session compact <ses> [--instructions TEXT] [--confirm] [--wait]` |
@@ -969,6 +974,7 @@ fleet project rm app                              # refused while only Fleet has
   all in `local_work`: `kind`, `name`, `commits` (only the newest stash). Fleet does not fetch, so
   squash-merged branches count too. Only a person can use `--force` to remove it anyway; for an
   agent the flag has no effect. Push the branches, or ask the person.
+  Worktrees must be removed first, also an archived one that still has files (`fleet wt rm`).
 - `project set` also takes the reuse policy: `--warm-pool N|none`, `--reuse-keep PATH` (repeat
   to replace the list) and `--reuse-keep-clear`. Give `--source`, a policy flag, or both; a
   policy-only call keeps the source and every policy field you do not name. See "Reusing worktrees".
@@ -1020,8 +1026,12 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   are uncommitted, submodule data remains, or another repository is in the checkout's place. It also
   refuses if something is there and Fleet cannot verify the folder or read Git status.
   Fleet checks Git status again just before moving the checkout and reports up to five changed paths.
-  It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch.
-  Keep them with the `git branch <name> <commit>` command in the message, then try again.
+  It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch,
+  when Git cannot read a folder, or when a file marked `skip-worktree` or `assume-unchanged` changed.
+  Keep the commits with the `git branch <name> <commit>` command in the message. For a marked file,
+  clear the mark with `git update-index` and commit it. Then try again.
+  An open merge, rebase, `am`, cherry-pick, revert or bisect also refuses removal, recycling and reuse.
+  The message names the command that ends it. End only your own operation, never one of somebody else.
   `--force` can discard uncommitted work. Confirm with the user first.
   After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. Move files that you want to
@@ -1827,6 +1837,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   If Fleet cannot load Codex history during a switch, it keeps the conversation
   but clears the switch. Another send can reach the current harness even with
   the same key. Fix the cause and request the switch again before sending.
+  If Fleet refuses each switch back because the history file is damaged, fork the
+  session and switch the fork, or make a new session (the only way for a delegate,
+  or for an agent that cannot fork).
   A Codex capacity retry uses the current harness and leaves a queued handoff pending.
   Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
   After Fleet confirms the old process exited, a failed transcript write alone
@@ -2569,6 +2582,14 @@ independent of the page. Reports survive park, resume and daemon restart.
 Forked transcript history does not count as new consumption.
 For a small cost report, use `fleet --json session usage <ses> --limit 1`.
 This returns the same total with at most one turn.
+
+Each turn in `turns.items` has an `outcome` when its end is known. It has the same
+shape as `last_turn.outcome`: `{"outcome": "completed"}`, `interrupted`,
+`limit_reached` (with `limit`) or `failed` (with `message` and `retryable`).
+Text shows `outcome=completed`, `interrupted`, `limit`, `failed` or `unknown`.
+The field is absent for a running turn, a `completed` end that only Fleet
+observed, an older `completed` turn without native evidence, and an older
+daemon. Do not read an absent `outcome` as completed.
 
 Each report includes `input_tokens`, `output_tokens`, `cache_read_tokens`,
 `cache_write_tokens`, `reasoning_tokens`, `model`, `effort`, `context_tokens`
