@@ -240,7 +240,6 @@ pub struct ManagerModel {
     pub(crate) approval_read: u64,
     pub(crate) editing: bool,
     pub(crate) project_change: Option<String>,
-    pub(crate) removed: Option<ApprovalKey>,
     pub(crate) approval_note: Option<Result<String, String>>,
     pub(crate) refresh_note: Option<&'static str>,
     usage: Option<Vec<PluginUsage>>,

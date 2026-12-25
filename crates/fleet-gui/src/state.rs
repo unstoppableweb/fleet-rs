@@ -1184,18 +1184,10 @@ impl AppState {
                                 .find(|row| row.key.scope == key.scope && row.key.id == key.id);
                             if current.map_or(page.next.is_none(), |row| row != staged) {
                                 self.clear_approval_confirmation();
-                                self.manager.refresh_note =
-                                    Some("Approval changed. Check it again.");
+                                let reason = "Approval changed. Check it again.";
+                                self.manager.approval_note = Some(Ok(reason.into()));
                             }
                         }
-                    }
-                    if let (Some(key), Ok(page)) = (&self.manager.removed, &result)
-                        && matches!(self.manager.approval_note, Some(Ok(_)))
-                        && page.rows.iter().any(|row| {
-                            row.enabled && row.key.scope == key.scope && row.key.id == key.id
-                        })
-                    {
-                        self.manager.approval_note = None;
                     }
                     self.manager.approval_floor = read;
                     self.manager.approvals = Some(result);
@@ -1209,8 +1201,10 @@ impl AppState {
                             .split_once(": session approvals: ")
                             .and_then(|(_, rest)| rest.split_once('.'))
                             .map_or("count unavailable", |(counts, _)| counts);
-                        let next = "You can remove their approvals below.";
-                        *text = format!("{change} Session copies stay approved: {copies}. {next}");
+                        let time = crate::local_time::format(crate::clock::now(cx), false);
+                        *text = format!(
+                            "{change} was removed at {time}. Session copies at removal: {copies}. You can remove their approvals below."
+                        );
                     }
                     self.manager.approval_note = Some(result);
                     if self.plugins_page_open() {
@@ -2489,6 +2483,7 @@ impl AppState {
                 return;
             };
             self.manager.disable = Some(row.clone());
+            self.manager.approval_note = None;
             self.overlay = Some(OverlayRequest::RemovePlugin);
             cx.notify();
         } else {
@@ -2509,12 +2504,10 @@ impl AppState {
             return;
         }
         if !self.manager.is_busy() {
-            self.manager.removed = None;
             if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
-                self.manager.removed = Some(key.clone());
                 let row = self.manager.disable.as_ref();
                 let scope = row.map_or("this project", |row| row.scope_label.as_str());
-                let change = format!("Approval for {} is off in {scope}.", key.id);
+                let change = format!("Approval for {} in {scope}", key.id);
                 self.manager.project_change = Some(change);
             }
             self.manager.editing = true;
