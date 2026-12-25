@@ -1184,6 +1184,14 @@ impl AppState {
                             self.manager.refresh_note = Some("Approval changed. Check it again.");
                         }
                     }
+                    if let (Some(key), Ok(page)) = (&self.manager.removed, &result)
+                        && matches!(self.manager.approval_note, Some(Ok(_)))
+                        && page.rows.iter().any(|row| {
+                            row.enabled && row.key.scope == key.scope && row.key.id == key.id
+                        })
+                    {
+                        self.manager.approval_note = None;
+                    }
                     self.manager.approval_floor = read;
                     self.manager.approvals = Some(result);
                     true
@@ -2493,7 +2501,9 @@ impl AppState {
             return;
         }
         if !self.manager.is_busy() {
+            self.manager.removed = None;
             if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
+                self.manager.removed = Some(key.clone());
                 let row = self.manager.approval(&key);
                 let scope = row.map_or("this project", |row| row.scope_label.as_str());
                 let change = format!("Approval for {} is off in {scope}.", key.id);

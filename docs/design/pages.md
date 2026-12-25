@@ -136,10 +136,10 @@ plugins & skills panel ([overlays](overlays.md)).
 | Catalog   | `EntryList` ([layout](layout.md#managed-lists)): per plugin its name (mono), version, one-line description, one quiet line (what it provides, where it is used, where it came from), **Refresh** (folder) or **Update** (repository) and a trash icon; the entry opens in place to Source (kind, path or URL with `@revision#subdirectory`, layouts, added, content id), Provides (skills, commands, agents, MCP servers, hooks) and Used by (rows that navigate to the project or session), then warnings |
 | Empty     | `EmptyState` with **Add marketplace** and **Add plugin** (`Secondary`: the header's `Primary` is the one on the view) |
 
-**Older** continues the same snapshot unless it expired. An expired cursor,
-**Newest** or an edit starts a new list. A background refresh shows page one
-or keeps the current page with a notice if the read fails. Only a changed or
-missing approval closes its confirmation with a notice. Without snapshot support,
+**Older** continues the same snapshot. **Newest** or an edit starts a new list.
+An expired cursor loads page one. A failed background refresh keeps the page
+with a notice. A changed or missing approval closes its **Remove approval**
+dialog, not a plugin removal dialog. Without snapshot support,
 the app accepts only a complete first page. Otherwise it asks for a daemon restart.
 
 While an operation runs every action on the page is disabled; the catalog is

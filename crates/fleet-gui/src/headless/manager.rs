@@ -630,7 +630,7 @@ fn approval_shots(
             expect(note(app).is_some(), "explain the changed approval")?;
             expect(
                 !app.has_overlay() && app.with_state(|state, _| state.manager.after.is_none()),
-                "new counts must close the dialog and replace the older page",
+                "page one must close Disable and replace the older page",
             )?;
             app.with_state(|state, cx| state.request_approval(key.clone(), action, cx));
             app.with_state(|s, cx| s.read_approvals(None, cx));
