@@ -1069,7 +1069,15 @@ async fn run_request(
         .filter(|_| list.is_none())
         .map(Duration::from_millis);
     let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
-    let receipt = (deadline.is_some() && matches!(body, RequestBody::StopSession { .. }))
+    // Not for a tree: when its time runs out, nobody stops the rest of it.
+    let one_session = matches!(
+        body,
+        RequestBody::StopSession {
+            scope: fleet_protocol::request::StopScope::Session,
+            ..
+        }
+    );
+    let receipt = (deadline.is_some() && one_session)
         .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let listing = matches!(body, RequestBody::ListExtensionApprovals { .. });
     let subscribed_create = match subscribed_create {

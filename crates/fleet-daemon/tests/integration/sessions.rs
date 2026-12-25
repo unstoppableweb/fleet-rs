@@ -18747,6 +18747,45 @@ async fn stop_deadline_reports_only_this_requests_acceptance() {
     }
 }
 
+/// Nobody stops the rest of the tree when the time runs out, so the caller
+/// must not read that the stop goes on.
+#[tokio::test]
+async fn tree_stop_that_runs_out_of_time_is_an_error() {
+    let gate = Arc::new(Gate::new());
+    let probe = Arc::new(Probe {
+        accepted_close_gate: Some(gate.clone()),
+        acp: true,
+        ..Probe::default()
+    });
+    let rig = rig_with(limits(8, 4), probe_registry(&probe, true)).await;
+    let sessions = &rig.kernel.sessions;
+    let mut req = rig.req(Some("synthetic"), None);
+    req.harness.kind = HarnessKind::Acp;
+    let id = sessions.create(&hold_person(), req).await.unwrap().id;
+    let client = hold_client(&rig, false).await;
+    let client = client.with_timeout(Some(Duration::from_secs(30)));
+    let mut meta = hold_person().meta;
+    meta.deadline_ms = Some(25_000);
+    let scope = StopScope::Tree;
+    let body = RequestBody::StopSession { id, scope };
+    let stop = tokio::spawn(async move { client.request_with(meta, body).await });
+    gate.wait().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(25)).await;
+    tokio::time::resume();
+    let reply = tokio::time::timeout(WAIT, stop).await.unwrap().unwrap();
+    let Err(fleet_client::ClientError::Daemon(error)) = reply else {
+        panic!("the time ran out")
+    };
+    assert!(!error.stop_accepted);
+    let answer = fleet_mcp::FleetMcp::test_error_reply(error);
+    assert_eq!(answer.is_error, Some(true));
+    gate.release.add_permits(1);
+    sessions.stop(id).await.unwrap();
+    assert_eq!(rig.state(id).await, SessionState::Stopped);
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test]
 async fn acp_duplicate_stop_joins_the_accepted_close_result() {
     let probe = Arc::new(Probe {

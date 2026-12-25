@@ -582,6 +582,7 @@ Destructive (confirm with the user first):
   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
   not return the result yet. A second Stop joins the active stop. Check the
   session before you resume it. A timeout alone does not confirm acceptance.
+  With `scope: tree` a timeout is an error: descendants can still run, so stop the tree again.
   If fleet cannot confirm an ACP native close, Stop fails visibly and keeps the
   session record. Follow the refusal's instructions for retrying Stop.
   An agent cannot use this tool to release a `stale_legacy_owner`; ask the person to stop the named session.
