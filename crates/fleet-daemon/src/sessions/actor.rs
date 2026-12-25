@@ -895,6 +895,9 @@ pub(super) struct FirstTurn {
     pub(super) local_person: bool,
 }
 
+/// (`interactive_person`, `local_person`) of a send.
+type PersonSend = (bool, bool);
+
 /// Hand-off from the opener to the new actor.
 pub(super) struct Startup {
     /// Notices to emit before anything else.
@@ -3365,7 +3368,7 @@ impl Actor {
             Option<super::UsageStopGuard>,
             bool,
             bool,
-            (bool, bool),
+            PersonSend,
             bool,
             OpenOrigin,
         ),
@@ -3984,7 +3987,7 @@ impl Actor {
         provenance: Provenance,
         (restart, (interactive_person, local_person), scheduled): (
             Option<Timestamp>,
-            (bool, bool),
+            PersonSend,
             bool,
         ),
         guard: Option<crate::reach::SendGuard>,
