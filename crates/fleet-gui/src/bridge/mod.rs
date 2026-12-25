@@ -1498,7 +1498,7 @@ impl Bridge {
                     .mailbox
                     .push(FailureTarget::of(&action).update(busy.to_owned())),
                 Command::EditApproval(..) => {
-                    self.mailbox.push(Update::ApprovalEdited(Err(busy.into())))
+                    self.mailbox.push(Update::ApprovalEdited(Err(busy.into())));
                 }
                 Command::ListApprovals(after) => self
                     .mailbox

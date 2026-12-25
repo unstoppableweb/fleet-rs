@@ -25,6 +25,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path};
 
 use compact_str::CompactString;
+use fleet_core::plugins::{ApprovalKey, ApprovalRow};
 use fleet_core::plugins::{
     CatalogEffect, MarketplacePreview, PluginEntry, PluginInventory, PluginLayoutKind,
     PluginMember, PluginSource, PluginUpdate, PluginUsage,
@@ -232,10 +233,11 @@ pub struct EnableOffer {
 /// The manager page's data. Lives in `AppState`.
 #[derive(Debug, Default)]
 pub struct ManagerModel {
-    pub(crate) disable: Option<fleet_core::plugins::ApprovalKey>,
+    pub(crate) disable: Option<ApprovalKey>,
     pub(crate) approvals: Option<Result<fleet_core::plugins::ApprovalPage, String>>,
     pub(crate) after: Option<fleet_core::plugins::ApprovalCursor>,
     pub(crate) editing: bool,
+    pub(crate) project_change: Option<String>,
     pub(crate) approval_note: Option<Result<String, String>>,
     usage: Option<Vec<PluginUsage>>,
     running: Option<Running>,
@@ -428,9 +430,13 @@ impl ManagerModel {
         self.removal = Some(plugin);
     }
 
-    pub(crate) fn confirmation(&self, key: &fleet_core::plugins::ApprovalKey) -> Option<String> {
+    pub(crate) fn approval(&self, key: &ApprovalKey) -> Option<&ApprovalRow> {
         let rows = &self.approvals.as_ref()?.as_ref().ok()?.rows;
-        let row = rows.iter().find(|row| row.key == *key)?;
+        rows.iter().find(|row| row.key == *key)
+    }
+
+    pub(crate) fn confirmation(&self, key: &ApprovalKey) -> Option<String> {
+        let row = self.approval(key)?;
         let copies = row.session_copies.as_ref()?;
         let scope = &row.scope_label;
         Some(format!("{scope} · Session copies stay approved: {copies}."))
