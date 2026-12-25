@@ -2622,9 +2622,10 @@ impl Kernel {
                 }
                 let before = self.scheduled.usage_mark(session);
                 let provenance = ctx.caller.provenance();
+                let direct = ctx.is_direct_person();
                 let steered = self
                     .sessions
-                    .steer_explicit_guarded(session, input, provenance, guard)
+                    .steer_explicit_guarded(session, input, provenance, guard, direct)
                     .await;
                 if steered.as_ref().is_err_and(|error| error.not_sent) {
                     self.attachments.undo(undo).await?;
@@ -2668,7 +2669,7 @@ impl Kernel {
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_approval(&auth, session).await?;
                 self.sessions
-                    .respond_from(session, request, decision, &ctx.caller)
+                    .respond_from(session, request, decision, ctx)
                     .await
                     .map(|()| S::Ok)
             }

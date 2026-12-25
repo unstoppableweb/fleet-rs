@@ -315,6 +315,7 @@ pub(super) struct StartTurnCmd {
     pub(super) scheduled: bool,
     pub(super) dequeued: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(super) interactive_person: bool,
+    pub(super) local_person: bool,
     pub(super) handoff_deferred: bool,
     /// Checked again here, right before the turn starts: a command can wait
     /// in the queue behind others, and its creator may be narrowed meanwhile.
@@ -395,6 +396,7 @@ enum Dispatch {
     /// A turn with the given input (`HarnessSession::start_turn`).
     Turn {
         interactive_person: bool,
+        local_person: bool,
         scheduled: bool,
         cancel: Option<LaunchCancellation>,
     },
@@ -410,6 +412,7 @@ pub(super) struct SteerCmd {
     pub(super) input: TurnInput,
     /// A direct protocol request, not an internal or scheduled steer.
     pub(super) explicit: bool,
+    pub(super) local_person: bool,
     /// Who writes it: only a person's steer answers their open questions.
     pub(super) provenance: Provenance,
     /// Only into this turn, when given.
@@ -475,6 +478,7 @@ pub(super) struct RespondCmd {
     /// The person answered: only their plan feedback is their words.
     pub(super) by_person: bool,
     pub(super) origin: OpenOrigin,
+    pub(super) local_person: bool,
     /// The attempt the answer recorded for the next open to implement
     /// (`PlanImplement::attempt`), if it recorded one.
     pub(super) reply: Reply<Option<u64>>,
@@ -888,6 +892,7 @@ pub(super) struct FirstTurn {
     pub(super) scheduled: bool,
     pub(super) retry_busy: bool,
     pub(super) interactive_person: bool,
+    pub(super) local_person: bool,
 }
 
 /// Hand-off from the opener to the new actor.
@@ -1439,7 +1444,7 @@ pub(super) struct Actor {
     env: Arc<Env>,
     live: Arc<Live>,
     id: SessionId,
-    slack_root: tokio::sync::OnceCell<Option<(String, String)>>,
+    slack_root: Option<(String, String)>,
     rx: mpsc::Receiver<Command>,
     stream: EventStream,
     /// Owned here so observations accepted during a harness call can be
@@ -1754,7 +1759,7 @@ impl Actor {
             },
             admitted: Some(admitted),
             id: live.id,
-            slack_root: tokio::sync::OnceCell::new(),
+            slack_root: None,
             env,
             live,
             rx,
@@ -2517,6 +2522,7 @@ impl Actor {
                     scheduled,
                     dequeued,
                     interactive_person,
+                    local_person,
                     handoff_deferred,
                     guard,
                     commit_check,
@@ -2541,7 +2547,7 @@ impl Actor {
                             usage_stop,
                             held_first,
                             scheduled,
-                            interactive_person,
+                            (interactive_person, local_person),
                             handoff_deferred,
                             origin,
                         ),
@@ -2585,7 +2591,7 @@ impl Actor {
                 let _ = reply.send(result);
             }
             Command::Steer(c) => {
-                let person = c.explicit && c.provenance == Provenance::Human;
+                let person = c.local_person;
                 let result = match c.turn {
                     Some(want) if !self.has_turn(want) => {
                         Err(ServiceError::conflict("that turn is not running").into())
@@ -2729,7 +2735,7 @@ impl Actor {
             }
             Command::Respond(c) => {
                 self.answer_by_person = c.by_person;
-                self.local_answer = c.origin == OpenOrigin::Person;
+                self.local_answer = c.local_person;
                 let result = self.respond(c.request, c.decision, c.origin).await;
                 self.local_answer = false;
                 self.answer_by_person = true;
@@ -3351,7 +3357,7 @@ impl Actor {
             usage_stop,
             held_first,
             scheduled,
-            interactive_person,
+            (interactive_person, local_person),
             handoff_deferred,
             origin,
         ): (
@@ -3359,7 +3365,7 @@ impl Actor {
             Option<super::UsageStopGuard>,
             bool,
             bool,
-            bool,
+            (bool, bool),
             bool,
             OpenOrigin,
         ),
@@ -3418,6 +3424,7 @@ impl Actor {
                 provenance,
                 guard,
                 interactive_person,
+                local_person,
                 origin,
             };
             if self.hold_input(turn, input, options, sender) {
@@ -3541,7 +3548,7 @@ impl Actor {
                 .map(|t| t.id)
                 .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id))
             {
-                self.steer(input, &provenance, guard, interactive_person)
+                self.steer(input, &provenance, guard, local_person)
                     .await
                     .inspect_err(|error| {
                         known_unsent = matches!(error, CallError::Rejected(e) if e.not_sent)
@@ -3601,7 +3608,11 @@ impl Actor {
                     turn,
                     prepared.input,
                     provenance.clone(),
-                    (restart_continuation, interactive_person, scheduled),
+                    (
+                        restart_continuation,
+                        (interactive_person, local_person),
+                        scheduled,
+                    ),
                     guard,
                     additions,
                 )
@@ -3958,6 +3969,7 @@ impl Actor {
             },
             Dispatch::Turn {
                 interactive_person: first.interactive_person,
+                local_person: first.local_person,
                 scheduled: first.scheduled,
                 cancel: first.launch_cancel,
             },
@@ -3970,7 +3982,11 @@ impl Actor {
         turn: TurnId,
         input: TurnInput,
         provenance: Provenance,
-        (restart_continuation, interactive_person, scheduled): (Option<Timestamp>, bool, bool),
+        (restart, (interactive_person, local_person), scheduled): (
+            Option<Timestamp>,
+            (bool, bool),
+            bool,
+        ),
         guard: Option<crate::reach::SendGuard>,
         additions: TurnAdditions,
     ) -> Result<(), StartFailed> {
@@ -3978,10 +3994,11 @@ impl Actor {
             turn,
             input,
             provenance,
-            (restart_continuation, guard),
+            (restart, guard),
             additions,
             Dispatch::Turn {
                 interactive_person,
+                local_person,
                 scheduled,
                 cancel: None,
             },
@@ -4419,8 +4436,8 @@ impl Actor {
         }
         let root = self.live.row.lock().root;
         let mode = self.live.autonomy().ceiling;
-        let remote = self.env.deps.canopy.remote_control();
-        remote.slack_turn_gate(root, &self.slack_root, mode).await
+        let r = self.env.deps.canopy.remote_control();
+        r.slack_turn_gate(root, &mut self.slack_root, mode).await
     }
 
     async fn slack_refusal(&mut self) -> ServiceError {
@@ -4449,9 +4466,7 @@ impl Actor {
     ) -> Result<(), StartFailed> {
         let restart_continuation = restart.at;
         let person = match dispatch {
-            Dispatch::Turn {
-                interactive_person, ..
-            } => interactive_person,
+            Dispatch::Turn { local_person, .. } => local_person,
             Dispatch::Compact { .. } => false,
         };
         let held = |origin: &InputOrigin| matches!(origin, InputOrigin::Mail | InputOrigin::Report);
@@ -7546,7 +7561,7 @@ impl Actor {
             turn,
             prepared.input,
             Provenance::Human,
-            (None, self.local_answer, false),
+            (None, (self.local_answer, self.local_answer), false),
             None,
             TurnAdditions {
                 send: None,

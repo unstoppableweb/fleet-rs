@@ -1817,10 +1817,27 @@ impl Inner {
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
-        if let Some(idle) = worker.finish(retry, sent_by)
-            && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
-        {
-            self.spawn_mail(session, idle);
+        if let Some(idle) = worker.finish(retry, sent_by) {
+            if let Err(e) = &sent
+                && e.unsent_cause == Some(UnsentCause::SlackLevelEnded)
+                && mail.from != session
+            {
+                let message = format!("Message to session {session} was not sent: {}", e.message);
+                let notice = Notice {
+                    severity: Severity::Warning,
+                    code: "queued_mail_refused".into(),
+                    message,
+                    limit: None,
+                    compaction: None,
+                };
+                let (sessions, sender) = (Arc::clone(&self.sessions), mail.from);
+                tokio::spawn(async move {
+                    let _ = sessions.post_notice(sender, notice).await;
+                });
+            }
+            if !retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)) {
+                self.spawn_mail(session, idle);
+            }
         }
     }
 }

@@ -529,23 +529,65 @@ impl RemoteService {
         self.store.write(write).await.map(|_| ())
     }
 
+    async fn write_slack_owner(&self, id: SessionId, account: Option<&str>) -> ServiceResult<()> {
+        let value = match account {
+            Some(a) => serde_json::to_vec(&(self.origin.key(), a))
+                .map_err(|_| ServiceError::internal("Invalid Remote Control state"))?,
+            None => vec![],
+        };
+        let key = format!("remote.slack-owner/{id}");
+        self.store.write(WriteCmd::PutKv { key, value }).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn inherit_slack_owner(
+        &self,
+        sources: &[SessionId],
+        mut fail_closed: bool,
+        id: SessionId,
+    ) -> ServiceResult<()> {
+        let mut owner: Option<String> = None;
+        for &src in sources {
+            match load::<(String, String)>(&self.store, format!("remote.slack-owner/{src}")).await {
+                Ok(None) => {}
+                Ok(Some((o, a))) if o == self.origin.key() => match &owner {
+                    None => owner = Some(a),
+                    Some(prev) if prev == &a => {}
+                    Some(_) => fail_closed = true,
+                },
+                _ => fail_closed = true,
+            }
+        }
+        if fail_closed || owner.is_some() {
+            let acct = (!fail_closed).then_some(owner.as_deref()).flatten();
+            self.write_slack_owner(id, acct).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn slack_turn_gate(
         self: &Arc<Self>,
         root: SessionId,
-        binding: &tokio::sync::OnceCell<Option<(String, String)>>,
+        binding: &mut Option<(String, String)>,
         mode: fleet_core::model::PermissionMode,
     ) -> Option<CommitGate> {
         if mode.within(fleet_core::model::PermissionMode::Ask) {
             return None;
         }
-        let read =
-            binding.get_or_try_init(|| load(&self.store, format!("remote.slack-owner/{root}")));
-        let account = match read.await {
-            Ok(None) => return None,
-            Ok(Some((origin, account))) if origin == self.origin.key() => account.clone(),
-            _ => return Some(Arc::new(|_| false)),
+        if binding.is_none() {
+            match load(&self.store, format!("remote.slack-owner/{root}")).await {
+                Ok(None) => return None,
+                Ok(Some(record)) => *binding = Some(record),
+                Err(_) => return Some(Arc::new(|_| false)),
+            }
+        }
+        let Some((_, account)) = binding
+            .as_ref()
+            .filter(|(o, _)| o.as_str() == self.origin.key())
+        else {
+            return Some(Arc::new(|_| false));
         };
-        let remote = self.clone();
+        let (remote, account) = (self.clone(), account.clone());
         Some(Arc::new(move |submit| {
             let level = remote.slack_level.lock();
             if level.0.as_ref() != Some(&account) || !mode.within(level.1.session_mode()) {
@@ -943,6 +985,14 @@ impl RemoteService {
         let id = if let Some(&id) = threads.and_then(|map| map.get(&thread))
             && worktrees.get(&id).copied().flatten() == Some(worktree)
         {
+            match load::<(String, String)>(&self.store, format!("remote.slack-owner/{id}")).await {
+                Ok(None) => self
+                    .write_slack_owner(id, Some(&pending.account))
+                    .await
+                    .map_err(|_| REFUSED)?,
+                Ok(Some((o, a))) if o == self.origin.key() && a == pending.account => {}
+                _ => return Err(REFUSED),
+            }
             id
         } else {
             if accounts.values().map(HashMap::len).sum::<usize>() >= 3 {
@@ -971,11 +1021,9 @@ impl RemoteService {
             };
             let id = SessionId::new();
             self.mark_external_root(id).await.map_err(|_| REFUSED)?;
-            let value =
-                serde_json::to_vec(&(self.origin.key(), &pending.account)).map_err(|_| REFUSED)?;
-            let key = format!("remote.slack-owner/{id}");
-            let write = self.store.write(WriteCmd::PutKv { key, value });
-            write.await.map_err(|_| REFUSED)?;
+            self.write_slack_owner(id, Some(&pending.account))
+                .await
+                .map_err(|_| REFUSED)?;
             ctx.create_id = Some(id);
             let id = match sessions.create(&ctx, request).await {
                 Ok(row) => row.id,

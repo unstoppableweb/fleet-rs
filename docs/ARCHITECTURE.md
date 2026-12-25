@@ -12945,10 +12945,10 @@ controller code over the stub relay.
   `fleet remote messaging channel slack --permission-mode ask|accept_edits|full_access` changes only the Slack mode.
   With `full_access`, a Slack message that reaches this computer can run any command with the user's account without approval.
   Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
-  Fleet binds a Slack root to its origin and account in `remote.slack-owner/<id>` before creation. Delegates share that root. A local fork has its own root and keeps its mode.
-  Older Slack chats have no binding and skip this check because no channel had a raise before this version.
-  When the Slack limit drops, Fleet refuses new turns above it, including recovery, retries and scheduled messages. A missing or unreadable level means Ask.
-  A running turn may finish. Only the local person's own input can start a turn at the chat's mode without this check.
+  Fleet writes `remote.slack-owner/<id>` (origin and account) before creating a Slack chat and when reusing an older Slack chat that lacks it. An older Slack chat not yet reused has no binding.
+  Delegates share that root. A fork made by the local person in the app or CLI has no binding and keeps its mode; a fork or new chat made by an agent (or an MCP bridge fork) copies the binding, or falls back to Ask if no record can be read.
+  When the Slack limit drops, Fleet refuses new Fleet-started turns above it, including recovery, retries and scheduled messages. A missing or unreadable level or record means Ask.
+  A running turn may finish (a harness can also start a follow-up turn on its own before Fleet sees it). For Fleet-started turns, only direct local input from the person in the app or CLI keeps the chat's mode without this check; an external MCP bridge is not exempt.
   Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.
   `fleet remote status` and Remote Control changes return the full `RemoteControl` object.
