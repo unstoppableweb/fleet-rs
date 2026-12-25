@@ -63,6 +63,8 @@ pub(crate) enum Command {
     /// The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
     /// `-- FOO=1 make test`. A shell profile, hook or earlier export in the
     /// same call does not supply variables to `fleet bg`.
+    /// If Fleet says the job may have started, do not retry. Keep the job ID
+    /// and inspect the worktree. A result may not be available.
     Bg {
         session: String,
         /// Read the status and, after the job ends, its output.

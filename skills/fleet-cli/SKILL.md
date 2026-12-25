@@ -105,7 +105,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
   No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
   A shell profile, hook or earlier export in the same call does not supply
   variables to `fleet bg`. Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
-  Keep the returned ID. Idle parking does not stop the job. `fleet watch`
+  Keep the returned ID. If Fleet says the job may have started, do not retry.
+  Inspect the worktree. A missing result does not mean the command did not run.
+  Fleet holds the checkout until it confirms exit. Idle parking does not stop the job. `fleet watch`
   reports completion and Fleet tries to wake the session with a system turn.
   If busy, check `fleet bg <ses> --get <id>` (`--json` for status). Only a
   finished job returns output. If Fleet cannot confirm exit, it reports

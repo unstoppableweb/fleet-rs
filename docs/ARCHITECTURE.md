@@ -6561,8 +6561,8 @@ gets the session cwd, null stdin and only `PATH=/usr/bin:/bin`.
 
 The session manager owns one pool. A bounded mailbox routes requests to
 one registry per logical owner (session ID, random epoch), allocated on
-demand and retired when empty. The registry holds the checkout while work
-runs, not a harness permit: idle parking and eviction release the harness
+demand and retired when empty. Each job holds the checkout, not a harness
+permit: idle parking and eviction release the harness
 without revoking jobs. Stop (including cold stop), handoff, permission
 withdrawal, forced checkout removal and shutdown cancel work. Completion
 publishes `background_job_finished` to `include_jobs` subscribers and tries
@@ -6578,10 +6578,10 @@ which the worker then shuts down.
 Shutdown starts on close or after 30 minutes. If the ladder fails,
 the worker waits up to 250 ms more for reap. If reap remains unconfirmed
 or the initial child wait errors, the worker reports `ReapUnconfirmed`
-(unless closing). Only legacy jobs hand the child and slots to a detached waiter.
-Confirmed reap releases both slots. If the detached wait itself errors,
-both slots are permanently forfeited because the child may still live.
-Close does not join either detached waiter.
+(unless closing). The supervisor observer keeps the checkout and both
+slots until it confirms exit. Close does not wait for that confirmation.
+If Fleet reports that a job may have started, it gives the job ID.
+Do not repeat the command, even if `--get` has no result.
 Each owner retains up to 16 results for 15 minutes, with up to 4 KiB
 per output stream. Results do not survive restart. The supervisor
 records the group in the orphan registry. After a crash, the sweep
@@ -6619,7 +6619,7 @@ When the harness of the session itself lowers the mode, jobs follow from the mom
 | Close | Fleet starts supervised shutdown. | Refused. |
 | Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
 
-The agent job observer holds the checkout lease and both slots independently
+The observer for both APIs holds the checkout lease and both slots independently
 of the worker. It releases them only on exit proof. If the observation fails,
 it forfeits both slots and keeps the lease until fleetd exits. A separate
 start receipt prevents retry advice even if exit precedes a failed reply.
