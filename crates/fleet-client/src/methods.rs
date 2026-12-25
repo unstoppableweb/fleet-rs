@@ -344,9 +344,6 @@ impl Client {
         {
             let pid = self.daemon().pid;
             self.shutdown().await?;
-            // The daemon says Goodbye once it starts stopping; the process is
-            // gone some time after.
-            let _ = tokio::time::timeout(timeout, self.closed()).await;
             crate::process::wait_for_exit(pid, timeout).await
         }
     }
