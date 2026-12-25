@@ -333,6 +333,8 @@ pub(crate) struct Gates {
     pub(crate) wait_write_failed: crate::test_gate::Gate<(uuid::Uuid, uuid::Uuid)>,
     pub(crate) install_released: crate::test_gate::Gate,
     pub(crate) settlement_receipt_ready: crate::test_gate::Gate,
+    pub(crate) settlement_trigger: crate::test_gate::Gate<bool>,
+    pub(crate) settlement_exit: crate::test_gate::Gate,
     /// A `fleet_delegate` call of this parent, after its awaits and before
     /// it takes the state lock to decide admission.
     pub(crate) admit: crate::test_gate::Gate,
@@ -674,17 +676,29 @@ impl SessionHooks for Hooks {
         owner: fleet_store::broker_delivery::InputOwner,
         person: bool,
     ) {
-        if let Some(inner) = self.0.upgrade()
-            && let Some(run) = inner.state.lock().runs.get_mut(&session)
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = inner.state.lock();
+        if let Some(run) = state.runs.get_mut(&session)
             && run.matches_owner(owner)
         {
-            run.owned_wait = None;
+            let saved = run.wake_undo.take().and_then(|undo| undo.settlement);
+            let pending =
+                run.settlement_pending && (run.settlement_retry.is_some() || saved.is_some());
+            if pending {
+                run.retire_wait_settlement();
+            }
             if person {
                 run.retries = 0;
                 run.capacity_progress = None;
                 run.retry_sender = None;
             }
             run.submit_turn(turn, None);
+            if run.owned_wait.take().is_some() || pending {
+                run.pending_end = None;
+                state.ends.remove(&session);
+            }
         }
     }
 

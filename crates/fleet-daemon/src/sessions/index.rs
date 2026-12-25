@@ -769,7 +769,9 @@ impl Index {
         let _claim = live.job_claim();
         if check_jobs && let Some(id) = self.blocking_job(live.id) {
             return Err(ServiceError::conflict(format!(
-                "Job {id} prevents park. The owner can use --stop {id}. Unlike park, fleet session stop {} ends the job.",
+                "Job {id} prevents park. Wait for the job to exit, then retry. \
+                 At the time limit, Fleet tries to stop the job. To stop the whole session \
+                 and request that its jobs stop, use fleet session stop {}.",
                 live.id
             )));
         }

@@ -10,7 +10,8 @@ use compact_str::CompactString;
 use fleet_client::Client;
 use fleet_core::plugins::{
     CatalogEffect, EXTENSION_WARNING_PREFIX, ExtensionChange, MarketplacePreview, PluginEntry,
-    PluginLayoutKind, PluginPatch, PluginSelection, PluginSource, PluginUsage, SessionPluginsInfo,
+    PluginLayoutKind, PluginPatch, PluginSelection, PluginSource, PluginUsage,
+    STALE_APPROVAL_REASON, SessionPluginsInfo,
 };
 use fleet_core::{ProjectId, SessionId};
 use serde::Serialize;
@@ -41,23 +42,46 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
         PluginCommand::Update(args) => return update(ctx, &client, args).await,
         PluginCommand::Usage { name } => usage(ctx, &client, name.as_deref()).await?,
         PluginCommand::Approvals => {
+            use fleet_core::plugins::ApprovalScope::Session;
             let mut after = None;
             let mut rows = Vec::new();
+            let totals;
+            let stale;
             loop {
-                let page = client.extension_approvals(after).await?;
-                rows.extend(page.rows);
-                after = page.next;
+                let mut page = client.extension_approvals(after).await?;
+                rows.append(&mut page.rows);
+                after = page.next.take();
                 if after.is_none() {
+                    totals = page.session_totals;
+                    stale = page.stale_notice();
                     break;
                 }
             }
+            let sessions = rows
+                .iter()
+                .filter(|row| matches!(row.key.scope, Session(_)));
+            let enabled = sessions.clone().filter(|row| row.enabled).count();
+            let listed = (enabled, sessions.count() - enabled);
             if ctx.json {
                 json(&rows)?;
-            } else if rows.is_empty() {
+            } else if rows.is_empty() && totals == Some((0, 0)) && stale.is_none() {
                 line("No current extension approvals")?;
             } else {
                 for row in rows {
                     line(&crate::render::terminal_safe(&row.to_string()))?;
+                }
+                if let Some(notice) = stale {
+                    line(&notice)?;
+                }
+            }
+            if let Some(notice) = client.approval_copy_notice() {
+                crate::out::note(notice);
+            } else if let Some((on, off)) = totals {
+                if !ctx.json {
+                    line(&format!("Session approvals: {on} on, {off} off"))?;
+                }
+                if listed != (on, off) {
+                    crate::out::note("The list changed while it was read. Run it again.");
                 }
             }
         }
@@ -375,13 +399,15 @@ pub(crate) async fn project(
         Change::None => client
             .project_plugins(id)
             .await
-            .context("get project plugins")?,
+            .context("get project plugins")?
+            .into(),
         Change::Replace(selection) => client
             .set_project_plugins_with_mcp(id, selection, None)
             .await
-            .context("set project plugins")?,
+            .context("set project plugins")?
+            .into(),
         Change::Patch(patch) => client
-            .update_project_plugins(id, patch)
+            .patch_project_plugins(id, patch)
             .await
             .context("update project plugins")?,
     };
@@ -391,9 +417,10 @@ pub(crate) async fn project(
         line(&format!(
             "default plugins of project {project} (new sessions start with these):"
         ))?;
-        for text in selection_lines(&selection) {
+        for text in selection_lines(&selection.selection) {
             line(&format!("  {text}"))?;
         }
+        selection.copies.lines().try_for_each(line)?;
     }
     Ok(())
 }
@@ -651,6 +678,9 @@ fn selection_lines(selection: &PluginSelection) -> Vec<String> {
             grant_list(&approval.grants),
             approval.mode.as_str()
         ));
+        if approval.stale {
+            lines.push(format!("  reason: {STALE_APPROVAL_REASON}"));
+        }
     }
     let servers: Vec<String> = selection
         .mcp_servers

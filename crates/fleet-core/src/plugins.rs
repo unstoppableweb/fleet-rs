@@ -283,6 +283,8 @@ pub struct ApprovalRow {
     pub enabled: bool,
     pub scope_label: String,
     pub requester: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_copies: Option<String>,
 }
 
 impl fmt::Display for ApprovalRow {
@@ -297,7 +299,7 @@ impl fmt::Display for ApprovalRow {
         let name = self.requester.as_deref().unwrap_or("untitled");
         let session = stamp
             .session
-            .map(|id| format!(" {name} {id}"))
+            .map(|id| format!(" {name:?} {id}"))
             .unwrap_or_default();
         let origin = stamp.origin.as_deref().unwrap_or("unknown");
         let new = if stamp.seen { "" } else { "new: " };
@@ -310,11 +312,26 @@ impl fmt::Display for ApprovalRow {
     }
 }
 
+pub const STALE_APPROVAL_REASON: &str = "approved before the update, or the extension changed";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPage {
     pub rows: Vec<ApprovalRow>,
     pub next: Option<ApprovalCursor>,
     pub unseen: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_totals: Option<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_count: Option<usize>,
+}
+
+impl ApprovalPage {
+    pub fn stale_notice(&self) -> Option<String> {
+        let count = self.stale_count.filter(|count| *count > 0)?;
+        Some(format!(
+            "Stale extension approvals: {count} ({STALE_APPROVAL_REASON}). Review again."
+        ))
+    }
 }
 
 /// The member and full grant set the person reviewed, independent of plugin selection.
@@ -675,6 +692,13 @@ pub struct PluginPatch {
 }
 
 impl PluginPatch {
+    pub fn disabled_extensions(&self) -> impl Iterator<Item = &CompactString> {
+        self.extensions.iter().filter_map(|change| match change {
+            ExtensionChange::Disable { id } => Some(id),
+            _ => None,
+        })
+    }
+
     /// Whether the patch changes nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {

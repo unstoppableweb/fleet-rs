@@ -54,6 +54,9 @@
 
 #[cfg(any(unix, windows))]
 mod conn;
+#[cfg(all(unix, feature = "test-support"))]
+#[doc(hidden)]
+pub use conn::github_session_read_fixture;
 #[cfg(all(test, unix))]
 pub(crate) use conn::queued_run_tool_response_for_test;
 #[cfg(any(unix, windows))]
@@ -385,6 +388,8 @@ impl Drop for ConnGuard {
 /// a running daemon's children, then hands it to [`Server::bind_locked`].
 #[derive(Debug)]
 pub struct InstanceLock {
+    /// The child list of this daemon: closed before the lock is given up.
+    pub children: Option<fleet_proc::OrphanRegistry>,
     #[cfg(unix)]
     _file: FileLock,
     #[cfg(windows)]
@@ -718,6 +723,7 @@ impl InstanceLock {
                 }
             };
             Ok(Self {
+                children: None,
                 _file: file,
                 starting,
             })
@@ -831,6 +837,7 @@ impl InstanceLock {
                     }
                 };
                 Ok::<_, ServerError>(Self {
+                    children: None,
                     pipe_name_file: Some(pipe_name_file),
                     file: Arc::new(file),
                     run_dir: run_dir_h,
@@ -949,6 +956,9 @@ fn fire_rollback_hook(id: &[u8; 32], closed: bool) {
 #[cfg(any(unix, windows))]
 impl Drop for InstanceLock {
     fn drop(&mut self) {
+        if let Some(children) = &self.children {
+            children.close();
+        }
         // Still holding the instance lock: a successor cannot publish its
         // marker until this one has been removed.
         self.startup_complete();
@@ -1803,6 +1813,9 @@ impl Server {
             requests = shared.metrics.requests.load(Ordering::Relaxed),
             "server stopped"
         );
+        if let Some(children) = &files.lock.children {
+            let _ = tokio::time::timeout(Duration::from_millis(500), children.flush()).await;
+        }
         drop(files); // removes the socket and discovery file, releases the lock
         Ok(())
     }

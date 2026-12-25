@@ -13,7 +13,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::ChildStderr;
 #[cfg(any(not(windows), test))]
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::capture::{STDERR_TARGET, StderrBuf};
@@ -98,10 +98,7 @@ fn start_with_retry<T, U>(
         program: cmd.as_std().get_program().to_string_lossy().into_owned(),
         source,
     })?
-    .map_err(|source| ProcError::Io {
-        context: "could not register the child process",
-        source,
-    })
+    .map_err(ProcError::Registration)
 }
 
 #[cfg(windows)]
@@ -341,7 +338,7 @@ impl Supervisor {
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
     ) -> Result<Child> {
-        self.spawn_inner(Cow::Owned(spec), removals, protected_env, |start| {
+        self.spawn_inner(Cow::Owned(spec), removals, protected_env, None, |start| {
             start();
             Ok(())
         })
@@ -352,16 +349,17 @@ impl Supervisor {
         spec: &SpawnSpec,
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     ) -> Result<Child> {
-        self.spawn_inner(Cow::Borrowed(spec), None, &[], guard)
+        self.spawn_inner(Cow::Borrowed(spec), None, &[], None, guard)
     }
 
     pub fn spawn_guarded_with_env_removals(
         &self,
         spec: &SpawnSpec,
         removals: Option<&RwLock<BTreeSet<String>>>,
+        unix_start: Option<oneshot::Sender<reaper::Started>>,
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     ) -> Result<Child> {
-        self.spawn_inner(Cow::Borrowed(spec), removals, &[], guard)
+        self.spawn_inner(Cow::Borrowed(spec), removals, &[], unix_start, guard)
     }
 
     fn spawn_inner(
@@ -369,8 +367,11 @@ impl Supervisor {
         spec: Cow<'_, SpawnSpec>,
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
+        unix_start: Option<oneshot::Sender<reaper::Started>>,
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     ) -> Result<Child> {
+        #[cfg(windows)]
+        drop(unix_start);
         if self.inner.closing.load(Ordering::Acquire) {
             return Err(ProcError::ShuttingDown);
         }
@@ -438,11 +439,12 @@ impl Supervisor {
             configure_unix_spawn(&mut cmd);
 
             let mut guard = guard;
+            let mut unix_start = unix_start;
             break 'start start_with_retry(
                 &mut cmd,
                 removals,
                 protected_env,
-                |cmd| guarded_start(&mut guard, || reaper::start(cmd)),
+                |cmd| guarded_start(&mut guard, || reaper::start(cmd, &mut unix_start)),
                 |child| reaper::register(child, self.inner.config.reaper),
                 std::thread::sleep,
             )?;
@@ -486,6 +488,7 @@ impl Supervisor {
                 .unwrap_or(self.inner.config.stderr_tail_bytes),
             spec.private_stderr,
         );
+        buf.ring.lock().probe = spec.stderr_probe;
         let (tx, rx) = watch::channel(None);
         let shared = Arc::new(ChildShared {
             pid,
@@ -677,6 +680,10 @@ async fn run_child(
             // leader left in its group) before it reaps the leader.
             res = leader.wait(), if exit.is_none() => {
                 exit = Some(res.map_err(|e| e.kind()));
+                #[cfg(all(test, unix))]
+                if let Some(pause) = reaper::DRAIN.take() {
+                    let _ = pause.await;
+                }
                 drain_deadline = Some(tokio::time::Instant::now() + POST_EXIT_DRAIN);
             }
             read = async {
@@ -1008,8 +1015,7 @@ mod busy_tests {
             |_| {},
         )
         .unwrap_err();
-        let error: &dyn std::error::Error = &error;
-        assert!(matches!(error.downcast_ref(), Some(ProcError::Io { .. })));
+        assert!(matches!(error, ProcError::Registration(_)));
     }
 
     #[test]

@@ -6406,6 +6406,59 @@ fn revoke_consent_after_skill_removal() {
     }
 }
 
+fn approval_reply() -> Value {
+    let session = fleet_core::SessionId::new();
+    serde_json::json!({"ok":{"type":"extension_approvals","data":{"unseen":0,"next":null,"rows":[{
+        "key":{"scope":{"session":session},"id":"notes","generation":1},"enabled":true,
+        "scope_label":"session editor","approval":{"id":"notes","digest":"root","grants":[],"mode":"declared"}
+    }]}}})
+}
+
+#[tokio::test]
+async fn approval_switch_between_pages() {
+    use fleet_protocol::RequestBody::ListExtensionApprovals as List;
+    use serde_json::json;
+    let mut first = approval_reply();
+    let page = &mut first["ok"]["data"];
+    let cursor = json!([null, page["rows"][0]["key"]["scope"], "notes"]);
+    let after = serde_json::from_value(cursor.clone()).unwrap();
+    page["next"] = cursor;
+    page["session_totals"] = json!([1, 1]);
+    let last = json!({"ok":{"type":"extension_approvals","data":{
+        "unseen":1,"next":null,"rows":[],"session_totals":[2,0]}}});
+    let replies = [(List { after: None }, first), (List { after }, last)];
+    let output = run_scripted_cli(&["plugin", "approvals"], replies).await;
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.ends_with("Session approvals: 2 on, 0 off\n"), "{text}");
+    let warning = "The list changed while it was read. Run it again.\n";
+    assert_eq!(output.stderr, warning.as_bytes());
+}
+
+#[tokio::test]
+async fn approval_copies_on_an_older_daemon() {
+    use fleet_protocol::RequestBody::UpdateProjectPlugins;
+    let mut old = fleet_protocol::Manifest::current();
+    old.features.retain(|name| name != "extensions.copies");
+    let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.";
+    let project = fleet_core::ProjectId::new();
+    let id = project.to_string();
+    let args = ["project", "plugins", &id, "--disable-extension", "notes"];
+    let patch = serde_json::json!({"extensions":[{"op":"disable","id":"notes"}]});
+    let patch = serde_json::from_value(patch).unwrap();
+    let request = UpdateProjectPlugins { project, patch };
+    let reply = serde_json::json!({"ok":{"type":"project_plugins","data":{}}});
+    let run = async |mut cmd: tokio::process::Command| cmd.output().await.unwrap();
+    let out = run_with_contract_daemon(&args, old.clone(), [(request, reply)], run).await;
+    let answer = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(answer.lines().next_back(), Some(notice));
+    let list = fleet_protocol::RequestBody::ListExtensionApprovals { after: None };
+    let replies = [(list, approval_reply())];
+    let out = run_with_contract_daemon(&["plugin", "approvals"], old, replies, run).await;
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success() && text.contains("notes") && !text.contains("Session approvals:"));
+    assert_eq!(out.stderr, format!("{notice}\n").as_bytes());
+}
+
 #[test]
 fn consent_json() {
     #[derive(serde::Deserialize, PartialEq)]
@@ -6463,9 +6516,10 @@ fn consent_json() {
     let current = &enabled["selection"]["extensions"][0];
     let legacy: LegacyApproval = serde_json::from_value(current.clone()).unwrap();
     assert!(legacy.mode == LegacyMode::Unknown && !legacy.stale);
-    fleet.json(&["session", "rename", id, "Notes\n\u{202e}editor\u{1b}"]);
+    fleet.json(&["session", "rename", id, "Notes\n\u{202e}\"editor\"\u{1b}"]);
     let line = fleet.ok(&["plugin", "approvals"]);
-    assert!(line.contains(&format!("Notes editor {id}")));
+    let (line, _) = line.split_once("\nSession approvals: 1 on, 0 off").unwrap();
+    assert!(line.contains(&format!(r#""Notes \"editor\"" {id}"#)));
     assert!(!line.trim_end().contains(char::is_control));
     let listed = fleet.json(&["plugin", "approvals"]);
     assert_eq!(listed[0]["approval"], *current);
@@ -6508,7 +6562,15 @@ fn consent_json() {
     fleet.ok(&["plugin", "update", "notes"]);
     let stale = fleet.json(&["session", "plugins", id]);
     assert_eq!(stale["selection"]["extensions"][0]["stale"], true);
+    let reason = "approved before the update, or the extension changed";
+    let list = || fleet.ok(&["plugin", "approvals"]);
+    let text = list();
+    assert!(text.contains("Stale extension approvals: 1"), "{text}");
+    assert!(text.contains(reason), "{text}");
+    assert!(fleet.ok(&["session", "plugins", id]).contains(reason));
+    assert_eq!(fleet.json(&["plugin", "approvals"]), serde_json::json!([]));
     let disabled = change("--disable-extension", "notes");
+    assert!(!list().contains(reason));
     assert!(disabled["selection"].get("extensions").is_none());
     assert_eq!(
         disabled["selection"]["enabled"],
@@ -6525,15 +6587,30 @@ fn consent_json() {
     let member = fleet.json(&["plugin", "skills", "notes"]);
     let digest = member["root"].as_str().unwrap();
     let approval = format!("notes:{digest}:tools:declared");
-    let defaults = fleet.json(&[
+    let approve = [
         "project",
         "plugins",
         "demo",
         "--enable-extension",
         &approval,
-    ]);
+    ];
+    let defaults = fleet.json(&approve);
     assert_eq!(defaults["extensions"][0]["digest"], digest);
     assert_eq!(defaults["enabled"], serde_json::json!([]));
+    fleet.ok(&["wt", "new", "demo", "--slug", "w1"]);
+    let wt = "demo/w1";
+    fleet.ok(&["session", "new", "--harness", "fake", "--worktree", wt]);
+    let answer = fleet.ok(&["project", "plugins", "demo", "--disable-extension", "notes"]);
+    assert!(answer.contains("0 on, 1 off. List: fleet plugin approvals"));
+    assert!(answer.contains("fleet session plugins <session> --disable-extension notes"));
+    assert!(fleet.ok(&["plugin", "approvals"]).contains("0 on, 1 off"));
+    fleet.ok(&approve);
+    std::fs::write(dir.join("README"), "changed again").unwrap();
+    fleet.ok(&["plugin", "update", "notes"]);
+    assert!(fleet.ok(&["project", "plugins", "demo"]).contains(reason));
+    let text = list();
+    assert!(text.contains("Stale extension approvals: 2"), "{text}");
+    assert!(text.contains("0 on, 0 off"), "{text}");
 }
 
 #[test]

@@ -632,7 +632,8 @@ impl FileConfig {
             });
             let path = origin.display();
             let mut msg = error.message();
-            if msg.starts_with("invalid type:") || msg.starts_with("invalid value:") {
+            let variant = msg.starts_with("unknown variant ");
+            if variant || msg.starts_with("invalid type:") || msg.starts_with("invalid value:") {
                 msg = msg.rfind(", expected ").map_or("", |at| &msg[at + 2..]);
             }
             anyhow::anyhow!("invalid config {path}{position}: {msg}")
@@ -1180,6 +1181,8 @@ mod tests {
         assert!(!text.contains("fake-lavender"));
         let err = parse("[[acp.custom]]\nenv.COLOR = 12345678").unwrap_err();
         assert!(err.to_string().ends_with("column 13: expected a string"));
+        let err = parse("claude.setting_sources=['fake']").unwrap_err();
+        assert!(err.to_string().contains(": expected "));
     }
 
     #[test]
@@ -2134,6 +2137,16 @@ esac
         assert!(!config(&claude).swept_unknown);
         let clear = fleet_proc::SweepReport::default();
         assert!(!config(&clear).swept_unknown);
+        let mut survivor = fleet_proc::SweepReport::default();
+        survivor.running.push(fleet_proc::RunningProcess {
+            pid: 500,
+            start_time: 1,
+            pgid: 500,
+            sid: None,
+            label: fleet_harness_codex::APP_SERVER_LABEL.into(),
+            program: "codex".into(),
+        });
+        assert_eq!(config(&survivor).swept_app_servers.len(), 1);
     }
 
     #[tokio::test]

@@ -15595,6 +15595,462 @@ mod leases {
         id
     }
 
+    struct ReadClaude {
+        driver: FakeDriver,
+        pids: std::sync::Mutex<std::collections::VecDeque<u32>>,
+    }
+
+    #[async_trait]
+    impl HarnessDriver for ReadClaude {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Claude
+        }
+
+        fn capabilities(&self, agent: Option<&str>) -> Capabilities {
+            self.driver.capabilities(agent)
+        }
+
+        async fn open(
+            &self,
+            spec: SessionSpec,
+            sink: EventSink,
+        ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
+            let pid = self
+                .pids
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(std::process::id);
+            spec.on_process.as_ref().unwrap()(pid);
+            self.driver.open(spec, sink).await
+        }
+    }
+
+    fn slack_read_drivers() -> DriverRegistry {
+        slack_read_drivers_with_pids([])
+    }
+
+    fn slack_read_drivers_with_pids(pids: impl IntoIterator<Item = u32>) -> DriverRegistry {
+        slack_drivers().with(Arc::new(ReadClaude {
+            driver: FakeDriver::default(),
+            pids: std::sync::Mutex::new(pids.into_iter().collect()),
+        }))
+    }
+
+    fn read_process() -> tokio::process::Child {
+        tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    async fn reap_read_processes(processes: impl IntoIterator<Item = tokio::process::Child>) {
+        for mut process in processes {
+            drop(process.stdin.take());
+            assert!(process.wait().await.unwrap().success());
+        }
+    }
+
+    fn full_access_claude(rig: &WtRig) -> CreateSession {
+        let mut request = rig.create_in_worktree(None);
+        request.harness = HarnessRef::new(HarnessKind::Claude);
+        request.permission_mode = Some(PermissionMode::FullAccess);
+        request
+    }
+
+    async fn github_read_code(kernel: &Kernel, id: SessionId) -> ErrorCode {
+        fleet_daemon::server::github_session_read_fixture(kernel, id)
+            .await
+            .unwrap_err()
+            .code
+    }
+
+    async fn reopen_slack(kernel: &Kernel, drivers: DriverRegistry) -> Arc<Kernel> {
+        kernel.shutdown().await;
+        fleet_daemon::test_support::open(
+            Paths::new(&kernel.deps.paths.home),
+            (*kernel.deps.config).clone(),
+            drivers,
+            Supervisor::new(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn check_slack_delegate_read(restart: bool) {
+        let provider = Provider::new().await;
+        let rig = wt_rig_at(
+            Limits::default(),
+            slack_read_drivers(),
+            provider.origin.clone(),
+        )
+        .await;
+        let kernel = &rig.kernel;
+        let root = slack_thread(kernel, rig.worktree).await;
+        let ctx = RequestCtx::internal();
+        let child = kernel
+            .sessions
+            .create_child(&ctx, root, full_access_claude(&rig))
+            .await
+            .unwrap();
+        assert_eq!(child.root, root);
+        assert_eq!(
+            github_read_code(kernel, child.id).await,
+            ErrorCode::Unauthorized
+        );
+
+        kernel.sessions.stop(root).await.unwrap();
+        let remote = kernel.remote_control();
+        remote.advance_slack_time();
+        let next = remote
+            .deliver_slack("two", "thread", "next", "hi", || true)
+            .await
+            .unwrap();
+        assert_ne!(next["entityId"].as_str().unwrap(), root.to_string());
+        slack_idle(kernel, &next, None).await;
+        assert!(remote.slack_slots_match(1).await);
+        let kernel = if restart {
+            let reopened = reopen_slack(kernel, slack_read_drivers()).await;
+            reopened.release_startup_wakes().await;
+            reopened
+                .sessions
+                .resume(&ctx, child.id, StopScope::Session)
+                .await
+                .unwrap();
+            reopened
+        } else {
+            kernel.clone()
+        };
+        assert_eq!(
+            github_read_code(&kernel, child.id).await,
+            ErrorCode::Unauthorized
+        );
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_delegate_read_uses_external_root_mark() {
+        check_slack_delegate_read(false).await;
+    }
+
+    #[tokio::test]
+    async fn slack_delegate_read_uses_external_root_mark_after_restart() {
+        check_slack_delegate_read(true).await;
+    }
+
+    async fn write_fixture_kv(kernel: &Kernel, key: String, value: Vec<u8>) {
+        kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::PutKv { key, value })
+            .await
+            .unwrap();
+    }
+
+    async fn has_external_root_mark(kernel: &Kernel, id: SessionId) -> bool {
+        let key = format!("remote.external-root/{id}");
+        kernel
+            .deps
+            .store
+            .read(move |db| fleet_store::kv::get(db, &key))
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn slack_external_root_marks_import_at_start() {
+        let (rig, _provider) = slack_rig().await;
+        let scoped = SessionId::new();
+        let unscoped = SessionId::new();
+        for (origin, value) in [
+            ("scoped", serde_json::json!({"account":{"thread":scoped}})),
+            ("unscoped", serde_json::json!({"thread":unscoped})),
+        ] {
+            write_fixture_kv(
+                &rig.kernel,
+                format!("remote.slack/{origin}"),
+                value.to_string().into_bytes(),
+            )
+            .await;
+        }
+        let kernel = reopen_slack(&rig.kernel, slack_drivers()).await;
+        assert!(has_external_root_mark(&kernel, scoped).await);
+        assert!(has_external_root_mark(&kernel, unscoped).await);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_external_root_mark_import_retries_after_repair() {
+        let provider = Provider::new().await;
+        let rig = wt_rig_at(
+            Limits::default(),
+            slack_read_drivers(),
+            provider.origin.clone(),
+        )
+        .await;
+        let key = "remote.slack/fixture".to_owned();
+        write_fixture_kv(&rig.kernel, key.clone(), b"[".to_vec()).await;
+        let kernel = reopen_slack(&rig.kernel, slack_read_drivers()).await;
+        let mut request = full_access_claude(&rig);
+        request.worktree = None;
+        request.cwd = Some(rig.tmp.path().to_owned());
+        let session = kernel
+            .sessions
+            .create(&RequestCtx::internal(), request)
+            .await
+            .unwrap();
+        assert_eq!(
+            github_read_code(&kernel, session.id).await,
+            ErrorCode::Unauthorized
+        );
+        write_fixture_kv(&kernel, key, b"{}".to_vec()).await;
+        assert_eq!(
+            github_read_code(&kernel, session.id).await,
+            ErrorCode::Unavailable
+        );
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_external_root_import_restores_thread_routes() {
+        let (rig, provider) = slack_rig().await;
+        let root = slack_thread(&rig.kernel, rig.worktree).await;
+        let key = format!("remote.slack/{}", provider.origin.key());
+        let lookup = key.clone();
+        let map = rig
+            .kernel
+            .deps
+            .store
+            .read(move |db| fleet_store::kv::get(db, &lookup))
+            .await
+            .unwrap()
+            .unwrap();
+        write_fixture_kv(&rig.kernel, key.clone(), b"[".to_vec()).await;
+        let kernel = reopen_slack(&rig.kernel, slack_drivers()).await;
+        sign_in(&kernel.deps.canopy).await;
+        slack_settings(&kernel, rig.worktree, true, true).await;
+        write_fixture_kv(&kernel, key, map).await;
+
+        let remote = kernel.remote_control();
+        remote
+            .deliver_slack("two", "other", "next", "hi", || true)
+            .await
+            .unwrap();
+        assert!(remote.slack_slots_match(2).await);
+        remote.advance_slack_time();
+        let old = remote
+            .deliver_slack("three", "thread", "same", "hi", || true)
+            .await
+            .unwrap();
+        assert_eq!(old["entityId"].as_str().unwrap(), root.to_string());
+        kernel.shutdown().await;
+    }
+
+    async fn mark_fixture_external_root(kernel: &Kernel, id: SessionId) {
+        write_fixture_kv(kernel, format!("remote.external-root/{id}"), Vec::new()).await;
+    }
+
+    async fn fork_source(rig: &WtRig) -> SessionId {
+        let ctx = RequestCtx::internal();
+        let mut request = full_access_claude(rig);
+        request.initial_prompt = Some(TurnInput::text("hello"));
+        let session = rig.kernel.sessions.create(&ctx, request).await.unwrap();
+        let turn = wait_for("Source turn", || async {
+            let row = rig.kernel.sessions.get(session.id).await.unwrap();
+            row.last_turn
+                .filter(|_| row.state == SessionState::Idle)
+                .map(|turn| turn.turn)
+        })
+        .await;
+        wait::turn_ended(&rig.kernel, session.id, turn).await;
+        rig.kernel.sessions.park(session.id).await.unwrap();
+        mark_fixture_external_root(&rig.kernel, session.id).await;
+        session.id
+    }
+
+    #[tokio::test]
+    async fn external_root_mark_follows_native_fork() {
+        let processes = [read_process(), read_process(), read_process()];
+        let drivers = slack_read_drivers_with_pids(processes.iter().map(|p| p.id().unwrap()));
+        let origin = DaemonConfig::default().canopy_origin;
+        let rig = wt_rig_at(Limits::default(), drivers, origin).await;
+        let source = fork_source(&rig).await;
+        let fork = rig
+            .kernel
+            .sessions
+            .fork(&RequestCtx::internal(), source)
+            .await
+            .unwrap();
+        assert!(has_external_root_mark(&rig.kernel, fork.id).await);
+        assert_eq!(
+            github_read_code(&rig.kernel, fork.id).await,
+            ErrorCode::Unauthorized
+        );
+        let control = rig
+            .kernel
+            .sessions
+            .create(&RequestCtx::internal(), full_access_claude(&rig))
+            .await
+            .unwrap();
+        assert_eq!(
+            github_read_code(&rig.kernel, control.id).await,
+            ErrorCode::Unavailable
+        );
+        rig.kernel.shutdown().await;
+        reap_read_processes(processes).await;
+    }
+
+    #[tokio::test]
+    async fn external_root_mark_follows_keyed_fork_replay() {
+        let processes = [read_process(), read_process()];
+        let drivers = slack_read_drivers_with_pids(processes.iter().map(|p| p.id().unwrap()));
+        let origin = DaemonConfig::default().canopy_origin;
+        let rig = wt_rig_at(Limits::default(), drivers, origin).await;
+        let source = fork_source(&rig).await;
+        let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        db.execute(
+            "INSERT INTO session_dispatch_repair_fences (session_id, turn_id, generation) VALUES (?1, ?2, ?3)",
+            [
+                source.as_uuid().as_bytes(),
+                TurnId::new().as_uuid().as_bytes(),
+                fleet_core::OperationId::new().as_uuid().as_bytes(),
+            ],
+        ).unwrap();
+        drop(db);
+        let mut ctx = fleet_daemon::test_support::local_repair_ctx();
+        ctx.meta = fleet_protocol::request::RequestMeta::idempotent("fresh-fork");
+        let create = || {
+            rig.kernel
+                .handle(&ctx, RequestBody::ForkFreshHistory { id: source })
+        };
+        let ResponseBody::Session(fork) = create().await.unwrap() else {
+            panic!("expected fork");
+        };
+        assert!(has_external_root_mark(&rig.kernel, fork.id).await);
+        reject_external_root_writes(&rig.kernel);
+        let ResponseBody::Session(replayed) = create().await.unwrap() else {
+            panic!("expected replay");
+        };
+        assert_eq!(replayed.id, fork.id);
+        assert_eq!(
+            github_read_code(&rig.kernel, replayed.id).await,
+            ErrorCode::Unauthorized
+        );
+        rig.kernel.shutdown().await;
+        reap_read_processes(processes).await;
+    }
+
+    fn reject_external_root_writes(kernel: &Kernel) {
+        let db = rusqlite::Connection::open(&kernel.deps.paths.db).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_root_mark BEFORE INSERT ON kv
+            WHEN NEW.key LIKE 'remote.external-root/%' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn external_root_mark_write_failure_refuses_fork() {
+        let origin = DaemonConfig::default().canopy_origin;
+        let rig = wt_rig_at(Limits::default(), slack_read_drivers(), origin).await;
+        let source = fork_source(&rig).await;
+        reject_external_root_writes(&rig.kernel);
+        assert!(
+            rig.kernel
+                .sessions
+                .fork(&RequestCtx::internal(), source)
+                .await
+                .is_err()
+        );
+        let rows = rig
+            .kernel
+            .sessions
+            .list(SessionFilter::default(), PageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.items.len(), 1);
+        rig.kernel.shutdown().await;
+    }
+
+    async fn check_fork_mark_stop(cancel: bool) {
+        use fleet_store::{WriteCmd, kv};
+
+        let origin = DaemonConfig::default().canopy_origin;
+        let rig = wt_rig_at(Limits::default(), slack_read_drivers(), origin).await;
+        let source = fork_source(&rig).await;
+        let store = &rig.kernel.deps.store;
+        let sqlite = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+        sqlite.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store
+            .write_nowait(WriteCmd::PutKv {
+                key: "fixture.fork-writer".into(),
+                value: Vec::new(),
+            })
+            .await
+            .unwrap();
+        wait_for("fork fixture writer", || async {
+            (store.stats().queue_depth == 0).then_some(())
+        })
+        .await;
+
+        let mut ctx = RequestCtx::internal();
+        ctx.meta.deadline_ms = (!cancel).then_some(3000);
+        let (fork, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                rig.kernel.sessions.fork(&ctx, source)
+            ),
+            async {
+                wait_for("queued fork mark", || async {
+                    (store.stats().queue_depth > 0).then_some(())
+                })
+                .await;
+                if cancel {
+                    ctx.cancel.cancel();
+                }
+            },
+        );
+        sqlite.execute_batch("ROLLBACK").unwrap();
+        let error = fork
+            .expect("fork must stop while the writer is blocked")
+            .unwrap_err();
+        let expected = if cancel {
+            "fork request cancelled"
+        } else {
+            "fork admission timed out"
+        };
+        assert_eq!(error.message, expected);
+
+        // The queued mark can still commit. Its ID has no saved session.
+        store.flush().await.unwrap();
+        let marks = store
+            .read(|db| kv::entries_with_prefix(db, "remote.external-root/"))
+            .await
+            .unwrap();
+        assert_eq!(marks.len(), 2);
+        let rows = rig
+            .kernel
+            .sessions
+            .list(SessionFilter::default(), PageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.items.len(), 1);
+        assert_eq!(rows.items[0].id, source);
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn external_root_mark_obeys_fork_deadline() {
+        check_fork_mark_stop(false).await;
+    }
+
+    #[tokio::test]
+    async fn external_root_mark_obeys_fork_cancel() {
+        check_fork_mark_stop(true).await;
+    }
+
     #[tokio::test]
     async fn slack_status_tracks_thread_changes() {
         let (rig, _provider) = slack_rig().await;
@@ -16282,7 +16738,9 @@ mod leases {
         use fleet_protocol::response::JobStatus;
 
         enum Race {
+            Handoff(fleet_proc::ReaperKind),
             Retention,
+            Cutoff,
             Restart,
             Reaffirm,
             Fork,
@@ -16307,6 +16765,20 @@ mod leases {
         #[tokio::test]
         async fn refused_park_preserves_a_captured_fork() {
             Box::pin(exercise(Race::Fork)).await;
+        }
+
+        #[tokio::test]
+        async fn start_error_after_exit_keeps_the_job_id() {
+            use fleet_proc::ReaperKind::{Auto, FailRegistration, MissingStdout};
+            for kind in [FailRegistration, MissingStdout, Auto] {
+                let run = Box::pin(exercise(Race::Handoff(kind)));
+                tokio::time::timeout(WAIT, run).await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn job_capacity_follows_exit_observation() {
+            Box::pin(exercise(Race::Cutoff)).await;
         }
 
         #[tokio::test]
@@ -16476,6 +16948,10 @@ mod leases {
         async fn exercise(race: Race) {
             let home = TempDir::new().unwrap();
             let supervisor = Supervisor::with_config(SupervisorConfig {
+                reaper: match race {
+                    Race::Handoff(kind) => kind,
+                    _ => fleet_proc::ReaperKind::from_env(),
+                },
                 orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
                 ..SupervisorConfig::default()
             });
@@ -16516,7 +16992,7 @@ mod leases {
             });
             let cwd = rig.path.join("subdir");
             std::fs::create_dir(&cwd).unwrap();
-            let delayed = matches!(race, Race::DelayedReap | Race::Fork);
+            let delayed = matches!(race, Race::DelayedReap | Race::Fork | Race::Cutoff);
             let short = delayed || matches!(race, Race::CloseRead | Race::CloseStart);
             let input = if short { "/dev/null" } else { "gate" };
             let start = |dir: &Path| BackgroundCommand::Start {
@@ -16535,6 +17011,29 @@ mod leases {
             assert!(run(start(&cwd)).await.is_err());
             let binding =
                 credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
+            if let Race::Handoff(kind) = race {
+                let (queued, release) = kernel.sessions.close_pauses().job_reply.arm(owner);
+                let baseline = rig.leases();
+                let mut request = start(&cwd);
+                if let BackgroundCommand::Start { argv, .. } = &mut request {
+                    *argv = vec!["/bin/sh".into(), "-c".into(), "printf x >> count".into()];
+                }
+                let check = async {
+                    let id = queued.await.unwrap();
+                    rig.wait_leases(baseline).await;
+                    if kind != fleet_proc::ReaperKind::Auto {
+                        release.send(()).unwrap();
+                    }
+                    id
+                };
+                let (result, id) = tokio::join!(run(request), check);
+                let error = result.unwrap_err();
+                assert_eq!(std::fs::read(cwd.join("count")).unwrap(), b"x");
+                assert_eq!(error.code, ErrorCode::StartedCleanupPending);
+                assert!(error.message.contains(&id) && error.message.contains("Do not retry"));
+                kernel.shutdown().await;
+                return;
+            }
             if matches!(race, Race::CloseStart) {
                 let sibling = kernel
                     .worktrees
@@ -16592,7 +17091,14 @@ mod leases {
                     let sessions = &kernel.sessions;
                     let park = || RequestBody::ParkSession { id: owner };
                     let refusal = kernel.handle(&agent, park()).await.unwrap_err().message;
-                    for part in [&job.id[..], "--stop", "session stop", "ends the job"] {
+                    assert!(!refusal.contains("--stop"), "{refusal}");
+                    for part in [
+                        &job.id[..],
+                        "retry",
+                        "time limit, Fleet tries to stop the job",
+                        "whole session",
+                        &format!("fleet session stop {owner}"),
+                    ] {
                         assert!(refusal.contains(part), "{refusal}");
                     }
                     kernel.handle(&hold_person(), park()).await.unwrap();
@@ -16673,6 +17179,61 @@ mod leases {
                     kernel.sessions.park(other).await.unwrap();
                     assert!(kernel.sessions.park(owner).await.is_err());
                     let sessions = &kernel.sessions;
+                    if matches!(race, Race::Cutoff) {
+                        let mut releases = vec![release];
+                        let mut ids = vec![job.id];
+                        for _ in 1..4 {
+                            releases.push(sessions.delay_next_job_reap());
+                            let id = run(start(&cwd)).await.unwrap().id;
+                            let read = || run(BackgroundCommand::Get(id.clone()));
+                            while read().await.unwrap().status == JobStatus::Running {
+                                assert!(started.elapsed() < WAIT);
+                            }
+                            assert_eq!(read().await.unwrap().status, JobStatus::ReapUnconfirmed);
+                            ids.push(id);
+                        }
+                        let log = home.path().join("timer");
+                        let _guard = tracing::subscriber::set_default(
+                            tracing_subscriber::fmt()
+                                .with_ansi(false)
+                                .with_writer(std::fs::File::create(&log).unwrap())
+                                .finish(),
+                        );
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_mins(44)).await;
+                        tokio::time::resume();
+                        assert!(sessions.park(owner).await.is_err());
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_mins(1)).await;
+                        tokio::time::resume();
+                        let read_log = || std::fs::read_to_string(&log).unwrap();
+                        tokio::time::timeout(WAIT, async {
+                            while read_log().matches("park deadline").count() < 4 {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        let message = run(start(&cwd)).await.unwrap_err().message;
+                        assert!(message.contains("confirmed exit"), "{message}");
+                        let warnings = std::fs::read_to_string(&log).unwrap();
+                        for id in &ids {
+                            assert!(message.contains(id), "{message}");
+                            assert_eq!(warnings.matches(id).count(), 1);
+                        }
+                        sessions.park(owner).await.unwrap();
+                        assert_eq!(rig.leases(), 4);
+                        for release in releases {
+                            release.send(()).unwrap();
+                        }
+                        rig.wait_leases(0).await;
+                        let warnings = std::fs::read_to_string(log).unwrap();
+                        for id in ids {
+                            assert_eq!(warnings.matches(&id).count(), 1);
+                        }
+                        kernel.shutdown().await;
+                        return;
+                    }
                     if matches!(race, Race::Fork) {
                         let (idle, proceed) = sessions.turn_idle_pause().arm(owner);
                         sessions
@@ -16745,7 +17306,9 @@ mod leases {
                         tokio::join!(kernel.sessions.park(owner), check).0.unwrap();
                         return (extra, replacement);
                     }
-                    Race::DelayedReap
+                    Race::Handoff(_)
+                    | Race::DelayedReap
+                    | Race::Cutoff
                     | Race::Fork
                     | Race::Restart
                     | Race::Retention
