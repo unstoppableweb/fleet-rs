@@ -4594,31 +4594,11 @@ impl Actor {
                         refused = refused.unsent(UnsentCause::HeldSenderRefused);
                     }
                     if committed_input.is_some() {
-                        if !reports_committed
-                            && owner.is_some_and(|owner| owner.key.reservation.is_none())
-                        {
-                            if !self
-                                .finish_owned_turn(turn, TurnEndSource::DefinitelyUnsent)
-                                .await
-                            {
-                                return Err(StartFailed {
-                                    error: CallError::Rejected(ServiceError::unavailable(
-                                        "the exact refusal could not be settled",
-                                    )),
-                                    outcome: StartOutcome::Ambiguous,
-                                });
-                            }
-                            self.restore_failed_start();
-                            if delegated && let Some(hooks) = self.env.hooks() {
-                                hooks.uncharged_turn_released(self.id, turn, true);
-                            }
-                            return Err(StartFailed {
-                                error: CallError::Rejected(refused.not_sent()),
-                                outcome: StartOutcome::Refused,
-                            });
-                        }
-                        self.end_refused_input(turn, refused).await;
-                        return Ok(());
+                        let settle_uncharged = !reports_committed
+                            && owner.is_some_and(|owner| owner.key.reservation.is_none());
+                        return self
+                            .refuse_committed_turn(turn, refused, settle_uncharged, delegated)
+                            .await;
                     }
                     return Err(CallError::Rejected(refused).into());
                 }
@@ -4729,6 +4709,24 @@ impl Actor {
                     .as_ref()
                     .map_or_else(Arc::default, |fence| Arc::clone(&fence.followups)),
             };
+            let mut origin_lock = None;
+            if conditions.send.is_some_and(|binding| binding.hosted) {
+                let remote = self.env.deps.canopy.remote_control();
+                origin_lock = Some(remote.root_lock(self.id).await);
+                let current = commit_check.as_ref().is_some_and(|check| check(&mut || {}));
+                if owner.is_none() || delegated || !current {
+                    drop(origin_lock);
+                    let refused = ServiceError::not_found("chat").not_sent();
+                    if committed_input.is_some() {
+                        let settle_uncharged = !reports_committed
+                            && owner.is_some_and(|owner| owner.key.reservation.is_none());
+                        return self
+                            .refuse_committed_turn(turn, refused, settle_uncharged, delegated)
+                            .await;
+                    }
+                    return Err(refused.into());
+                }
+            }
             if let Some(claim) = delivery.take() {
                 let accepted = match (&dispatch_fence, owner) {
                     (Some(fence), None) => fence.check(),
@@ -4819,6 +4817,7 @@ impl Actor {
                     state.due_sent = Some(handoff.echo);
                 }
             }
+            drop(origin_lock);
             // What the turn starts in bounds the session's autonomy until it
             // ends, whatever a switch says meanwhile (`Live::autonomy`).
             let mode = self.live.settings.lock().mode;
@@ -5241,6 +5240,38 @@ impl Actor {
                 outcome,
             });
         }
+    }
+
+    async fn refuse_committed_turn(
+        &mut self,
+        turn: TurnId,
+        refused: ServiceError,
+        settle_uncharged: bool,
+        delegated: bool,
+    ) -> Result<(), StartFailed> {
+        if settle_uncharged {
+            if !self
+                .finish_owned_turn(turn, TurnEndSource::DefinitelyUnsent)
+                .await
+            {
+                return Err(StartFailed {
+                    error: CallError::Rejected(ServiceError::unavailable(
+                        "the exact refusal could not be settled",
+                    )),
+                    outcome: StartOutcome::Ambiguous,
+                });
+            }
+            self.restore_failed_start();
+            if delegated && let Some(hooks) = self.env.hooks() {
+                hooks.uncharged_turn_released(self.id, turn, true);
+            }
+            return Err(StartFailed {
+                error: CallError::Rejected(refused.not_sent()),
+                outcome: StartOutcome::Refused,
+            });
+        }
+        self.end_refused_input(turn, refused).await;
+        Ok(())
     }
 
     fn restore_failed_start(&mut self) {

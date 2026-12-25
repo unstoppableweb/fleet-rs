@@ -2749,6 +2749,7 @@ async fn keyed_input(
         owner,
         InputConditions {
             send: Some(SendBinding {
+                hosted: false,
                 key: [7; 32],
                 request: ownership::fingerprint(text).unwrap(),
             }),
