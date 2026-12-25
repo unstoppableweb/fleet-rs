@@ -8,9 +8,20 @@ use serde_json::Value;
 
 use crate::{cli::RunCommand, ctx::Ctx, out};
 
-#[cfg(windows)]
 async fn connect_tool_client(ctx: &Ctx) -> Result<fleet_client::Client> {
-    connect_tool_client_with_clock(ctx, &crate::ctx::RealClock, ctx.spawn.timeout).await
+    if ctx.spawn.no_start {
+        return ctx.client().await;
+    }
+    #[cfg(windows)]
+    {
+        connect_tool_client_with_clock(ctx, &crate::ctx::RealClock, ctx.spawn.timeout).await
+    }
+    #[cfg(not(windows))]
+    {
+        ctx.running_client()
+            .await?
+            .context("fleet daemon is not running")
+    }
 }
 
 #[cfg(windows)]
@@ -78,6 +89,7 @@ fn input_bytes(arguments: String, limit: usize) -> Result<Vec<u8>> {
 
 pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     let (name, arguments) = match command {
+        RunCommand::Gh { command } => return Ok(github(ctx, command).await),
         RunCommand::Mcp { server: None, .. } => return list_mcp(ctx).await,
         RunCommand::Mcp {
             server: Some(server),
@@ -93,13 +105,7 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     if !args.is_object() {
         bail!("tool arguments must be a JSON object");
     }
-    #[cfg(windows)]
     let client = connect_tool_client(ctx).await?;
-    #[cfg(not(windows))]
-    let client = ctx
-        .running_client()
-        .await?
-        .context("fleet daemon is not running")?;
     let ResponseBody::ToolResult { text, is_error } =
         client.request(RequestBody::RunTool { name, args }).await?
     else {
@@ -122,6 +128,96 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     })
 }
 
+async fn github(ctx: &Ctx, command: crate::cli::GhCommand) -> ExitCode {
+    use crate::cli::{GhCommand, GhPrCommand};
+    use fleet_core::pull_request::{PR_VIEW_FIELDS, github_repo_parts};
+    use fleet_protocol::response::GithubRead;
+
+    let GhCommand::Pr {
+        command: GhPrCommand::View { number, repo, json },
+    } = command;
+    if github_repo_parts(&repo).is_none() {
+        out::note("Specify a repository as OWNER/REPO.");
+        return ExitCode::from(2);
+    }
+    let mut fields = Vec::new();
+    for name in json.split(',').map(str::trim) {
+        if !PR_VIEW_FIELDS.contains(&name) {
+            out::note(&format!(
+                "Unknown field. Available fields: {}",
+                PR_VIEW_FIELDS.join(", ")
+            ));
+            return ExitCode::from(2);
+        }
+        if !fields.iter().any(|field| field == name) {
+            fields.push(name.to_owned());
+        }
+    }
+    let request = async {
+        let client = ctx.running_client().await.ok()??;
+        Some(
+            client
+                .request(RequestBody::GithubPrView {
+                    repo,
+                    number,
+                    fields,
+                })
+                .await,
+        )
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(65), request).await;
+    let Ok(Some(Ok(ResponseBody::GithubRead(read)))) = result else {
+        out::note(
+            "Cannot read the pull request. Check the running daemon, local access and GitHub account.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.",
+        );
+        return ExitCode::from(70);
+    };
+    match read {
+        GithubRead::View { login, fields } => {
+            if fields
+                .get("headRefOid")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                || out::json(&fields).is_err()
+            {
+                out::note("Cannot return the pull request data.");
+                return ExitCode::from(70);
+            }
+            out::note(&format!("GitHub account: {login}"));
+            ExitCode::SUCCESS
+        }
+        GithubRead::Quota { retry_at } => {
+            out::note(&format!("GitHub quota stop. Retry at {}.", retry_at.utc()));
+            ExitCode::from(75)
+        }
+        GithubRead::HeadChanged => {
+            out::note("The pull request head changed or the checks refer to a different head.");
+            ExitCode::from(76)
+        }
+    }
+}
+
+async fn connect_mcp_client(ctx: &Ctx, unavailable: &'static str) -> Result<fleet_client::Client> {
+    if ctx.spawn.no_start {
+        return match ctx.client().await {
+            Err(error)
+                if !matches!(
+                    error.downcast_ref::<fleet_client::ClientError>(),
+                    Some(fleet_client::ClientError::StartDisabled(_))
+                ) =>
+            {
+                Err(anyhow::anyhow!(unavailable))
+            }
+            result => result,
+        };
+    }
+    ctx.running_client()
+        .await
+        .ok()
+        .flatten()
+        .context(unavailable)
+}
+
 async fn call_mcp(
     ctx: &Ctx,
     server: String,
@@ -140,9 +236,7 @@ async fn call_mcp(
         tool,
         arguments,
     });
-    let Ok(Some(client)) = ctx.running_client().await else {
-        bail!("unavailable: cannot call managed MCP tool");
-    };
+    let client = connect_mcp_client(ctx, "unavailable: cannot call managed MCP tool").await?;
     let client = client.with_timeout(Some(std::time::Duration::from_secs(75)));
     match client.request(body).await {
         Ok(ResponseBody::SessionMcpToolResult(result)) => {
@@ -174,21 +268,21 @@ async fn call_mcp(
 
 async fn list_mcp(ctx: &Ctx) -> Result<ExitCode> {
     let request = async {
-        let Ok(Some(client)) = ctx.running_client().await else {
-            return None;
-        };
-        Some(client.request(RequestBody::ListSessionMcpServers).await)
+        let client =
+            connect_mcp_client(ctx, "unavailable: cannot list managed MCP servers").await?;
+        Ok::<_, anyhow::Error>(client.request(RequestBody::ListSessionMcpServers).await)
     };
     match tokio::time::timeout(std::time::Duration::from_secs(5), request).await {
-        Ok(Some(Ok(ResponseBody::SessionMcpServers(list))))
+        Ok(Ok(Ok(ResponseBody::SessionMcpServers(list))))
             if list.servers.len() <= fleet_core::plugins::MAX_ENABLED_MCP_SERVERS =>
         {
             out::json(&list)?;
             Ok(ExitCode::SUCCESS)
         }
-        Ok(Some(Err(error))) if error.code() == Some(fleet_protocol::ErrorCode::Unauthorized) => {
+        Ok(Ok(Err(error))) if error.code() == Some(fleet_protocol::ErrorCode::Unauthorized) => {
             bail!("refused: this session cannot list managed MCP servers")
         }
+        Ok(Err(error)) => Err(error),
         _ => bail!("unavailable: cannot list managed MCP servers"),
     }
 }
@@ -380,5 +474,48 @@ mod tests {
         updater.await.unwrap();
         srv.await.unwrap().unwrap();
         drop((lf, dir_h));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_no_start_mcp_client_bounds_outdated_discovery_wait() {
+        use fleet_core::win_ipc_acl as acl;
+
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let cli = <crate::cli::Cli as clap::Parser>::parse_from([
+            "fleet",
+            "--no-start",
+            "--home",
+            home.path().to_str().unwrap(),
+            "run",
+            "mcp",
+        ]);
+        let ctx = Ctx::new(&cli);
+        acl::ensure_private_dir(&ctx.paths.home).unwrap();
+        acl::ensure_private_dir(&ctx.paths.run_dir).unwrap();
+        let old = u32::from(std::process::id() == 1) + 1;
+        let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT,
+            "socket": r"\\.\pipe\fleetd-000000000000cafe"});
+        write_private(&ctx.paths.discovery, disc.to_string().as_bytes()).unwrap();
+        let lock = acl::open_private_file(&ctx.paths.run_dir.join("fleetd.lock"), true).unwrap();
+        assert!(acl::try_lock_range(&lock, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
+        let unavail = "unavailable: cannot list managed MCP servers";
+        let started = tokio::time::Instant::now();
+        let held = tokio::time::timeout(Duration::from_secs(5), connect_mcp_client(&ctx, unavail))
+            .await
+            .expect("no-start MCP connect must finish within 5s")
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(held.to_string(), unavail);
+        drop(lock);
+        let disabled =
+            tokio::time::timeout(Duration::from_secs(5), connect_mcp_client(&ctx, unavail))
+                .await
+                .expect("no-start MCP connect without lock must finish within 5s")
+                .unwrap_err();
+        assert!(matches!(
+            disabled.downcast_ref::<ClientError>(),
+            Some(ClientError::StartDisabled(_))
+        ));
     }
 }

@@ -40,6 +40,45 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
         PluginCommand::AddMarketplace(args) => return add_marketplace(ctx, &client, args).await,
         PluginCommand::Update(args) => return update(ctx, &client, args).await,
         PluginCommand::Usage { name } => usage(ctx, &client, name.as_deref()).await?,
+        PluginCommand::Approvals => {
+            use fleet_core::plugins::ApprovalScope::Session;
+            let mut after = None;
+            let mut rows = Vec::new();
+            let totals;
+            loop {
+                let page = client.extension_approvals(after).await?;
+                rows.extend(page.rows);
+                after = page.next;
+                if after.is_none() {
+                    totals = page.session_totals;
+                    break;
+                }
+            }
+            let sessions = rows
+                .iter()
+                .filter(|row| matches!(row.key.scope, Session(_)));
+            let enabled = sessions.clone().filter(|row| row.enabled).count();
+            let listed = (enabled, sessions.count() - enabled);
+            if ctx.json {
+                json(&rows)?;
+            } else if rows.is_empty() && totals == Some((0, 0)) {
+                line("No current extension approvals")?;
+            } else {
+                for row in rows {
+                    line(&crate::render::terminal_safe(&row.to_string()))?;
+                }
+            }
+            if let Some(notice) = client.approval_copy_notice() {
+                crate::out::note(notice);
+            } else if let Some((on, off)) = totals {
+                if !ctx.json {
+                    line(&format!("Session approvals: {on} on, {off} off"))?;
+                }
+                if listed != (on, off) {
+                    crate::out::note("The list changed while it was read. Run it again.");
+                }
+            }
+        }
         PluginCommand::List => {
             let entries = client.list_plugins().await.context("list plugins")?;
             if ctx.json {
@@ -354,13 +393,15 @@ pub(crate) async fn project(
         Change::None => client
             .project_plugins(id)
             .await
-            .context("get project plugins")?,
+            .context("get project plugins")?
+            .into(),
         Change::Replace(selection) => client
             .set_project_plugins_with_mcp(id, selection, None)
             .await
-            .context("set project plugins")?,
+            .context("set project plugins")?
+            .into(),
         Change::Patch(patch) => client
-            .update_project_plugins(id, patch)
+            .patch_project_plugins(id, patch)
             .await
             .context("update project plugins")?,
     };
@@ -370,9 +411,10 @@ pub(crate) async fn project(
         line(&format!(
             "default plugins of project {project} (new sessions start with these):"
         ))?;
-        for text in selection_lines(&selection) {
+        for text in selection_lines(&selection.selection) {
             line(&format!("  {text}"))?;
         }
+        selection.copies.lines().try_for_each(line)?;
     }
     Ok(())
 }
@@ -616,8 +658,8 @@ fn selection_lines(selection: &PluginSelection) -> Vec<String> {
     for approval in &selection.extensions {
         let state = if approval.stale {
             "stale, review again"
-        } else if approval.mode == fleet_core::plugins::ExtensionMode::Unknown {
-            "inactive, unknown mode"
+        } else if !approval.is_supported() {
+            "inactive, unsupported approval"
         } else if !selection.is_enabled(&approval.id) {
             "inactive, plugin off"
         } else {

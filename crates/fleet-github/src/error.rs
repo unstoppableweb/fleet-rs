@@ -3,6 +3,8 @@ use fleet_core::Timestamp;
 /// Typed failures contain no response body, request headers or credentials.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GithubError {
+    #[error("GitHub pull request head changed")]
+    HeadChanged,
     #[error("GitHub rate limited until {retry_at:?} (secondary: {secondary})")]
     RateLimited {
         retry_at: Timestamp,

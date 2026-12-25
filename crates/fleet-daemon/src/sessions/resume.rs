@@ -49,7 +49,7 @@ use super::tabs::{InterruptionEdit, RowPatch, hidden_conflict};
 use super::tree::TREE_CONCURRENCY;
 use super::{Reopen, ReopenId, SharedHooks};
 use crate::ctx::{Caller, OpenOrigin, RequestCtx};
-use crate::error::{ServiceError, ServiceResult, UnsentCause};
+use crate::error::{EarlierTurn, ServiceError, ServiceResult, UnsentCause};
 use crate::reach::{CallerAuthority, Reach as CallerReach, SendGuard};
 use crate::scheduled::UsageMark;
 
@@ -58,6 +58,27 @@ const RETRY_PAUSE: Duration = Duration::from_millis(20);
 /// Attempts before giving up on a session that stays busy (~1 s).
 const MAX_ATTEMPTS: u32 = 50;
 const ACP_REOPEN_GATE: Duration = Duration::from_secs(40);
+
+/// What to do when an earlier turn of the session is not settled.
+fn earlier_turn_message(turn: EarlierTurn) -> String {
+    const RETRY: &str =
+        "Fleet couldn't finish the previous turn. Try resuming this session again shortly.";
+    let unknown = match turn {
+        EarlierTurn::Delivery => {
+            "Fleet can't tell whether the last message in this session was delivered. \
+             Check the transcript before sending it again."
+        }
+        EarlierTurn::End => {
+            "Fleet can't confirm that the previous turn in this session ended. \
+             Check the transcript first."
+        }
+        EarlierTurn::NotSubmitted => {
+            return format!("{RETRY} If that fails, restart the Fleet daemon and try again.");
+        }
+        EarlierTurn::Settling => return RETRY.into(),
+    };
+    format!("{unknown} To continue, stop this session, then resume it.")
+}
 
 #[cfg(feature = "test-support")]
 pub(super) static REOPEN_PREPARED_PAUSE: std::sync::LazyLock<super::env::TestPause> =
@@ -157,7 +178,7 @@ impl Env {
                 Ok((first, model_choice_only))
             }) {
             Ok(first) => first,
-            Err(error) => {
+            Err(mut error) => {
                 if !matches!(
                     error.unsent_cause,
                     Some(UnsentCause::AntigravityLaunchDisabled | UnsentCause::WaitExpiryCheck)
@@ -174,6 +195,26 @@ impl Env {
                         },
                     )
                     .await?;
+                }
+                if let Some(message) = error.resume_reply.take() {
+                    let code = if error.code == fleet_protocol::ErrorCode::Unauthorized {
+                        "sign_in"
+                    } else if *message == crate::error::SESSION_GONE {
+                        "missing"
+                    } else if *message == crate::error::OPEN_UNKNOWN {
+                        "unknown"
+                    } else {
+                        error
+                            .message
+                            .rsplit_once(" (code ")
+                            .and_then(|(_, tail)| tail.strip_suffix(')')?.parse::<i32>().ok())
+                            .map_or("other", |code| match code {
+                                -32700 | -32602 => "unreadable",
+                                _ => "refused",
+                            })
+                    };
+                    tracing::warn!(session = %id, %code, "ACP Resume failed");
+                    error.message = (*message).into();
                 }
                 return Err(error);
             }
@@ -519,7 +560,7 @@ impl Env {
                         self.source_uses.check_priority(id)?;
                     }
                     if let Ok(claim) = self.claim(id) {
-                        return Box::pin(self.reopen_cold(
+                        let mut result = Box::pin(self.reopen_cold(
                             claim,
                             id,
                             (reach, gate_deadline),
@@ -528,6 +569,12 @@ impl Env {
                             guard,
                         ))
                         .await;
+                        if let Err(error) = &mut result
+                            && let Some(UnsentCause::EarlierTurn(turn)) = error.unsent_cause
+                        {
+                            error.message = earlier_turn_message(turn);
+                        }
+                        return result;
                     }
                 }
             }
@@ -746,7 +793,8 @@ impl Env {
                     )
                     .await
                     .map_err(|mut e| {
-                        if !applying {
+                        if !applying && !matches!(e.unsent_cause, Some(UnsentCause::EarlierTurn(_)))
+                        {
                             e.message = format!("session {id} could not be started: {}", e.message);
                         }
                         e

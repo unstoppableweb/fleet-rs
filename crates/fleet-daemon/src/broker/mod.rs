@@ -234,6 +234,7 @@ pub(crate) struct Inner {
     /// same process and tree floor a socket caller from it is held to.
     pub(crate) reach: Arc<crate::reach::Reach>,
     pub(crate) state: Mutex<State>,
+    send_keys: crate::worktrees::ledger::KeyedLocks,
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
@@ -342,6 +343,8 @@ pub(crate) struct Gates {
     pub(crate) message: crate::test_gate::Gate,
     pub(crate) retune_checked: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
+    pub(crate) person_key_busy: crate::test_gate::Gate,
+    pub(crate) person_key_read: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
     pub(crate) followup_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,
@@ -741,6 +744,16 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn start_refused(&self, turn: TurnId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner
+                .state
+                .lock()
+                .person_receipts
+                .retain(|_, receipt| receipt.wake.turn != turn);
+        }
+    }
+
     fn turn_refused(&self, session: SessionId, turn: TurnId) {
         if let Some(inner) = self.0.upgrade()
             && inner.delivery.get().is_some()
@@ -1068,6 +1081,7 @@ impl Broker {
             drivers,
             reach,
             state: Mutex::new(State::starting()),
+            send_keys: crate::worktrees::ledger::KeyedLocks::default(),
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),

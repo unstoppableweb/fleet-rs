@@ -120,7 +120,7 @@ pub use identity::{
     session_id, start_time_unix_secs,
 };
 pub use orphan::{Incomplete, OrphanRecord, OrphanRegistry, RunningProcess, SweepReport};
-pub use reaper::ReaperKind;
+pub use reaper::{ReaperKind, Started};
 pub use spec::{
     EnvPolicy, HARNESS_FALLBACK_DIRS, Priority, SAFE_ENV_ALLOWLIST, SpawnSpec, StdioMode,
     harness_path,

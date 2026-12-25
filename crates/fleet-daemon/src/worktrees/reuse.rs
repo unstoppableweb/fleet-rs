@@ -9,6 +9,8 @@ use fleet_core::model::{
     CreationKind, Project, Worktree, WorktreeCreation, WorktreeOrigin, WorktreeState,
 };
 use fleet_core::{OperationId, ProjectId, Slug, Timestamp, WorktreeId};
+use fleet_git::reuse::Reset;
+use fleet_git::status::check_reset;
 use fleet_git::{GitCall, GitError, Priority};
 use fleet_protocol::event::EventBody;
 use fleet_protocol::response::{
@@ -45,6 +47,20 @@ struct Intent {
     keep: Vec<CompactString>,
     // Retain the registered admin across a crash; discovery alone is not proof.
     admin: CompactString,
+    // Not stored: a recovery gets the default, which deletes the least.
+    #[serde(skip)]
+    reset: Reset,
+}
+
+fn reset_failed(path: &Path, error: GitError) -> ServiceError {
+    let mut error = match error {
+        GitError::RemovalRefused(why) => {
+            ServiceError::conflict(format!("{why}. Look into it first: force deletes them"))
+        }
+        error => map_git(error),
+    };
+    error.message = format!("checkout kept at {}: {}", path.display(), error.message);
+    error
 }
 
 struct Claim {
@@ -183,8 +199,9 @@ impl Inner {
     /// that is still clean. A named worktree that was never recycled is
     /// refused (its holders would be killed and its ignored files deleted on
     /// nobody's say-so), and so is a recycled one that has been edited since;
-    /// the automatic pick skips those and takes the next. A `Failed` reuse
-    /// row (a retry) and anything with `force` are taken as they are.
+    /// the automatic pick skips those and takes the next. A `Failed` row is
+    /// taken only if its own reuse did not succeed; [`Self::reuse`] checks its
+    /// files. Anything with `force` is taken as it is.
     async fn claim_clean(
         self: &Arc<Self>,
         req: &ReuseRequest,
@@ -198,7 +215,18 @@ impl Inner {
             else {
                 return Ok(None);
             };
-            if req.force || row.state != WorktreeState::Ready {
+            if req.force {
+                return Ok(Some((claim, row)));
+            }
+            if let WorktreeState::Failed { reason } = &row.state {
+                // Only `fail_reuse` marks a failed row; each other failure ends it.
+                if row.recyclable_since.is_none() {
+                    let path = row.path.display();
+                    return Err(ServiceError::conflict(format!(
+                        "{path} did not fail in a reuse: {reason}. Look into it first: \
+                         force deletes the files in it"
+                    )));
+                }
                 return Ok(Some((claim, row)));
             }
             if row.recyclable_since.is_none() {
@@ -208,12 +236,17 @@ impl Inner {
                     row.slug
                 )));
             }
-            let status = fleet_git::status(&self.deps.git, &row.path, Priority::Interactive)
-                .await
-                .map_err(map_git)?;
-            if !status.is_dirty() {
-                return Ok(Some((claim, row)));
-            }
+            let checked = check_reset(&self.deps.git, &row.path, &[], Reset::Recycled).await;
+            let refused = match checked {
+                Ok(()) => return Ok(Some((claim, row))),
+                Err(GitError::RemovalRefused(why)) => format!(
+                    "worktree {} changed since it was recycled; checkout kept at {}: {why}. \
+                     Look into it first: force deletes them",
+                    row.slug,
+                    row.path.display()
+                ),
+                Err(e) => return Err(map_git(e)),
+            };
             if req.worktree.is_none() {
                 // Edited since it was recycled: leave it for a person, and
                 // after a few of those answer "none recyclable", so the caller
@@ -225,11 +258,7 @@ impl Inner {
                 }
                 continue;
             }
-            return Err(ServiceError::conflict(format!(
-                "worktree {} changed since it was recycled ({} staged, {} unstaged, {} untracked, \
-                 {} conflicted); pass force to reset it, deleting those changes",
-                row.slug, status.staged, status.unstaged, status.untracked, status.conflicted
-            )));
+            return Err(ServiceError::conflict(refused));
         }
     }
 
@@ -320,7 +349,7 @@ impl Inner {
         else {
             return Ok(None);
         };
-        self.settle_interrupted(id).await;
+        self.settle_recorded(id, &op).await?;
         if let Some(entry) = self.ready_entry(id) {
             return Ok(Some(entry));
         }
@@ -439,6 +468,16 @@ impl Inner {
         )
         .await
         .map_err(map_git)?;
+        let reset = match old.state {
+            _ if req.force => Reset::Force,
+            WorktreeState::Ready => Reset::Recycled,
+            _ => Reset::Again,
+        };
+        if reset == Reset::Again {
+            // Before a process is stopped and the row is replaced.
+            let checked = check_reset(&self.deps.git, &old.path, &keep, reset).await;
+            checked.map_err(|e| reset_failed(&old.path, e))?;
+        }
         fleet_proc::holders::sweep(&old.path)
             .await
             .map_err(|e| ServiceError::conflict(format!("checkout holders: {e}")))?;
@@ -497,6 +536,7 @@ impl Inner {
             base_oid,
             keep,
             admin: admin.clone(),
+            reset,
         };
         let data =
             serde_json::to_value(&intent).map_err(|e| ServiceError::internal(e.to_string()))?;
@@ -685,9 +725,10 @@ impl Inner {
                         &row.path,
                         &row.branch,
                         &intent.keep,
+                        intent.reset,
                     )
                     .await
-                    .map_err(map_git)
+                    .map_err(|e| reset_failed(&row.path, e))
                 }
                 .await;
                 self.finish_reset_reuse(project, row, op, result).await
@@ -718,9 +759,16 @@ impl Inner {
             self.prove_reuse_ownership(project, &row, &intent.admin)
                 .await?;
             pre_sweep(row.path.clone()).await.map_err(map_holders)?;
-            fleet_git::reuse::reset_locked(&guard, &row.path, &row.branch, &intent.keep)
-                .await
-                .map_err(map_git)?;
+            fleet_git::reuse::reset_locked(
+                &self.deps.git,
+                &guard,
+                &row.path,
+                &row.branch,
+                &intent.keep,
+                intent.reset,
+            )
+            .await
+            .map_err(|e| reset_failed(&row.path, e))?;
             post_sweep(row.path.clone()).await.map_err(map_holders)
         }
         .await;
@@ -793,6 +841,7 @@ impl Inner {
             state: WorktreeState::Failed {
                 reason: error.message.clone(),
             },
+            recyclable_since: Some(op.updated_at),
             ..row.clone()
         };
         let _order = self.order_lock(row.project_id).await;
@@ -826,7 +875,7 @@ impl Inner {
         self: &Arc<Self>,
         project: &Project,
         row: Worktree,
-        admin: Option<CompactString>,
+        admin: Result<Option<CompactString>, String>,
     ) {
         let WorktreeState::Creating { op: op_id } = row.state else {
             return;
@@ -848,6 +897,7 @@ impl Inner {
             }
         };
         let recovered = async {
+            let admin = admin.map_err(ServiceError::conflict)?;
             let intent: Intent = serde_json::from_value(op.data.clone())
                 .map_err(|_| ServiceError::conflict("reuse intent is invalid"))?;
             if intent.new != row.id
@@ -858,6 +908,16 @@ impl Inner {
                 return Err(ServiceError::conflict(
                     "reuse intent does not match checkout",
                 ));
+            }
+            // The reset needs the absolute registration that Fleet wrote.
+            let link = project.mirror_path.join("worktrees").join(&intent.admin);
+            let path = row.path.clone();
+            let absolute = move || fleet_git::worktree::absolute_links(&link, &path);
+            if !tokio::task::spawn_blocking(absolute).await.unwrap_or(false) {
+                return Err(ServiceError::conflict(format!(
+                    "reuse registration is not absolute; checkout left untouched at {}",
+                    row.path.display()
+                )));
             }
             crate::projects::validate_reuse(&fleet_core::model::WorktreeReuse {
                 warm_pool: None,
@@ -884,9 +944,10 @@ impl Inner {
                 .await
                 .map_err(map_git)?;
             if String::from_utf8_lossy(&oid.stdout).trim() != intent.base_oid {
-                return Err(ServiceError::conflict(
-                    "reuse branch moved since reservation",
-                ));
+                return Err(ServiceError::conflict(format!(
+                    "reuse branch moved since reservation; checkout kept at {}",
+                    row.path.display()
+                )));
             }
             fleet_git::reuse::preflight_keep(
                 &self.deps.git,
@@ -897,6 +958,9 @@ impl Inner {
             )
             .await
             .map_err(map_git)?;
+            // Before a process is stopped.
+            let checked = check_reset(&self.deps.git, &row.path, &intent.keep, intent.reset);
+            checked.await.map_err(|e| reset_failed(&row.path, e))?;
             #[cfg(not(windows))]
             fleet_proc::holders::sweep(&row.path)
                 .await
@@ -907,7 +971,7 @@ impl Inner {
         }
         .await;
         if let Err(error) = recovered {
-            // Never discard_partial: the directory contains the warm build cache.
+            // The directory stays: it contains the warm build cache.
             if !self
                 .state
                 .read()
@@ -1206,6 +1270,7 @@ mod tests {
             base_oid: CompactString::from(v2),
             keep: vec![CompactString::from("target")],
             admin: admin.clone(),
+            reset: Reset::Recycled,
         };
         let op = ledger::operation(
             op_id,
@@ -1293,6 +1358,36 @@ mod tests {
             assert!(self.row.path.is_dir(), "checkout stays intact");
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn windows_removal_keeps_a_replacement_after_proof() -> TestResult {
+        let mut setup = setup_owned_reuse_checkout().await?;
+        let svc = &setup.kernel.worktrees;
+        setup.row.state = WorktreeState::Ready;
+        svc.inner.state.write().set_row(setup.row.clone());
+        let (order, waits) = svc.hold_order(setup.project.id).await;
+        let kernel = Arc::clone(&setup.kernel);
+        let id = setup.row.id;
+        let removal = tokio::spawn(async move { kernel.worktrees.remove(id, false).await });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !waits() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let path = &setup.row.path;
+        let held = path.with_extension("held");
+        std::fs::rename(path, &held)?;
+        std::fs::create_dir(path)?;
+        std::fs::copy(held.join(".git"), path.join(".git"))?;
+        std::fs::write(path.join("marker"), "keep")?;
+        drop(order);
+        assert!(removal.await?.is_err());
+        assert_eq!(std::fs::read_to_string(path.join("marker"))?, "keep");
+        let state = svc.get(id).await?.state;
+        assert!(matches!(state, WorktreeState::Failed { .. }));
+        Ok(())
     }
 
     async fn mirror_lock_held(git: &fleet_git::GitRunner, mirror: &Path, ms: u64) -> bool {

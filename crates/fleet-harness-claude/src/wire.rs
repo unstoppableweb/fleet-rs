@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 
 use compact_str::CompactString;
+use fleet_core::session_credential::cut_end;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -482,19 +483,16 @@ pub(crate) struct Preview {
 
 impl Preview {
     fn push(&mut self, piece: &str) {
+        let cut = self.total > self.text.len();
         self.total += piece.len();
-        let room = TOOL_OUTPUT_PREVIEW_BYTES.saturating_sub(self.text.len());
-        if room == 0 {
+        if cut {
             return;
         }
+        let room = TOOL_OUTPUT_PREVIEW_BYTES - self.text.len();
         if piece.len() <= room {
             self.text.push_str(piece);
         } else {
-            let mut end = room;
-            while !piece.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.text.push_str(&piece[..end]);
+            self.text.push_str(&piece[..cut_end(piece, room)]);
         }
     }
 

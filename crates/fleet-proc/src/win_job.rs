@@ -625,9 +625,9 @@ impl ProcessWait {
     }
 }
 
-fn retain_on_unregister_error<S, P>(ok: bool, signal: &Arc<S>, process: &Arc<P>) {
-    if !ok {
-        tracing::warn!(error = %io::Error::last_os_error(), "UnregisterWaitEx failed");
+fn retain_on_unregister_error<S, P>(err: Option<io::Error>, signal: &Arc<S>, process: &Arc<P>) {
+    if let Some(error) = err {
+        tracing::warn!(%error, "UnregisterWaitEx failed; retaining wait state");
         std::mem::forget((Arc::clone(signal), Arc::clone(process)));
     }
 }
@@ -641,8 +641,11 @@ impl Drop for ProcessWait {
             // callback only sets an atomic and notifies waiters, so it cannot
             // deadlock.
             let ok = unsafe { UnregisterWaitEx(self.wait_handle.0, INVALID_HANDLE_VALUE) };
-            self.wait_handle.0 = ptr::null_mut();
-            retain_on_unregister_error(ok != 0, &self.signal, &self.process);
+            let err = (ok == 0).then(io::Error::last_os_error);
+            if err.is_none() {
+                self.wait_handle.0 = ptr::null_mut();
+            }
+            retain_on_unregister_error(err, &self.signal, &self.process);
         }
     }
 }
@@ -716,13 +719,14 @@ pub(crate) struct WindowsLeader {
     wait: Option<ProcessWait>,
     process: Option<Arc<OwnedHandle>>,
     gate: Arc<Gate>,
+    drain_job: Option<Arc<JobHandle>>,
     signal: Arc<ExitSignal>,
     status: Option<io::Result<ExitStatus>>,
     cleanup_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl WindowsLeader {
-    fn new(process: OwnedHandle, gate: Arc<Gate>) -> io::Result<Self> {
+    pub(crate) fn new(process: OwnedHandle, gate: Arc<Gate>) -> io::Result<Self> {
         let process = Arc::new(process);
         let signal = Arc::new(ExitSignal::new());
         let wait = ProcessWait::register(Arc::clone(&process), Arc::clone(&signal))?;
@@ -730,10 +734,16 @@ impl WindowsLeader {
             wait: Some(wait),
             process: Some(process),
             gate,
+            drain_job: None,
             signal,
             status: None,
             cleanup_rx: None,
         })
+    }
+
+    /// Releases the swept Job Object handle once post-exit stderr drain ends.
+    pub(crate) fn release_drain_job(&mut self) {
+        self.drain_job = None;
     }
 
     /// Waits for the leader process to exit, sweeps its Job Object immediately,
@@ -745,7 +755,7 @@ impl WindowsLeader {
             // Sweep any surviving descendants in the Job Object and close the
             // gate immediately so descendants release stdio pipes before wait
             // cleanup.
-            self.gate.sweep_and_close();
+            self.drain_job = self.gate.sweep_and_close();
             let Some(process) = self.process.take() else {
                 return Err(io::Error::other("the leader was already reaped"));
             };
@@ -797,8 +807,9 @@ impl Drop for WindowsLeader {
             // Runtime teardown before the child exited: terminate the Job Object
             // and close the gate before unregistering the wait and closing the
             // process handle.
-            self.gate.sweep_and_close();
+            let _ = self.gate.sweep_and_close();
         }
+        self.drain_job = None;
         // Drop our `Arc` clone; `ProcessWait` keeps the handle alive until
         // `UnregisterWaitEx` completes on the dedicated cleanup thread.
         drop(process);
@@ -1089,6 +1100,56 @@ fn ends_with_ascii_ignore_case(units: &[u16], suffix: &[u8]) -> bool {
         .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
 }
 
+fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> io::Result<PathBuf> {
+    use std::path::{Component::Prefix, Prefix as P};
+    let Some(dir) = cwd else {
+        return Ok(path.to_path_buf());
+    };
+    let inv = |m| io::Error::new(io::ErrorKind::InvalidInput, m);
+    if let Some(Prefix(x)) = dir.components().next()
+        && let P::Verbatim(s) | P::DeviceNS(s) = x.kind()
+        && let Some(b) = s.as_encoded_bytes().get(..7)
+        && b.eq_ignore_ascii_case(b"volume{")
+    {
+        return Err(inv("volume GUID working directory is not supported"));
+    }
+    let mut wide = path.as_os_str().encode_wide();
+    let sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
+    let [u0, u1, u2, u3] = [wide.next(), wide.next(), wide.next(), wide.next()];
+    if u0.is_some_and(sep) && u1 == Some(u16::from(b'?')) && u2 == u1 && u3.is_some_and(sep) {
+        return Ok(path.to_path_buf());
+    }
+    if u0.is_some_and(sep) && !u1.is_some_and(sep) {
+        let root = std::path::absolute(dir).ok().and_then(|abs| {
+            let Prefix(p) = abs.components().next()? else {
+                return None;
+            };
+            match p.kind() {
+                P::Disk(d) | P::VerbatimDisk(d) => {
+                    Some(OsString::from(format!("{}:", char::from(d))))
+                }
+                P::UNC(s, sh) | P::VerbatimUNC(s, sh) => {
+                    let mut r = OsString::from(r"\\");
+                    for x in [s, OsStr::new(r"\"), sh] {
+                        r.push(x);
+                    }
+                    Some(r)
+                }
+                _ => None,
+            }
+        });
+        return root.map_or_else(
+            || Err(inv("working directory prefix is not supported")),
+            |mut r| Ok((r.push(path.as_os_str()), PathBuf::from(r)).1),
+        );
+    }
+    if path.is_relative() && !path.as_os_str().encode_wide().any(|u| u == u16::from(b':')) {
+        Ok(dir.join(path))
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
 /// Resolves `program` to a concrete absolute native executable path.
 ///
 /// Rejects `.cmd` and `.bat` targets (explicit or resolved via `PATH`) with
@@ -1128,16 +1189,7 @@ fn resolve_program(
         .iter()
         .any(|&u| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':'));
     if has_path_component {
-        let path = Path::new(program);
-        let base = if path.is_relative() && !units.contains(&u16::from(b':')) {
-            if let Some(dir) = cwd {
-                dir.join(path)
-            } else {
-                path.to_path_buf()
-            }
-        } else {
-            path.to_path_buf()
-        };
+        let base = anchor_to_cwd(Path::new(program), cwd)?;
         if let Some(found) = find_native_executable_at(&base, true) {
             return finalize_resolved_program(&found);
         }
@@ -1161,10 +1213,7 @@ fn resolve_program(
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let rel = dir.is_relative() && !dir.has_root() && !dir.to_string_lossy().contains(':');
-        let candidate = cwd
-            .filter(|_| rel)
-            .map_or_else(|| dir.join(program), |c| c.join(&dir).join(program));
+        let candidate = anchor_to_cwd(&dir, cwd)?.join(program);
         if let Some(found) = find_native_executable_at(&candidate, false) {
             return finalize_resolved_program(&found);
         }
@@ -1535,7 +1584,7 @@ mod tests {
     #[test]
     fn wait_cleanup_retains_state_on_error_and_recovers_sender() {
         let (sig, tag) = (Arc::new(ExitSignal::new()), Arc::new(1u8));
-        retain_on_unregister_error(false, &sig, &tag);
+        retain_on_unregister_error(Some(io::Error::other("x")), &sig, &tag);
         assert_eq!((Arc::strong_count(&sig), Arc::strong_count(&tag)), (2, 2));
         let slot: Mutex<Option<u32>> = Mutex::new(None);
         let fail = || Err(io::Error::other("x"));
@@ -1583,5 +1632,51 @@ mod tests {
             resolve_program(bare.as_os_str(), None, None).unwrap(),
             std::path::absolute(&bare_exe).unwrap()
         );
+    }
+
+    #[test]
+    fn resolve_program_anchors_drive_root_paths_to_cwd_prefix() {
+        use std::path::{Component::Prefix, Prefix as P};
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("app.exe");
+        std::fs::write(&exe, b"x").unwrap();
+        let ad = std::path::absolute(dir.path()).unwrap();
+        let ae = std::path::absolute(&exe).unwrap();
+        let (c, root) = (ad.components().next(), ad.ancestors().last().unwrap());
+        let q = |p: P<'_>| matches!(p, P::Disk(b'Q') | P::VerbatimDisk(b'Q'));
+        let alt = ['Q', 'R'][usize::from(matches!(c, Some(Prefix(p)) if q(p.kind())))];
+        let other = PathBuf::from(format!("{alt}:\\work"));
+        let [rd, re] = [&ad, &ae].map(|p| Path::new(r"\").join(p.strip_prefix(root).unwrap()));
+        let (rd, re) = (rd.as_os_str(), re.as_os_str());
+        let nf = |r: io::Result<PathBuf>| r.unwrap_err().kind() == io::ErrorKind::NotFound;
+        assert_eq!(resolve_program(re, Some(&ad), None).unwrap(), ae);
+        assert!(nf(resolve_program(re, Some(&other), None)));
+        assert_eq!(
+            resolve_program(OsStr::new("app"), Some(&ad), Some(rd)).unwrap(),
+            ae
+        );
+        assert!(nf(resolve_program(
+            OsStr::new("app"),
+            Some(&other),
+            Some(rd)
+        )));
+        for (p, c, want) in [
+            (r"\t\a.exe", r"\\?\D:\w", r"D:\t\a.exe"),
+            (r"\t", r"\\srv\sh\w", r"\\srv\sh\t"),
+            (r"\\srv\sh\a.exe", r"Q:\w", r"\\srv\sh\a.exe"),
+            ("//srv/sh/a.exe", r"Q:\w", "//srv/sh/a.exe"),
+            (r"\\.\pipe\a", r"Q:\w", r"\\.\pipe\a"),
+            (r"\\?\D:\a", r"Q:\w", r"\\?\D:\a"),
+            (r"\??\D:\a.exe", r"Q:\w", r"\??\D:\a.exe"),
+            (r"\??\D:\bin", r"Q:\w", r"\??\D:\bin"),
+        ] {
+            assert_eq!(
+                anchor_to_cwd(Path::new(p), Some(Path::new(c))).unwrap(),
+                PathBuf::from(want)
+            );
+        }
+        let v = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\w");
+        let err = resolve_program(re, Some(v), None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

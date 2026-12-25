@@ -150,6 +150,12 @@ impl SentSource {
 /// cut to [`MAX_LABEL_CHARS`] characters. `None` when nothing is left.
 #[must_use]
 pub fn clean_label(raw: &str) -> Option<CompactString> {
+    let out = clean_label_with_limit(raw, MAX_LABEL_CHARS);
+    (!out.is_empty()).then_some(out)
+}
+
+#[must_use]
+pub fn clean_label_with_limit(raw: &str, limit: usize) -> CompactString {
     let mut out = CompactString::default();
     let mut chars = 0;
     let mut space = false;
@@ -163,7 +169,7 @@ pub fn clean_label(raw: &str) -> Option<CompactString> {
             continue;
         }
         let extra = usize::from(space);
-        if chars + extra + 1 > MAX_LABEL_CHARS {
+        if chars + extra + 1 > limit {
             break;
         }
         if space {
@@ -173,7 +179,7 @@ pub fn clean_label(raw: &str) -> Option<CompactString> {
         out.push(c);
         chars += extra + 1;
     }
-    (!out.is_empty()).then_some(out)
+    out
 }
 
 /// The Unicode bidi marks, embeddings, overrides and isolates: characters
