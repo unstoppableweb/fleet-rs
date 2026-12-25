@@ -3074,6 +3074,7 @@ impl Inner {
             for mut entry in page.iter().filter_map(durable_entry) {
                 Self::mark_released(&mut st, parent, &mut entry);
                 entry.hold = if wakes && super::notice::waited(&entry) {
+                    st.hold_startup_wake(parent);
                     Hold::UntilOpen
                 } else {
                     Hold::ForPerson

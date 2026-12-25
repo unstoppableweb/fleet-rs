@@ -26667,8 +26667,14 @@ async fn restart_ends_open_waits(crash: bool) {
         release.send(()).unwrap();
     });
     let copy = crash.then(|| TempDir::new().unwrap());
+    let (opening, open) = rig.probe.opening.arm(waits[0].1);
     Box::pin(next_daemon(&mut rig, copy.as_ref())).await;
     slow.await.unwrap();
+    opening.await.unwrap();
+    let early = futures::FutureExt::now_or_never(rig.kernel.release_startup_wakes());
+    assert!(early.is_none() && rig.inner().state.lock().startup_wake_held(root));
+    open.send(()).unwrap();
+    rig.kernel.release_startup_wakes().await;
     wait_for("the idle tab's turn ends", || async {
         let row = rig.kernel.sessions.get(root).await.unwrap();
         (row.last_turn.is_some() && row.state == SessionState::Idle).then_some(())
@@ -26694,6 +26700,7 @@ async fn restart_ends_open_waits(crash: bool) {
     .await;
 
     Box::pin(next_daemon(&mut rig, None)).await;
+    rig.kernel.release_startup_wakes().await;
     wait_for("both tabs are back", || async {
         let sessions = &rig.kernel.sessions;
         (sessions.is_live(root) && sessions.is_live(other)).then_some(())
