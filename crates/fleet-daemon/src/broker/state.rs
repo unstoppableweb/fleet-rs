@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -332,6 +333,7 @@ impl Spawning {
                 reason,
                 silent,
                 at: Instant::now(),
+                unsent: Arc::default(),
             },
         );
         self.cancel.cancel();
@@ -375,9 +377,7 @@ pub(crate) struct Run {
     pub(super) settlement_status: DelegationStatus,
     pub(super) pending_expiry: Option<crate::sessions::OwnedEnd>,
     pub(super) settlement_waiters: Vec<oneshot::Sender<bool>>,
-    /// The reopen that lets a held message follow a stopped run. A stop of the
-    /// session cancels it, and so does the end of a reopen that fails.
-    pub(super) resume_after_stop: Option<CancellationToken>,
+    pub(super) resume_after_stop: bool,
     pub(crate) pending_end: Option<Uuid>,
     pub(super) turn_life: Uuid,
     pub(super) reopen_revision: u64,
@@ -508,7 +508,7 @@ impl Run {
             settlement_pending: false,
             pending_expiry: None,
             settlement_waiters: Vec::new(),
-            resume_after_stop: None,
+            resume_after_stop: false,
             pending_end: None,
             turn_life: Uuid::now_v7(),
             reopen_revision: 0,
@@ -670,7 +670,7 @@ impl Run {
         self.settling = false;
         self.settlement_pending = false;
         self.settlement_waiters.clear();
-        self.resume_after_stop = None;
+        self.resume_after_stop = false;
     }
 
     pub(super) fn notify_wake_undo(&self) {
@@ -1377,6 +1377,8 @@ pub(crate) struct StopIntent {
     pub(crate) silent: bool,
     /// When it was recorded (see [`INTENT_TTL`]).
     pub(crate) at: Instant,
+    /// The held follow-ups that this stop took.
+    pub(super) unsent: Arc<OnceLock<Vec<Uuid>>>,
 }
 
 /// Rate limit of one sender of agent messages, as credit in milliseconds:
@@ -2472,6 +2474,7 @@ impl State {
                 reason: reason.into(),
                 silent,
                 at: Instant::now(),
+                unsent: Arc::default(),
             },
         );
     }

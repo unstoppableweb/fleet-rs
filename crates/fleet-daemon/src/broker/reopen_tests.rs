@@ -38,7 +38,6 @@ use fleet_store::slot_reservation::SlotReservation;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio_util::sync::CancellationToken;
 
 use super::Inner;
 use super::notice::Delivery;
@@ -12903,6 +12902,17 @@ async fn cutover_stop_keeps_refused_completion() {
     fenced_settlement_with(DelegationStatus::Completed, false, true).await;
 }
 
+/// The sender hears of `count` messages that a stop took.
+async fn wait_for_unsent(rig: &Rig, sender: SessionId, count: usize) {
+    wait_for("the notices of unsent messages", || async {
+        let page = PageRequest::first(500);
+        let items = rig.kernel.sessions.transcript(sender, page).await.unwrap();
+        let text = format!("{:?}", items.items);
+        (text.matches("followup_requires_new_request").count() == count).then_some(())
+    })
+    .await;
+}
+
 async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bool) {
     Box::pin(tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
@@ -12940,7 +12950,11 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
         let epoch = inner.state.lock().runs[&parent].background_epoch;
         inner.background_expired(parent, 1, epoch);
         if stop {
-            rig.kernel.sessions.stop(parent).await.unwrap();
+            let message = json!({"delegate": parent, "message": "held"});
+            let held = rig.tool(root, "fleet_delegate_message", message).await;
+            let args = json!({"delegate": parent});
+            let stopped = rig.tool(root, "fleet_delegate_stop", args).await;
+            assert_eq!(stopped["unsent_followups"], json!([held["followup_id"]]));
         } else {
             native_end(&rig, parent, turn).await;
             rig.actor_idle(parent).await;
@@ -12966,6 +12980,8 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
         }
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
         assert!(!retry_owner(&rig, parent).await.slot_held);
+        assert_eq!(record(&rig, root, parent).await.generation, 1);
+        wait_for_unsent(&rig, root, usize::from(stop)).await;
         if status == DelegationStatus::Completed {
             assert_eq!(rig.queued(root), [parent]);
             assert_eq!(inner.deliver_now(root).await, Some(Delivery::Delivered));
@@ -13038,7 +13054,7 @@ async fn stop_before_undo(person: Option<bool>) {
         let (writing, write) = inner.persist.before_settle.arm(parent);
         rig.kernel.sessions.stop(parent).await.unwrap();
         writing.await.unwrap();
-        let mut reopen = Box::pin(inner.settle_stopped_reopen(parent, CancellationToken::new()));
+        let mut reopen = Box::pin(inner.settle_stopped_reopen(parent));
         assert!(futures::poll!(&mut reopen).is_pending());
         write.send(()).unwrap();
         receipt.await.unwrap();
@@ -13143,7 +13159,17 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
         let args = |text: &str| json!({"delegate": parent, "message": text});
         rig.tool(root, "fleet_delegate_message", args("one")).await;
         claimed.await.unwrap();
-        if !goes_on {
+        let mut late = None;
+        if event == DuringReopen::StopBeforeEnd {
+            // Reads the delegate before the first stop, arrives after it.
+            let (read, arrive) = inner.gates.message.arm(parent);
+            let (host, two) = (rig.kernel.broker.tool_host(root), args("two"));
+            let ctx = ToolCallCtx::default();
+            let send = async move { host.call(ctx, "fleet_delegate_message", two).await };
+            let call = tokio::spawn(send);
+            read.await.unwrap();
+            late = Some((arrive, call));
+        } else if !goes_on {
             rig.tool(root, "fleet_delegate_message", args("two")).await;
         }
         let (refused, accept) = inner.gates.settlement_trigger.arm(parent);
@@ -13170,11 +13196,8 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
                 return Ok(None);
             }
             let input = TurnInput::text("go on");
-            kernel
-                .sessions
-                .send_turn(&ctx, parent, input)
-                .await
-                .map(Some)
+            let turn = kernel.sessions.send_turn(&ctx, parent, input).await;
+            turn.map(Some)
         });
         let waiters = || inner.state.lock().runs[&parent].settlement_waiters.len();
         tokio::select! {
@@ -13184,7 +13207,10 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
         assert_eq!(sessions.counters().live, 2, "no live slot: {event:?}");
 
         let mut stops = Vec::new();
-        if event == DuringReopen::StopBeforeEnd {
+        if let Some((arrive, call)) = late {
+            arrive.send(()).unwrap();
+            let two = call.await.unwrap();
+            assert!(!two.is_error, "{}", two.text);
             // Nothing polls the reopen until the end is stored.
             for _ in 0..2 {
                 let observed = &sessions.close_pauses().observed;
@@ -13249,11 +13275,9 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
         let stopped = rig.state(parent).await == SessionState::Stopped;
         assert_eq!(stopped, !goes_on, "{event:?}");
         let once = usize::from(goes_on);
-        let sent = rig.user_texts(parent).await;
-        assert_eq!(
-            sent.iter().filter(|text| text.contains("go on")).count(),
-            once
-        );
+        let texts = rig.user_texts(parent).await;
+        let sent = texts.iter().filter(|text| text.contains("go on"));
+        assert_eq!(sent.count(), once, "{event:?}");
         assert_eq!(sessions.stats().resumes - resumes, once as u64, "{event:?}");
         let runs = rig.kernel.broker.list(root, PageRequest::default()).await;
         assert_eq!(runs.unwrap().items.len(), 1, "one run: {event:?}");
@@ -13261,6 +13285,7 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
         assert_eq!((end.generation, end.results.len()), (1, 1), "{event:?}");
         assert_eq!(end.status, DelegationStatus::Stopped);
         assert_eq!(rig.queued(root), [parent], "one report: {event:?}");
+        wait_for_unsent(&rig, root, usize::from(!goes_on)).await;
         assert!(!retry_owner(&rig, parent).await.slot_held);
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 1);
         drop(proceed);
@@ -13325,8 +13350,7 @@ async fn cutover_refused_wait_exits_on_replacement_or_shutdown() {
             if change == 0 {
                 tokio::time::pause();
                 let started = tokio::time::Instant::now();
-                let reopen = inner.settle_stopped_reopen(parent, CancellationToken::new());
-                assert!(reopen.await.is_err());
+                assert!(inner.settle_stopped_reopen(parent).await.is_err());
                 assert_eq!(started.elapsed().as_secs(), 60, "reopen deadline");
                 assert_eq!(inner.state.lock().runs[&parent].settlement_waiters.len(), 0);
                 tokio::time::resume();
@@ -16617,8 +16641,7 @@ async fn cutover_followup_racing_row_only_reopen_preserves_the_stopped_result() 
         let accepted = followup.await.unwrap();
         assert!(!accepted.is_error, "{}", accepted.text);
 
-        let token = CancellationToken::new();
-        inner.settle_stopped_reopen(child, token).await.unwrap();
+        inner.settle_stopped_reopen(child).await.unwrap();
         read_stopped.await.unwrap();
         assert_eq!(rig.state(child).await, SessionState::Stopped);
         let (retrying, send) = inner.gates.resume_sending.arm(child);
@@ -22284,7 +22307,7 @@ async fn capacity_exhaustion_excludes_committed_child_before_report() {
     let (ready, resume) = rig.inner().gates.settlement_receipt_ready.arm(continuing);
     {
         let mut state = rig.inner().state.lock();
-        state.runs.get_mut(&continuing).unwrap().resume_after_stop = Some(CancellationToken::new());
+        state.runs.get_mut(&continuing).unwrap().resume_after_stop = true;
         state.hold_accepted(continuing, parent, "continue", None);
     }
     rig.kernel.sessions.interrupt(continuing).await.unwrap();

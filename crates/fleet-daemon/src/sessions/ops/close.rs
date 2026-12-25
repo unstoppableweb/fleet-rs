@@ -120,7 +120,7 @@ impl Env {
                 // refused like any park of a session that is starting.)
                 Some(Slot::Opening(_)) => {
                     if mode == CloseMode::Stop {
-                        if let Some((reach, caller)) = admission {
+                        if !abandoned && let Some((reach, caller)) = admission {
                             let auth = reach.authority(caller).await;
                             reach.check_reach(&auth, id).await?;
                         }

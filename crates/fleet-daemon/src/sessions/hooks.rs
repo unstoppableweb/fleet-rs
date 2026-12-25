@@ -474,14 +474,17 @@ pub trait SessionHooks: Send + Sync + 'static {
     }
 
     /// Confirms settlement of the stopped run before the new life can take turns.
-    /// `reopen` is cancelled when that reopen is stopped or fails.
     fn settle_stopped_reopen(
         &self,
         session: SessionId,
-        reopen: tokio_util::sync::CancellationToken,
     ) -> BoxFuture<'_, crate::error::ServiceResult<()>> {
-        let _ = (session, reopen);
+        let _ = session;
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// A stop ends a reopen of the stopped `session` that still waits.
+    fn reopen_stopped(&self, session: SessionId) {
+        let _ = session;
     }
 
     /// The reopen [`SessionHooks::session_resumed`] was called for (`id`)
