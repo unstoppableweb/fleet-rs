@@ -5971,7 +5971,7 @@ async fn ninth_steer_waits_once_and_the_tenth_cannot_pass_it() {
 /// its own, drops them, or does neither.
 #[tokio::test]
 async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
-    for left in ["own turn", "dropped", "nothing"] {
+    for left in ["own turn", "interrupted", "dropped", "nothing"] {
         let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
         let mut person = hold_person();
         person.meta.next_turn = true;
@@ -6004,7 +6004,7 @@ async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
             panic!("a steer in this time must wait");
         };
         assert!(starts.try_recv().is_err());
-        if left == "own turn" {
+        if left == "own turn" || left == "interrupted" {
             let own = TurnId::new();
             hold_start_event(&probe, session, own).await;
             let started = held_dispatch_event(&mut events, own).await;
@@ -6012,6 +6012,16 @@ async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
             probe.waiting_steers.store(false, Ordering::Release);
             tokio::time::sleep(Duration::from_millis(600)).await;
             assert!(starts.try_recv().is_err(), "it waits for the end");
+            if left == "interrupted" {
+                hold_end(&probe, session, own, TurnOutcome::Interrupted).await;
+                wait_for("the notices of the held messages", || async {
+                    (held_refusals(&rig, session).await.len() == 3).then_some(())
+                })
+                .await;
+                assert_eq!(held_refusals(&rig, session).await, [first, second, third]);
+                assert!(starts.try_recv().is_err(), "an interrupt sends nothing");
+                continue;
+            }
             hold_end(&probe, session, own, TurnOutcome::Completed).await;
         } else {
             tokio::time::sleep(Duration::from_millis(600)).await;

@@ -457,6 +457,7 @@ where
         compact_failed: None,
         compact_seen: false,
         steers: Vec::new(),
+        earlier_steers: Vec::new(),
         unproven: Vec::new(),
         stale: false,
         cli_active: false,
@@ -626,6 +627,9 @@ struct Actor<R> {
     /// ([`Actor::settle_steers`]); what is left goes when the CLI says it is
     /// idle, or when a turn of ours starts.
     steers: Vec<Steer>,
+    /// The uuids of steers that still waited when a turn of ours started. The
+    /// CLI can run them first; their `result` does not end that turn.
+    earlier_steers: Vec<String>,
     /// Inputs the daemon gave an echo id that the CLI has not yet proven it
     /// took: the uuid each went under, and the echo id. The only proof is
     /// its listing in a `result`'s `user_message_uuids` (the agent consumed
@@ -1231,7 +1235,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // A fresh turn: an `idle` still in flight is the previous turn's, and
         // so are the messages still waiting from it.
         self.cli_active = false;
-        self.steers.clear();
+        let waiting = std::mem::take(&mut self.steers);
+        self.earlier_steers
+            .extend(waiting.into_iter().map(|steer| steer.uuid));
         self.note_steers();
         self.limit_rejected = false;
         self.compact_turn = compact.then_some(turn);
@@ -1686,6 +1692,11 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             return;
         };
         let interrupted = self.shared.turn.lock().interrupting;
+        let taken = &parsed.user_message_uuids;
+        let earlier = |uuid: &String| self.earlier_steers.contains(uuid);
+        if !interrupted && !taken.is_empty() && taken.iter().all(earlier) {
+            return;
+        }
         let outcome = normalize::outcome_of(&parsed, interrupted);
         if matches!(outcome, TurnOutcome::Failed { .. }) {
             let code = match parsed.api_error_status.as_ref().and_then(Value::as_u64) {
@@ -1928,6 +1939,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             "idle" => {
                 // Nothing is queued in the CLI any more.
                 self.steers.clear();
+                self.earlier_steers.clear();
                 self.note_steers();
                 if self.stale {
                     // The abandoned turn's tail is over.
