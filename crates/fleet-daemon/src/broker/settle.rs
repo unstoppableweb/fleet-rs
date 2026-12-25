@@ -1446,7 +1446,9 @@ impl Inner {
                         Outcome::new(
                             DelegationStatus::Stopped,
                             Some(
-                                if shutting_down {
+                                if shutting_down && ev.continued {
+                                    DAEMON_RESTARTED_AGAIN
+                                } else if shutting_down {
                                     DAEMON_RESTARTED
                                 } else {
                                     "interrupted"
