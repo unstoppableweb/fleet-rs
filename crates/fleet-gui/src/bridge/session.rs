@@ -415,11 +415,11 @@ async fn run(
             client.set_worktree_pinned(worktree, pinned).await?;
         }
         Action::RemoveSession { session } => {
-            let failed = stop_then_hide(
+            let failed = Box::pin(stop_then_hide(
                 client.stop_session_scoped(session, StopScope::Tree),
                 client.update_session(session, None, Some(true), None),
                 client.request(fleet_protocol::RequestBody::DiscardStagedUploads { session }),
-            )
+            ))
             .await?;
             if let Some(error) = failed {
                 tracing::warn!(%error, "could not remove a removed session's unsent uploads");
