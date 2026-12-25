@@ -12045,9 +12045,15 @@ impl Actor {
             {
                 hooks.background_reclaimed(self.id, parent, *cap);
             }
+            let continued = {
+                let row = self.live.row.lock();
+                let record = row.interrupted.as_ref();
+                record.is_some_and(|record| record.mid_turn && record.continued)
+            };
             hooks.session_ended(SessionEnd {
                 session: self.id,
                 parent,
+                continued,
                 state: terminal.clone(),
                 ancestor: self.closing_ancestor,
                 turn_cut: open_turn.is_some() || self.cut_turn || owned.is_some(),

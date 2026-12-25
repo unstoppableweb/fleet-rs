@@ -992,6 +992,12 @@ impl SessionHooks for Hooks {
         })
     }
 
+    fn reopen_stopped(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.reopen_stopped(session);
+        }
+    }
+
     fn reopen_ended(&self, session: SessionId, id: ReopenId) {
         if let Some(inner) = self.0.upgrade() {
             inner.reopen_ended(session, id);

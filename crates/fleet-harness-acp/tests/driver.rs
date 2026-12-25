@@ -5283,6 +5283,86 @@ async fn acp_routed_error_text_is_fixed_for_mode_changes() {
     assert!(reply == fixed, "unexpected mode RPC reply");
 }
 
+#[tokio::test]
+async fn agent_text_stays_out_of_routed_notices_and_of_mode_errors() {
+    let agent = routed_mock("mock").env("MOCK_MODES", "1");
+    let (driver, _) = driver(vec![agent.env("MOCK_MODE_IDS", "default,agent-text")]);
+    let mut seen = Vec::new();
+    for request in [routed_spec("mock"), spec("mock")] {
+        let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+        for event in run_turn(&session, &mut stream, "notices").await {
+            if let EventKind::Notice { notice } = event {
+                seen.push(notice.message);
+            }
+        }
+        let refused = session.set_permission_mode(PermissionMode::Plan).await;
+        seen.push(refused.unwrap_err().to_string());
+    }
+    let error = "The agent reported an error. Fleet does not show its text for this session.";
+    let info = "The agent sent a notice. Fleet does not show its text for this session.";
+    let mode = "protocol error: ACP agent has no mode for the permission mode Plan. Choose another permission mode.";
+    let plain = "agent-text: more";
+    assert_eq!(seen, [error, info, mode, plain, plain, mode]);
+}
+
+#[tokio::test]
+async fn model_messages_hold_no_endpoint_secret() {
+    let mut seen = String::new();
+    for (guarded, model, switch) in [
+        (true, "gone-route-token", "MOCK_NONE"),
+        (true, "fast-route-token", "MOCK_SET_CONFIG_FAILS"),
+        (false, "gone-route-token", "MOCK_NONE"),
+        (false, "fast-route-token", "MOCK_SET_CONFIG_FAILS"),
+        (false, "fast-route-token", "MOCK_MODEL_STUCK"),
+    ] {
+        let agent = routed_mock("mock").env("MOCK_MODELS", "1").env(switch, "1");
+        let mut agent = agent.env("MOCK_SELECT_VALUE", "fast-route-token");
+        agent.require_model = guarded;
+        let (driver, _) = driver(vec![agent]);
+        let mut request = routed_spec("mock");
+        request.model = Some(model.into());
+        let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+        let turn = session.start_turn(TurnId::new(), TurnInput::text("ok"));
+        let turn = turn.await;
+        let chosen = session.choose_settings(Some(model.into()), None).await;
+        let replies = format!("{turn:?} {:?}", chosen.err());
+        seen += &replies;
+        let _ = session.close(CloseMode::Stop).await;
+        let start = seen.len();
+        // `Exited` or `UnconfirmedExit`.
+        while !seen[start..].contains("Exit") {
+            let event = format!("{:?}", recv(&mut stream).await);
+            seen += &event;
+        }
+        driver.shutdown().await;
+    }
+    for text in [
+        "asks for model `gone-[redacted]`, and the agent offers no model `gone-[redacted]`",
+        "asks for model `fast-[redacted]`, and setting the model to `fast-[redacted]` failed",
+        "reason: Some(\"the agent offers no model `gone-[redacted]`",
+        "the agent did not take model `gone-[redacted]`",
+        "offers no model matching `gone-[redacted]`; the agent keeps its own",
+        "offers no model matching `gone-[redacted]`\")",
+        "(code -32603); the agent keeps its own",
+        "did not switch the model to `fast-[redacted]`",
+    ] {
+        assert!(seen.contains(text), "{text}: {seen}");
+    }
+    assert!(!seen.contains("route-token"), "{seen}");
+}
+
+#[tokio::test]
+async fn an_unchecked_restore_does_not_name_the_session() {
+    let agent = routed_mock("mock").env("MOCK_RESUME", "1");
+    let (driver, _) = driver(vec![agent.env("MOCK_ENDLESS_LIST", "1")]);
+    let mut request = resuming("mock", "old-route-token");
+    request.resume.as_mut().unwrap().extra = serde_json::json!({ "prompted": true });
+    request.endpoint = routed_spec("mock").endpoint;
+    let (_session, mut stream) = open_spec(&driver, request).await.unwrap();
+    let text = first_notice(&mut stream).await.message;
+    assert!(text.starts_with("the session was not found in"), "{text}");
+}
+
 fn routed_mock(id: &str) -> AcpAgentConfig {
     mock(id).endpoint_mapping(EndpointEnvMapping::Vars {
         base_url: None,
@@ -5788,7 +5868,8 @@ async fn ask_is_refused_when_the_agent_is_stuck_in_a_permissive_mode() {
             .env("MOCK_START_MODE", "acceptEdits"),
     ]);
     let error = open_spec(&driver, spec("mock")).await.expect_err("fails");
-    assert!(matches!(error, HarnessError::Protocol(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("already in a more permissive mode"), "{text}");
     driver.shutdown().await;
 }
 
@@ -8776,7 +8857,7 @@ async fn agy_resume_of_an_unknown_session_fails_the_open() {
     // before any `session/resume` (the strict replay refuses one).
     let error = open_spec(&driver, spec).await.expect_err("unknown id");
     assert!(
-        matches!(&error, HarnessError::Protocol(m) if m.contains("session/list")),
+        matches!(&error, HarnessError::Protocol(m) if m.contains("session/list") && !m.contains("gone")),
         "{error:?}"
     );
     driver.shutdown().await;

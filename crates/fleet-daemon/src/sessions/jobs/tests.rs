@@ -614,7 +614,7 @@ async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
         store: store.clone(),
     };
     record.write().await.unwrap();
-    let deadline = record.start(LIFETIME).unwrap();
+    let deadline = record.start(LIFETIME, true).unwrap();
     let job = RunningJob {
         revoked: rig.revoked.clone(),
         owner_stop: CancellationToken::new(),
@@ -730,6 +730,7 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
         seat.jobs.insert(
             key,
             Claim {
+                agent: true,
                 deadline: cutoff + LIFETIME,
                 pid: None,
                 failed: false,
@@ -787,8 +788,10 @@ async fn unconfirmed_reap_outlives_close() {
     for cancel in [false, true] {
         let rig = Rig::new();
         let mut jobs = rig.open();
+        jobs.store = Some(recorded_pool(&rig).await);
         jobs.pool.simulate_reap_timeout = true;
         let key = rig.blocked(&mut jobs).await;
+        let claimed = || rig.pool.owners.lock()[&rig.owner.0].jobs.contains_key(&key);
         if !cancel {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(1801)).await;
@@ -801,12 +804,14 @@ async fn unconfirmed_reap_outlives_close() {
         }
         jobs.cancel();
         assert!(matches!(event(&mut jobs).await, Event::Closed));
+        assert!(claimed());
         assert_eq!(rig.pool.slots.available_permits(), 63);
         let supervisor = &rig.pool.supervisor;
         assert_eq!(supervisor.live_count(), 1);
         supervisor.shutdown_all(ShutdownLadder::default()).await;
         let all = rig.pool.slots.acquire_many(64);
         drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
+        assert!(!claimed());
         rig.drained();
     }
 }

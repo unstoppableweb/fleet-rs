@@ -774,6 +774,13 @@ impl WorktreeService {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn seed_recycle_mark(&self, id: WorktreeId) {
+        if let Some(entry) = self.inner.state.write().get_mut(id) {
+            entry.row.recyclable_since = Some(fleet_core::Timestamp::now());
+        }
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn set_unresolved_worktrees_root(&self, unresolved: bool) {
         self.inner
             .unresolved_worktrees_root
@@ -829,6 +836,19 @@ impl WorktreeService {
             .state
             .read()
             .owned_at_path(&root.join(project).join(slug))
+    }
+
+    pub(crate) fn job_directory_matches(&self, cwd: &Path, admitted: Option<WorktreeId>) -> bool {
+        let index = self.inner.state.read();
+        let owner = cwd.ancestors().find_map(|path| {
+            index
+                .owned_at_path(path)
+                .or_else(|| index.by_attached_path(path))
+        });
+        match owner {
+            Some(id) => admitted == Some(id),
+            None => admitted.is_none() && !cwd.starts_with(&self.inner.owned_root),
+        }
     }
 
     pub(crate) async fn wait_for_reference_index(&self) -> ServiceResult<()> {

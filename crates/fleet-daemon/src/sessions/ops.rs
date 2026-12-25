@@ -471,6 +471,7 @@ impl Env {
         let mut turn = plan.turn.unwrap_or_default();
         let mut attempts = 0;
         let mut restart_park = None;
+        let place = self.line_up(id, false);
         while attempts < MAX_ATTEMPTS {
             if plan.scheduled && request.caller.is_cancelled() {
                 return Err(self.send_cancelled());
@@ -741,7 +742,9 @@ impl Env {
                             "interrupted session closed before continuation",
                         ));
                     }
-                    if let Ok(claim) = self.claim(id) {
+                    if let Ok(claim) = self.claim(id)
+                        && place.may_open()?
+                    {
                         plan.restarted_idle = restart_park
                             .as_ref()
                             .is_some_and(|parked| self.index.was_last_live(id, parked));
@@ -1413,6 +1416,7 @@ impl Env {
         let saved_row = session.clone();
         let current = super::replay::family(&session.harness);
         let id = session.id;
+        let stopped = matches!(session.state, SessionState::Stopped);
         let applying_handoff = session.handoff.as_ref().is_some_and(|handoff| {
             handoff.applying.is_some()
                 || (handoff.pending.is_some() && first.as_ref().is_some_and(|turn| turn.hand_off))
@@ -1666,12 +1670,24 @@ impl Env {
         )
         .await
         .map_err(refuse_preflight)?;
+        if stopped {
+            self.check_reopen_guard(reopen_guard)
+                .await
+                .map_err(refuse_preflight)?;
+        }
         // Nothing reaches the harness before admission: an admission that
         // shutdown (or the caller going away) ended sent nothing.
-        let admitted = self.admit_reopen(id, wait, hold, caller, gate).await;
+        let admitted = self
+            .admit_reopen(id, stopped, wait, hold, caller, gate)
+            .await;
         let admitted = match admitted {
             Ok(admitted) => admitted,
-            Err(error) if caller.is_cancelled() || self.deps.shutdown.is_cancelled() => {
+            // A stop is not a failed handoff: the pending one stays.
+            Err(error)
+                if caller.is_cancelled()
+                    || self.deps.shutdown.is_cancelled()
+                    || error.unsent_cause == Some(UnsentCause::ReopenStopped) =>
+            {
                 return Err(error.not_sent());
             }
             Err(e) => {

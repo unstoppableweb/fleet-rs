@@ -70,7 +70,7 @@ use super::env::{Admitted, Env, Hold};
 use super::index::EvictionClaim;
 use super::pool::{Lane, LivePermit, LivePool};
 use crate::ctx::AdmissionQueue;
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 
 /// Suggested client back-off when admission is exhausted.
 const RETRY_AFTER_MS: u64 = 1_000;
@@ -127,6 +127,60 @@ impl Wait {
             _ => None,
         }
     }
+}
+
+/// The reopens (and sends, which can reopen) and stops of one session, in the
+/// order in which they came.
+#[derive(Debug, Default)]
+pub(super) struct ReopenLine {
+    places: usize,
+    stops: usize,
+    pub(super) next: u64,
+    last_stop: u64,
+}
+
+/// A reopen or a stop in the [`ReopenLine`] of its session, until it ends.
+pub(super) struct LinePlace<'a> {
+    env: &'a Env,
+    id: SessionId,
+    at: u64,
+    stop: bool,
+}
+
+impl LinePlace<'_> {
+    /// Whether this reopen may open the session now: not while a stop runs.
+    ///
+    /// # Errors
+    ///
+    /// A stop came after it.
+    pub(super) fn may_open(&self) -> ServiceResult<bool> {
+        let lines = self.env.reopen_lines.lock();
+        let line = lines.get(&self.id);
+        if line.is_some_and(|line| line.last_stop > self.at) {
+            return Err(reopen_stopped(self.id));
+        }
+        Ok(line.is_none_or(|line| line.stops == 0))
+    }
+}
+
+impl Drop for LinePlace<'_> {
+    fn drop(&mut self) {
+        let mut lines = self.env.reopen_lines.lock();
+        if let Some(line) = lines.get_mut(&self.id) {
+            line.places -= 1;
+            line.stops -= usize::from(self.stop);
+            if line.places == 0 {
+                lines.remove(&self.id);
+            }
+        }
+    }
+}
+
+fn reopen_stopped(id: SessionId) -> ServiceError {
+    ServiceError::conflict(format!(
+        "session {id} is being stopped; its start was abandoned"
+    ))
+    .unsent(UnsentCause::ReopenStopped)
 }
 
 /// Sleeps until `deadline`, or forever without one.
@@ -263,21 +317,63 @@ impl Env {
         Ok(starting)
     }
 
+    /// Lines up a reopen, or a stop, of `id`. A stop ends the reopens before it,
+    /// and a later one waits until the stop is over.
+    pub(super) fn line_up(&self, id: SessionId, stop: bool) -> LinePlace<'_> {
+        let mut lines = self.reopen_lines.lock();
+        let line = lines.entry(id).or_default();
+        line.places += 1;
+        line.stops += usize::from(stop);
+        line.next += 1;
+        if stop {
+            line.last_stop = line.next;
+        }
+        LinePlace {
+            env: self,
+            id,
+            at: line.next,
+            stop,
+        }
+    }
+
+    /// Runs the waits of a reopen that holds the claim of `id`. A stop of the
+    /// session ends them ([`Env::cancel_queued_open`]) instead of finding the
+    /// session "starting", and wins over a wait that ends at the same time.
+    pub(super) async fn stoppable_reopen<T>(
+        &self,
+        id: SessionId,
+        waits: impl Future<Output = ServiceResult<T>>,
+    ) -> ServiceResult<T> {
+        let stop = CancellationToken::new();
+        self.queued_opens.lock().insert(id, stop.clone());
+        let waited = stop.run_until_cancelled(waits).await;
+        self.queued_opens.lock().remove(&id);
+        waited
+            .filter(|_| !stop.is_cancelled())
+            .unwrap_or_else(|| Err(reopen_stopped(id)))
+    }
+
     /// [`Env::admit`] for the reopen of the existing session `id` (its index
-    /// slot is claimed). One that waits in the delegates' queue is
-    /// registered, so a stop of the session cancels the wait
-    /// ([`Env::cancel_queued_open`]) instead of finding the session
-    /// "starting" for as long as the queue is.
+    /// slot is claimed). For a `stopped` session it waits first until the
+    /// store has the end of the old run, so that wait holds no slot.
     pub(super) async fn admit_reopen(
         self: &Arc<Self>,
-        id: fleet_core::SessionId,
+        id: SessionId,
+        stopped: bool,
         wait: &Wait,
         hold: Hold,
         caller: &CancellationToken,
         limit: Option<tokio::time::Instant>,
     ) -> ServiceResult<Admitted> {
         let admit = async move |caller: &CancellationToken| {
-            let future = self.admit(wait, hold, caller);
+            let future = async {
+                // `admit` refuses a caller that went away during this wait.
+                let settled = self.settle_stopped_reopen(id);
+                if stopped && let Some(result) = caller.run_until_cancelled(settled).await {
+                    result?;
+                }
+                self.admit(wait, hold, caller).await
+            };
             if let Some(limit) = limit {
                 tokio::time::timeout_at(limit, future).await.map_err(|_| {
                     let error =
@@ -292,12 +388,7 @@ impl Env {
                 future.await
             }
         };
-        let Wait::Queued(_) = wait else {
-            return admit(caller).await;
-        };
-        let stop = caller.child_token();
-        self.queued_opens.lock().insert(id, stop.clone());
-        let admitted = admit(&stop).await;
+        let admitted = self.stoppable_reopen(id, admit(caller)).await;
         #[cfg(feature = "test-support")]
         if admitted
             .as_ref()
@@ -305,27 +396,21 @@ impl Env {
         {
             ACP_ADMISSION_EXPIRED.pause(id).await;
         }
-        self.queued_opens.lock().remove(&id);
-        match admitted {
-            Err(_) if stop.is_cancelled() && !caller.is_cancelled() => {
-                Err(ServiceError::conflict(format!(
-                    "session {id} is being stopped; its start waiting for a live session was abandoned"
-                )))
-            }
-            other => other,
-        }
+        admitted
     }
 
-    /// Cancels the queued reopen of `id`, if one waits (see
-    /// [`Env::admit_reopen`]). Whether there was one.
-    pub(super) fn cancel_queued_open(&self, id: fleet_core::SessionId) -> bool {
-        match self.queued_opens.lock().get(&id) {
-            Some(stop) => {
-                stop.cancel();
-                true
-            }
-            None => false,
+    /// Cancels the reopen of `id`, if one waits (see
+    /// [`Env::stoppable_reopen`]), and gives the stop its place.
+    pub(super) fn cancel_queued_open(&self, id: SessionId) -> Option<LinePlace<'_>> {
+        let queued = self.queued_opens.lock();
+        let reopen = queued.get(&id)?;
+        // Before the cancel: the next reopen must not take the claim.
+        let place = self.line_up(id, true);
+        if let Some(hooks) = self.hooks() {
+            hooks.reopen_stopped(id);
         }
+        reopen.cancel();
+        Some(place)
     }
 
     fn exhausted(&self, why: &str) -> ServiceError {
@@ -392,11 +477,8 @@ impl Env {
         use futures::StreamExt as _;
         let cutoff = fleet_core::Timestamp::now().as_millis()
             - i64::try_from(idle_for.as_millis()).unwrap_or(i64::MAX);
-        let candidates = self.index.idle_candidates(cutoff);
-        if candidates.is_empty() {
-            return 0;
-        }
-        futures::stream::iter(candidates)
+        // Takes the next claim only when a park can start.
+        futures::stream::iter(self.index.idle_candidates(cutoff))
             .map(|claim| async move { evict(&claim, ClosePolicy::IdleTimeout).await.is_ok() })
             .buffer_unordered(concurrency.max(1))
             .filter(|ok| std::future::ready(*ok))

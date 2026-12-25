@@ -466,7 +466,7 @@ impl HarnessDriver for CodexDriver {
                 .acquire_checked(
                     &plan.profile,
                     plan.kind.loads_thread(),
-                    plan.build_check.as_ref(),
+                    plan.pool_check.as_ref(),
                 )
                 .await
             {
@@ -616,7 +616,7 @@ impl CodexDriver {
         if !(self.cfg.disable_ambient_mcp || native_provider || plan.inherited_shell_path) {
             return Ok(());
         }
-        check_admission(plan.build_check.as_ref())?;
+        check_admission(plan.pool_check.as_ref())?;
         let params = ConfigReadParams {
             cwd: Some(plan.cwd.clone()),
         };
@@ -626,7 +626,7 @@ impl CodexDriver {
         let response = match conn.reserve_for(method, timeout).await {
             Ok(slot) => {
                 // The build guard can change while the writer queue is full.
-                check_admission(plan.build_check.as_ref())?;
+                check_admission(plan.pool_check.as_ref())?;
                 match conn.submit(slot, method, &params) {
                     Ok(request) => {
                         request
@@ -1078,6 +1078,8 @@ pub(crate) struct OpenPlan {
     /// resolves the configured name and search path again.
     #[cfg(unix)]
     configured: SpawnProfile,
+    /// Before the thread request, whose `build_check` ends the repeats.
+    pool_check: Option<OpenCheck>,
     build_check: Option<OpenCheck>,
     pub kind: OpenKind,
     pub model: Option<String>,
@@ -1459,10 +1461,12 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     };
     #[cfg(not(unix))]
     let inherited_shell_path = false;
+    let repeatable = spec.clone();
     Ok(OpenPlan {
         profile,
         #[cfg(unix)]
         configured,
+        pool_check: Some(Arc::new(move || repeatable.ensure_can_open())),
         build_check: spec.launch_check(),
         kind,
         model,

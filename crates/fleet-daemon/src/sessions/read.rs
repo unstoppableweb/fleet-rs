@@ -555,6 +555,17 @@ impl Env {
                                 turn: row.turn,
                                 started_at: row.started_at,
                                 ended_at: row.ended_at,
+                                // Only a native end proves a completion.
+                                outcome: row
+                                    .outcome
+                                    .filter(|outcome| {
+                                        outcome.is_abnormal()
+                                            || matches!(
+                                                row.native_end,
+                                                Some(fleet_store::NativeTurnEnd::Native { .. })
+                                            )
+                                    })
+                                    .map(|outcome| outcome.clipped()),
                                 usage: row.token_usage,
                             })
                             .collect(),

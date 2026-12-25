@@ -59,10 +59,14 @@ pub(crate) enum Command {
     Status,
     /// Run a daemon-owned command in a full-access session or read its result.
     ///
+    /// Under Fleet's worktree root or in an attached checkout, use a session
+    /// bound to that worktree. Other directories need no checkout.
     /// Model calls that require Fleet credentials are unavailable in the job.
     /// The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
     /// `-- FOO=1 make test`. A shell profile, hook or earlier export in the
     /// same call does not supply variables to `fleet bg`.
+    /// If Fleet says the job may have started, do not retry. Keep the job ID
+    /// and inspect the worktree. A result may not be available.
     Bg {
         session: String,
         /// Read the status and, after the job ends, its output.
@@ -1260,7 +1264,8 @@ pub(crate) enum DaemonCommand {
     /// from the `fleetd` next to `fleet` (e.g. after rebuilding).
     Restart {
         /// How long to wait for the old process to exit, in seconds.
-        #[arg(long, value_name = "SECS", default_value_t = 30)]
+        // The fixed limits of fleetd's own stop add up to about 80 s.
+        #[arg(long, value_name = "SECS", default_value_t = 90)]
         timeout: u64,
     },
     /// Show or change the daemon's agent limits: delegation depth and
@@ -1641,6 +1646,10 @@ pub(crate) enum WorktreeCommand {
         after: Option<String>,
     },
     /// Remove a worktree.
+    ///
+    /// Without --force, a file that Git ignores directly in the main folder
+    /// refuses. Ignored files in folders, and paths that a reuse keeps
+    /// (`fleet project set --reuse-keep`), are deleted with the worktree.
     #[command(visible_alias = "remove")]
     Rm {
         /// Worktree id, slug, or `<project>/<slug>`.
@@ -1651,6 +1660,9 @@ pub(crate) enum WorktreeCommand {
         force: bool,
     },
     /// Mark a finished worktree recyclable, or undo that mark.
+    ///
+    /// Without --force, a file that Git ignores directly in the main folder
+    /// refuses, except a path that a reuse keeps.
     Recycle {
         /// Worktree id, slug, or `<project>/<slug>`.
         worktree: String,
