@@ -26730,3 +26730,53 @@ async fn restart_ends_open_waits(crash: bool) {
     }
     rig.kernel.shutdown().await;
 }
+
+/// While Fleet holds the wake of a tab, a person's message that waits behind a
+/// running turn is not refused. The report comes later, one time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_wake_lets_a_waiting_message_of_the_person_through() {
+    use crate::ctx::{Caller, HoldPolicy};
+
+    let mut rig = Rig::with(Limits::default()).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    enable_cutover(&rig).await;
+    let root = rig.root_with("fake:chunks=1,steer=1,dispatch_gate=1").await;
+    let delegate = rig.idle_waiting_delegate(root).await;
+    rig.restart().await;
+    rig.resume(root).await;
+
+    // The turn of an agent does not take the report.
+    let (sessions, mut ctx) = (&rig.kernel.sessions, RequestCtx::internal());
+    let from = fleet_core::event::Provenance::Agent { from: delegate };
+    let (active, first) = tokio::join!(
+        sessions.send_turn_as(&ctx, root, TurnInput::text("!wait"), from),
+        async { retry_dispatch(&mut attempts).await.reply.send(Ok(())) }
+    );
+    first.unwrap();
+    let active = active.unwrap();
+    rig.finish_start_batch(root, active).await;
+    ctx.caller = Caller::Person;
+    let (message, policy) = (TurnInput::text("and now?"), (HoldPolicy::NextTurn, None));
+    let options = fleet_protocol::request::SendOptions::default();
+    let sent = sessions.submit_send(&ctx, root, message.clone(), options, None, policy);
+    let (turn, queued) = sent.await.unwrap();
+    assert!(queued);
+    rig.end_person_send_turn(root, active).await;
+    let person = retry_dispatch(&mut attempts).await;
+    assert_eq!((person.turn, person.input.content), (turn, message.content));
+    person.reply.send(Ok(())).unwrap();
+    rig.turn_ended(root, turn).await;
+
+    assert!(rig.inner().state.lock().startup_wake_held(root));
+    rig.kernel.release_startup_wakes().await;
+    let wake = retry_dispatch(&mut attempts).await;
+    wake.reply.send(Ok(())).unwrap();
+    rig.turn_ended(root, wake.turn).await;
+    let report = format!("({delegate}) was waiting for its own delegates");
+    let texts = rig.user_texts(root).await.concat();
+    assert_eq!(texts.matches(&report).count(), 1, "{texts}");
+    assert_eq!(texts.matches("and now?").count(), 1, "{texts}");
+    assert!(attempts.try_recv().is_err() && record(&rig, root, delegate).await.notified);
+    rig.kernel.shutdown().await;
+}
