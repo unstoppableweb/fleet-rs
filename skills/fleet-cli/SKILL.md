@@ -1313,6 +1313,11 @@ fallback requires plain text, a top-level target and a predicate allowing
 idle if supplied. `--wait`, `--if-busy reject`, a key or `--attach` prevents
 it. Direct `session steer` never holds. On a `not sent` conflict, retry later.
 
+At the end of a turn, Claude can still have steers and run them as one more turn.
+When Fleet holds messages then, the session counts as running until that turn
+starts, at most ten seconds, although it can read `idle`. A plain send gets a
+busy conflict; a `--next-turn` send or an eligible `--steer` send returns `held`.
+
 Without either flag, only a person's plain send without `--wait` to a
 top-level Antigravity session can be held. A key, `--attach`, `--steer`,
 `--if-busy reject`, non-text input, a deadline, an agent caller, or MCP

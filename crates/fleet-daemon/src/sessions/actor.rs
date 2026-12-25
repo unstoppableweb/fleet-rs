@@ -12986,10 +12986,10 @@ async fn names_done(
     }
 }
 
-/// Sleeps until `deadline`, or forever when there is none.
 /// How often held messages look whether the agent took its last steers.
 const HELD_CHECK_EVERY: Duration = Duration::from_millis(250);
 
+/// Sleeps until `deadline`, or forever when there is none.
 async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,

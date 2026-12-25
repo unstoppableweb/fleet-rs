@@ -1099,6 +1099,11 @@ and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. Earlier errors keep their
 existing results.
 
+At the end of a turn, Claude can still have steers and run them as one more turn.
+When Fleet holds messages then, the session counts as running until that turn
+starts, at most ten seconds, although it can read `idle`. A plain send returns
+`Conflict`; a send with `next_turn: true` or an eligible steer returns `held`.
+
 An ACP steer adds input to a running turn. An acceptance receipt confirms
 that the peer accepted the input into that turn. Model processing is a
 separate event. Fleet submits at most one text-only steer per turn to an
