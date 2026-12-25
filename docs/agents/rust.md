@@ -144,7 +144,7 @@ with `--features live` as well as execution with the environment gate:
 ```bash
 FLEET_LIVE_TESTS=1 cargo test -p fleet-harness-claude --features live --test live -- --ignored
 FLEET_LIVE_TESTS=1 cargo test -p fleet-harness-acp --features live --test live -- --ignored
-FLEET_LIVE_TESTS=1 cargo test -p fleet-daemon --features live --test live_delegation -- --ignored
+FLEET_LIVE_TESTS=1 cargo test -p fleet-daemon --features live --test live_delegation -- --ignored --exact a_claude_parent_delegates_to_a_codex_child_and_hears_back
 cargo test -p fleet-git --features perf --test scale -- --ignored --nocapture
 cargo test -p fleet-daemon --features perf --test import_cost --release -- --ignored --nocapture
 ```
