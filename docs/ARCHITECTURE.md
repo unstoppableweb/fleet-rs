@@ -5386,6 +5386,9 @@ updates instead:
   tags, stash, notes and prefetch) carry exact ref names: an indexed dependency lookup
   ignores them unless a tracked comparison choice depends on one, in which
   case the repository's shared tracking pass reconciles affected comparisons.
+  When a local branch ref resolves as `LocalRefState::Unknown`, cached diffs
+  remain valid without rescanning all worktrees, and one per-repository retry
+  timer checks again after 15 minutes (clean repositories arm no timer).
   Ordinary local commits keep the committing worktree's own dirtiness and do
   not re-dirty every checkout. Work-tree contents are re-scanned
   on demand only: at turn end of any session in that worktree, on
