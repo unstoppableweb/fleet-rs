@@ -294,8 +294,9 @@ For session callers: This works only in Claude sessions now. Support for Codex a
 The session needs a matching credential and process tree. It still needs full access when the answer starts.
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
-Fleet refuses reads from session trees with an external root mark, including Slack sessions and their forks.
+Fleet refuses reads from session trees with an external root mark, including Slack sessions, chats with web input, and their forks.
 If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
+Fleet checks the mark again before the first reply byte, even if the read started before the chat received a web message.
 Do not supply GitHub credentials.
 
 One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
@@ -840,6 +841,8 @@ Fleet waits until the running turn ends, with no limit. Fleet retries a send wit
 `--steer` if the harness refuses it as busy. With `--steer`, the send joins the running
 turn if the harness supports it, or waits to start a new turn. Fleet checks `--if-state`
 at delivery. The send fails `conflict` if the session is still starting.
+A stop of the session ends a due send that waits for it as `failed`; a repeating send keeps
+its next date.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
 When a send that an agent made ends `failed`, Fleet posts one `scheduled_send_failed` notice with the send ID and

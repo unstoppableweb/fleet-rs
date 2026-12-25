@@ -84,6 +84,91 @@ impl PersonSend {
 }
 
 impl Broker {
+    pub(crate) async fn hosted_send(
+        &self,
+        request: &crate::canopy::remote::HostedSend,
+        sender: (String, String),
+        guard: crate::reach::SendGuard,
+        commit: crate::reach::CommitCheck,
+    ) -> Result<crate::canopy::remote::HostedStart, crate::canopy::remote::HostedError> {
+        use crate::canopy::remote::{HostedError, HostedStart as Start};
+        use HostedError::{Busy, Missing, Refused, Unconfirmed};
+        use fleet_protocol::SessionStateKind::{Failed, Parked, Starting, Stopped};
+        use fleet_protocol::response::TurnReplay;
+        let inner = &self.inner;
+        let id = request.chat;
+        if inner.delivery.get().is_none()
+            || request.command.is_empty()
+            || request.message.is_empty()
+            || request.text.trim().is_empty()
+        {
+            return Err(Refused);
+        }
+        let sender = ("hosted", sender, &request.command);
+        let encoded = serde_json::to_vec(&sender).map_err(|_| Refused)?;
+        let hash = Sha256::new().chain_update([0xfe]);
+        let key = hash.chain_update(encoded).finalize().into();
+        let payload = (&request.message, &request.text);
+        let bytes = serde_json::to_vec(&payload).map_err(|_| Refused)?;
+        let fingerprint = Sha256::digest(bytes).into();
+        let scope = format!("{id}:{key:?}");
+        let (owner, joined) = match inner.send_keys.try_lock(scope.clone()) {
+            Some(lock) => (Arc::new(lock), false),
+            None => (Arc::new(inner.send_keys.lock(scope).await), true),
+        };
+        guard().await.map_err(|_| Missing)?;
+        let sessions = &inner.sessions;
+        let store = &inner.deps.store;
+        let lookup = || store.read(move |db| person_verdict(db, id, key, fingerprint));
+        let mut stored = lookup().await.map_err(|_| Unconfirmed)?;
+        let mut sent = None;
+        if stored.is_none() && !joined {
+            if sessions.activity(id) != Activity::Free {
+                return Err(Busy);
+            }
+            let mut ctx = RequestCtx::internal();
+            ctx.caller = crate::ctx::Caller::Remote(crate::ctx::RemoteCaller { controller: None });
+            let mut input =
+                TurnInput::text(&request.text).from_origin(fleet_core::handoff::InputOrigin::Fleet);
+            input.meta.set_source(ctx.sent_source(None).ok_or(Refused)?);
+            let binding = SendBinding {
+                hosted: true,
+                key,
+                request: fingerprint,
+            };
+            let owned = Some((binding, owner.clone()));
+            let send = sessions.send_checked(&ctx, id, input, guard.clone(), commit, owned);
+            sent = Some(match send.await {
+                Ok(turn) => turn,
+                Err(error) => match error.actual_state {
+                    Some(Starting | Running | AwaitingApproval) => return Err(Busy),
+                    Some(Parked | Stopped | Failed) => return Err(HostedError::NotRunning),
+                    state if state.is_some() || error.not_sent => return Err(Refused),
+                    _ => return Err(Unconfirmed),
+                },
+            });
+            stored = lookup().await.map_err(|_| Unconfirmed)?;
+        }
+        let mut idle = false;
+        while !idle && matches!(stored, Some(PersonVerdict::Unknown)) {
+            idle = sessions.activity(id) == Activity::Free;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stored = lookup().await.map_err(|_| Unconfirmed)?;
+        }
+        let result = match stored.ok_or(Refused)? {
+            PersonVerdict::Sent(turn) if sent == Some(turn) => return Ok(Start::Started(turn)),
+            PersonVerdict::Sent(turn) => match sessions.turn_replay(id, turn).await {
+                Ok(TurnReplay::EndUnknown) => Err(HostedError::EndUnknown),
+                Ok(_) => Ok(Start::Replay(turn)),
+                Err(_) => Err(Unconfirmed),
+            },
+            PersonVerdict::Mismatch => Err(HostedError::Mismatch),
+            PersonVerdict::Unknown => Err(Unconfirmed),
+        };
+        guard().await.map_err(|_| Missing)?;
+        result
+    }
+
     pub(crate) async fn route_send(
         &self,
         ctx: &RequestCtx,
@@ -183,6 +268,7 @@ impl Broker {
         let bytes = encoded.len();
         let fingerprint = Sha256::digest(encoded).into();
         let binding = SendBinding {
+            hosted: false,
             key: digest,
             request: fingerprint,
         };

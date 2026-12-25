@@ -213,6 +213,12 @@ pub(super) fn accept(
         }
     }
     followup::admit(conn, acceptance.parent, &conditions.followups)?;
+    if conditions.send.is_some_and(|send| send.hosted) {
+        conn.execute(
+            "INSERT INTO kv(key,value) VALUES (?1,X'') ON CONFLICT(key) DO NOTHING",
+            [crate::kv::external_root_key(acceptance.parent)],
+        )?;
+    }
     super::accept(conn, operation, acceptance, data, false)?;
     let send = conditions.send.as_ref();
     if let Some(binding) = send {

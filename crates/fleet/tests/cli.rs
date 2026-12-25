@@ -65,6 +65,8 @@ fn run_gh_pr_view_usage_and_offline() {
     ));
     assert!(help.contains("Windows sessions are refused"));
     assert!(help.contains("any repository the daemon GitHub account can read"));
+    assert!(help.contains("input from outside this computer"));
+    assert!(help.contains("before the first reply byte"));
     for extra in [&["--json", "title"][..], &["--no-start", "--json", "title"]] {
         let offline = invoke(extra);
         assert_eq!(offline.status.code(), Some(70));
@@ -128,25 +130,47 @@ async fn run_gh_pr_view_output() {
     };
     let object = json!({"headRefOid":"a".repeat(40),"title":"New title", "mergeCommit":null});
     let read = |data: Value| json!({"ok":{"type":"github_read","data":data}});
-    for (reply, code) in [
+    let external_refusal = "This chat has input from outside this computer, so Fleet does not lend its GitHub access here. Ask the person to start a new chat in the Fleet app for GitHub work.";
+    for (reply, code, expected, hidden) in [
         (
             read(json!({"kind":"view","login":"fixture-reader","fields":object})),
             0,
+            None,
+            None,
         ),
         (
             read(json!({"kind":"quota","retry_at":1_700_000_000_000_i64})),
             75,
+            Some("22:13:20 UTC"),
+            None,
         ),
-        (read(json!({"kind":"head_changed"})), 76),
+        (read(json!({"kind":"head_changed"})), 76, None, None),
         (
-            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"refused")}),
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"hidden-detail")}),
             70,
+            Some(
+                "This works only in Claude sessions now. Support for Codex and ACP sessions comes later.",
+            ),
+            Some("hidden-detail"),
+        ),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unavailable,external_refusal)}),
+            70,
+            Some("Cannot read the pull request."),
+            Some(external_refusal),
+        ),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,external_refusal)}),
+            70,
+            Some(external_refusal),
+            Some("Cannot read the pull request."),
         ),
     ] {
         let output = run_scripted_cli(&args, [(request.clone(), reply)]).await;
         assert_eq!(output.status.code(), Some(code));
+        let stderr = String::from_utf8_lossy(&output.stderr);
         if code == 0 {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("fixture-reader"));
+            assert!(stderr.contains("fixture-reader"));
             assert_eq!(
                 serde_json::from_slice::<Value>(&output.stdout).unwrap(),
                 object
@@ -154,12 +178,11 @@ async fn run_gh_pr_view_output() {
         } else {
             assert_eq!(output.stdout, b"");
             assert_ne!(output.stderr, b"");
-            if code == 70 {
-                assert!(String::from_utf8_lossy(&output.stderr).contains(
-                    "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
-                ));
-            } else if code == 75 {
-                assert!(String::from_utf8_lossy(&output.stderr).contains("22:13:20 UTC"));
+            if let Some(expected) = expected {
+                assert!(stderr.contains(expected), "{stderr}");
+            }
+            if let Some(hidden) = hidden {
+                assert!(!stderr.contains(hidden), "{stderr}");
             }
         }
     }
