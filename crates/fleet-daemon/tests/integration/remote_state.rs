@@ -5,7 +5,9 @@
 )]
 use crate::test_tempdir as tempfile;
 
-use fleet_core::remote::{MessagingChange, MessagingChannel, RemoteMessaging, RemoteState};
+use fleet_core::remote::{
+    MessagingChange, MessagingChannel, MessagingMode, RemoteMessaging, RemoteState,
+};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Paths, ctx::RequestCtx};
 use fleet_proc::Supervisor;
 use fleet_protocol::{RequestBody, ResponseBody};
@@ -204,6 +206,114 @@ async fn messaging_permission_survives_a_failed_save() {
     drop(kernel);
     let get = RequestBody::GetRemoteMessaging;
     assert_eq!(signed(&paths, &provider, get).await, saved);
+}
+
+#[tokio::test]
+async fn messaging_permission_announces_when_auth_changes_effective_mode_with_remote_off() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("fleet"));
+    let provider = Provider::new().await;
+    let kernel = messaging_kernel(&paths, provider.origin.clone()).await;
+    let remote = kernel.remote_control();
+    assert!(!remote.get_remote_control().enabled);
+    assert_eq!(remote.get_remote_control().state, RemoteState::Off);
+
+    let mut events = messaging_events(&kernel);
+    let assert_no_remote_notice = |events: &mut fleet_daemon::bus::Subscription, what: &str| {
+        while let Some(Some(delivery)) = events.next().now_or_never() {
+            if let Delivery::Event(event) = delivery {
+                assert!(
+                    !matches!(
+                        *event.body,
+                        EventBody::CatalogChanged(fleet_protocol::Catalog::RemoteControl)
+                    ),
+                    "unexpected Remote Control notice: {what}"
+                );
+            }
+        }
+    };
+
+    // While the effective mode stays Ask, sign-in and sign-out stay quiet.
+    sign_in(&kernel.deps.canopy).await;
+    kernel.deps.catalogs.flush_now();
+    assert_no_remote_notice(&mut events, "initial sign-in at Ask");
+    kernel.deps.canopy.sign_out(false).await.unwrap();
+    kernel.deps.catalogs.flush_now();
+    assert_no_remote_notice(&mut events, "sign-out at Ask");
+
+    // Sign in and raise the Slack permission mode while Remote Control stays off.
+    sign_in(&kernel.deps.canopy).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    kernel
+        .handle(&ctx, slack_mode("full_access"))
+        .await
+        .unwrap();
+    assert_eq!(
+        remote.get_remote_messaging().channels["slack"].mode(),
+        MessagingMode::FullAccess
+    );
+    kernel.deps.catalogs.flush_now();
+    next_remote_notice(&mut events, "raise Slack permission mode").await;
+    drain_notices(&mut events).await;
+
+    // Switching to another account lowers the effective mode to Ask and announces.
+    provider.second_account.store(true, Ordering::SeqCst);
+    sign_in(&kernel.deps.canopy).await;
+    assert_eq!(
+        remote.get_remote_messaging().channels["slack"].mode(),
+        MessagingMode::Ask
+    );
+    kernel.deps.catalogs.flush_now();
+    next_remote_notice(&mut events, "account change lowers effective Slack mode").await;
+    drain_notices(&mut events).await;
+
+    // Switching back to the owning account restores FullAccess and announces.
+    provider.second_account.store(false, Ordering::SeqCst);
+    sign_in(&kernel.deps.canopy).await;
+    assert_eq!(
+        remote.get_remote_messaging().channels["slack"].mode(),
+        MessagingMode::FullAccess
+    );
+    kernel.deps.catalogs.flush_now();
+    next_remote_notice(&mut events, "account change restores effective Slack mode").await;
+    drain_notices(&mut events).await;
+
+    // Signing out lowers the effective mode to Ask and announces.
+    kernel.deps.canopy.sign_out(false).await.unwrap();
+    assert_eq!(
+        remote.get_remote_messaging().channels["slack"].mode(),
+        MessagingMode::Ask
+    );
+    kernel.deps.catalogs.flush_now();
+    next_remote_notice(&mut events, "sign-out lowers effective Slack mode").await;
+    drain_notices(&mut events).await;
+
+    // Non-owning sign-in and sign-out keep the effective mode at Ask and stay quiet.
+    provider.second_account.store(true, Ordering::SeqCst);
+    sign_in(&kernel.deps.canopy).await;
+    assert_eq!(
+        remote.get_remote_messaging().channels["slack"].mode(),
+        MessagingMode::Ask
+    );
+    kernel.deps.catalogs.flush_now();
+    assert_no_remote_notice(&mut events, "non-owning sign-in at Ask");
+    kernel.deps.canopy.sign_out(false).await.unwrap();
+    kernel.deps.catalogs.flush_now();
+    assert_no_remote_notice(&mut events, "non-owning sign-out at Ask");
+
+    // Signing back in as the owning account restores FullAccess and announces.
+    provider.second_account.store(false, Ordering::SeqCst);
+    sign_in(&kernel.deps.canopy).await;
+    assert_eq!(
+        remote.get_remote_messaging().channels["slack"].mode(),
+        MessagingMode::FullAccess
+    );
+    kernel.deps.catalogs.flush_now();
+    next_remote_notice(&mut events, "sign-in restores effective Slack mode").await;
+
+    assert!(!remote.get_remote_control().enabled);
+    kernel.shutdown().await;
 }
 
 pub(crate) fn slack(
