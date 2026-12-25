@@ -110,6 +110,9 @@ use agent_client_protocol::v1::schema::{
     ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind, UnstructuredCommandInput, Usage, UsageUpdate,
 };
+use agent_client_protocol::v1::schema::{
+    ListSessionsRequest, ListSessionsResponse, SessionListCapabilities,
+};
 use agent_client_protocol::{Agent, ByteStreams, Result, UntypedMessage};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -448,6 +451,9 @@ async fn main() -> Result<()> {
                 if flag("MOCK_RESUME") {
                     sessions = sessions.resume(SessionResumeCapabilities::new());
                 }
+                if flag("MOCK_ENDLESS_LIST") {
+                    sessions = sessions.list(SessionListCapabilities::new());
+                }
                 if flag("MOCK_FORK") {
                     sessions = sessions.fork(SessionForkCapabilities::new());
                 }
@@ -675,6 +681,12 @@ async fn main() -> Result<()> {
                         response.config_options(config_options("fast", "low", &start_mode()));
                 }
                 responder.respond(response)
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_: ListSessionsRequest, responder, _cx| {
+                responder.respond(ListSessionsResponse::new(vec![]).next_cursor("more".to_owned()))
             },
             agent_client_protocol::on_receive_request!(),
         )

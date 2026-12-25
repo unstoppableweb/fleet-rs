@@ -5351,6 +5351,18 @@ async fn model_messages_hold_no_endpoint_secret() {
     assert!(!seen.contains("route-token"), "{seen}");
 }
 
+#[tokio::test]
+async fn an_unchecked_restore_does_not_name_the_session() {
+    let agent = routed_mock("mock").env("MOCK_RESUME", "1");
+    let (driver, _) = driver(vec![agent.env("MOCK_ENDLESS_LIST", "1")]);
+    let mut request = resuming("mock", "old-route-token");
+    request.resume.as_mut().unwrap().extra = serde_json::json!({ "prompted": true });
+    request.endpoint = routed_spec("mock").endpoint;
+    let (_session, mut stream) = open_spec(&driver, request).await.unwrap();
+    let text = first_notice(&mut stream).await.message;
+    assert!(text.starts_with("the session was not found in"), "{text}");
+}
+
 fn routed_mock(id: &str) -> AcpAgentConfig {
     mock(id).endpoint_mapping(EndpointEnvMapping::Vars {
         base_url: None,
@@ -5856,7 +5868,8 @@ async fn ask_is_refused_when_the_agent_is_stuck_in_a_permissive_mode() {
             .env("MOCK_START_MODE", "acceptEdits"),
     ]);
     let error = open_spec(&driver, spec("mock")).await.expect_err("fails");
-    assert!(matches!(error, HarnessError::Protocol(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("already in a more permissive mode"), "{text}");
     driver.shutdown().await;
 }
 
@@ -8844,7 +8857,7 @@ async fn agy_resume_of_an_unknown_session_fails_the_open() {
     // before any `session/resume` (the strict replay refuses one).
     let error = open_spec(&driver, spec).await.expect_err("unknown id");
     assert!(
-        matches!(&error, HarnessError::Protocol(m) if m.contains("session/list")),
+        matches!(&error, HarnessError::Protocol(m) if m.contains("session/list") && !m.contains("gone")),
         "{error:?}"
     );
     driver.shutdown().await;
