@@ -2883,14 +2883,7 @@ async fn archive_thread(
     thread_id: String,
     timeout: Duration,
 ) -> Result<(), CodexError> {
-    let started = Instant::now();
-    let params = ThreadIdParams { thread_id };
-    let reply = conn
-        .request::<_, Value>(client::THREAD_ARCHIVE, &params, timeout)
-        .await;
-    let (thread, took, confirmed) = (params.thread_id, started.elapsed(), reply.is_ok());
-    tracing::info!(thread, ?took, confirmed, "codex thread archive");
-    reply.map(drop)
+    conn.archive_thread(thread_id, timeout).await.map(drop)
 }
 
 /// An unconfirmed unload handed from `Actor::teardown` to `finish_unload`.
