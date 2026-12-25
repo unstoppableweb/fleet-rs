@@ -543,10 +543,8 @@ fn approval_shots(
     };
     app.push(&mut vec![Update::PluginCatalog(demo_plugin_catalog())]);
     app.show_plugins_page(None);
-    expect(
-        app.with_state(|s, _| s.commands.last() == Some(&Command::ListApprovals(0, None))),
-        "open must read approvals",
-    )?;
+    let opened = app.with_state(|s, _| s.commands.last() == Some(&Command::ListApprovals(0, None)));
+    expect(opened, "open must read approvals")?;
     capture(app, "empty", &page)?;
     let row = |scope: ApprovalScope, origin: &str| -> serde_json::Result<ApprovalRow> {
         let label = match scope {
@@ -582,6 +580,7 @@ fn approval_shots(
     page.rows.insert(0, new);
     page.unseen = 1;
     capture(app, "new", &page)?;
+    let expected = "Approval for notes is off in project demo. Session copies stay approved: 1 on, 1 off. You can disable them below.";
     for (index, action) in [(0, ApprovalAction::Seen), (1, ApprovalAction::Disable)] {
         let key = page.rows[index].key.clone();
         let cursor = Some((None, key.scope, "opaque".into()));
@@ -617,10 +616,9 @@ fn approval_shots(
             app.dismiss_overlay();
             app.with_state(|s, cx| s.edit_approval(key.clone(), action, cx));
         }
-        expect(
-            app.with_state(|s, _| s.commands.last() == Some(&Command::EditApproval(key, action))),
-            "action must use the displayed generation",
-        )?;
+        let command = Command::EditApproval(key, action);
+        let sent = app.with_state(|s, _| s.commands.last() == Some(&command));
+        expect(sent, "action must use the displayed generation")?;
         let message = if action == ApprovalAction::Seen {
             page.rows[0].approval.stamp.seen = true;
             page.unseen = 0;
@@ -631,12 +629,16 @@ fn approval_shots(
         };
         app.push(&mut vec![Update::ApprovalEdited(Ok(message.into()))]);
         app.settle();
+        let note = match action {
+            ApprovalAction::Seen => message,
+            ApprovalAction::Disable => expected,
+        };
         expect(
             app.with_state(|s, _| {
                 s.commands.last() == Some(&Command::ListApprovals(0, None))
                     && s.manager.approvals.is_none()
                     && s.manager.disable.is_none()
-                    && s.manager.approval_note.as_ref() == Some(&Ok(message.into()))
+                    && s.manager.approval_note.as_ref() == Some(&Ok(note.into()))
             }),
             "an edit must read page one again and keep the result",
         )?;
@@ -646,11 +648,11 @@ fn approval_shots(
             Update::Approvals(old, Err("old page".into())),
         ]);
         app.settle();
-        expect(
-            app.with_state(|s, _| s.manager.approvals.as_ref() == Some(&Ok(page.clone()))),
-            "the current rows must stay visible",
-        )?;
+        let visible = app.with_state(|s, _| s.manager.approvals == Some(Ok(page.clone())));
+        expect(visible, "the current rows must stay visible")?;
     }
+    let note = app.with_state(|s, _| s.manager.approval_note.clone());
+    expect(note == Some(Ok(expected.into())), "project approval notice")?;
     capture(app, "disabled", &page)?;
     page.session_totals = None;
     page.rows.retain(|row| row.enabled);

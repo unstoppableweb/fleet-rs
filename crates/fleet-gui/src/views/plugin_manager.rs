@@ -577,7 +577,7 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         let new = data.unseen;
         format!("Extension approvals · {new} new · Sessions: {on} on, {off} off")
     } else {
-        let text = fleet_client::Client::APPROVAL_COPY_NOTICE;
+        let text = "The running Fleet daemon is older than this app and cannot list switched-off copies. Restart Fleet to see them.";
         page.push(Notice::new(NoticeIntent::Attention, text).into_any_element());
         "Extension approvals".to_owned()
     };
@@ -589,16 +589,13 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
     let mut list = EntryList::new(title);
     for (index, row) in data.rows.iter().enumerate() {
         let stamp = &row.approval.stamp;
-        let time = stamp
-            .changed_at
-            .map_or_else(|| "Unknown time".into(), format::utc);
+        let time = stamp.changed_at.map(format::utc);
+        let time = time.as_deref().unwrap_or("Unknown time");
         let origin = stamp.origin.as_deref().unwrap_or("unknown source");
         let caller = stamp.changed_by.as_deref().unwrap_or("unknown caller");
         let name = row.requester.as_deref().unwrap_or("untitled");
-        let session = stamp
-            .session
-            .map(|id| format!(" {name:?} {id}"))
-            .unwrap_or_default();
+        let session = stamp.session.map(|id| format!(" {name:?} {id}"));
+        let session = session.as_deref().unwrap_or_default();
         let action = |label: &'static str, edit| {
             let state = state.clone();
             let key = row.key.clone();

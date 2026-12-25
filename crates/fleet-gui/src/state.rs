@@ -1170,8 +1170,17 @@ impl AppState {
                     self.manager.approvals = Some(result);
                     true
                 }
-                Update::ApprovalEdited(result) => {
+                Update::ApprovalEdited(mut result) => {
                     self.manager.editing = false;
+                    let change = self.manager.project_change.take();
+                    if let (Some(change), Ok(text)) = (change, &mut result) {
+                        let copies = text
+                            .split_once(": session approvals: ")
+                            .and_then(|(_, rest)| rest.split_once('.'))
+                            .map_or("count unavailable", |(counts, _)| counts);
+                        let next = "You can disable them below.";
+                        *text = format!("{change} Session copies stay approved: {copies}. {next}");
+                    }
                     self.manager.approval_note = Some(result);
                     if self.plugins_page_open() {
                         self.load_approvals(None, cx);
@@ -2465,6 +2474,12 @@ impl AppState {
             return;
         }
         if !self.manager.is_busy() {
+            if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
+                let row = self.manager.approval(&key);
+                let scope = row.map_or("this project", |row| row.scope_label.as_str());
+                let change = format!("Approval for {} is off in {scope}.", key.id);
+                self.manager.project_change = Some(change);
+            }
             self.manager.editing = true;
             self.manager.approval_note = None;
             self.send_command(Command::EditApproval(key, action), cx);
