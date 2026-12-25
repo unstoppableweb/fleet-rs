@@ -101,6 +101,8 @@ pub(super) struct Env {
     /// Sessions whose reopen waits for the store or for a live session: a
     /// stop of the session cancels the wait instead of finding it "starting".
     pub(super) queued_opens: Mutex<HashMap<SessionId, CancellationToken>>,
+    /// The reopens and stops of each session that did not end yet.
+    pub(super) reopen_lines: Mutex<HashMap<SessionId, super::admission::ReopenLine>>,
     tab_reads: Mutex<HashMap<SessionId, Weak<AtomicBool>>>,
     /// The delegation broker's hooks, registered once after construction
     /// (the broker needs the manager, so the manager cannot take it).
@@ -637,6 +639,7 @@ impl Env {
             },
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
+            reopen_lines: Mutex::default(),
             tab_reads: Mutex::default(),
             index: Index::with_jobs(jobs.clone()),
             jobs,

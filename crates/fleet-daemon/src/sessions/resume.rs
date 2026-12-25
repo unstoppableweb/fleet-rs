@@ -519,7 +519,9 @@ impl Env {
         let gate_deadline = caller_deadline.map_or(started + ACP_REOPEN_GATE, |deadline| {
             deadline.min(started + ACP_REOPEN_GATE)
         });
+        let place = self.line_up(id, false);
         loop {
+            place.may_open()?;
             if tokio::time::Instant::now() >= gate_deadline
                 || matches!(reach, Reach::Open(request) if request.caller.is_cancelled())
             {
@@ -559,7 +561,11 @@ impl Env {
                     if matches!(reach, Reach::Open(_)) {
                         self.source_uses.check_priority(id)?;
                     }
-                    if let Ok(claim) = self.claim(id) {
+                    // Asked with the claim held: a stop lines up before it
+                    // ends the reopen that holds the claim.
+                    if let Ok(claim) = self.claim(id)
+                        && place.may_open()?
+                    {
                         let mut result = Box::pin(self.reopen_cold(
                             claim,
                             id,

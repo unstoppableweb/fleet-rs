@@ -743,8 +743,8 @@ impl Inner {
                 run.rec.updated_at = Timestamp::now();
                 inner.persist.upsert(run.rec.clone());
                 st.release_slot(child);
-                if retry_turn && let Some((_, _, authority)) = st.take_followup(child) {
-                    inner.report_unsent_followups(authority.as_ref());
+                if retry_turn && let Some((_, _, Some(authority))) = st.take_followup(child) {
+                    inner.report_unsent(&st, child, &authority.followups);
                 }
                 if retry_turn && let Some(ended) = st.ends.get(&child) {
                     let outcome =
@@ -1351,7 +1351,7 @@ impl Inner {
         }
         st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
         if ev.state == SessionState::Stopped && !shutting_down {
-            self.drop_held_followup(&mut st, ev.session);
+            self.drop_waiting_messages(&mut st, ev.session);
         }
         if delivery {
             st.senders.remove(&ev.session);
@@ -2366,9 +2366,13 @@ impl Inner {
             .runs
             .get(&child)
             .is_some_and(|run| Self::can_follow(run, status));
-        let followup = st
-            .take_followup(child)
-            .filter(|_| can_follow && !matches!(durability, SettlementState::Quarantined));
+        let mut followup = st.take_followup(child);
+        if !can_follow || matches!(durability, SettlementState::Quarantined) {
+            // Not at a shutdown: the next start tells the sender.
+            if let Some((_, _, Some(authority))) = followup.take().filter(|_| !self.closing()) {
+                self.report_unsent(st, child, &authority.followups);
+            }
+        }
         let continues = followup.is_some();
         st.waiting.remove(&child);
         st.release_slot(child);
@@ -2503,13 +2507,32 @@ impl Inner {
     /// ancestor, past the stop's walk). Only that tree's state is touched.
     pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &[SessionId]) {
         let in_tree: HashSet<SessionId> = ids.iter().copied().collect();
-        let doomed = self.state.lock().cancel_in(tree, &in_tree);
-        for child in doomed {
+        let doomed = {
+            let mut st = self.state.lock();
+            let doomed = st.cancel_in(tree, &in_tree);
+            for job in &doomed {
+                self.report_unsent(&st, job.owner(), job.followups());
+            }
+            doomed
+        };
+        for job in doomed {
             self.settle_and_follow(
-                child,
+                job.owner(),
                 Outcome::new(DelegationStatus::Stopped, Some("ancestor_stopped".into()))
                     .silent(true),
             );
+        }
+    }
+
+    /// A stop ended a reopen of the stopped `session`. A run whose only work was
+    /// a message in the queue ends with it: the session itself does not end again.
+    pub(super) fn reopen_stopped(self: &Arc<Self>, session: SessionId) {
+        let mut st = self.state.lock();
+        let queued = self.drop_waiting_messages(&mut st, session)
+            && (st.runs.get(&session)).is_some_and(|run| run.rec.phase == DelegationPhase::Queued);
+        if queued {
+            let outcome = Outcome::new(DelegationStatus::Stopped, Some("stopped".into()));
+            self.settle_locked(st, session, outcome);
         }
     }
 

@@ -921,6 +921,77 @@ async fn ended_admission_keeps_pending_handoff(stop: bool) {
     assert_eq!(row.handoff.unwrap().pending, Some(pending));
 }
 
+/// A stop ends the reopen that waits for a live session and the one behind it.
+/// A reopen that comes after the stop goes on.
+#[tokio::test]
+async fn a_stop_ends_every_reopen_before_it_and_no_later_one() {
+    use crate::config::Limits;
+    use crate::sessions::pool::Lane;
+    use fleet_protocol::request::StopScope;
+
+    let rig = Rig::with_config(DaemonConfig {
+        limits: Limits {
+            max_live_sessions: 1,
+            ..Limits::default()
+        }
+        .into(),
+        ..DaemonConfig::default()
+    })
+    .await;
+    let session = rig.live_session().await;
+    let sessions = &rig.kernel.sessions;
+    sessions.park(session).await.unwrap();
+    let permit = rig.env().admission.live.enter(Lane::Interactive);
+    let permit = permit.ok().unwrap();
+    let ctx = RequestCtx::internal();
+    let reopen = || Box::pin(sessions.resume(&ctx, session, StopScope::Session));
+    let send = || Box::pin(sessions.send_turn(&ctx, session, TurnInput::text("before")));
+    // Waits until `count` reopens and stops came.
+    let came = |count: u64| {
+        let env = rig.env();
+        async move {
+            while env.reopen_lines.lock().get(&session).map(|line| line.next) != Some(count) {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let (first, second, later) = timeout(WAIT, async {
+        tokio::join!(send(), reopen(), async {
+            came(2).await;
+            while !rig.env().queued_opens.lock().contains_key(&session) {
+                tokio::task::yield_now().await;
+            }
+            let observed = &sessions.close_pauses().observed;
+            let (reached, go) = observed.arm(session);
+            let stop = async {
+                sessions.stop(session).await.unwrap();
+                assert_eq!(sessions.stats().resumes, 0, "no harness started");
+                drop(permit);
+            };
+            let later = async {
+                reached.await.unwrap();
+                let (cancelled, finish) = observed.arm(session);
+                go.send(()).unwrap();
+                cancelled.await.unwrap();
+                let release = async {
+                    came(4).await;
+                    finish.send(()).unwrap();
+                };
+                tokio::join!(reopen(), release).0
+            };
+            tokio::join!(stop, later).1
+        })
+    })
+    .await
+    .unwrap();
+    for error in [first.unwrap_err(), second.unwrap_err()] {
+        assert!(error.not_sent && error.message.contains("is being stopped"));
+    }
+    later.unwrap();
+    assert_eq!(sessions.stats().resumes, 1);
+    assert_eq!(rig.env().reopen_lines.lock().len(), 0);
+}
+
 #[tokio::test]
 async fn review4_unread_send_at_stop_is_definitely_refused() {
     let rig = Rig::new().await;

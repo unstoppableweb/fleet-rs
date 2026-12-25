@@ -10149,10 +10149,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   that wait (`Env::cancel_queued_open`) instead of finding the session
   "starting". A reopen of a stopped session waits first until the store has the
   end of its old run, then for a live session, so the first wait holds none.
+  Every reopen and stop of a session has a place in its line (`ReopenLine`):
+  a stop ends all reopens before it, and a later reopen waits until the stop is over.
   A session-scoped stop first checks the caller, as for a live session. It takes
-  a message that the run still holds, also from a waiting reopen, so no later
-  end starts a run with it, and writes a notice to the sender's transcript. A
-  pending handoff stays.
+  each message that waits behind the run or in the queue of the tree, also from a
+  waiting reopen, so nothing starts a run with it later, and writes a notice to
+  the sender's transcript. A tree stop does the same. A pending handoff stays.
   The same `scope` applies to interrupt. Completion
   notices travel one level up (each parent hears only from its direct
   children), so fan-in is bounded per node; identity, depth and root come
