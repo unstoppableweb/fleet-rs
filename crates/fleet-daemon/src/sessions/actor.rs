@@ -875,6 +875,7 @@ pub(super) struct FirstTurn {
     pub(super) guard: Option<crate::reach::SendGuard>,
     pub(super) commit_check: Option<crate::reach::CommitCheck>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
+    pub(super) followups: Arc<[uuid::Uuid]>,
     pub(super) launch_cancel: Option<LaunchCancellation>,
     pub(super) choice_authority: Option<AuthorityEpoch>,
     pub(super) usage_stop: Option<super::UsageStopGuard>,
@@ -926,6 +927,7 @@ struct TurnAdditions {
     delivery: Option<super::hooks::PendingTurnClaim>,
     mail: Option<crate::broker::MailClaimHandle>,
     dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
+    followups: Arc<[uuid::Uuid]>,
 }
 
 struct RestartDispatch {
@@ -2562,6 +2564,7 @@ impl Actor {
                                 delivery,
                                 mail,
                                 dispatch_fence,
+                                followups: Arc::default(),
                             },
                             cancel,
                             hold_policy,
@@ -4005,6 +4008,7 @@ impl Actor {
                 delivery: first.delivery,
                 mail: first.mail,
                 dispatch_fence: first.dispatch_fence,
+                followups: first.followups,
             },
             Dispatch::Turn {
                 interactive_person: first.interactive_person,
@@ -4476,6 +4480,7 @@ impl Actor {
             mut delivery,
             mail,
             dispatch_fence,
+            followups,
         }: TurnAdditions,
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
@@ -4762,9 +4767,13 @@ impl Actor {
                 handoff,
                 waiting,
                 superseding,
-                followups: dispatch_fence
-                    .as_ref()
-                    .map_or_else(Arc::default, |fence| Arc::clone(&fence.followups)),
+                followups: if followups.is_empty() {
+                    dispatch_fence
+                        .as_ref()
+                        .map_or_else(Arc::default, |fence| Arc::clone(&fence.followups))
+                } else {
+                    Arc::clone(&followups)
+                },
             };
             let mut origin_lock = None;
             if conditions.send.is_some_and(|binding| binding.hosted) {
@@ -7586,6 +7595,7 @@ impl Actor {
                     )
                 }),
                 dispatch_fence: None,
+                followups: Arc::default(),
             },
         )
         .await?;

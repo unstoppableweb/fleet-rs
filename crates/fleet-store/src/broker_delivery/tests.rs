@@ -8613,3 +8613,163 @@ async fn rejected_settlement_preserves_prior_report_and_allows_quarantine() {
         .unwrap();
     close(store).await;
 }
+
+#[tokio::test]
+async fn materialized_launch_keeps_followups_held_until_first_input_commit() {
+    use fleet_core::SessionSpeed;
+    use fleet_core::model::{HarnessKind, HarnessRef, NativeRef, PermissionMode, SessionState};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let parent = SessionId::new();
+    let child = SessionId::new();
+    let conn = fixture(&path, crate::migrate::STEPS.len(), &[parent]);
+    drop(conn);
+    let (store, issuer) = open_reserved(&path);
+    cutover::activate_store(&store).await.unwrap();
+
+    let followup = Uuid::now_v7();
+    write(
+        &store,
+        Write::HoldFollowup {
+            id: followup,
+            sender: parent,
+            target: child,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut pending = record(parent, child, 1, DelegationStatus::Running);
+    pending.phase = DelegationPhase::Starting;
+    let grant = issuer.grant(&pending);
+    let lineage = store
+        .read_blocking(|conn| launch_lineage(conn, parent, parent))
+        .unwrap()
+        .unwrap();
+    let admission = Box::new(LaunchAdmission {
+        operation: Uuid::now_v7(),
+        record: pending,
+        reservation: grant.proof(),
+        lineage,
+        followups: Arc::from([followup]),
+    });
+    write(&store, Write::IssueLaunch(admission.clone()))
+        .await
+        .unwrap();
+    let now = Timestamp::now();
+    let session = Session {
+        pinned: false,
+        open_questions: 0,
+        focus: false,
+        id: child,
+        parent: Some(parent),
+        root: parent,
+        depth: 1,
+        project_id: None,
+        worktree_id: None,
+        cwd: ".".into(),
+        harness: HarnessRef::new(HarnessKind::Fake),
+        model: None,
+        reasoning_effort: None,
+        speed: SessionSpeed::Normal,
+        permission_mode: PermissionMode::Ask,
+        endpoint: None,
+        title: "synthetic child".into(),
+        state: SessionState::Starting,
+        native: NativeRef::default(),
+        created_at: now,
+        last_active_at: now,
+        tab_order: 0,
+        hidden: false,
+        background: Vec::new(),
+        pending_plan: None,
+        mode_before_plan: None,
+        authorized_mode: None,
+        last_turn: None,
+        interrupted: None,
+        model_hold: None,
+        model_choice: None,
+        handoff: None,
+        labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
+        native_sign_in: None,
+        checkout: None,
+    };
+    write(
+        &store,
+        Write::MaterializeLaunch {
+            admission,
+            session: Box::new(session),
+        },
+    )
+    .await
+    .unwrap();
+
+    let outcome = || {
+        store
+            .read_blocking(|conn| {
+                Ok(conn.query_row(
+                    "SELECT outcome FROM broker_delivery_owner_operations WHERE operation_id = ?1",
+                    [followup],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(outcome(), "held");
+    let held = store
+        .read_blocking(|conn| held_followups(conn, child, followup))
+        .unwrap();
+    assert_eq!(held, [followup]);
+
+    let materialized = store
+        .read_blocking(|conn| owner_snapshot(conn, child))
+        .unwrap()
+        .unwrap();
+    write(
+        &store,
+        Write::ReopenOwner(Box::new(ReopenOwner {
+            operation: Uuid::now_v7(),
+            session: child,
+            expected: materialized,
+            update: ReopenUpdate::InstallFreshLife,
+        })),
+    )
+    .await
+    .unwrap();
+    let owner = store
+        .read_blocking(|conn| owner_snapshot(conn, child))
+        .unwrap()
+        .unwrap()
+        .key;
+    let acceptance = Acceptance {
+        parent: child,
+        target: InputTarget {
+            turn: TurnId::new(),
+            steer: None,
+        },
+        input: TurnInput::text("first task\n\nmerged followup"),
+        reports: Vec::new(),
+    };
+    write(
+        &store,
+        Write::AcceptOwned {
+            operation: Uuid::now_v7(),
+            acceptance,
+            owner,
+            conditions: InputConditions {
+                followups: Arc::from([followup]),
+                ..InputConditions::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome(), "admitted");
+    let held = store
+        .read_blocking(|conn| held_followups(conn, child, followup))
+        .unwrap();
+    assert_eq!(held.len(), 0);
+    close(store).await;
+}
