@@ -12695,6 +12695,266 @@ async fn cutover_tree_stop_tells_of_a_message_in_a_launch_without_a_session() {
     .unwrap();
 }
 
+async fn followup_outcome(rig: &Rig, id: uuid::Uuid) -> String {
+    rig.inner()
+        .deps
+        .store
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT outcome FROM broker_delivery_owner_operations WHERE operation_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn queue_first_task_with_followup(
+    rig: &Rig,
+    root: SessionId,
+    agent: &str,
+    text: &str,
+) -> (SessionId, SessionId, Value) {
+    rig.long_delegate(root).await;
+    let blocker = rig.long_delegate(root).await;
+    let args = json!({"prompt": "first task", "agent": agent});
+    let queued = rig.tool(root, "fleet_delegate", args).await;
+    let child: SessionId = queued["delegate"].as_str().unwrap().parse().unwrap();
+    let message = json!({"delegate": child, "message": text});
+    let sent = rig.tool(root, "fleet_delegate_message", message).await;
+    assert_eq!(sent["delivery"], "merged_into_queued_task");
+    (blocker, child, sent)
+}
+
+/// Parent stop after the child session row is written and before the first input commits.
+#[tokio::test]
+async fn cutover_parent_stop_takes_a_merged_first_task_message_after_session_row() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let (blocker, child, sent) =
+            queue_first_task_with_followup(&rig, root, LONG, "too late").await;
+        let (before_commit, release) = rig.kernel.sessions.before_owned_input_commit().arm(child);
+        rig.finish(root, blocker).await;
+        before_commit.await.unwrap();
+        assert!(
+            rig.kernel
+                .sessions
+                .get_optional(child)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let args = json!({"delegate": child});
+        let stopped = rig.tool(root, "fleet_delegate_stop", args).await;
+        assert_eq!(stopped["unsent_followups"], json!([sent["followup_id"]]));
+        release.send(()).unwrap();
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Stopped);
+        wait_for_unsent(&rig, root, 1).await;
+        let texts = rig.user_texts(child).await.concat();
+        assert!(!texts.contains("too late"));
+        wait_for_unsent(&rig, root, 1).await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+/// Tree stop after the child session row is written and before the first input commits.
+#[tokio::test]
+async fn cutover_tree_stop_takes_a_merged_first_task_message_after_session_row() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let (blocker, child, _sent) =
+            queue_first_task_with_followup(&rig, root, LONG, "too late").await;
+        let (before_commit, release) = rig.kernel.sessions.before_owned_input_commit().arm(child);
+        rig.finish(root, blocker).await;
+        before_commit.await.unwrap();
+        assert!(
+            rig.kernel
+                .sessions
+                .get_optional(child)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let inner = rig.inner();
+        let ctx = RequestCtx::internal();
+        let scope = StopScope::Tree;
+        let stop = RequestBody::StopSession { id: root, scope };
+        let go = async {
+            wait_for("the stop to cancel the launch", || async {
+                let state = inner.state.lock();
+                let launch = &state.trees[&root].spawning[&child];
+                launch.cancel.is_cancelled().then_some(())
+            })
+            .await;
+            release.send(()).unwrap();
+        };
+        tokio::join!(rig.kernel.handle(&ctx, stop), go).0.unwrap();
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Stopped);
+        wait_for_unsent(&rig, root, 1).await;
+        let texts = rig.user_texts(child).await.concat();
+        assert!(!texts.contains("too late"));
+        wait_for_unsent(&rig, root, 1).await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+/// Without a stop, a merged first-task message runs once and emits no unsent notice.
+#[tokio::test]
+async fn cutover_merged_first_task_message_runs_once_without_notice() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let (blocker, child, sent) =
+            queue_first_task_with_followup(&rig, root, "fake:chunks=1", "merged note").await;
+        let id: uuid::Uuid = sent["followup_id"].as_str().unwrap().parse().unwrap();
+        rig.finish(root, blocker).await;
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Completed);
+        let texts = rig.user_texts(child).await;
+        let count = texts.iter().filter(|t| t.contains("merged note")).count();
+        assert_eq!(count, 1);
+        assert_eq!(followup_outcome(&rig, id).await, "admitted");
+        wait_for_unsent(&rig, root, 0).await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+/// A reopen retry of the first turn preserves the merged follow-up IDs until commit.
+#[tokio::test]
+async fn cutover_reopen_of_first_turn_keeps_merged_followup_ids() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let (blocker, child, sent) =
+            queue_first_task_with_followup(&rig, root, "fake:chunks=1", "reopened note").await;
+        let id: uuid::Uuid = sent["followup_id"].as_str().unwrap().parse().unwrap();
+        rig.kernel.sessions.reopen_first_turn().arm(child);
+        let (retrying, release_retry) = rig.kernel.sessions.reopen_gate().arm(child);
+        rig.finish(root, blocker).await;
+        retrying.await.unwrap();
+        assert_eq!(followup_outcome(&rig, id).await, "held");
+        release_retry.send(()).unwrap();
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Completed);
+        assert_eq!(followup_outcome(&rig, id).await, "admitted");
+        let texts = rig.user_texts(child).await;
+        let count = texts.iter().filter(|t| t.contains("reopened note")).count();
+        assert_eq!(count, 1);
+        wait_for_unsent(&rig, root, 0).await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+/// A message waiting behind a running delegate is reported on a tree stop.
+#[tokio::test]
+async fn cutover_tree_stop_takes_a_message_behind_the_run() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(quiet()).await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let child = rig.long_delegate(root).await;
+        let message = json!({"delegate": child, "message": "too late"});
+        let sent = rig.tool(root, "fleet_delegate_message", message).await;
+        assert_eq!(sent["delivery"], "queued_behind_current_run");
+        let ctx = RequestCtx::internal();
+        let request = RequestBody::StopSession {
+            id: root,
+            scope: StopScope::Tree,
+        };
+        rig.kernel.handle(&ctx, request).await.unwrap();
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Stopped);
+        assert_eq!((end.generation, end.results.len()), (1, 1));
+        wait_for_unsent(&rig, root, 1).await;
+        let texts = rig.user_texts(child).await.concat();
+        assert!(!texts.contains("too late"));
+        wait_for_unsent(&rig, root, 1).await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+/// A message whose reopen waits for a live session is reported on a tree stop.
+#[tokio::test]
+async fn cutover_tree_stop_takes_a_message_that_waits_for_a_live_session() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_live_sessions: 3,
+            idle_park_after: Duration::from_hours(1),
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let child = rig.idle_waiting_delegate(root).await;
+        let sessions = &rig.kernel.sessions;
+        sessions.park(child).await.unwrap();
+        wait_for("the parked delegate to give its place back", || async {
+            (sessions.counters().live == 2).then_some(())
+        })
+        .await;
+        let blocker = rig.root_with(LONG).await;
+        rig.send(blocker, "keep busy").await;
+        let message = json!({"delegate": child, "message": "too late"});
+        rig.tool(root, "fleet_delegate_message", message).await;
+        wait_for("the reopen to wait for a live session", || async {
+            let ticket = rig.inner().state.lock().runs[&child].live_ticket;
+            ticket.map(|_| ())
+        })
+        .await;
+        let ctx = RequestCtx::internal();
+        let request = RequestBody::StopSession {
+            id: child,
+            scope: StopScope::Tree,
+        };
+        rig.kernel.handle(&ctx, request).await.unwrap();
+        wait_for_unsent(&rig, root, 1).await;
+        sessions.stop(blocker).await.unwrap();
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Stopped);
+        let texts = rig.user_texts(child).await.concat();
+        assert!(!texts.contains("too late"));
+        wait_for_unsent(&rig, root, 1).await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
 async fn stop_with_a_queued_message(stop: QueuedStop) {
     tokio::time::timeout(WAIT, async {
         let rig = Rig::with(Limits {
