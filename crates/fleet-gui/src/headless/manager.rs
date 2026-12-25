@@ -580,10 +580,18 @@ fn approval_shots(
     page.rows.insert(0, new);
     page.unseen = 1;
     capture(app, "new", &page)?;
-    let expected = "Approval for notes is off in project demo. Session copies stay approved: 1 on, 1 off. You can disable them below.";
+    let expected = "Approval for notes in project demo was removed at ";
     for (index, action) in [(0, ApprovalAction::Seen), (1, ApprovalAction::Disable)] {
         let key = page.rows[index].key.clone();
         let cursor = Some((None, key.scope, "opaque".into()));
+        app.with_state(|s, cx| s.read_approvals(cursor.clone(), cx));
+        let read = app.with_state(|s, _| s.manager.approval_read);
+        let closed = "The list is no longer open, load it again.";
+        app.push(&mut vec![Update::Approvals(read, Err(closed.into()))]);
+        app.settle();
+        let first = Command::ListApprovals(0, None);
+        let restarted = app.with_state(|s, _| s.commands.last() == Some(&first));
+        expect(restarted, "an expired cursor must load page one")?;
         app.with_state(|s, cx| s.read_approvals(cursor, cx));
         let old = app.with_state(|s, _| s.manager.approval_read);
         app.push(&mut vec![Update::Approvals(old, Ok(page.clone()))]);
@@ -600,12 +608,42 @@ fn approval_shots(
             app.push(&mut vec![Update::Event(changed)]);
             app.settle();
             let refresh = app.with_state(|state, _| state.manager.approval_read);
-            app.push(&mut vec![Update::Approvals(refresh, Ok(page.clone()))]);
+            let next = || Update::Event(EventBody::CatalogChanged(Catalog::Plugins));
+            let failed = Update::Approvals(refresh, Err("busy".into()));
+            app.push(&mut vec![failed, next()]);
             app.settle();
+            let kept = app.with_state(|s, _| s.manager.approval(&key).is_some());
+            expect(kept && app.has_overlay(), "failed refresh lost approvals")?;
+            let failed = app.with_state(|s, _| s.manager.refresh_note.is_some());
+            expect(failed, "explain the failed refresh")?;
+            let mut first = page.clone();
+            first.rows.remove(index);
+            first.next = Some((None, key.scope, "older".into()));
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(first)), next()]);
+            app.settle();
+            let staged = app.with_state(|s, _| s.manager.confirmation(&key));
+            expect(app.has_overlay() && staged.is_some(), "keep dialog open")?;
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(page.clone())), next()]);
+            app.settle();
+            expect(app.has_overlay(), "the same approval must keep its dialog")?;
+            let mut changed = page.clone();
+            changed.rows[index].session_copies = Some("2 on, 0 off".into());
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(changed)), next()]);
+            app.settle();
+            let reason = app.with_state(|s, _| s.manager.approval_note.clone());
+            expect(reason.is_some(), "explain the changed approval")?;
             expect(
                 !app.has_overlay() && app.with_state(|state, _| state.manager.after.is_none()),
                 "page one must close Disable and replace the older page",
             )?;
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+            app.settle();
+            let kept = app.with_state(|s, _| s.manager.approval_note == reason);
+            expect(kept, "keep the reason after a refresh")?;
             app.with_state(|state, cx| state.request_approval(key.clone(), action, cx));
             app.with_state(|s, cx| s.read_approvals(None, cx));
             expect(!app.has_overlay(), "refresh left Disable open")?;
@@ -638,7 +676,7 @@ fn approval_shots(
                 s.commands.last() == Some(&Command::ListApprovals(0, None))
                     && s.manager.approvals.is_none()
                     && s.manager.disable.is_none()
-                    && s.manager.approval_note.as_ref() == Some(&Ok(note.into()))
+                    && matches!(&s.manager.approval_note, Some(Ok(text)) if text.starts_with(note))
             }),
             "an edit must read page one again and keep the result",
         )?;
@@ -652,7 +690,8 @@ fn approval_shots(
         expect(visible, "the current rows must stay visible")?;
     }
     let note = app.with_state(|s, _| s.manager.approval_note.clone());
-    expect(note == Some(Ok(expected.into())), "project approval notice")?;
+    let kept = matches!(note, Some(Ok(text)) if text.contains("1 on, 1 off"));
+    expect(kept, "project approval notice")?;
     capture(app, "disabled", &page)?;
     page.session_totals = None;
     page.rows.retain(|row| row.enabled);
