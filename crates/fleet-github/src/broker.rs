@@ -52,6 +52,7 @@ const MAX_QUEUED_REQUESTS: usize = 4096;
 type HttpsConnector = hyper_rustls::HttpsConnector<HttpConnector>;
 type RequestBody = Full<Bytes>;
 type UpstreamClient = Client<HttpsConnector, RequestBody>;
+type PinnedRead<'a> = (&'a ReadToken, &'a (dyn Fn() -> bool + Sync));
 
 /// Cheap cloneable handle to the shared GitHub broker.
 #[derive(Clone)]
@@ -302,7 +303,7 @@ impl Github {
 
     pub(crate) async fn read_page(
         &self,
-        read: &ReadToken,
+        (read, current): PinnedRead<'_>,
         body: Value,
     ) -> Result<Response, GithubError> {
         let response = self
@@ -312,7 +313,7 @@ impl Github {
                 None,
                 Lane::Background,
                 Resource::Graphql,
-                Some(read),
+                Some((read, current)),
             )
             .await;
         if self.generation() != read.generation {
@@ -343,7 +344,7 @@ impl Github {
         cache_key: Option<String>,
         lane: Lane,
         resource: Resource,
-        pinned: Option<&ReadToken>,
+        pinned: Option<PinnedRead<'_>>,
     ) -> Result<Response, GithubError> {
         if lane == Lane::Background {
             self.inner.admission.check_background(resource)?;
@@ -376,9 +377,10 @@ impl Github {
 
         loop {
             let current;
-            let read = if let Some(read) = pinned {
+            let read = if let Some((read, check)) = pinned {
                 if self.resolve_auth().await != AuthState::Ready
                     || self.generation() != read.generation
+                    || !check()
                 {
                     return Err(GithubError::NotAuthenticated);
                 }
@@ -412,6 +414,9 @@ impl Github {
                     .as_deref()
                     .and_then(|key| self.inner.etags.lock().get(key, Instant::now()))
             };
+            if pinned.is_some_and(|(_, check)| !check()) {
+                return Err(GithubError::NotAuthenticated);
+            }
             let attempt = self
                 .send_once(
                     &method,
@@ -1728,6 +1733,48 @@ fn future(until: Option<Timestamp>, now: Timestamp) -> Option<Timestamp> {
 mod tests {
     use super::*;
     use crate::auth::StaticToken;
+
+    #[tokio::test]
+    async fn view_rechecks_after_waiting_for_a_lane() -> Result<(), GithubError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let github = Github::new(
+            Config {
+                graphql_url: String::new(),
+                ..Config::default()
+            },
+            Arc::new(StaticToken(Some(Token::new("fixture")))),
+        );
+        let admission = &github.inner.admission;
+        let held = admission
+            .acquire(Lane::Background, Resource::Graphql)
+            .await?;
+        let repo = crate::RepoId::new("acme", "widgets");
+        let fields = ["title".into()];
+        let active = AtomicBool::new(true);
+        let check = || active.load(Ordering::Relaxed);
+        let mut read = std::pin::pin!(github.pr_view(&repo, 42, &fields, &check));
+        tokio::select! {
+            biased;
+            result = &mut read => panic!("read did not queue: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            admission.state.lock().queues[lane_index(Lane::Background)].len(),
+            1
+        );
+        active.store(false, Ordering::Relaxed);
+        tokio::select! {
+            biased;
+            result = github.pr_view(&repo, 42, &fields, &check) => {
+                assert_eq!(result, Err(GithubError::NotAuthenticated));
+            }
+            () = std::future::ready(()) => panic!("stale read entered the queue"),
+        }
+        drop(held);
+        assert_eq!(read.await, Err(GithubError::NotAuthenticated));
+        Ok(())
+    }
 
     #[test]
     fn hourly_spend_tracks_not_modified_responses_and_graphql_cost() {

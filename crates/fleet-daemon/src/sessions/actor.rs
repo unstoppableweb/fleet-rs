@@ -3309,12 +3309,21 @@ impl Actor {
         mode: PermissionMode,
         edit: Option<fleet_harness::ModeEditId>,
     ) -> Result<(), HarnessError> {
+        if mode != PermissionMode::FullAccess
+            && self.live.row.lock().harness.kind == HarnessKind::Codex
+        {
+            for process in self.live.harness_identities().identities {
+                self.env.deps.credentials.lower_floor(process, mode);
+            }
+        }
         let handle = Arc::clone(&self.live.handle);
         self.drive(
             async move { handle.set_permission_mode_for(mode, edit).await },
             CALL_TIMEOUT,
         )
         .await?;
+        #[cfg(test)]
+        super::AFTER_MODE_SWITCH.pause(self.id).await;
         self.live.set_applied_mode(mode);
         Ok(())
     }

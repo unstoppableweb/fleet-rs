@@ -661,6 +661,14 @@ async fn open_session_inner(
     admitted.replace_mcp_routes(plugins.route_guards);
     admitted.attach(Arc::clone(&plugins.state.lease));
     let plugin_state = plugins.state;
+    let external_origin = session.harness.kind == HarnessKind::Codex
+        && env
+            .deps
+            .canopy
+            .remote_control()
+            .is_external_root(session.root)
+            .await
+            .unwrap_or(true);
     // A credential for this open only: revoked with the admission (open
     // failure, park, stop, failure, shutdown), like the tool-route bearer.
     let (credential, credential_guard) = env.deps.credentials.issue(session.id);
@@ -685,7 +693,7 @@ async fn open_session_inner(
         let Some(process_bindings) = process_bindings_weak.upgrade() else {
             return;
         };
-        process_bindings.bind(pid);
+        process_bindings.bind_for_open(pid, external_origin);
     });
     let check_open = agent_build.open_check();
     let (select, native_subagents) = match session.select.as_deref() {
@@ -706,6 +714,7 @@ async fn open_session_inner(
         harness: session.harness.clone(),
         model: session.model.clone().or(explicit.model),
         permission_mode: session.permission_mode,
+        external_origin,
         resume: resume.clone(),
         // Only a harness whose system prompt takes an append (Claude, an ACP
         // agent that advertises one). Codex's thread field overrides
@@ -1017,7 +1026,7 @@ async fn open_session_inner(
             // Which process serves the session, so a socket peer under it is
             // known to be this session's (or this pool's) agent.
             if let Some(pid) = handle.os_pid() {
-                process_bindings.bind(pid);
+                process_bindings.bind_for_open(pid, external_origin);
             }
             handle
         }

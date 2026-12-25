@@ -133,9 +133,11 @@ impl Service {
         repo: &RepoId,
         number: i32,
         fields: &[String],
+        current: &(dyn Fn() -> bool + Sync),
     ) -> ServiceResult<fleet_protocol::response::GithubRead> {
         use fleet_protocol::response::GithubRead;
-        match self.inner.github.pr_view(repo, number, fields).await {
+        let github = &self.inner.github;
+        match github.pr_view(repo, number, fields, current).await {
             Ok((login, fields)) => Ok(GithubRead::View { login, fields }),
             Err(GithubError::RateLimited { retry_at, .. }) => Ok(GithubRead::Quota { retry_at }),
             Err(GithubError::HeadChanged) => Ok(GithubRead::HeadChanged),

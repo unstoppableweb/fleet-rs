@@ -1,16 +1,17 @@
-//! Opt-in live test: a real Claude parent delegates to a real Codex child.
+//! Opt-in live tests: cross-provider delegation and Codex thread identity.
 //!
-//! Costs a few cents of tokens, so it is `#[ignore]`d and also gated on
-//! `FLEET_LIVE_TESTS=1`:
+//! Each test uses model tokens. Run only the approved test:
 //!
 //! ```text
-//! FLEET_LIVE_TESTS=1 cargo test -p fleet-daemon --features live --test live_delegation -- --ignored --nocapture
+//! FLEET_LIVE_TESTS=1 cargo test -p fleet-daemon --features live --test live_delegation -- --ignored --exact a_claude_parent_delegates_to_a_codex_child_and_hears_back --nocapture
+//! FLEET_LIVE_TESTS=1 FLEET_LIVE_CODEX_MODEL=gpt-6-luna cargo test -p fleet-daemon --features live --test live_delegation -- --ignored --exact codex_two_thread_identity --test-threads=1
 //! ```
 //!
 //! Nothing here can edit files: Claude runs with its built-in tools disabled
 //! (`--tools ""`, so the only tools it has are the fleet ones), Codex with an
 //! approval policy of `never` and a read-only sandbox, both in a scratch
-//! directory. `FLEET_LIVE_CODEX_MODEL` overrides the Codex model (default:
+//! directory. Only the identity test enables network access for the local
+//! daemon socket. `FLEET_LIVE_CODEX_MODEL` overrides the Codex model (default:
 //! the cheapest one on the author's account; empty = codex's own default).
 
 #![expect(clippy::print_stderr, reason = "live test: report what happened")]
@@ -267,6 +268,163 @@ async fn a_claude_parent_delegates_to_a_codex_child_and_hears_back() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     kernel.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs authenticated Codex, fleet, jq and FLEET_LIVE_TESTS=1"]
+async fn codex_two_thread_identity() {
+    use fleet_core::event::ToolStatus;
+    use fleet_daemon::server::{Server, ServerOptions};
+    use fleet_protocol::StopScope;
+
+    if !live() {
+        return;
+    }
+    let supervisor = Supervisor::new();
+    let read_only = ModePolicy {
+        approval: fleet_harness_codex::protocol::ApprovalPolicy::Never,
+        sandbox: fleet_harness_codex::protocol::SandboxMode::ReadOnly,
+        network_access: true,
+    };
+    let driver = Arc::new(CodexDriver::with_supervisor(
+        CodexConfig {
+            mode_policies: ModePolicies {
+                ask: read_only,
+                accept_edits: read_only,
+                plan: read_only,
+                full_access: read_only,
+            },
+            ..CodexConfig::default()
+        },
+        supervisor.clone(),
+    ));
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().canonicalize().unwrap().join("fleet");
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(home.clone()),
+        DaemonConfig {
+            limits: Limits {
+                idle_park_after: Duration::from_hours(1),
+                ..Limits::default()
+            }
+            .into(),
+            ..DaemonConfig::default()
+        },
+        DriverRegistry::new().with(driver.clone()),
+        supervisor,
+    )
+    .await
+    .unwrap();
+    let server = Server::bind(Arc::clone(&kernel), ServerOptions::default())
+        .await
+        .unwrap();
+    let stop = server.stop_token().drop_guard();
+    let task = tokio::spawn(server.run());
+    let sessions = &kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let open = async |name: &str| {
+        let cwd = root.path().join(name);
+        std::fs::create_dir(&cwd).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "harness":{"kind":"codex"}, "cwd":cwd.canonicalize().unwrap(),
+            "model":codex_model(), "permission_mode":"plan", "no_endpoint":true
+        }))
+        .unwrap();
+        sessions.create(&ctx, request).await.unwrap().id
+    };
+    let first = open("first").await;
+    let second = open("second").await;
+    let command = format!(
+        "FLEET_NO_START=1 fleet --home '{}' --json status | jq -er '.caller.session'",
+        home.to_str().unwrap().replace('\'', "'\\''")
+    );
+    let prompt = format!(
+        "Run this exact command once in the shell: {command}\nDo nothing else. Reply only with OK."
+    );
+    let check_pair = async |peer| {
+        let process = sessions.harness_identities(peer);
+        assert!(!process.unresolved);
+        assert_eq!(process.identities.len(), 1);
+        assert_ne!(peer, second);
+        let check_process = || {
+            assert_eq!(driver.pool().stats().leased, 2);
+            for id in [peer, second] {
+                let current = sessions.harness_identities(id);
+                assert!(!current.unresolved);
+                assert_eq!(current.identities, process.identities);
+            }
+        };
+        for id in [peer, second] {
+            check_process();
+            let turn = sessions
+                .send_turn(&ctx, id, TurnInput::text(prompt.clone()))
+                .await
+                .unwrap();
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if sessions.get(id).await.unwrap().state == SessionState::Idle {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            check_process();
+            let page = sessions
+                .transcript(
+                    id,
+                    PageRequest {
+                        limit: 200,
+                        after: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let mut calls = page.items.iter().filter_map(|item| match &item.body {
+                ItemBody::ToolCall(call) if item.turn == Some(turn) => Some(call),
+                _ => None,
+            });
+            let call = calls.next().expect("expected a fresh shell call");
+            assert!(calls.next().is_none());
+            assert_eq!(call.kind, ToolKind::Execute);
+            assert_eq!(call.status, ToolStatus::Completed);
+            assert!(call.title.contains("fleet --home") && call.title.contains(".caller.session"));
+            let observed = call
+                .output
+                .as_deref()
+                .and_then(|text| text.trim().parse::<fleet_core::SessionId>().ok());
+            assert_eq!(observed, Some(id));
+        }
+    };
+    check_pair(first).await;
+    let second_thread = sessions.get(second).await.unwrap().native.id.unwrap();
+    let park_pair = async || {
+        sessions.park(second).await.unwrap();
+        sessions.park(first).await.unwrap();
+    };
+    let rejoin = async |peer| {
+        sessions
+            .resume(&ctx, second, StopScope::Session)
+            .await
+            .unwrap();
+        let resumed = sessions.get(second).await.unwrap();
+        assert!(resumed.native.id.is_some_and(|id| id == second_thread));
+        check_pair(peer).await;
+    };
+    park_pair().await;
+    sessions
+        .resume(&ctx, first, StopScope::Session)
+        .await
+        .unwrap();
+    rejoin(first).await;
+    park_pair().await;
+    let fork = sessions.fork(&ctx, first).await.unwrap();
+    assert_ne!(fork.id, first);
+    rejoin(fork.id).await;
+    drop(stop);
+    task.await.unwrap().unwrap();
 }
 
 use ::tempfile as test_tempdir;

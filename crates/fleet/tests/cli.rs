@@ -60,9 +60,8 @@ fn run_gh_pr_view_usage_and_offline() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(help.contains(
-        "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
-    ));
+    assert!(help.contains("use `gh` instead"));
+    assert!(help.contains("ACP sessions are refused"));
     assert!(help.contains("Windows sessions are refused"));
     assert!(help.contains("any repository the daemon GitHub account can read"));
     for extra in [&["--json", "title"][..], &["--no-start", "--json", "title"]] {
@@ -155,9 +154,10 @@ async fn run_gh_pr_view_output() {
             assert_eq!(output.stdout, b"");
             assert_ne!(output.stderr, b"");
             if code == 70 {
-                assert!(String::from_utf8_lossy(&output.stderr).contains(
-                    "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
-                ));
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                    "Fleet cannot verify access for this read, so use `gh` instead."
+                );
             } else if code == 75 {
                 assert!(String::from_utf8_lossy(&output.stderr).contains("22:13:20 UTC"));
             }

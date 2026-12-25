@@ -92,6 +92,10 @@ impl ProcessBindings {
     /// Records a harness process at the instant the callback identifies it.
     /// The start time distinguishes a recycled PID from the old process.
     pub(super) fn bind(&self, pid: u32) {
+        self.bind_for_open(pid, false);
+    }
+
+    pub(super) fn bind_for_open(&self, pid: u32, external_origin: bool) {
         let Some(start_time) = fleet_proc::process_start_time(pid) else {
             self.state.lock().unresolved = true;
             return;
@@ -104,7 +108,7 @@ impl ProcessBindings {
         let floor = state.current_floor;
         let guard = self
             .credentials
-            .register_process(identity, self.session, floor);
+            .register_open(identity, self.session, floor, external_origin);
         state.identities.insert(identity, guard);
     }
 
@@ -443,14 +447,14 @@ impl Live {
         Ok(super::settings::Autonomy::of(row, applied, turn))
     }
 
-    /// Check for one dedicated process without waiting for a binding update.
-    pub(super) fn try_dedicated_root(
+    pub(super) fn try_matching_root(
         &self,
         root: crate::ctx::ProcessIdentity,
+        pooled: bool,
     ) -> Result<bool, ToolBusy> {
         let state = self.process_bindings.state.try_lock().ok_or(ToolBusy)?;
         Ok(state.active
-            && !state.pooled
+            && state.pooled == pooled
             && !state.unresolved
             && state.identities.len() == 1
             && state.identities.contains_key(&root))

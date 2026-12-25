@@ -569,7 +569,7 @@ impl LocalReadGuard {
     fn github_refused() -> ServiceError {
         ServiceError::new(
             fleet_protocol::ErrorCode::Unauthorized,
-            "GitHub reads require a local person or verified full-access session",
+            fleet_core::pull_request::PR_VIEW_REFUSED,
         )
     }
 
@@ -688,7 +688,7 @@ impl LocalReadGuard {
         let current = tokio::select! {
             biased;
             error = self.stopped() => return Err(error),
-            current = Kernel::full_access_authority(reach, caller) => current,
+            current = Kernel::full_access_authority(reach, caller, self.github) => current,
         };
         self.check_time()?;
         self.epochs.as_mut().ok_or_else(Self::refused)?.0 = current?;
@@ -837,12 +837,14 @@ impl Kernel {
     async fn full_access_authority(
         reach: &crate::reach::Reach,
         caller: &Caller,
+        allow_pool: bool,
     ) -> ServiceResult<u64> {
         let id = *caller.session().ok_or_else(LocalReadGuard::refused)?;
         reach
             .settled_check(|| async {
                 let authority = reach.authority(caller).await;
-                if authority.tree != [id]
+                if !authority.tree.contains(&id)
+                    || (!allow_pool && authority.tree.len() != 1)
                     || authority.floor != Some(fleet_core::model::PermissionMode::FullAccess)
                 {
                     return Err(LocalReadGuard::refused());
@@ -862,7 +864,7 @@ impl Kernel {
         let id = *caller.session().ok_or_else(LocalReadGuard::refused)?;
         let generation = ctx.tool_credential_generation;
         let read = async {
-            let epoch = Self::full_access_authority(&self.reach, caller).await?;
+            let epoch = Self::full_access_authority(&self.reach, caller, false).await?;
             let lock = self.deps.plugins.selection_lock();
             let mut retry = ToolRetry::default();
             let (selection, opened) = loop {
@@ -934,15 +936,18 @@ impl Kernel {
             if cfg!(windows) {
                 return Err(ServiceError::new(
                     fleet_protocol::ErrorCode::Unauthorized,
-                    "Windows sessions are refused",
+                    "Windows sessions are refused, so use `gh` instead.",
                 ));
             }
             let epoch = tokio::select! {
                 biased;
                 error = guard.stopped() => return Err(error),
-                epoch = Self::full_access_authority(&self.reach, &ctx.caller) => epoch.map_err(|_| LocalReadGuard::github_refused())?,
+                epoch = Self::full_access_authority(&self.reach, &ctx.caller, true) => epoch.map_err(|_| LocalReadGuard::github_refused())?,
             };
-            let id = *ctx.caller.session().ok_or_else(LocalReadGuard::refused)?;
+            let id = *ctx
+                .caller
+                .session()
+                .ok_or_else(LocalReadGuard::github_refused)?;
             let session = tokio::select! {
                 error = guard.stopped() => return Err(error),
                 row = self.sessions.get(id) => row.map_err(|_| LocalReadGuard::github_refused())?,
@@ -961,10 +966,17 @@ impl Kernel {
             guard.epochs = Some((epoch, 0));
         }
         self.recheck_local_read(ctx, guard).await?;
+        let current = || match &ctx.caller {
+            Caller::Session(session) => session.harness.is_some_and(|root| {
+                self.deps.credentials.recorded_floor(root)
+                    == Some(fleet_core::model::PermissionMode::FullAccess)
+            }),
+            caller => matches!(caller, Caller::Person),
+        };
         let result = tokio::select! {
             biased;
             error = guard.stopped() => return Err(error),
-            result = self.deps.github.pr_view(&repo, number, fields) => result?,
+            result = self.deps.github.pr_view(&repo, number, fields, &current) => result?,
         };
         Ok(ResponseBody::GithubRead(result))
     }

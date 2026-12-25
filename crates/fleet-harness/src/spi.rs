@@ -149,6 +149,7 @@ pub struct SessionSpec {
     pub model: Option<CompactString>,
     /// Autonomy level.
     pub permission_mode: PermissionMode,
+    pub external_origin: bool,
     /// Resume an existing conversation instead of starting a new one.
     pub resume: Option<NativeRef>,
     /// Extra system prompt appended to the harness default.
@@ -311,6 +312,7 @@ impl SessionSpec {
             harness: HarnessRef::new(kind),
             model: None,
             permission_mode: PermissionMode::default(),
+            external_origin: false,
             resume: None,
             system_prompt_append: None,
             endpoint: None,

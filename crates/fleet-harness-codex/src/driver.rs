@@ -1374,7 +1374,8 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
 
     let mode = spec.permission_mode;
     let scope = (&spec.env_inherit).into();
-    let profile = cfg.app_server_profile(mode, overrides, env, scope);
+    let mut profile = cfg.app_server_profile(mode, overrides, env, scope);
+    profile.external_origin = spec.external_origin;
     #[cfg(unix)]
     let configured = profile.clone();
     #[cfg(unix)]
