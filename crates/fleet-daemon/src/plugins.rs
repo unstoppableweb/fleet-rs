@@ -3220,6 +3220,159 @@ mod tests {
             }
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn session_copies_at_first_readiness() {
+            use crate::ctx::RequestCtx;
+            use fleet_protocol::request::CreateSession;
+            use serde_json::{from_value, json};
+
+            let (tmp, dir, _store) = fixture();
+            let open = || {
+                let driver = Arc::new(fleet_harness::fake::FakeDriver::default());
+                crate::test_support::open(
+                    Paths::new(tmp.path().join("home")),
+                    crate::DaemonConfig::default(),
+                    crate::DriverRegistry::new().with(driver),
+                    fleet_proc::Supervisor::new(),
+                )
+            };
+            let kernel = open().await.unwrap();
+            let service = &kernel.deps.plugins;
+            let sessions = &kernel.sessions;
+            let ctx = RequestCtx::internal();
+            manifest(&dir, "api='0.1'\ngrants=['tools']");
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            let digest = service.add(source(&dir)).await.unwrap().0.root;
+            let path = tmp.path().join("checkout");
+            std::fs::create_dir(&path).unwrap();
+            let git = |args: &[&str]| {
+                let mut cmd = std::process::Command::new("git");
+                cmd.current_dir(&path).env("GIT_CONFIG_GLOBAL", "/dev/null");
+                cmd.args(["-c", "user.name=test", "-c", "user.email=test"]);
+                assert!(cmd.args(args).output().unwrap().status.success());
+            };
+            git(&["init", "-qb", "main"]);
+            git(&["commit", "--allow-empty", "-qm", "initial"]);
+            let source = fleet_core::model::ProjectSource::Local { path };
+            let add = kernel.projects.add(&ctx, None, source, None);
+            let project = add.await.unwrap().id;
+            let create = kernel.worktrees.create(&ctx, project, None, None, None);
+            let id = create.await.unwrap().worktree.id;
+            let req: CreateSession = from_value(json!({
+                "harness":{"kind":"fake"}, "worktree":id
+            }))
+            .unwrap();
+            let patch = from_value(json!({"enable":["checklist"], "extensions":[{
+                "op":"enable", "id":"checklist", "mode":"declared", "digest":digest,"grants":["tools"]
+            }]})).unwrap();
+            let grant = SelectionChange::Patch(patch);
+            let approve = || service.change_project_selection(project, grant.clone());
+            approve().await.unwrap();
+            let parent = sessions.create(&ctx, req.clone()).await.unwrap().id;
+            let (settled, release) = sessions.turn_idle_pause().arm(parent);
+            let input = fleet_core::event::TurnInput::text("start");
+            sessions.send_turn(&ctx, parent, input).await.unwrap();
+            let wait = Duration::from_secs(20);
+            tokio::time::timeout(wait, settled).await.unwrap().unwrap();
+            release.send(()).unwrap();
+            let mut known = vec![parent];
+            let mut results = Vec::new();
+            let mut interrupted = None;
+            let openings = [
+                ("create", false),
+                ("create", true),
+                ("child", false),
+                ("child", true),
+                ("fork", true),
+            ];
+            for (kind, late) in openings {
+                for project_scope in [true, false] {
+                    let default = approve().await.unwrap();
+                    let gate = sessions.starting_gate();
+                    let (starting, resume) = gate.arm_any();
+                    let create = async {
+                        match kind {
+                            "fork" => sessions.fork(&ctx, parent).await,
+                            "child" => sessions.create_child(&ctx, parent, req.clone()).await,
+                            _ => sessions.create(&ctx, req.clone()).await,
+                        }
+                        .unwrap()
+                    };
+                    let withdraw = async {
+                        starting.await.unwrap();
+                        let resume = if late {
+                            let (ready, publish) = gate.arm_any();
+                            resume.send(()).unwrap();
+                            ready.await.unwrap();
+                            publish
+                        } else {
+                            resume
+                        };
+                        let rows = service.approvals(&ctx, None).await.unwrap().rows;
+                        let id = rows
+                            .iter()
+                            .find_map(|row| match row.key.scope {
+                                ApprovalScope::Session(id) if !known.contains(&id) => Some(id),
+                                _ => None,
+                            })
+                            .unwrap();
+                        let saved = service.session_selection(id).await.unwrap().unwrap();
+                        let early = service.selection_for_open(id).await.unwrap().unwrap();
+                        let (scope, generation) = if project_scope {
+                            (ApprovalScope::Project(project), default.generation)
+                        } else {
+                            (ApprovalScope::Session(id), saved.generation)
+                        };
+                        let key = ApprovalKey {
+                            scope,
+                            generation,
+                            id: "checklist".into(),
+                        };
+                        let edit = service.edit_approval(key, ApprovalAction::Disable);
+                        edit.await.unwrap();
+                        resume.send(()).unwrap();
+                        (id, saved, early.selection.extensions.is_empty())
+                    };
+                    let both = async { tokio::join!(Box::pin(create), Box::pin(withdraw)) };
+                    let (row, (id, saved, inactive)) =
+                        tokio::time::timeout(wait, both).await.unwrap();
+                    assert_eq!(row.id, id);
+                    known.push(id);
+                    let current = service.session_selection(id).await.unwrap().unwrap();
+                    let removed = current.selection.extensions.is_empty()
+                        && current.generation > saved.generation;
+                    interrupted = Some((id, saved));
+                    approve().await.unwrap();
+                    sessions.park(id).await.unwrap();
+                    let resume = sessions.resume(&ctx, id, fleet_protocol::StopScope::Session);
+                    resume.await.unwrap();
+                    let resumed = service.selection_for_open(id).await.unwrap().unwrap();
+                    let clear = resumed.selection.extensions.is_empty();
+                    results.push((kind, late, project_scope, inactive, removed, clear));
+                }
+            }
+            let (id, record) = interrupted.unwrap();
+            let scope = SelectionScope::Session(id);
+            let restore = WriteCmd::PutPluginSelection { scope, record };
+            service.db.write(restore).await.unwrap();
+            kernel.shutdown().await;
+            let restarted = open().await.unwrap();
+            let service = &restarted.deps.plugins;
+            for id in known {
+                let saved = service.session_selection(id).await.unwrap().unwrap();
+                assert_eq!(
+                    saved.selection.extensions.is_empty(),
+                    id != parent,
+                    "{results:?}"
+                );
+            }
+            assert!(
+                results.iter().all(|row| row.3 && row.4 && row.5),
+                "{results:?}"
+            );
+            restarted.shutdown().await;
+        }
+
         #[tokio::test]
         async fn consent_binding() {
             use serde_json::{json, to_value};
