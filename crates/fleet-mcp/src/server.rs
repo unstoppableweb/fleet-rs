@@ -846,7 +846,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_usage",
-        description = "Read durable session token totals and a bounded page of turn reports. Counters include input, output, cache reads, cache writes and reasoning. Each report includes model and effort. Unknown values are null. Category flags describe cache and reasoning overlap. Generic ACP flags are null. Totals exclude history inherited at fork. Use cursor for the next page. A total counter is null if any recorded turn lacks it.",
+        description = "Read durable session token totals and a bounded page of turn reports. Counters include input, output, cache reads, cache writes and reasoning. Each report includes model and effort, and `outcome` if the turn has a known end. Unknown values are null. Category flags describe cache and reasoning overlap. Generic ACP flags are null. Totals exclude history inherited at fork. Use cursor for the next page. A total counter is null if any recorded turn lacks it.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

@@ -471,6 +471,8 @@ reports. Omit `session` to read your own session. Supply a session id to read
 another session in your project or delegation tree. Use `cursor` and `limit`
 for turn pages. The response uses `turns.next` for the next cursor.
 Do not treat `null` as zero. Check report coverage before you compare totals.
+Each turn has an `outcome` when its end is known. Do not read an absent
+`outcome` as completed.
 Claude/Codex output includes reasoning. Generic ACP leaves both flags unknown.
 For the Antigravity preset, Fleet leaves `input_includes_cache` unknown if
 either cache count is missing. Fleet sets the flag to `false` only when input,

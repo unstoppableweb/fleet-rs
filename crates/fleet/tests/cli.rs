@@ -3752,6 +3752,10 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
         "session": id, "turn": repaired_turn, "at": Timestamp(0),
         "state": "stopped", "parked": false, "fenced": true,
     });
+    let (completed, failed, open) = (TurnId::new(), TurnId::new(), TurnId::new());
+    let failure = serde_json::json!({
+        "outcome": "failed", "message": "synthetic failure", "retryable": false
+    });
     let replies = || {
         [
             (
@@ -3773,7 +3777,13 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
                     page: PageRequest::default(),
                 },
                 serde_json::json!({"ok": {"type": "session_usage", "data": {
-                    "total": {}, "recorded_turns": 0, "reported_turns": 0, "turns": {"items": []}
+                    "total": {}, "recorded_turns": 3, "reported_turns": 0, "turns": {"items": [
+                        {"turn": completed, "started_at": Timestamp(1), "ended_at": Timestamp(2),
+                         "outcome": {"outcome": "completed"}, "usage": null},
+                        {"turn": failed, "started_at": Timestamp(3), "ended_at": Timestamp(4),
+                         "outcome": failure, "usage": null},
+                        {"turn": open, "started_at": Timestamp(5), "ended_at": null, "usage": null},
+                    ]}
                 }}}),
             ),
         ]
@@ -3803,7 +3813,18 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
             assert_eq!(response["dispatch_blocked"], reason);
             assert_eq!(response["dispatch_unconfirmed"], turn.to_string());
             assert_eq!(response["dispatch_repair"], repair);
+            let turns = &response["usage"]["turns"]["items"];
+            assert_eq!(turns[0]["outcome"]["outcome"], "completed");
+            assert_eq!(turns[1]["outcome"], failure);
+            assert!(turns[2].get("outcome").is_none(), "{turns}");
         } else {
+            for (turn, word) in [
+                (completed, "completed"),
+                (failed, "failed"),
+                (open, "unknown"),
+            ] {
+                assert!(text.contains(&format!("{turn} outcome={word} ")), "{text}");
+            }
             assert!(
                 text.contains(&format!("dispatch blocked: {reason}")),
                 "{text}"

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use fleet_core::SessionId;
-use fleet_core::event::{ContentBlock, Item, ItemBody, Role};
+use fleet_core::event::{ContentBlock, Item, ItemBody, Role, TurnOutcome};
 use fleet_core::model::{
     Delegation, DelegationPhase, DelegationStatus, DelegationWait, Session, SessionState,
 };
@@ -589,7 +589,7 @@ impl Inner {
                 "the session is outside your project and delegation tree",
             ));
         }
-        let usage = self
+        let mut usage = self
             .sessions
             .usage(
                 id,
@@ -599,6 +599,14 @@ impl Inner {
                 },
             )
             .await?;
+        if id != caller {
+            // Another session learns how a turn ended, not the failure text.
+            for turn in &mut usage.turns.items {
+                if let Some(TurnOutcome::Failed { message, .. }) = &mut turn.outcome {
+                    message.clear();
+                }
+            }
+        }
         serde_json::to_value(usage).map_err(|e| ToolError::new("runtime_error", e.to_string()))
     }
 
