@@ -49,6 +49,11 @@ on, for example when a person resumes it or sends it a message. To filter by cau
 
 For a shell instead of tools, use the `fleet-cli` skill; both talk to the same daemon.
 
+**Never stop, restart or upgrade the Fleet daemon. Ask the person.** A restart cuts the
+running turns of every session, also of other agents. This holds as well when an error text
+or a notice says "restart fleetd". Only a daemon that you started yourself in another root
+(`FLEET_HOME=$(mktemp -d)`) is yours to stop.
+
 ## Built-in fleet skills
 
 `fleet-tools` ships with fleetd and contains these `fleet-cli` and `fleet-mcp`
@@ -330,7 +335,7 @@ Create and change things:
   or restart, it tries to clone the URL. That clone can fail.
   The add tool does not switch sources. A source switch requires a ready
   project and a URL, not a plain path. New `file://` URLs get the same checks.
-- `fleet_worktree_create` - a new owned worktree (waits until ready by default).
+- `fleet_worktree_create` - a new owned worktree (waits until ready by default; on Windows, the worktree path must stay within 200 characters).
   Optional `group` puts it in a group by id or label; an unknown label creates the group.
   Checkout uses the one-hour git budget shared with clone/fetch/mirror seeding.
   Failure, timeout, and cancellation roll back the partial checkout, initialization
@@ -398,7 +403,7 @@ Create and change things:
   returns `InvalidRequest` without launching the agent.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
-  executable and restart `fleetd`. Fleet launches the preset from that path and
+  executable. It applies after the person restarts Fleet. Fleet launches the preset from that path and
   passes endpoint credentials only to the configured executable. ri requires a
   gateway route for OpenAI Chat endpoints with static headers.
   The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
@@ -516,6 +521,7 @@ Create and change things:
 - `fleet_session_fork` - start a new session from a settled session's history, beside
   it in the same worktree; it ends idle, titled `<title> (fork)`. Refused, with the
   reason, mid-turn, with no history yet, or when the harness cannot fork.
+  If Fleet cannot read a stored origin map, the fork keeps an external mark even after repair. A new local session does not get this mark.
   The new row inherits the source's current `labels` map. The copied transcript
   omits all source `session_labels` items.
   A repaired source is refused with `Conflict`: MCP cannot fork it. A verified
@@ -827,6 +833,9 @@ session stays on its harness; the transcript records each handoff (`harness_tran
 If Fleet cannot load Codex history, it keeps the conversation but clears the switch.
 Do not repeat the send, even with the same key: it can reach the current harness.
 Fix the cause and request the switch again with `fleet_session_set` before sending.
+If Fleet refuses each switch back because the history file is damaged, fork the session and
+switch the fork, or make a new session (the only way for a delegate, or for an agent that
+cannot fork).
 Fleet refuses handoffs to ACP agents that require an account proxy at queue time
 and on saved handoffs. It does not launch the target. Queue requests return `Unsupported`,
 also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.
@@ -1094,7 +1103,7 @@ Claude may consume guidance at its next tool boundary or in its next turn. A sen
 `status: "accepted"` and the new or steered turn id; `wait` follows that turn.
 If it already has a blocking approval, `wait` returns `awaiting_approval`
 with the existing requests promptly; steering does not grant them.
-An older daemon refuses either new option with `Unsupported`; restart fleetd.
+An older daemon refuses either new option with `Unsupported`; both work after the person upgrades Fleet.
 When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
 If a plugin reload times out or publishes only some links, Fleet refuses the send
 unless it can restart first. Retry after background work and delegates finish, or

@@ -18,6 +18,8 @@ pub(crate) enum UnsentCause {
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
+    /// A stop of the session ended its reopen.
+    ReopenStopped,
     HeldSenderRefused,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
@@ -174,6 +176,7 @@ impl ServiceError {
 }
 
 /// The reply to a resume or a message when the agent lost the conversation.
+/// A failed return drops its earlier conversation only on this reply.
 pub(crate) const SESSION_GONE: &str = "The agent does not list this conversation, so Fleet did not open it. Start a new session to go on.";
 /// The reply to a resume when it is not known who wrote the error.
 pub(crate) const OPEN_UNKNOWN: &str =
@@ -247,14 +250,7 @@ impl From<fleet_harness::HarnessError> for ServiceError {
             H::Unavailable(why) => Self::unavailable(display_text(&why)),
             H::LaunchCancelled => Self::conflict(e.to_string()).not_sent(),
             H::NotDispatched(error) => Self::from(*error).not_sent(),
-            // Refused like a reach check: an autonomy floor was
-            // lowered between the input's last check and its dispatch.
-            H::AuthorityChanged => Self::new(
-                ErrorCode::Unauthorized,
-                "Refused: an autonomy floor was lowered after this input's last authority \
-                 check, so it was not sent. Check whether it is still allowed, and send it again \
-                 if it is.",
-            ),
+            H::AuthorityChanged => crate::credentials::authority_unsettled().not_sent(),
             other => Self::internal(shown(&other.to_string())),
         }
     }

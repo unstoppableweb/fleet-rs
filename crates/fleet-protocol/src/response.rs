@@ -839,6 +839,21 @@ pub enum TurnReplay {
     EndUnknown,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectPluginsReply {
+    #[serde(flatten)]
+    pub selection: PluginSelection,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub copies: String,
+}
+
+impl From<PluginSelection> for ProjectPluginsReply {
+    fn from(selection: PluginSelection) -> Self {
+        let copies = String::new();
+        Self { selection, copies }
+    }
+}
+
 /// Successful result of a request. Wire shape:
 /// `{"type": "sessions", "data": {..}}`; payload-less variants omit `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1011,7 +1026,7 @@ pub enum ResponseBody {
     /// Answer to `get_session_commands`.
     SessionCommands(SessionCommands),
     /// Answer to the project-default requests.
-    ProjectPlugins(PluginSelection),
+    ProjectPlugins(ProjectPluginsReply),
     /// Answer to `detect_imports`.
     ImportInstalls(Vec<ImportInstall>),
     /// Answer to `scan_import`.

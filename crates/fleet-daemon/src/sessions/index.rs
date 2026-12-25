@@ -180,9 +180,11 @@ impl ProcessBindings {
         })
     }
 
-    fn revoke(&self) {
+    /// Takes back every binding: `again` before the open's next attempt, else for good.
+    pub(super) fn revoke(&self, again: bool) {
         let mut state = self.state.lock();
-        state.active = false;
+        state.active &= again;
+        state.unresolved &= !again;
         let mut sweep = false;
         for (_, mut guard) in state.identities.drain() {
             sweep |= guard.unregister().is_some();
@@ -203,7 +205,7 @@ pub(super) struct ProcessBindingsAdmission(Arc<ProcessBindings>);
 
 impl Drop for ProcessBindingsAdmission {
     fn drop(&mut self) {
-        self.0.revoke();
+        self.0.revoke(false);
     }
 }
 
@@ -767,7 +769,9 @@ impl Index {
         let _claim = live.job_claim();
         if check_jobs && let Some(id) = self.blocking_job(live.id) {
             return Err(ServiceError::conflict(format!(
-                "Job {id} prevents park. The owner can use --stop {id}. Unlike park, fleet session stop {} ends the job.",
+                "Job {id} prevents park. Wait for the job to exit, then retry. \
+                 At the time limit, Fleet tries to stop the job. To stop the whole session \
+                 and request that its jobs stop, use fleet session stop {}.",
                 live.id
             )));
         }
@@ -1130,23 +1134,20 @@ impl Index {
     }
 
     /// Idle sessions inactive since before `cutoff_ms` that can be parked,
-    /// each claimed. O(live).
-    pub(super) fn idle_candidates(&self, cutoff_ms: i64) -> Vec<EvictionClaim> {
-        self.map
-            .read()
-            .values()
-            .filter_map(|s| match s {
-                Slot::Live(l) => Some(l),
-                Slot::Opening(_) => None,
-            })
-            .filter(|l| {
+    /// each checked and claimed only when the iterator reaches it: until then
+    /// the reclaimer can evict it. O(live).
+    pub(super) fn idle_candidates(&self, cutoff_ms: i64) -> impl Iterator<Item = EvictionClaim> {
+        // Weak: a slow pass must not keep the handle of a session that ended.
+        let live: Vec<_> = self.live_snapshot().iter().map(Arc::downgrade).collect();
+        live.into_iter()
+            .filter_map(|l| l.upgrade())
+            .filter(move |l| {
                 l.phase() == Phase::Idle
                     && l.last_active.load(Ordering::Relaxed) <= cutoff_ms
                     && l.parkable_now()
                     && self.blocking_job(l.id).is_none()
             })
-            .filter_map(EvictionClaim::take)
-            .collect()
+            .filter_map(|l| EvictionClaim::take(&l))
     }
 
     // ---- holds -----------------------------------------------------------
@@ -1272,7 +1273,7 @@ mod tests {
 
         // Revoking sweeps with the binding state lock released.
         DURING_LIVENESS.sync_scope(make_probe(), || {
-            bindings.revoke();
+            bindings.revoke(false);
         });
         assert_eq!(receive.try_recv().unwrap(), (false, 0));
     }
@@ -1460,17 +1461,17 @@ mod tests {
             index.pick_victim().is_none(),
             "claimed: nobody else may take it"
         );
-        assert!(index.idle_candidates(i64::MAX).is_empty());
+        assert!(index.idle_candidates(i64::MAX).next().is_none());
 
         // The attempt ends however it likes (refused, timed out, cancelled):
         // dropping the claim is all it takes.
         drop(claim);
         let again = index.pick_victim().expect("candidate again");
         drop(again);
-        let scan = index.idle_candidates(i64::MAX);
+        let scan: Vec<_> = index.idle_candidates(i64::MAX).collect();
         assert_eq!(scan.len(), 1);
         assert!(
-            index.idle_candidates(i64::MAX).is_empty(),
+            index.idle_candidates(i64::MAX).next().is_none(),
             "claimed by the scan"
         );
         assert!(index.pick_victim().is_none());
@@ -1486,10 +1487,12 @@ mod tests {
 
         live.background.store(true, Ordering::Relaxed);
         assert!(index.pick_victim().is_none());
-        assert!(index.idle_candidates(i64::MAX).is_empty());
+        assert!(index.idle_candidates(i64::MAX).next().is_none());
         live.background.store(false, Ordering::Relaxed);
 
+        let mut pass = index.idle_candidates(i64::MAX);
         live.set_phase(Phase::Busy);
+        assert!(pass.next().is_none(), "checked when the pass reaches it");
         assert!(index.pick_victim().is_none());
         live.set_phase(Phase::Idle);
 

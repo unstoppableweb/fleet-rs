@@ -1539,6 +1539,31 @@ async fn removed_trash_root_keeps_the_worktree_tracked() -> TestResult {
     .await?
 }
 
+/// The rows of archived worktrees go with their project, but not while anything
+/// is left at the path of one, even a link that leads nowhere.
+#[tokio::test]
+async fn project_removal_needs_empty_archived_paths() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let mut wt = env.create_wt(project.id).await?.worktree;
+    wt.state = WorktreeState::Archived;
+    let row = fleet_store::WriteCmd::UpsertWorktree(wt.clone());
+    env.kernel.deps.store.write(row).await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    let refused = || async {
+        let err = kernel.projects.remove(project.id).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(err.message.contains(wt.slug.as_str()) && err.message.contains("fleet wt rm"));
+    };
+    refused().await;
+    std::fs::remove_dir_all(&wt.path)?;
+    std::os::unix::fs::symlink("nowhere", &wt.path)?;
+    refused().await;
+    std::fs::remove_file(&wt.path)?;
+    kernel.projects.remove(project.id).await?;
+    Ok(())
+}
+
 /// Without force, a removal needs the clean checkout of this worktree, in
 /// every state of the row, and also when a restart finishes the removal.
 #[tokio::test]

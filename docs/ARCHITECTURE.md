@@ -223,8 +223,9 @@ daemon restart without a persisted counter or deleted-child records.
     interrupted-create recovery clear the failed row's membership. A failed
     removal keeps membership because the checkout still exists. A worktree
     that leaves does not rejoin later. `Archived` is a legacy state that the
-    daemon no longer writes; project removal deletes old archived rows and
-    their project's groups. Turning `retain` off on an empty group deletes it.
+    daemon no longer writes; project removal deletes old archived rows, once
+    nothing is at their paths, and their project's groups. Turning `retain`
+    off on an empty group deletes it.
     An empty group made by
     `update_worktree_group` lives until a member leaves it or `retain` is
     turned off. Removing a non-empty group is refused unless its worktrees
@@ -494,7 +495,13 @@ daemon restart without a persisted counter or deleted-child records.
     parking and resume, and unconfirmed termination keeps the failed-close
     rule and refuses resume. The next resume opens a fresh process and reloads
     the conversation from Codex's rollout; an archive whose reply was lost is
-    handled by unarchiving before resume.
+    handled by unarchiving before resume. A log write that takes longer than the
+    500 ms goes on without the session: memory refuses the thread in this run,
+    and the sweep's survivors do in the next. A later failure is only logged. A
+    write that did not reach its rename when the pool's shutdown began does not
+    replace the log. The child registry closes in the same way directly before
+    the instance lock is given up. A new app-server waits at most 2 s until
+    that registry names it, then it starts with a warning in the log.
   - *Stop* (`stop_session`, closing a tab, a tree stop, a forced worktree
     removal) is the **user's decision** to end the agent: a running turn is
     ended as `Interrupted` and the state is `Stopped`. The row still keeps
@@ -542,7 +549,8 @@ daemon restart without a persisted counter or deleted-child records.
     Every record change publishes `SessionUpserted`; indexed interrupted
     listings visit only recorded rows and filter by `cause`
     (`interrupted_cause`). A person's resume, message, Stop or tab close
-    clears it, including lifecycle no-ops. Dismiss checks reach and permission
+    clears it, including lifecycle no-ops. A message that is refused during the
+    worktree load keeps it. Dismiss checks reach and permission
     inside the row edit that clears each record. It cancels the session's
     usage-limit retry only after the clear succeeds. A failed interrupted
     resume keeps the record with `resume_error` only if its timestamp still
@@ -2982,10 +2990,10 @@ cannot take parks nothing; only a turn that applies the handoff takes that
 park (a plugin or settings restart parks an idle harness only). A queued
 pick of the harness the session runs by then cancels. A handoff edit the
 store refused never stays in the live row. A stopped session hands off
-without resuming its old harness, and only a failed open of the earlier
-conversation itself (`driver.open`, marked `ServiceError::harness_open`)
-drops that conversation. Sign-in, endpoint, admission and Codex history
-loading errors keep it. A history refusal clears the switch, so the send
+without resuming its old harness. Only the agent's own answer that it does not
+have the earlier conversation (`HarnessError::conversation_gone`) drops that
+conversation; every other end of the open keeps it. A fork has no earlier
+conversations. A history refusal clears the switch, so the send
 returns a non-transient conflict with the cause and instructions to request
 the switch again. Direct resume still reports unavailable history.
 A kept endpoint is used only when it suits the target; one that suits but
@@ -3013,9 +3021,8 @@ session or an ancestor): it never resolves the proxy default
 then. A route check under the permit that refuses a handoff open writes back the
 stored old row, marked, never the uncommitted target. A kept endpoint needs a positive
 API match (an agent fleet has no table for keeps none). An earlier
-conversation is chosen only on a target that can resume; a failed resume of
-it (`driver.open`) drops it, also when it fails as unsupported or timed
-out; the proof spends only the conversation the open resumed. The way back
+conversation is chosen only on a target that can resume; the proof spends
+only the conversation the open resumed. The way back
 cancels only the attempt `applying` names. An owed context that cannot be
 read (other than a lost return cutoff, which fails closed) refuses the turn
 and stays owed. A pending record is not replaced while its own apply is in flight
@@ -3433,7 +3440,14 @@ that harness is gone or at its usage limit and costs no model call.
     includes an `extensions` list. Clients check `extensions.consent` before
     sending extension changes. The existing selection events apply (§10).
     `list_extension_approvals` and `edit_extension_approval` require a local
-    person. The list uses a cursor (time, scope, ID) and returns up to 32 rows.
+    person. With `extensions.approval_snapshot`, the list returns up to 32 rows
+    and 64 KiB of row data per page. The cursor keeps its original wire shape
+    (time, scope, string). Clients return it unchanged on the same connection.
+    Each cursor works once. A missing list returns `Conflict`. Load it again
+    from the first page. Earlier daemons use the extension ID as the string
+    and read the database again for each page. Without the snapshot feature,
+    clients accept only a first page with no continuation. Otherwise they
+    show no rows and ask the owner to restart Fleet.
   - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
     `config.toml` (off by default) lets a local agent session
     with a verified process root and session ID through the four methods on
@@ -4998,8 +5012,9 @@ updates instead:
   `GIT_CONFIG_GLOBAL=/dev/null` on Unix and `GIT_CONFIG_GLOBAL=nul` on Windows.
   On Windows, `attach.rs`, `worktree.rs`, and `watch.rs` keep canonical
   verbatim (`\\?\`) paths for ownership checks, protected-root comparisons,
-  and filesystem watching so repository and worktree roots past `MAX_PATH`
-  work end to end, stripping `\\?\` only for Git CLI options such as
+  and filesystem watching, while `git_path_arg` strips `\\?\` and enforces a
+  200-character limit on plain paths for `worktree add`, `clone`, and mirror
+  seeding, and strips `\\?\` without that cap for Git CLI options such as
   `--git-dir` and `GIT_CEILING_DIRECTORIES`. Every spawn is counted (metric).
   Quick calls default to 60 s; checkout, clone, fetch, and local mirror seeding
   use a one-hour budget (`RunnerConfig::long_timeout`): their cost grows with
@@ -5343,7 +5358,9 @@ updates instead:
   (`WorktreeService::lease`), taken *before* the cwd is resolved or admission
   is awaited and kept until the harness is gone (queued, opening and live
   sessions all count); `remove` marks the worktree *draining* (no new leases)
-  atomically with checking the lease count. Without force it checks fresh
+  atomically with checking the lease count. While the start loads the index,
+  a lease or forced drain of a worktree that is not loaded gets a retryable
+  `unavailable`; a delegate follow-up waits. Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
   When `HEAD` is detached, one more Git call asks for commits that no branch,
@@ -5733,7 +5750,7 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   4. Windows sessions are refused. The local person keeps the path of today.
   5. The entry condition: before a session runs for somebody who does not have this account (hosted, multi-user, Slack turns), this read gets its own permission or is off.
 
-  Fleet refuses a session if its `Session.root` is mapped to a Slack thread.
+  Fleet refuses the read when a session's `Session.root` has an external root mark.
   This includes every delegate in that tree. An independent session has a new
   root. The rule does not cover that session or restrict shell commands.
   Only the caller check repeats on a pending first write.
@@ -6568,7 +6585,7 @@ which the worker then shuts down.
 Shutdown starts on close or after 30 minutes. If the ladder fails,
 the worker waits up to 250 ms more for reap. If reap remains unconfirmed
 or the initial child wait errors, the worker reports `ReapUnconfirmed`
-(unless closing) and hands the child and both slots to a detached waiter.
+(unless closing). Only legacy jobs hand the child and slots to a detached waiter.
 Confirmed reap releases both slots. If the detached wait itself errors,
 both slots are permanently forfeited because the child may still live.
 Close does not join either detached waiter.
@@ -6609,7 +6626,10 @@ When the harness of the session itself lowers the mode, jobs follow from the mom
 | Close | Fleet starts supervised shutdown. | Refused. |
 | Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
 
-The detached waiter keeps the agent job's checkout lease with both slots.
+The agent job observer holds the checkout lease and both slots independently
+of the worker. It releases them only on exit proof. If the observation fails,
+it forfeits both slots and keeps the lease until fleetd exits. A separate
+start receipt prevents retry advice even if exit precedes a failed reply.
 Removal reports the checkout in use until Fleet confirms exit.
 After a fleetd crash, run `fleet status`. Check the survivor warnings for
 the PID and start time. A row marked `cannot be confirmed` is not proof.
@@ -6652,7 +6672,7 @@ After a permission downgrade, Fleet closes the old command channel. If an
 exit is unconfirmed, the pool keeps the timer and tracks the waiter by
 its original epoch and job ID, separate from new requests.
 A confirmed end stops blocking immediately. At cutoff Fleet logs the job ID
-and PID once if exit is still unconfirmed. The waiter keeps the checkout
+and PID once if exit is still unconfirmed. The observer keeps the checkout
 lease and both permits. A person can still park or restart the harness.
 The worker commits a `kv` record before spawn. Its key is
 `agent-job:<session ID>:<job ID>` and its value is the start time in Unix
@@ -9862,8 +9882,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Queued sends check this rule in their delivery guard. Spawns check before
   launch and guard the child's initial turn after admission and opening; a
   refused first turn stops the child and settles its delegation `failed`.
-  Fleet retries a delegate open when the permission check moves, but only
-  before a launch, a native request or a durable ACP reservation. A
+  Fleet repeats a guarded open when the permission check moves, but only before a
+  native request (Codex: the thread request) or a durable ACP reservation, and never
+  with managed stdio servers or after its caller left. The open and its first turn
+  each have their own limit; the complete check runs again before each dispatch. A
   permission lowering after ACP initialization, or after a reservation,
   ends the attempt. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check
@@ -10108,9 +10130,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   cancelled by the same stop (they have no session row for the walk to find),
   and a child is never created under a parent that was stopped while the child
   waited. `fleet_delegate_stop` cancels such a spawn the same way (it settles
-  `stopped_by_parent`), and any stop of a parked delegate whose resume waits
-  for a live session abandons that wait (`Env::cancel_queued_open`) instead of
-  finding the session "starting". The same `scope` applies to interrupt. Completion
+  `stopped_by_parent`), and any stop of a session whose reopen waits abandons
+  that wait (`Env::cancel_queued_open`) instead of finding the session
+  "starting". A reopen of a stopped session waits first until the store has the
+  end of its old run, then for a live session, so the first wait holds none.
+  A session-scoped stop first checks the caller, as for a live session. It takes
+  a message that the run still holds, also from a waiting reopen, so no later
+  end starts a run with it, and writes a notice to the sender's transcript. A
+  pending handoff stays.
+  The same `scope` applies to interrupt. Completion
   notices travel one level up (each parent hears only from its direct
   children), so fan-in is bounded per node; identity, depth and root come
   from the transport, never from tool arguments; the tree is acyclic by
@@ -10408,7 +10436,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     descendants of a tree stop `ancestor_stopped`; a client's plain stop
     `stopped`; an interrupted turn `interrupted`; work left running by a
     previous daemon, or a delegate cut off by the shutdown, `daemon_restarted`
-    (status `stopped` for interrupted turns); a child that could not
+    (status `stopped` for interrupted turns), or `daemon_restarted_waiting` for
+    one that waited with no turn of its own; a child that could not
     start `launch_failed: …`. The stopper's own parent is not sent a notice,
     unless it is a delegate waiting for its delegates (its turn over) and this
     was its last one: nothing else would ever wake it to end its run, so it
@@ -10432,6 +10461,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     resume) settles with the same reason. Before it closes the store, shutdown
     drains queued session hooks and commits their settlements. When recovery
     settles a retry wait, it reports `failed` with reason `daemon_restarted`.
+    Recovery also ends every other open wait, because no run in memory would
+    hear the reports it waits for. The waited-for delegates are not stopped, and
+    their reports lead the next turn that its parent or a person starts. The
+    parent hears of the end only
+    if the wait began in the last run (`broker.run-started` in `kv`, else within
+    24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
+    that was idle at the restart gets one turn for these reports. A turn cut under
+    a wait whose end nobody hears is not continued automatically, but by a message.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
 
@@ -10717,7 +10754,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     gateway environment removal set. After fleetd publishes the per-session
     MCP route, it starts the release task. The task waits for the worktree
     lease index without delaying the server. Embedded hosts without HTTP
-    explicitly call the same release after kernel open.
+    explicitly call the same release after kernel open. If restart recovery has
+    started, the release also waits for its end, for at most 2 minutes.
 
     <details>
     <summary>Report-debt settlement design (not implemented)</summary>
@@ -11407,7 +11445,11 @@ values. `declared` uses the manifest grants. `tools_only` requires `tools`.
 patch changes all choices together or none. Empty lists have no wire cost.
 Selection reads preserve unfamiliar approval fields and mode names. Such
 approvals stay inactive. Replacement helpers send only ordinary choices.
-An older daemon that writes to the same database can lose an unfamiliar approval.
+The extension approval migration marks existing approvals stale once, including
+session copies with the plugin off. It keeps the stamps and other fields. Each
+changed selection advances one generation. The same transaction advances the
+schema version, so earlier daemons refuse the upgraded store (§5). A person
+must approve the current content again. Later starts keep the new approvals.
 Requests reject unknown modes and restrictions. A new restriction on an approval must
 be a new mode, never only a new field: an older daemon then reads the
 approval as `Unknown` and permits nothing, instead of ignoring the field and
@@ -11429,8 +11471,27 @@ The daemon stamps added, changed, inherited and newly active approvals with
 Stored and returned stamped modes have a `stamped_` prefix. Older readers
 see an unknown mode. Requests still use only the original mode names.
 The notice reports a change but does not prove who made it.
-The list includes all matching project approvals and only matching session
-approvals with the plugin on. Missing stamps mean unknown time and unseen.
+The list and project replies count matching session approvals separately
+for plugins on and off. One transaction supplies the ordered rows, titles,
+unseen count, session totals and session counts per project and extension
+for all pages. Closed sessions count while their records exist. Missing stamps
+mean unknown time and unseen. The selection lock covers preparation only.
+The daemon limits each list to 16,384 rows and 16 MiB (the larger encoding
+per page). If a limit fails, it returns an error before the first page.
+The daemon keeps two lists at most, one per connection. The last page,
+a new list on that connection or disconnect releases the old list. If both
+slots are full, a new list replaces the least recently read list only after
+more than 60 seconds of inactivity. Otherwise the daemon reports busy.
+
+`fleet plugin approvals --json` returns an object instead of an array.
+It contains `rows`, `session_totals` (on, off) and `unseen`. Project rows
+include `session_copies` for the extension. The CLI omits all three counts
+if the daemon cannot list switched-off session copies.
+Without `extensions.copies`, the CLI reports: “The running Fleet daemon is
+older than this command and cannot list switched-off copies. They show after
+the owner restarts Fleet.” The earlier CLI can report “The list changed while
+it was read. Run it again.” A successful snapshot needs no such warning.
+
 Marking a row seen changes only the new count. Disable removes that approval
 and reports remaining session approvals for the same project and extension
 when applied to a project. Both actions check the selection generation under
@@ -12473,6 +12534,13 @@ worker. Both require a registered Git admin directory. Enqueue holds the matchin
 daemon authority and both input locks through the queue write. A later external move is visible only after
 an index update. Plan and Ask permit messages. Higher modes do not. A refusal stops a new chat
 only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
+`remote.external-root/<session id>` marks a root created from outside input. Fleet writes the mark
+before it saves a Slack-created session or a fork that inherits the mark. A fork checks and writes
+the mark within its admission deadline. A keyed replay returns the same fork. Startup imports missing
+marks from Slack maps in the background. If a map cannot be decoded, Fleet logs its key once per start
+and marks forks permanently, not new local sessions. Fleet retries an unfinished
+import before it accepts a Slack message or checks a session's root mark for a live pull request
+read. The active thread map comes from the imported data.
 Pairing and first-party calls take an answer slot only when the reply is ready.
 One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
 three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.

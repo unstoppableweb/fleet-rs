@@ -843,7 +843,7 @@ impl SessionManager {
         self.env.index.check_tool_locks_free(id);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-support")))]
     pub(crate) fn run_tool_generation(&self, id: SessionId) -> Option<u64> {
         let live = self.env.index.live(id)?;
         live.credential_generation
@@ -1513,7 +1513,7 @@ impl SessionManager {
 
     #[cfg(feature = "test-support")]
     pub async fn run_idle_park(&self) -> usize {
-        self.env.park_idle(std::time::Duration::ZERO, 1).await
+        self.env.park_idle(std::time::Duration::ZERO, 2).await
     }
 
     /// Pauses a turn's end right after the session reads idle, before the

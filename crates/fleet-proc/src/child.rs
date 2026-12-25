@@ -68,11 +68,11 @@ impl ShutdownLadder {
 /// The ladder step at which the child finally went away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShutdownStage {
-    /// It had already exited before the ladder started.
+    /// Exit was confirmed at entry or before SIGTERM without a stdin close.
     AlreadyExited,
     /// It exited after stdin was closed.
     StdinClosed,
-    /// It exited after SIGTERM to its group.
+    /// It exited during the SIGTERM step, even if the gate withheld the signal.
     Terminated,
     /// It needed SIGKILL.
     Killed,
@@ -180,23 +180,44 @@ impl ChildShared {
         // Step 2: SIGTERM the whole group. Signalling errors never abort the
         // ladder (macOS answers EPERM for a group of zombies, which is not an
         // emergency): only a reap timeout is reported.
-        self.signal_best_effort(Sig::Term);
+        let mut stage = if self.signal_best_effort(Sig::Term) {
+            ShutdownStage::Terminated
+        } else if closed_stdin {
+            ShutdownStage::StdinClosed
+        } else {
+            ShutdownStage::AlreadyExited
+        };
         if let Some(r) = self.wait_within(ladder.grace_term).await {
-            return self.finish(ShutdownStage::Terminated, r);
+            return self.finish(stage, r);
         }
 
         // Step 3: SIGKILL the group, then reap.
-        self.signal_best_effort(Sig::Kill);
+        if self.signal_best_effort(Sig::Kill) {
+            stage = ShutdownStage::Killed;
+        }
         match self.wait_within(ladder.grace_kill).await {
-            Some(r) => self.finish(ShutdownStage::Killed, r),
-            None => Err(ProcError::ReapTimeout { pid: self.pid }),
+            Some(r) => self.finish(stage, r),
+            None => Err(ProcError::ReapTimeout {
+                pid: self.pid,
+                stage,
+            }),
         }
     }
 
-    fn signal_best_effort(&self, sig: Sig) {
-        if let Err(error) = self.gate.signal(sig) {
+    fn signal_best_effort(&self, sig: Sig) -> bool {
+        #[cfg(not(windows))]
+        let (state, result) = self.gate.signal_observed(sig);
+        #[cfg(not(windows))]
+        let running = match sig {
+            Sig::Term => state != crate::sys::ChildState::Exited,
+            Sig::Kill => state == crate::sys::ChildState::Running,
+        };
+        #[cfg(windows)]
+        let (running, result) = (true, self.gate.signal(sig));
+        if let Err(error) = result {
             tracing::debug!(pid = self.pid, ?sig, %error, "group signal failed; continuing ladder");
         }
+        running
     }
 
     fn finish(&self, stage: ShutdownStage, r: Option<ExitResult>) -> Result<ShutdownOutcome> {
@@ -300,6 +321,7 @@ impl Child {
     /// Graceful stop: close stdin → wait `grace_stdin` → SIGTERM the group →
     /// wait `grace_term` → SIGKILL the group → reap. Stragglers in the group
     /// are killed (SIGKILL) when the leader exits, before it is reaped.
+    /// On Windows, SIGTERM does nothing and the kill step terminates the Job Object.
     pub async fn shutdown(&self, ladder: ShutdownLadder) -> Result<ShutdownOutcome> {
         self.shared.shutdown(ladder).await
     }
@@ -309,6 +331,13 @@ impl Child {
     #[must_use]
     pub fn stderr_tail(&self) -> String {
         self.shared.stderr.tail()
+    }
+
+    /// [`Self::stderr_tail`], and what `SpawnSpec::stderr_probe` answered
+    /// for the original text.
+    pub fn stderr_tail_with_match(&self) -> (String, bool) {
+        let mut ring = self.shared.stderr.ring.lock();
+        (ring.tail().0, ring.matched)
     }
 
     /// Bytes of stderr discarded because the ring was full.

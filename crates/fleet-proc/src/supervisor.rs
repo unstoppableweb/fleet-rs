@@ -13,7 +13,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::ChildStderr;
 #[cfg(any(not(windows), test))]
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::capture::{STDERR_TARGET, StderrBuf};
@@ -98,10 +98,7 @@ fn start_with_retry<T, U>(
         program: cmd.as_std().get_program().to_string_lossy().into_owned(),
         source,
     })?
-    .map_err(|source| ProcError::Io {
-        context: "could not register the child process",
-        source,
-    })
+    .map_err(ProcError::Registration)
 }
 
 #[cfg(windows)]
@@ -341,7 +338,7 @@ impl Supervisor {
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
     ) -> Result<Child> {
-        self.spawn_inner(Cow::Owned(spec), removals, protected_env, |start| {
+        self.spawn_inner(Cow::Owned(spec), removals, protected_env, None, |start| {
             start();
             Ok(())
         })
@@ -352,16 +349,17 @@ impl Supervisor {
         spec: &SpawnSpec,
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     ) -> Result<Child> {
-        self.spawn_inner(Cow::Borrowed(spec), None, &[], guard)
+        self.spawn_inner(Cow::Borrowed(spec), None, &[], None, guard)
     }
 
     pub fn spawn_guarded_with_env_removals(
         &self,
         spec: &SpawnSpec,
         removals: Option<&RwLock<BTreeSet<String>>>,
+        unix_start: Option<oneshot::Sender<reaper::Started>>,
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     ) -> Result<Child> {
-        self.spawn_inner(Cow::Borrowed(spec), removals, &[], guard)
+        self.spawn_inner(Cow::Borrowed(spec), removals, &[], unix_start, guard)
     }
 
     fn spawn_inner(
@@ -369,8 +367,11 @@ impl Supervisor {
         spec: Cow<'_, SpawnSpec>,
         removals: Option<&RwLock<BTreeSet<String>>>,
         protected_env: &[&str],
+        unix_start: Option<oneshot::Sender<reaper::Started>>,
         guard: impl FnMut(&mut dyn FnMut()) -> io::Result<()>,
     ) -> Result<Child> {
+        #[cfg(windows)]
+        drop(unix_start);
         if self.inner.closing.load(Ordering::Acquire) {
             return Err(ProcError::ShuttingDown);
         }
@@ -438,11 +439,12 @@ impl Supervisor {
             configure_unix_spawn(&mut cmd);
 
             let mut guard = guard;
+            let mut unix_start = unix_start;
             break 'start start_with_retry(
                 &mut cmd,
                 removals,
                 protected_env,
-                |cmd| guarded_start(&mut guard, || reaper::start(cmd)),
+                |cmd| guarded_start(&mut guard, || reaper::start(cmd, &mut unix_start)),
                 |child| reaper::register(child, self.inner.config.reaper),
                 std::thread::sleep,
             )?;
@@ -486,6 +488,7 @@ impl Supervisor {
                 .unwrap_or(self.inner.config.stderr_tail_bytes),
             spec.private_stderr,
         );
+        buf.ring.lock().probe = spec.stderr_probe;
         let (tx, rx) = watch::channel(None);
         let shared = Arc::new(ChildShared {
             pid,
@@ -677,6 +680,10 @@ async fn run_child(
             // leader left in its group) before it reaps the leader.
             res = leader.wait(), if exit.is_none() => {
                 exit = Some(res.map_err(|e| e.kind()));
+                #[cfg(all(test, unix))]
+                if let Some(pause) = reaper::DRAIN.take() {
+                    let _ = pause.await;
+                }
                 drain_deadline = Some(tokio::time::Instant::now() + POST_EXIT_DRAIN);
             }
             read = async {
@@ -705,6 +712,8 @@ async fn run_child(
             }
         }
     }
+    #[cfg(windows)]
+    leader.release_drain_job();
     if diagnostic && env.is_none() {
         let tail = buf.finish();
         if let Some(label) = log {
@@ -1006,8 +1015,7 @@ mod busy_tests {
             |_| {},
         )
         .unwrap_err();
-        let error: &dyn std::error::Error = &error;
-        assert!(matches!(error.downcast_ref(), Some(ProcError::Io { .. })));
+        assert!(matches!(error, ProcError::Registration(_)));
     }
 
     #[test]
@@ -1093,5 +1101,71 @@ mod busy_tests {
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(calls, 1);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_drain_keeps_job_handle_until_stderr_finishes_or_aborts() {
+        use crate::gate::Gate;
+        use std::io::Write as _;
+        use std::os::windows::{io::OwnedHandle, process::CommandExt as _};
+        use std::process::{Command as StdCmd, Stdio};
+        let mut cmd = StdCmd::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "__fleet_proc_noop__"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        for mode in 0..3u64 {
+            let job = Arc::new(crate::win_job::JobHandle::create().unwrap());
+            let gate = Arc::new(Gate::with_job(0, Arc::clone(&job)));
+            let leader =
+                crate::win_job::WindowsLeader::new(cmd.spawn().unwrap().into(), Arc::clone(&gate))
+                    .unwrap();
+            let (r, mut w) = std::io::pipe().unwrap();
+            let err = ChildStderr::from_std(OwnedHandle::from(r).into()).unwrap();
+            let (buf, (tx, mut rx)) = (StderrBuf::new(1024, false), watch::channel(None));
+            let sup = Supervisor::new();
+            let dereg = Deregister {
+                inner: Arc::clone(&sup.inner),
+                id: mode,
+                pid: 0,
+                orphan_token: None,
+            };
+            let t = tokio::spawn(run_child(
+                Leader::Windows(leader),
+                Some(err),
+                Arc::clone(&buf),
+                tx,
+                dereg,
+                None,
+                None,
+            ));
+            let end = tokio::time::Instant::now() + Duration::from_secs(5);
+            while gate.is_open() {
+                assert!(tokio::time::Instant::now() < end);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(Arc::strong_count(&job), 2);
+            if mode == 2 {
+                t.abort();
+            } else {
+                let hold = sup.inner.children.lock();
+                if mode == 0 {
+                    w.write_all(b"tail\n").unwrap();
+                    drop(w);
+                }
+                while Arc::strong_count(&job) != 1 {
+                    assert!(tokio::time::Instant::now() < end);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(!rx.has_changed().unwrap() && !t.is_finished());
+                drop(hold);
+                rx.changed().await.unwrap();
+                assert!(Arc::strong_count(&job) == 1 && (mode != 0 || buf.tail().contains("tail")));
+            }
+            let _ = t.await;
+            assert_eq!(Arc::strong_count(&job), 1);
+        }
     }
 }

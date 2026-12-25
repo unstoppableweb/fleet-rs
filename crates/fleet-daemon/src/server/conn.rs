@@ -507,6 +507,7 @@ impl Conn {
         } else {
             self.cancel.cancel();
         }
+        self.shared.kernel.deps.plugins.close_approvals(self.id);
         drop(self);
         let _ = close.send(Some(mode));
     }
@@ -695,6 +696,7 @@ impl Conn {
             list_peer: self.list_peer,
             tool_credential_generation: self.tool_credential_generation,
             local_repair: self.local_repair.clone(),
+            create_id: None,
         };
         let task = run_request(
             Arc::clone(&self.shared.kernel),
@@ -1036,7 +1038,7 @@ impl CreateSubscription {
 /// - A panic in a service becomes an `Internal` error response instead of a
 ///   client waiting forever.
 /// - `meta.deadline_ms`: when it elapses the client gets `Timeout` right
-///   away, but the work is **not** cancelled mid-flight (service futures are
+///   away. Except for approval lists, work continues (service futures are
 ///   not required to be cancellation-safe, and a half-applied mutation is
 ///   worse than a late one); its result is discarded. So `Timeout` means
 ///   "may have been applied": mutations that must not repeat carry an
@@ -1067,6 +1069,7 @@ async fn run_request(
         .filter(|_| list.is_none())
         .map(Duration::from_millis);
     let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
+    let listing = matches!(body, RequestBody::ListExtensionApprovals { .. });
     let subscribed_create = match subscribed_create {
         Some(watch) => {
             let Some(started) = watch.start(id).await else {
@@ -1095,7 +1098,7 @@ async fn run_request(
                     outcome = &mut work => outcome,
                     () = tokio::time::sleep(limit) => {
                         drop(subscribed_create);
-                        if observing {
+                        if observing || listing {
                             ctx.cancel.cancel();
                         }
                         let error = ProtoError::new(
@@ -1103,6 +1106,9 @@ async fn run_request(
                             format!("deadline of {} ms exceeded", limit.as_millis()),
                         );
                         let _ = out.send(Outbound::response(Response::err(id, error))).await;
+                        if listing {
+                            return;
+                        }
                         // Let the work finish (see above); nobody is waiting.
                         let _ = work.await;
                         return;
@@ -1438,6 +1444,41 @@ async fn queued_reply(
     Ok(reply)
 }
 
+#[cfg(all(unix, feature = "test-support"))]
+pub async fn github_session_read_fixture(
+    kernel: &Kernel,
+    id: fleet_core::SessionId,
+) -> ServiceResult<ResponseBody> {
+    use crate::ctx::{Caller, Evidence, SessionCaller};
+
+    let [identity] = kernel.sessions.harness_identities(id).identities[..] else {
+        panic!("expected one harness process");
+    };
+    let Some((parent, _)) = fleet_proc::identity::parent_and_start_time(identity.pid) else {
+        panic!("expected the harness process parent");
+    };
+    let ctx = RequestCtx {
+        caller: Caller::Session(SessionCaller {
+            session: Some(id),
+            harness: Some(identity),
+            evidence: Evidence::Both,
+        }),
+        list_peer: Some(crate::server::ListPeer(identity, parent)),
+        tool_credential_generation: kernel.sessions.run_tool_generation(id),
+        ..RequestCtx::internal()
+    };
+    kernel
+        .handle(
+            &ctx,
+            RequestBody::GithubPrView {
+                repo: "acme/widgets".into(),
+                number: 1,
+                fields: vec!["title".into()],
+            },
+        )
+        .await
+}
+
 #[cfg(test)]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod run_mcp {
@@ -1743,6 +1784,27 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
                 .await
                 .map(drop)
         }
+    }
+
+    #[tokio::test]
+    async fn approval_deadline_cancels_the_read() {
+        let rig = Fixture::for_calls().await;
+        let kernel = &rig.kernel;
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Person;
+        ctx.meta.deadline_ms = Some(0);
+        let guard = kernel.deps.plugins.selection_lock().lock_owned().await;
+        let list = RequestBody::ListExtensionApprovals { after: None };
+        let change = None::<std::future::Ready<ServiceResult<()>>>;
+        let reply = queued_reply(Arc::clone(kernel), ctx.clone(), list, false, false, change);
+        tokio::select! {
+            _ = Box::pin(reply) => {},
+            () = ctx.cancel.cancelled() => {},
+            () = tokio::time::sleep(Duration::from_secs(2)) => {},
+        }
+        drop(guard);
+        assert!(ctx.cancel.is_cancelled());
+        kernel.shutdown().await;
     }
 
     #[tokio::test]
@@ -2689,11 +2751,18 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         ctx = rig.ctx.clone();
         ctx.list_peer = None;
         assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
-        rig.kernel.remote_control().map_slack_session(rig.id);
+        let remote = rig.kernel.remote_control();
+        remote.mark_external_root(rig.id).await.unwrap();
         assert_eq!(read(&rig.ctx).await, ErrorCode::Unauthorized);
+        let key = format!("remote.external-root/{}", rig.id);
         rig.kernel
-            .remote_control()
-            .map_slack_session(SessionId::new());
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::DeleteKv(key))
+            .await
+            .unwrap();
+        remote.mark_external_root(SessionId::new()).await.unwrap();
+        assert_eq!(read(&rig.ctx).await, ErrorCode::Unavailable);
         rig.kernel
             .deps
             .credentials
@@ -3510,7 +3579,7 @@ mod windows_conn_tests {
         let fake = super::Arc::new(FakeDriver::new(FakeConfig::default()));
         let sup = Supervisor::with_outer_job(
             SupervisorConfig::default(),
-            fleet_proc::create_agents_job().unwrap(),
+            fleet_proc::create_anonymous_job().unwrap(),
         );
         let drv = DriverRegistry::new().with(fake);
         let kernel = Kernel::open(Paths::new(home.path()), cfg, drv, sup)
