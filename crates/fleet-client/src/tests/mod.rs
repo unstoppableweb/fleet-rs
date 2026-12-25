@@ -90,7 +90,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Fake<T> {
         #[cfg(windows)]
         let challenge_pid = script.challenge_pid.or(script.daemon_pid).unwrap_or(4242);
         #[cfg(not(windows))]
-        let challenge_pid = 4242_u32;
+        let challenge_pid = script.daemon_pid.unwrap_or(4242);
         #[cfg(windows)]
         let instance_id = script
             .instance_id
