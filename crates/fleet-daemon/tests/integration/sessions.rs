@@ -16735,7 +16735,98 @@ mod leases {
         use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
         use fleet_daemon::sessions::BackgroundCommand;
         use fleet_proc::{OrphanRegistry, SupervisorConfig};
+        use fleet_protocol::request::BackgroundAction::Start;
         use fleet_protocol::response::JobStatus;
+
+        #[tokio::test]
+        async fn bg_registration_receipt() {
+            bg_receipt(fleet_proc::ReaperKind::FailRegistration).await;
+        }
+
+        #[tokio::test]
+        async fn bg_reply_receipt() {
+            bg_receipt(fleet_proc::ReaperKind::Auto).await;
+        }
+
+        async fn bg_session(reaper: fleet_proc::ReaperKind) -> (TempDir, WtRig, SessionId) {
+            let home = TempDir::new().unwrap();
+            let supervisor = Supervisor::with_config(SupervisorConfig {
+                reaper,
+                orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+                ..SupervisorConfig::default()
+            });
+            let rig =
+                wt_rig_with_supervisor(limits(8, 4), fake(FakeConfig::default()), supervisor).await;
+            let ctx = RequestCtx::internal();
+            let sessions = &rig.kernel.sessions;
+            let mut req = rig.create_in_worktree(None);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let session = sessions.create(&ctx, req).await.unwrap().id;
+            (home, rig, session)
+        }
+
+        async fn bg_receipt(reaper: fleet_proc::ReaperKind) {
+            let (_home, rig, session) = bg_session(reaper).await;
+            let ctx = RequestCtx::internal();
+            let sessions = &rig.kernel.sessions;
+            let (queued, release) = sessions.close_pauses().job_reply.arm(session);
+            let argv = ["sh", "-c", "printf x >> count"].map(String::from).into();
+            let request = RequestBody::BackgroundJob {
+                session,
+                action: Start { argv },
+            };
+            let check = async {
+                let id = queued.await.unwrap();
+                if reaper != fleet_proc::ReaperKind::Auto {
+                    release.send(()).unwrap();
+                }
+                id
+            };
+            let (result, id) = tokio::time::timeout(WAIT, async {
+                tokio::join!(rig.kernel.handle(&ctx, request), check)
+            })
+            .await
+            .unwrap();
+            rig.wait_leases(1).await;
+            assert_eq!(std::fs::read(rig.path.join("count")).unwrap(), b"x");
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::StartedCleanupPending);
+            assert_eq!(error.retry_after_ms, None);
+            assert!(error.message.contains(&id) && error.message.contains("Do not retry"));
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bg_stop_orders_checkout_removal_after_reap() {
+            let (_home, rig, session) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let sessions = &rig.kernel.sessions;
+            let mut fifo = Command::new("/usr/bin/mkfifo");
+            assert!(fifo.arg(rig.path.join("gate")).status().unwrap().success());
+            let release = sessions.delay_next_job_reap();
+            let argv = ["cat", "gate"].map(String::from).into();
+            let request = RequestBody::BackgroundJob {
+                session,
+                action: Start { argv },
+            };
+            let result = rig
+                .kernel
+                .handle(&RequestCtx::internal(), request)
+                .await
+                .unwrap();
+            let ResponseBody::BackgroundJob(job) = result else {
+                panic!()
+            };
+            assert_eq!(job.status, JobStatus::Running);
+            sessions.park(session).await.unwrap();
+            sessions.stop(session).await.unwrap();
+            let error = rig.remove(false).await.unwrap_err();
+            assert!(error.message.contains("in use"));
+            assert_eq!(rig.leases(), 1);
+            release.send(()).unwrap();
+            rig.wait_leases(0).await;
+            rig.remove(false).await.unwrap();
+            rig.kernel.shutdown().await;
+        }
 
         enum Race {
             Handoff(fleet_proc::ReaperKind),
