@@ -1418,7 +1418,22 @@ impl Client {
         &self,
         after: Option<fleet_core::plugins::ApprovalCursor>,
     ) -> Result<fleet_core::plugins::ApprovalPage> {
-        expect!(self, RequestBody::ListExtensionApprovals { after }, ResponseBody::ExtensionApprovals(page) => page)
+        use fleet_protocol::handshake::feature::EXTENSION_APPROVAL_SNAPSHOT;
+        let snapshot = self.manifest().has_feature(EXTENSION_APPROVAL_SNAPSHOT);
+        if !snapshot && after.is_some() {
+            return Err(ClientError::ApprovalSnapshotUnsupported);
+        }
+        let mut page = expect!(self, RequestBody::ListExtensionApprovals { after }, ResponseBody::ExtensionApprovals(page) => page)?;
+        if !snapshot && page.next.is_some() {
+            return Err(ClientError::ApprovalSnapshotUnsupported);
+        }
+        if self.approval_copy_notice().is_some() {
+            page.session_totals = None;
+            for row in &mut page.rows {
+                row.session_copies = None;
+            }
+        }
+        Ok(page)
     }
 
     pub async fn edit_extension_approval(

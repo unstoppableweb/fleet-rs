@@ -223,8 +223,9 @@ daemon restart without a persisted counter or deleted-child records.
     interrupted-create recovery clear the failed row's membership. A failed
     removal keeps membership because the checkout still exists. A worktree
     that leaves does not rejoin later. `Archived` is a legacy state that the
-    daemon no longer writes; project removal deletes old archived rows and
-    their project's groups. Turning `retain` off on an empty group deletes it.
+    daemon no longer writes; project removal deletes old archived rows, once
+    nothing is at their paths, and their project's groups. Turning `retain`
+    off on an empty group deletes it.
     An empty group made by
     `update_worktree_group` lives until a member leaves it or `retain` is
     turned off. Removing a non-empty group is refused unless its worktrees
@@ -553,7 +554,8 @@ daemon restart without a persisted counter or deleted-child records.
     inside the row edit that clears each record. It cancels the session's
     usage-limit retry only after the clear succeeds. A failed interrupted
     resume keeps the record with `resume_error` only if its timestamp still
-    matches (a concurrent stop or dismiss wins).
+    matches (a concurrent stop or dismiss wins). If Fleet answers a refused
+    ACP open with a fixed text, `resume_error` holds that text.
     An explicit resume and a bulk restart resume check the caller's current
     reach and permission in the row edit that clears a stop. They check
     again after admission when they reopen the root. A stopped descendant
@@ -2989,10 +2991,10 @@ cannot take parks nothing; only a turn that applies the handoff takes that
 park (a plugin or settings restart parks an idle harness only). A queued
 pick of the harness the session runs by then cancels. A handoff edit the
 store refused never stays in the live row. A stopped session hands off
-without resuming its old harness, and only a failed open of the earlier
-conversation itself (`driver.open`, marked `ServiceError::harness_open`)
-drops that conversation. Sign-in, endpoint, admission and Codex history
-loading errors keep it. A history refusal clears the switch, so the send
+without resuming its old harness. Only the agent's own answer that it does not
+have the earlier conversation (`HarnessError::conversation_gone`) drops that
+conversation; every other end of the open keeps it. A fork has no earlier
+conversations. A history refusal clears the switch, so the send
 returns a non-transient conflict with the cause and instructions to request
 the switch again. Direct resume still reports unavailable history.
 A kept endpoint is used only when it suits the target; one that suits but
@@ -3020,9 +3022,8 @@ session or an ancestor): it never resolves the proxy default
 then. A route check under the permit that refuses a handoff open writes back the
 stored old row, marked, never the uncommitted target. A kept endpoint needs a positive
 API match (an agent fleet has no table for keeps none). An earlier
-conversation is chosen only on a target that can resume; a failed resume of
-it (`driver.open`) drops it, also when it fails as unsupported or timed
-out; the proof spends only the conversation the open resumed. The way back
+conversation is chosen only on a target that can resume; the proof spends
+only the conversation the open resumed. The way back
 cancels only the attempt `applying` names. An owed context that cannot be
 read (other than a lost return cutoff, which fails closed) refuses the turn
 and stays owed. A pending record is not replaced while its own apply is in flight
@@ -3445,7 +3446,9 @@ that harness is gone or at its usage limit and costs no model call.
     (time, scope, string). Clients return it unchanged on the same connection.
     Each cursor works once. A missing list returns `Conflict`. Load it again
     from the first page. Earlier daemons use the extension ID as the string
-    and read the database again for each page.
+    and read the database again for each page. Without the snapshot feature,
+    clients accept only a first page with no continuation. Otherwise they
+    show no rows and ask the owner to restart Fleet.
   - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
     `config.toml` (off by default) lets a local agent session
     with a verified process root and session ID through the four methods on
@@ -5369,6 +5372,8 @@ updates instead:
   before moving the checkout. A lock or an unreadable result stops the move.
   Removal checks even ignored submodule changes and requires force for local submodule data.
   It repeats the submodule check directly before the final status.
+  Removal, recycle and reuse refuse a folder that Git cannot read, and a changed
+  file under `assume-unchanged` or `skip-worktree` (`refuse_unseen_changes`).
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
@@ -5378,6 +5383,7 @@ updates instead:
   state. Only the running daemon knows that state. A write between the end of
   the second check and the move, or through an open file after the move, can
   still be lost.
+  If a check fails after a good status, removal, recycle and reuse refuse, also when the checkout is gone.
   On macOS and Linux a short interval remains between the last directory identity check and the move.
   If registration cleanup is unconfirmed, `remove_worktree` still succeeds.
   Callers setting `meta.include_removal_warning` receive `RemovalWarning`
@@ -9877,8 +9883,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Queued sends check this rule in their delivery guard. Spawns check before
   launch and guard the child's initial turn after admission and opening; a
   refused first turn stops the child and settles its delegation `failed`.
-  Fleet retries a delegate open when the permission check moves, but only
-  before a launch, a native request or a durable ACP reservation. A
+  Fleet repeats a guarded open when the permission check moves, but only before a
+  native request (Codex: the thread request) or a durable ACP reservation, and never
+  with managed stdio servers or after its caller left. The open and its first turn
+  each have their own limit; the complete check runs again before each dispatch. A
   permission lowering after ACP initialization, or after a reservation,
   ends the attempt. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check
@@ -10123,9 +10131,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   cancelled by the same stop (they have no session row for the walk to find),
   and a child is never created under a parent that was stopped while the child
   waited. `fleet_delegate_stop` cancels such a spawn the same way (it settles
-  `stopped_by_parent`), and any stop of a parked delegate whose resume waits
-  for a live session abandons that wait (`Env::cancel_queued_open`) instead of
-  finding the session "starting". The same `scope` applies to interrupt. Completion
+  `stopped_by_parent`), and any stop of a session whose reopen waits abandons
+  that wait (`Env::cancel_queued_open`) instead of finding the session
+  "starting". A reopen of a stopped session waits first until the store has the
+  end of its old run, then for a live session, so the first wait holds none.
+  A session-scoped stop first checks the caller, as for a live session. It takes
+  a message that the run still holds, also from a waiting reopen, so no later
+  end starts a run with it, and writes a notice to the sender's transcript. A
+  pending handoff stays.
+  The same `scope` applies to interrupt. Completion
   notices travel one level up (each parent hears only from its direct
   children), so fan-in is bounded per node; identity, depth and root come
   from the transport, never from tool arguments; the tree is acyclic by
@@ -10741,7 +10755,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     gateway environment removal set. After fleetd publishes the per-session
     MCP route, it starts the release task. The task waits for the worktree
     lease index without delaying the server. Embedded hosts without HTTP
-    explicitly call the same release after kernel open.
+    explicitly call the same release after kernel open. If restart recovery has
+    started, the release also waits for its end, for at most 2 minutes.
 
     <details>
     <summary>Report-debt settlement design (not implemented)</summary>
@@ -11469,6 +11484,10 @@ a new list on that connection or disconnect releases the old list. If both
 slots are full, a new list replaces the least recently read list only after
 more than 60 seconds of inactivity. Otherwise the daemon reports busy.
 
+`fleet plugin approvals --json` returns an object instead of an array.
+It contains `rows`, `session_totals` (on, off) and `unseen`. Project rows
+include `session_copies` for the extension. The CLI omits all three counts
+if the daemon cannot list switched-off session copies.
 Without `extensions.copies`, the CLI reports: “The running Fleet daemon is
 older than this command and cannot list switched-off copies. They show after
 the owner restarts Fleet.” The earlier CLI can report “The list changed while
@@ -12518,8 +12537,9 @@ an index update. Plan and Ask permit messages. Higher modes do not. A refusal st
 only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
 `remote.external-root/<session id>` marks a root created from outside input. Fleet writes the mark
 before it saves a Slack-created session or a fork that inherits the mark. A fork checks and writes
-the mark within its admission deadline. A keyed replay returns the same fork. Startup imports marks
-from stored Slack thread maps. Fleet retries an unfinished
+the mark within its admission deadline. A keyed replay returns the same fork. Startup imports missing
+marks from Slack maps in the background. If a map cannot be decoded, Fleet logs its key once per start
+and marks forks permanently, not new local sessions. Fleet retries an unfinished
 import before it accepts a Slack message or checks a session's root mark for a live pull request
 read. The active thread map comes from the imported data.
 Pairing and first-party calls take an answer slot only when the reply is ready.

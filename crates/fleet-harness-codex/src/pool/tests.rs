@@ -987,7 +987,9 @@ async fn a_logged_quarantine_is_written_and_refuses_its_thread_after_a_restart()
     first.inner.state.lock().quarantined.clear();
     let write = first.inner.persist_soon(Instant::now()).unwrap();
     write.await.unwrap();
-    std::fs::write(path.with_extension("tmp.1"), "left").unwrap();
+    for end in ["tmp.1", "tmp.+1", "tmp.001", "tmp.0"] {
+        std::fs::write(path.with_extension(end), "left").unwrap();
+    }
     // A new pool (a restarted daemon) reads it: the recorded process (this
     // test process) still exists, so the thread stays refused.
     let second = Pool::with_quarantine_log(
@@ -1001,7 +1003,7 @@ async fn a_logged_quarantine_is_written_and_refuses_its_thread_after_a_restart()
             .await,
         Err(CodexError::Quarantined(_))
     ));
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
     drop(lease);
 }
 

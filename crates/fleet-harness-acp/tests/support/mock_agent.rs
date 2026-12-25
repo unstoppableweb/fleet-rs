@@ -1853,6 +1853,13 @@ async fn script(
             )?;
             notify(cx, id, chunk("huge sent"))?;
         }
+        "notices" => {
+            use agent_client_protocol::v1::schema::{Notice, NoticeSeverity};
+            for severity in [NoticeSeverity::Error, NoticeSeverity::Info] {
+                let notice = Notice::new(severity, "agent-text").description("more");
+                notify(cx, id, SessionUpdate::Notice(notice))?;
+            }
+        }
         "modeswitch" => {
             notify(
                 cx,

@@ -1065,7 +1065,7 @@ mod tests {
         assert!(verify_token_identities(&own_id, &own_id, &own_id).is_ok());
 
         // Production binding checks creation-time match and real agents_job (negative + positive).
-        let job = fleet_proc::create_agents_job().unwrap();
+        let job = fleet_proc::create_anonymous_job().unwrap();
         let j_srv = std::sync::Arc::clone(&job);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let srv = tokio::spawn(async move {

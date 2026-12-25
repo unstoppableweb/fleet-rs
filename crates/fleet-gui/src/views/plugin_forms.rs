@@ -13,7 +13,7 @@
 //! preview turns the dialog into its tick list, and a success closes it.
 
 use compact_str::CompactString;
-use fleet_core::plugins::{MarketplacePreview, PluginPreview, PluginSource};
+use fleet_core::plugins::{ApprovalAction, MarketplacePreview, PluginPreview, PluginSource};
 use gpui::{
     AnyElement, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
@@ -681,6 +681,8 @@ impl SourceDialog {
 /// the plugin before anything is lost.
 pub(super) struct ConfirmRemovePlugin {
     state: Entity<AppState>,
+    approval: Option<fleet_core::plugins::ApprovalKey>,
+    _watch: Subscription,
     plugin: CompactString,
     focus: FocusHandle,
 }
@@ -702,7 +704,15 @@ impl ConfirmRemovePlugin {
             .staged_removal()
             .cloned()
             .unwrap_or_default();
+        let staged = state.read(cx).manager.disable.as_ref();
         Self {
+            approval: staged.map(|row| row.key.clone()),
+            _watch: cx.observe(&state, |this, state, cx| {
+                let staged = state.read(cx).manager.disable.as_ref().map(|row| &row.key);
+                if this.approval.is_some() && this.approval.as_ref() != staged {
+                    cx.emit(DismissEvent);
+                }
+            }),
             state,
             plugin,
             focus: cx.focus_handle(),
@@ -748,7 +758,16 @@ impl Render for ConfirmRemovePlugin {
             "It leaves the catalog and every selection that has it on. Its files are deleted \
              once nothing runs with them.",
         );
-        if let Some(usage) = &usage
+        let mut label = "Remove plugin";
+        let mut disabled = busy;
+        if let Some(key) = &self.approval {
+            label = "Remove approval";
+            let message = self.state.read(cx).manager.confirmation(key);
+            disabled |= message.is_none();
+            dialog = Dialog::new(format!("Remove approval for {}?", key.id)).subtitle(
+                message.unwrap_or_else(|| "Approval unavailable. Check the list again.".into()),
+            );
+        } else if let Some(usage) = &usage
             && usage.is_used()
         {
             let mut impact = vec![format!("{}.", usage_summary(usage))];
@@ -791,14 +810,18 @@ impl Render for ConfirmRemovePlugin {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
             )
             .action(
-                Button::new("confirm-remove-plugin", "Remove plugin")
+                Button::new("confirm-remove-plugin", label)
                     .size(ButtonSize::Compact)
                     .variant(ButtonVariant::Destructive)
-                    .disabled(busy)
+                    .disabled(disabled)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let plugin = this.plugin.clone();
                         state.update(cx, |s, cx| {
-                            s.run_plugin(PluginRequest::Remove { name: plugin }, cx);
+                            if let Some(key) = this.approval.clone() {
+                                s.edit_approval(key, ApprovalAction::Disable, cx);
+                            } else {
+                                s.run_plugin(PluginRequest::Remove { name: plugin }, cx);
+                            }
                         });
                         cx.emit(DismissEvent);
                     })),

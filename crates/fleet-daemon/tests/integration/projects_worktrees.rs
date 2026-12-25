@@ -1539,6 +1539,31 @@ async fn removed_trash_root_keeps_the_worktree_tracked() -> TestResult {
     .await?
 }
 
+/// The rows of archived worktrees go with their project, but not while anything
+/// is left at the path of one, even a link that leads nowhere.
+#[tokio::test]
+async fn project_removal_needs_empty_archived_paths() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let mut wt = env.create_wt(project.id).await?.worktree;
+    wt.state = WorktreeState::Archived;
+    let row = fleet_store::WriteCmd::UpsertWorktree(wt.clone());
+    env.kernel.deps.store.write(row).await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    let refused = || async {
+        let err = kernel.projects.remove(project.id).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(err.message.contains(wt.slug.as_str()) && err.message.contains("fleet wt rm"));
+    };
+    refused().await;
+    std::fs::remove_dir_all(&wt.path)?;
+    std::os::unix::fs::symlink("nowhere", &wt.path)?;
+    refused().await;
+    std::fs::remove_file(&wt.path)?;
+    kernel.projects.remove(project.id).await?;
+    Ok(())
+}
+
 /// Without force, a removal needs the clean checkout of this worktree, in
 /// every state of the row, and also when a restart finishes the removal.
 #[tokio::test]
@@ -1986,15 +2011,33 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     let script = std::fs::read_to_string(&log.wrapper)?;
     let (setup, command) = script.split_once("exec ").expect("git wrapper");
     let held = wt.path.with_extension("held");
+    let last = log.wrapper.with_extension("last");
     std::fs::write(
         &log.wrapper,
         format!(
-            "{setup}if [ \"$PWD\" = '{path}' ]; then\n  {command} || exit $?\n  mv '{path}' '{held}'\n  exit $?\nfi\nexec {command}\n",
+            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
             path = wt.path.display(),
+            last = last.display(),
             held = held.display(),
             command = command.trim_end(),
         ),
     )?;
+    // The last check looks, and a program saves a file.
+    std::fs::write(&last, "save")?;
+    let late = kernel.worktrees.remove(wt.id, false).await;
+    let late = late.expect_err("a new file").message;
+    assert!(late.contains("uncommitted changes"), "{late}");
+    assert_eq!(std::fs::read(wt.path.join("late"))?, b"mine\n");
+    std::fs::remove_file(wt.path.join("late"))?;
+    // Gone directly after the status of the removal, not of a refresh. First, the
+    // look before it also fails.
+    std::fs::write(&last, "look")?;
+    let early = kernel.worktrees.remove(wt.id, false).await;
+    let early = early.expect_err("the check did not end");
+    assert_eq!(early.code, ErrorCode::Conflict);
+    assert!(early.message.contains("could not check"), "{early}");
+    std::fs::rename(&held, &wt.path)?;
+    std::fs::write(&last, "gone")?;
     let err = kernel
         .worktrees
         .remove(wt.id, false)
@@ -2089,7 +2132,8 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     // Whatever the number of worktrees; the last status is directly before the move.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
     let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
-    assert_eq!(commands, ["status", "ls-files", "ls-files", "status"]);
+    let all = "ls-files status ls-files ls-files ls-files status";
+    assert_eq!(commands.join(" "), all);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
     std::fs::rename(wt.path.with_extension("offline"), &wt.path)?;

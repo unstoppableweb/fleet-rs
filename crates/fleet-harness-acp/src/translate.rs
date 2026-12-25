@@ -450,10 +450,10 @@ impl Normalizer {
             // State, not transcript: the session reports it as
             // `HarnessEvent::Commands` (see `commands_report`).
             SessionUpdate::AvailableCommandsUpdate(_) => {}
-            SessionUpdate::CurrentModeUpdate(u) => debug_notice(
+            SessionUpdate::CurrentModeUpdate(_) => debug_notice(
                 out,
                 "acp_mode_changed",
-                format!("mode is now `{}`", u.current_mode_id),
+                "the agent changed its mode".to_owned(),
             ),
             SessionUpdate::ConfigOptionUpdate(u) => debug_notice(
                 out,
