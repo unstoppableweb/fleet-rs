@@ -687,7 +687,7 @@ impl Env {
                 }
                 if !ctx.is_direct_person() && !matches!(ctx.caller, crate::ctx::Caller::Session(_))
                 {
-                    remote.inherit_slack_owner(&[root], false, id).await?;
+                    let _ = remote.inherit_slack_owner(&[root], false, id).await?;
                 }
                 Ok::<_, ServiceError>(())
             };
@@ -712,9 +712,17 @@ impl Env {
             };
             sources.extend(caller_root);
             let remote = self.deps.canopy.remote_control();
-            remote
+            if remote
                 .inherit_slack_owner(&sources, caller_root.is_none(), id)
-                .await?;
+                .await?
+            {
+                notices.push(super::plugins::notice(
+                    fleet_core::event::Severity::Warning,
+                    "slack_caller_unknown",
+                    "Fleet could not identify the calling session while Slack is set up, so this \
+                     chat runs at Ask. Start the chat yourself in the Fleet app to avoid this limit.",
+                ));
+            }
         }
         let CreateOptions {
             fork: fork_request,

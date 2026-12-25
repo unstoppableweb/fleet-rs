@@ -540,13 +540,27 @@ impl RemoteService {
         Ok(())
     }
 
+    async fn slack_configured(&self) -> bool {
+        use fleet_store::kv::has_prefix as has;
+        let on = {
+            let i = self.inner.lock();
+            let c = &i.messaging.settings.channels["slack"];
+            c.enabled || c.worktree.is_some() || i.messaging.slack_account.is_some()
+        } || !self.inner.lock().slack.threads.is_empty();
+        on || self
+            .store
+            .read(|d| Ok(has(d, "remote.slack-owner/")? || has(d, "remote.slack/")?))
+            .await
+            .unwrap_or(true)
+    }
+
     pub(crate) async fn inherit_slack_owner(
         &self,
         sources: &[SessionId],
-        mut fail_closed: bool,
+        unknown_caller: bool,
         id: SessionId,
-    ) -> ServiceResult<()> {
-        let mut owner: Option<String> = None;
+    ) -> ServiceResult<bool> {
+        let (mut owner, mut fail_closed) = (None::<String>, false);
         for &src in sources {
             match load::<(String, String)>(&self.store, format!("remote.slack-owner/{src}")).await {
                 Ok(None) => {}
@@ -558,11 +572,13 @@ impl RemoteService {
                 _ => fail_closed = true,
             }
         }
+        let clamped = unknown_caller && !fail_closed && self.slack_configured().await;
+        fail_closed |= clamped;
         if fail_closed || owner.is_some() {
             let acct = (!fail_closed).then_some(owner.as_deref()).flatten();
             self.write_slack_owner(id, acct).await?;
         }
-        Ok(())
+        Ok(clamped)
     }
 
     pub(crate) async fn slack_turn_gate(

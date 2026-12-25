@@ -12947,7 +12947,7 @@ controller code over the stub relay.
   Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
   Fleet writes `remote.slack-owner/<id>` (origin and account) before creating a Slack chat and when reusing an older Slack chat that lacks it. An older Slack chat not yet reused has no binding.
   Delegates share that root. A fork made by the local person in the app or CLI has no binding and keeps its mode; a fork or new chat made by an agent (or an MCP bridge fork) copies the binding, or falls back to Ask if no record can be read.
-  When the Slack limit drops, Fleet refuses new Fleet-started turns above it, including recovery, retries and scheduled messages. A missing or unreadable level or record means Ask.
+  When the Slack limit drops, Fleet refuses new Fleet-started turns above it, including recovery, retries and scheduled messages. A missing or unreadable level or an unreadable record means Ask; a missing record means no check.
   A running turn may finish (a harness can also start a follow-up turn on its own before Fleet sees it). For Fleet-started turns, only direct local input from the person in the app or CLI keeps the chat's mode without this check; an external MCP bridge is not exempt.
   Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.

@@ -16004,6 +16004,79 @@ mod leases {
     }
 
     #[tokio::test]
+    async fn slack_unknown_caller_clamps_only_when_slack_is_configured() {
+        use fleet_daemon::ctx::{Evidence, SessionCaller};
+        use fleet_protocol::handshake::ClientKind::Cli;
+        let (rig, _provider) = slack_rig().await;
+        let kernel = &rig.kernel;
+        let mut events = kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), None)
+            .expect("subscribe");
+        let mut unknown = RequestCtx::internal();
+        unknown.caller = Caller::Session(SessionCaller {
+            session: None,
+            harness: None,
+            evidence: Evidence::Tree,
+        });
+        unknown.client.kind = Cli;
+        let mut req = rig.create_in_worktree(None);
+        req.harness = HarnessRef::new(HarnessKind::Codex);
+        req.permission_mode = Some(PermissionMode::FullAccess);
+        let without_slack = kernel.sessions.create(&unknown, req.clone()).await.unwrap();
+        let key = format!("remote.slack-owner/{}", without_slack.id);
+        let record = kernel
+            .deps
+            .store
+            .read(move |db| fleet_store::kv::get(db, &key))
+            .await
+            .unwrap();
+        assert!(record.is_none());
+        let internal = RequestCtx::internal();
+        let turn = kernel
+            .sessions
+            .send_turn(&internal, without_slack.id, TurnInput::text("allowed"))
+            .await
+            .unwrap();
+        wait::turn_ended(kernel, without_slack.id, turn).await;
+        slack_settings(kernel, rig.worktree, true, true).await;
+        let with_slack = kernel.sessions.create(&unknown, req).await.unwrap();
+        let key = format!("remote.slack-owner/{}", with_slack.id);
+        let record = kernel
+            .deps
+            .store
+            .read(move |db| fleet_store::kv::get(db, &key))
+            .await
+            .unwrap();
+        assert_eq!(record, Some(vec![]));
+        let error = kernel
+            .sessions
+            .send_turn(&internal, with_slack.id, TurnInput::text("blocked"))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("Slack"));
+        let notice = tokio::time::timeout(WAIT, async {
+            loop {
+                if let EventBody::Session { event, .. } = next_body(&mut events).await
+                    && let EventKind::Notice { notice } = event.kind
+                    && notice.code == "slack_caller_unknown"
+                {
+                    assert_ne!(event.session, without_slack.id);
+                    if event.session == with_slack.id {
+                        break notice;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("unknown-caller Ask notice");
+        assert_eq!(notice.severity, fleet_core::event::Severity::Warning);
+        assert!(notice.message.contains("Ask"));
+        assert!(notice.message.contains("Fleet app"));
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn slack_permission_follows_the_signed_in_account() {
         use PermissionMode::{Ask, FullAccess};
         use fleet_core::Change::Keep;
