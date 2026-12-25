@@ -1183,7 +1183,8 @@ fleet wt new app --reuse app/fix-y --base origin/main --branch fix-z   # exactly
 fleet wt recycle app/fix-x --undo                            # take the mark back
 ```
 
-- `recycle` without `--force` is refused while sessions are live or changes are uncommitted.
+- `recycle` without `--force` is refused while sessions are live, changes are uncommitted or a file
+  that Git ignores lies directly in the main folder. `--reuse` makes the same check.
   `recycle` and `--reuse` count commits of a detached `HEAD` that are on no branch as changes.
   `--force` stops the sessions and marks it anyway. Recycling itself discards nothing.
 - Bare `--reuse` takes the most recently recycled checkout of the project that is still clean;

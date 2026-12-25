@@ -963,7 +963,7 @@ impl Inner {
                             {
                                 return Err(refuse("checkout directory changed"));
                             }
-                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin)));
+                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin, keep)));
                         }
                         return Err(refuse(
                             "it is not the checkout that fleet made for this worktree",

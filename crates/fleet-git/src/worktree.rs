@@ -556,8 +556,14 @@ pub async fn trash_path_with_deletion(
     move_path(path, trash_dir, deleted, None).await
 }
 
-async fn last_removal_check(runner: &GitRunner, path: &Path, admin: &Path) -> Result<(), GitError> {
+async fn last_removal_check(
+    runner: &GitRunner,
+    path: &Path,
+    admin: &Path,
+    keep: &[CompactString],
+) -> Result<(), GitError> {
     let modules = crate::status::has_submodules(runner, path, admin).await;
+    crate::status::refuse_ignored_files(runner, path, keep).await?;
     let (status, names) = crate::status::status_for_removal(runner, path)
         .await
         .map_err(|e| match e {
@@ -597,7 +603,7 @@ async fn move_path(
         let admin = pin
             .worktree_admin()
             .ok_or_else(|| GitError::RemovalRefused("missing registration".into()))?;
-        last_removal_check(runner, path, admin).await?;
+        last_removal_check(runner, path, admin, &pin.keep).await?;
         Some(pin)
     } else {
         None

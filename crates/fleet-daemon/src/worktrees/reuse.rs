@@ -10,7 +10,7 @@ use fleet_core::model::{
 };
 use fleet_core::{OperationId, ProjectId, Slug, Timestamp, WorktreeId};
 use fleet_git::reuse::Reset;
-use fleet_git::status::{check_reset, refuse_ignored_files};
+use fleet_git::status::check_reset;
 use fleet_git::{GitCall, GitError, Priority};
 use fleet_protocol::event::EventBody;
 use fleet_protocol::response::{
@@ -246,11 +246,8 @@ impl Inner {
                     row.slug
                 )));
             }
-            let mut checked = check_reset(&self.deps.git, &row.path, &[], Reset::Recycled).await;
-            if checked.is_ok() {
-                let keep = kept_roots(&self.project(req.project).await?);
-                checked = refuse_ignored_files(&self.deps.git, &row.path, &keep).await;
-            }
+            let keep = kept_roots(&self.project(req.project).await?);
+            let checked = check_reset(&self.deps.git, &row.path, &keep, Reset::Recycled).await;
             let refused = match checked {
                 Ok(()) => return Ok(Some((claim, row))),
                 Err(GitError::RemovalRefused(why)) => format!(

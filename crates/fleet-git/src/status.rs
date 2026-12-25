@@ -19,7 +19,9 @@ use crate::diffstat::{
     CommittedCache, DiffBase, DiffCache, DiffInputs, UncommittedCache, parse_shortstat,
 };
 use crate::error::GitError;
-use crate::parse::{TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, status_paths};
+use crate::parse::{
+    TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, path_from_bytes, status_paths,
+};
 use crate::reuse::{Reset, is_inside_kept_root};
 use crate::runner::{GitCall, GitRunner, Priority, STDERR_CAP};
 use crate::untracked::{MAX_UNTRACKED_LISTING_BYTES, count_untracked, fingerprint};
@@ -88,6 +90,8 @@ pub async fn refuse_ignored_files(
             let entry = entry?;
             let name = entry.file_name();
             if entry.file_type()?.is_file() && name != ".git" && name != ".DS_Store" {
+                // Git reads a name that starts with `:` as a pattern.
+                files.extend_from_slice(b"./");
                 files.extend_from_slice(name.as_encoded_bytes());
                 files.push(0);
             }
@@ -96,11 +100,10 @@ pub async fn refuse_ignored_files(
     });
     let files = files.await.map_err(|e| failed(e.to_string()))?;
     let files = files.map_err(|e| failed(e.to_string()))?;
-    let call = worktree_call(
-        path,
-        Priority::Interactive,
-        ["check-ignore", "-z", "--stdin"],
-    );
+    // The look at the index would read each name as a pattern, so a tracked
+    // `a1` would hide an ignored `a[1]`. The next call asks for the tracked ones.
+    let args = ["check-ignore", "--no-index", "-z", "--stdin"];
+    let call = worktree_call(path, Priority::Interactive, args);
     let out = git.run(call.stdin(files).check(false)).await;
     let out = out.map_err(|e| failed(e.to_string()))?;
     // 0: some are ignored. 1: none is.
@@ -110,15 +113,34 @@ pub async fn refuse_ignored_files(
         ));
     }
     let names = out.stdout.split(|byte| *byte == 0);
-    let names = names.filter(|name| !name.is_empty() && !is_inside_kept_root(name, keep));
-    let names: Vec<_> = names.map(String::from_utf8_lossy).take(5).collect();
+    let names = names.filter_map(|name| name.strip_prefix(b"./"));
+    let mut names: Vec<_> = names
+        .filter(|name| !is_inside_kept_root(name, keep))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let args = ["ls-files", "-z", "--"].map(std::ffi::OsString::from);
+    let paths = names
+        .iter()
+        .map(|name| path_from_bytes(name).into_os_string());
+    let call = worktree_call(path, Priority::Interactive, args.into_iter().chain(paths));
+    let tracked = git.run(call.env("GIT_LITERAL_PATHSPECS", "1")).await;
+    let tracked = tracked.map_err(|e| failed(e.to_string()))?.stdout;
+    names.retain(|name| !tracked.split(|byte| *byte == 0).any(|other| other == *name));
+    let names: Vec<_> = names
+        .into_iter()
+        .map(String::from_utf8_lossy)
+        .take(5)
+        .collect();
     if names.is_empty() {
         return Ok(());
     }
     Err(GitError::RemovalRefused(format!(
         "it has files that Git ignores: {names:?}. Move them out. Or list \
-         them in the paths that a reuse keeps (`fleet project set --reuse-keep`): a removal \
-         deletes those"
+         them in the paths that a reuse keeps (`fleet project set <project> --reuse-keep`), \
+         together with the paths that are in that list now: the flag replaces it. A removal \
+         deletes the listed files"
     )))
 }
 
@@ -161,6 +183,9 @@ pub async fn check_reset(
     }
     if status.branch.is_none() {
         refuse_unnamed_commits(git, path).await?;
+    }
+    if reset == Reset::Recycled {
+        refuse_ignored_files(git, path, keep).await?;
     }
     Ok(())
 }
