@@ -18839,7 +18839,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
     use uuid::Uuid;
 
     let echo_budget = Duration::from_secs(16);
-    tokio::time::timeout(
+    Box::pin(tokio::time::timeout(
         WAIT + echo_budget * u32::try_from(batches).unwrap() + WAIT,
         async {
             let rig = Rig::new().await;
@@ -19144,7 +19144,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                 );
             }
         },
-    )
+    ))
     .await
     .unwrap();
 }
