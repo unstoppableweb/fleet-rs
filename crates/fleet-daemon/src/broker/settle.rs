@@ -457,10 +457,7 @@ impl Inner {
             tracing::debug!(session = %child, turn = %ev.turn, "end_unconfirmed");
             return;
         }
-        let mut outcome = if ev.report_wait_close
-            && ev.source != TurnEndSource::ReportPark
-            && ev.outcome != TurnOutcome::Completed
-        {
+        let mut outcome = if ev.report_wait_close && ev.source != TurnEndSource::ReportPark {
             Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()))
         } else {
             outcome_of(&ev.outcome)
@@ -568,17 +565,12 @@ impl Inner {
                 |ended| Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent),
             );
         }
-        let mut waiting = outcome.status == DelegationStatus::Completed
+        let waiting = outcome.status == DelegationStatus::Completed
             && matches!(proof.evidence, EndEvidence::Confirmed(_))
             && (ev.background
                 || st.kids_of(child) > 0
                 || Self::report_work(&st, child)
                 || st.has_waiting_person_send(root, child));
-        // The session ends now, so the run cannot wait for its other work.
-        if waiting && ev.report_wait_close && ev.source != TurnEndSource::ReportPark {
-            outcome = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
-            waiting = false;
-        }
         if !waiting && !retry_turn && ev.source != TurnEndSource::ReportPark {
             if eligible && capacity.is_some() {
                 outcome.capacity_exhausted = true;

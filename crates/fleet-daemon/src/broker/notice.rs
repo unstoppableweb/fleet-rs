@@ -167,6 +167,9 @@ fn line(e: &NoticeEntry) -> String {
     } else {
         s.push_str("; call fleet_delegate_output for details");
     }
+    if because(e, "resume_failed") {
+        s.push_str(". Look for an answer in its transcript before you start the work again");
+    }
     for (index, child) in e.unconfirmed_children.iter().enumerate() {
         let start = if index == 0 {
             "\nIt may not have read the reports of "

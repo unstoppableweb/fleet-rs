@@ -182,8 +182,9 @@ delivery is not retried. Inspection does not accept a report or change its wake.
 A final completed turn keeps `completed` and its answer. If Fleet could not confirm
 a child report, the notice and `unconfirmed_children` in the output name the child,
 unless the delegate read that result with `fleet_delegate_output`. They name at most
-eight children; `fleet_delegates` with `status: delivery` lists all. A failed reopen or a wait that ends without a
-completed turn can still give `failed (resume_failed)`.
+eight children; `fleet_delegates` with `status: delivery` lists all. A failed reopen, a wait that ends without a
+completed turn, or a session that Fleet ends during a report wait gives `failed (resume_failed)`.
+Its transcript can hold an answer: look there before you start the work again.
 
 Rows in the other views carry `status`
 (`queued`, `running`, `completed`, `failed`, `stopped`), `phase` (`queued`, `starting`,

@@ -18794,16 +18794,6 @@ async fn cutover_steer_submission_crash_before_echo_commit() {
 
 #[tokio::test]
 async fn cutover_confirmed_turn_end_survives_unconfirmed_report_wait_exit() {
-    unconfirmed_report_wait_exit(false).await;
-}
-
-/// The session ends, so nothing can wait for the other child.
-#[tokio::test]
-async fn cutover_unconfirmed_report_wait_exit_with_a_running_child_is_not_a_completion() {
-    unconfirmed_report_wait_exit(true).await;
-}
-
-async fn unconfirmed_report_wait_exit(sibling: bool) {
     use fleet_core::event::{EventKind, Notice, Severity, TurnOutcome};
     use fleet_protocol::event::{EventBody, SubscriptionFilter};
     use fleet_store::broker_delivery::{GenerationId, generation};
@@ -18820,9 +18810,6 @@ async fn unconfirmed_report_wait_exit(sibling: bool) {
         };
         let inner = rig.inner();
         let child = rig.root().await;
-        if sibling {
-            rig.long_delegate(parent).await;
-        }
         {
             let mut state = inner.state.lock();
             let run = state.runs.get_mut(&parent).unwrap();
@@ -18895,16 +18882,21 @@ async fn unconfirmed_report_wait_exit(sibling: bool) {
             .unwrap()
             .unwrap()
             .record;
-        if sibling {
-            assert_eq!(record.status, DelegationStatus::Failed);
-            assert_eq!(record.reason.as_deref(), Some("resume_failed"));
-            let result = record.latest_result().unwrap();
-            assert!(result.excerpt.contains(&child.to_string()));
-        } else {
-            assert_eq!(record.status, DelegationStatus::Completed);
-            assert_eq!(record.reason, None);
-        }
+        assert_eq!(record.status, DelegationStatus::Failed);
+        // Its waiting reports can be gone, so it is no completion for the parent.
+        assert_eq!(record.reason.as_deref(), Some("resume_failed"));
+        assert!(
+            record
+                .latest_result()
+                .unwrap()
+                .excerpt
+                .contains(&child.to_string())
+        );
         assert!(!inner.state.lock().runs.contains_key(&parent));
+        let state = inner.state.lock();
+        let text = super::notice::notice_text(state.notices[&root].entries());
+        assert!(text.contains("answer in its transcript"), "{text}");
+        drop(state);
         release_settle.send(()).unwrap();
         rig.kernel.shutdown().await;
     })

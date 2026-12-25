@@ -10226,8 +10226,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     confirm earlier child reports. The result stores up to eight children whose
     results the delegate did not read with `fleet_delegate_output` in
     `unconfirmed_children`, for the parent notice and `fleet_delegate_output`.
-    This does not release the reports for another delivery. A completed turn
-    whose session ends while the run still has other work is `resume_failed`.
+    This does not release the reports for another delivery. When Fleet ends the
+    session in a report wait, the run is `resume_failed`, also if its turn completes.
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
