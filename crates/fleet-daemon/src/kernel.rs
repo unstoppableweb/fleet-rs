@@ -717,7 +717,7 @@ impl LocalReadGuard {
                 let (lock, marked) = ready!(check.as_mut().poll(cx));
                 pending = None;
                 if marked.map_err(|_| Self::github_refused())? {
-                    let message = "This chat got a message from the web, so Fleet does not lend its GitHub access here.";
+                    let message = fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL;
                     let error = ServiceError::new(fleet_protocol::ErrorCode::Unauthorized, message);
                     return Poll::Ready(Ok(Err(error)));
                 }

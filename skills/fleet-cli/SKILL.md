@@ -293,7 +293,7 @@ For session callers: This works only in Claude sessions now. Support for Codex a
 The session needs a matching credential and process tree. It still needs full access when the answer starts.
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
-Fleet refuses reads from session trees with an external root mark, including Slack sessions and their forks.
+Fleet refuses reads from session trees with an external root mark, including Slack sessions, chats with web input, and their forks.
 If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
 Fleet checks the mark again before the first reply byte, even if the read started before the chat received a web message.
 Do not supply GitHub credentials.

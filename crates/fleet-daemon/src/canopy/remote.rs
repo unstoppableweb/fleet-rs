@@ -81,6 +81,8 @@ pub enum HostedError {
     Missing,
     #[error("This chat is busy. No message was sent.")]
     Busy,
+    #[error("This chat is not running. Waiting will not help. No message was sent.")]
+    NotRunning,
     #[error("This key was used for a different message.")]
     Mismatch,
     #[error("Fleet refused this message.")]

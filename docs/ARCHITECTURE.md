@@ -12546,14 +12546,16 @@ an index update. Plan and Ask permit messages. Higher modes do not. A refusal st
 only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
 `remote.external-root/<session id>` marks a root created from outside input. Fleet writes the mark
 before it saves a Slack-created session or a fork that inherits the mark. A fork checks and writes
-the mark within its admission deadline. A keyed replay returns the same fork. Startup imports missing
+the mark within its admission deadline, and checks again after taking the source hold before saving
+the fork row. A keyed replay returns the same fork. Startup imports missing
 marks from Slack maps in the background. If a map cannot be decoded, Fleet logs its key once per start
 and marks forks permanently, not new local sessions. Fleet retries an unfinished
 import before it accepts a Slack message or checks a session's root mark for a live pull request
 read. The active thread map comes from the imported data.
 
 For hosted input a key is per chat, shared by all hosted agents of the admitted Canopy account on this installation.
-Retries match the message ID and exact text and wait for the same start before the busy check.
+Agents of one account can see each other's first result for a known key.
+Retries match the command ID, message ID and exact text and wait for the same start before the busy check.
 Only a visible idle top-level chat can accept input. The acceptance transaction first writes the lifetime root mark.
 An earlier refusal leaves no new mark. The last authority check at dispatch can refuse after marking.
 Handoff does not prove execution. Check the chat if unsure. Fleet never resends. No hosted send channel is open.

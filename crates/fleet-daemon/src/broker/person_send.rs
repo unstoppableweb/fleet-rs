@@ -93,6 +93,7 @@ impl Broker {
     ) -> Result<crate::canopy::remote::HostedStart, crate::canopy::remote::HostedError> {
         use crate::canopy::remote::{HostedError, HostedStart as Start};
         use HostedError::{Busy, Missing, Refused, Unconfirmed};
+        use fleet_protocol::SessionStateKind::{Failed, Parked, Starting, Stopped};
         use fleet_protocol::response::TurnReplay;
         let inner = &self.inner;
         let id = request.chat;
@@ -139,9 +140,12 @@ impl Broker {
             let send = sessions.send_checked(&ctx, id, input, guard.clone(), commit, owned);
             sent = Some(match send.await {
                 Ok(turn) => turn,
-                Err(error) if error.actual_state.is_some() => return Err(Busy),
-                Err(error) if error.not_sent => return Err(Refused),
-                Err(_) => return Err(Unconfirmed),
+                Err(error) => match error.actual_state {
+                    Some(Starting | Running | AwaitingApproval) => return Err(Busy),
+                    Some(Parked | Stopped | Failed) => return Err(HostedError::NotRunning),
+                    state if state.is_some() || error.not_sent => return Err(Refused),
+                    _ => return Err(Unconfirmed),
+                },
             });
             stored = lookup().await.map_err(|_| Unconfirmed)?;
         }
