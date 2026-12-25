@@ -87,18 +87,43 @@ impl EnvPolicy {
         ];
         let mut values = Vec::new();
         let mut add = |name: OsString, value: OsString, inherited: bool| {
-            if let Some((_, rest)) = value.to_str().and_then(|url| url.split_once("://"))
-                && let Some(authority) = rest.split(['/', '?', '#']).next()
-                && let Some((login, _)) = authority.rsplit_once('@')
-                && let Some((_, pass)) = login.split_once(':')
-                && !pass.is_empty()
-            {
+            let text = value.to_string_lossy();
+            let mut found = Vec::new();
+            let mut address = |url: &str, part: &str| {
+                let (scheme, _) = url.split_once("://").unwrap_or_default();
+                let Some((login, host)) = part.rsplit_once('@') else {
+                    return;
+                };
+                let (user, pass) = login.split_once(':').unwrap_or_default();
+                let host = host.split(['/', '?', '#']).next().unwrap_or_default();
+                let ok = |ch: char| ch.is_alphanumeric() || ".-_:[]".contains(ch);
+                let bare = user != "mailto" && !host.is_empty() && host.chars().all(ok);
+                if !pass.is_empty()
+                    && !user.contains(['/', '?', '#'])
+                    && (bare || !scheme.is_empty())
+                {
+                    found.push((url.to_owned(), pass.to_owned()));
+                }
+            };
+            // The complete value first: a password can hold a separator of a list.
+            if let Some((_, rest)) = text.split_once("://") {
+                address(
+                    &text,
+                    rest.split(['/', '?', '#']).next().unwrap_or_default(),
+                );
+            }
+            for url in text.split(|ch: char| ",;|".contains(ch) || ch.is_whitespace()) {
+                let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+                address(url, rest.split(['/', '?', '#']).next().unwrap_or_default());
+                address(url, rest);
+            }
+            found.dedup();
+            for (url, pass) in found {
                 let key = name.to_string_lossy().into_owned();
                 if pass.chars().filter(|ch| !ch.is_whitespace()).count() >= 8 {
-                    values.push((key.clone(), pass.to_owned()));
+                    values.push((key.clone(), pass));
                 }
-                values.push((key, value.to_string_lossy().into_owned()));
-                return;
+                values.push((key, url));
             }
             #[cfg(windows)]
             let readable = |key: &str| crate::windows_env_key_eq(&name, OsStr::new(key));
@@ -329,6 +354,8 @@ pub enum Priority {
 /// Everything needed to start one child. Build with the chained setters.
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
+    /// Asked about the original stderr text; only the answer is kept.
+    pub stderr_probe: Option<fn(&str) -> bool>,
     pub(crate) program: OsString,
     pub(crate) args: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,
@@ -349,6 +376,7 @@ impl SpawnSpec {
     pub fn new(program: impl AsRef<OsStr>) -> Self {
         Self {
             program: program.as_ref().to_os_string(),
+            stderr_probe: None,
             args: Vec::new(),
             cwd: None,
             env: EnvPolicy::default(),

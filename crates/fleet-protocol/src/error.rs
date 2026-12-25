@@ -22,6 +22,7 @@ pub enum ErrorCode {
     Conflict,
     /// Conditional send refused without side effects; see `actual_state`.
     StateMismatch,
+    StartedCleanupPending,
     /// The daemon (or a dependency) cannot serve the request right now.
     Unavailable,
     /// A capacity limit (admission control, quotas) was hit.

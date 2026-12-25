@@ -110,8 +110,9 @@ const COMPACTION_TAIL_BYTES: usize = 1024 * 1024;
 /// after it failed.
 const ARCHIVE_RETRY_PAUSE: Duration = Duration::from_secs(5);
 
-/// Longest a teardown waits for the thread's open lock before it quarantines
-/// (see [`Lease::quarantine`]); after it, it retires. Small, so the three
+/// Longest a teardown waits for the thread's open lock and the log write (see
+/// [`Lease::quarantine`]). After it, a missing lock retires the server, and a
+/// late write goes on. Small, so the three
 /// teardown steps, this wait and the stop ladder stay below the 16 s grace.
 const QUARANTINE_LOCK_WAIT: Duration = Duration::from_millis(500);
 

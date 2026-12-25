@@ -56,6 +56,10 @@ pub enum ReaperKind {
     /// Always the portable path (`SIGCHLD`-driven on macOS). Named for the
     /// `tokio::process` path it replaced (ignored on Windows).
     Tokio,
+    #[cfg(feature = "test-support")]
+    FailRegistration,
+    #[cfg(feature = "test-support")]
+    MissingStdout,
 }
 
 impl ReaperKind {
@@ -593,6 +597,17 @@ pub(crate) fn start(
 /// Must be called inside a Tokio runtime and without the environment lock.
 #[cfg(not(windows))]
 pub(crate) fn register(child: RawChild, kind: ReaperKind) -> io::Result<Spawned> {
+    #[cfg(all(unix, feature = "test-support"))]
+    if let ReaperKind::FailRegistration | ReaperKind::MissingStdout = kind
+        && child.proof.is_some()
+    {
+        let mut child = child;
+        if let Some(mut pipe) = child.process.stdout.take() {
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        }
+        FAIL_PIPE.set(kind == ReaperKind::FailRegistration);
+        return register_polled(child);
+    }
     #[cfg(target_os = "macos")]
     if kind == ReaperKind::Auto
         && let Some(reaper) = kqueue::global()
@@ -796,9 +811,10 @@ fn non_echild_wait_error_retains_handle() {
     );
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(any(test, feature = "test-support"), unix))]
 thread_local! {
     pub(crate) static FAIL_PIPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
     pub(crate) static DRAIN: std::cell::Cell<Option<oneshot::Receiver<()>>> = const { std::cell::Cell::new(None) };
 }
 
@@ -810,7 +826,7 @@ fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
     let stdout = child.process.stdout.take();
     let stderr = child.process.stderr.take();
     let pipes = (|| -> io::Result<Pipes> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if FAIL_PIPE.replace(false) {
             return Err(io::ErrorKind::Other.into());
         }

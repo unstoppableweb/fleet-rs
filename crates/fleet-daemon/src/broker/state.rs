@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -332,6 +333,7 @@ impl Spawning {
                 reason,
                 silent,
                 at: Instant::now(),
+                unsent: Arc::default(),
             },
         );
         self.cancel.cancel();
@@ -1375,6 +1377,8 @@ pub(crate) struct StopIntent {
     pub(crate) silent: bool,
     /// When it was recorded (see [`INTENT_TTL`]).
     pub(crate) at: Instant,
+    /// The held follow-ups that this stop took.
+    pub(super) unsent: Arc<OnceLock<Vec<Uuid>>>,
 }
 
 /// Rate limit of one sender of agent messages, as credit in milliseconds:
@@ -2470,6 +2474,7 @@ impl State {
                 reason: reason.into(),
                 silent,
                 at: Instant::now(),
+                unsent: Arc::default(),
             },
         );
     }

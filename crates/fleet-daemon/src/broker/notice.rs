@@ -1503,8 +1503,9 @@ impl Inner {
         let (entries, life, mail, mail_life, kids) = {
             let mut st = self.state.lock();
             let limits = self.limits();
+            let wait = matches!(from, TurnFrom::HeldPerson) && st.startup_wake_held(session);
             let (entries, life) = match st.notices.get_mut(&session) {
-                Some(n) if takes_notices && !n.is_empty() && !n.delivering => {
+                Some(n) if takes_notices && !wait && !n.is_empty() && !n.delivering => {
                     if matches!(from, TurnFrom::HeldPerson) && self.delivery.get().is_some() {
                         return PreparedTurn {
                             refused_for_reports: true,
