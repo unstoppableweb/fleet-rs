@@ -1348,6 +1348,9 @@ impl Inner {
             return scope;
         }
         st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
+        if ev.state == SessionState::Stopped && !shutting_down {
+            self.drop_held_followup(&mut st, ev.session);
+        }
         if delivery {
             st.senders.remove(&ev.session);
             st.cancel_waiting_person_sends(ev.session);
@@ -3074,6 +3077,7 @@ impl Inner {
             for mut entry in page.iter().filter_map(durable_entry) {
                 Self::mark_released(&mut st, parent, &mut entry);
                 entry.hold = if wakes && super::notice::waited(&entry) {
+                    st.hold_startup_wake(parent);
                     Hold::UntilOpen
                 } else {
                     Hold::ForPerson

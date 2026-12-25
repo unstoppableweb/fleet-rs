@@ -594,6 +594,20 @@ impl Connector for SpawnConnector {
         };
         let child = Arc::new(child);
         let probe: Arc<dyn ExitProbe> = Arc::new(ChildProbe(Arc::clone(&child)));
+        // The child list names the server before its first thread, for a restart after a crash.
+        // Before the handshake, because until then a cancelled start drops and stops the child.
+        let listed = tokio::time::timeout(Duration::from_secs(2), async {
+            if let Some(children) = self.supervisor.orphan_registry() {
+                while !children.flush().await {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        });
+        if listed.await.is_err() {
+            tracing::warn!(
+                "The child list does not name a new Codex server yet. If Fleet crashes now, the next start does not know this Codex server."
+            );
+        }
         let connection =
             Connection::connect(stdout, stdin, self.connection.clone(), Some(probe)).await?;
         Ok(Process {
@@ -683,6 +697,45 @@ mod tests {
             expected.as_os_str(),
             "use the executable PATH entry"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_child_list_names_a_new_app_server_before_its_first_thread() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        let script = r#"#!/bin/sh
+read l
+echo '{"id":1,"result":{"userAgent":"x/1"}}'
+cat >/dev/null
+"#;
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("children.json");
+        // The first write fails, and the list does not repeat it for an hour.
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
+        let children = fleet_proc::OrphanRegistry::open_with(&path, Duration::from_hours(1));
+        let supervisor = Supervisor::with_config(fleet_proc::SupervisorConfig {
+            orphans: Some(children.unwrap()),
+            ..fleet_proc::SupervisorConfig::default()
+        });
+        let connector = SpawnConnector::new(supervisor, ConnectionConfig::default());
+        let profile = SpawnProfile::new(&binary, PermissionMode::Ask, [], []);
+        // A start that is cancelled before the list names the server stops it.
+        let start = connector.connect(&profile);
+        let start = tokio::time::timeout(Duration::from_millis(300), start).await;
+        assert!(start.is_err());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(connector.supervisor.live_count(), 0);
+        let (process, ()) = tokio::join!(connector.connect(&profile), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            std::fs::remove_dir(&tmp).unwrap();
+        });
+        let listed = fleet_proc::OrphanRegistry::open(&path).unwrap().inherited();
+        assert_eq!(listed[0].pid, process.unwrap().connection.os_pid().unwrap());
     }
 
     #[test]

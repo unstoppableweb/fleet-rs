@@ -29,7 +29,7 @@ use fleet_core::model::{
 };
 use fleet_core::{Change, SessionId, TurnId};
 use fleet_daemon::bus::Delivery;
-use fleet_daemon::ctx::RequestCtx;
+use fleet_daemon::ctx::{Caller, Evidence, RequestCtx, SessionCaller};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths, ServiceError};
 use fleet_harness::fake::{FakeConfig, FakeDriver};
 use fleet_harness::{EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec};
@@ -125,6 +125,8 @@ struct Log {
     fake_fails: AtomicBool,
     history_limit: AtomicBool,
     open_error: Mutex<Option<HarnessError>>,
+    /// The next open reports here and never answers.
+    open_hangs: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Each opened harness session's event sink, in open order.
     sinks: Mutex<Vec<EventSink>>,
 }
@@ -227,6 +229,11 @@ impl HarnessDriver for Probe {
             return Err(HarnessError::Unavailable("probe refuses to open".into()));
         }
         self.log.open_error.lock().take().map_or(Ok(()), Err)?;
+        let hangs = self.log.open_hangs.lock().take();
+        if let Some(entered) = hangs {
+            entered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }
         let mut spec = spec;
         // The inner fake is the Fake kind whatever this probe reports.
         spec.harness.kind = HarnessKind::Fake;
@@ -3092,6 +3099,32 @@ async fn a_return_resumes_the_earlier_conversation() {
     rig.queue(s.id, CLAUDE, None, false).await.unwrap();
     rig.turn(s.id, "on claude now").await.unwrap();
     rig.queue(s.id, FAKE, None, false).await.unwrap();
+    // A return that Fleet ends itself keeps the earlier conversation.
+    for leaves in [true, false] {
+        *rig.log.open_error.lock() = Some(HarnessError::AuthorityChanged);
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Session(SessionCaller {
+            session: Some(SessionId::new()),
+            harness: None,
+            evidence: Evidence::Credential,
+        });
+        let (log, cancel) = (Arc::clone(&rig.log), ctx.cancel.clone());
+        let guard: fleet_daemon::reach::SendGuard = Arc::new(move || {
+            let repeated = log.open_error.lock().is_none();
+            if repeated && leaves {
+                cancel.cancel();
+            }
+            let refused = (repeated && !leaves).then(|| ServiceError::conflict("no reach"));
+            Box::pin(async move { refused.map_or(Ok(()), Err) })
+        });
+        let options = fleet_core::model::SendOptions::default();
+        let (sessions, input) = (&rig.kernel.sessions, TurnInput::text("ended"));
+        let sent = sessions.send_turn_with_options(&ctx, s.id, input, options, Some(guard));
+        assert!(sent.await.unwrap_err().not_sent);
+        let kept = rig.get(s.id).await.handoff.unwrap().earlier;
+        assert_eq!(kept[0].native, on_fake, "leaves={leaves}");
+        rig.queue(s.id, FAKE, None, false).await.unwrap();
+    }
     rig.turn(s.id, "back on fake").await.unwrap();
     let row = rig.get(s.id).await;
     assert_eq!(
@@ -3124,6 +3157,62 @@ async fn a_return_resumes_the_earlier_conversation() {
     );
     let items = rig.items(s.id).await;
     assert!(transitions(&items).last().unwrap().1.resumed);
+}
+
+/// Every other end of a return keeps the conversation for the next switch.
+#[tokio::test]
+async fn only_the_agents_own_answer_drops_the_earlier_conversation() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "first").await.unwrap();
+    let saved = Some(rig.get(id).await.native);
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "away").await.unwrap();
+    let earlier = async || {
+        let handoff = rig.get(id).await.handoff?;
+        handoff.earlier.first().map(|e| e.native.clone())
+    };
+    for end in [
+        HarnessError::Timeout("synthetic"),
+        HarnessError::Closed,
+        HarnessError::Busy,
+        HarnessError::Unavailable("synthetic".into()),
+        HarnessError::Unsupported("synthetic"),
+        HarnessError::Protocol("thread/resume: synthetic".into()),
+        HarnessError::Auth("no rollout found for thread id synthetic".into()),
+        HarnessError::Launch {
+            program: "claude".into(),
+            message: "exit code 1".into(),
+        },
+    ] {
+        let end_text = format!("{end:?}");
+        rig.queue(id, FAKE, None, false).await.unwrap();
+        *rig.log.open_error.lock() = Some(end);
+        rig.turn(id, "back").await.unwrap_err();
+        assert_eq!(earlier().await, saved, "{end_text}");
+    }
+    // Fleet's own limit of 120 seconds. The clock stops only inside the open.
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    let (entered, opening) = tokio::sync::oneshot::channel();
+    *rig.log.open_hangs.lock() = Some(entered);
+    let sending = send_guarded(&rig, id, TurnInput::text("back"), None);
+    opening.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::time::resume();
+    let error = sending.await.unwrap().unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Timeout);
+    assert_eq!(earlier().await, saved);
+    // The agent's own answer.
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    let gone = "thread/resume: no rollout found for thread id synthetic";
+    *rig.log.open_error.lock() = Some(HarnessError::Protocol(gone.into()));
+    rig.turn(id, "back").await.unwrap_err();
+    assert_eq!(earlier().await, None);
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    rig.turn(id, "fresh").await.unwrap();
+    let opens = rig.opens_of(HarnessKind::Fake);
+    assert_eq!(opens.last().unwrap().resume, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

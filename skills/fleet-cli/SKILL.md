@@ -290,6 +290,7 @@ The session needs a matching credential and process tree. It still needs full ac
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
 Fleet refuses reads from session trees with an external root mark, including Slack sessions and their forks.
+If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
 Do not supply GitHub credentials.
 
 One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
@@ -682,7 +683,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Stop a running turn | `fleet session interrupt <ses>` |
 | Free its process, keep it | `fleet session park <ses>` (next `send` resumes) |
 | Remove unsent uploads (person only) | `fleet session discard-staged-uploads <session>`. It removes the unsent staged uploads of that one session (`attachments/<session>/staged`). It keeps sent files and the files of other sessions. It refuses while an upload, another discard, or a send (direct or queued) or an explicit steer that names a staged upload is using that session's staged uploads. A send or an explicit steer that attaches only ordinary local files can proceed while a discard runs. On this refusal, it prints `staged uploads are in use` and exits with code 1. It returns an error if the removal fails. It removes all staged uploads of the session: there is no choice per file and no MCP tool. Use it when a full staged folder (32 files) blocks new uploads for up to 24 hours. A full folder does not block text sends or sends of files that are already staged. |
-| End it | `fleet session stop <ses> [--tree]` |
+| End it | `fleet session stop <ses> [--tree]`. It also ends a reopen that waits for the end of the last run or for a live session; the reopen gets `conflict`. A message that still waits behind a delegate's run is not sent, and its sender's transcript gets a notice. |
 | Bring a stopped one back | `fleet session resume <ses> [--tree]` (nothing sent; reports any model choice still needed); or just `send` to it |
 | Try another direction from here | `fleet session fork <ses>` (new tab beside it, same history and settings) |
 | Free context, same session | `fleet session compact <ses> [--instructions TEXT] [--confirm] [--wait]` |
@@ -1827,6 +1828,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   If Fleet cannot load Codex history during a switch, it keeps the conversation
   but clears the switch. Another send can reach the current harness even with
   the same key. Fix the cause and request the switch again before sending.
+  If Fleet refuses each switch back because the history file is damaged, fork the
+  session and switch the fork, or make a new session (the only way for a delegate,
+  or for an agent that cannot fork).
   A Codex capacity retry uses the current harness and leaves a queued handoff pending.
   Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
   After Fleet confirms the old process exited, a failed transcript write alone
