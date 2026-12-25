@@ -3579,7 +3579,7 @@ mod windows_conn_tests {
         let fake = super::Arc::new(FakeDriver::new(FakeConfig::default()));
         let sup = Supervisor::with_outer_job(
             SupervisorConfig::default(),
-            fleet_proc::create_agents_job().unwrap(),
+            fleet_proc::create_anonymous_job().unwrap(),
         );
         let drv = DriverRegistry::new().with(fake);
         let kernel = Kernel::open(Paths::new(home.path()), cfg, drv, sup)

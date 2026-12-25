@@ -290,6 +290,7 @@ The session needs a matching credential and process tree. It still needs full ac
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
 Fleet refuses reads from session trees with an external root mark, including Slack sessions and their forks.
+If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
 Do not supply GitHub credentials.
 
 One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
@@ -1827,6 +1828,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   If Fleet cannot load Codex history during a switch, it keeps the conversation
   but clears the switch. Another send can reach the current harness even with
   the same key. Fix the cause and request the switch again before sending.
+  If Fleet refuses each switch back because the history file is damaged, fork the
+  session and switch the fork, or make a new session (the only way for a delegate,
+  or for an agent that cannot fork).
   A Codex capacity retry uses the current harness and leaves a queued handoff pending.
   Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
   After Fleet confirms the old process exited, a failed transcript write alone

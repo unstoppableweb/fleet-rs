@@ -380,6 +380,7 @@ pub struct ClosePauses {
     pub job_inspection: TestPause,
     pub job_closing: TestPause,
     pub job_start: Arc<TestPause>,
+    pub job_reply: TestPause<String>,
 }
 
 #[cfg(feature = "test-support")]

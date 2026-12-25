@@ -521,6 +521,7 @@ Create and change things:
 - `fleet_session_fork` - start a new session from a settled session's history, beside
   it in the same worktree; it ends idle, titled `<title> (fork)`. Refused, with the
   reason, mid-turn, with no history yet, or when the harness cannot fork.
+  If Fleet cannot read a stored origin map, the fork keeps an external mark even after repair. A new local session does not get this mark.
   The new row inherits the source's current `labels` map. The copied transcript
   omits all source `session_labels` items.
   A repaired source is refused with `Conflict`: MCP cannot fork it. A verified
@@ -829,6 +830,9 @@ session stays on its harness; the transcript records each handoff (`harness_tran
 If Fleet cannot load Codex history, it keeps the conversation but clears the switch.
 Do not repeat the send, even with the same key: it can reach the current harness.
 Fix the cause and request the switch again with `fleet_session_set` before sending.
+If Fleet refuses each switch back because the history file is damaged, fork the session and
+switch the fork, or make a new session (the only way for a delegate, or for an agent that
+cannot fork).
 Fleet refuses handoffs to ACP agents that require an account proxy at queue time
 and on saved handoffs. It does not launch the target. Queue requests return `Unsupported`,
 also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.

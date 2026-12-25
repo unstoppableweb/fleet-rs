@@ -312,6 +312,8 @@ impl fmt::Display for ApprovalRow {
     }
 }
 
+pub const STALE_APPROVAL_REASON: &str = "approved before the update, or the extension changed";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPage {
     pub rows: Vec<ApprovalRow>,
@@ -319,6 +321,17 @@ pub struct ApprovalPage {
     pub unseen: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_totals: Option<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_count: Option<usize>,
+}
+
+impl ApprovalPage {
+    pub fn stale_notice(&self) -> Option<String> {
+        let count = self.stale_count.filter(|count| *count > 0)?;
+        Some(format!(
+            "Stale extension approvals: {count} ({STALE_APPROVAL_REASON}). Review again."
+        ))
+    }
 }
 
 /// The member and full grant set the person reviewed, independent of plugin selection.

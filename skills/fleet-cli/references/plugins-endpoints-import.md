@@ -121,6 +121,8 @@ does not prove who made it. A project change does not revoke session copies.
 `fleet project plugins <project> --disable-extension ID` reports copies with the
 plugin on and off (`copies` in JSON). The list includes both. Text quotes titles.
 Totals come from the last page. If the rows do not match, run the list again.
+Text counts stale approvals separately. A Fleet update or a change to the
+extension can require another review. JSON lists only current approvals.
 An older daemon shows available rows and a notice instead of totals. Only the owner restarts Fleet.
 With `extensions.approval_snapshot`, a list over 16,384 rows, 16 MiB total or
 64 KiB per row returns no rows. The error gives the limit and the amount found.
