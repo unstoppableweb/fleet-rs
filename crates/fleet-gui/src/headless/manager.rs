@@ -580,6 +580,8 @@ fn approval_shots(
     page.rows.insert(0, new);
     page.unseen = 1;
     capture(app, "new", &page)?;
+    let mut restored = page.clone();
+    restored.rows[1].key.generation += 1;
     let expected = "Approval for notes is off in project demo. Session copies stay approved: 1 on, 1 off. You can remove their approvals below.";
     for (index, action) in [(0, ApprovalAction::Seen), (1, ApprovalAction::Disable)] {
         let key = page.rows[index].key.clone();
@@ -678,6 +680,9 @@ fn approval_shots(
     let note = app.with_state(|s, _| s.manager.approval_note.clone());
     expect(note == Some(Ok(expected.into())), "project approval notice")?;
     capture(app, "disabled", &page)?;
+    capture(app, "restored", &restored)?;
+    let cleared = app.with_state(|s, _| s.manager.approval_note.is_none());
+    expect(cleared, "a new project approval must clear the off notice")?;
     page.session_totals = None;
     page.rows.retain(|row| row.enabled);
     app.show_plugins_page(None);
