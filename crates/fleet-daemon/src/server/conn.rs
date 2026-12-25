@@ -2532,7 +2532,11 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         let rig = open().await;
         let (child, mut process) = github_delegate(&rig, mode).await;
         let remote = rig.kernel.remote_control();
-        let mark = async { remote.mark_external_root(rig.id).await.map_err(Into::into) };
+        let mark = async {
+            // As a hosted send does.
+            let _lock = remote.root_lock(rig.id).await;
+            remote.mark_external_root(rig.id).await.map_err(Into::into)
+        };
         stub.allow_view();
         let kernel = rig.kernel.clone();
         let reply = queued_reply(kernel, child, github_view(99), false, false, Some(mark));
