@@ -1449,6 +1449,7 @@ pub(super) struct Actor {
     emitter: Emitter,
     caps: Capabilities,
     state: SessionState,
+    pub(super) pending_copies: bool,
     turn: Option<ActiveTurn>,
     pending_turn: Option<(TurnId, Provenance)>,
     held_input: Option<Box<held_input::Queue>>,
@@ -1762,6 +1763,7 @@ impl Actor {
             emitter,
             caps,
             state: SessionState::Starting,
+            pending_copies: false,
             turn: None,
             pending_turn: None,
             held_input: None,
@@ -12225,6 +12227,28 @@ impl Actor {
         if let Some(turn) = settle {
             cmd = WriteCmd::Batch(vec![cmd, WriteCmd::SettleCleanHistory(self.id, turn)]);
         }
+        let mut selection_guard = None;
+        if idle && std::mem::take(&mut self.pending_copies) {
+            let service = &self.env.deps.plugins;
+            selection_guard = Some(service.selection_lock().lock_owned().await);
+            if self.env.store().flush().await.is_ok()
+                && let Ok(Some(mut record)) = service.session_selection(self.id).await
+            {
+                let desired = &self.live.plugins.desired;
+                desired.fetch_max(record.generation, Ordering::AcqRel);
+                for copy in &mut record.selection.extensions {
+                    if let Some(project) = copy.stamp.pending_from.take() {
+                        copy.stamp.inherited_from = Some(project);
+                    }
+                }
+                let settle = WriteCmd::UpdatePluginSelection {
+                    scope: fleet_store::SelectionScope::Session(self.id),
+                    record,
+                    required: true,
+                };
+                cmd = WriteCmd::Batch(vec![cmd, settle]);
+            }
+        }
         let mut holds = Some((history, dispatch, compact));
         let write = self.emitter.state_committed(
             self.env.store(),
@@ -12259,6 +12283,7 @@ impl Actor {
         } else {
             write.await
         };
+        drop(selection_guard);
         let acknowledged = result.is_ok();
         if let Err(e) = result {
             if settle.is_some() {
