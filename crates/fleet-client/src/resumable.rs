@@ -234,6 +234,7 @@ pub(crate) fn is_fatal(error: &ClientError) -> bool {
         | ClientError::Unsupported { .. }
         | ClientError::NamedForceUnsupported
         | ClientError::SelectUnsupported
+        | ClientError::ApprovalSnapshotUnsupported
         | ClientError::ServerIdentity(_)
         | ClientError::SessionCredentialOnlyRejected(_)
         | ClientError::Spawn(SpawnError::NotFound { .. } | SpawnError::Launch { .. }) => true,

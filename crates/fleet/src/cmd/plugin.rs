@@ -10,7 +10,8 @@ use compact_str::CompactString;
 use fleet_client::Client;
 use fleet_core::plugins::{
     CatalogEffect, EXTENSION_WARNING_PREFIX, ExtensionChange, MarketplacePreview, PluginEntry,
-    PluginLayoutKind, PluginPatch, PluginSelection, PluginSource, PluginUsage, SessionPluginsInfo,
+    PluginLayoutKind, PluginPatch, PluginSelection, PluginSource, PluginUsage,
+    STALE_APPROVAL_REASON, SessionPluginsInfo,
 };
 use fleet_core::{ProjectId, SessionId};
 use serde::Serialize;
@@ -40,6 +41,61 @@ pub(crate) async fn run(ctx: &Ctx, command: PluginCommand) -> Result<ExitCode> {
         PluginCommand::AddMarketplace(args) => return add_marketplace(ctx, &client, args).await,
         PluginCommand::Update(args) => return update(ctx, &client, args).await,
         PluginCommand::Usage { name } => usage(ctx, &client, name.as_deref()).await?,
+        PluginCommand::Approvals => {
+            #[derive(Serialize)]
+            struct Approvals {
+                rows: Vec<fleet_core::plugins::ApprovalRow>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                session_totals: Option<(usize, usize)>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                unseen: Option<usize>,
+            }
+            let mut after = None;
+            let mut rows = Vec::new();
+            let totals;
+            let unseen;
+            let stale;
+            loop {
+                let mut page = client.extension_approvals(after).await?;
+                rows.append(&mut page.rows);
+                after = page.next.take();
+                if after.is_none() {
+                    totals = page.session_totals;
+                    unseen = page.unseen;
+                    stale = page.stale_notice();
+                    break;
+                }
+            }
+            let notice = client.approval_copy_notice();
+            if ctx.json {
+                json(&Approvals {
+                    rows,
+                    session_totals: totals,
+                    unseen: notice.is_none().then_some(unseen),
+                })?;
+            } else if rows.is_empty() && totals == Some((0, 0)) && stale.is_none() {
+                line("No current extension approvals")?;
+            } else {
+                for row in rows {
+                    let mut text = row.to_string();
+                    if let Some(copies) = row.session_copies {
+                        text.push_str(" · Session copies: ");
+                        text.push_str(&copies);
+                    }
+                    line(&crate::render::terminal_safe(&text))?;
+                }
+                if let Some(notice) = stale {
+                    line(&notice)?;
+                }
+            }
+            if let Some(notice) = notice {
+                crate::out::note(notice);
+            } else if !ctx.json
+                && let Some((on, off)) = totals
+            {
+                line(&format!("Session approvals: {on} on, {off} off"))?;
+            }
+        }
         PluginCommand::List => {
             let entries = client.list_plugins().await.context("list plugins")?;
             if ctx.json {
@@ -354,13 +410,15 @@ pub(crate) async fn project(
         Change::None => client
             .project_plugins(id)
             .await
-            .context("get project plugins")?,
+            .context("get project plugins")?
+            .into(),
         Change::Replace(selection) => client
             .set_project_plugins_with_mcp(id, selection, None)
             .await
-            .context("set project plugins")?,
+            .context("set project plugins")?
+            .into(),
         Change::Patch(patch) => client
-            .update_project_plugins(id, patch)
+            .patch_project_plugins(id, patch)
             .await
             .context("update project plugins")?,
     };
@@ -370,9 +428,10 @@ pub(crate) async fn project(
         line(&format!(
             "default plugins of project {project} (new sessions start with these):"
         ))?;
-        for text in selection_lines(&selection) {
+        for text in selection_lines(&selection.selection) {
             line(&format!("  {text}"))?;
         }
+        selection.copies.lines().try_for_each(line)?;
     }
     Ok(())
 }
@@ -616,8 +675,8 @@ fn selection_lines(selection: &PluginSelection) -> Vec<String> {
     for approval in &selection.extensions {
         let state = if approval.stale {
             "stale, review again"
-        } else if approval.mode == fleet_core::plugins::ExtensionMode::Unknown {
-            "inactive, unknown mode"
+        } else if !approval.is_supported() {
+            "inactive, unsupported approval"
         } else if !selection.is_enabled(&approval.id) {
             "inactive, plugin off"
         } else {
@@ -630,6 +689,9 @@ fn selection_lines(selection: &PluginSelection) -> Vec<String> {
             grant_list(&approval.grants),
             approval.mode.as_str()
         ));
+        if approval.stale {
+            lines.push(format!("  reason: {STALE_APPROVAL_REASON}"));
+        }
     }
     let servers: Vec<String> = selection
         .mcp_servers

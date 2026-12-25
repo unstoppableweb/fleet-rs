@@ -204,6 +204,7 @@ pub(crate) enum Lost {
 pub(crate) enum ConnectError {
     Launch { program: String, message: String },
     Protocol(String),
+    Refused(String),
     Timeout(&'static str),
     Closed,
 }
@@ -216,6 +217,7 @@ impl From<&ConnectError> for HarnessError {
                 message: message.clone(),
             },
             ConnectError::Protocol(msg) => Self::Protocol(msg.clone()),
+            ConnectError::Refused(msg) => Self::AgentRefused(msg.clone()),
             ConnectError::Timeout(what) => Self::Timeout(what),
             ConnectError::Closed => Self::Closed,
         }
@@ -550,9 +552,28 @@ impl Connection {
         let canonical_edits = env.to_edits();
         let mut child = gateway_env
             .spawn_session(&supervisor, spec, &[], &canonical_edits)
-            .map_err(|e| HarnessError::Launch {
-                program: agent.command.display().to_string(),
-                message: e.to_string(),
+            .map_err(|e| {
+                let program = agent.command.display().to_string();
+                let message = e.to_string();
+                #[cfg(windows)]
+                let (program, message) = {
+                    let redact = |text: String| {
+                        let masked = if launch.home_forms.is_empty() {
+                            text
+                        } else {
+                            let via_home =
+                                crate::plugin_dir::hide_home_forms(&text, &launch.home_forms);
+                            fleet_core::private_paths::hide_with(
+                                &via_home,
+                                &launch.home_forms,
+                                None,
+                            )
+                        };
+                        fleet_core::private_paths::hide(&masked)
+                    };
+                    (redact(program), redact(message))
+                };
+                HarnessError::Launch { program, message }
             })?;
         #[cfg(windows)]
         drop(launch);
@@ -1208,29 +1229,18 @@ fn crash_message(
         let _ = write!(msg, "; transport error: {}", error.message);
     }
     let mut tail = child.stderr_tail();
+    let lost = child.stderr_dropped_bytes() > 0;
     if let Some(publications) = &conn.publications {
         publications.redact(&mut msg);
         publications.redact(&mut tail);
     }
-    let tail = tail_of(tail.trim_end(), STDERR_IN_MESSAGE);
-    if !tail.is_empty() {
+    let (tail, cut) = fleet_core::session_credential::cut_tail(&tail, STDERR_IN_MESSAGE, lost);
+    if cut || !tail.is_empty() {
         msg.push_str("; stderr: ");
-        msg.push_str(tail);
+        msg.push_str(if tail.is_empty() { "…" } else { tail });
     }
     // The exit text and the stderr tail reach failure events.
     fleet_core::private_paths::hide(&msg)
-}
-
-/// The last `max` bytes of `s`, on a char boundary.
-fn tail_of(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut start = s.len() - max;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
 }
 
 /// Longest `_meta` vendor key fleet keeps from an agent's `initialize`.
@@ -1238,6 +1248,12 @@ const MAX_META_KEY_BYTES: usize = 64;
 
 pub(crate) fn routed_rpc_error(method: &str, code: i32) -> String {
     format!("{method} failed (code {code})")
+}
+
+/// Whether a request failed because the connection ended.
+pub(crate) fn connection_closed(error: &agent_client_protocol::Error) -> bool {
+    agent_client_protocol::is_connection_terminated(error)
+        || agent_client_protocol::is_incoming_transport_closed(error)
 }
 
 /// Sends `initialize` (protocol v1, no fs, no terminal) and records what the
@@ -1260,8 +1276,12 @@ async fn initialize(
     let response = match tokio::time::timeout(timeout, cx.send_request(request).block_task()).await
     {
         Err(_) => return Err(ConnectError::Timeout("initialize")),
+        Ok(Err(error)) if connection_closed(&error) => {
+            let message = "ACP connection closed before the agent answered";
+            return Err(ConnectError::Protocol(message.into()));
+        }
         Ok(Err(error)) if routed => {
-            return Err(ConnectError::Protocol(routed_rpc_error(
+            return Err(ConnectError::Refused(routed_rpc_error(
                 "initialize",
                 error.code.into(),
             )));
@@ -1270,7 +1290,7 @@ async fn initialize(
             if let Some(publications) = &conn.publications {
                 publications.redact(&mut error.message);
             }
-            return Err(ConnectError::Protocol(format!(
+            return Err(ConnectError::Refused(format!(
                 "initialize failed: {}",
                 error.message
             )));

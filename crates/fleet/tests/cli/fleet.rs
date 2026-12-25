@@ -119,6 +119,7 @@ impl Fleet {
             // slow to answer under host load. Daemons inherit this from here.
             .env("FLEET_CODEX_INITIALIZE_TIMEOUT", "120")
             .env_remove("FLEET_LOG")
+            .env_remove("FLEET_NO_START")
             .stdin(Stdio::null());
         match &self.daemon {
             Daemon::Automatic { .. } => cmd.env("FLEETD_BIN", fleetd_bin()),

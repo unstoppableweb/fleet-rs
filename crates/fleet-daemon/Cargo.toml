@@ -78,9 +78,9 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 # The daemon's own integration tests use its test seams.
 fleet-daemon = { workspace = true, features = ["test-support"] }
+fleet-proc = { workspace = true, features = ["test-support"] }
 fleet-client.workspace = true
-# Only for tests/session_tools.rs: serves the broker's per-session tool route.
-fleet-mcp.workspace = true
+fleet-mcp = { workspace = true, features = ["test-support"] }
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true

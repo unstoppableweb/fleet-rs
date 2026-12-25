@@ -21,16 +21,23 @@ use crate::cli::DaemonCommand;
 use crate::ctx::Ctx;
 use crate::out::{self, ago, json, line};
 
-/// Exit code of `fleet daemon status` when no daemon runs (as `systemctl
-/// status` does).
-const NOT_RUNNING: u8 = 3;
-
 pub(crate) async fn run(ctx: &Ctx, command: DaemonCommand) -> Result<ExitCode> {
+    if ctx.spawn.no_start
+        && matches!(
+            command,
+            DaemonCommand::Start { foreground: true } | DaemonCommand::Restart { .. }
+        )
+    {
+        ctx.client().await?;
+        bail!("this command requires starting fleetd, which is disabled");
+    }
     match command {
         DaemonCommand::Start { foreground } => start(ctx, foreground).await,
         DaemonCommand::Stop { timeout } => stop(ctx, Duration::from_secs(timeout)).await,
         DaemonCommand::Status => status(ctx, false).await,
-        DaemonCommand::Restart { timeout } => restart(ctx, Duration::from_secs(timeout)).await,
+        DaemonCommand::Restart { timeout } => restart(ctx, Duration::from_secs(timeout))
+            .await
+            .map_err(|error| restart_error(error, &ctx.paths.home)),
         DaemonCommand::Limits { command } => super::limits::run(ctx, command).await,
         DaemonCommand::Settings { command } => super::settings::run(ctx, command).await,
     }
@@ -122,7 +129,12 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
             bail!("--foreground is not implemented on this platform");
         }
     }
-    let (client, already_running) = match Ctx::classify_running(ctx.running_client().await)? {
+    let running = if ctx.spawn.no_start {
+        Ok(Some(ctx.client().await?))
+    } else {
+        ctx.running_client().await
+    };
+    let (client, already_running) = match Ctx::classify_running(running)? {
         crate::ctx::RunningState::Running(client) => (client, true),
         crate::ctx::RunningState::NotRunning => {
             let (client, status) = ctx.client_with_spawn_status().await?;
@@ -319,7 +331,7 @@ async fn finish_status(
         } else {
             line("fleetd is not running")?;
         }
-        return Ok(ExitCode::from(NOT_RUNNING));
+        return Ok(ExitCode::from(crate::DAEMON_NOT_RUNNING));
     };
     warn_if_stale(&client);
     let status = client.daemon_status().await?;
@@ -393,6 +405,21 @@ where
         .with_context(|| format!("stopping fleetd (pid {old})"))?;
     let (new_client, new_status) = second().await?;
     Ok((Some(old), new_client, new_status.connected_to_spawned()))
+}
+
+/// After a wait that ran out, adds the state and the command that starts Fleet.
+fn restart_error(error: anyhow::Error, home: &std::path::Path) -> anyhow::Error {
+    match error.downcast_ref::<fleet_client::ClientError>() {
+        Some(fleet_client::ClientError::Timeout {
+            method: "daemon exit" | "shutdown",
+            ..
+        }) => anyhow::anyhow!(
+            "{error:#}; it is still stopping, and this command started no new fleetd. Run \
+             `fleet --home \"{}\" daemon start`: it waits for the old one, then starts Fleet",
+            home.display()
+        ),
+        _ => error,
+    }
 }
 
 /// Stops the running daemon (a graceful shutdown: sessions that can resume
@@ -1033,7 +1060,7 @@ mod tests {
         // 1. Missing discovery with no holder and no marker -> exit 3.
         assert_eq!(
             status_with_budget(&ctx, false, live_budget).await.unwrap(),
-            ExitCode::from(NOT_RUNNING)
+            ExitCode::from(crate::DAEMON_NOT_RUNNING)
         );
 
         // 2. Missing discovery with a Starting holder (4097 only) and no marker -> exit 3.
@@ -1047,7 +1074,7 @@ mod tests {
         assert!(acl::try_lock_range(&start_lock, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
         assert_eq!(
             status_with_budget(&ctx, false, live_budget).await.unwrap(),
-            ExitCode::from(NOT_RUNNING)
+            ExitCode::from(crate::DAEMON_NOT_RUNNING)
         );
         drop((start_lock, dir_h));
 
@@ -1454,7 +1481,7 @@ mod tests {
 
         // Observe the starting holder identity during the non-spawning connect window.
         let state = ctx_old
-            .running_state_for_restart_with(&Ctx::connect_options(), Duration::from_millis(90))
+            .running_state_for_restart_with(&Ctx::connect_options(), Duration::from_millis(400))
             .await
             .unwrap();
         let observed = match state {
@@ -1526,7 +1553,7 @@ mod tests {
         };
         let probes_a = AtomicUsize::new(0);
         let state_a = ctx_new
-            .running_state_for_restart_with_op(Duration::from_millis(80), |_| {
+            .running_state_for_restart_with_op(Duration::from_millis(400), |_| {
                 let n = probes_a.fetch_add(1, Ordering::AcqRel);
                 let err = outdated();
                 async move { (Err(err), (n > 0).then_some(succ_id)) }

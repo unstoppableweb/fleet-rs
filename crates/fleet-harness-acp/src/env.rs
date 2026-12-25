@@ -416,9 +416,7 @@ impl InheritedEnv {
     pub(crate) fn policy(&self) -> EnvPolicy {
         match self {
             Self::All { .. } => EnvPolicy::inherit(),
-            Self::Vars(vars) => vars
-                .iter()
-                .fold(EnvPolicy::clean(), |policy, (k, v)| policy.set(k, v)),
+            Self::Vars(vars) => EnvPolicy::snapshot(vars),
         }
     }
 

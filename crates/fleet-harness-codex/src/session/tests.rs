@@ -24,11 +24,12 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::CodexDriver;
 use crate::connection::tests::Server;
-use crate::connection::{Connection, ConnectionConfig};
+use crate::connection::{Connection, ConnectionConfig, ExitProbe};
 use crate::driver::CodexConfig;
 use crate::error::CodexError;
 use crate::framing::LineReader;
 use crate::plan_mode::{DEFAULT_MODE_DEVELOPER_INSTRUCTIONS, ProposalMode};
+use crate::pool::tests::{OwnPid, hold_log};
 use crate::process::{Connector, Process, ProcessControl, SpawnProfile};
 
 #[derive(Debug)]
@@ -79,6 +80,8 @@ struct ChannelConnector {
     writer_queue: usize,
     stop_fails: Arc<AtomicBool>,
     home_reply: parking_lot::Mutex<HomeReply>,
+    user_agent: parking_lot::Mutex<&'static str>,
+    probe: parking_lot::Mutex<Option<Arc<dyn ExitProbe>>>,
 }
 
 #[async_trait]
@@ -90,6 +93,7 @@ impl Connector for ChannelConnector {
         let (cr, cw) = split(client_io);
         let (sr, sw) = split(server_io);
         let mut server = Server::new(LineReader::new(sr, 1 << 20), sw);
+        server.user_agent = *self.user_agent.lock();
         server.auto_config();
         let cfg = ConnectionConfig {
             stall_timeout: Duration::from_millis(500),
@@ -108,8 +112,9 @@ impl Connector for ChannelConnector {
             HomeReply::Missing => None,
             HomeReply::Explicit(home) => Some(home.as_str()),
         };
+        let probe = self.probe.lock().clone();
         let (connection, ()) = tokio::join!(
-            async { Connection::connect(cr, cw, cfg, None).await },
+            async { Connection::connect(cr, cw, cfg, probe).await },
             server.handshake_with_home(reported_home)
         );
         let connection = connection?;
@@ -164,6 +169,8 @@ fn rig_with(cfg: CodexConfig, inbox_capacity: usize, writer_queue: usize) -> Rig
         writer_queue,
         stop_fails: Arc::default(),
         home_reply: parking_lot::Mutex::new(HomeReply::default()),
+        user_agent: parking_lot::Mutex::new("fake/0.144.0"),
+        probe: parking_lot::Mutex::new(None),
     });
     let driver = CodexDriver::with_connector(cfg, Arc::clone(&connector) as Arc<dyn Connector>);
     Rig {
@@ -465,6 +472,8 @@ async fn open_sends_thread_start_with_policy_instructions_and_config() {
             "sandbox": "workspace-write",
             "developerInstructions": "Be terse.",
             "config": {
+                "features.multi_agent": false,
+                "features.multi_agent_v2": false,
                 "shell_environment_policy.set.FLEET_SESSION_CREDENTIAL": credential_value,
                 "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
             },
@@ -1164,6 +1173,8 @@ async fn failed_turn_start_ends_the_turn_failed_and_frees_the_session() {
         .await;
     // ... and the failure is an event: exactly one start and one failed end.
     let events = until_turn_end(&mut o.events).await;
+    assert!(o.session.start_was_refused(turn));
+    assert!(!o.session.history_turn_started(turn));
     assert!(matches!(&events[0], EventKind::TurnStarted { turn: t, .. } if *t == turn));
     assert!(
         matches!(events.last(),
@@ -2790,6 +2801,40 @@ async fn a_quarantined_thread_reports_unconfirmed_exit_while_its_process_stays_l
     assert_eq!(rig.driver.pool().stats().leased, 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_finished_session_exits_while_the_quarantine_log_write_hangs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(CodexConfig {
+        quarantine_log: Some(dir.path().join("log.json")),
+        ..test_config()
+    });
+    *rig.connector.probe.lock() = Some(Arc::new(OwnPid));
+    let mut server = None;
+    let mut target = rig.open(&mut server, spec(), "th-1").await;
+    let mut peer = rig.open(&mut server, spec(), "th-2").await;
+    let late = rig.open(&mut server, spec(), "th-3").await;
+    let server = server.as_mut().unwrap();
+    let (turn, _) = start_turn(&peer, server, "other").await;
+    let _hung = hold_log(rig.driver.pool()).await;
+    target.session.close(CloseMode::Stop).await.unwrap();
+    server.expect("thread/archive").await;
+    // `next` waits for 5 s at most.
+    let exit = HarnessEvent::UnconfirmedExit { error: None };
+    assert_eq!(next(&mut target.events).await, exit);
+    let pool = rig.driver.pool();
+    let resume = pool.await_release("th-1", Duration::from_secs(1)).await;
+    assert!(matches!(resume, Err(CodexError::Quarantined(_))));
+    // A stall past the exit deadline does not stop the server of a busy peer.
+    late.session.close(CloseMode::Stop).await.unwrap();
+    tokio::time::advance(Duration::from_micros(41_000_001)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!((pool.stats().quarantined, pool.stats().processes), (2, 1));
+    let end = turn_notice("turn/completed", "th-2", "completed");
+    server.send(end).await;
+    let end = turn_end_of(&mut peer.events, turn).await;
+    assert_eq!(end, TurnOutcome::Completed);
+}
+
 #[tokio::test]
 async fn dropping_the_handle_parks_the_thread() {
     let mut rig = rig(test_config());
@@ -2821,6 +2866,7 @@ async fn codex_thread_shell_id_stays_out_of_spawn_profile() {
         extra_env: vec![("PATH".into(), None)],
         ..test_config()
     });
+    *rig.connector.user_agent.lock() = "fake/0.164.0 (test)";
     let mut server = None;
     let mut opened = Vec::new();
     let parent = SessionId::new();
@@ -2855,6 +2901,10 @@ async fn codex_thread_shell_id_stays_out_of_spawn_profile() {
             .await;
         opened.push((open.await.unwrap().unwrap(), events));
         assert_eq!(request["params"]["config"][SHELL_KEY], expected, "{method}");
+        assert_eq!(request["params"]["config"]["agents.enabled"], false);
+        for key in ["features.multi_agent", "features.multi_agent_v2"] {
+            assert_eq!(request["params"]["config"][key], false, "{method}");
+        }
     }
     assert_eq!(rig.connector.connects.load(Ordering::SeqCst), 1);
     assert_eq!(rig.driver.pool().stats().leased, 3);
@@ -3662,10 +3712,41 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "mcp_servers.node_repl.enabled": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
         })
     );
+}
+
+#[tokio::test]
+async fn an_open_can_be_repeated_until_it_asks_for_the_thread() {
+    let mut config = test_config();
+    config.disable_ambient_mcp = true;
+    let mut rig = rig(config);
+    let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let asked = Arc::new(AtomicBool::new(false));
+    let guarded = || {
+        let mut spec = spec();
+        let epoch = fleet_harness::AuthorityEpoch::now(Arc::clone(&counter));
+        spec.open_authority = Some((epoch, Arc::clone(&asked)));
+        spec
+    };
+    let (driver, spec, (sink, _events)) = (rig.driver.clone(), guarded(), channel(16));
+    let first = tokio::spawn(async move { driver.open(spec, sink).await });
+    let mut server = rig.servers.recv().await.unwrap();
+    let read = server.expect("config/read").await;
+    counter.fetch_add(1, Ordering::SeqCst);
+    server.reply(&read, json!({"config": {}})).await;
+    let first = first.await.unwrap();
+    assert!(matches!(first, Err(HarnessError::AuthorityChanged)));
+    assert!(!asked.load(Ordering::SeqCst));
+    assert_eq!(rig.driver.pool().stats().leased, 0);
+    let mut server = Some(server);
+    let opened = rig.open(&mut server, guarded(), "th-1").await;
+    assert!(asked.load(Ordering::SeqCst), "no repeat from here on");
+    start_turn(&opened, server.as_mut().unwrap(), "once").await;
 }
 
 #[tokio::test]
@@ -3692,6 +3773,8 @@ async fn config_read_failure_does_not_fail_the_open() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
         })
     );
@@ -3756,6 +3839,23 @@ async fn inherited_shell_path_respects_native_policy_with_ambient_mcp_enabled() 
             params["config"]["shell_environment_policy.set.PATH"].as_str(),
             expected
         );
+    }
+}
+
+#[test]
+fn only_a_missing_thread_counts_as_a_gone_conversation() {
+    let gone = "no rollout found for thread id 019f8b17-16cf-7671";
+    // The "401" in this ID makes it a sign-in error, which never counts.
+    let sign_in = "no rollout found for thread id 019f8b17-4013-7671";
+    for message in [gone, sign_in, "thread x is closing"] {
+        let error = crate::protocol::envelope::RpcError {
+            code: -32600,
+            message: message.into(),
+            data: None,
+        };
+        let method = "thread/resume";
+        let error = HarnessError::from(CodexError::Rpc { method, error });
+        assert_eq!(error.conversation_gone(), message == gone, "{error:?}");
     }
 }
 
@@ -4549,6 +4649,8 @@ async fn explicit_mcp_servers_survive_the_ambient_cleanup() {
         json!({
             "features.plugins": false,
             "features.apps": false,
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
             "mcp_servers.node_repl": {"command": "node", "args": [], "enabled": true},
             "mcp_servers.other.enabled": false,
             "shell_environment_policy.set.FLEET_SESSION_ID": session_id,
@@ -4897,27 +4999,34 @@ async fn a_failed_replay_drops_the_new_thread_and_leaves_the_old_one_alone() {
 #[tokio::test]
 async fn a_missing_history_file_is_an_error_before_anything_is_started() {
     let home = tempfile::tempdir().unwrap();
-    let mut cfg = home_config(home.path());
+    assert_history_refusal(home.path(), 4, "history file was not found").await;
+    write_rollout(&home.path().join("sessions"), TRANSITION_SOURCE_ID, &[]);
+    assert_history_refusal(home.path(), 0, "search limit of 0 entries in the sessions").await;
+    assert_history_refusal(home.path(), 4, "first record does not identify this thread").await;
+}
+
+async fn assert_history_refusal(home: &std::path::Path, budget: usize, expected: &str) {
+    let mut cfg = home_config(home);
     cfg.extra_env
         .push(("PATH".into(), Some("/fixture/bin".into())));
     let mut rig = rig(cfg);
+    rig.driver.rollout_entry_budget = budget;
     let (sink, _events) = channel(16);
     let driver = rig.driver.clone();
     let mut open = tokio::spawn(async move { driver.open(transition_spec(), sink).await });
     let mut server = rig.servers.recv().await.unwrap();
     // History validation precedes both config reads and thread requests.
     let outcome = tokio::select! {
-        result = &mut open => result.unwrap(),
+        biased;
         request = server.recv() => panic!("request before history validation: {}", request["method"]),
+        result = &mut open => result.unwrap(),
         () = tokio::time::sleep(Duration::from_secs(5)) => panic!("open must fail promptly"),
     };
     let message = match outcome {
-        Err(HarnessError::Protocol(m)) => m,
-        other => panic!("expected a protocol error, got {other:?}"),
+        Err(HarnessError::HistoryUnavailable(m)) => m,
+        other => panic!("expected unavailable history, got {other:?}"),
     };
-    assert!(message.contains("history file was not found"), "{message}");
-    let quiet = tokio::time::timeout(Duration::from_millis(100), server.recv()).await;
-    assert!(quiet.is_err(), "no request expected, got {quiet:?}");
+    assert!(message.contains(expected), "{message}");
 }
 
 #[tokio::test]
@@ -5354,6 +5463,80 @@ async fn account_model_catalog_exposes_ultrafast_only_when_advertised() {
         )
         .await;
     assert!(!next.await.unwrap()[0].speed_levels.contains(&Ultrafast));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_stop_waits_for_proof_but_reserves_time_to_reap() {
+    for delay_ms in [20_000, 29_999, 30_000, 10_000] {
+        let mut rig = rig_with(CodexConfig::default(), 8, 1);
+        let mut server = None;
+        let mut target = rig.open(&mut server, spec(), "th-1").await;
+        let mut peer = rig.open(&mut server, spec(), "th-2").await;
+        let server = server.as_mut().unwrap();
+        start_turn(&target, server, "work").await;
+        let (turn, _) = start_turn(&peer, server, "other").await;
+        let handle = super::test_registry::handle_of(&target.session);
+        let start = tokio::time::Instant::now();
+        target.session.close(CloseMode::Stop).await.unwrap();
+        server.expect("turn/interrupt").await;
+        let archive = server.expect("thread/archive").await;
+        if delay_ms == 30_000 {
+            handle.conn.closed().await;
+            assert_eq!(start.elapsed().as_secs(), 30);
+            while next(&mut target.events).await != (HarnessEvent::Exited { error: None }) {}
+            assert!(start.elapsed() < Duration::from_secs(40));
+            continue;
+        }
+        let limit = start + Duration::from_millis(delay_ms);
+        let closed = tokio::time::timeout_at(limit, handle.conn.closed()).await;
+        assert!(closed.is_err(), "retired during peer turn");
+        let end = |id, status| turn_notice("turn/completed", id, status);
+        if delay_ms == 10_000 {
+            let held = handle.conn.reserve().await.unwrap();
+            let approval = json!({"id": 7, "method": "item/commandExecution/requestApproval",
+                "params": {"threadId": "th-1", "turnId": "turn-1", "itemId": "ask"}});
+            server.send(approval).await;
+            server.send(end("th-1", "interrupted")).await;
+            let events = &mut target.events;
+            while !matches!(next_any(events).await, HarnessEvent::LocalTurnEnd { .. }) {}
+            let followup = turn_notice_for("turn/started", "th-1", "second", "inProgress");
+            server.send(followup).await;
+            while handle.shared.lock().turn.is_none() {
+                next(events).await;
+            }
+            drop(held);
+            while next(events).await != (HarnessEvent::Exited { error: None }) {}
+            assert!(matches!(&*handle.process_floor.stop.borrow(), Some(Ok(()))));
+            let line = crate::connection::LAST_NOWAIT.take();
+            let request: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(request["method"], "turn/interrupt");
+            assert_eq!(request["params"]["turnId"], "second");
+            continue;
+        }
+        if delay_ms == 20_000 {
+            server.reply(&archive, json!({})).await;
+        } else {
+            server.send(end("th-1", "interrupted")).await;
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        while next(&mut target.events).await != (HarnessEvent::UnconfirmedExit { error: None }) {}
+        server.send(end("th-2", "completed")).await;
+        let outcome = turn_end_of(&mut peer.events, turn).await;
+        assert_eq!(outcome, TurnOutcome::Completed);
+    }
+    let mut rig = rig(test_config());
+    let (mut resumed, server, _) = open_resumed(&mut rig, Value::Null, None).await;
+    let mut server = Some(server);
+    let _peer = rig.open(&mut server, spec(), "th-2").await;
+    let server = server.as_mut().unwrap();
+    let handle = super::test_registry::handle_of(&resumed.session);
+    resumed.session.close(CloseMode::Stop).await.unwrap();
+    server.expect("thread/archive").await;
+    let followup = turn_notice("turn/started", "th-old", "inProgress");
+    server.send(followup).await;
+    let exit = HarnessEvent::Exited { error: None };
+    while resumed.events.recv().await.unwrap() != exit {}
+    assert!(matches!(&*handle.process_floor.stop.borrow(), Some(Ok(()))));
 }
 
 #[tokio::test]
@@ -6245,8 +6428,10 @@ async fn assert_transition_rejects_home_reply(reply: HomeReply) {
         request = server.recv() => panic!("unexpected request before refusing transition: {}", request["method"]),
         () = tokio::time::sleep(Duration::from_secs(5)) => panic!("transition did not fail promptly"),
     };
-    assert!(matches!(result, Err(HarnessError::Protocol(ref error))
-        if error.contains("Codex did not report CODEX_HOME")));
+    assert!(
+        matches!(result, Err(HarnessError::HistoryUnavailable(ref error))
+        if error.contains("Codex did not report CODEX_HOME"))
+    );
 }
 
 #[tokio::test]

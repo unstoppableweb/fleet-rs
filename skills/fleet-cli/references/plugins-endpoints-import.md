@@ -20,6 +20,7 @@ fleet plugin list                                      # the same catalog (SOURC
 fleet plugin skills ud-rust                            # skills, commands, agents, MCP servers and extension
 fleet plugin update ud-rust                            # re-read from its recorded source (--all for every plugin)
 fleet plugin usage ud-rust                             # which project defaults and sessions select it
+fleet plugin approvals                                # local person only, all current approvals, newest first
 fleet plugin rm ud-rust                                # also removes it from every selection
 ```
 
@@ -50,6 +51,9 @@ fleet plugin rm ud-rust                                # also removes it from ev
   before re-adding it.
 - Run `fleet plugin usage NAME` before `plugin rm` to see who is affected; live sessions
   keep their loaded copy until their next turn.
+- Removing an imported Canopy wrapper preserves its files under
+  `$FLEET_HOME/imports/canopy/.retired-<uuid>/`. Fleet skips these folders
+  during import. You may remove them by hand when you no longer need them.
 - By default, Fleet keeps an unpinned root until its modification time is at least 24 hours old.
   A path in a prompt does not pin the root.
 - `fleet plugin skills` marks a valid extension as `executable`. In JSON,
@@ -94,6 +98,8 @@ creation, independently of `--plugin`.
 
 **Extension consent (person only).** Agents cannot approve, change mode or disable
 an extension. Ask the person. Installation and `--enable` do not grant consent.
+The store upgrade for extension approvals makes earlier approvals stale once.
+Only the person can approve the current content again for each project or session.
 The person can use these repeatable flags on `fleet session plugins` and
 `fleet project plugins`. Do not combine them with `--none` or `--only`.
 
@@ -108,13 +114,33 @@ The person can use these repeatable flags on `fleet session plugins` and
   makes an approval stale. Review the current member before enabling it again.
 
 For example, the person can use `fleet session plugins <ses> --disable-extension notes`.
+`fleet plugin approvals` reads all pages without marking rows seen. It shows the
+time, caller class and source. Text shows session IDs beside titles. JSON puts
+the known requesting session ID in `approval.session`. The notice reports a change but
+does not prove who made it. A project change does not revoke session copies.
+`fleet project plugins <project> --disable-extension ID` reports copies with the
+plugin on and off (`copies` in JSON). The list includes both. Text quotes titles.
+One snapshot supplies all pages. `--json` returns an object, not an array.
+Read `rows`, `session_totals` (on, off) and `unseen`. Each project row has
+`session_copies` for that extension. Without `extensions.copies`, the command
+omits these counts and writes a notice to stderr. Without snapshot support,
+the command accepts only a complete first page. Otherwise it shows no rows
+and asks the owner to restart Fleet.
+Text counts stale approvals separately. A Fleet update or a change to the
+extension can require another review. JSON lists only current approvals.
+With `extensions.approval_snapshot`, a list over 16,384 rows, 16 MiB total or
+64 KiB per row returns no rows. The error gives the limit and the amount found.
+The project command above removes only the project approval, not session copies.
+`fleet plugin rm <name>` removes the plugin and its approvals everywhere.
+If both lists are busy, wait and retry. If a list has closed, load it again.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
 effective plugin can use it. An approval alone does not run code.
 New project sessions, forks and delegated children copy current project approvals
 at admission. A resume uses the saved session choices. A checkout path alone
 does not give consent. JSON omits `extensions` when the selection has no approvals.
-An unknown mode is inactive. Only a person can use `fleet project rm` while
-the project has any extension approval, even an inactive or stale one.
+An approval with an unknown field or mode is inactive. Only a person can use
+`fleet project rm` while the project has any extension approval, even an inactive
+or stale one.
 
 - A project default only affects **new** sessions; existing sessions are untouched.
 - Fleet stores a session change at once. A running turn continues with its current configuration.
@@ -234,8 +260,8 @@ fleet session route <ses>                              # requests, rejections, s
   named by a gateway credential or a proxy client or management key, even for sessions
   with no endpoint. Explicit session assignments still apply. ACP also keeps explicit
   agent or preset values unless the session overrides them.
-  After removing or changing every entry that names the variable, restart the daemon to
-  restore normal inheritance.
+  After removing or changing every entry that names the variable, normal
+  inheritance returns after the person restarts Fleet.
 - A session picks its route once per open. A resumed session gets a fresh route from its
   recorded profile, or native sign-in when none is recorded; defaults are not reapplied.
   `session set --endpoint` (name or id) and `--no-endpoint` change that selection on a
@@ -315,6 +341,8 @@ fleet import canopy --all                # everything the app would pre-select
   fleet label when it is newly tracked (`fleet wt label` changes it; never overwritten).
 - Skills become small **wrapper plugins** under `$FLEET_HOME/imports/`
   (`canopy-custom-skills`, ...). Content is copied; nothing keeps pointing at Canopy.
+  If a wrapper folder exists without a catalog entry, scan reports a conflict.
+  Inspect the folder, move it aside and rescan before importing.
 - MCP configurations become managed server records, carrying `source: import`
   provenance. Enable them afterwards with `fleet project plugins --enable-mcp NAME`
   or `fleet session new --mcp-server NAME`.

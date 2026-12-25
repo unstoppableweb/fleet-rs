@@ -48,10 +48,14 @@ pub(crate) fn classify_scheduled_send(evidence: DeliveryEvidence<'_>) -> Deliver
             Some(UnsentCause::AutomaticResumeDisabled) => DeliveryOutcome::AutomaticResumeDisabled,
             Some(
                 UnsentCause::AntigravityLaunchDisabled
+                | UnsentCause::HistoryUnavailable
                 | UnsentCause::StartupEffortRefused
                 | UnsentCause::WaitExpiryCheck
+                | UnsentCause::ReopenStopped
+                | UnsentCause::HeldSenderRefused
                 | UnsentCause::WakeOpenRefused
-                | UnsentCause::OpeningInProgress,
+                | UnsentCause::OpeningInProgress
+                | UnsentCause::EarlierTurn(_),
             ) => DeliveryOutcome::Rejected,
             Some(UnsentCause::Busy) => DeliveryOutcome::Busy,
             None | Some(UnsentCause::OpenFailed) if error.not_sent => DeliveryOutcome::Rejected,

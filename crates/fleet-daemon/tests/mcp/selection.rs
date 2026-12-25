@@ -498,7 +498,7 @@ async fn project_default_create_override_and_old_shape_writers_preserve_mcp_choi
     else {
         panic!("set_project_plugins returned the wrong response")
     };
-    assert_eq!(project_selection.mcp_servers, ["docs"]);
+    assert_eq!(project_selection.selection.mcp_servers, ["docs"]);
 
     // The plugin override is independent: it keeps the project's MCP default.
     let inherited = rig.create(Some(worktree.id), Some(vec![]), None).await;

@@ -1,16 +1,10 @@
 //! Runs the real `fleetd` binary against a temporary data root and talks to
 //! it over its socket with `fleet-protocol`.
 
-#![cfg(unix)]
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "integration tests: a failed setup step should panic with its message"
-)]
-
-#[path = "../../../tests/support/daemon.rs"]
+#[path = "../../../../tests/support/daemon.rs"]
 mod daemon_guard;
 
+#[path = "../build_guard/mod.rs"]
 mod build_guard;
 
 use crate::test_tempdir as tempfile;
@@ -994,5 +988,3 @@ async fn startup_releases_orphan_recheck_notices() {
     );
     delivered.expect("startup did not release the orphan recheck notice");
 }
-
-use ::fleet_test_tempdir as test_tempdir;

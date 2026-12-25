@@ -107,6 +107,15 @@ pub enum ClientError {
     /// No daemon is serving this data root.
     #[error("fleetd is not running (no daemon at {})", .0.display())]
     NotRunning(PathBuf),
+    /// No daemon is running and startup is forbidden. The flag marks the session's own home.
+    #[error(
+        "fleetd is not running and starting it is disabled{}",
+        if *.0 { "; the person must start Fleet" } else { "" }
+    )]
+    StartDisabled(bool),
+    /// The instance lock is held, but the daemon cannot accept connections.
+    #[error("fleetd is not accepting connections")]
+    NotAcceptingConnections,
     /// The agent's session daemon is not running and must be started by its person.
     #[error(
         "fleetd is not running (no daemon at {}); the person must start fleet (agents must not start the person's daemon)",
@@ -157,6 +166,10 @@ pub enum ClientError {
     NamedForceUnsupported,
     #[error("This daemon cannot set an ACP select option. Upgrade and restart fleetd.")]
     SelectUnsupported,
+    #[error(
+        "The running Fleet daemon is too old to list more than one page of approvals. Ask the owner to restart Fleet."
+    )]
+    ApprovalSnapshotUnsupported,
     /// The daemon answered with a response variant the method never returns.
     #[error("unexpected response to `{method}`: {got}")]
     UnexpectedResponse {

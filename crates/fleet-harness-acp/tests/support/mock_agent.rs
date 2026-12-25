@@ -110,6 +110,9 @@ use agent_client_protocol::v1::schema::{
     ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind, UnstructuredCommandInput, Usage, UsageUpdate,
 };
+use agent_client_protocol::v1::schema::{
+    ListSessionsRequest, ListSessionsResponse, SessionListCapabilities,
+};
 use agent_client_protocol::{Agent, ByteStreams, Result, UntypedMessage};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -448,6 +451,9 @@ async fn main() -> Result<()> {
                 if flag("MOCK_RESUME") {
                     sessions = sessions.resume(SessionResumeCapabilities::new());
                 }
+                if flag("MOCK_ENDLESS_LIST") {
+                    sessions = sessions.list(SessionListCapabilities::new());
+                }
                 if flag("MOCK_FORK") {
                     sessions = sessions.fork(SessionForkCapabilities::new());
                 }
@@ -679,6 +685,12 @@ async fn main() -> Result<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
+            async move |_: ListSessionsRequest, responder, _cx| {
+                responder.respond(ListSessionsResponse::new(vec![]).next_cursor("more".to_owned()))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
             async move |req: SetSessionModeRequest, responder, cx| {
                 log(&format!("set_mode {}", req.mode_id));
                 if let Ok(message) = std::env::var("MOCK_SET_MODE_ERROR") {
@@ -714,8 +726,10 @@ async fn main() -> Result<()> {
             async move |req: SetSessionConfigOptionRequest, responder, cx| {
                 log(&format!("set_config {}", req.config_id));
                 if flag("MOCK_SET_CONFIG_FAILS") {
-                    return responder
-                        .respond_with_error(agent_client_protocol::Error::internal_error());
+                    return responder.respond_with_error(agent_client_protocol::Error::new(
+                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                        "synthetic-settings-private-marker",
+                    ));
                 }
                 // `MOCK_CONFIG_DELAY_MS=<n>`: the change takes, and is
                 // answered, only after `n` ms.
@@ -1777,6 +1791,19 @@ async fn script(
             }
         },
         "crash" => std::process::exit(17),
+        "crashcredential" => {
+            if let Ok(value) = std::env::var("FLEET_SESSION_CREDENTIAL")
+                && let Some((_, bare)) = value.split_once('.')
+            {
+                eprintln!(
+                    "crash {value} / {}\n{}{:2000}",
+                    &bare[..23],
+                    &bare[23..],
+                    ""
+                );
+            }
+            std::process::exit(17);
+        }
         "crashroute" => {
             if let Ok(value) = std::env::var("MOCK_ROUTE_VALUE") {
                 eprintln!("{value}");
@@ -1837,6 +1864,13 @@ async fn script(
                 SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(many)),
             )?;
             notify(cx, id, chunk("huge sent"))?;
+        }
+        "notices" => {
+            use agent_client_protocol::v1::schema::{Notice, NoticeSeverity};
+            for severity in [NoticeSeverity::Error, NoticeSeverity::Info] {
+                let notice = Notice::new(severity, "agent-text").description("more");
+                notify(cx, id, SessionUpdate::Notice(notice))?;
+            }
         }
         "modeswitch" => {
             notify(

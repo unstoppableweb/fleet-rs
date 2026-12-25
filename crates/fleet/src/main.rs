@@ -1,16 +1,18 @@
 //! The fleet command-line interface: a thin client of `fleetd`.
 //!
 //! Human-readable tables by default, `--json` for machine output on every
-//! command (JSON lines for streams). Every command starts the daemon if it is
-//! not running, except `fleet daemon stop` and `fleet daemon status`.
+//! command (JSON lines for streams). Commands can start the daemon on demand
+//! unless `--no-start` or `FLEET_NO_START=1` forbids it.
 //!
 //! Exit codes: 0 success (including a queued send receipt); 1 failure
 //! (including a started `--wait` turn that did not complete); 2 usage error;
-//! 3 `fleet daemon status` with no daemon (on Windows, leftover
-//! `run/daemon.json` without a live daemon or verified startup marker exits 1);
+//! 3 no daemon when startup is disabled, or for `fleet daemon status`
+//! (on Windows, status exits 1 for leftover discovery without a live daemon
+//! or verified startup marker);
 //! 4 conditional state mismatch; 5 unsupported conditional-send option or steering operation.
 
 const BUILD_ID: &str = env!("FLEET_BUILD_ID_RESOLVED");
+const DAEMON_NOT_RUNNING: u8 = 3;
 
 mod cli;
 mod cmd;
@@ -27,7 +29,8 @@ use clap::Parser as _;
 use fleet_protocol::{ErrorCode, ProtoError, SessionStateKind};
 use serde::Serialize;
 
-/// What `--json` prints on stderr for a refused conditional send or steer.
+/// What `--json` prints on stderr for a refused conditional send or steer, or
+/// a refused project removal.
 #[derive(Serialize)]
 struct Refusal<'a> {
     /// `state_mismatch` (exit 4) or `unsupported_feature` (exit 5).
@@ -43,20 +46,22 @@ struct Refusal<'a> {
     holder: Option<fleet_protocol::error::RetryHolder>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    local_work: &'a [fleet_core::model::LocalWork],
 }
 
 #[derive(Serialize)]
 struct Details<'a> {
-    /// `send_turn.options` or `steer_mid_turn`.
+    /// `send_turn.options`, `send_turn.next_turn` or `steer_mid_turn`.
     feature: &'a str,
 }
 
 /// The exit code and JSON error for a refused conditional send or steer, or
 /// `None` for any other failure. Exit 5 needs `delivery` (a send with
-/// `--steer` or `--if-state`, or a steer), so an unrelated `Unsupported` keeps exit 1.
+/// `--steer`, `--next-turn` or `--if-state`, or a steer), so other failures keep exit 1.
 fn refusal(error: &ProtoError, delivery: bool) -> Option<(u8, Refusal<'_>)> {
     match error.code {
-        ErrorCode::Conflict if error.holder.is_some() => Some((
+        ErrorCode::Conflict if error.holder.is_some() || !error.local_work.is_empty() => Some((
             1,
             Refusal {
                 code: "conflict",
@@ -65,6 +70,7 @@ fn refusal(error: &ProtoError, delivery: bool) -> Option<(u8, Refusal<'_>)> {
                 details: None,
                 holder: error.holder,
                 retry_after_ms: error.retry_after_ms,
+                local_work: &error.local_work,
             },
         )),
         ErrorCode::StateMismatch => Some((
@@ -76,13 +82,16 @@ fn refusal(error: &ProtoError, delivery: bool) -> Option<(u8, Refusal<'_>)> {
                 details: None,
                 holder: None,
                 retry_after_ms: None,
+                local_work: &[],
             },
         )),
         ErrorCode::Unsupported if delivery => {
-            let feature = error
-                .unsupported_feature
-                .as_deref()
-                .filter(|f| matches!(*f, "send_turn.options" | "steer_mid_turn"))?;
+            let feature = error.unsupported_feature.as_deref().filter(|feature| {
+                matches!(
+                    *feature,
+                    "send_turn.options" | "send_turn.next_turn" | "steer_mid_turn"
+                )
+            })?;
             Some((
                 5,
                 Refusal {
@@ -92,6 +101,7 @@ fn refusal(error: &ProtoError, delivery: bool) -> Option<(u8, Refusal<'_>)> {
                     details: Some(Details { feature }),
                     holder: None,
                     retry_after_ms: None,
+                    local_work: &[],
                 },
             ))
         }
@@ -101,20 +111,30 @@ fn refusal(error: &ProtoError, delivery: bool) -> Option<(u8, Refusal<'_>)> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::var_os(fleet_core::session_credential::BACKGROUND_JOB_ENV).is_some() {
+        out::note(
+            "Fleet cannot run inside a background command: the job has no session credential.",
+        );
+        return ExitCode::FAILURE;
+    }
     let cli = match cli::Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => return parse_failed(&error),
     };
-    let as_json = cli.json;
+    let as_json = cli.json.is_some();
     let extended_delivery = match &cli.command {
         cli::Command::Session {
             command: cli::SessionCommand::Steer { .. },
         } => true,
         cli::Command::Session {
-            command: cli::SessionCommand::Send {
-                steer, if_state, ..
-            },
-        } => *steer || if_state.is_some(),
+            command:
+                cli::SessionCommand::Send {
+                    steer,
+                    next_turn,
+                    if_state,
+                    ..
+                },
+        } => *steer || *next_turn || if_state.is_some(),
         _ => false,
     };
     match cmd::run(cli).await {
@@ -169,6 +189,15 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
     let client_error = error
         .chain()
         .find_map(|e| e.downcast_ref::<fleet_client::ClientError>());
+    if let Some(error @ fleet_client::ClientError::StartDisabled(_)) = client_error {
+        let text = if as_json {
+            serde_json::json!({"code": "daemon_not_running", "message": error.to_string()})
+                .to_string()
+        } else {
+            format!("fleet: {error}")
+        };
+        return (DAEMON_NOT_RUNNING, Some(text));
+    }
     if let Some(fleet_client::ClientError::Daemon(e)) = client_error
         && let Some((code, refusal)) = refusal(e, delivery)
     {
