@@ -11318,6 +11318,7 @@ async fn keyed_send_preserves_the_first_refusal() {
     let retry = retry_person_send(&rig, root).await.unwrap().unwrap_err();
     assert!(retry.message.contains("Look at the chat first") && !retry.not_sent);
     let unused = fleet_store::broker_delivery::SendBinding {
+        hosted: false,
         key: [9; 32],
         request: [0; 32],
     };

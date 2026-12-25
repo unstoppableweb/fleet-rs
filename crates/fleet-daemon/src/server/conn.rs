@@ -1448,6 +1448,7 @@ async fn queued_reply(
 pub async fn github_session_read_fixture(
     kernel: &Kernel,
     id: fleet_core::SessionId,
+    change: impl Future,
 ) -> ServiceResult<ResponseBody> {
     use crate::ctx::{Caller, Evidence, SessionCaller};
 
@@ -1468,13 +1469,14 @@ pub async fn github_session_read_fixture(
         ..RequestCtx::internal()
     };
     kernel
-        .handle(
+        .fixture_read(
             &ctx,
             RequestBody::GithubPrView {
                 repo: "acme/widgets".into(),
                 number: 1,
                 fields: vec!["title".into()],
             },
+            change,
         )
         .await
 }
@@ -2518,6 +2520,61 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         for number in [99, 100] {
             check_pending_github_reply(number).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_inheritance_keeps_independent_github_read() {
+        use crate::github::tests::inflight::SlowGithub;
+        let stub = SlowGithub::start().await.unwrap();
+        let mode = PermissionMode::FullAccess;
+        let open =
+            || Fixture::open_with(HarnessKind::Claude, mode, false, false, Some(stub.config()));
+        let rig = open().await;
+        let (child, mut process) = github_delegate(&rig, mode).await;
+        let remote = rig.kernel.remote_control();
+        let mark = async { remote.mark_external_root(rig.id).await.map_err(Into::into) };
+        stub.allow_view();
+        let kernel = rig.kernel.clone();
+        let reply = queued_reply(kernel, child, github_view(99), false, false, Some(mark));
+        let result = Box::pin(reply).await.unwrap().result;
+        assert!(result.is_err_and(|err| err.message.contains("message from the web")));
+        let other = open().await;
+        let (peer, mut control) = github_delegate(&other, mode).await;
+        stub.allow_view();
+        let view = other.kernel.handle(&peer, github_view(99)).await;
+        assert!(matches!(view, Ok(ResponseBody::GithubRead(_))));
+        other.kernel.shutdown().await;
+        rig.kernel.shutdown().await;
+        control.wait().await.unwrap();
+        process.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn github_mark_recheck_obeys_stops_and_store_failure() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, false).await;
+        let kernel = &rig.kernel;
+        let ctx = &rig.ctx;
+        let body = github_view(99);
+        let mut guard = kernel.local_read_guard(ctx, &body, &ctx.cancel).unwrap();
+        let read = kernel.handle_with_create_id(ctx, body, None, None, Some(&mut guard));
+        let _ = read.await;
+        assert!(guard.github_admitted());
+        let lock = kernel.remote_control().root_lock(rig.id).await;
+        let mut read = Box::pin(kernel.recheck_local_read(ctx, &mut guard));
+        assert!(futures::poll!(&mut read).is_pending());
+        ctx.cancel.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(5), read).await;
+        assert_eq!(done.unwrap().unwrap_err().message, "GitHub read cancelled");
+        drop(lock);
+        let db = rusqlite::Connection::open(&kernel.deps.paths.db).unwrap();
+        let key = fleet_store::kv::external_root_key(rig.id);
+        let corrupt = async {
+            db.execute("INSERT INTO kv VALUES (?1,'invalid')", [key])
+                .unwrap();
+        };
+        let result = github_session_read_fixture(kernel, rig.id, corrupt).await;
+        assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+        kernel.shutdown().await;
     }
 
     async fn check_pending_github_reply(number: i32) {

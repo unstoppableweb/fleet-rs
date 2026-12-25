@@ -4729,6 +4729,15 @@ impl Actor {
                     .as_ref()
                     .map_or_else(Arc::default, |fence| Arc::clone(&fence.followups)),
             };
+            let mut origin_lock = None;
+            if conditions.send.is_some_and(|binding| binding.hosted) {
+                let remote = self.env.deps.canopy.remote_control();
+                origin_lock = Some(remote.root_lock(self.id).await);
+                let current = commit_check.as_ref().is_some_and(|check| check(&mut || {}));
+                if owner.is_none() || delegated || !current {
+                    return Err(ServiceError::not_found("chat").not_sent().into());
+                }
+            }
             if let Some(claim) = delivery.take() {
                 let accepted = match (&dispatch_fence, owner) {
                     (Some(fence), None) => fence.check(),
@@ -4819,6 +4828,7 @@ impl Actor {
                     state.due_sent = Some(handoff.echo);
                 }
             }
+            drop(origin_lock);
             // What the turn starts in bounds the session's autonomy until it
             // ends, whatever a switch says meanwhile (`Live::autonomy`).
             let mode = self.live.settings.lock().mode;

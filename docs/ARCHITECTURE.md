@@ -5759,7 +5759,9 @@ One poller per daemon, whatever the number of clients, drives `fleet-github`
   Fleet refuses the read when a session's `Session.root` has an external root mark.
   This includes every delegate in that tree. An independent session has a new
   root. The rule does not cover that session or restrict shell commands.
-  Only the caller check repeats on a pending first write.
+  The caller and root checks repeat on each pending first write, including
+  content errors. The first write poll and hosted input acceptance exclude each
+  other for that root. A failed root lookup refuses the read.
   The shared broker uses its background lane to respect the quota reserve
   and return a retry time instead of waiting through a rate stop. Each
   GraphQL page checks the canonical repository, PR number and head OID.
@@ -12549,6 +12551,13 @@ marks from Slack maps in the background. If a map cannot be decoded, Fleet logs 
 and marks forks permanently, not new local sessions. Fleet retries an unfinished
 import before it accepts a Slack message or checks a session's root mark for a live pull request
 read. The active thread map comes from the imported data.
+
+For hosted input a key is per chat, shared by all hosted agents of the admitted Canopy account on this installation.
+Retries match the message ID and exact text and wait for the same start before the busy check.
+Only a visible idle top-level chat can accept input. The acceptance transaction first writes the lifetime root mark.
+An earlier refusal leaves no new mark. The last authority check at dispatch can refuse after marking.
+Handoff does not prove execution. Check the chat if unsure. Fleet never resends. No hosted send channel is open.
+
 Pairing and first-party calls take an answer slot only when the reply is ready.
 One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
 three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.

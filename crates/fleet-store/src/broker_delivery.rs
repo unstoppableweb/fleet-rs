@@ -222,6 +222,8 @@ struct OwnedAcceptanceData<'a> {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct SendBinding {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hosted: bool,
     pub key: [u8; 32],
     pub request: [u8; 32],
 }
