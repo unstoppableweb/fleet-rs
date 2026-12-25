@@ -18106,6 +18106,17 @@ mod leases {
                         })
                         .await
                         .unwrap();
+                        let (queued, resume) = pauses.job_inspection.arm(owner);
+                        let (result, ()) = tokio::join!(run(start(&cwd)), async {
+                            tokio::time::timeout(WAIT, queued).await.unwrap().unwrap();
+                            let mode = Some(PermissionMode::Ask);
+                            let change = sessions.update_settings(other, Keep, Keep, mode, None);
+                            change.await.unwrap();
+                            resume.send(()).unwrap();
+                        });
+                        let error = result.unwrap_err();
+                        assert_eq!(error.code, ErrorCode::Conflict);
+                        assert_eq!(error.message, "background job limit reached");
                         let message = run(start(&cwd)).await.unwrap_err().message;
                         assert!(message.contains("confirmed exit"), "{message}");
                         let warnings = std::fs::read_to_string(&log).unwrap();
@@ -18318,7 +18329,20 @@ mod leases {
                         .unwrap()
                         .status;
                     if status != JobStatus::Running {
-                        break status;
+                        let rows = records().await.unwrap();
+                        let (_, data) = rows.iter().find(|(key, _)| key.ends_with(&id)).unwrap();
+                        let value: serde_json::Value = serde_json::from_slice(data).unwrap();
+                        if value["state"] == "finished" {
+                            assert!(value["worktree"].is_string());
+                            assert!(!value.to_string().contains("untrusted-output"));
+                            if status == JobStatus::Stopped {
+                                assert_eq!(value["cause"], "stopped");
+                            } else {
+                                assert_eq!(value["exit"], serde_json::json!({"exited": 0}));
+                                assert_eq!(value["cause"], "exit");
+                            }
+                            break status;
+                        }
                     }
                     assert!(started.elapsed() < WAIT);
                 }
@@ -18326,7 +18350,7 @@ mod leases {
             for (index, job) in [second, first].into_iter().enumerate() {
                 call(BackgroundCommand::Stop(job.id.clone())).await.unwrap();
                 assert_eq!(finished(job.id).await, JobStatus::Stopped);
-                assert_eq!(records().await.unwrap().len(), 1 - index);
+                assert_eq!(records().await.unwrap().len(), 2);
                 if index == 0 {
                     assert!(sessions.park(owner).await.is_err());
                 }
@@ -18347,9 +18371,7 @@ mod leases {
                 JobStatus::Exited(0)
             );
             let rows = records().await.unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].0, format!("agent-job:{owner}:{}", quick.id));
-            assert_eq!(rows[0].1.len(), 8);
+            assert_eq!(rows.len(), 3);
             sessions.park(owner).await.unwrap();
             assert_eq!(records().await.unwrap(), rows);
             assert!(call(blocked()).await.is_err());

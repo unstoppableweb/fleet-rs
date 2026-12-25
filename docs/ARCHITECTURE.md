@@ -6711,13 +6711,18 @@ A confirmed end stops blocking immediately. At cutoff Fleet logs the job ID
 and PID once if exit is still unconfirmed. The observer keeps the checkout
 lease and both permits. A person can still park or restart the harness.
 The worker commits a `kv` record before spawn. Its key is
-`agent-job:<session ID>:<job ID>` and its value is the start time in Unix
-milliseconds (signed little-endian 64-bit integer). It contains no command,
-environment or output. A failed spawn or a confirmed stop by the job owner
-removes the record. Other ends leave it for notice delivery. The worker
-uses the supervisor result and the first selected shutdown cause for both
-the record and the job state. This change does not enable notice delivery, change
-delegate waits or alter the park behavior of legacy `fleet bg` jobs.
+`agent-job:<session ID>:<job ID>`. Version 1 JSON stores the start time in
+Unix milliseconds, worktree, system boot ID and available process identity.
+It contains no command, environment or output. Only a definite non-start
+removes the intent. Proof of exit and the first cause give the final result.
+Owner stops stay silent but keep a record so that a late stop cannot erase
+an exit. End writes retry independently for at most five seconds, not during
+daemon shutdown. Restart warns about possible survivors without taking a lease.
+Keep 100 records per session, removing the oldest finished jobs first. Never
+trim unresolved jobs. Session deletion removes its records atomically and
+requires exit proof or a different system boot ID. Missing IDs, including
+old eight-byte timestamps, cannot prove a reboot. This adds no notices and
+does not change delegate waits or park for legacy `fleet bg` jobs.
 
 *Not wired (deferred):* `stop_task` (a control request that stops one task) and
 `get_task_output` (the last 8 KiB of a shell task's output) would give the drawer a

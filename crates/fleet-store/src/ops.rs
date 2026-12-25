@@ -569,6 +569,7 @@ pub enum WriteCmd {
     },
     /// Delete the plugin selection of a session or project.
     DeletePluginSelection(SelectionScope),
+    AgentJob(SessionId, String, serde_json::Value),
     /// Set a key-value entry.
     PutKv {
         /// Key.
@@ -1070,6 +1071,7 @@ pub(crate) enum Op {
         scope: &'static str,
         id: IdBytes,
     },
+    AgentJob(SessionId, String, String, bool),
     PutKv {
         key: String,
         value: Vec<u8>,
@@ -1807,6 +1809,13 @@ impl WriteCmd {
                 scope: scope.tag(),
                 id: scope.id_bytes(),
             },
+            Self::AgentJob(id, job, mut data) => {
+                let insert = data["state"] == "intent";
+                if insert {
+                    data["boot"] = serde_json::json!(*crate::kv::BOOT);
+                }
+                Op::AgentJob(id, job, serde_json::to_string(&data)?, insert)
+            }
             Self::PutKv { key, value } => Op::PutKv { key, value },
             Self::DeleteKv(key) => Op::DeleteKv(key),
             Self::RequireKvValue(key, value) => Op::RequireKvValue(key, value),
@@ -2060,6 +2069,12 @@ pub(crate) fn delete_session_rows(
     seqs: &mut ItemSeqs,
     id: &IdBytes,
 ) -> Result<u64> {
+    let session = SessionId::from_uuid(Uuid::from_bytes(*id));
+    let pattern = format!("agent-job:{session}:*");
+    if let Some(message) = crate::kv::job_warnings(conn, &pattern)?.pop() {
+        return Err(StoreError::Constraint(message));
+    }
+    conn.execute("DELETE FROM kv WHERE key GLOB ?1", [pattern])?;
     conn.prepare_cached("DELETE FROM kv WHERE key = ?1")?
         .execute([crate::items::account_state_key(SessionId::from_uuid(
             Uuid::from_bytes(*id),
@@ -3161,6 +3176,30 @@ impl Op {
             Self::DeletePluginSelection { scope, id } => conn
                 .prepare_cached("DELETE FROM plugin_selections WHERE scope = ?1 AND scope_id = ?2")?
                 .execute(params![scope, id])?,
+            Self::AgentJob(id, job, data, insert) => {
+                let key = format!("agent-job:{id}:{job}");
+                let rows = if *insert {
+                    let count = conn.prepare_cached(
+                        "INSERT INTO kv(key,value) SELECT ?1, CAST(?2 AS BLOB) FROM sessions WHERE id=?3"
+                    )?.execute(params![key, data, id.as_bytes()])?;
+                    if count == 0 {
+                        return Err(StoreError::NotFound(format!("session {id}")));
+                    }
+                    count
+                } else {
+                    conn.prepare_cached(
+                        "UPDATE kv SET value=CAST(json_patch(CAST(value AS TEXT),?2) AS BLOB)
+                         WHERE key=?1 AND json_extract(CAST(value AS TEXT),'$.state')!='finished'"
+                    )?.execute(params![key, data])?
+                };
+                conn.prepare_cached(
+                    "DELETE FROM kv WHERE rowid IN (
+                       SELECT rowid FROM kv WHERE key GLOB ?1 AND
+                       CASE WHEN length(value)<>8 THEN json_extract(CAST(value AS TEXT),'$.state') END='finished'
+                       ORDER BY rowid LIMIT (SELECT max(count(*)-100,0) FROM kv WHERE key GLOB ?1))"
+                )?.execute([format!("agent-job:{id}:*")])?;
+                rows
+            }
             Self::PutKv { key, value } => conn
                 .prepare_cached(
                     "INSERT INTO kv (key, value) VALUES (?1, ?2) \
@@ -3298,6 +3337,7 @@ impl Op {
         matches!(
             self,
             Self::DeleteSession(_)
+                | Self::AgentJob(..)
                 // The prompt's write and its turn's naming land together or
                 // not at all (`WriteCmd::UpsertTurnPrompt`).
                 | Self::UpsertItem {

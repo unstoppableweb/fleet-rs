@@ -2286,6 +2286,7 @@ impl Env {
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
         if lowering.is_some() {
+            self.jobs.revoke(id);
             self.jobs.stop(id).await;
         }
         self.store()
@@ -2448,6 +2449,7 @@ impl Env {
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
         if lowering.is_some() {
+            self.jobs.revoke(id);
             self.jobs.stop(id).await;
         }
         self.store()
