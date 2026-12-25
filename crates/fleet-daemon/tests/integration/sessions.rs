@@ -5968,10 +5968,10 @@ async fn ninth_steer_waits_once_and_the_tenth_cannot_pass_it() {
 }
 
 /// The agent has steers left at the end of the turn. It runs them as a turn of
-/// its own, or drops them.
+/// its own, drops them, or does neither.
 #[tokio::test]
 async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
-    for own_turn in [true, false] {
+    for left in ["own turn", "dropped", "nothing"] {
         let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
         let mut person = hold_person();
         person.meta.next_turn = true;
@@ -5989,7 +5989,22 @@ async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
         let mut events = rig.subscribe();
         probe.waiting_steers.store(true, Ordering::Release);
         hold_end(&probe, session, active, TurnOutcome::Completed).await;
-        if own_turn {
+        wait_for("the first turn to end", || async {
+            let row = rig.kernel.sessions.get(session).await.unwrap();
+            (row.state == SessionState::Idle).then_some(())
+        })
+        .await;
+        // The session reads idle now, but nothing passes the held messages.
+        let plain = hold_request(session, TurnInput::text("plain"));
+        let plain = hold_send(&rig, hold_person(), plain, false).await;
+        assert_eq!(plain.unwrap_err().0.code, ErrorCode::Conflict);
+        let late = steer_request(session, "late");
+        let late = hold_send(&rig, steer_sender(), late, true).await.unwrap();
+        let ResponseBody::TurnHeld { turn: third, .. } = late else {
+            panic!("a steer in this time must wait");
+        };
+        assert!(starts.try_recv().is_err());
+        if left == "own turn" {
             let own = TurnId::new();
             hold_start_event(&probe, session, own).await;
             let started = held_dispatch_event(&mut events, own).await;
@@ -6001,9 +6016,15 @@ async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
         } else {
             tokio::time::sleep(Duration::from_millis(600)).await;
             assert!(starts.try_recv().is_err(), "it waits for the steers");
-            probe.waiting_steers.store(false, Ordering::Release);
+            if left == "dropped" {
+                probe.waiting_steers.store(false, Ordering::Release);
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(10)).await;
+                tokio::time::resume();
+            }
         }
-        for turn in [first, second] {
+        for turn in [first, second, third] {
             let next = tokio::time::timeout(WAIT, starts.recv()).await;
             assert_eq!(next.unwrap().unwrap().0, turn);
             hold_start_event(&probe, session, turn).await;

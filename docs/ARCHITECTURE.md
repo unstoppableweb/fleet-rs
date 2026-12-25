@@ -1694,7 +1694,8 @@ daemon restart without a persisted counter or deleted-child records.
     *Steer overflow.* Claude tracks eight steers until the CLI folds them in
     at a tool boundary or runs them later. Codex buffers eight while waiting
     for the native turn ID from `turn/start`. Steers that Claude runs later get a
-    turn of their own; held messages start after its end. Only a definite `SteerFull`
+    turn of their own; held messages start after its end. Until that turn starts, at
+    most ten seconds, the session counts as running for each new send. Only a definite `SteerFull`
     refusal (including an exact ACP `full` receipt) permits fallback, never
     a timeout, unknown outcome or generic busy error. A later steer from
     the same sender cannot pass a held steer, even if a slot opens.

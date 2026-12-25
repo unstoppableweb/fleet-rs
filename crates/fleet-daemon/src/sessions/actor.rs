@@ -1902,7 +1902,8 @@ impl Actor {
                 && (!completed
                     || !self.env.is_closing()
                         && !self.compact_due()
-                        && !self.live.handle.has_waiting_steers())
+                        && !self.is_busy()
+                        && !self.held_input_waits())
             {
                 Box::pin(self.start_held_input(completed)).await;
                 continue;
@@ -2426,7 +2427,8 @@ impl Actor {
     }
 
     fn hold_predecessor(&self, input: &TurnInput) -> Option<TurnId> {
-        let turn = self.started_turn_for_hold()?;
+        let waits = || self.held_input.as_ref().filter(|_| self.held_input_waits());
+        let turn = (self.started_turn_for_hold()).or_else(|| Some(waits()?.predecessor()))?;
         (self.provider_turn.is_none_or(|provider| provider == turn)
             && !self.env.is_closing()
             && self.can_receive_held_input(false)
@@ -3393,6 +3395,30 @@ impl Actor {
                 },
             )
         };
+        // The next turn of the agent is about to start: as during a running
+        // turn, a message waits in the queue or is refused as busy.
+        if self.held_input_waits() {
+            if matches!(
+                hold_policy,
+                HoldPolicy::NextTurn | HoldPolicy::SteerOverflow
+            ) && let Some(options) = options
+                && (options.if_state.as_ref())
+                    .is_none_or(|states| states.contains(&fleet_protocol::SessionStateKind::Idle))
+                && !hidden
+                && !cancel.is_cancelled()
+            {
+                let sender = held_input::Sender {
+                    provenance,
+                    guard,
+                    interactive_person,
+                    origin,
+                };
+                if self.hold_input(turn, input, options, sender, options.steer) {
+                    return Ok(StartTurnOutcome::Held(turn));
+                }
+            }
+            return Err(CallError::Busy(self.busy_send()));
+        }
         // Accepted by the harness, but TurnStarted has not arrived yet.
         if actual == fleet_protocol::SessionStateKind::Idle && self.is_busy() {
             actual = fleet_protocol::SessionStateKind::Running;
