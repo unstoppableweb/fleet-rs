@@ -970,6 +970,7 @@ fleet project rm app                              # refused while only Fleet has
   all in `local_work`: `kind`, `name`, `commits` (only the newest stash). Fleet does not fetch, so
   squash-merged branches count too. Only a person can use `--force` to remove it anyway; for an
   agent the flag has no effect. Push the branches, or ask the person.
+  Worktrees must be removed first, also an archived one that still has files (`fleet wt rm`).
 - `project set` also takes the reuse policy: `--warm-pool N|none`, `--reuse-keep PATH` (repeat
   to replace the list) and `--reuse-keep-clear`. Give `--source`, a policy flag, or both; a
   policy-only call keeps the source and every policy field you do not name. See "Reusing worktrees".

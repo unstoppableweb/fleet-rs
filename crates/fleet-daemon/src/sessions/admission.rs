@@ -408,11 +408,8 @@ impl Env {
         use futures::StreamExt as _;
         let cutoff = fleet_core::Timestamp::now().as_millis()
             - i64::try_from(idle_for.as_millis()).unwrap_or(i64::MAX);
-        let candidates = self.index.idle_candidates(cutoff);
-        if candidates.is_empty() {
-            return 0;
-        }
-        futures::stream::iter(candidates)
+        // Takes the next claim only when a park can start.
+        futures::stream::iter(self.index.idle_candidates(cutoff))
             .map(|claim| async move { evict(&claim, ClosePolicy::IdleTimeout).await.is_ok() })
             .buffer_unordered(concurrency.max(1))
             .filter(|ok| std::future::ready(*ok))

@@ -1513,7 +1513,7 @@ impl SessionManager {
 
     #[cfg(feature = "test-support")]
     pub async fn run_idle_park(&self) -> usize {
-        self.env.park_idle(std::time::Duration::ZERO, 1).await
+        self.env.park_idle(std::time::Duration::ZERO, 2).await
     }
 
     /// Pauses a turn's end right after the session reads idle, before the

@@ -19289,6 +19289,32 @@ async fn an_idle_park_is_counted_before_its_event_while_another_close_is_blocked
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_start_evicts_an_idle_session_while_a_full_idle_pass_hangs() {
+    let probe = Arc::new(Probe {
+        close_gate: Some(Gate::new()),
+        ..Probe::default()
+    });
+    probe.parks_enabled.store(true, Ordering::Release);
+    // The count wraps to 0: the first two closes hang, the third does not.
+    probe.closes.store(u64::MAX - 1, Ordering::Relaxed);
+    let rig = rig_with(limits(3, 4), probe_registry(&probe, true)).await;
+    for _ in 0..3 {
+        rig.create(None, None).await;
+    }
+    let kernel = Arc::clone(&rig.kernel);
+    let pass = tokio::spawn(async move { kernel.sessions.run_idle_park().await });
+    let gate = probe.close_gate.as_ref().unwrap();
+    gate.wait().await;
+    gate.wait().await;
+    let start = tokio::time::timeout(WAIT, Box::pin(rig.create(None, None))).await;
+    // Release before asserting so even the red version leaves no stuck actor.
+    gate.release.add_permits(8);
+    start.expect("the third idle session makes room");
+    assert_eq!(pass.await.unwrap(), 2, "the pass parked only its own two");
+    rig.kernel.shutdown().await;
+}
+
 // ---- proposed plans (Codex plan mode, answered by the daemon) --------------
 
 const PLANNER: &str = "fake:plan=1";

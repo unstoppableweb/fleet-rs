@@ -2881,10 +2881,7 @@ async fn archive_thread(
     thread_id: String,
     timeout: Duration,
 ) -> Result<(), CodexError> {
-    let params = ThreadIdParams { thread_id };
-    conn.request::<_, Value>(client::THREAD_ARCHIVE, &params, timeout)
-        .await
-        .map(drop)
+    conn.archive_thread(thread_id, timeout).await.map(drop)
 }
 
 /// An unconfirmed unload handed from `Actor::teardown` to `finish_unload`.
