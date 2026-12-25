@@ -15810,6 +15810,7 @@ mod leases {
         write_fixture_kv(&rig.kernel, key.clone(), b"[".to_vec()).await;
         rig.kernel = reopen_slack(&rig.kernel, slack_read_drivers()).await;
         let kernel = &rig.kernel;
+        kernel.release_startup_wakes().await;
         let local = local_fork_source(&rig).await;
         assert!(!has_external_root_mark(kernel, local).await);
         let ctx = RequestCtx::internal();
