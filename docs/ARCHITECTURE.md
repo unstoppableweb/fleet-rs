@@ -10119,6 +10119,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   that wait (`Env::cancel_queued_open`) instead of finding the session
   "starting". A reopen of a stopped session waits first until the store has the
   end of its old run, then for a live session, so the first wait holds none.
+  A session-scoped stop first checks the caller, as for a live session. No
+  held message starts a new run after it.
   The same `scope` applies to interrupt. Completion
   notices travel one level up (each parent hears only from its direct
   children), so fan-in is bounded per node; identity, depth and root come

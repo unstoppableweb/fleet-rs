@@ -28,6 +28,7 @@ use fleet_store::broker_delivery::{
 use fleet_store::delegations;
 use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
@@ -1581,7 +1582,7 @@ impl Inner {
             if outcome.reason.as_deref() == Some("cancelled_before_submission")
                 && let Some(run) = st.runs.get_mut(&child)
             {
-                run.resume_after_stop = true;
+                run.resume_after_stop = Some(CancellationToken::new());
             }
             self.begin_durable_settlement_proved(
                 st,
@@ -2202,7 +2203,7 @@ impl Inner {
             Self::observe_settlement(&mut st, child)
         };
         if let Some(completion) = completion
-            && !self.settlement_confirmed(child, completion, None).await
+            && !self.settlement_confirmed(child, completion).await
         {
             return Err(ServiceError::unavailable(
                 "could not confirm the queued delegation's settlement",
@@ -2211,28 +2212,19 @@ impl Inner {
         Ok(())
     }
 
-    /// `resume`: what `resume_after_stop` goes back to unless this confirms.
-    async fn settlement_confirmed(
-        &self,
-        child: SessionId,
-        rx: oneshot::Receiver<bool>,
-        resume: Option<bool>,
-    ) -> bool {
-        struct Prune<'a>(&'a Inner, SessionId, Option<bool>);
+    async fn settlement_confirmed(&self, child: SessionId, rx: oneshot::Receiver<bool>) -> bool {
+        struct Prune<'a>(&'a Inner, SessionId);
         impl Drop for Prune<'_> {
             fn drop(&mut self) {
                 if let Some(run) = self.0.state.lock().runs.get_mut(&self.1) {
                     run.settlement_waiters.retain(|sender| !sender.is_closed());
-                    run.resume_after_stop = self.2.unwrap_or(run.resume_after_stop);
                 }
             }
         }
-        let mut prune = Prune(self, child, resume);
+        let _prune = Prune(self, child);
         let wait = tokio::time::timeout(REOPEN_SETTLEMENT_BUDGET, rx);
         let verdict = self.deps.shutdown.run_until_cancelled(wait).await;
-        let confirmed = matches!(verdict, Some(Ok(Ok(true))));
-        prune.2 = prune.2.filter(|_| !confirmed);
-        confirmed
+        matches!(verdict, Some(Ok(Ok(true))))
     }
 
     fn observe_settlement(st: &mut State, child: SessionId) -> Option<oneshot::Receiver<bool>> {
@@ -2324,7 +2316,11 @@ impl Inner {
 
     fn can_follow(run: &super::state::Run, status: DelegationStatus) -> bool {
         status == DelegationStatus::Completed
-            || (status == DelegationStatus::Stopped && run.resume_after_stop)
+            || (status == DelegationStatus::Stopped
+                && run
+                    .resume_after_stop
+                    .as_ref()
+                    .is_some_and(|reopen| !reopen.is_cancelled()))
     }
 
     fn continues(run: &super::state::Run, status: DelegationStatus) -> bool {
@@ -2428,7 +2424,7 @@ impl Inner {
                 run.settling = false;
                 run.settlement_pending = false;
                 run.settlement_retry = None;
-                run.resume_after_stop = false;
+                run.resume_after_stop = None;
                 run.pending_end = None;
                 run.reset_turns(false);
                 run.retry_wait = None;
@@ -2969,19 +2965,19 @@ impl Inner {
     pub(super) async fn settle_stopped_reopen(
         self: &Arc<Self>,
         child: SessionId,
+        reopen: CancellationToken,
     ) -> ServiceResult<()> {
         if self.delivery.get().is_none() {
             return Ok(());
         }
-        let (ended_at, completion, resume) = {
+        let (ended_at, completion) = {
             let mut st = self.state.lock();
             let ended = st.ends.get(&child).cloned();
-            let resume = st.runs.get(&child).map(|run| run.resume_after_stop);
             if let Some(ended) = &ended
                 && let Some(run) = st.runs.get_mut(&child)
             {
                 if ended.status == DelegationStatus::Stopped {
-                    run.resume_after_stop = true;
+                    run.resume_after_stop = Some(reopen);
                 }
                 if !run.settling && run.pending_end.take().is_some() {
                     let outcome =
@@ -2994,10 +2990,10 @@ impl Inner {
                 }
             }
             let completion = Self::observe_settlement(&mut st, child);
-            (ended.map(|ended| ended.at), completion, resume)
+            (ended.map(|ended| ended.at), completion)
         };
         if let Some(completion) = completion
-            && !self.settlement_confirmed(child, completion, resume).await
+            && !self.settlement_confirmed(child, completion).await
         {
             return Err(ServiceError::unavailable(
                 "could not confirm the stopped delegation's settlement before reopen",

@@ -266,20 +266,27 @@ impl Env {
     /// Runs the waits of a reopen that holds the claim of `id`. A stop of the
     /// session ends them ([`Env::cancel_queued_open`]) instead of finding the
     /// session "starting", and wins over a wait that ends at the same time.
+    /// That stop cancels `stop`, a new token of this reopen, and so does a
+    /// reopen that fails or is dropped.
     pub(super) async fn stoppable_reopen<T>(
         &self,
         id: SessionId,
+        stop: CancellationToken,
         waits: impl Future<Output = ServiceResult<T>>,
     ) -> ServiceResult<T> {
-        let stop = CancellationToken::new();
+        let abandoned = stop.clone().drop_guard();
         self.queued_opens.lock().insert(id, stop.clone());
         let waited = stop.run_until_cancelled(waits).await;
         self.queued_opens.lock().remove(&id);
-        waited.filter(|_| !stop.is_cancelled()).unwrap_or_else(|| {
+        let waited = waited.filter(|_| !stop.is_cancelled()).unwrap_or_else(|| {
             Err(ServiceError::conflict(format!(
                 "session {id} is being stopped; its start was abandoned"
             )))
-        })
+        });
+        if waited.is_ok() {
+            abandoned.disarm();
+        }
+        waited
     }
 
     /// [`Env::admit`] for the reopen of the existing session `id` (its index
@@ -294,10 +301,12 @@ impl Env {
         caller: &CancellationToken,
         limit: Option<tokio::time::Instant>,
     ) -> ServiceResult<Admitted> {
+        let stop = CancellationToken::new();
+        let reopen = stop.clone();
         let admit = async move |caller: &CancellationToken| {
             let future = async {
                 // `admit` refuses a caller that went away during this wait.
-                let settled = self.settle_stopped_reopen(id);
+                let settled = self.settle_stopped_reopen(id, reopen);
                 if stopped && let Some(result) = caller.run_until_cancelled(settled).await {
                     result?;
                 }
@@ -317,7 +326,7 @@ impl Env {
                 future.await
             }
         };
-        let admitted = self.stoppable_reopen(id, admit(caller)).await;
+        let admitted = self.stoppable_reopen(id, stop, admit(caller)).await;
         #[cfg(feature = "test-support")]
         if admitted
             .as_ref()

@@ -30,6 +30,7 @@ impl Env {
     ) -> ServiceResult<Option<Generation>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         let mut admitted = None;
+        let mut abandoned = false;
         for _ in 0..MAX_ATTEMPTS {
             let slot = self.index.get(id);
             #[cfg(feature = "test-support")]
@@ -117,12 +118,18 @@ impl Env {
                 // refuses.
                 // (Only a stop: a park leaves the start in line and is
                 // refused like any park of a session that is starting.)
-                Some(Slot::Opening(_))
-                    if mode == CloseMode::Stop && self.cancel_queued_open(id) => {}
-                Some(Slot::Opening(_)) if !ancestor => {
-                    return Err(ServiceError::conflict(format!("session {id} is starting")));
+                Some(Slot::Opening(_)) => {
+                    if mode == CloseMode::Stop {
+                        if let Some((reach, caller)) = admission {
+                            let auth = reach.authority(caller).await;
+                            reach.check_reach(&auth, id).await?;
+                        }
+                        abandoned |= self.cancel_queued_open(id);
+                    }
+                    if !abandoned && !ancestor {
+                        return Err(ServiceError::conflict(format!("session {id} is starting")));
+                    }
                 }
-                Some(Slot::Opening(_)) => {}
                 None => {
                     if let Ok(claim) = self.claim(id) {
                         let usage = if mode == CloseMode::Stop {
