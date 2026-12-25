@@ -11549,7 +11549,16 @@ transaction. Removals do not create notices.
 New sessions, forks and delegated children copy only valid project approvals
 under the selection lock after admission, before opening the harness. This also
 applies to an empty ordinary selection. A leased checkout alone does not give
-project membership. Later project changes do not affect existing sessions.
+project membership. An inherited approval is pending and inactive until the
+first Idle commit. The daemon reads the session selection again under the
+selection lock and commits only the remaining copies with Idle. If the read or
+the commit fails, the copies stay pending and the next Idle tries again. Project
+withdrawal removes pending copies and advances their session generations. An
+explicit approval of the session itself replaces a pending copy and is never
+pending, so a project withdrawal or a restart does not remove it. A plugin
+switch or a mode change keeps the copy pending.
+Ready copies are independent. Session withdrawal removes only that session's
+copy. A restart discards unfinished copies. Selection alone runs no extension.
 Resume, handoff and turn preparation check the session snapshot against the
 current catalog. They never renew consent or read a new project default.
 
