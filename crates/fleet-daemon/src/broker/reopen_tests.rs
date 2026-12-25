@@ -18893,10 +18893,11 @@ async fn cutover_confirmed_turn_end_survives_unconfirmed_report_wait_exit() {
                 .contains(&child.to_string())
         );
         assert!(!inner.state.lock().runs.contains_key(&parent));
-        let state = inner.state.lock();
-        let text = super::notice::notice_text(state.notices[&root].entries());
+        let text = {
+            let state = inner.state.lock();
+            super::notice::notice_text(state.notices[&root].entries())
+        };
         assert!(text.contains("answer in its transcript"), "{text}");
-        drop(state);
         release_settle.send(()).unwrap();
         rig.kernel.shutdown().await;
     })
