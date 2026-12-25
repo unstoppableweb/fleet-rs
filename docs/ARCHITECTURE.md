@@ -10130,7 +10130,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   end of its old run, then for a live session, so the first wait holds none.
   A session-scoped stop first checks the caller, as for a live session. It takes
   a message that the run still holds, also from a waiting reopen, so no later
-  end starts a run with it, and writes a notice to the sender's transcript.
+  end starts a run with it, and writes a notice to the sender's transcript. A
+  pending handoff stays.
   The same `scope` applies to interrupt. Completion
   notices travel one level up (each parent hears only from its direct
   children), so fan-in is bounded per node; identity, depth and root come

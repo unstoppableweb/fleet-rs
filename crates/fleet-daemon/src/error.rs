@@ -18,6 +18,8 @@ pub(crate) enum UnsentCause {
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
+    /// A stop of the session ended its reopen.
+    ReopenStopped,
     HeldSenderRefused,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
