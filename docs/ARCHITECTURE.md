@@ -3022,7 +3022,7 @@ stored old row, marked, never the uncommitted target. A kept endpoint needs a po
 API match (an agent fleet has no table for keeps none). An earlier
 conversation is chosen only on a target that can resume; a failed resume of
 it (`driver.open`) drops it, also when it fails as unsupported or timed
-out; the proof spends only the conversation the open resumed. The way back
+out, unless Fleet ended the open itself; the proof spends only the conversation the open resumed. The way back
 cancels only the attempt `applying` names. An owed context that cannot be
 read (other than a lost return cutoff, which fails closed) refuses the turn
 and stays owed. A pending record is not replaced while its own apply is in flight
@@ -9875,8 +9875,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Queued sends check this rule in their delivery guard. Spawns check before
   launch and guard the child's initial turn after admission and opening; a
   refused first turn stops the child and settles its delegation `failed`.
-  Fleet retries a delegate open when the permission check moves, but only
-  before a launch, a native request or a durable ACP reservation. A
+  Fleet repeats a guarded open when the permission check moves, but only before a
+  native request (Codex: the thread request) or a durable ACP reservation, and never
+  with managed stdio servers or after its caller left. The open and its first turn
+  each have their own limit; the complete check runs again before each dispatch. A
   permission lowering after ACP initialization, or after a reservation,
   ends the attempt. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check

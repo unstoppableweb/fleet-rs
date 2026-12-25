@@ -482,7 +482,7 @@ pub enum HarnessError {
     #[error("the authority changed after the last check; nothing was sent")]
     AuthorityChanged,
     /// The delegate was stopped before the adapter published its task.
-    #[error("the delegate was stopped before dispatch; nothing was sent")]
+    #[error("stopped before the start; no message was sent")]
     LaunchCancelled,
     /// This request may not be answered automatically, for the reason given
     /// (shown to the person); nothing was sent and it stays open for a

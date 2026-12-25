@@ -4048,6 +4048,9 @@ impl HarnessDriver for ControlledFake {
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
         if let Some((credentials, started)) = self.open_floor_change.lock().take() {
+            if let Some(pid) = self.next_pid.lock().take() {
+                spec.on_process.as_ref().unwrap()(pid);
+            }
             let check = spec.launch_check().unwrap();
             if started {
                 check()?;
@@ -4056,6 +4059,7 @@ impl HarnessDriver for ControlledFake {
             check()?;
         }
         self.opening.pause(spec.session).await;
+        spec.ensure_can_open()?;
         if self
             .fail_open
             .lock()
@@ -15523,6 +15527,70 @@ async fn a_delegate_rechecks_authority_only_before_launch_or_reservation() {
                 SessionState::Failed { .. }
             ));
         }
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_send_that_opens_a_session_is_checked_again_when_authority_moves() {
+    use {fleet_core::event::Provenance::Agent, fleet_protocol::ErrorCode};
+
+    for (moves, refusal) in [
+        ("once", None),
+        ("for the sender", Some("sender narrowed")),
+        ("each time", Some("of a Fleet session changed")),
+        ("and the sender leaves", Some("stopped before the start")),
+    ] {
+        let rig = Box::pin(Rig::new()).await;
+        let (from, target, sessions) = (rig.root().await, rig.root().await, &rig.kernel.sessions);
+        sessions.park(target).await.unwrap();
+        let (probe, credentials) = (rig.probe.clone(), rig.kernel.deps.credentials.clone());
+        let change = move || Some((credentials.clone(), false));
+        *rig.probe.open_floor_change.lock() = change();
+        let mut first = tokio::process::Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        *rig.probe.next_pid.lock() = first.id();
+        let guard: crate::reach::SendGuard = Arc::new(move || {
+            let mut next = probe.open_floor_change.lock();
+            let moved = next.is_none();
+            if moved {
+                *probe.next_pid.lock() = Some(std::process::id());
+                *next = change().filter(|_| moves == "each time");
+            }
+            let refused = moved && moves == "for the sender";
+            let error = crate::ServiceError::new(ErrorCode::Unauthorized, "sender narrowed");
+            Box::pin(async move { if refused { Err(error) } else { Ok(()) } })
+        });
+        let (ctx, input) = (RequestCtx::internal(), TurnInput::text("one"));
+        let (from, cancel) = (Agent { from }, ctx.cancel.clone());
+        let (repeating, proceed) = rig.probe.opening.arm(target);
+        tokio::spawn(async move {
+            if moves == "and the sender leaves" && repeating.await.is_ok() {
+                cancel.cancel();
+            }
+            drop(proceed);
+        });
+        let sent = sessions
+            .send_turn_with_dispatch_fence(&ctx, target, input, from, Some(guard), None, true)
+            .await;
+        if let Some(text) = refusal {
+            let error = sent.unwrap_err();
+            assert!(error.message.contains(text), "{moves}: {error:?}");
+            assert!(error.not_sent && error.unsent_cause.is_none(), "{error:?}");
+        } else {
+            sent.unwrap();
+            let ended = async || sessions.get(target).await.unwrap().last_turn;
+            wait_for("turn end", ended).await;
+            first.kill().await.unwrap();
+            let rights = rig.inner().reach.session_authority(target).await;
+            assert_eq!(rights.floor, Some(fleet_core::model::PermissionMode::Ask));
+            assert_eq!(sessions.harness_identities(target).identities.len(), 1);
+        }
+        let arrived = rig.user_texts(target).await.concat().matches("one").count();
+        assert_eq!(arrived, usize::from(refusal.is_none()), "{moves}");
         rig.kernel.shutdown().await;
     }
 }

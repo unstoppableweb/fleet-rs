@@ -3721,6 +3721,35 @@ async fn ambient_mcp_servers_are_disabled_per_thread() {
 }
 
 #[tokio::test]
+async fn an_open_can_be_repeated_until_it_asks_for_the_thread() {
+    let mut config = test_config();
+    config.disable_ambient_mcp = true;
+    let mut rig = rig(config);
+    let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let asked = Arc::new(AtomicBool::new(false));
+    let guarded = || {
+        let mut spec = spec();
+        let epoch = fleet_harness::AuthorityEpoch::now(Arc::clone(&counter));
+        spec.open_authority = Some((epoch, Arc::clone(&asked)));
+        spec
+    };
+    let (driver, spec, (sink, _events)) = (rig.driver.clone(), guarded(), channel(16));
+    let first = tokio::spawn(async move { driver.open(spec, sink).await });
+    let mut server = rig.servers.recv().await.unwrap();
+    let read = server.expect("config/read").await;
+    counter.fetch_add(1, Ordering::SeqCst);
+    server.reply(&read, json!({"config": {}})).await;
+    let first = first.await.unwrap();
+    assert!(matches!(first, Err(HarnessError::AuthorityChanged)));
+    assert!(!asked.load(Ordering::SeqCst));
+    assert_eq!(rig.driver.pool().stats().leased, 0);
+    let mut server = Some(server);
+    let opened = rig.open(&mut server, guarded(), "th-1").await;
+    assert!(asked.load(Ordering::SeqCst), "no repeat from here on");
+    start_turn(&opened, server.as_mut().unwrap(), "once").await;
+}
+
+#[tokio::test]
 async fn config_read_failure_does_not_fail_the_open() {
     let mut rig = rig(CodexConfig {
         disable_ambient_mcp: true,

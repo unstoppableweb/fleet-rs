@@ -957,13 +957,17 @@ async fn open_session_inner(
     } else {
         false
     };
-    let can_retry = spawning && !starts_managed_stdio;
+    let can_retry = !starts_managed_stdio;
     let retry = launch_guard.clone().filter(|_| can_retry);
     let open_cancel = caller.clone();
+    // A repeated check's own refusal, which replaces the harness error.
+    let refusal = Arc::new(parking_lot::Mutex::new(None));
+    let refused = Arc::clone(&refusal);
+    let bindings = Arc::clone(&process_bindings);
     let open_driver = async move {
         managed_open_check?;
         let attempt = async |candidate: SessionSpec, events| {
-            if retry.is_some() && open_cancel.is_cancelled() {
+            if spawning && retry.is_some() && open_cancel.is_cancelled() {
                 return Err(HarnessError::LaunchCancelled);
             }
             candidate.ensure_can_open()?;
@@ -977,14 +981,21 @@ async fn open_session_inner(
                     return result;
                 }
                 rechecks += 1;
+                bindings.revoke(true);
                 let check = credentials.settled_check_within(|| guard(), &mut rechecks);
                 let seen = tokio::select! {
                     biased;
                     () = open_cancel.cancelled() => return Err(HarnessError::LaunchCancelled),
-                    result = check => result.map_err(|error| HarnessError::Auth(error.message))?,
+                    result = check => result.map_err(|error| {
+                        *refused.lock() = Some(error.not_sent());
+                        HarnessError::AuthorityChanged
+                    })?,
                 };
-                spec.open_authority =
-                    Some((credentials.authority_epoch(seen), Arc::clone(&committed)));
+                // Each check of a repeat also asks if the caller is still there.
+                let gone = open_cancel.clone();
+                let here = move |go: &mut dyn FnMut()| (!gone.is_cancelled()).then(go).is_some();
+                let epoch = credentials.authority_epoch(seen).with_check(Arc::new(here));
+                spec.open_authority = Some((epoch, Arc::clone(&committed)));
             }
         }
         attempt(spec, sink).await
@@ -1024,6 +1035,7 @@ async fn open_session_inner(
                     | HarnessError::Unsupported(_)
                     | HarnessError::Auth(_)
                     | HarnessError::HistoryUnavailable(_)
+                    | HarnessError::LaunchCancelled
             ) || refused_restore
                 || matches!(e, HarnessError::MissingStartFile(_));
             let unchanged_history = known_refusal
@@ -1062,21 +1074,29 @@ async fn open_session_inner(
                 ),
                 _ => None,
             };
-            let mut error = ServiceError::from(e);
+            // Fleet ended the open itself: only its own checks make these two errors.
+            let ended = matches!(
+                cause,
+                HarnessError::LaunchCancelled | HarnessError::AuthorityChanged
+            );
+            let mut error = refusal.lock().take().unwrap_or_else(|| match e {
+                _ if ended && caller.is_cancelled() => HarnessError::LaunchCancelled.into(),
+                e => e.into(),
+            });
             error.resume_reply = resume_reply;
             if provider_refusal {
                 error = error.unsent(UnsentCause::WakeOpenRefused);
             } else if known_refusal && first_turn.is_some() {
                 error = error.not_sent();
             }
-            error.harness_open = true;
+            error.harness_open = !ended;
             record_failed_open_model_choice(
                 &env,
                 &mut session,
                 &mut emitter,
                 &stream,
                 &mut error,
-                known_refusal,
+                known_refusal || ended,
             )
             .await;
             if reopen_checkpoint
