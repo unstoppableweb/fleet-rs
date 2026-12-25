@@ -6561,8 +6561,10 @@ gets the session cwd, null stdin and only `PATH=/usr/bin:/bin`.
 
 The session manager owns one pool. A bounded mailbox routes requests to
 one registry per logical owner (session ID, random epoch), allocated on
-demand and retired when empty. Each job holds the checkout, not a harness
-permit: idle parking and eviction release the harness
+demand and retired when empty. Each job leases the live admission's checkout.
+Fleet checks the resolved job directory against that admission. Only a plain
+directory outside the worktree root and attached checkouts needs no lease.
+The job does not hold a harness permit: idle parking and eviction release the harness
 without revoking jobs. Stop (including cold stop), handoff, permission
 withdrawal, forced checkout removal and shutdown cancel work. Completion
 publishes `background_job_finished` to `include_jobs` subscribers and tries

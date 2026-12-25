@@ -838,6 +838,19 @@ impl WorktreeService {
             .owned_at_path(&root.join(project).join(slug))
     }
 
+    pub(crate) fn job_directory_matches(&self, cwd: &Path, admitted: Option<WorktreeId>) -> bool {
+        let index = self.inner.state.read();
+        let owner = cwd.ancestors().find_map(|path| {
+            index
+                .owned_at_path(path)
+                .or_else(|| index.by_attached_path(path))
+        });
+        match owner {
+            Some(id) => admitted == Some(id),
+            None => admitted.is_none() && !cwd.starts_with(&self.inner.owned_root),
+        }
+    }
+
     pub(crate) async fn wait_for_reference_index(&self) -> ServiceResult<()> {
         self.inner.ready().await?;
         if self

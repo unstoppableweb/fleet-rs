@@ -101,6 +101,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet session stop <ses>`.
 - **Daemon jobs** (Linux and macOS) are separate from `+bg`. Use
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
+  Under Fleet's worktree root or in an attached checkout, use a session
+  bound to that worktree. Other directories need no checkout.
   Only the local person or that session's verified full-access agent can do this.
   No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
   A shell profile, hook or earlier export in the same call does not supply
