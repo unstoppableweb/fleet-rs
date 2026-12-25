@@ -1449,7 +1449,6 @@ async fn approval_switch_on() {
     let patch = notes_patch(&digest, "declared");
     let enable = Request::UpdateSessionPlugins { session, patch };
     kernel.handle(&person, enable).await.unwrap();
-    assert_eq!(approvals(kernel, &person).await, ApprovalPage::default());
     let toggle = |enabled_plugins| Request::SetSessionPlugins {
         session,
         enabled_plugins,
@@ -1477,11 +1476,15 @@ async fn approval_switch_on() {
     let seen = approvals(kernel, &person).await;
     assert_eq!((seen.unseen, seen.rows.len()), (0, 1));
     kernel.handle(&agent, toggle(vec![])).await.unwrap();
-    assert_eq!(approvals(kernel, &person).await, ApprovalPage::default());
+    let ApprovalPage { mut rows, .. } = approvals(kernel, &person).await;
+    let off = rows.pop().expect("the off approval must still be listed");
+    assert!(!off.enabled);
     kernel.handle(&agent, on).await.unwrap();
     for action in [ApprovalAction::Seen, ApprovalAction::Disable] {
+        let key = off.key.clone();
+        let request = Request::EditExtensionApproval { key, action };
         assert_eq!(
-            kernel.handle(&person, edit(action)).await.unwrap_err().code,
+            kernel.handle(&person, request).await.unwrap_err().code,
             ErrorCode::Conflict
         );
     }
@@ -1505,7 +1508,8 @@ async fn approval_switch_on() {
     .unwrap();
     assert_eq!(approvals(&reopened, &person).await, saved);
     check_approval_pages(&reopened, &person, session).await;
-    assert!(row.to_string().contains(&format!("Notes editor {session}")));
+    let title = format!("\"Notes editor\" {session}");
+    assert_eq!(row.to_string().matches(&title).count(), 2);
 }
 
 async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: SessionId) {
@@ -1531,6 +1535,8 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
         let write = WriteCmd::UpsertSession(source.clone());
         store.write(write).await.unwrap();
         let page = approvals(kernel, person).await;
+        let wire = serde_json::to_value(&page).unwrap();
+        assert_eq!(wire["session_totals"], serde_json::json!([32, 0]));
         let count = page.rows.len();
         let more = page.next.is_some();
         let body = ResponseBody::ExtensionApprovals(page);
@@ -1547,6 +1553,7 @@ async fn check_approval_pages(kernel: &Kernel, person: &RequestCtx, session: Ses
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consent_scope() {
     use fleet_core::plugins::{ApprovalAction, ApprovalScope};
+    use fleet_daemon::ctx::{Caller, Evidence, SessionCaller};
     use fleet_protocol::RequestBody as Request;
     use serde_json::json;
 
@@ -1637,6 +1644,7 @@ async fn consent_scope() {
     };
     assert!(kernel.handle(&person, mixed).await.is_err());
     assert!(rig.info(session).await.selection.is_enabled("notes"));
+    req.permission_mode = Some(fleet_core::model::PermissionMode::Plan);
     let inherited = kernel.sessions.create(&person, req.clone()).await.unwrap();
     let initial = rig.info(inherited.id).await;
     assert_eq!(initial.generation, 0);
@@ -1723,11 +1731,32 @@ async fn consent_scope() {
             panic!()
         };
         assert!(
-            message.contains("2 session") && message.contains("Disable"),
+            message.contains("2 on, 2 off") && message.contains("fleet plugin approvals"),
             "{message}"
         );
-        assert_eq!(approvals(kernel, &person).await.rows.len(), 2);
+        let rows = approvals(kernel, &person).await.rows;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.iter().filter(|row| row.enabled).count(), 2);
     }
+    let rows = approvals(kernel, &person).await.rows;
+    let session = inherited.id;
+    let scope = ApprovalScope::Session(session);
+    let copy = rows.into_iter().find(|row| row.key.scope == scope).unwrap();
+    let key = copy.key;
+    let action = ApprovalAction::Disable;
+    let disable = Request::EditExtensionApproval { key, action };
+    kernel.handle(&person, disable).await.unwrap();
+    let mut agent = person.clone();
+    agent.caller = Caller::Session(SessionCaller {
+        session: Some(session),
+        harness: None,
+        evidence: Evidence::Tree,
+    });
+    let patch = serde_json::from_value(json!({"enable":["notes"]})).unwrap();
+    let on = Request::UpdateSessionPlugins { session, patch };
+    kernel.handle(&agent, on).await.unwrap();
+    let selection = rig.info(session).await.selection;
+    assert!(selection.is_enabled("notes") && selection.consent("notes").is_none());
     kernel.handle(&person, set(stored.selection)).await.unwrap();
     assert!(mode(service.project_selection(project).await.unwrap().selection).is_null());
 }

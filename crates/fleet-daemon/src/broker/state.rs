@@ -841,8 +841,9 @@ pub(crate) enum Hold {
     /// restart): it waits for the person's next turn, or rides along with
     /// news.
     ForPerson,
-    /// Settled while the parent was being reopened: news once the reopen is
-    /// over, unless the turn the reopen carries took it.
+    /// Settled while the parent was being reopened, or a wait that a daemon
+    /// restart ended: news once the reopen is over, unless the turn the reopen
+    /// carries took it.
     UntilOpen,
 }
 

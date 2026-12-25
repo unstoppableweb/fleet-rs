@@ -6623,6 +6623,23 @@ async fn reports_held_across_a_restart_wait_for_the_person() {
     rig.person_writes(root, "what happened?").await;
     rig.assert_report_leads_the_persons_turn(root, child).await;
     rig.kernel.shutdown().await;
+    // With manual recovery, so is the end of an open wait.
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let delegate = rig.idle_waiting_delegate(root).await;
+    let manual = Some(fleet_core::model::OnRestart::Manual);
+    rig.kernel.deps.on_restart.set(manual).await.unwrap();
+    rig.restart().await;
+    rig.resume(root).await;
+    assert_eq!(rig.state(root).await, SessionState::Idle);
+    assert_eq!(rig.inner().deliver_now(root).await, Some(Delivery::Held));
+    rig.person_writes(root, "what happened?").await;
+    let texts = rig.user_texts(root).await;
+    let report = format!("[delegate update]\ndelegate !wait ({delegate}) was waiting for");
+    assert!(texts[0].starts_with(&report), "{texts:?}");
+    assert!(texts[0].ends_with("what happened?"), "{texts:?}");
+    rig.kernel.shutdown().await;
 }
 
 /// A reopened tab with only reports held for its person is not pinned: it
@@ -26280,5 +26297,130 @@ async fn background_clear_cannot_park_delegate_before_broker_handles_turn_end() 
         .park(child)
         .await
         .expect("the follow-up releases the parking guard");
+    rig.kernel.shutdown().await;
+}
+
+/// Opens the next daemon and starts its recovery. `crash`: on a copy of the
+/// store taken there while the last one still ran.
+async fn next_daemon(rig: &mut Rig, crash: Option<&TempDir>) {
+    if let Some(copy) = crash {
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        rig.home = copy.path().to_path_buf();
+        let target = Paths::new(&rig.home).db;
+        db.execute("VACUUM INTO ?1", [target.to_str().unwrap()])
+            .unwrap();
+    }
+    rig.kernel.shutdown().await;
+    let paths = Paths::new(&rig.home);
+    let instance = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+    rig.kernel = Kernel::open_after_sweep(
+        paths,
+        DaemonConfig {
+            vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
+            limits: rig.limits.into(),
+            ..DaemonConfig::default()
+        },
+        DriverRegistry::new().with(Arc::clone(&rig.probe) as Arc<dyn HarnessDriver>),
+        Supervisor::new(),
+        crate::endpoints::RoutingConfig::default(),
+        &fleet_proc::SweepReport::default(),
+        &instance,
+    )
+    .await
+    .unwrap();
+    rig.kernel.start_restart_recovery();
+}
+
+/// A daemon restart ends each delegate's wait for its own delegates, which go
+/// on. The idle tab above gets one turn for all of them, another idle tab gets
+/// none, and a second restart adds nothing. A message continues a delegate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_ends_open_waits_and_wakes_their_idle_tab_once() {
+    for crash in [false, true] {
+        Box::pin(restart_ends_open_waits(crash)).await;
+    }
+}
+
+async fn restart_ends_open_waits(crash: bool) {
+    let mut rig = Rig::with(Limits {
+        notice_quiet: Duration::from_millis(50),
+        notice_cap: Duration::from_millis(200),
+        ..Limits::default()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let other = rig.root().await;
+    let mut waits = Vec::new();
+    // Continued after the restart, the first helper soon finishes.
+    for agent in ["fake:chunks=9000,interval_ms=10", LONG, LONG] {
+        let delegate = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        let helper = rig.delegate(delegate, agent, &"x".repeat(6000)).await;
+        rig.end_person_send_wait(delegate).await;
+        waits.push((delegate, helper));
+    }
+
+    // One slow session keeps the stop open after it cut the helpers.
+    let (closing, release) = rig.kernel.sessions.close_started_gate().arm(other);
+    let slow = tokio::spawn(async move {
+        closing.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        release.send(()).unwrap();
+    });
+    let copy = crash.then(|| TempDir::new().unwrap());
+    Box::pin(next_daemon(&mut rig, copy.as_ref())).await;
+    slow.await.unwrap();
+    wait_for("the idle tab's turn ends", || async {
+        let row = rig.kernel.sessions.get(root).await.unwrap();
+        (row.last_turn.is_some() && row.state == SessionState::Idle).then_some(())
+    })
+    .await;
+    let texts = rig.user_texts(root).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    for &(delegate, helper) in &waits {
+        let ended = record(&rig, root, delegate).await;
+        assert_eq!(ended.reason.as_deref(), Some("daemon_restarted_waiting"));
+        let line = format!("({delegate}) was waiting for its own delegates");
+        assert_eq!(texts[0].matches(&line).count(), 1, "{texts:?}");
+        wait_for("its own delegate goes on", || async {
+            (record(&rig, delegate, helper).await.generation == 2).then_some(())
+        })
+        .await;
+    }
+    let (delegate, helper) = waits[0];
+    wait_for("one helper finishes", || async {
+        let status = record(&rig, delegate, helper).await.status;
+        (status == DelegationStatus::Completed).then_some(())
+    })
+    .await;
+
+    Box::pin(next_daemon(&mut rig, None)).await;
+    wait_for("both tabs are back", || async {
+        let sessions = &rig.kernel.sessions;
+        (sessions.is_live(root) && sessions.is_live(other)).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.user_texts(root).await, texts);
+    assert_eq!(rig.user_texts(other).await, Vec::<String>::new());
+
+    // Each message opens the parked delegate. Only the first carries the result.
+    let result = format!("({helper}) finished: completed, run 2;");
+    for (message, reports) in [("go on", 1), ("once more", 0)] {
+        let args = json!({"delegate": delegate, "message": message});
+        rig.tool(root, "fleet_delegate_message", args).await;
+        let text = wait_for("the delegate goes on", || async {
+            let mut texts = rig.user_texts(delegate).await.into_iter();
+            texts.find(|text| text.ends_with(message))
+        })
+        .await;
+        assert_eq!(text.matches(&result).count(), reports, "{text}");
+        assert_eq!(text.starts_with("[delegate update]\n"), reports == 1);
+        wait_for("its run ends", || async {
+            rig.delegation_settled(root, delegate).await.then_some(())
+        })
+        .await;
+        rig.kernel.sessions.park(delegate).await.unwrap();
+    }
     rig.kernel.shutdown().await;
 }

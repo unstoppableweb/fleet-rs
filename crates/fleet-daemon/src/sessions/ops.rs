@@ -1027,6 +1027,13 @@ impl Env {
         if let Some(guard) = &plan.guard {
             guard().await.map_err(refuse)?;
         }
+        // During the worktree load: refuse before the interruption is dismissed.
+        if let Some(worktree) = session.worktree_id
+            && let Err(error) = self.worktrees.lease(worktree)
+            && error.code == fleet_protocol::ErrorCode::Unavailable
+        {
+            return Err(refuse(error));
+        }
         // Held until the turn has started (or the start failed).
         let mut reopening = None;
         let mut reopen_history = None;
@@ -1074,8 +1081,12 @@ impl Env {
                     "session {id} failed: {reason}"
                 ))));
             }
+            // A parent's follow-up takes the held reports, too. A retry only repeats
+            // a turn, so it leaves them unread.
             SessionState::Parked
-                if matches!(provenance, Provenance::Human) || plan.held_first() =>
+                if matches!(provenance, Provenance::Human)
+                    || plan.held_first()
+                    || matches!(&plan.dispatch_fence, Some(fence) if fence.retry_cancel.is_none()) =>
             {
                 reopening = Some(
                     self.announce_reopened(id, false, None)
@@ -1449,7 +1460,7 @@ impl Env {
         let hold = if let Some(worktree) = session.worktree_id {
             self.hold(Some(worktree))
                 .map_err(|e| {
-                    if applying_handoff {
+                    if applying_handoff || e.code == fleet_protocol::ErrorCode::Unavailable {
                         e
                     } else {
                         ServiceError::conflict(format!(

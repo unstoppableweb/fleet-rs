@@ -783,11 +783,12 @@ impl Registry {
                     .env(env)
                     .stderr_tail_bytes(KEEP)
                     .private_stderr()
-                    .args(argv);
+                    .args(argv)
+                    .cwd(cwd);
                 let mut refused = false;
                 let mut deadline = None;
                 supervisor
-                    .spawn_guarded_with_env_removals(&spec.cwd(cwd), removals.as_deref(), |start| {
+                    .spawn_guarded_with_env_removals(&spec, removals.as_deref(), None, |start| {
                         #[cfg(feature = "test-support")]
                         if let Some((session, pause)) = &pause {
                             tokio::runtime::Handle::current().block_on(pause.pause(*session));

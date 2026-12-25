@@ -943,7 +943,15 @@ impl Kernel {
                 error = guard.stopped() => return Err(error),
                 row = self.sessions.get(id) => row.map_err(|_| LocalReadGuard::github_refused())?,
             };
-            if self.remote_control().is_slack_session(session.root) {
+            let remote = self.remote_control();
+            let marked = tokio::select! {
+                error = guard.stopped() => return Err(error),
+                marked = remote.is_external_root(session.root) => marked,
+            };
+            if marked.is_err() {
+                tracing::warn!("Could not verify session origin");
+            }
+            if marked.unwrap_or(true) {
                 return Err(LocalReadGuard::github_refused());
             }
             guard.epochs = Some((epoch, 0));
@@ -3065,12 +3073,13 @@ impl Kernel {
                     "Only the local person can manage extension approvals.",
                 ))
             }
-            R::ListExtensionApprovals { after } => Ok(S::ExtensionApprovals(
+            R::ListExtensionApprovals { after } => Ok(S::ExtensionApprovals({
+                let _guard = self.deps.plugins.selection_lock().lock_owned().await;
                 self.deps
                     .store
                     .read(move |conn| fleet_store::plugins::approvals(conn, after.as_ref()))
-                    .await?,
-            )),
+                    .await?
+            })),
             R::EditExtensionApproval { key, action } => self
                 .deps
                 .plugins
@@ -3166,7 +3175,8 @@ impl Kernel {
                         .plugins
                         .project_selection(project)
                         .await?
-                        .selection,
+                        .selection
+                        .into(),
                 ))
             }
             R::SetProjectPlugins {
@@ -3185,15 +3195,19 @@ impl Kernel {
                         },
                     )
                     .await
-                    .map(|record| S::ProjectPlugins(record.selection))
+                    .map(|record| S::ProjectPlugins(record.selection.into()))
             }
             R::UpdateProjectPlugins { project, patch } => {
+                use fleet_protocol::response::ProjectPluginsReply;
                 self.projects.get(project).await?;
-                self.deps
-                    .plugins
-                    .change_project_selection(project, SelectionChange::Patch(patch))
-                    .await
-                    .map(|record| S::ProjectPlugins(record.selection))
+                let plugins = &self.deps.plugins;
+                let ids = patch.disabled_extensions().cloned().collect();
+                let change = SelectionChange::Patch(patch);
+                let _guard = plugins.selection_lock().lock_owned().await;
+                let record = plugins.change_project_locked(project, change).await?;
+                let selection = record.selection;
+                let copies = plugins.copy_report(project, ids).await;
+                Ok(S::ProjectPlugins(ProjectPluginsReply { selection, copies }))
             }
             R::DetectImports {
                 source,
