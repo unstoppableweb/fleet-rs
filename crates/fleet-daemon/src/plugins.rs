@@ -2311,13 +2311,14 @@ impl PluginLease {
     pub(crate) fn new(service: &PluginService, session: SessionId) -> Arc<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Unique per lease: a session that is parked and resumed gets a new
-        // lease while the old one may still be dropping, and the two must not
-        // release each other's pins.
+        // lease while the old one may still be dropping, also in a fleetd that
+        // is ending, and the two must not release each other's pins.
         static LEASES: AtomicU64 = AtomicU64::new(0);
         Arc::new(Self {
             store: service.store.clone(),
             owner: format!(
-                "session:{session}:{}",
+                "session:{session}:{}:{}",
+                std::process::id(),
                 LEASES.fetch_add(1, Ordering::Relaxed)
             ),
             state: Mutex::new(LeaseState::default()),
@@ -2345,8 +2346,29 @@ impl std::fmt::Debug for PluginLease {
 
 impl Drop for PluginLease {
     fn drop(&mut self) {
-        let state = self.state.get_mut();
-        for plugin in state.pinned.drain(..) {
+        let ended = EndedLease {
+            store: self.store.clone(),
+            owner: std::mem::take(&mut self.owner),
+            state: std::mem::take(self.state.get_mut()),
+        };
+        // A slow disk must not hold an async worker. A runtime that stops
+        // drops the task instead of running it: that cleans up as well.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || drop(ended));
+        }
+    }
+}
+
+/// What a dropped lease still holds on disk; its drop removes it (blocking).
+struct EndedLease {
+    store: PluginStore,
+    owner: String,
+    state: LeaseState,
+}
+
+impl Drop for EndedLease {
+    fn drop(&mut self) {
+        for plugin in self.state.pinned.drain(..) {
             if let Err(e) = self.store.unpin(&plugin, &self.owner) {
                 tracing::debug!(error = %e, "releasing a plugin pin failed");
             }
