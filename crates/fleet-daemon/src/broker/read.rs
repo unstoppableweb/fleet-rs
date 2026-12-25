@@ -521,6 +521,9 @@ impl Inner {
         if let Some(reason) = &result.reason {
             out["reason"] = json!(reason);
         }
+        if !result.unconfirmed_children.is_empty() {
+            out["unconfirmed_children"] = json!(result.unconfirmed_children);
+        }
         let text = match result.item {
             Some(item) => self.answer_text(child, item).await?.unwrap_or_default(),
             None => String::new(),

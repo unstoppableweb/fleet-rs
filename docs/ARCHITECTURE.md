@@ -10223,9 +10223,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     still cannot be parked or evicted (see section 7). The timeout limits only
     the delegation wait.
     A final completed turn keeps its status and answer even if Fleet could not
-    confirm an earlier child report. Unless the delegate read that result with
-    `fleet_delegate_output`, the result stores `unconfirmed_child` for the
-    parent notice. This does not release the report for another delivery.
+    confirm earlier child reports. The result stores up to eight children whose
+    results the delegate did not read with `fleet_delegate_output` in
+    `unconfirmed_children`, for the parent notice and `fleet_delegate_output`.
+    This does not release the reports for another delivery. A completed turn
+    whose session ends while the run still has other work is `resume_failed`.
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.

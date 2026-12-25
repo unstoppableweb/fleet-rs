@@ -568,12 +568,17 @@ impl Inner {
                 |ended| Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent),
             );
         }
-        let waiting = outcome.status == DelegationStatus::Completed
+        let mut waiting = outcome.status == DelegationStatus::Completed
             && matches!(proof.evidence, EndEvidence::Confirmed(_))
             && (ev.background
                 || st.kids_of(child) > 0
                 || Self::report_work(&st, child)
                 || st.has_waiting_person_send(root, child));
+        // The session ends now, so the run cannot wait for its other work.
+        if waiting && ev.report_wait_close && ev.source != TurnEndSource::ReportPark {
+            outcome = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
+            waiting = false;
+        }
         if !waiting && !retry_turn && ev.source != TurnEndSource::ReportPark {
             if eligible && capacity.is_some() {
                 outcome.capacity_exhausted = true;
@@ -2315,10 +2320,11 @@ impl Inner {
             status: outcome.status,
             item: outcome.item,
             excerpt: outcome.excerpt,
-            unconfirmed_child: run.unresolved_delivery.iter().find_map(|key| {
-                (outcome.status == DelegationStatus::Completed && !run.read_reports.contains(key))
-                    .then_some(key.0)
-            }),
+            unconfirmed_children: if outcome.status == DelegationStatus::Completed {
+                run.unread_unconfirmed()
+            } else {
+                Vec::new()
+            },
             reason: outcome.reason,
             finished_at: now,
         });
@@ -2410,9 +2416,10 @@ impl Inner {
                     status,
                     title: record.description.clone(),
                     reason: record.reason.clone().map(|reason| (reason, false)),
-                    unconfirmed_child: record
+                    unconfirmed_children: record
                         .latest_result()
-                        .and_then(|result| result.unconfirmed_child),
+                        .map(|result| result.unconfirmed_children.clone())
+                        .unwrap_or_default(),
                     retried: false,
                     timing: ReportTiming::Queued(self.deps.clock.now()),
                     busy_steer_at,
@@ -2574,7 +2581,7 @@ impl Inner {
             for mut rec in page {
                 let reason = CompactString::from(DAEMON_RESTARTED);
                 rec.push_result(DelegationResult {
-                    unconfirmed_child: None,
+                    unconfirmed_children: Vec::new(),
                     generation: rec.generation,
                     status: DelegationStatus::Stopped,
                     item: None,
@@ -3239,7 +3246,7 @@ fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {
         status: result.status,
         title: rec.description.clone(),
         reason: result.reason.clone().map(|reason| (reason, false)),
-        unconfirmed_child: result.unconfirmed_child,
+        unconfirmed_children: result.unconfirmed_children.clone(),
         retried: false,
         timing: ReportTiming::Recovered(result.finished_at),
         busy_steer_at: None,

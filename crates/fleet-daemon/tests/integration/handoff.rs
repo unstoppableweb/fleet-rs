@@ -728,7 +728,7 @@ async fn queue_acp_report(
         status: DelegationStatus::Completed,
         phase: DelegationPhase::Idle,
         results: vec![DelegationResult {
-            unconfirmed_child: None,
+            unconfirmed_children: Vec::new(),
             generation: 1,
             status: DelegationStatus::Completed,
             item: None,

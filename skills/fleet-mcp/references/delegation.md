@@ -180,8 +180,9 @@ report is stored on a turn, not necessarily read by the agent. Use the row's `ch
 A storage error means no settlement report committed for that generation. An unresolved
 delivery is not retried. Inspection does not accept a report or change its wake.
 A final completed turn keeps `completed` and its answer. If Fleet could not confirm
-a child report, the notice names the child unless the delegate read that result
-with `fleet_delegate_output`. A failed reopen or a wait that ends without a
+a child report, the notice and `unconfirmed_children` in the output name the child,
+unless the delegate read that result with `fleet_delegate_output`. They name at most
+eight children; `fleet_delegates` with `status: delivery` lists all. A failed reopen or a wait that ends without a
 completed turn can still give `failed (resume_failed)`.
 
 Rows in the other views carry `status`

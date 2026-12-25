@@ -925,7 +925,7 @@ fn interrupted_record(
     record.notified = false;
     record.updated_at = now;
     record.push_result(DelegationResult {
-        unconfirmed_child: None,
+        unconfirmed_children: Vec::new(),
         generation: id.generation,
         status: record.status,
         item: None,

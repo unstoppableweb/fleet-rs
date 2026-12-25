@@ -505,6 +505,17 @@ impl Drop for BackgroundWait {
 }
 
 impl Run {
+    /// The children whose unconfirmed reports the run did not read.
+    pub(super) fn unread_unconfirmed(&self) -> Vec<SessionId> {
+        let unread = |key: &&(SessionId, u32)| !self.read_reports.contains(*key);
+        let mut children: Vec<_> = (self.unresolved_delivery.iter().filter(unread))
+            .map(|key| key.0)
+            .collect();
+        children.dedup();
+        children.truncate(fleet_core::model::MAX_UNCONFIRMED_CHILDREN);
+        children
+    }
+
     pub(crate) fn new(rec: Delegation) -> Self {
         Self {
             settlement_status: rec.status,
@@ -806,7 +817,7 @@ fn merge_authority(recorded: &mut Option<QueuedAuthority>, incoming: Option<Queu
 /// One finished delegate a parent has not yet been told about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoticeEntry {
-    pub(super) unconfirmed_child: Option<SessionId>,
+    pub(super) unconfirmed_children: Vec<SessionId>,
     pub(super) retried: bool,
     pub(crate) child: SessionId,
     pub(crate) generation: u32,
@@ -2948,7 +2959,7 @@ mod tests {
         assert_eq!(st.pin_of(root), 1, "a user's tab stays");
         let now = Instant::now();
         let entry = |hold| NoticeEntry {
-            unconfirmed_child: None,
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3120,7 +3131,7 @@ mod tests {
         let tab = SessionId::new();
         let mut st = State::default();
         let entry = NoticeEntry {
-            unconfirmed_child: None,
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3151,7 +3162,7 @@ mod tests {
         let t0 = Instant::now();
         let mut n = Notices::new(t0, State::default().new_life());
         let entry = |child| NoticeEntry {
-            unconfirmed_child: None,
+            unconfirmed_children: Vec::new(),
             child,
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3185,7 +3196,7 @@ mod tests {
         let t0 = Instant::now();
         let mut n = Notices::new(t0, State::default().new_life());
         let entry = |g| NoticeEntry {
-            unconfirmed_child: None,
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: g,
             status: DelegationStatus::Completed,
@@ -3221,7 +3232,7 @@ mod tests {
     fn a_report_is_listed_once_however_its_copies_meet() {
         let t0 = Instant::now();
         let entry = |hold| NoticeEntry {
-            unconfirmed_child: None,
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3287,7 +3298,7 @@ mod tests {
     fn a_report_delivered_during_a_paged_load_is_not_loaded_back() {
         let t0 = Instant::now();
         let entry = || NoticeEntry {
-            unconfirmed_child: None,
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
