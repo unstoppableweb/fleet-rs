@@ -940,22 +940,22 @@ impl Inner {
                 match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
                     Ok((st, _)) => {
                         refuse_dirty(row, &st)?;
-                        let keep = super::reuse::kept_roots(project);
-                        match fleet_git::status::refuse_ignored_files(
-                            &self.deps.git,
-                            &row.path,
-                            &keep,
-                        )
-                        .await
-                        {
-                            Err(GitError::RemovalRefused(why)) => return Err(refuse(&why)),
-                            checked => checked.map_err(map_git)?,
-                        }
                         if let Some(admin) = self.owned_admin(project, row).await {
                             if fleet_git::status::has_submodules(&self.deps.git, &row.path, &admin)
                                 .await
                             {
                                 return Err(refuse("it has or may have local submodule data"));
+                            }
+                            let keep = super::reuse::kept_roots(project);
+                            match fleet_git::status::refuse_ignored_files(
+                                &self.deps.git,
+                                &row.path,
+                                &keep,
+                            )
+                            .await
+                            {
+                                Err(GitError::RemovalRefused(why)) => return Err(refuse(&why)),
+                                checked => checked.map_err(map_git)?,
                             }
                             if !fleet_git::reaper::DirectoryPin::open(&row.path)
                                 .await
