@@ -1,7 +1,7 @@
 //! Controlling delegates and messaging peers: `fleet_delegate_message`,
 //! `fleet_delegate_stop`, `fleet_send_message`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -17,6 +17,7 @@ use fleet_store::WriteCmd;
 use fleet_store::broker_delivery::{GenerationId, GenerationState, Write, generation};
 use parking_lot::MutexGuard;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::Inner;
 use super::args::{
@@ -567,27 +568,31 @@ impl Inner {
         Ok(out)
     }
 
-    /// A stop of `child` takes the message its run holds, so that no later end
-    /// can start a run with it, and tells the sender.
-    pub(super) fn drop_held_followup(&self, st: &mut State, child: SessionId) {
-        if let Some((_, _, authority)) = st.take_followup(child) {
-            self.report_unsent_followups(authority.as_ref());
-            if let Some((intent, authority)) = st.intents.get(&child).zip(authority) {
-                let _ = intent.unsent.set(authority.followups);
-            }
+    /// A stop of `child` takes the messages that wait behind its run and in
+    /// the queue of its tree, so that nothing starts a run with them later,
+    /// and tells the senders. Whether one waited in the queue.
+    pub(super) fn drop_waiting_messages(&self, st: &mut State, child: SessionId) -> bool {
+        if let Some((_, _, Some(authority))) = st.take_followup(child) {
+            self.report_unsent(st, child, &authority.followups);
         }
+        let queued = st.take_queued_message(child);
+        if let Some(job) = &queued {
+            self.report_unsent(st, child, job.followups());
+        }
+        queued.is_some()
     }
 
-    pub(super) fn report_unsent_followups(
-        &self,
-        authority: Option<&crate::reach::QueuedAuthority>,
-    ) {
-        let Some(authority) = authority.filter(|authority| !authority.followups.is_empty()) else {
+    /// Tells the senders of `followups` that `child` does not get them, and
+    /// names them in the answer of a `fleet_delegate_stop` that runs.
+    pub(super) fn report_unsent(&self, st: &State, child: SessionId, followups: &[Uuid]) {
+        if followups.is_empty() {
             return;
-        };
+        }
+        if let Some(answer) = st.stop_answers.get(&child).and_then(Weak::upgrade) {
+            answer.lock().extend(followups);
+        }
         let batch = WriteCmd::Batch(
-            authority
-                .followups
+            followups
                 .iter()
                 .map(|id| WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(*id))))
                 .collect(),
@@ -913,13 +918,23 @@ impl Inner {
         // `stopped_by_parent` (no session yet) or stops the session that came
         // up, with this scope (`run_spawn`). Its session is not stopped from
         // here: it may still be opening, which a plain stop refuses.
+        let unsent;
         let (was_queued, starting) = {
             let st = &mut *self.state.lock();
+            st.stop_answers
+                .retain(|_, answer| answer.strong_count() > 0);
+            let answer = st.stop_answers.entry(child).or_default();
+            unsent = answer.upgrade().unwrap_or_default();
+            *answer = Arc::downgrade(&unsent);
             let queued = st
                 .runs
                 .get(&child)
                 .is_some_and(|r| r.rec.phase == DelegationPhase::Queued);
-            let taken = queued && st.take_queued(rec.root, child).is_some();
+            let job = queued.then(|| st.take_queued(rec.root, child)).flatten();
+            if let Some(job) = &job {
+                self.report_unsent(st, child, job.followups());
+            }
+            let taken = job.is_some();
             let waiting = st.runs.get(&child).is_some_and(|r| r.live_ticket.is_some());
             let spawning = if taken {
                 None
@@ -938,8 +953,12 @@ impl Inner {
                 s.cancel_for_stop(child, &mut st.intents);
                 waiting
             });
+            if starting.is_some() {
+                self.drop_waiting_messages(st, child);
+            }
             (taken, starting)
         };
+        let unsent = || Some(unsent.lock().clone()).filter(|unsent| !unsent.is_empty());
         if was_queued {
             self.settle_stopped_queue(
                 child,
@@ -955,11 +974,11 @@ impl Inner {
                 "stopped": true,
                 "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
                 "was_queued": waiting,
+                "unsent_followups": unsent(),
             }));
         }
 
         // A delegate with a session: stop it (and, for the tree scope, what is below).
-        let mut unsent = None;
         if let Some(row) = self
             .sessions
             .get_optional(child)
@@ -974,7 +993,6 @@ impl Inner {
             ) {
                 let mut st = self.state.lock();
                 st.note_intent(child, "stopped_by_parent", silent);
-                unsent = st.intents.get(&child).map(|i| Arc::clone(&i.unsent));
             }
             let stop_scope = match scope {
                 ScopeArg::Session => StopScope::Session,
@@ -997,7 +1015,7 @@ impl Inner {
             "stopped": true,
             "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
             "was_queued": was_queued,
-            "unsent_followups": unsent.as_ref().and_then(|taken| taken.get()),
+            "unsent_followups": unsent(),
         }))
     }
 

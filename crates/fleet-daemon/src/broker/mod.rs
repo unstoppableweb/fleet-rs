@@ -994,7 +994,7 @@ impl SessionHooks for Hooks {
 
     fn reopen_stopped(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
-            inner.drop_held_followup(&mut inner.state.lock(), session);
+            inner.reopen_stopped(session);
         }
     }
 

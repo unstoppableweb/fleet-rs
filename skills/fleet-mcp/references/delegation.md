@@ -295,10 +295,11 @@ still applies.
 `tree`: it and everything below). Stopping is idempotent and, for
 you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
-stays readable. A stop also ends a reopen that waits for the end of the last run or for
+stays readable. A stop also ends every reopen that waits for the end of the last run or for
 a live session: the reopen gets `conflict`, and a pending harness switch stays. A message
-that waits behind the run is not sent: `unsent_followups` lists each `followup_id`, and
-the sender's transcript gets a notice.
+that waits behind the run, for a slot, or with a task that has not started is not sent:
+`unsent_followups` lists each `followup_id` for `delegate`, and the sender's transcript gets
+a notice.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
 `true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering

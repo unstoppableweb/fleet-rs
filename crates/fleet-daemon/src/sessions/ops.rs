@@ -471,6 +471,7 @@ impl Env {
         let mut turn = plan.turn.unwrap_or_default();
         let mut attempts = 0;
         let mut restart_park = None;
+        let place = self.line_up(id, false);
         while attempts < MAX_ATTEMPTS {
             if plan.scheduled && request.caller.is_cancelled() {
                 return Err(self.send_cancelled());
@@ -741,7 +742,9 @@ impl Env {
                             "interrupted session closed before continuation",
                         ));
                     }
-                    if let Ok(claim) = self.claim(id) {
+                    if let Ok(claim) = self.claim(id)
+                        && place.may_open()?
+                    {
                         plan.restarted_idle = restart_park
                             .as_ref()
                             .is_some_and(|parked| self.index.was_last_live(id, parked));

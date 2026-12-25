@@ -30,7 +30,8 @@ impl Env {
     ) -> ServiceResult<Option<Generation>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         let mut admitted = None;
-        let mut abandoned = false;
+        // Set when this stop goes on: then it ends the reopens that wait.
+        let mut stop = None;
         for _ in 0..MAX_ATTEMPTS {
             let slot = self.index.get(id);
             #[cfg(feature = "test-support")]
@@ -47,6 +48,9 @@ impl Env {
                     {
                         check_live_admission(reach, caller, &live).await?;
                         admitted = Some(live.generation.clone());
+                    }
+                    if mode == CloseMode::Stop {
+                        stop.get_or_insert_with(|| self.line_up(id, true));
                     }
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
                     let in_progress = || {
@@ -120,19 +124,22 @@ impl Env {
                 // refused like any park of a session that is starting.)
                 Some(Slot::Opening(_)) => {
                     if mode == CloseMode::Stop {
-                        if !abandoned && let Some((reach, caller)) = admission {
+                        if stop.is_none()
+                            && let Some((reach, caller)) = admission
+                        {
                             let auth = reach.authority(caller).await;
                             reach.check_reach(&auth, id).await?;
                         }
-                        abandoned |= self.cancel_queued_open(id);
+                        stop = stop.or_else(|| self.cancel_queued_open(id));
                     }
-                    if !abandoned && !ancestor {
+                    if stop.is_none() && !ancestor {
                         return Err(ServiceError::conflict(format!("session {id} is starting")));
                     }
                 }
                 None => {
                     if let Ok(claim) = self.claim(id) {
                         let usage = if mode == CloseMode::Stop {
+                            stop.get_or_insert_with(|| self.line_up(id, true));
                             self.usage_mark(id)
                         } else {
                             None
