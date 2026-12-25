@@ -220,7 +220,8 @@ async fn pr_view_pages_match_the_head_and_export_only_gh_fields() {
     let client = github(&server);
     let repo = RepoId::new("acme", "widgets");
     let fields = ["mergeCommit".into(), "statusCheckRollup".into()];
-    let read = || client.pr_view(&repo, 42, &fields);
+    let current = || true;
+    let read = || client.pr_view(&repo, 42, &fields, &current);
     let (login, view) = read().await.expect("two valid pages");
     assert_eq!(login, "fixture-reader");
     assert_eq!(
@@ -243,6 +244,20 @@ async fn pr_view_pages_match_the_head_and_export_only_gh_fields() {
     }
 
     let server = LocalServer::start([page(&head, &head, true), page(&head, &head, false)]).await;
+    let client = github(&server);
+    let first_only = || {
+        server
+            .requests
+            .try_lock()
+            .is_ok_and(|items| items.is_empty())
+    };
+    assert_eq!(
+        client.pr_view(&repo, 42, &fields, &first_only).await,
+        Err(GithubError::NotAuthenticated)
+    );
+    assert_eq!(server.requests().await.len(), 1);
+
+    let server = LocalServer::start([page(&head, &head, true), page(&head, &head, false)]).await;
     let client = Github::new(
         Config {
             graphql_url: format!("{}/graphql", server.base_url),
@@ -252,7 +267,7 @@ async fn pr_view_pages_match_the_head_and_export_only_gh_fields() {
         Arc::new(AfterPage(Arc::clone(&server.requests))),
     );
     assert_eq!(
-        client.pr_view(&repo, 42, &fields).await,
+        client.pr_view(&repo, 42, &fields, &current).await,
         Err(GithubError::NotAuthenticated)
     );
     assert_eq!(server.requests().await.len(), 1);

@@ -962,10 +962,17 @@ impl Kernel {
             guard.epochs = Some((epoch, 0));
         }
         self.recheck_local_read(ctx, guard).await?;
+        let current = || match &ctx.caller {
+            Caller::Session(session) => session.harness.is_some_and(|root| {
+                self.deps.credentials.recorded_floor(root)
+                    == Some(fleet_core::model::PermissionMode::FullAccess)
+            }),
+            caller => matches!(caller, Caller::Person),
+        };
         let result = tokio::select! {
             biased;
             error = guard.stopped() => return Err(error),
-            result = self.deps.github.pr_view(&repo, number, fields) => result?,
+            result = self.deps.github.pr_view(&repo, number, fields, &current) => result?,
         };
         Ok(ResponseBody::GithubRead(result))
     }

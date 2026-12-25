@@ -197,6 +197,7 @@ impl Github {
         repo: &RepoId,
         number: i32,
         fields: &[String],
+        current: &(dyn Fn() -> bool + Sync),
     ) -> Result<(String, Fields), GithubError> {
         if number <= 0
             || fields.is_empty()
@@ -208,6 +209,7 @@ impl Github {
             return Err(invalid());
         }
         let read = self.read_token().await?;
+        let pinned = (&read, current);
         let query = query(fields);
         let rollup = fields.iter().any(|field| field == "statusCheckRollup");
         let mut checks = Checks::default();
@@ -218,7 +220,7 @@ impl Github {
                 variables["after"] = json!(checks.after);
             }
             let response = self
-                .read_page(&read, json!({"query":query, "variables":variables}))
+                .read_page(pinned, json!({"query":query, "variables":variables}))
                 .await?;
             let body = response.body;
             if body

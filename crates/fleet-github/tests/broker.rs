@@ -163,7 +163,9 @@ async fn pr_view_does_not_retry_with_a_replacement_account() {
         &server,
         Arc::new(Rotate(Mutex::new(Some(Token::new(TEST_TOKEN))))),
     );
-    let result = github.pr_view(&repo(), 42, &["title".into()]).await;
+    let result = github
+        .pr_view(&repo(), 42, &["title".into()], &|| true)
+        .await;
     assert_eq!(server.requests().len(), 1);
     assert!(matches!(result, Err(GithubError::NotAuthenticated)));
 }
@@ -614,7 +616,7 @@ async fn graphql_rate_limited_type_uses_body_reset_and_records_graphql_quota() {
     assert_eq!(github.quota().graphql.limit, Some(1000));
     assert_eq!(github.quota().graphql.remaining, Some(5));
     assert!(
-        matches!(github.pr_view(&repo(), 42, &["title".into()]).await,
+        matches!(github.pr_view(&repo(), 42, &["title".into()], &|| true).await,
         Err(GithubError::RateLimited { retry_at, .. }) if retry_at >= reset)
     );
     assert_eq!(server.requests().len(), 1);
