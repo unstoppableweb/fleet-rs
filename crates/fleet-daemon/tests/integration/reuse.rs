@@ -296,6 +296,63 @@ fn clean_up(path: &Path) -> TestResult {
     Ok(())
 }
 
+/// Git status shows none of this work, and nothing takes it without force. A
+/// sparse checkout and a marked file without a change do not refuse.
+#[tokio::test]
+async fn work_that_git_status_does_not_show_stays() -> TestResult {
+    let env = Env::new(false, false).await?;
+    let project = env.project().await?;
+    let svc = &env.kernel.worktrees;
+    let wt = env.worktree(project.id).await?;
+    let index = git_admin(&wt.path)?.join("index");
+    let sh = |script: &str| -> TestResult {
+        let mut sh = Command::new("/bin/sh");
+        let ran = sh.args(["-ec", script]).current_dir(&wt.path).status()?;
+        assert!(ran.success(), "{script}");
+        Ok(())
+    };
+    let reuse = || {
+        let request = reuse_request(project.id, Some(wt.id), "hidden");
+        async move { svc.reuse(&Env::ctx(), reuse_origin(), request).await }
+    };
+    sh("mkdir old; echo x > old/x; git add old")?;
+    git(&wt.path, &["commit", "-qm", "folder"])?;
+    for case in ["new/", "old/", "old/x", "skip-worktree", "assume-unchanged"] {
+        let (name, hide, show) = if case == "old/x" {
+            let show = "chmod 700 old; grep mine old/x; git checkout old/x";
+            (case, "echo mine > old/x; chmod 400 old".into(), show.into())
+        } else if case.ends_with('/') {
+            let hide = format!("mkdir -p {case}; echo mine > {case}a; chmod 0 {case}");
+            let show = format!("chmod 700 {case}; grep mine {case}a; rm {case}a");
+            (case, hide, show)
+        } else {
+            let hide = format!("git update-index --{case} README; echo mine > README");
+            let show = format!("grep mine README; git update-index --no-{case} README");
+            ("README", hide, show + "; git checkout README")
+        };
+        svc.recycle(wt.id, true, false).await?;
+        sh(&hide)?;
+        let before = std::fs::read(&index)?;
+        let reused = reuse().await.expect_err(case);
+        svc.recycle(wt.id, false, false).await?;
+        let recycled = svc.recycle(wt.id, true, false).await.expect_err(case);
+        let removed = svc.remove(wt.id, false).await.expect_err(case);
+        assert_eq!(std::fs::read(&index)?, before, "{case}: the marks stay");
+        sh(&show)?;
+        for error in [reused, recycled, removed] {
+            assert!(error.message.contains(name), "{error}");
+        }
+    }
+    let harmless = "git update-index --assume-unchanged README
+        git sparse-checkout set --no-cone /README";
+    sh(harmless)?;
+    svc.recycle(wt.id, true, false).await?;
+    let next = reuse().await?.worktree;
+    sh(harmless)?;
+    svc.remove(next.id, false).await?;
+    Ok(())
+}
+
 /// A program saves files when Fleet stops it: the reset does not start. After
 /// that, a retry without force keeps all work and stops no process.
 #[tokio::test]

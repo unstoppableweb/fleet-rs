@@ -2011,15 +2011,33 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     let script = std::fs::read_to_string(&log.wrapper)?;
     let (setup, command) = script.split_once("exec ").expect("git wrapper");
     let held = wt.path.with_extension("held");
+    let last = log.wrapper.with_extension("last");
     std::fs::write(
         &log.wrapper,
         format!(
-            "{setup}if [ \"$PWD\" = '{path}' ]; then\n  {command} || exit $?\n  mv '{path}' '{held}'\n  exit $?\nfi\nexec {command}\n",
+            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
             path = wt.path.display(),
+            last = last.display(),
             held = held.display(),
             command = command.trim_end(),
         ),
     )?;
+    // The last check looks, and a program saves a file.
+    std::fs::write(&last, "save")?;
+    let late = kernel.worktrees.remove(wt.id, false).await;
+    let late = late.expect_err("a new file").message;
+    assert!(late.contains("uncommitted changes"), "{late}");
+    assert_eq!(std::fs::read(wt.path.join("late"))?, b"mine\n");
+    std::fs::remove_file(wt.path.join("late"))?;
+    // Gone directly after the status of the removal, not of a refresh. First, the
+    // look before it also fails.
+    std::fs::write(&last, "look")?;
+    let early = kernel.worktrees.remove(wt.id, false).await;
+    let early = early.expect_err("the check did not end");
+    assert_eq!(early.code, ErrorCode::Conflict);
+    assert!(early.message.contains("could not check"), "{early}");
+    std::fs::rename(&held, &wt.path)?;
+    std::fs::write(&last, "gone")?;
     let err = kernel
         .worktrees
         .remove(wt.id, false)
@@ -2114,7 +2132,8 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     // Whatever the number of worktrees; the last status is directly before the move.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
     let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
-    assert_eq!(commands, ["status", "ls-files", "ls-files", "status"]);
+    let all = "ls-files status ls-files ls-files ls-files status";
+    assert_eq!(commands.join(" "), all);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
     std::fs::rename(wt.path.with_extension("offline"), &wt.path)?;

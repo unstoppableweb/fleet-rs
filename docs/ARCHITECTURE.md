@@ -5371,6 +5371,8 @@ updates instead:
   before moving the checkout. A lock or an unreadable result stops the move.
   Removal checks even ignored submodule changes and requires force for local submodule data.
   It repeats the submodule check directly before the final status.
+  Removal, recycle and reuse refuse a folder that Git cannot read, and a changed
+  file under `assume-unchanged` or `skip-worktree` (`refuse_unseen_changes`).
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
@@ -5380,6 +5382,7 @@ updates instead:
   state. Only the running daemon knows that state. A write between the end of
   the second check and the move, or through an open file after the move, can
   still be lost.
+  If a check fails after a good status, removal, recycle and reuse refuse, also when the checkout is gone.
   On macOS and Linux a short interval remains between the last directory identity check and the move.
   If registration cleanup is unconfirmed, `remove_worktree` still succeeds.
   Callers setting `meta.include_removal_warning` receive `RemovalWarning`
