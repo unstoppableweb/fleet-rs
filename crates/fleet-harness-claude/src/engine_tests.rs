@@ -618,6 +618,7 @@ async fn startup_failure_result_fails_initialize_with_the_cli_error() {
     let _req = r.cli.recv().await;
     r.cli.send_fixture("resume_failure").await;
     let err = init.await.unwrap().unwrap_err();
+    assert!(err.conversation_gone(), "{err:?}");
     assert!(
         matches!(&err, HarnessError::Launch { message, .. } if message.contains("No conversation found")),
         "{err:?}"

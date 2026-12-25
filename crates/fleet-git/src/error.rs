@@ -76,6 +76,13 @@ pub enum GitError {
     /// The target path already exists; fleet never adopts or overwrites it.
     #[error("path already exists: {}", .0.display())]
     PathExists(PathBuf),
+    /// The path or branch belongs to a missing checkout that has to stay.
+    #[error("{} is missing, but Git still uses it: {why}. Nothing was changed", .path.display())]
+    MissingCheckout {
+        mirror: PathBuf,
+        path: PathBuf,
+        why: &'static str,
+    },
     #[error("{0}")]
     RemovalRefused(String),
     /// A caller-supplied argument was unusable (relative path, empty name...).

@@ -135,6 +135,12 @@ pub(crate) const STEPS: &[Step] = &[
     Step {
         sql: include_str!("migrations/0036_person_wake.sql"),
     },
+    Step {
+        sql: include_str!("migrations/0037_accepted_send.sql"),
+    },
+    Step {
+        sql: include_str!("migrations/0038_extension_approvals.sql"),
+    },
 ];
 
 pub(crate) const PERSON_WAKE_VERSION: usize = 36;
@@ -768,7 +774,8 @@ mod tests {
              VALUES (X'01', X'01', 'fake', 'parked', '{}', 0, 0);
              INSERT INTO broker_delivery_owner_operations
              (operation_id, session_id, session_incarnation, kind, outcome)
-             VALUES (X'02', X'01', 1, 'claim_wake', 'input_committed');",
+             VALUES (X'02', X'01', 1, 'claim_wake', 'input_committed'),
+                    (X'03', X'01', 1, 'accept_input', 'input_committed');",
         )
         .unwrap();
         drop(old);
@@ -779,10 +786,11 @@ mod tests {
         let conn = Connection::open(&copy).unwrap();
         let retained = || {
             conn.query_row(
-                "SELECT person_key IS NULL AND person_request IS NULL AND person_turn IS NULL
-                    AND person_ended_at IS NULL AND person_verdict IS NULL
+                "SELECT count(*) = 2
                  FROM broker_delivery_owner_operations
-                 WHERE operation_id = X'02' AND outcome = 'input_committed'",
+                 WHERE operation_id IN (X'02', X'03') AND outcome = 'input_committed'
+                   AND person_key IS NULL AND person_request IS NULL AND person_turn IS NULL
+                   AND person_ended_at IS NULL AND person_verdict IS NULL",
                 [],
                 |row| row.get::<_, bool>(0),
             )
@@ -807,6 +815,134 @@ mod tests {
             user_version(&Connection::open(path).unwrap()).unwrap(),
             version_of(previous)
         );
+    }
+
+    #[test]
+    fn older_store_reader_refuses_the_extension_approval_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fleet.db");
+        let config = crate::StoreConfig::default();
+        drop(crate::Store::open_with_steps(&path, &config, STEPS).unwrap());
+        let opened = crate::Store::open_with_steps(&path, &config, &STEPS[..37]);
+        assert!(matches!(
+            opened,
+            Err(StoreError::SchemaTooNew { supported: 37, .. })
+        ));
+    }
+
+    #[test]
+    fn extension_approval_upgrade_preserves_choices_and_runs_once() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut conn) = open(&dir);
+        run(&mut conn, &path, &STEPS[..37]).unwrap();
+        let entry = json!({
+            "name":"notes", "root":"first", "layouts":[], "added_at":1,
+            "source":{"kind":"path", "path":"notes"},
+            "inventory":{"extension":{"id":"notes", "executable":true, "grants":[]}}
+        });
+        let publish = |db: &Connection| {
+            db.execute(
+                "INSERT INTO plugins VALUES ('notes', ?1, 1)",
+                [entry.to_string()],
+            )
+            .unwrap();
+            crate::plugins::get(db, "notes").unwrap().unwrap()
+        };
+        let original = publish(&conn);
+        let mut record = json!({
+            "generation":7, "selection":{"enabled":["other"], "mcp_servers":["tools"], "extensions":[
+                {"id":"notes", "digest":"first", "mode":"declared", "grants":[]},
+                {"id":"second", "digest":"next", "mode":"stamped_declared", "grants":[],
+                 "changed_at":12, "origin":"cli", "seen":true, "extra":{"items":[1,2]}}
+            ]}
+        });
+        let insert = |scope: &str, id: u8, data: &serde_json::Value| {
+            conn.execute(
+                "INSERT INTO plugin_selections VALUES (?1, ?2, ?3, 0)",
+                rusqlite::params![scope, [id; 16], data.to_string()],
+            )
+            .unwrap();
+        };
+        insert("session", 1, &record);
+        insert("project", 2, &record);
+        let ordinary = json!({"generation":3, "selection":{"enabled":["notes"]}});
+        insert("session", 3, &ordinary);
+        let mut stale = record.clone();
+        for approval in stale["selection"]["extensions"].as_array_mut().unwrap() {
+            approval["stale"] = json!(true);
+        }
+        insert("project", 4, &stale);
+        let read = |db: &Connection, id: u8| -> serde_json::Value {
+            let text: String = db
+                .query_row(
+                    "SELECT data FROM plugin_selections WHERE scope_id=?1",
+                    [[id; 16]],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let matches = |db: &Connection, id, plugin: &fleet_core::plugins::PluginEntry| {
+            let row: fleet_core::plugins::SelectionRecord =
+                serde_json::from_value(read(db, id)).unwrap();
+            row.selection.extensions[0].matches(plugin)
+        };
+        assert!(matches(&conn, 1, &original));
+        conn.execute("DELETE FROM plugins", []).unwrap();
+        run(&mut conn, &path, STEPS).unwrap();
+        let restored = publish(&conn);
+        assert_eq!(read(&conn, 3), ordinary);
+        assert_eq!(read(&conn, 4), stale);
+        stale["generation"] = json!(8);
+        for id in [1, 2] {
+            assert!(!matches(&conn, id, &restored), "old approval still matches");
+            assert_eq!(read(&conn, id), stale);
+        }
+        record["generation"] = json!(9);
+        conn.execute(
+            "UPDATE plugin_selections SET data=?1 WHERE scope_id=?2",
+            rusqlite::params![record.to_string(), [1_u8; 16]],
+        )
+        .unwrap();
+        drop(conn);
+        let mut reopened = Connection::open(&path).unwrap();
+        run(&mut reopened, &path, STEPS).unwrap();
+        assert!(matches(&reopened, 1, &restored));
+        assert_eq!(read(&reopened, 1), record);
+        assert_eq!(read(&reopened, 2), stale);
+    }
+
+    #[test]
+    fn extension_approval_upgrade_retries_after_a_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut conn) = open(&dir);
+        run(&mut conn, &path, &STEPS[..37]).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO plugin_selections VALUES ('project', zeroblob(16),
+                '{"selection":{"extensions":[{"id":"notes","digest":"first","mode":"declared","grants":[]}]}}', 0);
+               INSERT INTO plugin_selections SELECT 'session', scope_id, data, 0 FROM plugin_selections;
+               CREATE TRIGGER stop_upgrade AFTER UPDATE ON plugin_selections
+               WHEN NEW.scope='session' BEGIN SELECT raise(ABORT,'stop upgrade'); END;"#,
+        ).unwrap();
+        assert!(matches!(
+            run(&mut conn, &path, STEPS),
+            Err(StoreError::Migration { version: 38, .. })
+        ));
+        assert_eq!(user_version(&conn).unwrap(), 37);
+        for (_, _, row) in crate::plugins::selections(&conn).unwrap() {
+            assert_eq!(row.generation, 0);
+            assert!(!row.selection.extensions[0].stale);
+        }
+        conn.execute_batch("DROP TRIGGER stop_upgrade").unwrap();
+        run(&mut conn, &path, STEPS).unwrap();
+        let rows = crate::plugins::selections(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (_, _, row) in rows {
+            assert_eq!(row.generation, 1);
+            assert!(row.selection.extensions[0].stale);
+        }
     }
 
     #[test]

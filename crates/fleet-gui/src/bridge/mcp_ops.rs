@@ -57,7 +57,7 @@ enum SaveError {
     /// were not sent. `entry` is the server as stored before the failure.
     Value {
         slot: McpSecretSlotId,
-        error: ClientError,
+        error: Box<ClientError>,
         entry: Box<McpServerEntry>,
     },
 }
@@ -89,7 +89,7 @@ where
         entry = match set(name, slot.clone(), value, entry.revision).await {
             Ok(entry) => entry,
             Err(error) => {
-                let entry = Box::new(entry);
+                let (error, entry) = (Box::new(error), Box::new(entry));
                 return Err(SaveError::Value { slot, error, entry });
             }
         };

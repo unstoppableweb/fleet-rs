@@ -435,6 +435,9 @@ pub enum HarnessError {
     /// History could not be loaded before opening. Only Fleet-authored, public text.
     #[error("{0}")]
     HistoryUnavailable(String),
+    /// The agent refused a request of an open, or its reply was unreadable.
+    #[error("protocol error: {0}")]
+    AgentRefused(String),
     /// The adapter refused the input before submitting it to the harness.
     #[error(transparent)]
     NotDispatched(Box<Self>),
@@ -482,7 +485,7 @@ pub enum HarnessError {
     #[error("the authority changed after the last check; nothing was sent")]
     AuthorityChanged,
     /// The delegate was stopped before the adapter published its task.
-    #[error("the delegate was stopped before dispatch; nothing was sent")]
+    #[error("stopped before the start; no message was sent")]
     LaunchCancelled,
     /// This request may not be answered automatically, for the reason given
     /// (shown to the person); nothing was sent and it stays open for a
@@ -496,6 +499,16 @@ impl HarnessError {
     #[must_use]
     pub fn not_dispatched(self) -> Self {
         Self::NotDispatched(Box::new(self))
+    }
+
+    /// Whether the agent itself said that it does not have the conversation to
+    /// resume. ACP is not listed: Fleet never drops a saved ACP conversation.
+    #[must_use]
+    pub fn conversation_gone(&self) -> bool {
+        // Claude Code, then Codex. A sign-in error (`Auth`) never counts.
+        matches!(self, Self::Launch { message, .. } | Self::Protocol(message)
+            if message.contains("No conversation found with session ID")
+                || message.contains("no rollout found for thread id"))
     }
 }
 

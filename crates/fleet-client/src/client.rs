@@ -1414,6 +1414,14 @@ impl Client {
                 "the daemon does not support --allow-unrelated-history; install the new build and run `fleet daemon restart`",
             )));
         }
+        if matches!(body, RequestBody::RemoveProject { force: true, .. })
+            && !self.manifest().has_feature(feature::REMOVE_PROJECT_FORCE)
+        {
+            // An older daemon would ignore it and remove without the check.
+            return Err(ClientError::Unsupported {
+                method: feature::REMOVE_PROJECT_FORCE,
+            });
+        }
         let uses_worktree_reuse = match body {
             RequestBody::RecycleWorktree { .. }
             | RequestBody::ReuseWorktree { .. }

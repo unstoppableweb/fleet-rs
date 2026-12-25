@@ -59,10 +59,14 @@ pub(crate) enum Command {
     Status,
     /// Run a daemon-owned command in a full-access session or read its result.
     ///
+    /// Under Fleet's worktree root or in an attached checkout, use a session
+    /// bound to that worktree. Other directories need no checkout.
     /// Model calls that require Fleet credentials are unavailable in the job.
     /// The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
     /// `-- FOO=1 make test`. A shell profile, hook or earlier export in the
     /// same call does not supply variables to `fleet bg`.
+    /// If Fleet says the job may have started, do not retry. Keep the job ID
+    /// and inspect the worktree. A result may not be available.
     Bg {
         session: String,
         /// Read the status and, after the job ends, its output.
@@ -520,6 +524,8 @@ pub(crate) enum PluginCommand {
     /// Re-read plugins from the source they were added from (a directory is
     /// read again, a git repository is cloned again).
     Update(PluginUpdateArgs),
+    /// List current project and session extension approvals without marking them seen.
+    Approvals,
     /// Show which projects and sessions select plugins.
     Usage {
         /// Plugin name; omit to list every plugin that is selected somewhere.
@@ -946,6 +952,7 @@ fn parse_extension_review(text: &str) -> Result<ExtensionConsent, String> {
         grants,
         mode,
         stale: false,
+        stamp: fleet_core::plugins::ApprovalStamp::default(),
         extra: serde_json::Map::new(),
     })
 }
@@ -1257,7 +1264,8 @@ pub(crate) enum DaemonCommand {
     /// from the `fleetd` next to `fleet` (e.g. after rebuilding).
     Restart {
         /// How long to wait for the old process to exit, in seconds.
-        #[arg(long, value_name = "SECS", default_value_t = 30)]
+        // The fixed limits of fleetd's own stop add up to about 80 s.
+        #[arg(long, value_name = "SECS", default_value_t = 90)]
         timeout: u64,
     },
     /// Show or change the daemon's agent limits: delegation depth and
@@ -1518,11 +1526,14 @@ pub(crate) enum ProjectCommand {
         #[arg(long, value_name = "PROJECT")]
         after: Option<String>,
     },
-    /// Remove a project.
+    /// Remove a project and Fleet's mirror of its repository.
     #[command(visible_alias = "remove")]
     Rm {
         /// Project id or slug.
         project: String,
+        /// Remove even with commits that no remote has (person only).
+        #[arg(long)]
+        force: bool,
     },
     /// Change a project's source or worktree-reuse policy.
     #[command(
@@ -1635,6 +1646,10 @@ pub(crate) enum WorktreeCommand {
         after: Option<String>,
     },
     /// Remove a worktree.
+    ///
+    /// Without --force, a file that Git ignores directly in the main folder
+    /// refuses. Ignored files in folders, and paths that a reuse keeps
+    /// (`fleet project set --reuse-keep`), are deleted with the worktree.
     #[command(visible_alias = "remove")]
     Rm {
         /// Worktree id, slug, or `<project>/<slug>`.
@@ -1645,6 +1660,9 @@ pub(crate) enum WorktreeCommand {
         force: bool,
     },
     /// Mark a finished worktree recyclable, or undo that mark.
+    ///
+    /// Without --force, a file that Git ignores directly in the main folder
+    /// refuses, except a path that a reuse keeps.
     Recycle {
         /// Worktree id, slug, or `<project>/<slug>`.
         worktree: String,
@@ -2272,7 +2290,7 @@ pub(crate) enum SessionCommand {
         /// the next turn instead of steering. A held receipt returns even with --wait.
         #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
         next_turn: bool,
-        /// Reuse this key to retry the same queued send. A key prevents holding.
+        /// Retry a start or queued send, not a steer. A key prevents holding.
         /// Fleet generates a key for delegate queueing if you omit it.
         #[arg(long)]
         idempotency_key: Option<String>,

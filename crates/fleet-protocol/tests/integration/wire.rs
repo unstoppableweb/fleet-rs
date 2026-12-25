@@ -2161,15 +2161,18 @@ fn golden_json_handshake() {
             remote: None,
         }))
     );
-    insta::assert_snapshot!(
-        "welcome",
-        json(&ServerMessage::Welcome(Welcome {
-            protocol: 1,
-            epoch: Epoch(3),
-            daemon: daemon_info(),
-            manifest: Manifest::current(),
-        }))
-    );
+    // Sorted, one name per line: changes that add different names merge cleanly.
+    let mut manifest = Manifest::current();
+    manifest.methods.sort_unstable();
+    manifest.events.sort_unstable();
+    manifest.features.sort_unstable();
+    let welcome = ServerMessage::Welcome(Welcome {
+        protocol: 1,
+        epoch: Epoch(3),
+        daemon: daemon_info(),
+        manifest,
+    });
+    insta::assert_snapshot!("welcome", serde_json::to_string_pretty(&welcome).unwrap());
 }
 
 #[test]
@@ -2247,7 +2250,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 15 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 18 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2277,6 +2280,12 @@ fn golden_json_requests() {
                 acp_binding_id + 10
             } else if matches!(&body, RequestBody::GithubPrView { .. }) {
                 acp_binding_id + 11
+            } else if matches!(&body, RequestBody::DismissPlan { .. }) {
+                acp_binding_id + 12
+            } else if matches!(&body, RequestBody::ListExtensionApprovals { .. }) {
+                acp_binding_id + 13
+            } else if matches!(&body, RequestBody::EditExtensionApproval { .. }) {
+                acp_binding_id + 14
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
@@ -2607,8 +2616,9 @@ fn golden_json_events() {
 #[test]
 fn golden_json_deltas_and_meta() {
     insta::assert_snapshot!("deltas", json(&ServerMessage::Deltas(delta_batch())));
+    let (id, force) = (project_id(), false);
     let create = ClientMessage::Request(
-        Request::new(3, RequestBody::RemoveProject { id: project_id() }).with_meta(RequestMeta {
+        Request::new(3, RequestBody::RemoveProject { id, force }).with_meta(RequestMeta {
             idempotency_key: Some("k-1".into()),
             deadline_ms: Some(2_500),
             trace_id: None,
@@ -4311,6 +4321,9 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
             "project":project_id(),"selection":{"extensions":[value]}}}))
     };
     assert!(replace(&row).is_err());
+    let mut stamped_mode = row.clone();
+    stamped_mode["mode"] = json!("stamped_declared");
+    assert!(replace(&stamped_mode).is_err());
     for op in ["enable", "set_mode"] {
         let mut change = row.clone();
         change["op"] = json!(op);
@@ -4328,16 +4341,25 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
         serde_json::to_value(&selection).unwrap()["extensions"][0],
         row
     );
-    round_trip(&ResponseBody::ProjectPlugins(selection));
+    round_trip(&ResponseBody::ProjectPlugins(selection.into()));
     row["mode"] = json!("declared");
     let selection: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
     assert!(selection.active_extension(&entry).is_some());
+    let stamp = &selection.extensions[0].stamp;
+    assert!(stamp.changed_at.is_none() && !stamp.seen);
+    for field in ["seen", "changed_by", "changed_at", "session", "origin"] {
+        let mut stamped = row.clone();
+        stamped[field] = json!(null);
+        assert!(replace(&stamped).is_err());
+        stamped["op"] = json!("enable");
+        assert!(from_value::<PluginPatch>(json!({"extensions":[stamped]})).is_err());
+    }
     row["restriction"] = json!({"limit": 1});
     let restricted: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
     assert!(restricted.active_extension(&entry).is_none());
-    round_trip(&ResponseBody::ProjectPlugins(restricted));
+    round_trip(&ResponseBody::ProjectPlugins(restricted.into()));
     assert!(replace(&row).is_err());
     round_trip(&RequestBody::SetProjectPlugins {
         project: project_id(),
@@ -4375,7 +4397,7 @@ fn consent_wire() {
     info.selection = selection.clone();
     round_trip(&EventBody::SessionPlugins(info.clone()));
     round_trip(&ResponseBody::SessionPlugins(info));
-    round_trip(&ResponseBody::ProjectPlugins(selection));
+    round_trip(&ResponseBody::ProjectPlugins(selection.into()));
     for old in [
         to_value(plugin_selection()).unwrap(),
         to_value(plugin_patch()).unwrap(),
@@ -4747,6 +4769,25 @@ fn unsupported_delivery_features_are_optional_typed_error_details() {
     assert_eq!(
         serde_json::to_value(&error).unwrap()["unsupported_feature"],
         "steer_mid_turn"
+    );
+    round_trip(&ServerMessage::Response(Response::err(1, error)));
+}
+
+#[test]
+fn refused_project_removal_wire_contract() {
+    use fleet_core::model::{LocalWork, LocalWorkKind};
+    let (id, force) = (project_id(), true);
+    let request = serde_json::to_value(RequestBody::RemoveProject { id, force }).unwrap();
+    assert_eq!(request["params"]["force"], true);
+    let mut error = ProtoError::conflict("not removed");
+    error.local_work.push(LocalWork {
+        kind: LocalWorkKind::Branch,
+        name: "fleet/a".into(),
+        commits: 2,
+    });
+    assert_eq!(
+        serde_json::to_value(&error).unwrap()["local_work"],
+        serde_json::json!([{"kind": "branch", "name": "fleet/a", "commits": 2}])
     );
     round_trip(&ServerMessage::Response(Response::err(1, error)));
 }
@@ -5323,7 +5364,7 @@ fn harness_handoff_records_are_additive_in_both_codecs() {
 
 #[test]
 fn token_usage_preserves_unknown_and_legacy_usage_in_both_codecs() {
-    use fleet_core::event::Usage;
+    use fleet_core::event::{TurnOutcome, Usage};
     use fleet_core::usage::TokenUsage;
     #[derive(Deserialize)]
     struct OldUsage {
@@ -5379,16 +5420,46 @@ fn token_usage_preserves_unknown_and_legacy_usage_in_both_codecs() {
         session: SessionId::new(),
         page: PageRequest::first(7),
     });
+    // A turn without an outcome encodes as before, and one from an older
+    // daemon decodes with none.
+    let open = TurnUsage {
+        turn: fleet_core::TurnId::new(),
+        started_at: fleet_core::Timestamp(1),
+        ended_at: None,
+        outcome: None,
+        usage: None,
+    };
+    let plain = serde_json::to_value(&open).unwrap();
+    assert!(plain.get("outcome").is_none(), "{plain}");
+    assert_eq!(serde_json::from_value::<TurnUsage>(plain).unwrap(), open);
+    let completed = TurnUsage {
+        ended_at: Some(fleet_core::Timestamp(2)),
+        outcome: Some(TurnOutcome::Completed),
+        usage: current.tokens.clone(),
+        ..open.clone()
+    };
+    let failed = TurnUsage {
+        outcome: Some(TurnOutcome::Failed {
+            message: "synthetic failure".into(),
+            retryable: true,
+        }),
+        ..completed.clone()
+    };
+    assert_eq!(
+        serde_json::to_value(&completed).unwrap()["outcome"],
+        serde_json::json!({"outcome": "completed"})
+    );
+    assert_eq!(
+        serde_json::to_value(&failed).unwrap()["outcome"],
+        serde_json::json!({
+            "outcome": "failed", "message": "synthetic failure", "retryable": true
+        })
+    );
     round_trip(&ResponseBody::SessionUsage(SessionUsage {
         total: current.tokens.as_deref().unwrap().clone(),
-        recorded_turns: 1,
-        reported_turns: 1,
-        turns: Page::last(vec![TurnUsage {
-            turn: fleet_core::TurnId::new(),
-            started_at: fleet_core::Timestamp(1),
-            ended_at: Some(fleet_core::Timestamp(2)),
-            usage: current.tokens,
-        }]),
+        recorded_turns: 3,
+        reported_turns: 2,
+        turns: Page::last(vec![completed, failed, open]),
     }));
 }
 

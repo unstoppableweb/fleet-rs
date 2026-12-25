@@ -358,6 +358,8 @@ pub mod feature {
     /// `config.toml` says, fixed for the daemon's life.
     pub const CLAUDE_SETTING_SOURCES: &str = "claude.setting_sources";
 
+    /// `remove_project` refuses to delete local work, and honours `force`.
+    pub const REMOVE_PROJECT_FORCE: &str = "remove_project.force";
     /// `update_project` honours `source` (a git URL of the same repository).
     pub const UPDATE_PROJECT_SOURCE: &str = "update_project.source";
     /// `update_project` accepts an explicit opt-in for unrelated source history.
@@ -381,6 +383,8 @@ pub mod feature {
     pub const MCP_SERVERS_SELECTION: &str = "mcp_servers.selection";
     /// Person-only changes to session and project extension approvals.
     pub const EXTENSION_CONSENT: &str = "extensions.consent";
+    pub const EXTENSION_COPIES: &str = "extensions.copies";
+    pub const EXTENSION_APPROVAL_SNAPSHOT: &str = "extensions.approval_snapshot";
     /// The daemon stores a catalog of managed MCP servers and supports the
     /// catalog read and mutation requests.
     pub const MCP_SERVERS_CATALOG: &str = "mcp_servers.catalog";
@@ -560,6 +564,7 @@ pub mod feature {
     /// Every feature this build serves.
     pub const ALL: &[&str] = &[
         ADD_PROJECT_SEED_FROM,
+        REMOVE_PROJECT_FORCE,
         UPDATE_PROJECT_SOURCE,
         UPDATE_PROJECT_ALLOW_UNRELATED_HISTORY,
         RETRY_PROJECT_DEFAULT_BRANCH,
@@ -595,6 +600,8 @@ pub mod feature {
         MCP_SERVERS_OAUTH,
         MCP_SERVERS_SELECTION,
         EXTENSION_CONSENT,
+        EXTENSION_COPIES,
+        EXTENSION_APPROVAL_SNAPSHOT,
         WORKTREE_DIFF_STATS,
         WORKTREE_CREATED_BY,
         WORKTREE_CREATED_BY_SESSION,

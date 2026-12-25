@@ -81,3 +81,5 @@ expression: "lines.join(\"\\n\")"
 {"type":"response","data":{"id":75,"result":{"ok":{"type":"remote_messaging","data":{"master":true,"channels":{"discord":{"enabled":false,"worktree":null,"model":null},"slack":{"enabled":false,"worktree":null,"model":null},"telegram":{"enabled":false,"worktree":null,"model":null}}}}}}}
 {"type":"response","data":{"id":76,"result":{"ok":{"type":"session_mcp_tool_result","data":{"content":[],"isError":false}}}}}
 {"type":"response","data":{"id":77,"result":{"ok":{"type":"github_read","data":{"kind":"quota","retry_at":1700000000000}}}}}
+{"type":"response","data":{"id":78,"result":{"ok":{"type":"extension_approvals","data":{"rows":[],"next":null,"unseen":0}}}}}
+{"type":"response","data":{"id":79,"result":{"ok":{"type":"extension_approval_edited","data":"Marked as seen"}}}}

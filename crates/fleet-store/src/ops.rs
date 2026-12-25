@@ -3128,6 +3128,9 @@ impl Op {
                 rows
             }
             Self::UpdatePluginSelection { scope, data, updated_at, required } => {
+                if let SelectionScope::Project(project) = scope {
+                    crate::plugins::revoke_pending(conn, *project, data)?;
+                }
                 let rows = conn.prepare_cached(
                     "UPDATE plugin_selections SET data = ?3, updated_at = ?4 \
                      WHERE scope = ?1 AND scope_id = ?2",
