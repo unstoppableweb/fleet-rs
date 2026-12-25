@@ -774,6 +774,13 @@ impl WorktreeService {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn seed_recycle_mark(&self, id: WorktreeId) {
+        if let Some(entry) = self.inner.state.write().get_mut(id) {
+            entry.row.recyclable_since = Some(fleet_core::Timestamp::now());
+        }
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn set_unresolved_worktrees_root(&self, unresolved: bool) {
         self.inner
             .unresolved_worktrees_root
