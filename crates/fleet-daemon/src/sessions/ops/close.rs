@@ -112,6 +112,9 @@ impl Env {
                             return Ok(None);
                         }
                     }
+                    // The actor is gone. A reopen may bring a new one, which gets its
+                    // own check; the reopens before this stop stay ended.
+                    stop = None;
                     #[cfg(feature = "test-support")]
                     self.close_pauses.retrying.pause(id).await;
                 }
