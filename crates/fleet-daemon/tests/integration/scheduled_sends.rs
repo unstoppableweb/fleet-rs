@@ -343,6 +343,47 @@ async fn recurring_harness_error_keeps_the_next_record_on_the_list() {
     kernel.shutdown().await;
 }
 
+/// A stop ends the sends that were due and wait for the turn; one that gets due
+/// after it runs.
+#[tokio::test]
+#[cfg(feature = "test-support")]
+async fn a_stop_fails_the_sends_that_wait_for_the_session() {
+    let home = TempDir::new().unwrap();
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let target = session(&kernel, home.path()).await;
+    let ctx = RequestCtx::internal();
+    let input = TurnInput::text("!wait");
+    let sessions = &kernel.sessions;
+    let active = sessions.send_turn(&ctx, target, input).await.unwrap();
+    let repeating = recurring(&kernel, target, "every minute").await;
+    let once = async |text, at| {
+        let due = Timestamp(T0.0 + at);
+        schedule(&kernel, target, text, SendOptions::default(), due).await
+    };
+    let waits = once("waits", 60_000).await;
+    let later = once("later", 600_000).await;
+    for _ in 0..2 {
+        let before = kernel.scheduled.timer_iterations();
+        clock.advance(MINUTE);
+        wait_for("the scheduler to check the busy target", || async {
+            (kernel.scheduled.timer_iterations() > before).then_some(())
+        })
+        .await;
+    }
+    sessions.stop(target).await.unwrap();
+    let failed = final_record(&kernel, waits.id).await;
+    assert_eq!(failed.state, ScheduledState::Failed);
+    assert!(failed.error.unwrap().message.contains("is being stopped"));
+    let (next, last) = occurrence(&kernel, repeating.id).await;
+    assert_eq!(last["state"], "failed");
+    assert!(next.due_at > clock.now());
+    let later = kernel.scheduled.get(later.id).await.unwrap();
+    assert_eq!(later.state, ScheduledState::Pending);
+    assert_eq!(turns_started(&kernel, target).await, [active]);
+    kernel.shutdown().await;
+}
+
 #[tokio::test]
 #[cfg(feature = "test-support")]
 async fn recurring_busy_coalesces_and_keeps_cadence() {

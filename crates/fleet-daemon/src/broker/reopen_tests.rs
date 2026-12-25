@@ -3142,6 +3142,7 @@ async fn cutover_restart_notifies_the_sender_once_for_a_held_followup() {
             assert_eq!(queued["followup_id"], json!(id.as_uuid()));
             assert!(message.contains(&child.to_string()));
             assert!(message.contains(&id.as_uuid().to_string()));
+            assert!(message.contains("not admitted before restart"));
             assert!(!message.contains("never replay this follow-up"));
             assert_eq!(*notice_id.get_or_insert(*id), *id);
             assert!(
@@ -12551,6 +12552,53 @@ async fn cutover_stop_takes_a_message_that_waits_for_a_slot() {
     for stop in [Person, Parent, Tree, FirstSlot] {
         Box::pin(stop_with_a_queued_message(stop)).await;
     }
+}
+
+#[tokio::test]
+async fn cutover_stop_tells_of_a_message_on_its_way_to_the_harness() {
+    use QueuedStop::{Parent, Person, Tree};
+
+    for stop in [Person, Parent, Tree] {
+        Box::pin(stop_with_a_launched_message(stop)).await;
+    }
+}
+
+async fn stop_with_a_launched_message(stop: QueuedStop) {
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(quiet()).await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let child = rig.idle_waiting_delegate(root).await;
+        let (launched, send) = rig.inner().gates.resume_sending.arm(child);
+        let message = json!({"delegate": child, "message": "too late"});
+        let sent = rig.tool(root, "fleet_delegate_message", message).await;
+        launched.await.unwrap();
+        match stop {
+            QueuedStop::Person => rig.kernel.sessions.stop(child).await.unwrap(),
+            QueuedStop::Tree => {
+                let ctx = RequestCtx::internal();
+                let scope = StopScope::Tree;
+                let request = RequestBody::StopSession { id: child, scope };
+                rig.kernel.handle(&ctx, request).await.unwrap();
+            }
+            QueuedStop::Parent | QueuedStop::FirstSlot => {
+                let args = json!({"delegate": child});
+                let stopped = rig.tool(root, "fleet_delegate_stop", args).await;
+                let unsent = &stopped["unsent_followups"];
+                assert_eq!(unsent, &json!([sent["followup_id"]]), "{stop:?}");
+            }
+        }
+        wait_for_unsent(&rig, root, 1).await;
+        send.send(()).unwrap();
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Stopped, "{stop:?}");
+        let texts = rig.user_texts(child).await.concat();
+        assert!(!texts.contains("too late"), "{stop:?}");
+        wait_for_unsent(&rig, root, 1).await;
+        rig.kernel.shutdown().await;
+    })
+    .await
+    .unwrap();
 }
 
 async fn stop_with_a_queued_message(stop: QueuedStop) {

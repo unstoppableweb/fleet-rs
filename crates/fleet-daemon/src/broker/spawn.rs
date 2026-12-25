@@ -1149,6 +1149,7 @@ impl Inner {
             child,
             Outcome::new(DelegationStatus::Stopped, Some(reason)).silent(silent),
         );
+        tokio::spawn(self.report_held(child));
         if let Some(reply) = reply {
             let _ = reply.send(Err(ToolError::conflict(message)));
         }
