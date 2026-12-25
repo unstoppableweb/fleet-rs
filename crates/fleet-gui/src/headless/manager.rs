@@ -580,6 +580,13 @@ fn approval_shots(
     capture(app, "new", &page)?;
     for (index, action) in [(0, ApprovalAction::Seen), (1, ApprovalAction::Disable)] {
         let key = page.rows[index].key.clone();
+        let cursor = Some((None, key.scope, "opaque".into()));
+        app.with_state(|s, cx| s.read_approvals(cursor.clone(), cx));
+        app.push(&mut vec![Update::Approvals(
+            cursor.clone(),
+            Ok(page.clone()),
+        )]);
+        app.settle();
         app.with_state(|s, cx| s.request_approval(key.clone(), action, cx));
         if action == ApprovalAction::Disable {
             expect(app.has_overlay(), "Disable must ask before sending")?;
@@ -603,9 +610,20 @@ fn approval_shots(
             page.rows.remove(index);
             "notes: session approvals: 1 on, 1 off. List: fleet plugin approvals. Remove each: fleet session plugins <session> --disable-extension notes"
         };
+        app.push(&mut vec![Update::ApprovalEdited(Ok(message.into()))]);
+        app.settle();
+        expect(
+            app.with_state(|s, _| {
+                s.commands.last() == Some(&Command::ListApprovals(None))
+                    && s.manager.approvals.is_none()
+                    && s.manager.disable.is_none()
+                    && s.manager.approval_note.as_ref() == Some(&Ok(message.into()))
+            }),
+            "an edit must read page one again and keep the result",
+        )?;
         app.push(&mut vec![
-            Update::ApprovalEdited(Ok(message.into())),
             Update::Approvals(None, Ok(page.clone())),
+            Update::Approvals(cursor, Err("old page".into())),
         ]);
         app.settle();
         expect(
