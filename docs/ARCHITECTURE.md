@@ -510,7 +510,8 @@ daemon restart without a persisted counter or deleted-child records.
     The app and CLI show `Stopping` while waiting. At the MCP deadline the daemon
     sets `stop_accepted` on `Timeout` only for a request that started or joined
     a Stop. MCP reports `Stopping` (`in_progress`) only with that receipt.
-    A tree Stop never sets it: when its time runs out, nobody stops the rest.
+    A tree Stop never sets it: when its time runs out below an ACP session,
+    the rest of the tree can run on.
   - *Shutdown* (client `shutdown`, the first SIGTERM/SIGINT/SIGHUP, idle-exit)
     **never ends resumable work.** Every live session whose harness reports
     `resume` and that has a native id ends `Parked`, whatever it is doing,

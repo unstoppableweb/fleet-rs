@@ -1069,7 +1069,8 @@ async fn run_request(
         .filter(|_| list.is_none())
         .map(Duration::from_millis);
     let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
-    // Not for a tree: when its time runs out, nobody stops the rest of it.
+    // Not for a tree: when its time runs out below an ACP session, the rest
+    // of it can run on.
     let one_session = matches!(
         body,
         RequestBody::StopSession {
