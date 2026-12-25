@@ -5376,11 +5376,12 @@ updates instead:
   Non-forced removal checks the registration's `locked` file again immediately
   before moving the checkout. A lock or an unreadable result stops the move.
   Removal checks even ignored submodule changes and requires force for local submodule data.
+  It repeats the submodule check directly before the final status.
   Removal, recycle and reuse refuse a file that Git ignores directly in the checkout,
   but not a folder, a link, `.DS_Store` or a `reuse.keep` path (`refuse_ignored_files`).
-  All other ignored files go with the checkout, as with `git worktree remove`. The help,
-  the skills and the dialog of the app say so.
-  It repeats the submodule check directly before the final status.
+  A removal looks again directly before the final status, a reuse directly before the reset.
+  All other ignored files go with the checkout, as with `git worktree remove`. The help
+  and the skills say so.
   Removal, recycle and reuse refuse a folder that Git cannot read, a changed
   file under `assume-unchanged` or `skip-worktree`, and an open Git operation
   (`refuse_unseen_changes`; `OPEN_OPERATIONS` is also the list for a create).
@@ -5433,8 +5434,8 @@ updates instead:
      Concurrent reusers never get the same row. Without `force` the checkout
      must be recycled and unchanged since (`git status`): a named worktree that
      was never recycled is refused, so its processes and ignored files are not
-     destroyed on nobody's say-so, and one edited after recycling is refused
-     (the automatic pick skips it and takes the next).
+     destroyed on nobody's say-so. One edited after recycling, or with an ignored
+     file directly in it, is refused (the automatic pick skips it and takes the next).
   3. Ownership proof: the path is canonical, `.git` leads to this row's admin
      dir in the project mirror, and that admin dir leads back. Then a
      preflight: the base must not track anything under a kept path, compared

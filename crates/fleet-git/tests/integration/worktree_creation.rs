@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use common::{add_wt, commit_file, fake_git, fixture, git, test_runner_with};
 use fleet_git::reuse::{Reset, reset};
-use fleet_git::status::status_for_removal;
+use fleet_git::status::{check_reset, status_for_removal};
 use fleet_git::{GitError, Priority, worktree};
 
 const P: Priority = Priority::Interactive;
@@ -689,5 +689,39 @@ exec git "$@""#;
     let error = status_for_removal(&runner, &path).await;
     let error = error.err().context("the cut text must refuse")?.to_string();
     assert!(error.contains("more than 1 MiB of errors"), "{error}");
+    Ok(())
+}
+
+/// The check before a reuse of a recycled checkout; a removal uses the same look.
+#[tokio::test]
+async fn an_ignored_file_in_the_main_folder_refuses() -> Result<()> {
+    let fx = fixture().await?;
+    let path = add_wt(&fx, "ignored").await?;
+    std::fs::write(path.join(".gitignore"), "*.log\n.DS_Store\n")?;
+    std::fs::write(path.join("notes1.log"), "tracked")?;
+    git(&path, &["add", "-f", "."])?;
+    git(&path, &["commit", "-qm", "tracked"])?;
+    std::fs::write(path.join(".DS_Store"), "x")?;
+    let runner = test_runner_with(|_| ());
+    let keep = [compact_str::CompactString::from("kept.log")];
+    let look = async |runner| check_reset(runner, &path, &keep, Reset::Recycled).await;
+    std::fs::write(path.join("kept.log"), "x")?;
+    look(&runner).await?;
+    // As a pattern, the name also fits the tracked file.
+    for name in ["notes[1].log", ":(x).log"] {
+        // A colon cannot be in a name on Windows.
+        if std::fs::write(path.join(name), "x").is_err() {
+            continue;
+        }
+        let error = look(&runner).await.err().context("a file must refuse")?;
+        assert!(error.to_string().contains(name), "{error}");
+        std::fs::remove_file(path.join(name))?;
+    }
+    let body = r#"case "$*" in *check-ignore*) echo broken >&2; exit 128;; esac
+exec git "$@""#;
+    let bin = fake_git(fx.tmp.path(), body)?;
+    let broken = test_runner_with(|c| c.git_bin = bin.clone());
+    let error = look(&broken).await.err().context("a failed look")?;
+    assert!(error.to_string().contains("broken"), "{error}");
     Ok(())
 }

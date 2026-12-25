@@ -1648,7 +1648,8 @@ pub(crate) enum WorktreeCommand {
     /// Remove a worktree.
     ///
     /// Without --force, a file that Git ignores directly in the main folder
-    /// refuses. Ignored files in folders are deleted with the worktree.
+    /// refuses. Ignored files in folders, and paths that a reuse keeps
+    /// (`fleet project set --reuse-keep`), are deleted with the worktree.
     #[command(visible_alias = "remove")]
     Rm {
         /// Worktree id, slug, or `<project>/<slug>`.
@@ -1659,6 +1660,9 @@ pub(crate) enum WorktreeCommand {
         force: bool,
     },
     /// Mark a finished worktree recyclable, or undo that mark.
+    ///
+    /// Without --force, a file that Git ignores directly in the main folder
+    /// refuses, except a path that a reuse keeps.
     Recycle {
         /// Worktree id, slug, or `<project>/<slug>`.
         worktree: String,

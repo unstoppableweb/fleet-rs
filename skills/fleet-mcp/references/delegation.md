@@ -347,7 +347,7 @@ and slug, so its `target/` build output is warm, on a fresh branch from `base_re
 project's default branch). Only recycled checkouts with no live session are candidates, so your
 own checkout is never picked. The reset discards whatever the previous task left there, except
 `target/` and the project's kept paths. A delegate never forces a reuse, so a checkout that was
-not recycled is never taken. With no recyclable checkout you get a new worktree, as with `new`.
+not recycled is never taken, and one with a file that Git ignores directly in its main folder is skipped. With no recyclable checkout you get a new worktree, as with `new`.
 Permissions are the same as for `new`: the mode you give cannot exceed your own. The creation
 record says `via: delegate` and names your session and worktree.
 
