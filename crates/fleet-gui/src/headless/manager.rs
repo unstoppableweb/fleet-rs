@@ -634,13 +634,17 @@ fn approval_shots(
             let mut changed = page.clone();
             changed.rows[index].session_copies = Some("2 on, 0 off".into());
             let read = app.with_state(|s, _| s.manager.approval_read);
-            app.push(&mut vec![Update::Approvals(read, Ok(changed))]);
+            app.push(&mut vec![Update::Approvals(read, Ok(changed)), next()]);
             app.settle();
             expect(note(app).is_some(), "explain the changed approval")?;
             expect(
                 !app.has_overlay() && app.with_state(|state, _| state.manager.after.is_none()),
                 "page one must close Disable and replace the older page",
             )?;
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+            app.settle();
+            expect(note(app).is_some(), "keep the reason after a refresh")?;
             app.with_state(|state, cx| state.request_approval(key.clone(), action, cx));
             app.with_state(|s, cx| s.read_approvals(None, cx));
             expect(!app.has_overlay(), "refresh left Disable open")?;
