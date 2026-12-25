@@ -4243,6 +4243,7 @@ struct Probe {
     effort_resets: AtomicU64,
     models_gate: std::sync::Mutex<Option<Arc<Gate>>>,
     unsettled_tail: std::sync::atomic::AtomicBool,
+    waiting_steers: std::sync::atomic::AtomicBool,
     open_choice_commits: AtomicU64,
     report_model_choice: bool,
     compact_calls: AtomicU64,
@@ -4665,6 +4666,10 @@ impl HarnessSession for ProbeSession {
 
     fn needs_fresh_process(&self) -> bool {
         self.probe.unsettled_tail.load(Ordering::Acquire)
+    }
+
+    fn has_waiting_steers(&self) -> bool {
+        self.probe.waiting_steers.load(Ordering::Acquire)
     }
 
     fn native_ref(&self) -> NativeRef {
@@ -5959,6 +5964,45 @@ async fn ninth_steer_waits_once_and_the_tenth_cannot_pass_it() {
         ));
         assert!(starts.try_recv().is_err());
         previous = turn;
+    }
+}
+
+/// The agent has steers left at the end of the turn. It runs them as a turn of
+/// its own, or drops them.
+#[tokio::test]
+async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
+    for own_turn in [true, false] {
+        let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
+        let first = hold_turn(&rig, session, TurnInput::text("next")).await;
+        *probe.steer_failure.lock().unwrap() = Some(HarnessError::SteerFull);
+        let ninth = steer_request(session, "ninth");
+        let ninth = hold_send(&rig, steer_sender(), ninth, true).await.unwrap();
+        let ResponseBody::TurnHeld { turn: second, .. } = ninth else {
+            panic!("the ninth steer must wait");
+        };
+        let mut events = rig.subscribe();
+        probe.waiting_steers.store(true, Ordering::Release);
+        hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        if own_turn {
+            let own = TurnId::new();
+            hold_start_event(&probe, session, own).await;
+            let started = held_dispatch_event(&mut events, own).await;
+            assert!(matches!(started, EventKind::TurnStarted { .. }));
+            probe.waiting_steers.store(false, Ordering::Release);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(starts.try_recv().is_err(), "it waits for the end");
+            hold_end(&probe, session, own, TurnOutcome::Completed).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(starts.try_recv().is_err(), "it waits for the steers");
+            probe.waiting_steers.store(false, Ordering::Release);
+        }
+        for turn in [first, second] {
+            let next = tokio::time::timeout(WAIT, starts.recv()).await;
+            assert_eq!(next.unwrap().unwrap().0, turn);
+            hold_start_event(&probe, session, turn).await;
+            hold_end(&probe, session, turn, TurnOutcome::Completed).await;
+        }
     }
 }
 

@@ -1484,6 +1484,13 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether the agent still has steers that it accepted and did not take
+    /// yet. After the end of a turn it runs them as a turn of its own, so a
+    /// message that Fleet holds for the next turn waits for that turn, too.
+    fn has_waiting_steers(&self) -> bool {
+        false
+    }
+
     /// Whether the current attachment can satisfy a reuse without reopening.
     fn ready_for_reuse(&self) -> bool {
         true

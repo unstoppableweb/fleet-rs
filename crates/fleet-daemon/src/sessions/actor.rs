@@ -1899,7 +1899,10 @@ impl Actor {
             }
             if self.closing.is_none()
                 && let Some(completed) = self.held_input_end()
-                && (!completed || !self.env.is_closing() && !self.compact_due())
+                && (!completed
+                    || !self.env.is_closing()
+                        && !self.compact_due()
+                        && !self.live.handle.has_waiting_steers())
             {
                 Box::pin(self.start_held_input(completed)).await;
                 continue;
@@ -1912,6 +1915,9 @@ impl Actor {
             let flush_deadline = self.pending.deadline();
             let name_retry = self.name_retry.map(|(at, _)| at);
             let grace_at = self.background_grace.as_ref().map(|grace| grace.at);
+            // Held messages wait here for steers that the agent still has. It
+            // can drop those without an event.
+            let held_check = (self.held_input_end()).map(|_| Instant::now() + HELD_CHECK_EVERY);
             tokio::select! {
                 biased;
                 () = sleep_until_opt(grace_at), if self.live.phase() == Phase::Idle => {
@@ -1955,6 +1961,7 @@ impl Actor {
                 () = sleep_until_opt(self.model_timeout_poll) => Box::pin(self.poll_model_timeout()).await,
                 () = sleep_until_opt(flush_deadline) => self.flush_items_timed().await,
                 () = sleep_until_opt(name_retry) => self.retry_names(),
+                () = sleep_until_opt(held_check) => {}
                 failed = names_done(&mut self.names_in_flight) => self.on_names_written(failed),
                 () = sleep_until_opt(exit_deadline) => {
                     tracing::warn!(session = %self.id, "harness did not report exit after close");
@@ -8657,6 +8664,7 @@ impl Actor {
             effort,
             speed,
         });
+        self.note_held_input_start(turn);
         if accepted {
             self.accept_turn(turn, continuation);
         }
@@ -12953,6 +12961,9 @@ async fn names_done(
 }
 
 /// Sleeps until `deadline`, or forever when there is none.
+/// How often held messages look whether the agent took its last steers.
+const HELD_CHECK_EVERY: Duration = Duration::from_millis(250);
+
 async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,

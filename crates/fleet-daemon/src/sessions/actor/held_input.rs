@@ -163,6 +163,17 @@ impl Actor {
         }
     }
 
+    /// The agent ran its last steers as a turn of its own before the queue
+    /// could start: the queue waits for the end of that turn.
+    pub(super) fn note_held_input_start(&mut self, turn: TurnId) {
+        if let Some(queue) = &mut self.held_input
+            && queue.completed == Some(true)
+        {
+            queue.predecessor = turn;
+            queue.completed = None;
+        }
+    }
+
     pub(super) fn held_input_end(&self) -> Option<bool> {
         self.held_input.as_ref()?.completed
     }
