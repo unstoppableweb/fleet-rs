@@ -722,9 +722,9 @@ impl Pool {
         let dir = path.parent().into_iter().flat_map(std::fs::read_dir);
         for old in dir.flatten().flatten().map(|old| old.path()) {
             let pid = old.extension().and_then(|pid| pid.to_str());
-            if pid.is_some_and(|pid| pid.parse::<u32>().is_ok())
-                && old.with_extension("") == path.with_extension("tmp")
-            {
+            // Only a pid as `write_tmp` writes it: not `+1`, `001` or `0`.
+            let ours = |p: &str| p != "0" && p.parse::<u32>().is_ok_and(|n| n.to_string() == p);
+            if pid.is_some_and(ours) && old.with_extension("") == path.with_extension("tmp") {
                 let _ = std::fs::remove_file(old);
             }
         }
