@@ -1970,6 +1970,14 @@ impl Shared {
         (outcome, dispatched)
     }
 
+    /// Takes the secrets of the session out of a message with an id of the agent.
+    fn clean(&self, mut text: String) -> String {
+        if let Some(publications) = &self.conn.publications {
+            publications.redact(&mut text);
+        }
+        text
+    }
+
     fn cancel_turn(&self) {
         self.cancel_running(&mut self.turns.lock());
     }
@@ -5122,6 +5130,7 @@ impl AcpSession {
         events: &mut Vec<HarnessEvent>,
     ) -> Result<(), HarnessError> {
         let mut warn = |code: &str, message: String| {
+            let message = self.shared.clean(message);
             events.push(HarnessEvent::Event(notice_event(
                 Severity::Warning,
                 code,
@@ -5345,6 +5354,10 @@ impl AcpSession {
                     },
                 })
             })
+            .map_err(|mut error| {
+                error.reason = self.shared.clean(error.reason);
+                error
+            })
     }
 
     async fn confirm_startup_effort(
@@ -5376,6 +5389,7 @@ impl AcpSession {
     fn refuse(&self, why: &str, hold: bool) -> HarnessError {
         let mut options = self.shared.options.lock();
         let text = options.refusal(why, hold || options.hold.is_some());
+        let text = self.shared.clean(text);
         let mut events = vec![HarnessEvent::Event(notice_event(
             Severity::Error,
             "prompt_refused",
@@ -5399,10 +5413,10 @@ impl AcpSession {
         // Not `Unsupported`: that asks the daemon for a restart, which would
         // not make the agent offer it.
         let choice = what.find(&options.values, value).ok_or_else(|| {
-            HarnessError::Protocol(format!(
+            HarnessError::Protocol(self.shared.clean(format!(
                 "the agent offers no {} matching `{value}`",
                 what.noun()
-            ))
+            )))
         })?;
         if !choice.is_current {
             self.send_choice(&mut options, what, &choice, None);
@@ -6476,6 +6490,7 @@ impl HarnessSession for AcpSession {
                     "the agent did not take {asked}: {why}; prompts are refused until a model \
                      or effort is chosen"
                 );
+                let message = shared.clean(message);
                 let events = vec![
                     HarnessEvent::Event(notice_event(
                         Severity::Error,

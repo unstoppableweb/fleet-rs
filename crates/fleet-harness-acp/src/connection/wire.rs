@@ -784,6 +784,11 @@ mod tests {
             bridge.redact(&mut text);
             assert_eq!(text, "[redacted]", "unsafe encoded token");
         }
+        for (secret, safe) in [("1234567", "1234567"), ("abcdefgh.xy", "xy eHk")] {
+            let mut text = safe.to_owned();
+            Publications::with_credential(Some(Secret::new(secret))).redact(&mut text);
+            assert_eq!(text, safe, "a short value was matched");
+        }
     }
 
     #[tokio::test(start_paused = true)]
