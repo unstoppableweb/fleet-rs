@@ -606,7 +606,7 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
             _ if same && origin != "inheritance" => {
                 scope.split_once(" \"").map_or(scope, |pair| pair.0)
             }
-            _ => scope.rsplit_once(' ').map_or(scope, |pair| pair.0),
+            ApprovalScope::Session(_) => scope.rsplit_once(' ').map_or(scope, |pair| pair.0),
         };
         let by = match (origin, caller) {
             ("inheritance", _) => "Copied from the project approval".to_owned(),
