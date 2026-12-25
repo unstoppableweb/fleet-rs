@@ -5973,7 +5973,13 @@ async fn ninth_steer_waits_once_and_the_tenth_cannot_pass_it() {
 async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
     for own_turn in [true, false] {
         let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
-        let first = hold_turn(&rig, session, TurnInput::text("next")).await;
+        let mut person = hold_person();
+        person.meta.next_turn = true;
+        let next = hold_request(session, TurnInput::text("next"));
+        let next = rig.kernel.handle(&person, next).await.unwrap();
+        let ResponseBody::TurnHeld { turn: first, .. } = next else {
+            panic!("the message for the next turn must wait");
+        };
         *probe.steer_failure.lock().unwrap() = Some(HarnessError::SteerFull);
         let ninth = steer_request(session, "ninth");
         let ninth = hold_send(&rig, steer_sender(), ninth, true).await.unwrap();
