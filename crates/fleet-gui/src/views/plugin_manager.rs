@@ -576,6 +576,9 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         }
         None => return,
     };
+    if let Some(text) = data.stale_notice() {
+        page.push(Notice::new(NoticeIntent::Attention, text).into_any_element());
+    }
     let title = if let Some((on, off)) = data.session_totals {
         let new = data.unseen;
         let count = format!(" · {new} new");
