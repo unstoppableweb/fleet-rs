@@ -16617,8 +16617,8 @@ async fn cutover_followup_racing_row_only_reopen_preserves_the_stopped_result() 
         let accepted = followup.await.unwrap();
         assert!(!accepted.is_error, "{}", accepted.text);
 
-        let reopen = CancellationToken::new();
-        inner.settle_stopped_reopen(child, reopen).await.unwrap();
+        let token = CancellationToken::new();
+        inner.settle_stopped_reopen(child, token).await.unwrap();
         read_stopped.await.unwrap();
         assert_eq!(rig.state(child).await, SessionState::Stopped);
         let (retrying, send) = inner.gates.resume_sending.arm(child);
