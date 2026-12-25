@@ -719,10 +719,12 @@ impl Pool {
     ) -> Self {
         let mut pool = Self::new(connector, cfg);
         // Temporary files of earlier runs: a late rename there then fails.
-        let tmp = path.with_extension("tmp.");
         let dir = path.parent().into_iter().flat_map(std::fs::read_dir);
         for old in dir.flatten().flatten().map(|old| old.path()) {
-            if old.to_string_lossy().starts_with(&*tmp.to_string_lossy()) {
+            let pid = old.extension().and_then(|pid| pid.to_str());
+            if pid.is_some_and(|pid| pid.parse::<u32>().is_ok())
+                && old.with_extension("") == path.with_extension("tmp")
+            {
                 let _ = std::fs::remove_file(old);
             }
         }
@@ -1327,7 +1329,8 @@ impl Inner {
                     let started = Instant::now();
                     let written = pool.persist();
                     let (wait, write) = (started - asked, started.elapsed());
-                    tracing::info!(?wait, ?write, "codex quarantine log write");
+                    let stopping = pool.state.lock().closing;
+                    tracing::info!(?wait, ?write, stopping, "codex quarantine log write");
                     written
                 });
                 let written = write.await.unwrap_or_else(|err| Err(err.into()));
