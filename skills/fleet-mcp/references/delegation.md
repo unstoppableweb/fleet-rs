@@ -67,6 +67,8 @@ cannot grant consent or change an extension mode.
    their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
+   `daemon_restarted_again` means that two restarts cut its work: send it a message to
+   continue it.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:
@@ -297,10 +299,11 @@ still applies.
 `tree`: it and everything below). Stopping is idempotent and, for
 you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
-stays readable. A stop also ends a reopen that waits for the end of the last run or for
+stays readable. A stop also ends every reopen that waits for the end of the last run or for
 a live session: the reopen gets `conflict`, and a pending harness switch stays. A message
-that waits behind the run is not sent: `unsent_followups` lists each `followup_id`, and
-the sender's transcript gets a notice.
+that waits behind the run, for a slot, or with a task that has not started is not sent:
+`unsent_followups` lists each `followup_id` for `delegate`, and the sender's transcript gets
+a notice.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
 `true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering
@@ -349,7 +352,7 @@ and slug, so its `target/` build output is warm, on a fresh branch from `base_re
 project's default branch). Only recycled checkouts with no live session are candidates, so your
 own checkout is never picked. The reset discards whatever the previous task left there, except
 `target/` and the project's kept paths. A delegate never forces a reuse, so a checkout that was
-not recycled is never taken. With no recyclable checkout you get a new worktree, as with `new`.
+not recycled is never taken, and one with a file that Git ignores directly in its main folder is skipped. With no recyclable checkout you get a new worktree, as with `new`.
 Permissions are the same as for `new`: the mode you give cannot exceed your own. The creation
 record says `via: delegate` and names your session and worktree.
 
@@ -408,7 +411,8 @@ delegate is stopped or failed; start a new one), `capability_unavailable`,
 `lifetime_limit_reached`, `depth_limit_reached`, `parent_unavailable` (not your
 descendant), `launch_failed`, `runtime_error`. `retryable` says whether trying again can
 help. A settled delegation carries a `reason` such as `stopped_by_parent`,
-`ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_waiting` or
+`ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_again`,
+`daemon_restarted_waiting` or
 `launch_failed: ...`.
 
 ## Patterns

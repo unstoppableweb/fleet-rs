@@ -4566,6 +4566,7 @@ fn stopped(session: SessionId) -> SessionEnd {
         state: SessionState::Stopped,
         ancestor: false,
         turn_cut: false,
+        continued: false,
         owned: None,
         unused: None,
         writer_life: None,
@@ -12536,6 +12537,78 @@ async fn cutover_stopping_a_delegate_cancels_a_queued_person_send() {
     .unwrap();
 }
 
+/// Who stops a delegate while a message for it waits in the queue of its tree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum QueuedStop {
+    Person,
+    Parent,
+    Tree,
+    FirstSlot,
+}
+
+#[tokio::test]
+async fn cutover_stop_takes_a_message_that_waits_for_a_slot() {
+    use QueuedStop::{FirstSlot, Parent, Person, Tree};
+
+    for stop in [Person, Parent, Tree, FirstSlot] {
+        Box::pin(stop_with_a_queued_message(stop)).await;
+    }
+}
+
+async fn stop_with_a_queued_message(stop: QueuedStop) {
+    tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let waiting = rig.idle_waiting_delegate(root).await;
+        let blocker = rig.long_delegate(root).await;
+        let child = if stop == QueuedStop::FirstSlot {
+            let args = json!({"prompt": "never", "agent": LONG});
+            let queued = rig.tool(root, "fleet_delegate", args).await;
+            queued["delegate"].as_str().unwrap().parse().unwrap()
+        } else {
+            waiting
+        };
+        let message = json!({"delegate": child, "message": "too late"});
+        let sent = rig.tool(root, "fleet_delegate_message", message).await;
+        assert_eq!(rig.inner().state.lock().trees[&root].queue.len(), 1);
+        let sessions = &rig.kernel.sessions;
+        match stop {
+            QueuedStop::Person => sessions.stop(child).await.unwrap(),
+            QueuedStop::Tree => {
+                let ctx = RequestCtx::internal();
+                let scope = StopScope::Tree;
+                let request = RequestBody::StopSession { id: child, scope };
+                rig.kernel.handle(&ctx, request).await.unwrap();
+            }
+            QueuedStop::Parent | QueuedStop::FirstSlot => {
+                let args = json!({"delegate": child});
+                let stopped = rig.tool(root, "fleet_delegate_stop", args).await;
+                let unsent = &stopped["unsent_followups"];
+                assert_eq!(unsent, &json!([sent["followup_id"]]), "{stop:?}");
+            }
+        }
+        assert_eq!(rig.inner().state.lock().trees[&root].queue.len(), 0);
+        wait_for_unsent(&rig, root, 1).await;
+        rig.finish(root, blocker).await;
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Stopped, "{stop:?}");
+        assert_eq!((end.generation, end.results.len()), (1, 1), "{stop:?}");
+        wait_for_unsent(&rig, root, 1).await;
+        if stop != QueuedStop::FirstSlot {
+            let texts = rig.user_texts(child).await.concat();
+            assert!(!texts.contains("too late"), "{stop:?}");
+        }
+        rig.kernel.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn cutover_send_reject_leaves_the_fifo_empty_but_default_queues() {
     use fleet_protocol::{
@@ -16208,6 +16281,7 @@ async fn cutover_end_cannot_match_a_replacement_run_with_the_same_generation() {
             state: SessionState::Stopped,
             ancestor: false,
             turn_cut: true,
+            continued: false,
             owned: None,
             unused: None,
             writer_life: None,
@@ -27052,6 +27126,62 @@ async fn restart_ends_open_waits(crash: bool) {
         .await;
         rig.kernel.sessions.park(delegate).await.unwrap();
     }
+    rig.kernel.shutdown().await;
+}
+
+/// A restart continues a cut delegate, and its idle tab gets no turn for it. A
+/// second restart cuts the continuation: recovery leaves the delegate alone, so
+/// the tab gets one turn that says so. A third restart adds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_restart_tells_the_idle_tab_of_a_delegate_that_it_leaves() {
+    for crash in [false, true] {
+        Box::pin(second_restart_leaves_a_delegate(crash)).await;
+    }
+}
+
+async fn second_restart_leaves_a_delegate(crash: bool) {
+    let mut rig = Rig::with(Limits {
+        notice_quiet: Duration::from_millis(50),
+        notice_cap: Duration::from_millis(200),
+        ..Limits::default()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let delegate = rig.delegate(root, LONG, &"x".repeat(6000)).await;
+
+    Box::pin(next_daemon(&mut rig, None)).await;
+    rig.kernel.release_startup_wakes().await;
+    wait_for("the delegate goes on", || async {
+        let on = matches!(rig.state(delegate).await, SessionState::Running { .. });
+        (on && record(&rig, root, delegate).await.generation == 2).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.user_texts(root).await, Vec::<String>::new());
+
+    let copy = crash.then(|| TempDir::new().unwrap());
+    Box::pin(next_daemon(&mut rig, copy.as_ref())).await;
+    rig.kernel.release_startup_wakes().await;
+    wait_for("the idle tab's turn ends", || async {
+        let row = rig.kernel.sessions.get(root).await.unwrap();
+        (row.last_turn.is_some() && row.state == SessionState::Idle).then_some(())
+    })
+    .await;
+    let texts = rig.user_texts(root).await;
+    assert_eq!(texts.len(), 1, "crash={crash}: {texts:?}");
+    let line = format!("({delegate}) stopped: the daemon restarted two times");
+    assert_eq!(texts[0].matches(&line).count(), 1, "{texts:?}");
+    let ended = record(&rig, root, delegate).await;
+    assert_eq!(ended.reason.as_deref(), Some("daemon_restarted_again"));
+
+    Box::pin(next_daemon(&mut rig, None)).await;
+    rig.kernel.release_startup_wakes().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(rig.user_texts(root).await, texts);
+    let args = json!({"delegate": delegate, "message": "go on"});
+    let sent = rig.tool(root, "fleet_delegate_message", args).await;
+    assert_eq!(sent["generation"], 3, "{sent}");
     rig.kernel.shutdown().await;
 }
 

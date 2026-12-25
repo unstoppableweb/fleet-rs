@@ -5376,12 +5376,17 @@ updates instead:
   Non-forced removal checks the registration's `locked` file again immediately
   before moving the checkout. A lock or an unreadable result stops the move.
   Removal checks even ignored submodule changes and requires force for local submodule data.
-  Files that Git ignores do not refuse a removal: they go with the checkout, as with
-  `git worktree remove`. The help, the skill and the dialog of the app say so.
   It repeats the submodule check directly before the final status.
+  Removal, recycle and reuse refuse a file that Git ignores directly in the checkout,
+  but not a folder, a link, `.DS_Store` or a `reuse.keep` path (`refuse_ignored_files`).
+  A removal looks again directly before the final status, a reuse directly before the reset.
+  All other ignored files go with the checkout, as with `git worktree remove`. The help
+  and the skills say so.
   Removal, recycle and reuse refuse a folder that Git cannot read, a changed
   file under `assume-unchanged` or `skip-worktree`, and an open Git operation
   (`refuse_unseen_changes`; `OPEN_OPERATIONS` is also the list for a create).
+  They also refuse when Git reports more than 1 MiB of errors. A retry of a reuse
+  deletes nothing, so it switches with `--no-overwrite-ignore`.
   If Fleet cannot resolve the worktrees directory or read Git status, only
   the row of a missing checkout can be removed without force. The decision
   only reads and precedes the `Removing` record. An order to remove only the
@@ -5429,8 +5434,8 @@ updates instead:
      Concurrent reusers never get the same row. Without `force` the checkout
      must be recycled and unchanged since (`git status`): a named worktree that
      was never recycled is refused, so its processes and ignored files are not
-     destroyed on nobody's say-so, and one edited after recycling is refused
-     (the automatic pick skips it and takes the next).
+     destroyed on nobody's say-so. One edited after recycling, or with an ignored
+     file directly in it, is refused (the automatic pick skips it and takes the next).
   3. Ownership proof: the path is canonical, `.git` leads to this row's admin
      dir in the project mirror, and that admin dir leads back. Then a
      preflight: the base must not track anything under a kept path, compared
@@ -10144,10 +10149,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   that wait (`Env::cancel_queued_open`) instead of finding the session
   "starting". A reopen of a stopped session waits first until the store has the
   end of its old run, then for a live session, so the first wait holds none.
+  Every reopen and stop of a session has a place in its line (`ReopenLine`):
+  a stop ends all reopens before it, and a later reopen waits until the stop is over.
   A session-scoped stop first checks the caller, as for a live session. It takes
-  a message that the run still holds, also from a waiting reopen, so no later
-  end starts a run with it, and writes a notice to the sender's transcript. A
-  pending handoff stays.
+  each message that waits behind the run or in the queue of the tree, also from a
+  waiting reopen, so nothing starts a run with it later, and writes a notice to
+  the sender's transcript. A tree stop does the same. A pending handoff stays.
   The same `scope` applies to interrupt. Completion
   notices travel one level up (each parent hears only from its direct
   children), so fan-in is bounded per node; identity, depth and root come
@@ -10450,7 +10457,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     descendants of a tree stop `ancestor_stopped`; a client's plain stop
     `stopped`; an interrupted turn `interrupted`; work left running by a
     previous daemon, or a delegate cut off by the shutdown, `daemon_restarted`
-    (status `stopped` for interrupted turns), or `daemon_restarted_waiting` for
+    (status `stopped` for interrupted turns), `daemon_restarted_again` for a turn
+    that was itself a restart continuation, or `daemon_restarted_waiting` for
     one that waited with no turn of its own; a child that could not
     start `launch_failed: …`. The stopper's own parent is not sent a notice,
     unless it is a delegate waiting for its delegates (its turn over) and this
@@ -10481,7 +10489,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     parent hears of the end only
     if the wait began in the last run (`broker.run-started` in `kv`, else within
     24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
-    that was idle at the restart gets one turn for these reports. A turn cut under
+    that was idle at the restart gets one turn for these reports, and for a
+    `daemon_restarted_again`, which recovery does not continue. A turn cut under
     a wait whose end nobody hears is not continued automatically, but by a message.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.

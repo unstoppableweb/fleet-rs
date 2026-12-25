@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -36,6 +36,7 @@ use fleet_harness::LaunchCancellation;
 use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{EndEvidence, GenerationId, InputOwner};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -281,6 +282,16 @@ impl Job {
         }
     }
 
+    /// The follow-ups in the text of the job.
+    pub(super) fn followups(&self) -> &[Uuid] {
+        let authority = match self {
+            Self::Spawn(j) => j.authority.as_ref(),
+            Self::Resume(j) => j.authority.as_ref(),
+            Self::Person(_) | Self::Wake { .. } => None,
+        };
+        authority.map_or(&[], |authority| &authority.followups)
+    }
+
     /// Bytes of prompt or message text the job holds while it waits.
     pub(crate) fn bytes(&self) -> usize {
         match self {
@@ -333,7 +344,6 @@ impl Spawning {
                 reason,
                 silent,
                 at: Instant::now(),
-                unsent: Arc::default(),
             },
         );
         self.cancel.cancel();
@@ -1382,8 +1392,6 @@ pub(crate) struct StopIntent {
     pub(crate) silent: bool,
     /// When it was recorded (see [`INTENT_TTL`]).
     pub(crate) at: Instant,
-    /// The held follow-ups that this stop took.
-    pub(super) unsent: Arc<OnceLock<Vec<Uuid>>>,
 }
 
 /// Rate limit of one sender of agent messages, as credit in milliseconds:
@@ -1445,6 +1453,8 @@ pub(crate) struct State {
     pub(crate) lives: u64,
     dropped_report_revision: u64,
     pub(crate) intents: HashMap<SessionId, StopIntent>,
+    /// The messages that a running `fleet_delegate_stop` took, for its answer.
+    pub(super) stop_answers: HashMap<SessionId, Weak<Mutex<Vec<Uuid>>>>,
     /// Bytes of text held in queues (see the module docs). Only the methods
     /// below change it.
     pub(crate) queued_bytes: usize,
@@ -2150,13 +2160,9 @@ impl State {
     /// A tree stop reached `in_tree` (the sessions about to be stopped, all
     /// in the tree rooted at `root`): cancels the spawns of the tree that are
     /// starting a session under them, and removes the queued work of those
-    /// sessions. Returns the delegations whose queued work was cancelled (to
-    /// settle); a queued notice turn just never happens.
-    pub(crate) fn cancel_in(
-        &mut self,
-        root: SessionId,
-        in_tree: &HashSet<SessionId>,
-    ) -> Vec<SessionId> {
+    /// sessions. Returns the cancelled work of delegations (to settle); a
+    /// queued notice turn just never happens.
+    pub(crate) fn cancel_in(&mut self, root: SessionId, in_tree: &HashSet<SessionId>) -> Vec<Job> {
         let Some(tree) = self.trees.get_mut(&root) else {
             return Vec::new();
         };
@@ -2182,11 +2188,27 @@ impl State {
             match job {
                 Job::Person(send) => send.refused("send_cancelled: the session tree stopped"),
                 Job::Wake { .. } => {}
-                other => doomed.push(other.owner()),
+                other => doomed.push(other),
             }
         }
         tree.queue = keep;
         doomed
+    }
+
+    /// Takes the message for `child` that waits in the queue of its tree, if any.
+    pub(super) fn take_queued_message(&mut self, child: SessionId) -> Option<Job> {
+        let root = self.runs.get(&child)?.rec.root;
+        let queue = &mut self.trees.get_mut(&root)?.queue;
+        let at = queue.iter().position(|job| {
+            matches!(job, Job::Resume(resume) if resume.child == child
+                && resume.retry.is_none() && resume.restart.is_none())
+        })?;
+        let job = queue.remove(at)?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
+        if !queue.iter().any(|job| job.owner() == child) {
+            self.set_waiting(child, None);
+        }
+        Some(job)
     }
 
     // ---- follow-ups held behind a run ------------------------------------------
@@ -2479,7 +2501,6 @@ impl State {
                 reason: reason.into(),
                 silent,
                 at: Instant::now(),
-                unsent: Arc::default(),
             },
         );
     }

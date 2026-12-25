@@ -1032,8 +1032,11 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   clear the mark with `git update-index` and commit it. Then try again.
   An open merge, rebase, `am`, cherry-pick, revert or bisect also refuses removal, recycling and reuse.
   The message names the command that ends it. End only your own operation, never one of somebody else.
-  **Files that Git ignores are deleted without a question, also without `--force`:** notes, `.env`, build
-  folders. Before you remove a worktree that you did not make, look with
+  A file that Git ignores directly in the main folder (a note, a state file, `.env`) refuses all three,
+  too. The message names up to five. Move them out. A path in `fleet project set <p> --reuse-keep` does
+  not refuse: a reuse keeps it, a removal deletes it. The flag replaces the list, so repeat the old paths.
+  **Ignored files in folders are deleted without a question, also without `--force`:** build output,
+  logs, notes. Before you remove a worktree that you did not make, look with
   `git status --porcelain --ignored` in it, and save what somebody needs.
   `--force` can discard uncommitted work. Confirm with the user first.
   After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
@@ -1180,7 +1183,8 @@ fleet wt new app --reuse app/fix-y --base origin/main --branch fix-z   # exactly
 fleet wt recycle app/fix-x --undo                            # take the mark back
 ```
 
-- `recycle` without `--force` is refused while sessions are live or changes are uncommitted.
+- `recycle` without `--force` is refused while sessions are live, changes are uncommitted or a file
+  that Git ignores lies directly in the main folder. `--reuse` makes the same check.
   `recycle` and `--reuse` count commits of a detached `HEAD` that are on no branch as changes.
   `--force` stops the sessions and marks it anyway. Recycling itself discards nothing.
 - Bare `--reuse` takes the most recently recycled checkout of the project that is still clean;

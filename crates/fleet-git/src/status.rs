@@ -19,7 +19,9 @@ use crate::diffstat::{
     CommittedCache, DiffBase, DiffCache, DiffInputs, UncommittedCache, parse_shortstat,
 };
 use crate::error::GitError;
-use crate::parse::{TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, status_paths};
+use crate::parse::{
+    TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, path_from_bytes, status_paths,
+};
 use crate::reuse::{Reset, is_inside_kept_root};
 use crate::runner::{GitCall, GitRunner, Priority, STDERR_CAP};
 use crate::untracked::{MAX_UNTRACKED_LISTING_BYTES, count_untracked, fingerprint};
@@ -70,6 +72,78 @@ pub async fn status_for_removal(
     Ok((status, paths))
 }
 
+/// Refuses when a file that Git ignores lies directly in the checkout: a note or
+/// a record, for example. No status before a deletion names it. Folders, links,
+/// `.DS_Store` and the `keep` paths do not count.
+pub async fn refuse_ignored_files(
+    git: &GitRunner,
+    path: &Path,
+    keep: &[CompactString],
+) -> Result<(), GitError> {
+    let failed = |why: String| {
+        GitError::RemovalRefused(format!("could not look for files that Git ignores: {why}"))
+    };
+    let root = path.to_owned();
+    let files = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_file() && name != ".git" && name != ".DS_Store" {
+                // Git reads a name that starts with `:` as a pattern.
+                files.extend_from_slice(b"./");
+                files.extend_from_slice(name.as_encoded_bytes());
+                files.push(0);
+            }
+        }
+        std::io::Result::Ok(files)
+    });
+    let files = files.await.map_err(|e| failed(e.to_string()))?;
+    let files = files.map_err(|e| failed(e.to_string()))?;
+    // The look at the index would read each name as a pattern, so a tracked
+    // `a1` would hide an ignored `a[1]`. The next call asks for the tracked ones.
+    let args = ["check-ignore", "--no-index", "-z", "--stdin"];
+    let call = worktree_call(path, Priority::Interactive, args);
+    let out = git.run(call.stdin(files).check(false)).await;
+    let out = out.map_err(|e| failed(e.to_string()))?;
+    // 0: some are ignored. 1: none is.
+    if !matches!(out.code, 0 | 1) {
+        return Err(failed(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
+    let names = out.stdout.split(|byte| *byte == 0);
+    let names = names.filter_map(|name| name.strip_prefix(b"./"));
+    let mut names: Vec<_> = names
+        .filter(|name| !is_inside_kept_root(name, keep))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let args = ["ls-files", "-z", "--"].map(std::ffi::OsString::from);
+    let paths = names
+        .iter()
+        .map(|name| path_from_bytes(name).into_os_string());
+    let call = worktree_call(path, Priority::Interactive, args.into_iter().chain(paths));
+    let tracked = git.run(call.env("GIT_LITERAL_PATHSPECS", "1")).await;
+    let tracked = tracked.map_err(|e| failed(e.to_string()))?.stdout;
+    names.retain(|name| !tracked.split(|byte| *byte == 0).any(|other| other == *name));
+    let names: Vec<_> = names
+        .into_iter()
+        .map(String::from_utf8_lossy)
+        .take(5)
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(GitError::RemovalRefused(format!(
+        "it has files that Git ignores: {names:?}. Move them out. Or list \
+         them in the paths that a reuse keeps (`fleet project set <project> --reuse-keep`), \
+         together with the paths that are in that list now: the flag replaces it. A removal \
+         deletes the listed files"
+    )))
+}
+
 /// Refuses a reset that would delete more than `reset` allows.
 pub async fn check_reset(
     git: &GitRunner,
@@ -109,6 +183,9 @@ pub async fn check_reset(
     }
     if status.branch.is_none() {
         refuse_unnamed_commits(git, path).await?;
+    }
+    if reset == Reset::Recycled {
+        refuse_ignored_files(git, path, keep).await?;
     }
     Ok(())
 }
@@ -413,10 +490,13 @@ async fn status_snapshot(
             found => found.is_some_and(|(path, _)| path != "hint"),
         };
         let errors = String::from_utf8_lossy(&out.stderr);
+        let line = errors.lines().find(unread);
+        let line = line.map(|line| format!("Git cannot read a folder or a file in it: {line}"));
         // The rest of a text that was cut can name one.
-        let cut = (out.stderr.len() >= STDERR_CAP).then_some("more than 1 MiB of errors");
-        if let Some(line) = errors.lines().find(unread).or(cut) {
-            let why = format!("Git cannot read a folder or a file in it: {line}");
+        let cut = (out.stderr.len() >= STDERR_CAP).then(|| {
+            "Git reported more than 1 MiB of errors, too many to check each folder".into()
+        });
+        if let Some(why) = line.or(cut) {
             return Err(GitError::RemovalRefused(why));
         }
         let root = worktree.to_owned();

@@ -361,8 +361,8 @@ Create and change things:
   worktree. The moving group accepts an id or label; an anchor is a worktree id, group id, group label, or
   worktree slug or label (a name matching both a group and a worktree is refused: use an id).
 - `fleet_worktree_recycle` - mark a finished owned worktree recyclable (`undo: true` clears the
-  mark). Refused while sessions are live or changes are uncommitted, unless `force`, which stops
-  the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
+  mark). Refused while sessions are live, changes are uncommitted or a file that Git ignores lies
+  directly in the main folder, unless `force`, which stops the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
   Use `fleet_delegate` for delegation. Pass `disable_native_subagents: true` to
   block native subagents, or `false` to leave the harness's tools alone. Omit
@@ -592,6 +592,8 @@ Destructive (confirm with the user first):
   confirm termination, resume and fork refuse them because the old process
   can still use the conversations.
 - `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
+  Without `force`, a file that Git ignores directly in the main folder refuses. Ignored files in
+  folders, and the project's kept paths, are deleted without a question.
   A Git worktree lock stops ordinary removal. Check the reason before retrying.
   Fleet checks Git status again before the move and reports up to five changed paths.
   Without `force`, commits of a detached `HEAD` that are on no branch, tag, stash or known remote
@@ -607,8 +609,8 @@ Destructive (confirm with the user first):
   project's kept paths. On Unix, processes holding the checkout are stopped (TERM, then KILL)
   before the reset. On Windows, reuse detects active or unverifiable same-user checkout holders,
   reports each PID and executable image name, and returns conflict without terminating
-  processes. A named checkout can also be clean and idle without being
-  recycled; `force` stops its sessions and permits discarding uncommitted work. Without
+  processes. A named checkout must be recycled and unchanged since, and no file that Git ignores
+  may lie directly in its main folder; `force` stops its sessions and permits discarding all of it. Without
   `worktree` it takes the most recently recycled one. Requires the `worktree.reuse` daemon
   feature.
 
