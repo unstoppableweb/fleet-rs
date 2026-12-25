@@ -68,6 +68,8 @@ fn migration_0002_backfills_tab_order_from_created_at_and_keeps_rows() {
         object.remove("tab_order");
         object.remove("hidden");
         object.remove("speed");
+        object.remove("disable_native_subagents");
+        object.remove("select");
         conn.execute(
             "INSERT INTO sessions (id, parent_id, root_id, project_id, worktree_id, harness, state, \
              data, created_at, last_active_at) VALUES (?1, NULL, ?1, NULL, ?2, 'fake', 'idle', ?3, ?4, ?4)",
@@ -108,6 +110,7 @@ fn migration_0002_backfills_tab_order_from_created_at_and_keeps_rows() {
     assert_eq!(got.tab_order, 1_700_000_123_456);
     assert!(!got.hidden);
     assert_eq!(got.speed, fleet_core::SessionSpeed::Normal);
+    assert!(got.select.is_none());
     assert_eq!(got.title, old.title);
 }
 
@@ -1182,14 +1185,19 @@ async fn items_record_the_blob_their_output_lives_in() {
 
 #[tokio::test]
 async fn session_speed_survives_store_reopen() {
+    use fleet_core::capabilities::HarnessSelection::{Acp, DisableNativeSubagents};
     let dir = tempfile::tempdir().unwrap();
     let path = db_path(&dir);
     let mut row = session();
     row.speed = fleet_core::SessionSpeed::Ultrafast;
-    row.select = serde_json::from_str(r#"{"id":"other","value":"tiny"}"#).unwrap();
+    let choice = serde_json::from_str(r#"{"id":"other","value":"tiny"}"#).unwrap();
+    row.select = Some(Box::new(Acp(choice)));
+    let mut native = session();
+    native.select = Some(Box::new(DisableNativeSubagents(false)));
     {
         let store = Store::open(&path, StoreConfig::default()).unwrap();
         put(&store, &row).await;
+        put(&store, &native).await;
         store.close().await.unwrap();
     }
     let store = Store::open(&path, StoreConfig::default()).unwrap();
@@ -1200,5 +1208,11 @@ async fn session_speed_survives_store_reopen() {
         .unwrap()
         .unwrap();
     assert_eq!(read.speed, fleet_core::SessionSpeed::Ultrafast);
+    let saved = store
+        .read(move |conn| sessions::get(conn, native.id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.select, native.select);
     assert_eq!(read.select, row.select);
 }

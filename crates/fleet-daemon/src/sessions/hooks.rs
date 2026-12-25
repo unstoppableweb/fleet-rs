@@ -409,6 +409,8 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     fn provider_turn_ended(&self, _session: SessionId, _life: Option<(i64, i64)>) {}
 
+    fn start_refused(&self, _turn: TurnId) {}
+
     /// A turn without committed input was refused before submission.
     fn turn_refused(&self, session: SessionId, turn: fleet_core::TurnId) {
         let _ = (session, turn);
@@ -478,6 +480,11 @@ pub trait SessionHooks: Send + Sync + 'static {
     ) -> BoxFuture<'_, crate::error::ServiceResult<()>> {
         let _ = session;
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// A stop ends a reopen of the stopped `session` that still waits.
+    fn reopen_stopped(&self, session: SessionId) {
+        let _ = session;
     }
 
     /// The reopen [`SessionHooks::session_resumed`] was called for (`id`)

@@ -660,6 +660,107 @@ fn a_daemon_without_fork_shows_no_fork_row(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn dismiss_plan_targets_only_the_stopped_offer(cx: &mut TestAppContext) {
+    use fleet_core::{RequestId, TurnId, plan::PendingPlan};
+
+    const DISMISS_PLAN: &str = "approval-choice-3";
+
+    let mut gui = Gui::boot(cx);
+    let id = gui.session;
+    let item = sample::proposed_plan("# Keep this plan");
+    let plan = PendingPlan {
+        request: RequestId::new(),
+        turn: TurnId::new(),
+        item: item.id,
+        implementing: None,
+        claim: None,
+    };
+    gui.state.update(cx, |state, cx| {
+        let mut row = state.model.session(id).unwrap().clone();
+        row.state = SessionState::Stopped;
+        row.awaits_plan = true;
+        row.has_history = true;
+        row.has_native = true;
+        row.unanswered_plan = Some(plan.request);
+        state.model.upsert_session(row);
+        state.model.flush();
+        let transcript = sample::model_in(id, SessionState::Stopped, vec![item], None);
+        state.session = Some(SessionSlot::with_model(transcript));
+        cx.notify();
+    });
+    gui.settle(cx);
+    gui.open_menu(cx);
+    assert_eq!(gui.probe(cx).rows[3].label, "Dismiss plan");
+    gui.sent(cx);
+    // Dismissed elsewhere while its row is lit: Enter chooses no other row.
+    gui.keys(cx, "down down down down");
+    assert_eq!(gui.probe(cx).highlight, Some(3));
+    for offer in [None, Some(plan.request)] {
+        gui.state.update(cx, |state, cx| {
+            let mut row = state.model.session(id).unwrap().clone();
+            row.unanswered_plan = offer;
+            state.model.upsert_session(row);
+            state.model.flush();
+            cx.notify();
+        });
+        gui.settle(cx);
+        if offer.is_none() {
+            let probe = gui.probe(cx);
+            assert_eq!((probe.rows[3].label, probe.highlight), ("Fork", None));
+            gui.keys(cx, "enter");
+            assert!(gui.menu_open(cx));
+            assert_eq!(gui.sent(cx), [] as [Action; 0]);
+        }
+    }
+    gui.click_row(cx, 3, 1);
+    assert!(gui.overlay_open(cx));
+    gui.set_state(cx, SessionState::Idle);
+    assert!(!gui.overlay_open(cx));
+    assert_eq!(gui.sent(cx), [] as [Action; 0]);
+    let other = PendingPlan {
+        request: RequestId::new(),
+        ..plan
+    };
+    gui.state.update(cx, |state, cx| {
+        let slot = state.session.as_mut().unwrap();
+        slot.apply(TranscriptUpdate::Approvals(vec![
+            plan.request("# Keep this plan"),
+            other.request("# Another"),
+        ]));
+        cx.notify();
+    });
+    let mut visual = VisualTestContext::from_window(gui.window.into(), cx);
+    for state in [
+        SessionState::Idle,
+        SessionState::Parked,
+        SessionState::Running { turn: plan.turn },
+    ] {
+        gui.set_state(cx, state);
+        assert!(visual.debug_bounds(DISMISS_PLAN).is_none());
+    }
+    let mut old = demo_daemon_summary();
+    old.dismiss_plan = false;
+    gui.mailbox.push(Update::Conn(ConnState::Connected(old)));
+    gui.set_state(cx, SessionState::Stopped);
+    assert!(visual.debug_bounds(DISMISS_PLAN).is_none());
+    gui.mailbox
+        .push(Update::Conn(ConnState::Connected(demo_daemon_summary())));
+    gui.settle(cx);
+    gui.sent(cx);
+    gui.click_control(cx, DISMISS_PLAN);
+    assert_eq!(gui.sent(cx), [] as [Action; 0]);
+    gui.click_control(cx, "confirm-dismiss-plan");
+    assert_eq!(gui.sent(cx), [Action::DismissPlan(id, plan.request)]);
+    gui.state.update(cx, |state, _| {
+        let slot = state.session.as_mut().unwrap();
+        assert_eq!(slot.approvals().len(), 2);
+        slot.resolve(plan.request);
+        assert_eq!(slot.approvals(), &[other.request("# Another")]);
+        assert!(slot.model().unwrap().index_of(plan.item).is_some());
+    });
+}
+
 // -- Remove ---------------------------------------------------------------------
 
 impl Gui {

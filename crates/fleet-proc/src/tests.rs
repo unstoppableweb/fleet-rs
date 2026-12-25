@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::sync::oneshot;
 
 use crate::{
     EnvPolicy, ExitKind, OrphanRegistry, Priority, ProcError, ReaperKind, ShutdownLadder,
@@ -172,6 +173,100 @@ async fn ladder_escalates_to_sigkill_when_term_is_ignored() {
     assert_eq!(out.kind(), ExitKind::Signal(9));
     assert!(start.elapsed() < Duration::from_secs(4));
     assert_eq!(sup.live_count(), 0);
+}
+
+#[tokio::test]
+async fn guarded_start_distinguishes_pipe_setup_from_refusal() {
+    let supervisor = Supervisor::new();
+    let spec = sh("exit 7").stdin(StdioMode::Null);
+    let spawn = |permit: bool, notify| {
+        supervisor.spawn_guarded_with_env_removals(&spec, None, Some(notify), |start| {
+            if !permit {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            start();
+            Ok(())
+        })
+    };
+    crate::reaper::FAIL_PIPE.set(true);
+    let (notify, refused) = oneshot::channel();
+    assert!(matches!(spawn(false, notify), Err(ProcError::Spawn { .. })));
+    assert!(refused.await.is_err());
+    let (notify, started) = oneshot::channel();
+    let error = spawn(true, notify).unwrap_err();
+    assert!(!crate::reaper::FAIL_PIPE.get());
+    assert!(matches!(error, ProcError::Registration(_)));
+    let proof = started.await.unwrap().reaped;
+    let exit = tokio::time::timeout(Duration::from_secs(5), proof)
+        .await
+        .unwrap()
+        .unwrap();
+    let kind = ExitKind::from(exit);
+    assert!(matches!(kind, ExitKind::Code(7) | ExitKind::Signal(9)));
+}
+
+thread_local! {
+    pub(crate) static UNKNOWN_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[tokio::test]
+async fn shutdown_keeps_its_cause_when_the_gate_has_no_exit_evidence() {
+    let supervisor = with_reaper(ReaperKind::Tokio);
+    let mut stages = Vec::new();
+    for closed in [false, true] {
+        let mut child = supervisor.spawn(sh("read -r line")).unwrap();
+        let input = child.take_stdin().unwrap();
+        if closed {
+            child.shared.gate.close();
+        } else {
+            UNKNOWN_ONCE.set(true);
+        }
+        let ladder = quick_ladder().grace_term(Duration::from_secs(5));
+        let (outcome, ()) = tokio::join!(biased; child.shutdown(ladder), async { drop(input) });
+        assert!(!UNKNOWN_ONCE.get());
+        stages.push(outcome.unwrap().stage);
+    }
+    assert_eq!(stages, [ShutdownStage::Terminated; 2]);
+}
+
+#[tokio::test]
+async fn shutdown_after_leader_exit_preserves_the_status() {
+    let supervisor = with_reaper(ReaperKind::Tokio);
+    let spec = sh("exit 7").stdin(StdioMode::Null);
+    let (notify, mut started) = oneshot::channel();
+    let child = supervisor
+        .spawn_guarded_with_env_removals(&spec, None, Some(notify), |start| {
+            start();
+            Ok(())
+        })
+        .unwrap();
+    let notice = started.try_recv().unwrap();
+    assert_eq!(notice.pid, child.pid());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sys::child_state(child.pid()) == sys::ChildState::Running {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(sys::child_state(child.pid()), sys::ChildState::Exited);
+    assert!(child.try_status().is_none());
+    let (resume, pause) = oneshot::channel();
+    crate::reaper::DRAIN.set(Some(pause));
+    let during_drain = async {
+        let exit = tokio::time::timeout(Duration::from_secs(5), notice.reaped)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit.code(), Some(7));
+        assert!(child.try_status().is_none());
+        tokio::spawn(async move { resume.send(()).unwrap() });
+        child.shutdown(quick_ladder()).await.unwrap()
+    };
+    let (first, closed) = tokio::join!(biased; child.shutdown(quick_ladder()), during_drain);
+    let first = first.unwrap();
+    assert_eq!(first.kind(), ExitKind::Code(7));
+    assert_eq!(first.stage, ShutdownStage::AlreadyExited);
+    assert_eq!(closed, first);
+    assert_eq!(child.shutdown(quick_ladder()).await.unwrap(), first);
 }
 
 #[tokio::test]
@@ -375,6 +470,109 @@ async fn stderr_ring_is_bounded_and_child_never_blocks() {
     );
     assert!(tail.ends_with("errline\n"));
     assert!(child.stderr_dropped_bytes() > 1024 * 1024);
+}
+
+#[tokio::test]
+async fn stderr_keeps_fleet_paths_and_short_values() {
+    let spec = sh(r#"echo "$FLEET_HOME/run/x.sock" true 11 "$SPACE$PADDED" >&2"#)
+        .set_env("SPACE", "        ")
+        .set_env("PADDED", "abc defg")
+        .set_env("FLEET_HOME", "/fixture/fleet")
+        .set_env("FLAG", "true")
+        .set_env("COUNT", "1");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    let expected = "/fixture/fleet/run/x.sock true 11         abc defg\n";
+    assert_eq!(child.stderr_tail(), expected);
+}
+
+#[tokio::test]
+async fn stderr_names_the_longest_match() {
+    let spec = sh("echo $DYE $CARGO_NEW >&2")
+        .set_env("DYE", "fake-blue")
+        .set_env("CARGO_NEW", "fake-blue-violet");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "[value of DYE] [value of CARGO_NEW]\n");
+}
+
+#[tokio::test]
+async fn stderr_masks_cut_values_but_keeps_short_ones() {
+    let child = Supervisor::new()
+        .spawn(
+            sh(r#"printf '%s %s' "$COLOR" "$SHORT" >&2"#)
+                .set_env("COLOR", "fake-αβγδεζηθ")
+                .set_env("SHORT", "ééééééé")
+                .stderr_tail_bytes("αβγδεζηθ ééééééé".len()),
+        )
+        .unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "[value of COLOR] ééééééé");
+}
+
+#[tokio::test]
+async fn stderr_expansion_drops_whole_markers() {
+    let spec = sh("printf %s $DYE$DYE >&2")
+        .set_env("DYE", "lavender")
+        .stderr_tail_bytes(16);
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "[value of DYE]");
+    assert_eq!(child.stderr_dropped_bytes(), 0);
+    assert!(child.stderr_truncated());
+}
+
+#[tokio::test]
+async fn private_stderr_keeps_command_output() {
+    let spec = sh("echo $DYE >&2").set_env("DYE", "lavender");
+    let child = Supervisor::new().spawn(spec.private_stderr()).unwrap();
+    child.wait().await.unwrap();
+    assert_eq!(child.stderr_tail(), "lavender\n");
+}
+
+#[tokio::test]
+async fn stderr_masks_inherited_credentials() {
+    const NAME: &str = "FIXTURE_Credential";
+    if std::env::var_os(NAME).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::stderr_masks_inherited_credentials"])
+            .env_clear()
+            .env(NAME, "fake-lavender")
+            .env("HTTP_PROXY", "http://user:fake%40blue@host.test")
+            .env("https_proxy", "http://host.test")
+            .env("NO_PROXY", "localhost")
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(String::from_utf8_lossy(&status.stdout).contains("ok. 1 passed;"));
+        return;
+    }
+    let spec = sh("echo $HTTP_PROXY fake%40blue $https_proxy $NO_PROXY >&2");
+    let child = Supervisor::new().spawn(spec).unwrap();
+    child.wait().await.unwrap();
+    let expected = "[value of HTTP_PROXY] [value of HTTP_PROXY] http://host.test localhost\n";
+    assert_eq!(child.stderr_tail(), expected);
+    for (address, password) in [
+        ("http://user:Pa#ssword1@host.test", "Pa#ssword1"),
+        ("https://a.test,https://u:pa/ss?12@b.test", "pa/ss?12"),
+        ("user:password1@proxy.test:8080", "password1"),
+        ("http://user:Pa,ssword12@host.test", "Pa,ssword12"),
+        ("https://user:TOKEN123@host.test/repo.git@v1", "TOKEN123"),
+        ("user:password2@[::1]:8080/", "password2"),
+        ("https://host.test/a@b", ""),
+        ("mailto:security@example.test", ""),
+    ] {
+        let env = EnvPolicy::snapshot(&[("GOPROXY".into(), address.into())]);
+        let found = env.stderr_values().into_iter().next().unwrap_or_default();
+        assert_eq!(found.1, password);
+    }
+    for policy in [EnvPolicy::inherit(), EnvPolicy::allowlist([NAME])] {
+        let child = Supervisor::new()
+            .spawn(sh("echo $FIXTURE_Credential >&2").env(policy))
+            .unwrap();
+        child.wait().await.unwrap();
+        assert_eq!(child.stderr_tail(), "[value of FIXTURE_Credential]\n");
+    }
 }
 
 #[tokio::test]

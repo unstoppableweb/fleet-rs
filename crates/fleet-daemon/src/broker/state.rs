@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -332,6 +333,7 @@ impl Spawning {
                 reason,
                 silent,
                 at: Instant::now(),
+                unsent: Arc::default(),
             },
         );
         self.cancel.cancel();
@@ -365,6 +367,8 @@ pub(crate) struct Run {
     /// This is in-memory broker state; the persisted `Delegation` stays unchanged.
     pub(crate) planned_mode: Option<PermissionMode>,
     pub(crate) reservation: Option<SlotReservation>,
+    pub(super) wake_operation: Option<Uuid>,
+    pub(super) settlement_retry: Option<std::sync::Arc<tokio::sync::Notify>>,
     pub(super) wake_undo: Option<WakeUndo>,
     pub(super) report_park_pending: bool,
     /// The run is being settled by the event consumer; other paths leave it.
@@ -498,6 +502,8 @@ impl Run {
             planned_mode: None,
             reservation: None,
             wake_undo: None,
+            wake_operation: None,
+            settlement_retry: None,
             report_park_pending: false,
             settling: false,
             settlement_pending: false,
@@ -661,7 +667,18 @@ impl Run {
         .then_some((proof, wait.epoch))
     }
 
+    pub(super) fn retire_wait_settlement(&mut self) {
+        self.settlement_retry = None;
+        self.settling = false;
+        self.settlement_pending = false;
+        self.settlement_waiters.clear();
+        self.resume_after_stop = false;
+    }
+
     pub(super) fn notify_wake_undo(&self) {
+        if let Some(retry) = &self.settlement_retry {
+            retry.notify_one();
+        }
         if let Some(undo) = &self.wake_undo {
             let _ = undo.notify.try_send(());
         }
@@ -844,8 +861,9 @@ pub(crate) enum Hold {
     /// restart): it waits for the person's next turn, or rides along with
     /// news.
     ForPerson,
-    /// Settled while the parent was being reopened: news once the reopen is
-    /// over, unless the turn the reopen carries took it.
+    /// Settled while the parent was being reopened, or a wait that a daemon
+    /// restart ended: news once the reopen is over, unless the turn the reopen
+    /// carries took it.
     UntilOpen,
 }
 
@@ -1364,6 +1382,8 @@ pub(crate) struct StopIntent {
     pub(crate) silent: bool,
     /// When it was recorded (see [`INTENT_TTL`]).
     pub(crate) at: Instant,
+    /// The held follow-ups that this stop took.
+    pub(super) unsent: Arc<OnceLock<Vec<Uuid>>>,
 }
 
 /// Rate limit of one sender of agent messages, as credit in milliseconds:
@@ -1898,6 +1918,7 @@ impl State {
             return;
         };
         if run.reservation.take().is_some() {
+            run.wake_operation = None;
             run.wake_undo = None;
             if run.wait_completion.is_none() || run.retry_wait.is_some() {
                 run.retry_sender = None;
@@ -2458,6 +2479,7 @@ impl State {
                 reason: reason.into(),
                 silent,
                 at: Instant::now(),
+                unsent: Arc::default(),
             },
         );
     }

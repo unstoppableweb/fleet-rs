@@ -332,6 +332,7 @@ async fn serve_inner(
     let understands = Understands {
         shapes: accepted.hello.approval_shapes(),
         queued_turn_replies: accepted.hello.understands(feature::QUEUED_TURN_REPLIES),
+        replayed_turn_replies: accepted.hello.understands(feature::REPLAYED_TURN_REPLIES),
         held_turn_replies: accepted.hello.understands(feature::HELD_TURN_REPLIES),
         compact_thread_reply: accepted.hello.understands(feature::SESSION_COMPACT_THREAD),
         turn_outcomes: accepted.hello.understands(feature::TURN_OUTCOMES),
@@ -506,6 +507,7 @@ impl Conn {
         } else {
             self.cancel.cancel();
         }
+        self.shared.kernel.deps.plugins.close_approvals(self.id);
         drop(self);
         let _ = close.send(Some(mode));
     }
@@ -683,6 +685,7 @@ impl Conn {
             conn: self.id,
             client: self.client.clone(),
             queued_turn_replies: self.understands.queued_turn_replies,
+            replayed_turn_replies: self.understands.replayed_turn_replies,
             held_turn_replies: self.understands.held_turn_replies,
             compact_thread_reply: self.understands.compact_thread_reply,
             meta,
@@ -693,12 +696,13 @@ impl Conn {
             list_peer: self.list_peer,
             tool_credential_generation: self.tool_credential_generation,
             local_repair: self.local_repair.clone(),
+            create_id: None,
         };
         let task = run_request(
             Arc::clone(&self.shared.kernel),
             self.shared
                 .kernel
-                .mcp_list_guard(&ctx, &body, &self.shared.stop),
+                .local_read_guard(&ctx, &body, &self.shared.stop),
             ctx,
             self.lifecycle_caller.clone(),
             id,
@@ -1034,7 +1038,7 @@ impl CreateSubscription {
 /// - A panic in a service becomes an `Internal` error response instead of a
 ///   client waiting forever.
 /// - `meta.deadline_ms`: when it elapses the client gets `Timeout` right
-///   away, but the work is **not** cancelled mid-flight (service futures are
+///   away. Except for approval lists, work continues (service futures are
 ///   not required to be cancellation-safe, and a half-applied mutation is
 ///   worse than a late one); its result is discarded. So `Timeout` means
 ///   "may have been applied": mutations that must not repeat carry an
@@ -1048,7 +1052,7 @@ impl CreateSubscription {
 )]
 async fn run_request(
     kernel: Arc<Kernel>,
-    mut list: Option<crate::kernel::McpListGuard>,
+    mut list: Option<crate::kernel::LocalReadGuard>,
     ctx: RequestCtx,
     lifecycle_caller: crate::ctx::Caller,
     id: u64,
@@ -1065,6 +1069,7 @@ async fn run_request(
         .filter(|_| list.is_none())
         .map(Duration::from_millis);
     let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
+    let listing = matches!(body, RequestBody::ListExtensionApprovals { .. });
     let subscribed_create = match subscribed_create {
         Some(watch) => {
             let Some(started) = watch.start(id).await else {
@@ -1093,7 +1098,7 @@ async fn run_request(
                     outcome = &mut work => outcome,
                     () = tokio::time::sleep(limit) => {
                         drop(subscribed_create);
-                        if observing {
+                        if observing || listing {
                             ctx.cancel.cancel();
                         }
                         let error = ProtoError::new(
@@ -1101,6 +1106,9 @@ async fn run_request(
                             format!("deadline of {} ms exceeded", limit.as_millis()),
                         );
                         let _ = out.send(Outbound::response(Response::err(id, error))).await;
+                        if listing {
+                            return;
+                        }
                         // Let the work finish (see above); nobody is waiting.
                         let _ = work.await;
                         return;
@@ -1143,12 +1151,16 @@ async fn run_request(
         (_, other) => (other, None),
     };
     let reply = Response { id, result };
-    let message = if matches!(
-        &reply.result,
-        Ok(ResponseBody::ToolResult { .. }
-            | ResponseBody::SessionMcpServers(_)
-            | ResponseBody::SessionMcpToolResult(_))
-    ) {
+    let message = if list
+        .as_ref()
+        .is_some_and(crate::kernel::LocalReadGuard::github_admitted)
+        || matches!(
+            &reply.result,
+            Ok(ResponseBody::ToolResult { .. }
+                | ResponseBody::GithubRead(_)
+                | ResponseBody::SessionMcpServers(_)
+                | ResponseBody::SessionMcpToolResult(_))
+        ) {
         Outbound::RunTool(Box::new(RunToolReply {
             list,
             reply,
@@ -1268,6 +1280,7 @@ async fn queued_reply(
     let understands = Understands {
         shapes: ApprovalShapes::default(),
         queued_turn_replies: false,
+        replayed_turn_replies: false,
         held_turn_replies: false,
         compact_thread_reply: false,
         turn_outcomes: false,
@@ -1321,7 +1334,7 @@ async fn queued_reply(
             WAIT,
             run_request(
                 Arc::clone(&kernel),
-                kernel.mcp_list_guard(&ctx, &body, &kernel.deps.shutdown),
+                kernel.local_read_guard(&ctx, &body, &kernel.deps.shutdown),
                 ctx,
                 caller.clone(),
                 42,
@@ -1431,6 +1444,41 @@ async fn queued_reply(
     Ok(reply)
 }
 
+#[cfg(all(unix, feature = "test-support"))]
+pub async fn github_session_read_fixture(
+    kernel: &Kernel,
+    id: fleet_core::SessionId,
+) -> ServiceResult<ResponseBody> {
+    use crate::ctx::{Caller, Evidence, SessionCaller};
+
+    let [identity] = kernel.sessions.harness_identities(id).identities[..] else {
+        panic!("expected one harness process");
+    };
+    let Some((parent, _)) = fleet_proc::identity::parent_and_start_time(identity.pid) else {
+        panic!("expected the harness process parent");
+    };
+    let ctx = RequestCtx {
+        caller: Caller::Session(SessionCaller {
+            session: Some(id),
+            harness: Some(identity),
+            evidence: Evidence::Both,
+        }),
+        list_peer: Some(crate::server::ListPeer(identity, parent)),
+        tool_credential_generation: kernel.sessions.run_tool_generation(id),
+        ..RequestCtx::internal()
+    };
+    kernel
+        .handle(
+            &ctx,
+            RequestBody::GithubPrView {
+                repo: "acme/widgets".into(),
+                number: 1,
+                fields: vec!["title".into()],
+            },
+        )
+        .await
+}
+
 #[cfg(test)]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod run_mcp {
@@ -1451,7 +1499,11 @@ mod run_mcp {
     use fleet_protocol::{CreateSession, ErrorCode};
     use serde_json::json;
 
-    struct LocalDriver(HarnessKind, FakeDriver);
+    struct LocalDriver {
+        kind: HarnessKind,
+        driver: FakeDriver,
+        next_pid: parking_lot::Mutex<Option<u32>>,
+    }
 
     const CALL_SERVER: &str = r"
 import json, os, sys, time
@@ -1485,11 +1537,11 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     #[async_trait::async_trait]
     impl HarnessDriver for LocalDriver {
         fn kind(&self) -> HarnessKind {
-            self.0
+            self.kind
         }
 
         fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
-            self.1.capabilities(agent)
+            self.driver.capabilities(agent)
         }
 
         async fn open(
@@ -1497,13 +1549,15 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             spec: SessionSpec,
             sink: EventSink,
         ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
-            spec.on_process.as_ref().unwrap()(std::process::id());
-            self.1.open(spec, sink).await
+            let pid = self.next_pid.lock().take().unwrap_or_else(std::process::id);
+            spec.on_process.as_ref().unwrap()(pid);
+            self.driver.open(spec, sink).await
         }
     }
 
     struct Fixture {
         kernel: Arc<Kernel>,
+        driver: Arc<LocalDriver>,
         ctx: RequestCtx,
         id: SessionId,
         root: ProcessIdentity,
@@ -1512,11 +1566,18 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
 
     impl Fixture {
         async fn open(kind: HarnessKind, mode: PermissionMode, grant: bool) -> Self {
-            Self::open_with(kind, mode, grant, false).await
+            Self::open_with(kind, mode, grant, false, None).await
         }
 
         async fn for_calls() -> Self {
-            Self::open_with(HarnessKind::Claude, PermissionMode::FullAccess, true, true).await
+            Self::open_with(
+                HarnessKind::Claude,
+                PermissionMode::FullAccess,
+                true,
+                true,
+                None,
+            )
+            .await
         }
 
         async fn open_with(
@@ -1524,6 +1585,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             mode: PermissionMode,
             grant: bool,
             callable: bool,
+            github: Option<fleet_github::Config>,
         ) -> Self {
             use std::io::Write as _;
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -1535,6 +1597,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
                 "unset", "docs", "hidden", "relative", "import", "http", "old", "other",
             ];
             if grant {
+                crate::secrets::log_capture::logs();
                 for name in names.into_iter().filter(|name| *name != "hidden") {
                     config.agent_grants.mcp_cli_read.push(McpCliReadGrant {
                         server: name.parse().unwrap(),
@@ -1543,16 +1606,29 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
                     });
                 }
             }
-            let kernel = crate::test_support::open(
-                Paths::new(dir.path().join("home")),
-                config,
-                DriverRegistry::new().with(Arc::new(LocalDriver(
-                    kind,
-                    FakeDriver::new(FakeConfig::default()),
-                ))),
-                fleet_proc::Supervisor::new(),
-            )
-            .await
+            let paths = Paths::new(dir.path().join("home"));
+            let driver = Arc::new(LocalDriver {
+                kind,
+                driver: FakeDriver::new(FakeConfig::default()),
+                next_pid: parking_lot::Mutex::new(None),
+            });
+            let drivers = DriverRegistry::new().with(driver.clone());
+            let supervisor = fleet_proc::Supervisor::new();
+            let kernel = if let Some(github) = github {
+                Kernel::open_with_github(
+                    paths,
+                    config,
+                    drivers,
+                    supervisor,
+                    github,
+                    Arc::new(fleet_github::StaticToken(Some(fleet_github::Token::new(
+                        "fixture",
+                    )))),
+                )
+                .await
+            } else {
+                crate::test_support::open(paths, config, drivers, supervisor).await
+            }
             .unwrap();
             let missing = dir.path().join("absent");
             for name in names {
@@ -1671,6 +1747,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             };
             Self {
                 kernel,
+                driver,
                 ctx,
                 id,
                 root,
@@ -1707,6 +1784,27 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
                 .await
                 .map(drop)
         }
+    }
+
+    #[tokio::test]
+    async fn approval_deadline_cancels_the_read() {
+        let rig = Fixture::for_calls().await;
+        let kernel = &rig.kernel;
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Person;
+        ctx.meta.deadline_ms = Some(0);
+        let guard = kernel.deps.plugins.selection_lock().lock_owned().await;
+        let list = RequestBody::ListExtensionApprovals { after: None };
+        let change = None::<std::future::Ready<ServiceResult<()>>>;
+        let reply = queued_reply(Arc::clone(kernel), ctx.clone(), list, false, false, change);
+        tokio::select! {
+            _ = Box::pin(reply) => {},
+            () = ctx.cancel.cancelled() => {},
+            () = tokio::time::sleep(Duration::from_secs(2)) => {},
+        }
+        drop(guard);
+        assert!(ctx.cancel.is_cancelled());
+        kernel.shutdown().await;
     }
 
     #[tokio::test]
@@ -1894,7 +1992,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
 
     #[tokio::test]
     async fn call_rechecks_before_delivery() {
-        for change in ["caller", "other"] {
+        for change in ["caller", "other", "disable", "seen"] {
             check_call_change("call", change).await;
         }
     }
@@ -2083,6 +2181,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     }
 
     async fn check_call_change(phase: &str, change: &str) {
+        use fleet_core::plugins::PluginSource;
         let rig = Fixture::for_calls().await;
         let dir = rig.dir.path();
         std::os::unix::fs::symlink("/usr/bin/python3", dir.join("python3")).unwrap();
@@ -2092,8 +2191,38 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         let kernel = &rig.kernel;
         let supervisor = &kernel.deps.supervisor;
         let credentials = &kernel.deps.credentials;
+        if matches!(change, "seen" | "disable") {
+            let path = dir.join("notes");
+            let manifest = path.join(".claude-plugin");
+            std::fs::create_dir_all(&manifest).unwrap();
+            std::fs::write(manifest.join("plugin.json"), r#"{"name":"notes"}"#).unwrap();
+            std::fs::write(path.join("fleet-extension.toml"), "api='0.1'\ngrants=[]").unwrap();
+            std::fs::write(path.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+            let source = PluginSource::Path { path, root: None };
+            let digest = kernel.deps.plugins.add(source).await.unwrap().0.root;
+            let patch = serde_json::from_value(json!({"enable":["notes"], "extensions":[{
+                "op":"enable", "id":"notes", "digest":digest, "mode":"declared", "grants":[]
+            }]}))
+            .unwrap();
+            let enable = SelectionChange::Patch(patch);
+            let sessions = &kernel.sessions;
+            sessions.change_plugins(rig.id, enable).await.unwrap();
+        }
         let apply = || async {
             match change {
+                "seen" | "disable" => {
+                    let mut person = RequestCtx::internal();
+                    person.caller = Caller::Person;
+                    let list = RequestBody::ListExtensionApprovals { after: None };
+                    let reply = kernel.handle(&person, list).await?;
+                    let ResponseBody::ExtensionApprovals(mut page) = reply else {
+                        panic!()
+                    };
+                    let key = page.rows.remove(0).key;
+                    let action = serde_json::from_value(json!(change)).unwrap();
+                    let edit = RequestBody::EditExtensionApproval { key, action };
+                    kernel.handle(&person, edit).await?;
+                }
                 "selection" => rig.select(&[]).await?,
                 "caller" => credentials.lower_floor(rig.root, PermissionMode::Ask),
                 "other" => {
@@ -2138,7 +2267,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             dir.join("called").exists(),
             phase != "initialize" || change == "other"
         );
-        if change == "other" {
+        if matches!(change, "other" | "seen") {
             assert!(matches!(result, Ok(ResponseBody::SessionMcpToolResult(_))));
         } else {
             assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
@@ -2158,7 +2287,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             let before = supervisor.live_count();
             let body = call("docs", "search", true);
             let server_stop = CancellationToken::new();
-            let mut guard = kernel.mcp_list_guard(ctx, &body, &server_stop);
+            let mut guard = kernel.local_read_guard(ctx, &body, &server_stop);
             let work = kernel.handle_with_create_id(ctx, body.clone(), None, None, guard.as_mut());
             let trigger = async {
                 while !ready.exists() {
@@ -2373,6 +2502,272 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             assert_eq!(error.message, "managed MCP catalog unavailable");
         }
         drop(db);
+        rig.kernel.shutdown().await;
+    }
+
+    fn github_view(number: i32) -> RequestBody {
+        RequestBody::GithubPrView {
+            repo: "acme/widgets".into(),
+            number,
+            fields: vec!["title".into()],
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn github_read_pending_first_write() {
+        for number in [99, 100] {
+            check_pending_github_reply(number).await;
+        }
+    }
+
+    async fn check_pending_github_reply(number: i32) {
+        use crate::github::tests::inflight::SlowGithub;
+
+        let stub = SlowGithub::start().await.unwrap();
+        let rig = Fixture::open_with(
+            HarnessKind::Claude,
+            PermissionMode::FullAccess,
+            false,
+            false,
+            Some(stub.config()),
+        )
+        .await;
+        let kernel = &rig.kernel;
+        stub.allow_view();
+        let reply = Box::pin(queued_reply(
+            Arc::clone(kernel),
+            rig.ctx.clone(),
+            github_view(number),
+            false,
+            false,
+            Some(lower_parent(&rig)),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(reply.result.unwrap_err().code, ErrorCode::Unauthorized);
+        kernel.shutdown().await;
+    }
+
+    async fn lower_parent(rig: &Fixture) -> ServiceResult<()> {
+        use fleet_core::Change;
+
+        let row = rig
+            .kernel
+            .sessions
+            .update_settings(
+                rig.id,
+                Change::Keep,
+                Change::Keep,
+                Some(PermissionMode::Ask),
+                None,
+            )
+            .await?;
+        assert_eq!(row.permission_mode, PermissionMode::Ask);
+        Ok(())
+    }
+
+    async fn github_delegate(
+        rig: &Fixture,
+        mode: PermissionMode,
+    ) -> (RequestCtx, tokio::process::Child) {
+        let process = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = process.id().unwrap();
+        let root = ProcessIdentity {
+            pid,
+            start_time: fleet_proc::process_start_time(pid).unwrap(),
+        };
+        *rig.driver.next_pid.lock() = Some(pid);
+        let sessions = &rig.kernel.sessions;
+        let request = serde_json::from_value(json!({
+            "harness":{"kind":"claude"}, "cwd":rig.dir.path(), "permission_mode":mode, "no_endpoint":true
+        })).unwrap();
+        let child = sessions
+            .create_child(&RequestCtx::internal(), rig.id, request)
+            .await
+            .unwrap();
+        assert_eq!(child.parent, Some(rig.id));
+        assert_eq!(child.permission_mode, mode);
+        assert_eq!(sessions.harness_identities(child.id).identities, [root]);
+        let ctx = RequestCtx {
+            caller: Caller::Session(SessionCaller {
+                session: Some(child.id),
+                harness: Some(root),
+                evidence: Evidence::Both,
+            }),
+            tool_credential_generation: sessions.run_tool_generation(child.id),
+            list_peer: Some(crate::server::ListPeer(root, std::process::id())),
+            ..rig.ctx.clone()
+        };
+        assert!(ctx.tool_credential_generation.is_some());
+        let authority = rig.kernel.reach.authority(&ctx.caller).await;
+        assert_eq!(authority.tree, [child.id]);
+        assert_eq!(authority.floor, Some(mode));
+        (ctx, process)
+    }
+
+    #[tokio::test]
+    async fn send_from_old_connection_after_pooled_reopen_and_exit() {
+        use fleet_protocol::request::{SendOptions, SendTurnIfBusy, StopScope, TurnInput};
+        use fleet_protocol::response::TurnReplay;
+
+        Box::pin(tokio::time::timeout(Duration::from_secs(30), async {
+            let mode = PermissionMode::FullAccess;
+            let rig = Fixture::open(HarnessKind::Claude, mode, false).await;
+            let (old, mut process) = github_delegate(&rig, mode).await;
+            let (other, mut peer) = github_delegate(&rig, mode).await;
+            let sessions = &rig.kernel.sessions;
+            let sender = *old.caller.session().unwrap();
+            let root = sessions.harness_identities(sender).identities[0];
+            let pool = rig.kernel.deps.credentials.bind_process(root.pid, root.start_time, rig.id, mode);
+            let send = async |caller: &RequestCtx, key: Option<&str>, text: &str| {
+                let ctx = RequestCtx { meta: key.map(RequestMeta::idempotent).unwrap_or_default(),
+                    replayed_turn_replies: true, ..caller.clone() };
+                let request = RequestBody::SendTurn { session: rig.id, input: TurnInput::text(text),
+                    options: SendOptions::default(), if_busy: SendTurnIfBusy::default(), source_label: None };
+                let result = Box::pin(rig.kernel.handle(&ctx, request)).await;
+                while sessions.activity(rig.id) != crate::sessions::Activity::Free {
+                    tokio::task::yield_now().await;
+                }
+                result
+            };
+            let own = Some("own");
+            let ResponseBody::TurnStarted { turn } = send(&old, own, "same").await.unwrap() else { panic!() };
+            for (gone, foreign) in [(false, Some("peer")), (true, Some("peer2"))] {
+                let witness = send(&other, foreign, "peer text").await.unwrap();
+                assert!(matches!(witness, ResponseBody::TurnStarted { .. }));
+                sessions.park(sender).await.unwrap();
+                if gone { process.wait().await.unwrap(); } else { *rig.driver.next_pid.lock() = Some(root.pid); }
+                sessions.resume(&RequestCtx::internal(), sender, StopScope::Session).await.unwrap();
+                assert_ne!(sessions.run_tool_generation(sender).unwrap(), old.tool_credential_generation.unwrap());
+                assert_eq!(sessions.harness_identities(sender).identities, [if gone { rig.root } else { root }]);
+                let plain = send(&old, None, "same").await;
+                let retry = send(&old, own, "same").await;
+                let changed = send(&old, own, "different").await;
+                let separate = send(&old, foreign, "my text").await;
+                if gone {
+                    let denied = plain.unwrap_err();
+                    assert_eq!(denied.code, ErrorCode::Unauthorized);
+                    for result in [retry, changed, separate] { assert_eq!(result.unwrap_err(), denied); }
+                } else {
+                    assert!(matches!(plain.unwrap(), ResponseBody::TurnStarted { turn: fresh } if fresh != turn));
+                    assert!(matches!(retry.unwrap(), ResponseBody::TurnReplayed { turn: first, state: TurnReplay::Ended { .. } } if first == turn));
+                    assert!(changed.unwrap_err().message.contains("operation_mismatch"));
+                    let answer = separate.unwrap();
+                    assert!(matches!(answer, ResponseBody::TurnStarted { .. }));
+                    assert_ne!(answer, witness);
+                }
+            }
+            drop(pool);
+            peer.wait().await.unwrap();
+            rig.kernel.shutdown().await;
+        })).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn github_read_lower_mode_delegate() {
+        use crate::github::tests::inflight::SlowGithub;
+        use fleet_protocol::response::GithubRead;
+
+        let stub = SlowGithub::start().await.unwrap();
+        let rig = Fixture::open_with(
+            HarnessKind::Claude,
+            PermissionMode::FullAccess,
+            false,
+            false,
+            Some(stub.config()),
+        )
+        .await;
+        let (ask, mut ask_process) = github_delegate(&rig, PermissionMode::Ask).await;
+        let (full, mut full_process) = github_delegate(&rig, PermissionMode::FullAccess).await;
+        stub.allow_view();
+        let denied = rig.kernel.handle(&ask, github_view(99)).await;
+        stub.allow_view();
+        let reply = Box::pin(queued_reply(
+            Arc::clone(&rig.kernel),
+            full,
+            github_view(99),
+            false,
+            false,
+            Some(lower_parent(&rig)),
+        ))
+        .await
+        .unwrap();
+        rig.kernel.shutdown().await;
+        ask_process.wait().await.unwrap();
+        full_process.wait().await.unwrap();
+        assert!(matches!(reply.result.unwrap(), ResponseBody::GithubRead(
+            GithubRead::View { fields, .. }) if fields["title"] == "Live view"));
+        assert_eq!(denied.unwrap_err().code, ErrorCode::Unauthorized);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn github_read_caller_and_slack() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, false).await;
+        let read = async |ctx: &RequestCtx| {
+            rig.kernel
+                .handle(ctx, github_view(99))
+                .await
+                .unwrap_err()
+                .code
+        };
+        let mut ctx = rig.ctx.clone();
+        assert_eq!(read(&ctx).await, ErrorCode::Unavailable);
+        ctx.caller = Caller::Person;
+        assert_eq!(read(&ctx).await, ErrorCode::Unavailable);
+        for caller in [
+            Caller::Internal,
+            Caller::Remote(RemoteCaller { controller: None }),
+            Caller::Unverified {
+                conflicting_session_evidence: false,
+            },
+            Caller::Unverified {
+                conflicting_session_evidence: true,
+            },
+            Caller::Session(SessionCaller {
+                session: Some(rig.id),
+                harness: Some(rig.root),
+                evidence: Evidence::Tree,
+            }),
+            Caller::Session(SessionCaller {
+                session: Some(rig.id),
+                harness: None,
+                evidence: Evidence::Credential,
+            }),
+        ] {
+            ctx.caller = caller;
+            assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
+        }
+        ctx = rig.ctx.clone();
+        ctx.tool_credential_generation = None;
+        assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
+        ctx.tool_credential_generation = rig
+            .ctx
+            .tool_credential_generation
+            .map(|generation| generation + 1);
+        assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
+        ctx = rig.ctx.clone();
+        ctx.list_peer = None;
+        assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
+        let remote = rig.kernel.remote_control();
+        remote.mark_external_root(rig.id).await.unwrap();
+        assert_eq!(read(&rig.ctx).await, ErrorCode::Unauthorized);
+        let key = format!("remote.external-root/{}", rig.id);
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::DeleteKv(key))
+            .await
+            .unwrap();
+        remote.mark_external_root(SessionId::new()).await.unwrap();
+        assert_eq!(read(&rig.ctx).await, ErrorCode::Unavailable);
+        rig.kernel
+            .deps
+            .credentials
+            .lower_floor(rig.root, PermissionMode::Ask);
+        assert_eq!(read(&rig.ctx).await, ErrorCode::Unauthorized);
         rig.kernel.shutdown().await;
     }
 
@@ -3184,7 +3579,7 @@ mod windows_conn_tests {
         let fake = super::Arc::new(FakeDriver::new(FakeConfig::default()));
         let sup = Supervisor::with_outer_job(
             SupervisorConfig::default(),
-            fleet_proc::create_agents_job().unwrap(),
+            fleet_proc::create_anonymous_job().unwrap(),
         );
         let drv = DriverRegistry::new().with(fake);
         let kernel = Kernel::open(Paths::new(home.path()), cfg, drv, sup)
