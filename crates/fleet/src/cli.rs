@@ -59,6 +59,8 @@ pub(crate) enum Command {
     Status,
     /// Run a daemon-owned command in a full-access session or read its result.
     ///
+    /// Under Fleet's worktree root or in an attached checkout, use a session
+    /// bound to that worktree. Other directories need no checkout.
     /// Model calls that require Fleet credentials are unavailable in the job.
     /// The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
     /// `-- FOO=1 make test`. A shell profile, hook or earlier export in the

@@ -456,14 +456,9 @@ impl SessionManager {
                         "background jobs require full_access",
                     ));
                 }
-                let (cwd, checkout, project, harness) = live.with_shown_row(|row| {
-                    (
-                        row.cwd.clone(),
-                        row.worktree_id.or(row.checkout),
-                        row.project_id,
-                        row.harness.kind,
-                    )
-                });
+                let checkout = live.worktree;
+                let (cwd, project, harness) =
+                    live.with_shown_row(|row| (row.cwd.clone(), row.project_id, row.harness.kind));
                 let hold = Arc::new(self.env.hold(checkout)?);
                 let mut prepared = if let Some(mut launch) = launch {
                     let outside = || {
@@ -493,9 +488,16 @@ impl SessionManager {
                     launch.removals = Some(self.env.deps.endpoints.gateway_env_names_for(harness));
                     *launch
                 } else {
+                    let cwd = tokio::fs::canonicalize(cwd).await.map_err(|_| failed())?;
                     let dir = tokio::fs::metadata(&cwd).await.map_err(|_| failed())?;
                     if !dir.is_dir() {
                         return Err(failed());
+                    }
+                    if !self.env.worktrees.job_directory_matches(&cwd, checkout) {
+                        return Err(ServiceError::invalid(
+                            "Fleet cannot match the job directory to the session's worktree. \
+                             Start a session in the target worktree.",
+                        ));
                     }
                     Launch::legacy(cwd)
                 };
