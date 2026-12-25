@@ -1646,6 +1646,8 @@ pub(crate) enum WorktreeCommand {
         after: Option<String>,
     },
     /// Remove a worktree.
+    ///
+    /// Files that Git ignores are deleted with it, also without --force.
     #[command(visible_alias = "remove")]
     Rm {
         /// Worktree id, slug, or `<project>/<slug>`.

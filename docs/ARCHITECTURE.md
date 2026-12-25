@@ -5376,6 +5376,8 @@ updates instead:
   Non-forced removal checks the registration's `locked` file again immediately
   before moving the checkout. A lock or an unreadable result stops the move.
   Removal checks even ignored submodule changes and requires force for local submodule data.
+  Files that Git ignores do not refuse a removal: they go with the checkout, as with
+  `git worktree remove`. The help, the skill and the dialog of the app say so.
   It repeats the submodule check directly before the final status.
   Removal, recycle and reuse refuse a folder that Git cannot read, a changed
   file under `assume-unchanged` or `skip-worktree`, and an open Git operation
