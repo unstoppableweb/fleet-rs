@@ -328,8 +328,8 @@ pub(crate) struct RunCleanup {
     /// Set when exit of a git process that may have started is unconfirmed
     /// after the bounded reap wait.
     pub(crate) reap_pending: bool,
-    /// Set on Windows once the first `ResumeThread` call is made for the child.
-    #[cfg(windows)]
+    /// Set once git is spawned (on Windows, once the first `ResumeThread`
+    /// call is made for the child).
     pub(crate) may_have_started: bool,
 }
 
@@ -342,8 +342,8 @@ impl RepoGuard {
     /// rollback under the same repository lock. When exit is unconfirmed
     /// after termination, a background task waits without the lock and
     /// retains the reap slot. The caller must skip rollback when
-    /// `cleanup.reap_pending` is set. On Windows, `cleanup.may_have_started`
-    /// becomes true only after the first `ResumeThread` call is made; when a
+    /// `cleanup.reap_pending` is set. `cleanup.may_have_started` becomes true
+    /// once git is spawned, on Windows after the first `ResumeThread` call; when a
     /// suspended child stops before any `ResumeThread` call, `reap_pending`
     /// stays clear and `may_have_started` stays false so rollback deletes
     /// only the created branch while leaving the target path untouched.
@@ -598,10 +598,7 @@ impl GitRunner {
         cancelled: impl Future<Output = ()>,
         cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
-        #[cfg(windows)]
-        {
-            cleanup.may_have_started = false;
-        }
+        cleanup.may_have_started = false;
         let cfg = &self.inner.cfg;
         let c = &self.inner.counters;
         let timeout = call.timeout.unwrap_or(cfg.default_timeout);
@@ -649,7 +646,10 @@ impl GitRunner {
             )
             .await?;
         #[cfg(not(windows))]
-        c.spawned.fetch_add(1, Ordering::Relaxed);
+        {
+            cleanup.may_have_started = true;
+            c.spawned.fetch_add(1, Ordering::Relaxed);
+        }
         let now = c.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
         c.peak.fetch_max(now, Ordering::Relaxed);
         let _in_flight = InFlight(c);

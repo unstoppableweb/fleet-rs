@@ -391,7 +391,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                         TurnReplay::Ended { outcome } => {
                             format!("already ended: {}", outcome.describe())
                         }
-                        TurnReplay::EndUnknown => "end not known".into(),
+                        TurnReplay::EndUnknown => fleet_protocol::response::HANDOFF_NOTE.into(),
                     };
                     if ctx.json {
                         json(&serde_json::json!({"session": id, "turn": turn, "status": status}))?;
@@ -2376,7 +2376,11 @@ fn print_usage(usage: Option<&fleet_protocol::SessionUsage>) -> Result<()> {
             .usage
             .as_deref()
             .map_or_else(|| "unknown".to_owned(), counters);
-        line(&format!("  {} {text}", turn.turn))?;
+        let outcome = turn
+            .outcome
+            .as_ref()
+            .map_or("unknown", render::outcome_word);
+        line(&format!("  {} outcome={outcome} {text}", turn.turn))?;
     }
     if let Some(next) = &usage.turns.next {
         line(&format!(

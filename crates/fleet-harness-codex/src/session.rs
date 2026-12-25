@@ -110,8 +110,9 @@ const COMPACTION_TAIL_BYTES: usize = 1024 * 1024;
 /// after it failed.
 const ARCHIVE_RETRY_PAUSE: Duration = Duration::from_secs(5);
 
-/// Longest a teardown waits for the thread's open lock before it quarantines
-/// (see [`Lease::quarantine`]); after it, it retires. Small, so the three
+/// Longest a teardown waits for the thread's open lock and the log write (see
+/// [`Lease::quarantine`]). After it, a missing lock retires the server, and a
+/// late write goes on. Small, so the three
 /// teardown steps, this wait and the stop ladder stay below the 16 s grace.
 const QUARANTINE_LOCK_WAIT: Duration = Duration::from_millis(500);
 
@@ -2776,13 +2777,10 @@ impl Actor {
         let reason = err.to_string();
         let lock_wait =
             QUARANTINE_LOCK_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+        // It ends at `lock_wait`: a limit here would stop the server for time alone.
         let quarantine = self
-            .rpc_draining(
-                tokio::time::timeout_at(deadline, lease.quarantine(&thread, &reason, lock_wait)),
-                |_| None,
-            )
-            .await
-            .unwrap_or_else(|_| Err("the exit deadline expired".into()));
+            .rpc_draining(lease.quarantine(&thread, &reason, lock_wait), |_| None)
+            .await;
         let quarantine = match quarantine {
             Ok(quarantine) => quarantine,
             // When in doubt, retire: a quarantine that is not safe or not
@@ -2883,10 +2881,7 @@ async fn archive_thread(
     thread_id: String,
     timeout: Duration,
 ) -> Result<(), CodexError> {
-    let params = ThreadIdParams { thread_id };
-    conn.request::<_, Value>(client::THREAD_ARCHIVE, &params, timeout)
-        .await
-        .map(drop)
+    conn.archive_thread(thread_id, timeout).await.map(drop)
 }
 
 /// An unconfirmed unload handed from `Actor::teardown` to `finish_unload`.

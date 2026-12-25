@@ -335,6 +335,7 @@ impl HarnessDriver for ClaudeDriver {
                 .cwd(&spec.cwd)
                 .env(policy.with_harness_path())
                 .label(format!("claude:{}", spec.session));
+            process.stderr_probe = Some(recent_auth);
             if spec.system_prompt_append.is_some() {
                 process = process.stderr(fleet_proc::StdioMode::Null);
             }
@@ -1215,10 +1216,7 @@ fn materialize_windows_mcp_config(
     )
 }
 
-/// Enriches a handshake failure with what the process said on stderr.
-fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
-    let raw = child.stderr_tail();
-    let tail = tail_of(&raw, STDERR_TAIL_IN_ERROR, child.stderr_dropped_bytes() > 0);
+fn recent_auth(raw: &str) -> bool {
     let raw = raw.trim();
     let from = raw.len().saturating_sub(STDERR_TAIL_IN_ERROR);
     let recent = &raw[raw.ceil_char_boundary(from)..];
@@ -1234,9 +1232,15 @@ fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
         .iter()
         .any(|needle| s.contains(needle))
     };
+    looks_like_auth(recent)
+}
+
+fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
+    let (raw, auth) = child.stderr_tail_with_match();
+    let tail = tail_of(&raw, STDERR_TAIL_IN_ERROR, child.stderr_dropped_bytes() > 0);
     match error {
         HarnessError::Launch { program, message }
-            if looks_like_auth(&format!("{message} {recent}")) =>
+            if auth || recent_auth(message.strip_suffix(&tail).unwrap_or(&message)) =>
         {
             HarnessError::Auth(format!("{program}: {message}"))
         }

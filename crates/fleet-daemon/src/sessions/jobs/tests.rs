@@ -3,6 +3,16 @@ use crate::DaemonConfig;
 use fleet_proc::{OrphanRegistry, SupervisorConfig};
 use std::path::Path;
 
+impl Registry {
+    fn start(
+        &mut self,
+        argv: Vec<String>,
+        authorize: impl FnOnce(CancellationToken) -> ServiceResult<Launch> + Send + 'static,
+    ) -> ServiceResult<Key> {
+        self.start_observed(argv, authorize, oneshot::channel().0)
+    }
+}
+
 struct Rig {
     home: crate::test_tempdir::TempDir,
     pool: Pool,
@@ -115,6 +125,37 @@ async fn private_tails_survive_reap_without_trace_output() {
     assert!(text.contains("capture-ready"));
     assert!(!text.contains("private-end"), "job output in trace");
     assert_eq!(output.stderr.len(), 4096);
+}
+
+#[tokio::test]
+async fn output_hides_session_credentials_also_at_the_cut() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let id = SessionId::new();
+    let value = format!("{id}.{}", "ab".repeat(32));
+    // The cut keeps the last 35 characters of the first value.
+    let pad = " ".repeat(TAIL - 35 - 1 - value.len());
+    let text = format!("{value} {value}{pad}");
+    let script = "printf %s \"$1\"; printf %s \"$1\" >&2";
+    let argv = ["sh", "-c", script, "sh", &text];
+    let key = rig.start(&mut jobs, &argv).unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+    let Some(Lookup::Complete(output)) = jobs.lookup(&key) else {
+        panic!("missing output")
+    };
+    let shown = format!(" {id}.[redacted]{pad}");
+    assert!(output.stdout == shown && output.stderr == shown);
+    assert!(output.stdout_cut && output.stderr_cut);
+
+    let key = start_agent(&rig, &mut jobs, &argv);
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+    let reply = jobs.agent_snapshot(&key, false).unwrap();
+    assert_eq!(reply.status, JobStatus::Exited(0));
+    assert!(reply.stdout == shown && reply.stderr == shown);
+    assert!(reply.stdout_cut && reply.stderr_cut);
+    rig.drained();
 }
 
 #[tokio::test]
@@ -334,6 +375,35 @@ async fn agent_job_returns_status_until_exit_and_stops_only_the_selected_job() {
     rig.drained();
 }
 
+fn start_agent(rig: &Rig, jobs: &mut Registry, argv: &[&str]) -> Key {
+    let cwd = rig.home.path().to_owned();
+    let launch = Launch::agent(cwd, &DaemonConfig::default(), None, LIFETIME).unwrap();
+    jobs.start(args(argv), move |_| Ok(launch)).unwrap()
+}
+
+#[tokio::test]
+async fn completed_worker_still_reports_spawn_before_exit() {
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let key = start_agent(&rig, &mut jobs, &["/bin/sh", "-c", "exit 7"]);
+    timeout(Duration::from_secs(10), async {
+        while !jobs.active[0].worker.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(event(&mut jobs).await, Event::Started(id) if id == key));
+    assert!(
+        matches!(event(&mut jobs).await, Event::Finished(id, Status::Exit(ExitKind::Code(7)), true) if id == key)
+    );
+    assert_eq!(
+        jobs.agent_snapshot(&key, true).unwrap().status,
+        JobStatus::Exited(7)
+    );
+    rig.drained();
+}
+
 #[tokio::test]
 async fn timeout_reaps_before_releasing_capacity() {
     let rig = Rig::new();
@@ -376,13 +446,225 @@ async fn timeout_reaps_before_releasing_capacity() {
     assert!(
         matches!(event(&mut jobs).await, Event::Finished(id, Status::TimedOut, true) if id == long)
     );
+    assert_eq!(
+        jobs.agent_snapshot(&long, true).unwrap().status,
+        JobStatus::TimedOut
+    );
     rig.drained();
+}
+
+#[tokio::test]
+async fn exit_observation_outlives_the_worker() {
+    for lost in [true, false] {
+        let rig = Rig::new();
+        let mut jobs = rig.open();
+        jobs.store = Some(recorded_pool(&rig));
+        let (release, delay) = oneshot::channel();
+        *rig.pool.reap_pause.lock() = Some(delay);
+        make_fifo(&rig.home.path().join("gate")).await;
+        let key = start_agent(&rig, &mut jobs, &["/bin/cat", "gate"]);
+        assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+        if lost {
+            jobs.active[0].worker.abort();
+            assert!(matches!(event(&mut jobs).await, Event::Failed(..)));
+            let error = jobs.agent_snapshot(&key, false).unwrap_err();
+            let code = serde_json::to_value(error.code).unwrap();
+            assert_eq!(code, "started_cleanup_pending");
+        } else {
+            jobs.agent_snapshot(&key, true).unwrap();
+            assert!(matches!(
+                event(&mut jobs).await,
+                Event::Finished(_, Status::ReapUnconfirmed, true)
+            ));
+        }
+        assert_eq!(rig.pool.slots.available_permits(), 63);
+        assert_eq!(jobs.slots.available_permits(), 3);
+        assert!(rig.pool.blocking_job(rig.owner.0).is_some());
+        release.send(()).unwrap();
+        let all = jobs.slots.acquire_many(4);
+        drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
+        assert_eq!(rig.pool.slots.available_permits(), 64);
+        assert!(rig.pool.blocking_job(rig.owner.0).is_none());
+        if !lost {
+            let job = jobs.agent_snapshot(&key, false).unwrap();
+            assert_eq!(job.status, JobStatus::Stopped);
+        }
+    }
+}
+
+fn recorded_pool(rig: &Rig) -> fleet_store::Store {
+    let store = fleet_store::Store::open(
+        rig.home.path().join("jobs.db"),
+        fleet_store::StoreConfig::default(),
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::channel(1);
+    rig.pool.owners.lock().insert(
+        rig.owner.0,
+        Seat {
+            epoch: rig.owner.1,
+            worktree: None,
+            stop: rig.revoked.clone(),
+            tx,
+            jobs: HashMap::new(),
+        },
+    );
+    store
+}
+
+async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
+    let store = recorded_pool(rig);
+    let record = Record {
+        proof: OnceLock::new(),
+        cause: OnceLock::new(),
+        changed: Arc::default(),
+        key: Key {
+            owner: rig.owner,
+            id: "test".into(),
+        },
+        pool: rig.pool.clone(),
+        store: store.clone(),
+    };
+    record.write().await.unwrap();
+    let deadline = record.start(LIFETIME, true).unwrap();
+    let job = RunningJob {
+        revoked: rig.revoked.clone(),
+        owner_stop: CancellationToken::new(),
+        record: Some(Arc::new(record)),
+        delayed: false,
+        permit: Some(Reservation {
+            _wake: Wake(Arc::default()),
+            checkout: None,
+            open: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            global: rig.pool.slots.clone().try_acquire_owned().unwrap(),
+        }),
+    };
+    (job, store, deadline)
+}
+
+async fn recorded(store: &fleet_store::Store) -> bool {
+    store
+        .read(|conn| fleet_store::kv::has_prefix(conn, "agent-job:"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn completed_child_keeps_its_result_and_record() {
+    let rig = Rig::new();
+    let (job, store, _) = recorded_job(&rig).await;
+    let child = rig
+        .pool
+        .supervisor
+        .spawn(SpawnSpec::new("/bin/sh").args(["-c", "exit 7"]))
+        .unwrap();
+    child.wait().await.unwrap();
+    job.owner_stop.cancel();
+    let result = shutdown_for(&child, Ok(Status::Stopped), job.record.as_deref()).await;
+    assert!(matches!(result, Ok(Status::Exit(ExitKind::Code(7)))));
+    job.finish(child, &result).await;
+    assert!(recorded(&store).await);
+    assert!(rig.pool.blocking_job(rig.owner.0).is_none());
+    rig.drained();
+}
+
+#[tokio::test]
+async fn first_shutdown_cause_decides_the_record() {
+    for expected in [Ok(Status::Stopped), Err(stopped()), Ok(Status::TimedOut)] {
+        let rig = Rig::new();
+        let (job, store, _) = recorded_job(&rig).await;
+        let gate = rig.home.path().join("gate");
+        make_fifo(&gate).await;
+        let child = rig
+            .pool
+            .supervisor
+            .spawn(SpawnSpec::new("/bin/cat").arg(gate).stdin(StdioMode::Null))
+            .unwrap();
+        let owner_first = expected == Ok(Status::Stopped);
+        if expected.is_err() {
+            rig.revoked.cancel();
+        }
+        job.owner_stop.cancel();
+        let deadline = if expected == Ok(Status::TimedOut) {
+            Instant::now() - Duration::from_secs(1)
+        } else {
+            Instant::now() + LIFETIME
+        };
+        let result = job.wait(&child, &rig.pool, deadline).await;
+        assert!(child.try_status().is_some());
+        rig.revoked.cancel();
+        rig.pool.close();
+        job.finish(child, &result).await;
+        assert_eq!(result, expected);
+        assert_eq!(recorded(&store).await, !owner_first);
+        assert!(rig.pool.blocking_job(rig.owner.0).is_none());
+        rig.drained();
+    }
+}
+
+#[tokio::test]
+async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
+    let mut rig = Rig::new();
+    rig.pool.simulate_reap_timeout = true;
+    let (job, store, deadline) = recorded_job(&rig).await;
+    let gate = rig.home.path().join("gate");
+    make_fifo(&gate).await;
+    let mut child = rig
+        .pool
+        .supervisor
+        .spawn(SpawnSpec::new("/bin/cat").arg(&gate).stdin(StdioMode::Null))
+        .unwrap();
+    job.record.as_ref().unwrap().started(child.pid());
+    job.owner_stop.cancel();
+    let pipe = child.take_stdout().unwrap();
+    let output = collect(child, pipe, deadline, job, rig.pool.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(output.status, Status::ReapUnconfirmed);
+    tokio::time::pause();
+    let cutoff = deadline + Duration::from_mins(15);
+    let before_cutoff = cutoff.checked_sub(Duration::from_millis(1)).unwrap();
+    tokio::time::advance(before_cutoff - Instant::now()).await;
+    assert!(output.expires < Instant::now());
+    let owner = rig.owner.0;
+    assert_eq!(rig.pool.blocking_job(owner).as_deref(), Some("test"));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(rig.pool.blocking_job(owner).is_none());
+    assert_eq!(rig.pool.slots.available_permits(), 63);
+    assert_eq!(rig.pool.supervisor.live_count(), 1);
+    {
+        let mut replacement = rig.pool.owners.lock();
+        let seat = replacement.get_mut(&owner).unwrap();
+        seat.epoch += 1;
+        let key = Key {
+            owner: (owner, seat.epoch),
+            id: "test".into(),
+        };
+        seat.jobs.insert(
+            key,
+            Claim {
+                agent: true,
+                deadline: cutoff + LIFETIME,
+                pid: None,
+                failed: false,
+            },
+        );
+    }
+    tokio::time::resume();
+    tokio::fs::write(gate, []).await.unwrap();
+    let all = rig.pool.slots.acquire_many(64);
+    drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
+    rig.drained();
+    assert!(recorded(&store).await);
+    assert!(rig.pool.blocking_job(owner).is_some());
 }
 
 #[tokio::test]
 async fn unconfirmed_job_has_no_final_output() {
     let rig = Rig::new();
     let mut jobs = rig.open();
+    let (running, _store, _) = recorded_job(&rig).await;
+    let record = running.record.unwrap();
     let key = Key {
         owner: rig.owner,
         id: "unconfirmed".into(),
@@ -390,6 +672,7 @@ async fn unconfirmed_job_has_no_final_output() {
     jobs.results.push_back((
         key.clone(),
         Output {
+            pending: Some(record.clone()),
             expires: Instant::now() + RETENTION,
             agent: true,
             status: Status::ReapUnconfirmed,
@@ -405,6 +688,12 @@ async fn unconfirmed_job_has_no_final_output() {
         assert!(job.stdout.is_empty() && job.stderr.is_empty());
         assert!(!job.stdout_cut && !job.stderr_cut);
     }
+    record.proof.set(ExitKind::Code(7)).unwrap();
+    let job = jobs.agent_snapshot(&key, false).unwrap();
+    assert_eq!(job.status, JobStatus::Exited(7));
+    assert_eq!(job.stdout, "partial");
+    assert_eq!(job.stderr, "partial");
+    assert!(job.stdout_cut && job.stderr_cut);
 }
 
 #[tokio::test]
@@ -412,8 +701,10 @@ async fn unconfirmed_reap_outlives_close() {
     for cancel in [false, true] {
         let rig = Rig::new();
         let mut jobs = rig.open();
+        jobs.store = Some(recorded_pool(&rig));
         jobs.pool.simulate_reap_timeout = true;
-        rig.blocked(&mut jobs).await;
+        let key = rig.blocked(&mut jobs).await;
+        let claimed = || rig.pool.owners.lock()[&rig.owner.0].jobs.contains_key(&key);
         if !cancel {
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(1801)).await;
@@ -426,12 +717,14 @@ async fn unconfirmed_reap_outlives_close() {
         }
         jobs.cancel();
         assert!(matches!(event(&mut jobs).await, Event::Closed));
+        assert!(claimed());
         assert_eq!(rig.pool.slots.available_permits(), 63);
         let supervisor = &rig.pool.supervisor;
         assert_eq!(supervisor.live_count(), 1);
         supervisor.shutdown_all(ShutdownLadder::default()).await;
         let all = rig.pool.slots.acquire_many(64);
         drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
+        assert!(!claimed());
         rig.drained();
     }
 }
@@ -551,6 +844,7 @@ async fn queued_wake_rechecks_owner_epoch_and_revocation() {
     let (tx, _rx) = mpsc::channel(1);
     let stop = rig.revoked.clone();
     let seat = Seat {
+        jobs: HashMap::new(),
         epoch,
         worktree: None,
         stop,

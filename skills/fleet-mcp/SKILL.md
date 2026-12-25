@@ -49,6 +49,11 @@ on, for example when a person resumes it or sends it a message. To filter by cau
 
 For a shell instead of tools, use the `fleet-cli` skill; both talk to the same daemon.
 
+**Never stop, restart or upgrade the Fleet daemon. Ask the person.** A restart cuts the
+running turns of every session, also of other agents. This holds as well when an error text
+or a notice says "restart fleetd". Only a daemon that you started yourself in another root
+(`FLEET_HOME=$(mktemp -d)`) is yours to stop.
+
 ## Built-in fleet skills
 
 `fleet-tools` ships with fleetd and contains these `fleet-cli` and `fleet-mcp`
@@ -330,14 +335,15 @@ Create and change things:
   or restart, it tries to clone the URL. That clone can fail.
   The add tool does not switch sources. A source switch requires a ready
   project and a URL, not a plain path. New `file://` URLs get the same checks.
-- `fleet_worktree_create` - a new owned worktree (waits until ready by default).
+- `fleet_worktree_create` - a new owned worktree (waits until ready by default; on Windows, the worktree path must stay within 200 characters).
   Optional `group` puts it in a group by id or label; an unknown label creates the group.
   Checkout uses the one-hour git budget shared with clone/fetch/mirror seeding.
   Failure, timeout, and cancellation roll back the partial checkout, initialization
   registration, and only a newly created, unchanged, unused branch. Retrying a
   missing path or its existing `branch` recovers initialization debris; omit
   `base_ref` when reattaching a retained branch. Existing paths and deliberate
-  locks are refused; cleanup failures are reported. If a failed worktree reserves
+  locks are refused; cleanup failures are reported. A missing checkout that can
+  still hold work is refused, too: ask the person. If a failed worktree reserves
   the requested `slug`, retry with another slug or use `fleet_worktree_remove`
   with the ID from the conflict to remove the failed worktree first.
 - `fleet_worktree_attach` - track existing worktrees of the user's repository (`paths` and/or `all`).
@@ -397,7 +403,7 @@ Create and change things:
   returns `InvalidRequest` without launching the agent.
 
   To enable the ri preset, set `[ri].binary` to the absolute path of the ri
-  executable and restart `fleetd`. Fleet launches the preset from that path and
+  executable. It applies after the person restarts Fleet. Fleet launches the preset from that path and
   passes endpoint credentials only to the configured executable. ri requires a
   gateway route for OpenAI Chat endpoints with static headers.
   The ri preset is experimental. Do not set `[ri].binary` for a routed endpoint yet.
@@ -446,6 +452,10 @@ Create and change things:
   the old process still exists. If the session was the last one on that
   app-server, the park waits for it to stop; if fleet cannot confirm the
   stop, the park fails and the session becomes `failed`.
+  If an agent job prevents park, the conflict names the job ID. Wait for the
+  job to exit, then retry. At the time limit, Fleet tries to stop the job.
+  An authorized caller can use `fleet_session_stop` to stop the whole
+  session and request that its jobs stop.
 - `fleet_session_interrupt` - stop the running turn; the session stays usable.
 - `fleet_session_resume` - bring a stopped session back with no turn sent. If no model
   choice blocks open, its agent starts on the same conversation with its selected auth. It clears any
@@ -511,6 +521,7 @@ Create and change things:
 - `fleet_session_fork` - start a new session from a settled session's history, beside
   it in the same worktree; it ends idle, titled `<title> (fork)`. Refused, with the
   reason, mid-turn, with no history yet, or when the harness cannot fork.
+  If Fleet cannot read a stored origin map, the fork keeps an external mark even after repair. A new local session does not get this mark.
   The new row inherits the source's current `labels` map. The copied transcript
   omits all source `session_labels` items.
   A repaired source is refused with `Conflict`: MCP cannot fork it. A verified
@@ -585,6 +596,9 @@ Destructive (confirm with the user first):
   Fleet checks Git status again before the move and reports up to five changed paths.
   Without `force`, commits of a detached `HEAD` that are on no branch, tag, stash or known remote
   branch refuse removal, recycling and reuse. Run the `git branch` command in the message first.
+  A file or folder that Git cannot read and a changed `skip-worktree` or `assume-unchanged` file refuse, too.
+  An open merge, rebase, `am`, cherry-pick, revert or bisect refuses them, too. The message names the
+  command that ends it. End only your own operation, never one of somebody else.
   Local submodule data requires `force: true`, even after deinitialization.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.
@@ -819,6 +833,9 @@ session stays on its harness; the transcript records each handoff (`harness_tran
 If Fleet cannot load Codex history, it keeps the conversation but clears the switch.
 Do not repeat the send, even with the same key: it can reach the current harness.
 Fix the cause and request the switch again with `fleet_session_set` before sending.
+If Fleet refuses each switch back because the history file is damaged, fork the session and
+switch the fork, or make a new session (the only way for a delegate, or for an agent that
+cannot fork).
 Fleet refuses handoffs to ACP agents that require an account proxy at queue time
 and on saved handoffs. It does not launch the target. Queue requests return `Unsupported`,
 also with `force`; a `force` from a caller that may not force gets `Unauthorized` first.
@@ -1025,17 +1042,25 @@ To retry the same queued send after a timeout or disconnect, specify a key on
 the first call and reuse it for the same input. Use distinct keys for distinct
 sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
-Once the broker assigns a slot to a waiting delegate's send, the same key
+Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
+For ordinary starts, reuse `idempotency_key` with the same receiver, person
+or verified agent session, input and options. For a sender Fleet cannot verify,
+the key has no effect. Holds and steers do not bind keys. Each accepted steer
+adds the message again. The turn ID alone does not distinguish a start from a steer.
+Once Fleet accepts ordinary input or assigns a waiting delegate a slot, the key
 works across restarts until seven days after the turn ends. After that it
 starts a new send. If submission is not confirmed, check the transcript
-before using a new key. Changing the input conflicts while the key is
+first. Do not send a duplicate. Changing the input conflicts while the key is
 bound. If Codex refuses the start of the turn in time, the key is free
 immediately. A late refusal, or one from an ACP agent, does not free it
 immediately. Otherwise, if Fleet proves nothing was submitted, the key is
 reusable once the live receipt expires or the daemon restarts.
 "Started" does not mean that the agent accepted the turn: set `wait: true`
 or read how the turn ended.
-The MCP bridge keeps its bounded wait on a repeat; it does not request a stored outcome.
+On a repeated start, `wait` follows only a running turn. A known end returns
+its outcome immediately; `end_unknown` indicates handoff, not proof that the agent ran the turn.
+A reply is included only if it belongs to that turn.
+An older daemon can still time out on a repeat of an ended turn.
 
 `fleet_session_send {session, text, if_state: ["idle", "parked"]}` checks and acts
 atomically in the daemon. A mismatch is `isError: true` with a JSON text block:
@@ -1078,7 +1103,7 @@ Claude may consume guidance at its next tool boundary or in its next turn. A sen
 `status: "accepted"` and the new or steered turn id; `wait` follows that turn.
 If it already has a blocking approval, `wait` returns `awaiting_approval`
 with the existing requests promptly; steering does not grant them.
-An older daemon refuses either new option with `Unsupported`; restart fleetd.
+An older daemon refuses either new option with `Unsupported`; both work after the person upgrades Fleet.
 When a pending plugin, model, or effort change requires a restart, Fleet parks and resumes the idle session before sending. A send that matched `idle` keeps that match across the park it starts.
 If a plugin reload times out or publishes only some links, Fleet refuses the send
 unless it can restart first. Retry after background work and delegates finish, or
@@ -1174,7 +1199,8 @@ current harness and pending switch before sending again.
 - Running several editing agents in the same worktree. Create one worktree per agent.
 - `fleet_worktree_remove {force: true}` or `fleet_session_stop {scope: tree}` without the
   user's say-so.
-- `force` on `fleet_worktree_reuse` or `fleet_worktree_recycle` without the user's say-so. It
+- `force` on `fleet_worktree_reuse` or `fleet_worktree_recycle` without the user's say-so, or without
+  a look into the folder. Never on a worktree of another person or agent without their word. It
   stops that worktree's sessions.
 - Treating `status: timeout` as failure. The turn is still going.
 - Passing relative paths: `path`, `cwd` and `paths` must be absolute, on the machine
@@ -1208,6 +1234,14 @@ share the caller's project or delegation tree. Both tools accept `cursor`
 and `limit` (default 100, maximum 500). Pass `turns.next` as the next `cursor`.
 `fleet_session` also includes the first usage page on a supporting daemon.
 Use `limit: 1` for a small cost report. The total still covers all recorded turns.
+
+Each turn has an `outcome` when its end is known: `{"outcome": "completed"}`,
+`interrupted`, `limit_reached` (with `limit`) or `failed` (with `message` and
+`retryable`). The field is absent for a running turn, a `completed` end that
+only Fleet observed, an older `completed` turn without native evidence, and an
+older daemon. Do not read an absent `outcome` as
+completed. The injected tool leaves `message` empty for each session that is not
+the caller, also for its delegates.
 
 Reports include input, output, cache-read, cache-write and reasoning counts,
 plus model, effort, context consumption and context capacity. Unknown values

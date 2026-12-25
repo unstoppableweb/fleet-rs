@@ -263,7 +263,6 @@ impl Inner {
         }
 
         let project = self.ready_project(project_id).await?;
-        let explicit_slug = slug.is_some();
         self.ensure_watcher(&project).await;
         if let Some(b) = &branch {
             self.check_branch(b).await?;
@@ -284,13 +283,9 @@ impl Inner {
         } else {
             self.resolve_base(&project, base_ref).await?
         };
-        let reuses_name = explicit_slug || branch.is_some();
         let row = self
             .reserve(&project, &op, slug, branch, base, base_branch)
             .await?;
-        if reuses_name {
-            self.pruner.flush(project.id).await;
-        }
         let added = if reattach {
             worktree::add_existing_branch(
                 &self.deps.git,
@@ -442,6 +437,23 @@ impl Inner {
         base_branch: Option<CompactString>,
     ) -> ServiceResult<Worktree> {
         let parent = self.deps.paths.worktrees.join(project.slug.as_str());
+        #[cfg(windows)]
+        let root = tokio::fs::canonicalize(&self.deps.paths.worktrees).await;
+        #[cfg(windows)]
+        let check = tokio::fs::canonicalize(&parent).await.unwrap_or_else(|_| {
+            root.as_deref()
+                .unwrap_or(&self.deps.paths.worktrees)
+                .join(project.slug.as_str())
+        });
+        #[cfg(windows)]
+        let mut first = if let Some(s) = &slug {
+            fleet_git::git_path_arg(&check.join(s.as_str())).map_err(map_git)?;
+            None
+        } else {
+            Some(pick_auto_slug(&check)?)
+        };
+        #[cfg(not(windows))]
+        let mut first: Option<Slug> = None;
         tokio::fs::create_dir_all(&parent)
             .await
             .map_err(|e| ServiceError::internal(format!("create {}: {e}", parent.display())))?;
@@ -451,8 +463,10 @@ impl Inner {
             .map_err(|e| ServiceError::internal(format!("resolve {}: {e}", parent.display())))?;
         let explicit = slug.is_some();
         for _ in 0..MAX_SLUG_ATTEMPTS {
-            let slug = slug.clone().unwrap_or_else(Slug::generate);
+            let next = first.take().or_else(|| slug.clone());
+            let slug = next.map_or_else(|| pick_auto_slug(&parent), Ok)?;
             let path = parent.join(slug.as_str());
+            fleet_git::git_path_arg(&path).map_err(map_git)?;
             if tokio::fs::symlink_metadata(&path).await.is_ok() {
                 if explicit {
                     let message = format!("path already exists: {}", path.display());
@@ -674,6 +688,7 @@ impl Inner {
                 | GitError::BranchInUse(_)
                 | GitError::BadRef(_)
                 | GitError::InvalidInput(_)
+                | GitError::MissingCheckout { .. }
                 | GitError::PathExists(_)
         );
         if request_error {
@@ -766,12 +781,16 @@ impl Inner {
             WorktreeState::Creating { .. } => {
                 return Err(ServiceError::conflict("worktree is still being created"));
             }
-            WorktreeState::Removing { .. } => {
+            WorktreeState::Removing { .. } if !entry.removal_path_done => {
                 return Err(ServiceError::conflict(
                     "worktree removal already in progress",
                 ));
             }
-            WorktreeState::Ready | WorktreeState::Archived | WorktreeState::Failed { .. } => {}
+            // Only the row of an ended removal is left.
+            WorktreeState::Removing { .. }
+            | WorktreeState::Ready
+            | WorktreeState::Archived
+            | WorktreeState::Failed { .. } => {}
         }
         if !force && entry.leases > 0 {
             // Refused: leave `draining` as the caller had it.
@@ -820,7 +839,14 @@ impl Inner {
         // that is about to be trashed.
         let (_busy, _draining, row) = self.claim(id, force)?;
         let project = self.project(row.project_id).await?;
-        let teardown = if force {
+        let path_done = self
+            .state
+            .read()
+            .get(id)
+            .is_some_and(|e| e.removal_path_done);
+        let teardown = if path_done {
+            Teardown::RowOnly
+        } else if force {
             Teardown::Force
         } else {
             self.plan_removal(&project, &row).await?
@@ -925,7 +951,8 @@ impl Inner {
                             "it is not the checkout that fleet made for this worktree",
                         ));
                     }
-                    Err(GitError::RemovalRefused(why)) => why,
+                    // Only after a good status, so the checkout was there.
+                    Err(GitError::RemovalRefused(why)) => return Err(refuse(&why)),
                     Err(e) => format!("could not read git status: {e}"),
                 }
             }
@@ -942,7 +969,7 @@ impl Inner {
     /// Trash the checkout, reap it in the background, drop the row. The
     /// row is deleted rather than archived: the table stays proportional to
     /// live worktrees (the branch and its commits remain in the mirror).
-    /// Replayable after a crash at any point.
+    /// Recovery calls this only to drop the row.
     pub(super) async fn finish_removal(
         self: &Arc<Self>,
         project: &Project,
@@ -1125,7 +1152,9 @@ impl Inner {
         reason: String,
         leave_group: bool,
     ) {
-        self.settle_row(row, WorktreeState::Failed { reason }, leave_group)
+        let mut row = row.clone();
+        row.recyclable_since = None; // no retry of a failed reuse
+        self.settle_row(&row, WorktreeState::Failed { reason }, leave_group)
             .await;
     }
 
@@ -1207,7 +1236,7 @@ impl Inner {
         self: &Arc<Self>,
         project: &Project,
         id: WorktreeId,
-        admin: Option<CompactString>,
+        admin: Result<Option<CompactString>, String>,
     ) -> bool {
         let (_busy, row, removal_path_done) = match self.claim_for_recovery(id) {
             Claimed::Yes(busy, row, path_done) => (busy, *row, path_done),
@@ -1230,10 +1259,16 @@ impl Inner {
                 self.recover_reuse(project, row, admin).await;
             }
             WorktreeState::Creating { .. } => {
-                let checked_out = tokio::fs::symlink_metadata(row.path.join(".git"))
-                    .await
-                    .is_ok();
-                if let (Some(admin), true) = (admin, checked_out) {
+                let registered =
+                    matches!(admin, Ok(Some(_))).then(|| row.path.display().to_string());
+                let checkout = match tokio::fs::symlink_metadata(row.path.join(".git")).await {
+                    Ok(_) => admin,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => admin.map(|_| None),
+                    Err(e) => Err(format!("cannot check .git during create recovery: {e}")),
+                };
+                if let Err(reason) = checkout {
+                    self.mark_failed_with_group_leave(&row, reason, true).await;
+                } else if let Ok(Some(admin)) = checkout {
                     let mut ready = Worktree {
                         state: WorktreeState::Ready,
                         ..row
@@ -1264,9 +1299,17 @@ impl Inner {
                         .bus
                         .publish(EventBody::WorktreeUpserted(published));
                 } else {
-                    self.discard_partial(project, &row).await;
-                    self.mark_failed_with_group_leave(&row, "interrupted".to_owned(), true)
-                        .await;
+                    // Git links its folder to the mirror before it fills it.
+                    // Without that link nothing proves who made this folder.
+                    let reason = match tokio::fs::symlink_metadata(&row.path).await {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => registered
+                            .map_or_else(
+                                || "interrupted".to_owned(),
+                                |kept| format!("create interrupted; registration kept for {kept}"),
+                            ),
+                        _ => format!("create interrupted; files kept at {}", row.path.display()),
+                    };
+                    self.mark_failed_with_group_leave(&row, reason, true).await;
                     tracing::warn!(worktree = %row.id, "recovered interrupted create: marked failed");
                 }
             }
@@ -1277,7 +1320,18 @@ impl Inner {
                     self.plan_removal(project, &row).await
                 };
                 match plan {
-                    Err(e) => self.mark_failed(&row, e.message).await,
+                    Err(e) => {
+                        let (path, why) = (row.path.display(), e.message);
+                        let reason = format!("removal interrupted; checkout kept at {path}: {why}");
+                        self.mark_failed(&row, reason).await;
+                    }
+                    // The previous run may have moved the checkout already,
+                    // and this one came back later: ask for a new order.
+                    Ok(Teardown::Checkout(_)) => {
+                        let path = row.path.display();
+                        let reason = format!("removal interrupted; checkout kept at {path}");
+                        self.mark_failed(&row, reason).await;
+                    }
                     Ok(teardown) => {
                         if let Err(e) = self.finish_removal(project, &row, teardown, None).await {
                             tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
@@ -1332,12 +1386,9 @@ impl Inner {
             let admin = if matches!(row.state, WorktreeState::Creating { .. }) {
                 worktree::admin_for_path(&project.mirror_path, &row.path)
                     .await
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(worktree = %id, %error, "could not look up admin dir");
-                        None
-                    })
+                    .map_err(|e| format!("cannot look up worktree admin directory: {e}"))
             } else {
-                None
+                Ok(None)
             };
             if self.recover_row(&project, id, admin).await
                 || tokio::time::Instant::now() >= deadline
@@ -1376,27 +1427,127 @@ impl Inner {
             removal_path_done,
         )
     }
+}
 
-    /// Deletes what an interrupted create left behind, but only inside the
-    /// `<project>/<slug>` directory this row owns.
-    async fn discard_partial(&self, project: &Project, row: &Worktree) {
-        let owned = !row.origin.is_attached() && self.owns_dir(project, row).await;
-        if owned && tokio::fs::symlink_metadata(&row.path).await.is_ok() {
-            let path = row.path.clone();
-            match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(path)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(path = %row.path.display(), error = %e, "could not delete partial checkout");
-                }
-                Err(e) => tracing::warn!(error = %e, "partial checkout cleanup task failed"),
-            }
+#[cfg(windows)]
+fn pick_auto_slug(parent: &std::path::Path) -> ServiceResult<Slug> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let p = fleet_git::git_path_arg(parent).map_err(map_git)?;
+    let cap =
+        fleet_git::MAX_WIN_GIT_PATH_UNITS.saturating_sub(p.as_os_str().encode_wide().count() + 1);
+    Slug::generate_max_len(cap)
+        .ok_or_else(|| ServiceError::invalid("worktree path exceeds Windows 200-character limit"))
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps, reason = "fallible on Windows")]
+fn pick_auto_slug(_: &std::path::Path) -> ServiceResult<Slug> {
+    Ok(Slug::generate())
+}
+
+#[cfg(all(test, windows))]
+mod win_path_tests {
+    use super::*;
+    use fleet_core::{
+        ProjectId,
+        model::{ProjectSource, ProjectState, WorktreeReuse},
+    };
+    use fleet_protocol::error::ErrorCode;
+    use fleet_store::Page;
+
+    #[tokio::test]
+    async fn refused_worktree_path_writes_no_database_row() {
+        use std::os::windows::ffi::OsStrExt as _;
+        let home = crate::test_tempdir::tempdir().unwrap();
+        let canon = std::fs::canonicalize(home.path()).unwrap();
+        let base_units = canon.as_os_str().encode_wide().count().saturating_sub(4);
+        let pad = 194usize.saturating_sub(base_units.saturating_add(118));
+        let mut paths = crate::Paths::new(home.path());
+        paths.worktrees = home
+            .path()
+            .join("w".repeat(55))
+            .join("w".repeat(55))
+            .join("w".repeat(pad));
+        assert!(base_units + 117 + pad + 9 > fleet_git::MAX_WIN_GIT_PATH_UNITS);
+        let k = crate::Kernel::open(
+            paths,
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+
+        let src = home.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("README.md"), b"hi\n").unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "t@example.com"],
+            &["config", "user.name", "Test"],
+            &["add", "."],
+            &["commit", "-m", "init"],
+        ] {
+            k.deps
+                .git
+                .run(GitCall::new(args.iter().copied()).cwd(&src))
+                .await
+                .unwrap();
         }
-        if owned {
-            let mirror = &project.mirror_path;
-            let _guard = self.deps.git.lock_repo(mirror).await;
-            if let Some(admin) = worktree::Registration::missing(mirror, &row.path, false).await {
-                self.pruner.request(project.id, mirror.clone(), admin);
-            }
-        }
+
+        let pid = ProjectId::new();
+        let mirror_path = k.deps.paths.repos.join(format!("{pid}.git"));
+        mirror::clone_mirror(&k.deps.git, &src.to_string_lossy(), &mirror_path)
+            .await
+            .unwrap();
+        let project = Project {
+            id: pid,
+            slug: Slug::parse("demo").unwrap(),
+            name: "demo".into(),
+            source: ProjectSource::Local { path: src },
+            mirror_path,
+            default_branch: "main".into(),
+            local_repo: None,
+            state: ProjectState::Ready,
+            created_at: Timestamp::now(),
+            rank: None,
+            reuse: WorktreeReuse::default(),
+        };
+        k.deps
+            .store
+            .write(WriteCmd::UpsertProject(project))
+            .await
+            .unwrap();
+
+        let key = "refused-create-key";
+        let mut ctx = crate::ctx::RequestCtx::internal();
+        ctx.meta.idempotency_key = Some(key.into());
+        let err = k
+            .worktrees
+            .create(&ctx, pid, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{err}");
+        assert!(
+            !k.deps.paths.worktrees.join("demo").exists(),
+            "refused path must not create parent directory"
+        );
+
+        let rows = k
+            .deps
+            .store
+            .read(move |c| fleet_store::worktrees::list_by_project(c, pid, &Page::default(), false))
+            .await
+            .unwrap();
+        assert!(rows.rows.is_empty(), "expected no worktree rows: {rows:?}");
+        let op_key = ledger::ledger_key(KIND_CREATE, &ctx).unwrap();
+        assert!(
+            ledger::lookup(&k.deps.store, &op_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let p191 = std::path::PathBuf::from(format!(r"C:\{}", "a".repeat(188)));
+        assert_eq!(pick_auto_slug(&p191).unwrap().as_str().len(), 8);
     }
 }

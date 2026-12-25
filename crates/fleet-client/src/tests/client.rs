@@ -1842,8 +1842,8 @@ async fn project_replacements_send_only_ordinary_choices() {
                 mcp_servers,
                 (!explicit).then(|| original.mcp_servers.clone())
             );
-            fake.respond(request.id, ResponseBody::ProjectPlugins(original.clone()))
-                .await;
+            let reply = ResponseBody::ProjectPlugins(original.clone().into());
+            fake.respond(request.id, reply).await;
         };
         let (result, ()) = tokio::join!(replace, respond);
         assert_eq!(result.unwrap(), original);

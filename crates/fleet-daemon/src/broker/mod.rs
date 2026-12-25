@@ -234,6 +234,7 @@ pub(crate) struct Inner {
     /// same process and tree floor a socket caller from it is held to.
     pub(crate) reach: Arc<crate::reach::Reach>,
     pub(crate) state: Mutex<State>,
+    send_keys: crate::worktrees::ledger::KeyedLocks,
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
@@ -332,6 +333,8 @@ pub(crate) struct Gates {
     pub(crate) wait_write_failed: crate::test_gate::Gate<(uuid::Uuid, uuid::Uuid)>,
     pub(crate) install_released: crate::test_gate::Gate,
     pub(crate) settlement_receipt_ready: crate::test_gate::Gate,
+    pub(crate) settlement_trigger: crate::test_gate::Gate<bool>,
+    pub(crate) settlement_exit: crate::test_gate::Gate,
     /// A `fleet_delegate` call of this parent, after its awaits and before
     /// it takes the state lock to decide admission.
     pub(crate) admit: crate::test_gate::Gate,
@@ -340,6 +343,8 @@ pub(crate) struct Gates {
     pub(crate) message: crate::test_gate::Gate,
     pub(crate) retune_checked: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
+    pub(crate) person_key_busy: crate::test_gate::Gate,
+    pub(crate) person_key_read: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
     pub(crate) followup_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,
@@ -671,17 +676,29 @@ impl SessionHooks for Hooks {
         owner: fleet_store::broker_delivery::InputOwner,
         person: bool,
     ) {
-        if let Some(inner) = self.0.upgrade()
-            && let Some(run) = inner.state.lock().runs.get_mut(&session)
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = inner.state.lock();
+        if let Some(run) = state.runs.get_mut(&session)
             && run.matches_owner(owner)
         {
-            run.owned_wait = None;
+            let saved = run.wake_undo.take().and_then(|undo| undo.settlement);
+            let pending =
+                run.settlement_pending && (run.settlement_retry.is_some() || saved.is_some());
+            if pending {
+                run.retire_wait_settlement();
+            }
             if person {
                 run.retries = 0;
                 run.capacity_progress = None;
                 run.retry_sender = None;
             }
             run.submit_turn(turn, None);
+            if run.owned_wait.take().is_some() || pending {
+                run.pending_end = None;
+                state.ends.remove(&session);
+            }
         }
     }
 
@@ -975,6 +992,12 @@ impl SessionHooks for Hooks {
         })
     }
 
+    fn reopen_stopped(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.drop_held_followup(&mut inner.state.lock(), session);
+        }
+    }
+
     fn reopen_ended(&self, session: SessionId, id: ReopenId) {
         if let Some(inner) = self.0.upgrade() {
             inner.reopen_ended(session, id);
@@ -1064,6 +1087,7 @@ impl Broker {
             drivers,
             reach,
             state: Mutex::new(State::starting()),
+            send_keys: crate::worktrees::ledger::KeyedLocks::default(),
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),

@@ -104,7 +104,7 @@ pub(crate) struct ChildLaunch {
 
 pub(super) enum ChoiceSource {
     Requested,
-    Stored,
+    Stored(SessionId, Instant),
 }
 
 #[derive(Default)]
@@ -212,7 +212,7 @@ impl Env {
         ctx: &RequestCtx,
         req: (CreateSession, ChoiceSource),
     ) -> ServiceResult<Session> {
-        Box::pin(self.create_session_inner(ctx, req, None, None, "create_session"))
+        Box::pin(self.create_session_inner(ctx, req, None, ctx.create_id, "create_session"))
             .await
             .map(|receipt| receipt.session)
     }
@@ -619,7 +619,7 @@ impl Env {
     pub(super) async fn create_fork(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        req: (CreateSession, ChoiceSource),
         driver: Arc<dyn HarnessDriver>,
         (source, source_native_id): (SessionId, Option<String>),
         guard: Option<SendGuard>,
@@ -631,7 +631,7 @@ impl Env {
         let mut task = tokio::spawn(async move {
             env.create_inner(
                 &ctx,
-                (req, ChoiceSource::Stored),
+                req,
                 driver,
                 SessionId::new(),
                 None,
@@ -668,6 +668,33 @@ impl Env {
         lineage: Option<&Lineage>,
         options: CreateOptions<'_>,
     ) -> ServiceResult<CreatedSession> {
+        let mut notices = Vec::new();
+        if let ChoiceSource::Stored(root, deadline) = choice_source {
+            let remote = self.deps.canopy.remote_control();
+            let mark = async {
+                let origin = remote.root_mark(root).await?;
+                if origin.unwrap_or(true) {
+                    remote.mark_external_root(id).await?;
+                }
+                if origin.is_none() {
+                    notices.push(super::plugins::notice(
+                        fleet_core::event::Severity::Warning,
+                        "fork_origin_unknown",
+                        "Fleet cannot read a stored record. This fork keeps its external mark even after repair. \
+                         Its sessions cannot read live GitHub pull requests through Fleet. \
+                         To avoid the mark, start a new local session instead of a fork.",
+                    ));
+                }
+                Ok::<_, ServiceError>(())
+            };
+            // An unused mark is harmless if the fork stops before saving a session.
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return Err(ServiceError::unavailable("fork request cancelled")),
+                () = tokio::time::sleep_until(deadline) => return Err(ServiceError::unavailable("fork admission timed out")),
+                result = mark => result?,
+            }
+        }
         let CreateOptions {
             fork: fork_request,
             guard,
@@ -1249,6 +1276,7 @@ impl Env {
                     }
                 }
                 FirstTurn {
+                    send: None,
                     initial_copies: initial_copies.clone(),
                     turn: TurnId::new(),
                     input,
@@ -1270,9 +1298,11 @@ impl Env {
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                 }
             });
-            self.deps
-                .plugins
-                .put_session_selection_for_target(
+            crate::plugins::attributed(
+                ctx,
+                session.parent,
+                "inheritance",
+                Box::pin(self.deps.plugins.put_session_selection_for_target(
                     id,
                     project_id,
                     crate::plugins::Target::for_harness(&session.harness),
@@ -1280,8 +1310,9 @@ impl Env {
                         selection,
                         generation: 0,
                     },
-                )
-                .await?;
+                )),
+            )
+            .await?;
             let row = if let Some(admission) = lineage.and_then(|lineage| lineage.admission.clone())
             {
                 WriteCmd::BrokerDelivery(Box::new(
@@ -1387,7 +1418,7 @@ impl Env {
                 route_choice: lineage.map_or_default(|lineage| lineage.route_choice),
                 explicit: super::settings::Explicit::default(),
                 caps,
-                notices: Vec::new(),
+                notices,
                 first_turn,
                 on_failure: if attempt.is_some() {
                     OnFailure::DiscardFork

@@ -204,8 +204,9 @@ pub(crate) const AUTHORITY_RECHECKS: u32 = 3;
 pub(crate) fn authority_unsettled() -> crate::error::ServiceError {
     crate::error::ServiceError::new(
         fleet_protocol::error::ErrorCode::Unauthorized,
-        "Refused: autonomy floors kept changing while this input's authority was checked, so it \
-         was not sent. Check whether it is still allowed, and send it again if it is.",
+        "Refused: the permissions of a Fleet session changed at the same moment, possibly of a \
+         session that has nothing to do with this request. The request was not completed, and no \
+         message was sent. Try again.",
     )
 }
 
@@ -590,6 +591,13 @@ impl Credentials {
             inner.prune(identity);
         }
         (inner, status)
+    }
+
+    pub(crate) fn serves_now(&self, process: ProcessIdentity, session: SessionId) -> bool {
+        let (inner, status) = self.probed_process(process);
+        let bindings = inner.processes.get(&process);
+        status == Liveness::Current
+            && bindings.is_some_and(|list| list.iter().any(|(id, _)| *id == session))
     }
 
     /// Atomically snapshots a process's active sessions and sticky floor.

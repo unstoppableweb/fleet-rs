@@ -136,19 +136,39 @@ pub async fn preflight_keep(
     Ok(())
 }
 
+/// What a reset may delete.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reset {
+    /// Everything: the caller used force.
+    Force,
+    /// The ignored files of a clean checkout: it was recycled.
+    Recycled,
+    /// Nothing outside the kept roots: an earlier reset did not end, and nobody
+    /// knows who used the checkout since then.
+    #[default]
+    Again,
+}
+
 /// Resets `path` to the existing `branch` under a held mirror [`RepoGuard`],
-/// keeping the ignored kept roots.
+/// keeping the ignored kept roots. First refuses what `reset` does not allow.
 ///
 /// In-progress Git operations are quit best-effort before switching. The
 /// branch is never created or forced, and the final status check rejects any
 /// remaining change other than ignored entries inside a kept root.
 pub async fn reset_locked(
+    runner: &GitRunner,
     guard: &RepoGuard,
     path: &Path,
     branch: &str,
     keep: &[CompactString],
+    reset: Reset,
 ) -> Result<(), GitError> {
+    crate::status::check_reset(runner, path, keep, reset).await?;
     for &args in QUIT_COMMANDS {
+        // Without force, the check has refused each open operation.
+        if reset != Reset::Force && !args.contains(&"sparse-checkout") {
+            continue;
+        }
         let _ = guard
             .run(
                 GitCall::new(args.iter().copied())
@@ -175,23 +195,24 @@ pub async fn reset_locked(
         }
     }
 
+    // Without force Git itself refuses to overwrite a change that is new now.
+    let switch: &[&str] = match reset {
+        Reset::Force => &["switch", "--discard-changes", "--", branch],
+        _ => &["switch", "--", branch],
+    };
     guard
         .run(
-            GitCall::new(["switch", "--discard-changes", "--", branch])
+            GitCall::new(switch.iter().copied())
                 .cwd(path)
                 .priority(Priority::Interactive),
         )
         .await?;
 
-    let mut clean_args = vec![
-        OsString::from("clean"),
-        OsString::from("-ffdx"),
-        OsString::from("-e"),
-        OsString::from("/target/"),
-    ];
+    let mut clean_args = vec![OsString::from("clean"), OsString::from("-ffdx")];
     for root in keep {
         let root = root.trim_matches('/');
-        if root.is_empty() || root == "target" {
+        // The checks ask the same function, so all agree on what stays.
+        if !is_inside_kept_root(root.as_bytes(), keep) {
             continue;
         }
         clean_args.push(OsString::from("-e"));
@@ -204,14 +225,12 @@ pub async fn reset_locked(
         }
         clean_args.push(OsString::from(pattern));
     }
-    guard
-        .run(
-            GitCall::new(clean_args)
-                .cwd(path)
-                .priority(Priority::Interactive)
-                .timeout(guard.long_timeout()),
-        )
-        .await?;
+    // The check found nothing to delete: a new file fails the last status.
+    if reset != Reset::Again {
+        let clean = GitCall::new(clean_args).cwd(path);
+        let clean = clean.priority(Priority::Interactive);
+        guard.run(clean.timeout(guard.long_timeout())).await?;
+    }
 
     let status = guard
         .run(
@@ -236,9 +255,10 @@ pub async fn reset(
     path: &Path,
     branch: &str,
     keep: &[CompactString],
+    reset: Reset,
 ) -> Result<(), GitError> {
     let guard = runner.lock_repo(mirror).await;
-    reset_locked(&guard, path, branch, keep).await
+    reset_locked(runner, &guard, path, branch, keep, reset).await
 }
 
 /// Creates `branch` at `oid` if it does not already exist.
@@ -355,7 +375,7 @@ fn ensure_reset_status(status: &[u8], keep: &[CompactString]) -> Result<(), GitE
     Ok(())
 }
 
-fn is_inside_kept_root(path: &[u8], keep: &[CompactString]) -> bool {
+pub(crate) fn is_inside_kept_root(path: &[u8], keep: &[CompactString]) -> bool {
     let path = path.strip_suffix(b"/").unwrap_or(path);
     keep.iter().any(|root| {
         let root = root

@@ -555,6 +555,122 @@ fn catalog(
     list.into_any_element()
 }
 
+fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement>) {
+    use fleet_core::plugins::{ApprovalAction, ApprovalScope};
+    let manager = &app.manager;
+    if let Some(result) = &manager.approval_note {
+        let notice = match result {
+            Ok(text) => Notice::new(NoticeIntent::Neutral, text.clone()),
+            Err(text) => Notice::new(NoticeIntent::Destructive, text.clone()),
+        };
+        page.push(notice.into_any_element());
+    }
+    if let Some(text) = manager.refresh_note {
+        page.push(Notice::new(NoticeIntent::Neutral, text).into_any_element());
+    }
+    let data = match &manager.approvals {
+        Some(Ok(data)) => data,
+        Some(Err(error)) => {
+            page.push(Notice::new(NoticeIntent::Attention, error.clone()).into_any_element());
+            return;
+        }
+        None => return,
+    };
+    if let Some(text) = data.stale_notice() {
+        page.push(Notice::new(NoticeIntent::Attention, text).into_any_element());
+    }
+    let title = if let Some((on, off)) = data.session_totals {
+        let new = data.unseen;
+        let count = format!(" · {new} new");
+        let count = if new == 0 { "" } else { &count };
+        format!("Extension approvals{count} · Sessions: {on} on, {off} off")
+    } else {
+        let text = "The running Fleet daemon is older than this app and cannot list switched-off copies. Restart Fleet to see them.";
+        page.push(Notice::new(NoticeIntent::Attention, text).into_any_element());
+        "Extension approvals".to_owned()
+    };
+    if data.rows.is_empty() && manager.after.is_none() && data.session_totals.is_some() {
+        let empty = EmptyState::new(IconName::Puzzle, "No current extension approvals");
+        page.push(div().h(px(RESERVED_HEIGHT)).child(empty).into_any_element());
+        return;
+    }
+    let mut list = EntryList::new(title);
+    for (index, row) in data.rows.iter().enumerate() {
+        let stamp = &row.approval.stamp;
+        let time = stamp.changed_at.map(format::approval_time);
+        let time = time.as_deref().unwrap_or("Unknown time");
+        let origin = stamp.origin.as_deref().unwrap_or("unknown source");
+        let caller = stamp.changed_by.as_deref().unwrap_or("unknown caller");
+        let name = row.requester.as_deref().unwrap_or("untitled");
+        let scope = row.scope_label.as_str();
+        let same = stamp.session.map(ApprovalScope::Session) == Some(row.key.scope);
+        let scope = match row.key.scope {
+            ApprovalScope::Project(_) => scope,
+            _ if same && origin != "inheritance" => {
+                scope.split_once(" \"").map_or(scope, |pair| pair.0)
+            }
+            ApprovalScope::Session(_) => scope.rsplit_once(' ').map_or(scope, |pair| pair.0),
+        };
+        let by = match (origin, caller) {
+            ("inheritance", _) => "Copied from the project approval".to_owned(),
+            (_, "session") => format!("Approved by session {name} (an agent)"),
+            (_, "person") => "Approved by you".to_owned(),
+            _ => "Approver unknown".to_owned(),
+        };
+        let action = |label: &'static str, edit| {
+            let state = state.clone();
+            let key = row.key.clone();
+            let needs_counts = edit == ApprovalAction::Disable
+                && matches!(key.scope, ApprovalScope::Project(_))
+                && row.session_copies.is_none();
+            let id = gpui::SharedString::from(format!("{label}-{key:?}"));
+            Button::new(id, label)
+                .aria_label(format!("{label}: {} · {scope} · {by}", key.id))
+                .size(ButtonSize::Compact)
+                .variant(ButtonVariant::GhostQuiet)
+                .disabled(manager.is_busy() || needs_counts)
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| s.request_approval(key.clone(), edit, cx));
+                })
+        };
+        let prefix = if stamp.seen { "" } else { "New · " };
+        let status = if row.enabled { "on" } else { "off" };
+        let copies = row
+            .session_copies
+            .as_ref()
+            .map(|counts| format!(" · Sessions: {counts}"))
+            .unwrap_or_default();
+        let mut entry = Entry::new(("approval", index), format!("{prefix}{}", row.key.id))
+            .version(format!("Approved · {status}"))
+            .summary(scope.to_owned())
+            .facts(format!("{by}, {time}"));
+        if !stamp.seen {
+            entry = entry.action(action("Mark seen", ApprovalAction::Seen));
+        }
+        let remove = action("Remove approval", ApprovalAction::Disable);
+        let tooltip = format!("{}{copies}", row.scope_label);
+        list = list.entry(entry.action(remove.tooltip(Some(tooltip))));
+    }
+    let warning = "Removing a project approval does not remove session copies.";
+    let note = Notice::new(NoticeIntent::Neutral, warning);
+    let mut links = div().flex().gap(px(space::TIGHT));
+    let newest = manager.after.as_ref().map(|_| ("Newest", None));
+    let older = data.next.clone().map(|key| ("Older", Some(key)));
+    for (label, after) in newest.into_iter().chain(older) {
+        let state = state.clone();
+        links = links.child(
+            Button::new(label, label)
+                .size(ButtonSize::Compact)
+                .disabled(manager.is_busy())
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| s.read_approvals(after.clone(), cx));
+                }),
+        );
+    }
+    page.push(note.trailing(links).into_any_element());
+    page.push(list.into_any_element());
+}
+
 /// The page's sections, in order.
 pub(super) fn page(
     app: &AppState,
@@ -569,6 +685,7 @@ pub(super) fn page(
         page.push(super::action_error::notice(error.to_owned(), state).into_any_element());
     }
     page.extend(status(app, state, t));
+    approvals(app, state, &mut page);
     match plugins {
         None => page.push(div().w_full().h(px(RESERVED_HEIGHT)).into_any_element()),
         Some([]) => page.push(empty(state)),

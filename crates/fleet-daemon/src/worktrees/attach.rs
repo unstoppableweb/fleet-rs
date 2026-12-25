@@ -196,7 +196,7 @@ impl Inner {
                 retry_after_ms: e.retry_after_ms,
                 holder: e.holder,
                 actual_state: e.actual_state,
-                unsupported_feature: e.unsupported_feature,
+                unsupported_feature: e.unsupported_feature.map(Into::into),
                 local_work: e.local_work,
                 not_sent: false,
                 unsent_cause: None,
@@ -204,6 +204,7 @@ impl Inner {
                 resume_reply: None,
                 acp_admission_deferred: false,
                 stale_settings: false,
+                for_person: None,
             }),
             None => Err(ServiceError::internal("attach produced no result")),
         }
