@@ -3179,6 +3179,7 @@ async fn only_the_agents_own_answer_drops_the_earlier_conversation() {
         HarnessError::Unavailable("synthetic".into()),
         HarnessError::Unsupported("synthetic"),
         HarnessError::Protocol("thread/resume: synthetic".into()),
+        HarnessError::Auth("no rollout found for thread id synthetic".into()),
         HarnessError::Launch {
             program: "claude".into(),
             message: "exit code 1".into(),

@@ -1827,6 +1827,9 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   If Fleet cannot load Codex history during a switch, it keeps the conversation
   but clears the switch. Another send can reach the current harness even with
   the same key. Fix the cause and request the switch again before sending.
+  If Fleet refuses each switch back because the history file is damaged, fork the
+  session and switch the fork, or make a new session (the only way for a delegate,
+  or for an agent that cannot fork).
   A Codex capacity retry uses the current harness and leaves a queued handoff pending.
   Fleet refuses the retry if the endpoint ID or native sign-in choice changes.
   After Fleet confirms the old process exited, a failed transcript write alone
