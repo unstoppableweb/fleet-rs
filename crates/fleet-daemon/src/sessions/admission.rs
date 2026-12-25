@@ -70,7 +70,7 @@ use super::env::{Admitted, Env, Hold};
 use super::index::EvictionClaim;
 use super::pool::{Lane, LivePermit, LivePool};
 use crate::ctx::AdmissionQueue;
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 
 /// Suggested client back-off when admission is exhausted.
 const RETRY_AFTER_MS: u64 = 1_000;
@@ -278,7 +278,8 @@ impl Env {
         waited.filter(|_| !stop.is_cancelled()).unwrap_or_else(|| {
             Err(ServiceError::conflict(format!(
                 "session {id} is being stopped; its start was abandoned"
-            )))
+            ))
+            .unsent(UnsentCause::ReopenStopped))
         })
     }
 
@@ -407,11 +408,8 @@ impl Env {
         use futures::StreamExt as _;
         let cutoff = fleet_core::Timestamp::now().as_millis()
             - i64::try_from(idle_for.as_millis()).unwrap_or(i64::MAX);
-        let candidates = self.index.idle_candidates(cutoff);
-        if candidates.is_empty() {
-            return 0;
-        }
-        futures::stream::iter(candidates)
+        // Takes the next claim only when a park can start.
+        futures::stream::iter(self.index.idle_candidates(cutoff))
             .map(|claim| async move { evict(&claim, ClosePolicy::IdleTimeout).await.is_ok() })
             .buffer_unordered(concurrency.max(1))
             .filter(|ok| std::future::ready(*ok))

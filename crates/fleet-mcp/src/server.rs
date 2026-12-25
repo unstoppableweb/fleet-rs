@@ -632,7 +632,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_recycle",
-        description = "Mark a fleet-owned worktree as recyclable, or clear the mark with undo=true. This keeps the checkout in place for later reuse. Without force, it is refused while sessions are live or uncommitted changes exist. DESTRUCTIVE with force=true: it stops live sessions and permits uncommitted work to be discarded as part of recycling/reuse. Requires the daemon's worktree.reuse feature.",
+        description = "Mark a fleet-owned worktree as recyclable, or clear the mark with undo=true. This keeps the checkout in place for later reuse. Without force, it is refused while sessions are live, or while uncommitted changes or a file that Git ignores directly in the main folder exist. DESTRUCTIVE with force=true: it stops live sessions and permits uncommitted work to be discarded as part of recycling/reuse. Requires the daemon's worktree.reuse feature.",
         annotations(
             title = "Recycle worktree",
             read_only_hint = false,
@@ -806,7 +806,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_remove",
-        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes or live sessions; with force=true uncommitted work is permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
+        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes, live sessions or a file that Git ignores directly in the main folder; ignored files in folders are deleted. With force=true uncommitted work is permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
         annotations(
             title = "Remove worktree",
             read_only_hint = false,
@@ -846,7 +846,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_usage",
-        description = "Read durable session token totals and a bounded page of turn reports. Counters include input, output, cache reads, cache writes and reasoning. Each report includes model and effort. Unknown values are null. Category flags describe cache and reasoning overlap. Generic ACP flags are null. Totals exclude history inherited at fork. Use cursor for the next page. A total counter is null if any recorded turn lacks it.",
+        description = "Read durable session token totals and a bounded page of turn reports. Counters include input, output, cache reads, cache writes and reasoning. Each report includes model and effort, and `outcome` if the turn has a known end. Unknown values are null. Category flags describe cache and reasoning overlap. Generic ACP flags are null. Totals exclude history inherited at fork. Use cursor for the next page. A total counter is null if any recorded turn lacks it.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

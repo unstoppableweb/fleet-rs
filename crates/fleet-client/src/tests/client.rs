@@ -587,6 +587,24 @@ async fn request_timeout_is_local_and_the_connection_survives() {
     ping.await.unwrap().unwrap();
 }
 
+/// The connection stays open and the process (this test's own) lives on.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn shutdown_and_wait_takes_its_timeout_once() {
+    let script = Script {
+        daemon_pid: Some(std::process::id()),
+        ..Script::default()
+    };
+    let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let (timeout, started) = (Duration::from_secs(10), tokio::time::Instant::now());
+    let (stopped, ()) = tokio::join!(client.shutdown_and_wait(timeout), async {
+        let request = fake.request().await;
+        fake.respond(request.id, ResponseBody::Ok).await;
+    });
+    assert!(matches!(stopped, Err(ClientError::Timeout { .. })));
+    assert!(started.elapsed() < timeout * 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_connection_renews_its_lease() {
     let (_client, mut fake) = pair().await;

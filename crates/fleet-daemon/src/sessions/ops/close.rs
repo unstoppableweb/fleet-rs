@@ -262,6 +262,7 @@ impl Env {
                 state: target,
                 ancestor,
                 turn_cut: false,
+                continued: false,
                 owned: None,
                 unused: None,
                 writer_life: None,

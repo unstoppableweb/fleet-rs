@@ -18,6 +18,8 @@ pub(crate) enum UnsentCause {
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
+    /// A stop of the session ended its reopen.
+    ReopenStopped,
     HeldSenderRefused,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
@@ -96,6 +98,13 @@ impl ServiceError {
             stale_settings: false,
             for_person: None,
         }
+    }
+
+    /// The error of a failed resume, with the fixed text if there is one.
+    pub(crate) fn for_resume(mut self) -> Self {
+        let reply = self.resume_reply.take();
+        self.message = reply.map_or(self.message, |text| (*text).into());
+        self
     }
 
     /// Marks that nothing was handed to a session or harness.

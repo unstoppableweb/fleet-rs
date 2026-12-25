@@ -596,6 +596,9 @@ Destructive (confirm with the user first):
   Fleet checks Git status again before the move and reports up to five changed paths.
   Without `force`, commits of a detached `HEAD` that are on no branch, tag, stash or known remote
   branch refuse removal, recycling and reuse. Run the `git branch` command in the message first.
+  A file or folder that Git cannot read and a changed `skip-worktree` or `assume-unchanged` file refuse, too.
+  An open merge, rebase, `am`, cherry-pick, revert or bisect refuses them, too. The message names the
+  command that ends it. End only your own operation, never one of somebody else.
   Local submodule data requires `force: true`, even after deinitialization.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.
@@ -1231,6 +1234,14 @@ share the caller's project or delegation tree. Both tools accept `cursor`
 and `limit` (default 100, maximum 500). Pass `turns.next` as the next `cursor`.
 `fleet_session` also includes the first usage page on a supporting daemon.
 Use `limit: 1` for a small cost report. The total still covers all recorded turns.
+
+Each turn has an `outcome` when its end is known: `{"outcome": "completed"}`,
+`interrupted`, `limit_reached` (with `limit`) or `failed` (with `message` and
+`retryable`). The field is absent for a running turn, a `completed` end that
+only Fleet observed, an older `completed` turn without native evidence, and an
+older daemon. Do not read an absent `outcome` as
+completed. The injected tool leaves `message` empty for each session that is not
+the caller, also for its delegates.
 
 Reports include input, output, cache-read, cache-write and reasoning counts,
 plus model, effort, context consumption and context capacity. Unknown values

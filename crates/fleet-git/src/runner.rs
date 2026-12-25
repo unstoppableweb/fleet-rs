@@ -1600,7 +1600,7 @@ struct Driven {
     stderr: Vec<u8>,
 }
 
-const STDERR_CAP: usize = 1024 * 1024;
+pub(crate) const STDERR_CAP: usize = 1024 * 1024;
 const REAP_LIMIT: Duration = Duration::from_millis(500);
 static REAP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
 

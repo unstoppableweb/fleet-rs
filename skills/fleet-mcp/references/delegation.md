@@ -67,6 +67,8 @@ cannot grant consent or change an extension mode.
    their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
+   `daemon_restarted_again` means that two restarts cut its work: send it a message to
+   continue it.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:
@@ -294,8 +296,9 @@ still applies.
 you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
 stays readable. A stop also ends a reopen that waits for the end of the last run or for
-a live session: the reopen gets `conflict`. A message that waits behind the run is not
-sent: `unsent_followups` lists each `followup_id`, and the sender's transcript gets a notice.
+a live session: the reopen gets `conflict`, and a pending harness switch stays. A message
+that waits behind the run is not sent: `unsent_followups` lists each `followup_id`, and
+the sender's transcript gets a notice.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
 `true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering
@@ -403,7 +406,8 @@ delegate is stopped or failed; start a new one), `capability_unavailable`,
 `lifetime_limit_reached`, `depth_limit_reached`, `parent_unavailable` (not your
 descendant), `launch_failed`, `runtime_error`. `retryable` says whether trying again can
 help. A settled delegation carries a `reason` such as `stopped_by_parent`,
-`ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_waiting` or
+`ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_again`,
+`daemon_restarted_waiting` or
 `launch_failed: ...`.
 
 ## Patterns
@@ -470,6 +474,8 @@ reports. Omit `session` to read your own session. Supply a session id to read
 another session in your project or delegation tree. Use `cursor` and `limit`
 for turn pages. The response uses `turns.next` for the next cursor.
 Do not treat `null` as zero. Check report coverage before you compare totals.
+Each turn has an `outcome` when its end is known. Do not read an absent
+`outcome` as completed.
 Claude/Codex output includes reasoning. Generic ACP leaves both flags unknown.
 For the Antigravity preset, Fleet leaves `input_includes_cache` unknown if
 either cache count is missing. Fleet sets the flag to `false` only when input,

@@ -1022,7 +1022,10 @@ impl Render for ConfirmRemoveWorktree {
             div()
                 .type_xs()
                 .text_color(t.fg_secondary)
-                .child("The checkout is deleted from disk. Its sessions keep their history.")
+                .child(
+                    "The checkout is deleted from disk, also the files that Git ignores. \
+                     Its sessions keep their history.",
+                )
                 .child(folder),
         );
         let show_force = needs_force || offer_force;

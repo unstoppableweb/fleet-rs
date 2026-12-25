@@ -233,12 +233,15 @@ pub struct EnableOffer {
 /// The manager page's data. Lives in `AppState`.
 #[derive(Debug, Default)]
 pub struct ManagerModel {
-    pub(crate) disable: Option<ApprovalKey>,
+    pub(crate) disable: Option<ApprovalRow>,
     pub(crate) approvals: Option<Result<fleet_core::plugins::ApprovalPage, String>>,
     pub(crate) after: Option<fleet_core::plugins::ApprovalCursor>,
+    pub(crate) approval_floor: u64,
+    pub(crate) approval_read: u64,
     pub(crate) editing: bool,
     pub(crate) project_change: Option<String>,
     pub(crate) approval_note: Option<Result<String, String>>,
+    pub(crate) refresh_note: Option<&'static str>,
     usage: Option<Vec<PluginUsage>>,
     running: Option<Running>,
     finished: Option<Finished>,
@@ -436,7 +439,7 @@ impl ManagerModel {
     }
 
     pub(crate) fn confirmation(&self, key: &ApprovalKey) -> Option<String> {
-        let row = self.approval(key)?;
+        let row = self.disable.as_ref().filter(|row| row.key == *key)?;
         let copies = row.session_copies.as_ref()?;
         let scope = &row.scope_label;
         Some(format!("{scope} · Session copies stay approved: {copies}."))

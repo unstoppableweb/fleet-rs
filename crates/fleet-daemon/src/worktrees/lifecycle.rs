@@ -888,7 +888,14 @@ impl Inner {
     /// Fresh `git status` (the cache may be stale): uncommitted work is
     /// never discarded without `force`.
     pub(super) async fn refuse_if_dirty(&self, row: &Worktree) -> ServiceResult<()> {
-        match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
+        let mut checked = fleet_git::status::status_for_removal(&self.deps.git, &row.path).await;
+        if checked.as_ref().is_ok_and(|(st, _)| !st.is_dirty()) {
+            let keep = super::reuse::kept_roots(&self.project(row.project_id).await?);
+            let ignored =
+                fleet_git::status::refuse_ignored_files(&self.deps.git, &row.path, &keep).await;
+            checked = ignored.and(checked);
+        }
+        match checked {
             Ok((st, _)) => refuse_dirty(row, &st),
             Err(GitError::RemovalRefused(why)) => Err(ServiceError::conflict(format!(
                 "worktree {} was not recycled: {why}. Use --force to recycle it anyway",
@@ -939,6 +946,17 @@ impl Inner {
                             {
                                 return Err(refuse("it has or may have local submodule data"));
                             }
+                            let keep = super::reuse::kept_roots(project);
+                            match fleet_git::status::refuse_ignored_files(
+                                &self.deps.git,
+                                &row.path,
+                                &keep,
+                            )
+                            .await
+                            {
+                                Err(GitError::RemovalRefused(why)) => return Err(refuse(&why)),
+                                checked => checked.map_err(map_git)?,
+                            }
                             if !fleet_git::reaper::DirectoryPin::open(&row.path)
                                 .await
                                 .is_ok_and(|current| current == pin)
@@ -951,7 +969,8 @@ impl Inner {
                             "it is not the checkout that fleet made for this worktree",
                         ));
                     }
-                    Err(GitError::RemovalRefused(why)) => why,
+                    // Only after a good status, so the checkout was there.
+                    Err(GitError::RemovalRefused(why)) => return Err(refuse(&why)),
                     Err(e) => format!("could not read git status: {e}"),
                 }
             }

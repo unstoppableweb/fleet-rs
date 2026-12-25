@@ -5364,7 +5364,7 @@ fn harness_handoff_records_are_additive_in_both_codecs() {
 
 #[test]
 fn token_usage_preserves_unknown_and_legacy_usage_in_both_codecs() {
-    use fleet_core::event::Usage;
+    use fleet_core::event::{TurnOutcome, Usage};
     use fleet_core::usage::TokenUsage;
     #[derive(Deserialize)]
     struct OldUsage {
@@ -5420,16 +5420,46 @@ fn token_usage_preserves_unknown_and_legacy_usage_in_both_codecs() {
         session: SessionId::new(),
         page: PageRequest::first(7),
     });
+    // A turn without an outcome encodes as before, and one from an older
+    // daemon decodes with none.
+    let open = TurnUsage {
+        turn: fleet_core::TurnId::new(),
+        started_at: fleet_core::Timestamp(1),
+        ended_at: None,
+        outcome: None,
+        usage: None,
+    };
+    let plain = serde_json::to_value(&open).unwrap();
+    assert!(plain.get("outcome").is_none(), "{plain}");
+    assert_eq!(serde_json::from_value::<TurnUsage>(plain).unwrap(), open);
+    let completed = TurnUsage {
+        ended_at: Some(fleet_core::Timestamp(2)),
+        outcome: Some(TurnOutcome::Completed),
+        usage: current.tokens.clone(),
+        ..open.clone()
+    };
+    let failed = TurnUsage {
+        outcome: Some(TurnOutcome::Failed {
+            message: "synthetic failure".into(),
+            retryable: true,
+        }),
+        ..completed.clone()
+    };
+    assert_eq!(
+        serde_json::to_value(&completed).unwrap()["outcome"],
+        serde_json::json!({"outcome": "completed"})
+    );
+    assert_eq!(
+        serde_json::to_value(&failed).unwrap()["outcome"],
+        serde_json::json!({
+            "outcome": "failed", "message": "synthetic failure", "retryable": true
+        })
+    );
     round_trip(&ResponseBody::SessionUsage(SessionUsage {
         total: current.tokens.as_deref().unwrap().clone(),
-        recorded_turns: 1,
-        reported_turns: 1,
-        turns: Page::last(vec![TurnUsage {
-            turn: fleet_core::TurnId::new(),
-            started_at: fleet_core::Timestamp(1),
-            ended_at: Some(fleet_core::Timestamp(2)),
-            usage: current.tokens,
-        }]),
+        recorded_turns: 3,
+        reported_turns: 2,
+        turns: Page::last(vec![completed, failed, open]),
     }));
 }
 

@@ -1155,10 +1155,42 @@ impl AppState {
                     self.manager.set_usage(usage);
                     true
                 }
-                Update::Approvals(after, result) => {
-                    if after != self.manager.after {
+                Update::Approvals(read, result) => {
+                    let first = self.manager.approval_floor;
+                    let latest = self.manager.approval_read;
+                    let cursor = read == first && self.manager.after.is_some();
+                    if !(first..=latest).contains(&read) || (cursor && read != latest) {
                         continue;
                     }
+                    let closed = "The list is no longer open, load it again.";
+                    if cursor && result.as_ref().is_err_and(|error| error == closed) {
+                        self.load_approvals(None, cx);
+                        changed = true;
+                        continue;
+                    }
+                    self.manager.refresh_note = None;
+                    if read > first {
+                        if result.is_err() && matches!(self.manager.approvals, Some(Ok(_))) {
+                            self.manager.approval_floor = read;
+                            self.manager.refresh_note = Some("Could not refresh approvals.");
+                            changed = true;
+                            continue;
+                        }
+                        self.manager.after = None;
+                        if let (Some(staged), Ok(page)) = (&self.manager.disable, &result) {
+                            let key = &staged.key;
+                            let current = page
+                                .rows
+                                .iter()
+                                .find(|row| row.key.scope == key.scope && row.key.id == key.id);
+                            if current.map_or(page.next.is_none(), |row| row != staged) {
+                                self.clear_approval_confirmation();
+                                let reason = "Approval changed. Check it again.";
+                                self.manager.approval_note = Some(Ok(reason.into()));
+                            }
+                        }
+                    }
+                    self.manager.approval_floor = read;
                     self.manager.approvals = Some(result);
                     true
                 }
@@ -1170,12 +1202,14 @@ impl AppState {
                             .split_once(": session approvals: ")
                             .and_then(|(_, rest)| rest.split_once('.'))
                             .map_or("count unavailable", |(counts, _)| counts);
-                        let next = "You can disable them below.";
-                        *text = format!("{change} Session copies stay approved: {copies}. {next}");
+                        let time = crate::format::approval_time(crate::clock::now(cx));
+                        *text = format!(
+                            "{change} was removed at {time}. Session copies at removal: {copies}. You can remove their approvals below."
+                        );
                     }
                     self.manager.approval_note = Some(result);
                     if self.plugins_page_open() {
-                        self.send_command(Command::ListApprovals(self.manager.after.clone()), cx);
+                        self.load_approvals(None, cx);
                     }
                     true
                 }
@@ -2406,7 +2440,7 @@ impl AppState {
             bridge.send(Command::ListPluginUsage);
         }
         if self.plugins_page_open() {
-            self.read_approvals(None, cx);
+            self.load_approvals(None, cx);
         }
     }
 
@@ -2415,11 +2449,28 @@ impl AppState {
         after: Option<ApprovalCursor>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.manager.after.clone_from(&after);
         self.manager.approval_note = None;
-        self.manager.approvals = None;
-        self.send_command(Command::ListApprovals(after), cx);
+        self.load_approvals(after, cx);
         cx.notify();
+    }
+
+    fn load_approvals(&mut self, after: Option<ApprovalCursor>, cx: &mut Context<'_, Self>) {
+        self.manager.approval_read += 1;
+        let read = self.manager.approval_read;
+        self.manager.approval_floor = read;
+        self.manager.after.clone_from(&after);
+        self.manager.refresh_note = Some("Loading approvals…");
+        self.manager.approvals = None;
+        self.clear_approval_confirmation();
+        self.send_command(Command::ListApprovals(read, after), cx);
+    }
+
+    fn clear_approval_confirmation(&mut self) {
+        if self.manager.disable.take().is_some()
+            && matches!(self.overlay, Some(OverlayRequest::RemovePlugin))
+        {
+            self.overlay = None;
+        }
     }
 
     pub(crate) fn request_approval(
@@ -2429,7 +2480,11 @@ impl AppState {
         cx: &mut Context<'_, Self>,
     ) {
         if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
-            self.manager.disable = Some(key);
+            let Some(row) = self.manager.approval(&key) else {
+                return;
+            };
+            self.manager.disable = Some(row.clone());
+            self.manager.approval_note = None;
             self.overlay = Some(OverlayRequest::RemovePlugin);
             cx.notify();
         } else {
@@ -2443,11 +2498,17 @@ impl AppState {
         action: ApprovalAction,
         cx: &mut Context<'_, Self>,
     ) {
+        if action == ApprovalAction::Disable
+            && matches!(key.scope, ApprovalScope::Project(_))
+            && self.manager.confirmation(&key).is_none()
+        {
+            return;
+        }
         if !self.manager.is_busy() {
             if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
-                let row = self.manager.approval(&key);
+                let row = self.manager.disable.as_ref();
                 let scope = row.map_or("this project", |row| row.scope_label.as_str());
-                let change = format!("Approval for {} is off in {scope}.", key.id);
+                let change = format!("Approval for {} in {scope}", key.id);
                 self.manager.project_change = Some(change);
             }
             self.manager.editing = true;
@@ -2539,7 +2600,8 @@ impl AppState {
             self.send_command(command, cx);
         }
         if usage && self.plugins_page_open() {
-            self.send_command(Command::ListApprovals(self.manager.after.clone()), cx);
+            self.manager.approval_read += 1;
+            self.send_command(Command::ListApprovals(self.manager.approval_read, None), cx);
         }
         // Numbered by the page, so not in the list above.
         if canopy {

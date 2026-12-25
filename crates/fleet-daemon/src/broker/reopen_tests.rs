@@ -4566,6 +4566,7 @@ fn stopped(session: SessionId) -> SessionEnd {
         state: SessionState::Stopped,
         ancestor: false,
         turn_cut: false,
+        continued: false,
         owned: None,
         unused: None,
         writer_life: None,
@@ -16206,6 +16207,7 @@ async fn cutover_end_cannot_match_a_replacement_run_with_the_same_generation() {
             state: SessionState::Stopped,
             ancestor: false,
             turn_cut: true,
+            continued: false,
             owned: None,
             unused: None,
             writer_life: None,
@@ -27013,6 +27015,62 @@ async fn restart_ends_open_waits(crash: bool) {
         .await;
         rig.kernel.sessions.park(delegate).await.unwrap();
     }
+    rig.kernel.shutdown().await;
+}
+
+/// A restart continues a cut delegate, and its idle tab gets no turn for it. A
+/// second restart cuts the continuation: recovery leaves the delegate alone, so
+/// the tab gets one turn that says so. A third restart adds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_restart_tells_the_idle_tab_of_a_delegate_that_it_leaves() {
+    for crash in [false, true] {
+        Box::pin(second_restart_leaves_a_delegate(crash)).await;
+    }
+}
+
+async fn second_restart_leaves_a_delegate(crash: bool) {
+    let mut rig = Rig::with(Limits {
+        notice_quiet: Duration::from_millis(50),
+        notice_cap: Duration::from_millis(200),
+        ..Limits::default()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let delegate = rig.delegate(root, LONG, &"x".repeat(6000)).await;
+
+    Box::pin(next_daemon(&mut rig, None)).await;
+    rig.kernel.release_startup_wakes().await;
+    wait_for("the delegate goes on", || async {
+        let on = matches!(rig.state(delegate).await, SessionState::Running { .. });
+        (on && record(&rig, root, delegate).await.generation == 2).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.user_texts(root).await, Vec::<String>::new());
+
+    let copy = crash.then(|| TempDir::new().unwrap());
+    Box::pin(next_daemon(&mut rig, copy.as_ref())).await;
+    rig.kernel.release_startup_wakes().await;
+    wait_for("the idle tab's turn ends", || async {
+        let row = rig.kernel.sessions.get(root).await.unwrap();
+        (row.last_turn.is_some() && row.state == SessionState::Idle).then_some(())
+    })
+    .await;
+    let texts = rig.user_texts(root).await;
+    assert_eq!(texts.len(), 1, "crash={crash}: {texts:?}");
+    let line = format!("({delegate}) stopped: the daemon restarted two times");
+    assert_eq!(texts[0].matches(&line).count(), 1, "{texts:?}");
+    let ended = record(&rig, root, delegate).await;
+    assert_eq!(ended.reason.as_deref(), Some("daemon_restarted_again"));
+
+    Box::pin(next_daemon(&mut rig, None)).await;
+    rig.kernel.release_startup_wakes().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(rig.user_texts(root).await, texts);
+    let args = json!({"delegate": delegate, "message": "go on"});
+    let sent = rig.tool(root, "fleet_delegate_message", args).await;
+    assert_eq!(sent["generation"], 3, "{sent}");
     rig.kernel.shutdown().await;
 }
 

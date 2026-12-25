@@ -682,6 +682,7 @@ impl SourceDialog {
 pub(super) struct ConfirmRemovePlugin {
     state: Entity<AppState>,
     approval: Option<fleet_core::plugins::ApprovalKey>,
+    _watch: Subscription,
     plugin: CompactString,
     focus: FocusHandle,
 }
@@ -703,8 +704,15 @@ impl ConfirmRemovePlugin {
             .staged_removal()
             .cloned()
             .unwrap_or_default();
+        let staged = state.read(cx).manager.disable.as_ref();
         Self {
-            approval: state.read(cx).manager.disable.clone(),
+            approval: staged.map(|row| row.key.clone()),
+            _watch: cx.observe(&state, |this, state, cx| {
+                let staged = state.read(cx).manager.disable.as_ref().map(|row| &row.key);
+                if this.approval.is_some() && this.approval.as_ref() != staged {
+                    cx.emit(DismissEvent);
+                }
+            }),
             state,
             plugin,
             focus: cx.focus_handle(),
@@ -753,10 +761,10 @@ impl Render for ConfirmRemovePlugin {
         let mut label = "Remove plugin";
         let mut disabled = busy;
         if let Some(key) = &self.approval {
-            label = "Disable approval";
+            label = "Remove approval";
             let message = self.state.read(cx).manager.confirmation(key);
             disabled |= message.is_none();
-            dialog = Dialog::new(format!("Disable approval for {}?", key.id)).subtitle(
+            dialog = Dialog::new(format!("Remove approval for {}?", key.id)).subtitle(
                 message.unwrap_or_else(|| "Approval unavailable. Check the list again.".into()),
             );
         } else if let Some(usage) = &usage

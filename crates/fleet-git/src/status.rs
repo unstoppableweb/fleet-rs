@@ -21,7 +21,7 @@ use crate::diffstat::{
 use crate::error::GitError;
 use crate::parse::{TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, status_paths};
 use crate::reuse::{Reset, is_inside_kept_root};
-use crate::runner::{GitCall, GitRunner, Priority};
+use crate::runner::{GitCall, GitRunner, Priority, STDERR_CAP};
 use crate::untracked::{MAX_UNTRACKED_LISTING_BYTES, count_untracked, fingerprint};
 
 /// Per-key lookup used by diff-aware [`StatusScheduler`] instances.
@@ -68,6 +68,58 @@ pub async fn status_for_removal(
         refuse_unnamed_commits(git, path).await?;
     }
     Ok((status, paths))
+}
+
+/// Refuses when a file that Git ignores lies directly in the checkout: a note or
+/// a record, for example. No status before a deletion names it. Folders, links,
+/// `.DS_Store` and the `keep` paths do not count.
+pub async fn refuse_ignored_files(
+    git: &GitRunner,
+    path: &Path,
+    keep: &[CompactString],
+) -> Result<(), GitError> {
+    let failed = |why: String| {
+        GitError::RemovalRefused(format!("could not look for files that Git ignores: {why}"))
+    };
+    let root = path.to_owned();
+    let files = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_file() && name != ".git" && name != ".DS_Store" {
+                files.extend_from_slice(name.as_encoded_bytes());
+                files.push(0);
+            }
+        }
+        std::io::Result::Ok(files)
+    });
+    let files = files.await.map_err(|e| failed(e.to_string()))?;
+    let files = files.map_err(|e| failed(e.to_string()))?;
+    let call = worktree_call(
+        path,
+        Priority::Interactive,
+        ["check-ignore", "-z", "--stdin"],
+    );
+    let out = git.run(call.stdin(files).check(false)).await;
+    let out = out.map_err(|e| failed(e.to_string()))?;
+    // 0: some are ignored. 1: none is.
+    if !matches!(out.code, 0 | 1) {
+        return Err(failed(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
+    let names = out.stdout.split(|byte| *byte == 0);
+    let names = names.filter(|name| !name.is_empty() && !is_inside_kept_root(name, keep));
+    let names: Vec<_> = names.map(String::from_utf8_lossy).take(5).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(GitError::RemovalRefused(format!(
+        "it has files that Git ignores: {names:?}. Move them out. Or list \
+         them in the paths that a reuse keeps (`fleet project set --reuse-keep`): a removal \
+         deletes those"
+    )))
 }
 
 /// Refuses a reset that would delete more than `reset` allows.
@@ -398,11 +450,43 @@ async fn status_snapshot(
     for arg in extra {
         call = call.arg(arg);
     }
+    // Before the status, which then sees what is saved during this look.
+    let unseen = refuse_unseen_changes(runner, worktree, extra).await;
     let out = runner.run(call).await?;
     let mut st = parse_status_v2(&out.stdout)?;
     let complete = out.stdout.starts_with(b"# branch.oid ") && out.stdout.ends_with(&[0]);
     if !extra.is_empty() && !complete {
         return Err(GitError::InvalidInput("incomplete git status".into()));
+    }
+    if !extra.is_empty() {
+        // A good status leaves out what Git cannot read: `<path>: <error>`.
+        let unread = |line: &&str| match line.split_once(": ") {
+            Some(("warning", why)) => why.starts_with("could not open directory"),
+            found => found.is_some_and(|(path, _)| path != "hint"),
+        };
+        let errors = String::from_utf8_lossy(&out.stderr);
+        let line = errors.lines().find(unread);
+        let line = line.map(|line| format!("Git cannot read a folder or a file in it: {line}"));
+        // The rest of a text that was cut can name one.
+        let cut = (out.stderr.len() >= STDERR_CAP).then(|| {
+            "Git reported more than 1 MiB of errors, too many to check each folder".into()
+        });
+        if let Some(why) = line.or(cut) {
+            return Err(GitError::RemovalRefused(why));
+        }
+        let root = worktree.to_owned();
+        let open = tokio::task::spawn_blocking(move || open_operation(&root)).await;
+        let failed = |e| Some(format!("could not check for an open Git operation: {e}"));
+        if let Some(why) = open.unwrap_or_else(failed) {
+            return Err(GitError::RemovalRefused(why));
+        }
+        // The status was good: an error here never means a missing checkout.
+        unseen.map_err(|e| match e {
+            GitError::RemovalRefused(_) => e,
+            e => GitError::RemovalRefused(format!(
+                "could not check for changes that Git status does not show: {e}"
+            )),
+        })?;
     }
     st.observed_at = Some(started);
     if st.branch.is_none() {
@@ -415,6 +499,98 @@ async fn status_snapshot(
             .flatten();
     }
     Ok((st, out.stdout))
+}
+
+/// What Git keeps in a registration while an operation is open. The first one
+/// counts: a rebase can also have the names below it.
+pub(crate) const OPEN_OPERATIONS: [(&str, &str); 9] = [
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("MERGE_AUTOSTASH", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("sequencer", "cherry-pick"),
+    ("BISECT_LOG", "bisect"),
+    ("BISECT_START", "bisect"),
+];
+
+/// The open Git operation in a checkout, and the commands that end it.
+fn open_operation(checkout: &Path) -> Option<String> {
+    let crate::attach::CheckoutLink::GitDir(dir) = crate::attach::resolve_link(checkout) else {
+        // Without a checkout, the proof of ownership refuses.
+        let why = "could not check for an open Git operation: no Git registration";
+        return checkout.exists().then(|| why.into());
+    };
+    let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let there = |name: &str| !dir.join(name).symlink_metadata().is_err_and(missing);
+    let (name, operation) = OPEN_OPERATIONS.into_iter().find(|(name, _)| there(name))?;
+    let todo = || std::fs::read(dir.join("sequencer/todo")).unwrap_or_default();
+    let git = match name {
+        "rebase-apply" if there("rebase-apply/applying") => "am",
+        "sequencer" if todo().starts_with(b"revert") => "revert",
+        _ => operation,
+    };
+    let end = match name {
+        "BISECT_LOG" | "BISECT_START" => "`git bisect reset`".into(),
+        "MERGE_AUTOSTASH" => "`git commit` or `git merge --quit`".into(),
+        // After a `git commit` of one, the next ones are still missing.
+        "sequencer" => {
+            format!("`git {git} --continue` or, if no commit is missing, `git {git} --quit`")
+        }
+        _ => format!("`git {git} --continue` or `git {git} --abort`"),
+    };
+    Some(format!(
+        "a Git operation is open in it: {git} ({name}). Its owner ends it there with {end}"
+    ))
+}
+
+/// Refuses what a status before a deletion does not name: a changed file
+/// that Git is told not to look at. Only reads and only looks with `extra`. A
+/// marked file that is not there is no change: a sparse checkout has many.
+async fn refuse_unseen_changes(
+    git: &GitRunner,
+    path: &Path,
+    extra: &[&str],
+) -> Result<(), GitError> {
+    let refuse = |why| Err(GitError::RemovalRefused(why));
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let call = |args: &'static str| worktree_call(path, Priority::Interactive, args.split(' '));
+    let index = git.run(call("ls-files -s -v -z")).await?.stdout;
+    let root = path.to_owned();
+    // `<tag> <mode> <object> <stage>\t<name>`: `S` is skip-worktree, a small letter
+    // is assume-unchanged. A name that is not UTF-8 fails in `hash-object`.
+    let marked = move |record: &str| {
+        let (head, name) = record.split_once('\t')?;
+        let mark = head.starts_with(|tag: char| tag == 'S' || tag.is_ascii_lowercase());
+        let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        let found = || root.join(name).symlink_metadata();
+        let there = || name.contains('\u{fffd}') || !found().is_err_and(missing);
+        let object = head.split(' ').nth(2)?;
+        (mark && there()).then(|| (object.to_owned(), name.to_owned()))
+    };
+    let marked = tokio::task::spawn_blocking(move || {
+        let index = String::from_utf8_lossy(&index);
+        index.split('\0').filter_map(marked).collect::<Vec<_>>()
+    });
+    let marked = marked.await;
+    let marked = marked.map_err(|e| GitError::io("marked files", std::io::Error::other(e)))?;
+    if marked.is_empty() {
+        return Ok(());
+    }
+    let (objects, names): (Vec<_>, Vec<_>) = marked.into_iter().unzip();
+    let hashes = call("hash-object --stdin-paths").stdin(names.join("\n").into_bytes());
+    let hashes = git.run(hashes).await?.stdout;
+    let mut hashes = hashes.split(|byte| *byte == b'\n');
+    let changed = |(_, object): &(&String, String)| hashes.next() != Some(object.as_bytes());
+    let changed = names.iter().zip(objects).filter(changed);
+    let names: Vec<_> = changed.map(|(name, _)| name).take(5).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    refuse(format!("Git is told not to look at changes in: {names:?}"))
 }
 
 async fn committed_delta(
