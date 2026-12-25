@@ -15796,15 +15796,13 @@ mod leases {
     async fn slack_root_marks_on_fork_during_import() {
         let (mut rig, _provider) = slack_rig().await;
         let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
-        db.execute_batch(
-            "CREATE TRIGGER check_mark BEFORE INSERT ON sessions
-             WHEN NOT EXISTS (SELECT 1 FROM kv WHERE key LIKE 'remote.external-root/%')
-             BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
-        )
-        .unwrap();
-        drop(db);
+        let check = "CREATE TRIGGER check_mark BEFORE INSERT ON sessions
+             WHEN NOT EXISTS (SELECT 1 FROM sessions WHERE id = NEW.id)
+             AND NOT EXISTS (SELECT 1 FROM kv WHERE key = 'remote.external-root/' || json_extract(NEW.data, '$.id'))
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;";
+        db.execute_batch(check).unwrap();
         let slack = slack_thread(&rig.kernel, rig.worktree).await;
-        assert!(has_external_root_mark(&rig.kernel, slack).await);
+        db.execute_batch("DROP TRIGGER check_mark").unwrap();
         rig.kernel.sessions.park(slack).await.unwrap();
         let key = "remote.slack/fixture".to_owned();
         write_fixture_kv(&rig.kernel, key.clone(), b"[".to_vec()).await;
@@ -15814,12 +15812,19 @@ mod leases {
         let local = local_fork_source(&rig).await;
         assert!(!has_external_root_mark(kernel, local).await);
         let ctx = RequestCtx::internal();
+        db.execute_batch(check).unwrap();
         let own_fork = kernel.sessions.fork(&ctx, local).await.unwrap();
         let slack_fork = kernel.sessions.fork(&ctx, slack).await.unwrap();
-        assert!(has_external_root_mark(kernel, own_fork.id).await);
+        db.execute_batch("DROP TRIGGER check_mark").unwrap();
         assert!(has_external_root_mark(kernel, slack_fork.id).await);
+        sign_in(&kernel.deps.canopy).await;
+        let remote = kernel.remote_control();
+        let status = remote.read_slack(None, "thread", "other", || true);
+        let (_, access) = status.await.unwrap();
+        assert!(access());
         write_fixture_kv(kernel, key, b"{}".to_vec()).await;
         let next = kernel.sessions.fork(&ctx, local).await.unwrap();
+        assert!(access(), "unchanged thread map");
         assert!(!has_external_root_mark(kernel, next.id).await);
         assert!(has_external_root_mark(kernel, own_fork.id).await);
         kernel.shutdown().await;
