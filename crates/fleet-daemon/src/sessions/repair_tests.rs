@@ -197,10 +197,12 @@ impl Rig {
     }
 
     async fn with_config(config: DaemonConfig) -> Self {
-        let home = tempfile::Builder::new()
-            .prefix("fl.")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("fl.");
+        #[cfg(windows)]
+        let home = builder.tempdir().unwrap();
+        #[cfg(not(windows))]
+        let home = builder.tempdir_in("/tmp").unwrap();
         let driver = Arc::new(Driver {
             fake: FakeDriver::new(FakeConfig::default()).recording(),
             exit_on_open: AtomicBool::new(false),
@@ -831,6 +833,15 @@ async fn review5_cold_send_does_not_resume_an_acceptance_only_turn() {
 
 #[tokio::test]
 async fn review5_disconnect_during_admission_keeps_pending_handoff() {
+    ended_admission_keeps_pending_handoff(false).await;
+}
+
+#[tokio::test]
+async fn stop_during_admission_keeps_pending_handoff() {
+    ended_admission_keeps_pending_handoff(true).await;
+}
+
+async fn ended_admission_keeps_pending_handoff(stop: bool) {
     use crate::config::Limits;
     use crate::ctx::{AdmissionQueue, AdmissionWatch};
     use crate::sessions::pool::Lane;
@@ -893,13 +904,19 @@ async fn review5_disconnect_during_admission_keeps_pending_handoff() {
             while !rig.env().queued_opens.lock().contains_key(&session) {
                 tokio::task::yield_now().await;
             }
-            ctx.cancel.cancel();
+            if stop {
+                rig.kernel.sessions.stop(session).await.unwrap();
+            } else {
+                ctx.cancel.cancel();
+            }
         })
     })
     .await
     .unwrap();
     drop(permit);
-    assert!(verdict.unwrap_err().not_sent);
+    let error = verdict.unwrap_err();
+    assert!(error.not_sent);
+    assert_eq!(error.message.contains("is being stopped"), stop);
     let row = rig.kernel.sessions.get(session).await.unwrap();
     assert_eq!(row.handoff.unwrap().pending, Some(pending));
 }

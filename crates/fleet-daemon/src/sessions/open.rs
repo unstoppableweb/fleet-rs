@@ -10,16 +10,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use fleet_core::capabilities::HarnessSelection;
 use fleet_core::endpoint::EndpointApi;
 use fleet_core::event::{EventKind, Notice};
 use fleet_core::model::{
     HarnessKind, HarnessRef, ModelChoiceAttempt, ModelChoicePhase, NativeRef, Session, SessionState,
 };
 use fleet_core::{Capabilities, OperationId, Timestamp};
+use fleet_harness::acp::is_fleet_reason;
 use fleet_harness::agent_build::reserved_var;
 use fleet_harness::sink::{DEFAULT_SINK_CAPACITY, EventStream, channel};
 use fleet_harness::{
-    CloseMode, HarnessDriver, HarnessError, ProcessHook, ResumeMode, SessionSpec,
+    CloseMode, HarnessDriver, HarnessError, NativeSubagents, ProcessHook, ResumeMode, SessionSpec,
     StartupEffortCheck,
 };
 use fleet_protocol::event::EventBody;
@@ -343,12 +345,6 @@ async fn open_session_inner(
     let reopen_guard = launch_guard.as_ref().filter(|_| !is_new);
     let writer_reopen = if !is_new && let Some(hooks) = env.hooks() {
         env.check_reopen_guard(reopen_guard).await?;
-        if matches!(
-            &previous,
-            Some(SessionState::Stopped | SessionState::Failed { .. })
-        ) {
-            env.settle_stopped_reopen(session.id).await?;
-        }
         hooks.begin_writer_reopen(session.id).await?
     } else {
         None
@@ -692,6 +688,17 @@ async fn open_session_inner(
         process_bindings.bind(pid);
     });
     let check_open = agent_build.open_check();
+    let (select, native_subagents) = match session.select.as_deref() {
+        Some(HarnessSelection::DisableNativeSubagents(true)) => (None, NativeSubagents::Disabled),
+        Some(HarnessSelection::DisableNativeSubagents(false)) => {
+            (None, NativeSubagents::Unrestricted)
+        }
+        Some(HarnessSelection::Acp(choice)) if is_new => (
+            Some(Box::new(choice.clone())),
+            NativeSubagents::HarnessDefault,
+        ),
+        None | Some(HarnessSelection::Acp(_)) => (None, NativeSubagents::HarnessDefault),
+    };
     let mut spec = SessionSpec {
         session: session.id,
         parent: session.parent,
@@ -722,7 +729,8 @@ async fn open_session_inner(
         open_authority: None,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
-        select: if is_new { session.select.clone() } else { None },
+        select,
+        native_subagents,
         startup_effort_check: match &first_turn {
             Some(first) if first.confirm_startup_effort => StartupEffortCheck::FirstPrompt(first.turn),
             None if guarded_new && session.parent.is_none() && session.reasoning_effort.is_some() => {
@@ -943,13 +951,17 @@ async fn open_session_inner(
     } else {
         false
     };
-    let can_retry = spawning && !starts_managed_stdio;
+    let can_retry = !starts_managed_stdio;
     let retry = launch_guard.clone().filter(|_| can_retry);
     let open_cancel = caller.clone();
+    // A repeated check's own refusal, which replaces the harness error.
+    let refusal = Arc::new(parking_lot::Mutex::new(None));
+    let refused = Arc::clone(&refusal);
+    let bindings = Arc::clone(&process_bindings);
     let open_driver = async move {
         managed_open_check?;
         let attempt = async |candidate: SessionSpec, events| {
-            if retry.is_some() && open_cancel.is_cancelled() {
+            if spawning && retry.is_some() && open_cancel.is_cancelled() {
                 return Err(HarnessError::LaunchCancelled);
             }
             candidate.ensure_can_open()?;
@@ -963,14 +975,21 @@ async fn open_session_inner(
                     return result;
                 }
                 rechecks += 1;
+                bindings.revoke(true);
                 let check = credentials.settled_check_within(|| guard(), &mut rechecks);
                 let seen = tokio::select! {
                     biased;
                     () = open_cancel.cancelled() => return Err(HarnessError::LaunchCancelled),
-                    result = check => result.map_err(|error| HarnessError::Auth(error.message))?,
+                    result = check => result.map_err(|error| {
+                        *refused.lock() = Some(error.not_sent());
+                        HarnessError::AuthorityChanged
+                    })?,
                 };
-                spec.open_authority =
-                    Some((credentials.authority_epoch(seen), Arc::clone(&committed)));
+                // Each check of a repeat also asks if the caller is still there.
+                let gone = open_cancel.clone();
+                let here = move |go: &mut dyn FnMut()| (!gone.is_cancelled()).then(go).is_some();
+                let epoch = credentials.authority_epoch(seen).with_check(Arc::new(here));
+                spec.open_authority = Some((epoch, Arc::clone(&committed)));
             }
         }
         attempt(spec, sink).await
@@ -1010,6 +1029,7 @@ async fn open_session_inner(
                     | HarnessError::Unsupported(_)
                     | HarnessError::Auth(_)
                     | HarnessError::HistoryUnavailable(_)
+                    | HarnessError::LaunchCancelled
             ) || refused_restore
                 || matches!(e, HarnessError::MissingStartFile(_));
             let unchanged_history = known_refusal
@@ -1025,20 +1045,55 @@ async fn open_session_inner(
                 && (matches!(e, HarnessError::Auth(_))
                     || matches!(&e, HarnessError::RestoreRefused(source)
                         if matches!(source.as_ref(), HarnessError::Auth(_))));
-            let mut error = ServiceError::from(e);
+            let mut cause = &e;
+            while let HarnessError::RestoreRefused(inner) | HarnessError::NotDispatched(inner) =
+                cause
+            {
+                cause = inner;
+            }
+            let resume_reply = match (session.harness.kind, cause) {
+                (HarnessKind::Acp, HarnessError::Protocol(why))
+                    if why.starts_with(fleet_harness::acp::SESSION_UNLISTED) =>
+                {
+                    Some(&crate::error::SESSION_GONE)
+                }
+                (HarnessKind::Acp, HarnessError::Protocol(why)) if !is_fleet_reason(why) => {
+                    Some(&crate::error::OPEN_UNKNOWN)
+                }
+                (HarnessKind::Acp, HarnessError::AgentRefused(_)) => Some(
+                    &"The agent refused to open this session or sent a reply that Fleet could not read. Check the agent, then resume again.",
+                ),
+                (HarnessKind::Acp, HarnessError::Auth(_)) => Some(
+                    &"The agent needs you to sign in. Sign in with the agent's own program, then resume again.",
+                ),
+                _ if handoff.is_some() && cause.conversation_gone() => {
+                    Some(&crate::error::SESSION_GONE)
+                }
+                _ => None,
+            };
+            // Fleet ended the open itself: only its own checks make these two errors.
+            let ended = matches!(
+                cause,
+                HarnessError::LaunchCancelled | HarnessError::AuthorityChanged
+            );
+            let mut error = refusal.lock().take().unwrap_or_else(|| match e {
+                _ if ended && caller.is_cancelled() => HarnessError::LaunchCancelled.into(),
+                e => e.into(),
+            });
+            error.resume_reply = resume_reply;
             if provider_refusal {
                 error = error.unsent(UnsentCause::WakeOpenRefused);
             } else if known_refusal && first_turn.is_some() {
                 error = error.not_sent();
             }
-            error.harness_open = true;
+            error.harness_open = !ended;
             record_failed_open_model_choice(
                 &env,
                 &mut session,
                 &mut emitter,
                 &stream,
                 &mut error,
-                known_refusal,
+                known_refusal || ended,
             )
             .await;
             if reopen_checkpoint
@@ -2282,6 +2337,9 @@ mod tests {
         assert_eq!(env, agent_env(&configured, &homes));
         // A root the path list cannot hold makes the chain unknown, never
         // absent, so agents (with a credential or not) start no daemon.
+        #[cfg(windows)]
+        let unlistable = vec![std::path::PathBuf::from(r#"/fleet/test/a"b"#)];
+        #[cfg(not(windows))]
         let unlistable = vec![std::path::PathBuf::from("/fleet/test/a:b")];
         let env = agent_env(&configured, &unlistable);
         let chain = env

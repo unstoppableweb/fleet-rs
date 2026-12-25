@@ -19,6 +19,7 @@ use fleet_core::model::{
 };
 use fleet_core::order::Place;
 use fleet_core::question::{self, Answer, Question, Reply, Unanswered};
+use fleet_core::session_credential::display_text;
 use fleet_core::{Change, ProjectId, RequestId, SessionId, WorktreeId};
 use fleet_protocol::request::RequestBody;
 use fleet_protocol::response::{DispatchRepairOutcome, DispatchRepairResult};
@@ -340,6 +341,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             attach,
             if_state,
             steer,
+            next_turn,
             idempotency_key,
             if_busy,
             wait,
@@ -360,6 +362,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             };
             let mut meta =
                 idempotency_key.map_or_else(RequestMeta::default, RequestMeta::idempotent);
+            meta.next_turn = next_turn;
             let if_busy = if_busy.into();
             if wait {
                 return follow::run_turn(
@@ -374,22 +377,31 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 )
                 .await;
             }
-            meta.hold_if_busy = meta.idempotency_key.is_none();
+            meta.hold_if_busy = !next_turn && meta.idempotency_key.is_none();
             let submission = client
                 .submit_turn(id, input, options, if_busy, meta, source_label)
                 .await
                 .context("send turn")?;
             let turn = match submission {
                 TurnSubmission::Started(turn) => turn,
-                TurnSubmission::Held(turn) => {
-                    let message = fleet_protocol::response::HELD_TURN_MESSAGE;
+                TurnSubmission::Replayed(turn, state) => {
+                    use fleet_protocol::response::TurnReplay;
+                    let status = match state {
+                        TurnReplay::Running => "already running".into(),
+                        TurnReplay::Ended { outcome } => {
+                            format!("already ended: {}", outcome.describe())
+                        }
+                        TurnReplay::EndUnknown => fleet_protocol::response::HANDOFF_NOTE.into(),
+                    };
                     if ctx.json {
-                        json(
-                            &serde_json::json!({"session": id, "turn": turn, "status": "held", "message": message}),
-                        )?;
+                        json(&serde_json::json!({"session": id, "turn": turn, "status": status}))?;
                     } else {
-                        line(message)?;
+                        line(&render::terminal_safe(&format!("turn {turn} {status}")))?;
                     }
+                    return Ok(ExitCode::SUCCESS);
+                }
+                TurnSubmission::Held(turn) => {
+                    follow::held(id, turn, ctx.json)?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 TurnSubmission::Queued {
@@ -1065,7 +1077,11 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
         (!args.mcp_server.is_empty()).then(|| args.mcp_server.iter().map(Into::into).collect());
     let mut request = CreateSession {
         harness,
-        select: args.select,
+        select: fleet_core::capabilities::HarnessSelection::from_parts(
+            args.select.map(|choice| *choice),
+            args.disable_native_subagents,
+        )
+        .map_err(anyhow::Error::msg)?,
         labels: fleet_core::session_labels::SessionLabels::default(),
         worktree,
         cwd,
@@ -1118,7 +1134,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .map(|line| line.chars().take(TITLE_CHARS).collect());
+            .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
     }
     let session = create_with_route_notice(request, warning.as_deref(), note, async |request| {
         client.create_session(request).await
@@ -2360,7 +2376,11 @@ fn print_usage(usage: Option<&fleet_protocol::SessionUsage>) -> Result<()> {
             .usage
             .as_deref()
             .map_or_else(|| "unknown".to_owned(), counters);
-        line(&format!("  {} {text}", turn.turn))?;
+        let outcome = turn
+            .outcome
+            .as_ref()
+            .map_or("unknown", render::outcome_word);
+        line(&format!("  {} outcome={outcome} {text}", turn.turn))?;
     }
     if let Some(next) = &usage.turns.next {
         line(&format!(

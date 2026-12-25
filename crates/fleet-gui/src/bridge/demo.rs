@@ -87,6 +87,7 @@ pub fn demo_daemon_summary() -> DaemonSummary {
         reorder: true,
         pins: true,
         fork: true,
+        dismiss_plan: true,
         created_by: true,
         created_by_session: true,
         focus: true,
@@ -742,6 +743,7 @@ impl DemoWorld {
             | Action::QueueHandoff { .. }
             | Action::Steer { .. }
             | Action::RespondApproval { .. }
+            | Action::DismissPlan(..)
             // Answered by the run loop, which owns the plugin state.
             | Action::UpdateSessionPlugins { .. }
             | Action::UpdateProjectPlugins { .. }
@@ -1360,6 +1362,11 @@ pub(super) async fn run(
                     });
                 }
                 Some(Command::ListPlugins) => mailbox.push(Update::PluginCatalog(plugins.catalog())),
+                Some(Command::ListApprovals(read, _)) => {
+                    let page = fleet_core::plugins::ApprovalPage { session_totals: Some((0, 0)), ..fleet_core::plugins::ApprovalPage::default() };
+                    mailbox.push(Update::Approvals(read, Ok(page)));
+                }
+                Some(Command::EditApproval(..)) => mailbox.push(Update::ApprovalEdited(Err("No approvals in demo mode".into()))),
                 Some(Command::ListPluginUsage) => {
                     mailbox.push(Update::PluginUsage(plugins.usage(|s| {
                         world.session_state(s).is_some_and(SessionState::is_live)
