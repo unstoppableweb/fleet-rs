@@ -1164,7 +1164,8 @@ impl AppState {
                     }
                     let closed = "The list is no longer open, load it again.";
                     if cursor && result.as_ref().is_err_and(|error| error == closed) {
-                        self.read_approvals(None, cx);
+                        self.load_approvals(None, cx);
+                        changed = true;
                         continue;
                     }
                     self.manager.refresh_note = None;
@@ -1201,7 +1202,7 @@ impl AppState {
                             .split_once(": session approvals: ")
                             .and_then(|(_, rest)| rest.split_once('.'))
                             .map_or("count unavailable", |(counts, _)| counts);
-                        let time = crate::local_time::format(crate::clock::now(cx), false);
+                        let time = crate::format::approval_time(crate::clock::now(cx));
                         *text = format!(
                             "{change} was removed at {time}. Session copies at removal: {copies}. You can remove their approvals below."
                         );
@@ -2439,7 +2440,7 @@ impl AppState {
             bridge.send(Command::ListPluginUsage);
         }
         if self.plugins_page_open() {
-            self.read_approvals(None, cx);
+            self.load_approvals(None, cx);
         }
     }
 

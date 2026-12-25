@@ -235,6 +235,7 @@ fn header(app: &AppState, state: &Entity<AppState>, count: Option<usize>) -> Pag
                 .disabled(busy)
                 .on_click(move |_, _, cx| {
                     refresh.update(cx, |s, cx| {
+                        s.manager.approval_note = None;
                         s.list_catalog(cx);
                         cx.notify();
                     });
@@ -563,7 +564,18 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
             Ok(text) => Notice::new(NoticeIntent::Neutral, text.clone()),
             Err(text) => Notice::new(NoticeIntent::Destructive, text.clone()),
         };
-        page.push(notice.into_any_element());
+        let state = state.clone();
+        let dismiss = Button::icon_only("dismiss-approval-notice", IconName::X)
+            .variant(ButtonVariant::GhostQuiet)
+            .aria_label("Dismiss approval notice")
+            .tooltip(Some("Dismiss"))
+            .on_click(move |_, _, cx| {
+                state.update(cx, |s, cx| {
+                    s.manager.approval_note = None;
+                    cx.notify();
+                });
+            });
+        page.push(notice.trailing(dismiss).into_any_element());
     }
     if let Some(text) = manager.refresh_note {
         page.push(Notice::new(NoticeIntent::Neutral, text).into_any_element());
@@ -603,12 +615,8 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         let caller = stamp.changed_by.as_deref().unwrap_or("unknown caller");
         let name = row.requester.as_deref().unwrap_or("untitled");
         let scope = row.scope_label.as_str();
-        let same = stamp.session.map(ApprovalScope::Session) == Some(row.key.scope);
         let scope = match row.key.scope {
             ApprovalScope::Project(_) => scope,
-            _ if same && origin != "inheritance" => {
-                scope.split_once(" \"").map_or(scope, |pair| pair.0)
-            }
             ApprovalScope::Session(_) => scope.rsplit_once(' ').map_or(scope, |pair| pair.0),
         };
         let by = match (origin, caller) {
@@ -652,8 +660,8 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         list = list.entry(entry.action(remove.tooltip(Some(tooltip))));
     }
     let warning = "Removing a project approval does not remove session copies.";
-    let note = Notice::new(NoticeIntent::Neutral, warning);
-    let mut links = div().flex().gap(px(space::TIGHT));
+    page.push(Notice::new(NoticeIntent::Neutral, warning).into_any_element());
+    let mut links = div().flex().justify_end().gap(px(space::TIGHT));
     let newest = manager.after.as_ref().map(|_| ("Newest", None));
     let older = data.next.clone().map(|key| ("Older", Some(key)));
     for (label, after) in newest.into_iter().chain(older) {
@@ -667,7 +675,9 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
                 }),
         );
     }
-    page.push(note.trailing(links).into_any_element());
+    if manager.after.is_some() || data.next.is_some() {
+        page.push(links.into_any_element());
+    }
     page.push(list.into_any_element());
 }
 
