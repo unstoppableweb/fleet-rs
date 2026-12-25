@@ -520,8 +520,12 @@ impl Env {
             deadline.min(started + ACP_REOPEN_GATE)
         });
         let place = self.line_up(id, false);
+        let caller = match reach {
+            Reach::Open(request) => Some(request.caller),
+            Reach::Row { .. } => None,
+        };
         loop {
-            place.may_open()?;
+            place.wait(gate_deadline, caller).await?;
             if tokio::time::Instant::now() >= gate_deadline
                 || matches!(reach, Reach::Open(request) if request.caller.is_cancelled())
             {

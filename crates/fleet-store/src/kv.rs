@@ -6,6 +6,10 @@ use rusqlite::types::Value;
 use crate::error::Result;
 use crate::repo::query_opt;
 
+pub fn external_root_key(id: fleet_core::SessionId) -> String {
+    format!("remote.external-root/{id}")
+}
+
 pub(crate) static BOOT: std::sync::LazyLock<Option<uuid::Uuid>> = std::sync::LazyLock::new(|| {
     let text = if cfg!(target_os = "linux") {
         std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?

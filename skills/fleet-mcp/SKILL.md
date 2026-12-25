@@ -1132,6 +1132,8 @@ for example `state_mismatch`), `outcome_unknown` or `cancelled`. A send that cam
 sent once at start. Fleet waits for the session to start, resume, or complete another
 scheduled send, up to the settling deadline. Without `steer`, Fleet waits until the running
 turn ends, with no limit. Fleet retries a send without `steer` if the harness refuses it as busy.
+A stop of the session ends a due send that waits for it as `failed`; a repeating send keeps its
+next date.
 With `steer`, the send joins the running turn if the harness supports it, or waits
 to start a new turn. Fleet checks `if_state` at delivery.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.

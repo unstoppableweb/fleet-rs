@@ -15659,8 +15659,457 @@ mod leases {
         request
     }
 
+    use HostedError::{Busy, Mismatch, Missing, Refused, Unauthorized, Unconfirmed};
+    use HostedStart::{Replay, Started};
+    use fleet_daemon::canopy::remote::{HostedError, HostedSend, HostedStart, SessionLease};
+    use fleet_daemon::server::github_session_read_fixture as github_read;
+
+    struct Web {
+        rig: WtRig,
+        provider: Provider,
+        source: (SessionLease, u64),
+        request: HostedSend,
+    }
+
+    impl Web {
+        async fn connect(kernel: &Kernel) -> (SessionLease, u64) {
+            sign_in(&kernel.deps.canopy).await;
+            let remote = kernel.remote_control();
+            remote.set_remote_control(Some(true), None).await.unwrap();
+            let mut pin = crate::remote_state::request();
+            pin.kind = fleet_core::remote::RemoteKind::Hosted;
+            crate::remote_state::pair(&remote, pin.clone()).await;
+            let run = remote.run().borrow().as_ref().unwrap().generation;
+            let lease = remote.admit(&pin.device_id, &pin.public_key, pin.kind);
+            (lease.unwrap(), run)
+        }
+
+        async fn open(drivers: DriverRegistry) -> Self {
+            let provider = Provider::new().await;
+            let rig = wt_rig_at(Limits::default(), drivers, provider.origin.clone()).await;
+            let source = Self::connect(&rig.kernel).await;
+            let ctx = RequestCtx::internal();
+            let create = rig.kernel.sessions.create(&ctx, full_access_claude(&rig));
+            Self {
+                request: HostedSend {
+                    project: rig.project,
+                    worktree: rig.worktree,
+                    chat: create.await.unwrap().id,
+                    command: "action".into(),
+                    message: "msg".into(),
+                    text: "hello".into(),
+                },
+                rig,
+                provider,
+                source,
+            }
+        }
+
+        async fn send(&self) -> Result<HostedStart, HostedError> {
+            let source = (self.source.1, self.source.0.id());
+            let active = |action: &mut dyn FnMut()| {
+                action();
+                true
+            };
+            let kernel = &self.rig.kernel;
+            kernel.send_hosted(source, &self.request, active).await
+        }
+
+        async fn marked(&self) -> bool {
+            has_external_root_mark(&self.rig.kernel, self.request.chat).await
+        }
+
+        async fn start(&self) -> TurnId {
+            let Ok(Started(turn)) = self.send().await else {
+                panic!("expected a confirmed start")
+            };
+            turn
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_mark_precedes_acceptance_and_survives_restart() {
+        let mut web = Web::open(slack_read_drivers()).await;
+        let db = rusqlite::Connection::open(&web.rig.kernel.deps.paths.db).unwrap();
+        let trigger = "CREATE TRIGGER check_origin BEFORE INSERT ON broker_delivery_inputs
+            WHEN NOT EXISTS (SELECT 1 FROM kv WHERE key LIKE 'remote.external-root/%')
+            BEGIN SELECT RAISE(ABORT, 'missing origin'); END;";
+        db.execute_batch(trigger).unwrap();
+        let turn = web.start().await;
+        wait::turn_ended(&web.rig.kernel, web.request.chat, turn).await;
+        web.rig.kernel = reopen_slack(&web.rig.kernel, slack_read_drivers()).await;
+        web.source = Web::connect(&web.rig.kernel).await;
+        assert!(web.marked().await);
+        assert_eq!(web.send().await, Ok(Replay(turn)));
+        db.execute_batch("UPDATE turns SET native_end=NULL;
+            UPDATE broker_delivery_owner_operations SET person_verdict='sent' WHERE person_key IS NOT NULL;").unwrap();
+        assert_eq!(web.send().await, Err(HostedError::EndUnknown));
+        db.execute_batch("UPDATE broker_delivery_owner_operations SET person_verdict=NULL;")
+            .unwrap();
+        assert_eq!(
+            web.send().await.unwrap_err().to_string(),
+            "Fleet does not know yet if this was sent. Look at the chat first."
+        );
+        web.rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_mark_failure_refuses_input() {
+        let web = Web::open(slack_read_drivers()).await;
+        let kernel = &web.rig.kernel;
+        reject_external_root_writes(kernel);
+        assert_eq!(web.send().await, Err(Refused));
+        assert!(!web.marked().await);
+        let row = kernel.sessions.get(web.request.chat).await.unwrap();
+        assert!(row.last_turn.is_none());
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_root_and_delegate_explain_github_refusal() {
+        let processes = [read_process(), read_process()];
+        let pids = processes.iter().map(|child| child.id().unwrap());
+        let web = Web::open(slack_read_drivers_with_pids(pids)).await;
+        let kernel = &web.rig.kernel;
+        let root = web.request.chat;
+        let ctx = RequestCtx::internal();
+        let request = full_access_claude(&web.rig);
+        let child = kernel.sessions.create_child(&ctx, root, request).await;
+        web.start().await;
+        let reason = "This chat has input from outside this computer, so Fleet does not lend its GitHub access here. Ask the person to start a new chat in the Fleet app for GitHub work.";
+        for id in [root, child.unwrap().id] {
+            let err = github_read(kernel, id, async {}).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::Unauthorized);
+            assert_eq!(err.message, reason);
+        }
+        kernel.shutdown().await;
+        reap_read_processes(processes).await;
+    }
+
+    #[tokio::test]
+    async fn hosted_send_denies_pending_github_reply() {
+        let web = Web::open(slack_read_drivers()).await;
+        let kernel = &web.rig.kernel;
+        let read = github_read(kernel, web.request.chat, web.start());
+        let error = Box::pin(read).await.unwrap_err();
+        assert!(web.marked().await);
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+        assert_eq!(
+            error.message,
+            "This chat has input from outside this computer, so Fleet does not lend its GitHub access here. Ask the person to start a new chat in the Fleet app for GitHub work."
+        );
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_retry_never_marks_another_root() {
+        let mut web = Web::open(slack_read_drivers()).await;
+        let kernel = &web.rig.kernel;
+        let ctx = RequestCtx::internal();
+        let request = web.rig.create_in_worktree(None);
+        let other = kernel.sessions.create(&ctx, request).await.unwrap().id;
+        web.request.text = "!wait".into();
+        let turn = web.start().await;
+        web.source = Web::connect(kernel).await;
+        assert_eq!(web.send().await, Ok(Replay(turn)));
+        assert!(!has_external_root_mark(kernel, other).await);
+        web.request.chat = other;
+        assert_ne!(web.start().await, turn);
+        assert!(web.marked().await);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_retry_precedes_busy_and_checks_message() {
+        for confirm in [true, false] {
+            let probe = Arc::new(Probe {
+                claude: true,
+                unconfirmed_native_end: (!confirm).into(),
+                ..Probe::default()
+            });
+            let mut web = Web::open(probe_registry(&probe, true)).await;
+            let id = web.request.chat;
+            let gate = async {
+                let start = || async { *probe.last_start.lock().unwrap() };
+                let turn = wait_for("dispatch", start).await;
+                let mut retry = Box::pin(web.send());
+                let early = tokio::time::timeout(Duration::from_millis(250), &mut retry).await;
+                if confirm {
+                    hold_start_event(&probe, id, turn).await;
+                } else {
+                    hold_end(&probe, id, turn, TurnOutcome::Completed).await;
+                }
+                match early {
+                    Ok(answer) => (turn, false, answer),
+                    Err(_) => (turn, true, retry.await),
+                }
+            };
+            let (first, (turn, pending, retry)) = tokio::join!(web.send(), gate);
+            assert!(pending, "first: {first:?}, early retry: {retry:?}");
+            assert_eq!(probe.starts.load(Ordering::Acquire), 1);
+            if confirm {
+                assert_eq!((first, retry), (Ok(Started(turn)), Ok(Replay(turn))));
+                web.request.text.push(' ');
+                assert_eq!(web.send().await, Err(Mismatch));
+                web.request.text.pop();
+                web.request.message.push('2');
+                assert_eq!(web.send().await, Err(Mismatch));
+                web.request.command.push('2');
+                assert_eq!(web.send().await, Err(Busy));
+            } else {
+                assert_eq!((first, retry), (Err(Unconfirmed), Err(Unconfirmed)));
+            }
+            web.rig.kernel.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_retry_across_sign_in() {
+        let mut web = Web::open(slack_read_drivers()).await;
+        let kernel = &web.rig.kernel;
+        let turn = web.start().await;
+        wait::turn_ended(kernel, web.request.chat, turn).await;
+        let (reached, release) = kernel.remote_control().hosted_reply.arm(web.request.chat);
+        let (retry, next) = tokio::join!(web.send(), async {
+            reached.await.unwrap();
+            web.provider.second_account.store(true, Ordering::SeqCst);
+            let next = Web::connect(kernel).await;
+            release.send(()).unwrap();
+            next
+        });
+        assert_eq!(retry, Err(Unauthorized));
+        assert_eq!(web.send().await, retry);
+        web.request.command.push('2');
+        assert_eq!(web.send().await, retry);
+        web.request.command.pop();
+        web.source = next;
+        assert!(matches!(web.send().await, Ok(Started(other)) if other != turn));
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_revocation_before_dispatch() {
+        let web = Web::open(slack_read_drivers()).await;
+        let kernel = &web.rig.kernel;
+        let (reached, release) = kernel.sessions.turn_checks_pause().arm(web.request.chat);
+        let (result, ()) = tokio::join!(web.send(), async {
+            reached.await.unwrap();
+            let remote = kernel.remote_control();
+            remote.disconnect_remote_session(web.source.0.id()).unwrap();
+            release.send(()).unwrap();
+        });
+        assert_eq!(result, Err(Unauthorized));
+        assert!(!web.marked().await);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_refuses_unavailable_targets() {
+        let mut web = Web::open(slack_read_drivers()).await;
+        let kernel = &web.rig.kernel;
+        let root = web.request.chat;
+        web.request.project = ProjectId::new();
+        assert_eq!(web.send().await, Err(Missing));
+        web.request.project = web.rig.project;
+        web.request.worktree = WorktreeId::new();
+        assert_eq!(web.send().await, Err(Missing));
+        web.request.worktree = web.rig.worktree;
+        let ctx = RequestCtx::internal();
+        let new = web.rig.create_in_worktree(None);
+        let child = kernel.sessions.create_child(&ctx, root, new).await.unwrap();
+        for id in [child.id, SessionId::new()] {
+            web.request.chat = id;
+            assert_eq!(web.send().await, Err(Missing));
+            assert!(!web.marked().await);
+        }
+        web.request.chat = root;
+        let input = TurnInput::text("!wait");
+        kernel.sessions.send_turn(&ctx, root, input).await.unwrap();
+        assert_eq!(web.send().await, Err(Busy));
+        assert!(!web.marked().await);
+        kernel.shutdown().await;
+    }
+
+    async fn wait_source_idle(sub: &mut Subscription, id: SessionId, turn: TurnId) {
+        loop {
+            if let EventBody::SessionUpserted(row) = next_body(sub).await
+                && row.id == id
+                && row.state == SessionState::Idle
+                && row.last_turn.is_some_and(|last| last.turn == turn)
+            {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_fork_inherits_mark_written_during_admission() {
+        let processes = [read_process(), read_process()];
+        let pids = processes.iter().map(|child| child.id().unwrap());
+        let web = Web::open(slack_read_drivers_with_pids(pids)).await;
+        let kernel = &web.rig.kernel;
+        let source = web.request.chat;
+        let ctx = RequestCtx::internal();
+        let mut sub = kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), None)
+            .unwrap();
+        let first = kernel
+            .sessions
+            .send_turn(&ctx, source, TurnInput::text("local"))
+            .await
+            .unwrap();
+        wait_source_idle(&mut sub, source, first).await;
+        wait::turn_ended(kernel, source, first).await;
+        assert!(!web.marked().await);
+
+        let (admitted, release) = kernel.sessions.fork_admitted_pause().arm(source);
+        let (fork, ()) = tokio::join!(kernel.sessions.fork(&ctx, source), async {
+            admitted.await.unwrap();
+            let turn = web.start().await;
+            wait_source_idle(&mut sub, source, turn).await;
+            wait::turn_ended(kernel, source, turn).await;
+            release.send(()).unwrap();
+        });
+        let fork = fork.unwrap();
+        assert!(has_external_root_mark(kernel, fork.id).await);
+        let err = github_read(kernel, fork.id, async {}).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unauthorized);
+        assert_eq!(
+            err.message,
+            "This chat has input from outside this computer, so Fleet does not lend its GitHub access here. Ask the person to start a new chat in the Fleet app for GitHub work."
+        );
+        kernel.shutdown().await;
+        reap_read_processes(processes).await;
+    }
+
+    #[tokio::test]
+    async fn hosted_fork_refuses_when_post_hold_mark_read_fails() {
+        let web = Web::open(slack_read_drivers()).await;
+        let kernel = &web.rig.kernel;
+        let source = web.request.chat;
+        let ctx = RequestCtx::internal();
+        let mut sub = kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), None)
+            .unwrap();
+        let first = kernel
+            .sessions
+            .send_turn(&ctx, source, TurnInput::text("local"))
+            .await
+            .unwrap();
+        wait_source_idle(&mut sub, source, first).await;
+        wait::turn_ended(kernel, source, first).await;
+        assert!(!web.marked().await);
+
+        let (admitted, release) = kernel.sessions.fork_admitted_pause().arm(source);
+        let (fork, ()) = tokio::join!(kernel.sessions.fork(&ctx, source), async {
+            admitted.await.unwrap();
+            let db = rusqlite::Connection::open(&kernel.deps.paths.db).unwrap();
+            let key = fleet_store::kv::external_root_key(source);
+            db.execute("INSERT INTO kv(key, value) VALUES (?1, 'invalid')", [key])
+                .unwrap();
+            release.send(()).unwrap();
+        });
+        assert!(fork.is_err());
+        let rows = kernel
+            .sessions
+            .list(SessionFilter::default(), PageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.items.len(), 1);
+        assert_eq!(rows.items[0].id, source);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_late_refusal_settles_committed_input() {
+        use std::sync::atomic::AtomicBool;
+
+        let probe = Arc::new(Probe {
+            claude: true,
+            pause_after_start: Some(false),
+            ..Probe::default()
+        });
+        let web = Web::open(probe_registry(&probe, true)).await;
+        let kernel = &web.rig.kernel;
+        let id = web.request.chat;
+        let fail_once = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let source = (web.source.1, web.source.0.id());
+        let send = kernel.send_hosted(source, &web.request, {
+            let fail_once = Arc::clone(&fail_once);
+            let active = Arc::clone(&active);
+            move |action: &mut dyn FnMut()| {
+                if fail_once.swap(false, Ordering::AcqRel) || !active.load(Ordering::Acquire) {
+                    return false;
+                }
+                action();
+                true
+            }
+        });
+        let (result, ()) = tokio::join!(send, async {
+            probe.paused.notified().await;
+            let (second_pass, release) = kernel.sessions.verdicts_pause().arm(id);
+            fail_once.store(true, Ordering::Release);
+            probe.proceed.notify_one();
+            second_pass.await.unwrap();
+            active.store(false, Ordering::Release);
+            release.send(()).unwrap();
+        });
+        assert_eq!(result, Err(Unauthorized));
+        assert!(probe.denied.load(Ordering::Acquire));
+        assert_eq!(probe.starts.load(Ordering::Acquire), 0);
+
+        let ctx = RequestCtx::internal();
+        let proceed = async {
+            probe.paused.notified().await;
+            probe.proceed.notify_one();
+            std::future::pending::<()>().await;
+        };
+        let follow = tokio::select! {
+            res = kernel.sessions.send_turn(&ctx, id, TurnInput::text("after")) => res,
+            () = proceed => unreachable!(),
+        };
+        assert!(
+            follow.is_ok(),
+            "chat stayed busy after late refusal: {follow:?}"
+        );
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_distinguishes_inactive_chats_from_busy() {
+        let web = Web::open(slack_read_drivers()).await;
+        let kernel = &web.rig.kernel;
+        let root = web.request.chat;
+        kernel.sessions.park(root).await.unwrap();
+        assert_eq!(web.send().await, Err(HostedError::NotRunning));
+        assert!(!web.marked().await);
+        assert_eq!(
+            HostedError::NotRunning.to_string(),
+            "This chat is not running. Waiting will not help. No message was sent."
+        );
+        kernel.sessions.stop(root).await.unwrap();
+        assert_eq!(web.send().await, Err(HostedError::NotRunning));
+        assert!(!web.marked().await);
+        let mut row = kernel.sessions.get(root).await.unwrap();
+        row.state = SessionState::Failed {
+            reason: "fixture".into(),
+        };
+        kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertSession(row))
+            .await
+            .unwrap();
+        assert_eq!(web.send().await, Err(HostedError::NotRunning));
+        assert!(!web.marked().await);
+        kernel.shutdown().await;
+    }
+
     async fn github_read_code(kernel: &Kernel, id: SessionId) -> ErrorCode {
-        fleet_daemon::server::github_session_read_fixture(kernel, id)
+        fleet_daemon::server::github_session_read_fixture(kernel, id, async {})
             .await
             .unwrap_err()
             .code
