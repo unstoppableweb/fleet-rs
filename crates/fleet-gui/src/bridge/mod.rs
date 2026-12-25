@@ -1502,7 +1502,7 @@ impl Bridge {
                     self.mailbox.push(Update::ApprovalEdited(Err(busy.into())))
                 }
                 Command::ListApprovals(read, _) => {
-                    self.mailbox.push(Update::Approvals(read, Err(busy.into())))
+                    self.mailbox.push(Update::Approvals(read, Err(busy.into())));
                 }
                 // The plugin manager's page is waiting for this one: answer it.
                 Command::Plugin { id, .. } => self.mailbox.push(Update::PluginDone {
