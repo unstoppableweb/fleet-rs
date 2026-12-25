@@ -197,7 +197,7 @@ impl Inner {
                 holder: e.holder,
                 actual_state: e.actual_state,
                 unsupported_feature: e.unsupported_feature.map(Into::into),
-                local_work: e.local_work,
+                local_work: e.local_work.into(),
                 not_sent: false,
                 unsent_cause: None,
                 harness_open: false,
