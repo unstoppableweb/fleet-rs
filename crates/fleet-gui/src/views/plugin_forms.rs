@@ -682,6 +682,7 @@ impl SourceDialog {
 pub(super) struct ConfirmRemovePlugin {
     state: Entity<AppState>,
     approval: Option<fleet_core::plugins::ApprovalKey>,
+    _watch: Subscription,
     plugin: CompactString,
     focus: FocusHandle,
 }
@@ -705,6 +706,11 @@ impl ConfirmRemovePlugin {
             .unwrap_or_default();
         Self {
             approval: state.read(cx).manager.disable.clone(),
+            _watch: cx.observe(&state, |this, state, cx| {
+                if this.approval.is_some() && this.approval != state.read(cx).manager.disable {
+                    cx.emit(DismissEvent);
+                }
+            }),
             state,
             plugin,
             focus: cx.focus_handle(),

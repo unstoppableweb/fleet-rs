@@ -527,6 +527,7 @@ fn approval_shots(
 ) -> Result<()> {
     use crate::bridge::Command;
     use fleet_core::plugins::{ApprovalAction, ApprovalPage, ApprovalRow, ApprovalScope};
+    use fleet_protocol::{Catalog, EventBody};
     let mut capture = |app: &mut HeadlessApp, label: &str, page: &ApprovalPage| -> Result<()> {
         let read = app.with_state(|s, _| s.manager.approval_read);
         app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
@@ -596,6 +597,17 @@ fn approval_shots(
             let both = counts.is_some_and(|text| text.contains("1 on, 1 off"));
             expect(!busy && both, "show both counts before confirmation")?;
             capture(app, "confirm", &page)?;
+            let changed = EventBody::CatalogChanged(Catalog::Plugins);
+            app.push(&mut vec![Update::Event(changed)]);
+            app.settle();
+            let refresh = app.with_state(|state, _| state.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(refresh, Ok(page.clone()))]);
+            app.settle();
+            expect(
+                !app.has_overlay() && app.with_state(|state, _| state.manager.after.is_none()),
+                "page one must close Disable and replace the older page",
+            )?;
+            app.with_state(|state, cx| state.request_approval(key.clone(), action, cx));
             app.with_state(|s, cx| s.read_approvals(None, cx));
             expect(!app.has_overlay(), "refresh left Disable open")?;
             let read = app.with_state(|s, _| s.manager.approval_read);

@@ -235,6 +235,7 @@ pub struct ManagerModel {
     pub(crate) disable: Option<fleet_core::plugins::ApprovalKey>,
     pub(crate) approvals: Option<Result<fleet_core::plugins::ApprovalPage, String>>,
     pub(crate) after: Option<fleet_core::plugins::ApprovalCursor>,
+    pub(crate) approval_floor: u64,
     pub(crate) approval_read: u64,
     pub(crate) editing: bool,
     pub(crate) approval_note: Option<Result<String, String>>,

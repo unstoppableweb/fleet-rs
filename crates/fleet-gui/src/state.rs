@@ -1156,9 +1156,17 @@ impl AppState {
                     true
                 }
                 Update::Approvals(read, result) => {
-                    if read != self.manager.approval_read {
+                    let first = self.manager.approval_floor;
+                    let latest = self.manager.approval_read;
+                    let cursor = read == first && self.manager.after.is_some();
+                    if !(first..=latest).contains(&read) || (cursor && read != latest) {
                         continue;
                     }
+                    if read > first {
+                        self.manager.after = None;
+                        self.clear_approval_confirmation();
+                    }
+                    self.manager.approval_floor = read;
                     self.manager.approvals = Some(result);
                     true
                 }
@@ -2413,17 +2421,20 @@ impl AppState {
 
     fn load_approvals(&mut self, after: Option<ApprovalCursor>, cx: &mut Context<'_, Self>) {
         self.manager.approval_read += 1;
+        let read = self.manager.approval_read;
+        self.manager.approval_floor = read;
         self.manager.after.clone_from(&after);
+        self.manager.approvals = None;
+        self.clear_approval_confirmation();
+        self.send_command(Command::ListApprovals(read, after), cx);
+    }
+
+    fn clear_approval_confirmation(&mut self) {
         if self.manager.disable.take().is_some()
             && matches!(self.overlay, Some(OverlayRequest::RemovePlugin))
         {
             self.overlay = None;
         }
-        if self.manager.approvals.take().is_some() {
-            cx.notify();
-        }
-        let read = self.manager.approval_read;
-        self.send_command(Command::ListApprovals(read, after), cx);
     }
 
     pub(crate) fn request_approval(
@@ -2543,7 +2554,8 @@ impl AppState {
             self.send_command(command, cx);
         }
         if usage && self.plugins_page_open() {
-            self.load_approvals(None, cx);
+            self.manager.approval_read += 1;
+            self.send_command(Command::ListApprovals(self.manager.approval_read, None), cx);
         }
         // Numbered by the page, so not in the list above.
         if canopy {
