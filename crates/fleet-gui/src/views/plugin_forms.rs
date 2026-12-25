@@ -704,10 +704,12 @@ impl ConfirmRemovePlugin {
             .staged_removal()
             .cloned()
             .unwrap_or_default();
+        let staged = state.read(cx).manager.disable.as_ref();
         Self {
-            approval: state.read(cx).manager.disable.clone(),
+            approval: staged.map(|row| row.key.clone()),
             _watch: cx.observe(&state, |this, state, cx| {
-                if this.approval.is_some() && this.approval != state.read(cx).manager.disable {
+                let staged = state.read(cx).manager.disable.as_ref().map(|row| &row.key);
+                if this.approval.is_some() && this.approval.as_ref() != staged {
                     cx.emit(DismissEvent);
                 }
             }),

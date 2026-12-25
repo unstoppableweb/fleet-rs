@@ -1176,12 +1176,17 @@ impl AppState {
                             continue;
                         }
                         self.manager.after = None;
-                        if let Some(key) = &self.manager.disable
-                            && let Some(row) = self.manager.approval(key)
-                            && !result.as_ref().is_ok_and(|page| page.rows.contains(row))
-                        {
-                            self.clear_approval_confirmation();
-                            self.manager.refresh_note = Some("Approval changed. Check it again.");
+                        if let (Some(staged), Ok(page)) = (&self.manager.disable, &result) {
+                            let key = &staged.key;
+                            let current = page
+                                .rows
+                                .iter()
+                                .find(|row| row.key.scope == key.scope && row.key.id == key.id);
+                            if current.map_or(page.next.is_none(), |row| row != staged) {
+                                self.clear_approval_confirmation();
+                                self.manager.refresh_note =
+                                    Some("Approval changed. Check it again.");
+                            }
                         }
                     }
                     if let (Some(key), Ok(page)) = (&self.manager.removed, &result)
@@ -2480,7 +2485,10 @@ impl AppState {
         cx: &mut Context<'_, Self>,
     ) {
         if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
-            self.manager.disable = Some(key);
+            let Some(row) = self.manager.approval(&key) else {
+                return;
+            };
+            self.manager.disable = Some(row.clone());
             self.overlay = Some(OverlayRequest::RemovePlugin);
             cx.notify();
         } else {
@@ -2504,7 +2512,7 @@ impl AppState {
             self.manager.removed = None;
             if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
                 self.manager.removed = Some(key.clone());
-                let row = self.manager.approval(&key);
+                let row = self.manager.disable.as_ref();
                 let scope = row.map_or("this project", |row| row.scope_label.as_str());
                 let change = format!("Approval for {} is off in {scope}.", key.id);
                 self.manager.project_change = Some(change);
