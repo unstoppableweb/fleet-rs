@@ -163,6 +163,10 @@ pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Ga
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
+pub(crate) static AFTER_MODE_SWITCH: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
 pub(crate) static BEFORE_EDIT_REPLY: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 

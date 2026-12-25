@@ -333,7 +333,6 @@ async fn codex_two_thread_identity() {
         sessions.create(&ctx, request).await.unwrap().id
     };
     let first = open("first").await;
-    let second = open("second").await;
     let command = format!(
         "FLEET_NO_START=1 fleet --home '{}' --json status | jq -er '.caller.session'",
         home.to_str().unwrap().replace('\'', "'\\''")
@@ -341,10 +340,11 @@ async fn codex_two_thread_identity() {
     let prompt = format!(
         "Run this exact command once in the shell: {command}\nDo nothing else. Reply only with OK."
     );
-    let process = sessions.harness_identities(second);
-    assert!(!process.unresolved);
-    assert_eq!(process.identities.len(), 1);
-    let check_pair = async |peer| {
+    let check_pair = async |peer, name: &str| {
+        let process = sessions.harness_identities(peer);
+        assert!(!process.unresolved);
+        assert_eq!(process.identities.len(), 1);
+        let second = open(name).await;
         assert_ne!(peer, second);
         let check_process = || {
             assert_eq!(driver.pool().stats().leased, 2);
@@ -396,18 +396,19 @@ async fn codex_two_thread_identity() {
                 .and_then(|text| text.trim().parse::<fleet_core::SessionId>().ok());
             assert_eq!(observed, Some(id));
         }
+        sessions.park(second).await.unwrap();
     };
-    check_pair(first).await;
+    check_pair(first, "start-peer").await;
     sessions.park(first).await.unwrap();
     sessions
         .resume(&ctx, first, StopScope::Session)
         .await
         .unwrap();
-    check_pair(first).await;
+    check_pair(first, "resume-peer").await;
     sessions.park(first).await.unwrap();
     let fork = sessions.fork(&ctx, first).await.unwrap();
     assert_ne!(fork.id, first);
-    check_pair(fork.id).await;
+    check_pair(fork.id, "fork-peer").await;
     drop(stop);
     task.await.unwrap().unwrap();
 }

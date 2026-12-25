@@ -2549,6 +2549,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
 
     enum PoolChange {
         Lower,
+        Switching,
         Reopen,
         Join,
     }
@@ -2614,9 +2615,19 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         } else {
             assert_eq!(baseline.unwrap_err().code, ErrorCode::Unavailable);
         }
+        let mut lower = Box::pin(lower_mode(&rig, sibling));
+        let mut publish = None;
         let update = async {
             match change {
-                PoolChange::Lower => lower_mode(&rig, sibling).await?,
+                PoolChange::Lower => lower.as_mut().await?,
+                PoolChange::Switching => {
+                    let (switched, release) = crate::sessions::AFTER_MODE_SWITCH.arm(sibling);
+                    publish = Some(release);
+                    tokio::select! {
+                        result = &mut lower => panic!("missing mode switch: {result:?}"),
+                        reached = switched => reached.unwrap(),
+                    }
+                }
                 PoolChange::Reopen => {
                     sessions.park(rig.id).await?;
                     sessions
@@ -2646,6 +2657,10 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         ))
         .await
         .unwrap();
+        if let Some(release) = publish {
+            release.send(()).unwrap();
+            lower.await.unwrap();
+        }
         assert_eq!(reply.result.unwrap_err().code, ErrorCode::Unauthorized);
         stub.allow_view();
         assert_eq!(read().await.unwrap_err().code, ErrorCode::Unauthorized);
@@ -2673,10 +2688,42 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     pooled_replies! {
         queued_view_lower: Lower, 99;
         queued_error_lower: Lower, 100;
+        queued_view_switching: Switching, 99;
+        queued_error_switching: Switching, 100;
         queued_view_reopen: Reopen, 99;
         queued_error_reopen: Reopen, 100;
         queued_view_join: Join, 99;
         queued_error_join: Join, 100;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_view_retry() {
+        use crate::github::tests::inflight::SlowGithub;
+
+        let stub = SlowGithub::start().await.unwrap();
+        let mut config = stub.config();
+        config.graphql_url = format!("{}/retry", config.api_base);
+        let rig = Fixture::open_with(
+            HarnessKind::Codex,
+            PermissionMode::FullAccess,
+            false,
+            false,
+            Some(config),
+        )
+        .await;
+        let sibling = pool_member(&rig, false).await;
+        let mut read = Box::pin(rig.kernel.handle(&rig.ctx, github_view(99)));
+        tokio::select! {
+            result = &mut read => panic!("missing first request: {result:?}"),
+            started = stub.sweep_started() => started.unwrap(),
+        }
+        lower_mode(&rig, sibling).await.unwrap();
+        stub.allow_view();
+        tokio::select! {
+            result = read => assert!(result.is_err()),
+            started = stub.sweep_started() => panic!("unexpected retry: {started:?}"),
+        }
+        rig.kernel.shutdown().await;
     }
 
     async fn github_delegate(

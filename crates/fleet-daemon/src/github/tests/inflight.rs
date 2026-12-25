@@ -50,6 +50,7 @@ impl SlowGithub {
                                 let release = Arc::clone(&release);
                                 async move {
                                     let graphql = request.method() == Method::POST;
+                                    let retry = request.uri().path() == "/retry";
                                     let lookup = graphql || request.uri().query().is_some_and(|query| query.starts_with("head="));
                                     // Never retain Authorization or other headers.
                                     let _ = request.into_body().collect().await?;
@@ -80,6 +81,9 @@ impl SlowGithub {
                                         json!([])
                                     };
                                     let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+                                    if retry {
+                                        *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+                                    }
                                     if !graphql {
                                         let headers = response.headers_mut();
                                         headers.insert("x-ratelimit-limit", hyper::header::HeaderValue::from_static("5000"));
@@ -118,7 +122,7 @@ impl SlowGithub {
         self.release.add_permits(1);
     }
 
-    async fn sweep_started(&self) -> TestResult {
+    pub(crate) async fn sweep_started(&self) -> TestResult {
         tokio::time::timeout(Duration::from_secs(5), self.started.acquire())
             .await??
             .forget();

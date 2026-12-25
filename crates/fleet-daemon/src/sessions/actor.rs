@@ -3315,6 +3315,8 @@ impl Actor {
             CALL_TIMEOUT,
         )
         .await?;
+        #[cfg(test)]
+        super::AFTER_MODE_SWITCH.pause(self.id).await;
         self.live.set_applied_mode(mode);
         Ok(())
     }
