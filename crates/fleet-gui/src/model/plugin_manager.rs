@@ -25,6 +25,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path};
 
 use compact_str::CompactString;
+use fleet_core::plugins::{ApprovalKey, ApprovalRow};
 use fleet_core::plugins::{
     CatalogEffect, MarketplacePreview, PluginEntry, PluginInventory, PluginLayoutKind,
     PluginMember, PluginSource, PluginUpdate, PluginUsage,
@@ -232,6 +233,12 @@ pub struct EnableOffer {
 /// The manager page's data. Lives in `AppState`.
 #[derive(Debug, Default)]
 pub struct ManagerModel {
+    pub(crate) disable: Option<ApprovalKey>,
+    pub(crate) approvals: Option<Result<fleet_core::plugins::ApprovalPage, String>>,
+    pub(crate) after: Option<fleet_core::plugins::ApprovalCursor>,
+    pub(crate) editing: bool,
+    pub(crate) project_change: Option<String>,
+    pub(crate) approval_note: Option<Result<String, String>>,
     usage: Option<Vec<PluginUsage>>,
     running: Option<Running>,
     finished: Option<Finished>,
@@ -249,7 +256,7 @@ impl ManagerModel {
         request: PluginRequest,
         catalog: Option<&[PluginEntry]>,
     ) -> Option<u64> {
-        if self.running.is_some() {
+        if self.is_busy() {
             return None;
         }
         self.next_id += 1;
@@ -322,7 +329,7 @@ impl ManagerModel {
     /// Whether an operation is in flight.
     #[must_use]
     pub const fn is_busy(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.editing
     }
 
     /// The operation that ended last.
@@ -419,7 +426,20 @@ impl ManagerModel {
 
     /// Stages the plugin the removal dialog is about to ask about.
     pub fn stage_removal(&mut self, plugin: CompactString) {
+        self.disable = None;
         self.removal = Some(plugin);
+    }
+
+    pub(crate) fn approval(&self, key: &ApprovalKey) -> Option<&ApprovalRow> {
+        let rows = &self.approvals.as_ref()?.as_ref().ok()?.rows;
+        rows.iter().find(|row| row.key == *key)
+    }
+
+    pub(crate) fn confirmation(&self, key: &ApprovalKey) -> Option<String> {
+        let row = self.approval(key)?;
+        let copies = row.session_copies.as_ref()?;
+        let scope = &row.scope_label;
+        Some(format!("{scope} · Session copies stay approved: {copies}."))
     }
 
     /// The plugin staged for removal.

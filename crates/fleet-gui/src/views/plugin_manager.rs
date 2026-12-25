@@ -555,6 +555,102 @@ fn catalog(
     list.into_any_element()
 }
 
+fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement>) {
+    use fleet_core::plugins::{ApprovalAction, ApprovalScope};
+    let manager = &app.manager;
+    let data = match &manager.approvals {
+        Some(Ok(data)) => data,
+        Some(Err(error)) => {
+            page.push(Notice::new(NoticeIntent::Attention, error.clone()).into_any_element());
+            return;
+        }
+        None => return,
+    };
+    if let Some(result) = &manager.approval_note {
+        let notice = match result {
+            Ok(text) => Notice::new(NoticeIntent::Neutral, text.clone()),
+            Err(text) => Notice::new(NoticeIntent::Destructive, text.clone()),
+        };
+        page.push(notice.into_any_element());
+    }
+    let title = if let Some((on, off)) = data.session_totals {
+        let new = data.unseen;
+        format!("Extension approvals · {new} new · Sessions: {on} on, {off} off")
+    } else {
+        let text = "The running Fleet daemon is older than this app and cannot list switched-off copies. Restart Fleet to see them.";
+        page.push(Notice::new(NoticeIntent::Attention, text).into_any_element());
+        "Extension approvals".to_owned()
+    };
+    if data.rows.is_empty() && manager.after.is_none() && data.session_totals.is_some() {
+        let empty = EmptyState::new(IconName::Puzzle, "No current extension approvals");
+        page.push(div().h(px(RESERVED_HEIGHT)).child(empty).into_any_element());
+        return;
+    }
+    let mut list = EntryList::new(title);
+    for (index, row) in data.rows.iter().enumerate() {
+        let stamp = &row.approval.stamp;
+        let time = stamp.changed_at.map(format::utc);
+        let time = time.as_deref().unwrap_or("Unknown time");
+        let origin = stamp.origin.as_deref().unwrap_or("unknown source");
+        let caller = stamp.changed_by.as_deref().unwrap_or("unknown caller");
+        let name = row.requester.as_deref().unwrap_or("untitled");
+        let session = stamp.session.map(|id| format!(" {name:?} {id}"));
+        let session = session.as_deref().unwrap_or_default();
+        let action = |label: &'static str, edit| {
+            let state = state.clone();
+            let key = row.key.clone();
+            let needs_counts = edit == ApprovalAction::Disable
+                && matches!(key.scope, ApprovalScope::Project(_))
+                && row.session_copies.is_none();
+            let id = gpui::SharedString::from(format!("{label}-{key:?}"));
+            Button::new(id, label)
+                .aria_label(format!("{label}: {row}"))
+                .size(ButtonSize::Compact)
+                .variant(ButtonVariant::GhostQuiet)
+                .disabled(manager.is_busy() || needs_counts)
+                .tooltip(Some(row.to_string()))
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| s.request_approval(key.clone(), edit, cx));
+                })
+        };
+        let prefix = if stamp.seen { "" } else { "New · " };
+        let status = if row.enabled { "On" } else { "Off" };
+        let mode = row.approval.mode.as_str().replace('_', " ");
+        let copies = row
+            .session_copies
+            .as_ref()
+            .map(|counts| format!(" · Sessions: {counts}"))
+            .unwrap_or_default();
+        let mut entry = Entry::new(("approval", index), format!("{prefix}{}", row.key.id))
+            .version(format!("{status} · {mode}{copies}"))
+            .summary(row.scope_label.clone())
+            .facts(format!("{time} · {origin} · {caller}{session}"));
+        if !stamp.seen {
+            entry = entry.action(action("Mark seen", ApprovalAction::Seen));
+        }
+        list = list.entry(entry.action(action("Disable", ApprovalAction::Disable)));
+    }
+    let warning = "Disabling a project approval does not disable session copies.";
+    let note = Notice::new(NoticeIntent::Neutral, warning)
+        .body("The notice reports a change. It does not prove who made it.");
+    let mut links = div().flex().gap(px(space::TIGHT));
+    let newest = manager.after.as_ref().map(|_| ("Newest", None));
+    let older = data.next.clone().map(|key| ("Older", Some(key)));
+    for (label, after) in newest.into_iter().chain(older) {
+        let state = state.clone();
+        links = links.child(
+            Button::new(label, label)
+                .size(ButtonSize::Compact)
+                .disabled(manager.is_busy())
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| s.read_approvals(after.clone(), cx));
+                }),
+        );
+    }
+    page.push(note.trailing(links).into_any_element());
+    page.push(list.into_any_element());
+}
+
 /// The page's sections, in order.
 pub(super) fn page(
     app: &AppState,
@@ -569,6 +665,7 @@ pub(super) fn page(
         page.push(super::action_error::notice(error.to_owned(), state).into_any_element());
     }
     page.extend(status(app, state, t));
+    approvals(app, state, &mut page);
     match plugins {
         None => page.push(div().w_full().h(px(RESERVED_HEIGHT)).into_any_element()),
         Some([]) => page.push(empty(state)),
