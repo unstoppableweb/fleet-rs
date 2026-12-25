@@ -525,7 +525,7 @@ fn approval_shots(
     app: &mut HeadlessApp,
     shot: &mut impl FnMut(&mut HeadlessApp, &str) -> Result<()>,
 ) -> Result<()> {
-    use crate::bridge::Command;
+    use crate::bridge::{Command, ConnState, demo_daemon_summary};
     use fleet_core::plugins::{ApprovalAction, ApprovalPage, ApprovalRow, ApprovalScope};
     use fleet_protocol::{Catalog, EventBody};
     let mut capture = |app: &mut HeadlessApp, label: &str, page: &ApprovalPage| -> Result<()> {
@@ -655,9 +655,29 @@ fn approval_shots(
             app.settle();
             let kept = app.with_state(|s, _| s.manager.approval_note == reason);
             expect(kept, "keep the reason after a refresh")?;
+            app.push(&mut vec![
+                Update::Conn(ConnState::Reconnecting { attempt: 1 }),
+                Update::Conn(ConnState::Connected(demo_daemon_summary())),
+            ]);
+            app.settle();
+            let kept = app.with_state(|s, _| {
+                s.manager.approval_read > read && s.manager.approval_note == reason
+            });
+            expect(kept, "reconnect requests approvals and keeps the reason")?;
+            capture(app, "changed", &page)?;
+            let kept = app.with_state(|s, _| s.manager.approval_note == reason);
+            expect(kept, "keep the reason after reconnect")?;
             app.with_state(|state, cx| state.request_approval(key.clone(), action, cx));
+            let cleared = app.with_state(|s, _| s.manager.approval_note.is_none());
+            expect(cleared, "a new action clears the reason")?;
             app.with_state(|s, cx| s.read_approvals(None, cx));
             expect(!app.has_overlay(), "refresh left Disable open")?;
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Err("busy".into()))]);
+            app.settle();
+            let failed = app.with_state(|s, _| matches!(&s.manager.approvals, Some(Err(_))));
+            expect(failed, "a failed manual refresh leaves the list empty")?;
+            app.with_state(|s, cx| s.read_approvals(None, cx));
             let read = app.with_state(|s, _| s.manager.approval_read);
             app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
             app.settle();
@@ -701,8 +721,11 @@ fn approval_shots(
         expect(visible, "the current rows must stay visible")?;
     }
     let note = app.with_state(|s, _| s.manager.approval_note.clone());
-    let kept = matches!(note, Some(Ok(text)) if text.contains("1 on, 1 off"));
-    expect(kept, "project approval notice")?;
+    let kept = matches!(note, Some(Ok(text)) if text.contains(" UTC. Session copies at removal: 1 on, 1 off."));
+    expect(
+        kept,
+        "project approval notice shows a UTC time and copy counts",
+    )?;
     capture(app, "disabled", &page)?;
     page.session_totals = None;
     page.rows.retain(|row| row.enabled);

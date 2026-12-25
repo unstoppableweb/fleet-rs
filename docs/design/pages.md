@@ -137,9 +137,11 @@ plugins & skills panel ([overlays](overlays.md)).
 | Empty     | `EmptyState` with **Add marketplace** and **Add plugin** (`Secondary`: the header's `Primary` is the one on the view) |
 
 **Older** continues the same snapshot. **Newest** or an edit starts a new list.
-An expired cursor loads page one. A failed refresh keeps the page with a notice.
-Only a changed row or its absence from a complete list closes the **Remove approval**
-dialog, not a plugin removal dialog. Without snapshot support,
+An expired cursor loads page one. A refresh after a catalog change keeps the
+list and shows a notice if the request fails. A manual refresh clears the list
+and closes any **Remove approval** dialog before it requests page one. A refresh
+after a catalog change closes that dialog only if the row changes or is absent
+from a complete list. Without snapshot support,
 the app accepts only a complete first page. Otherwise it asks for a daemon restart.
 
 While an operation runs every action on the page is disabled; the catalog is
