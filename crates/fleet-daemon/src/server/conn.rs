@@ -2537,9 +2537,9 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         let kernel = rig.kernel.clone();
         let reply = queued_reply(kernel, child, github_view(99), false, false, Some(mark));
         let result = Box::pin(reply).await.unwrap().result;
-        assert!(result.is_err_and(
-            |err| err.message == fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL
-        ));
+        // The fixture also adds its hint about an earlier fleetd run.
+        let refusal = fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL;
+        assert!(result.is_err_and(|err| err.message.starts_with(refusal)));
         let other = open().await;
         let (peer, mut control) = github_delegate(&other, mode).await;
         stub.allow_view();
