@@ -480,7 +480,7 @@ impl Inner {
     /// What `parent`'s batching timer does when it fires, done now (tests
     /// force the moment it happens at).
     /// `None`: nothing to deliver.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) async fn deliver_now(self: &Arc<Self>, parent: SessionId) -> Option<Delivery> {
         let life = self.claim_batch(parent)?;
         Some(self.deliver_claimed(parent, None, life, false).await)
@@ -488,7 +488,7 @@ impl Inner {
 
     /// Marks `parent`'s batch as being delivered: its life, or `None` if
     /// it is empty or claimed already.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn claim_batch(&self, parent: SessionId) -> Option<Life> {
         let mut st = self.state.lock();
         match st.notices.get_mut(&parent) {

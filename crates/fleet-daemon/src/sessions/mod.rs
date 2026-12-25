@@ -1014,6 +1014,21 @@ impl SessionManager {
             .map(|(turn, _, life)| (turn, life))
     }
 
+    #[cfg(feature = "test-support")]
+    pub async fn checked_test_send(&self, id: SessionId) -> ServiceResult<TurnId> {
+        let ctx = RequestCtx::internal();
+        let check = crate::reach::CommitCheck {
+            gate: Arc::new(|submit| {
+                submit();
+                true
+            }),
+            direct_slack: false,
+        };
+        let guard: crate::reach::SendGuard = Arc::new(|| Box::pin(async { Ok(()) }));
+        let input = TurnInput::text("pending");
+        self.send_checked(&ctx, id, input, guard, check).await
+    }
+
     pub(crate) async fn send_checked(
         &self,
         ctx: &RequestCtx,
@@ -1212,7 +1227,7 @@ impl SessionManager {
                     turn: Some(turn),
                     dispatch_fence: Some(dispatch_fence),
                     explicit: true,
-                    interactive_person: true,
+                    interactive_person: origin == OpenOrigin::Person,
                     ..ops::TurnPlan::default()
                 },
             )

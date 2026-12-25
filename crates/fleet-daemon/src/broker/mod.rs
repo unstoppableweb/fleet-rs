@@ -1050,6 +1050,11 @@ impl Broker {
     }
 
     #[cfg(feature = "test-support")]
+    pub async fn deliver_report_for_test(&self, id: SessionId) -> bool {
+        self.inner.deliver_now(id).await == Some(notice::Delivery::Delivered)
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn has_pending_report_for_test(&self, parent: SessionId) -> bool {
         self.inner
             .state

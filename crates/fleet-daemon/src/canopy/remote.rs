@@ -24,6 +24,7 @@ use fleet_core::{
     },
 };
 use fleet_harness::endpoint::Secret;
+use fleet_harness::spi::CommitGate;
 use fleet_protocol::{Catalog, RequestBody, ResponseBody};
 use fleet_relay::{
     DeviceId, Identity,
@@ -72,7 +73,7 @@ struct SlackPending {
     message: String,
     mode: fleet_core::model::PermissionMode,
     source: Option<(u64, String)>,
-    active: crate::reach::CommitCheck,
+    active: CommitGate,
     account: String,
     id: String,
     result: watch::Receiver<Option<SlackReply>>,
@@ -346,6 +347,7 @@ pub struct RemoteService {
     slack_imported: tokio::sync::Mutex<bool>,
     tasks: TaskTracker,
     inner: Mutex<Inner>,
+    slack_level: Mutex<(Option<String>, MessagingMode)>,
     run: watch::Sender<Option<RemoteRun>>,
     name: watch::Sender<String>,
 }
@@ -403,6 +405,7 @@ impl RemoteService {
             canopy: OnceLock::new(),
             commit: tokio::sync::Mutex::new(()),
             slack_imported: tokio::sync::Mutex::new(false),
+            slack_level: Mutex::default(),
             tasks: TaskTracker::new(),
             run: watch::channel(None).0,
             name: watch::channel(settings.name.clone()).0,
@@ -524,6 +527,33 @@ impl RemoteService {
         let key = format!("remote.external-root/{id}");
         let write = WriteCmd::PutKv { key, value: vec![] };
         self.store.write(write).await.map(|_| ())
+    }
+
+    pub(crate) async fn slack_turn_gate(
+        self: &Arc<Self>,
+        root: SessionId,
+        binding: &tokio::sync::OnceCell<Option<(String, String)>>,
+        mode: fleet_core::model::PermissionMode,
+    ) -> Option<CommitGate> {
+        if mode.within(fleet_core::model::PermissionMode::Ask) {
+            return None;
+        }
+        let read =
+            binding.get_or_try_init(|| load(&self.store, format!("remote.slack-owner/{root}")));
+        let account = match read.await {
+            Ok(None) => return None,
+            Ok(Some((origin, account))) if origin == self.origin.key() => account.clone(),
+            _ => return Some(Arc::new(|_| false)),
+        };
+        let remote = self.clone();
+        Some(Arc::new(move |submit| {
+            let level = remote.slack_level.lock();
+            if level.0.as_ref() != Some(&account) || !mode.within(level.1.session_mode()) {
+                return false;
+            }
+            submit();
+            true
+        }))
     }
 
     pub(crate) async fn is_external_root(&self, id: SessionId) -> ServiceResult<bool> {
@@ -856,7 +886,7 @@ impl RemoteService {
         let active = pending.active.clone();
         let source = pending.source.clone();
         let mode = pending.mode;
-        let authorize: crate::reach::CommitCheck = Arc::new(move |action| {
+        let authorize: CommitGate = Arc::new(move |action| {
             let inner = owner.inner.lock();
             let settings = &inner.messaging.settings;
             !inner.stopped
@@ -941,6 +971,11 @@ impl RemoteService {
             };
             let id = SessionId::new();
             self.mark_external_root(id).await.map_err(|_| REFUSED)?;
+            let value =
+                serde_json::to_vec(&(self.origin.key(), &pending.account)).map_err(|_| REFUSED)?;
+            let key = format!("remote.slack-owner/{id}");
+            let write = self.store.write(WriteCmd::PutKv { key, value });
+            write.await.map_err(|_| REFUSED)?;
             ctx.create_id = Some(id);
             let id = match sessions.create(&ctx, request).await {
                 Ok(row) => row.id,
@@ -1012,7 +1047,11 @@ impl RemoteService {
                 let _ = wait.await;
             }
         }
-        let send = sessions.send_checked(&ctx, id, input, guard, current);
+        let check = crate::reach::CommitCheck {
+            gate: current,
+            direct_slack: true,
+        };
+        let send = sessions.send_checked(&ctx, id, input, guard, check);
         let sent = send.await;
         if let Err(error) = sent {
             if created && (error.not_sent || !allowed()) {
@@ -1106,6 +1145,7 @@ impl RemoteService {
                 || (old.channels["slack"].enabled && !new.channels["slack"].enabled)
                 || old.channels["slack"].worktree != new.channels["slack"].worktree;
             inner.messaging = next;
+            owner.publish_level(&inner);
             if changed {
                 inner.slack.withdraw_status();
             }
@@ -1235,6 +1275,10 @@ impl RemoteService {
         self.sync_auth(None, false);
     }
 
+    fn publish_level(&self, inner: &Inner) {
+        *self.slack_level.lock() = (inner.account().map(str::to_owned), inner.slack_mode());
+    }
+
     pub(super) fn sync_auth(&self, auth: Option<RemoteAuth>, shutdown: bool) {
         let mut inner = self.inner.lock();
         let auth = auth.filter(|auth| inner.suspended_auth != Some(auth.epoch));
@@ -1244,6 +1288,7 @@ impl RemoteService {
                 inner.slack.last = None;
             }
             inner.auth = auth;
+            self.publish_level(&inner);
             inner.pairing_window = None;
             self.run.send_replace(None);
             Self::end_sessions(&mut inner, LeaseEnd::Disabled);

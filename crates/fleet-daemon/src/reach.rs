@@ -106,7 +106,11 @@ impl QueuedAuthority {
 /// Rechecks authorization immediately before each attempt to start a turn.
 pub type SendGuard = Arc<dyn Fn() -> BoxFuture<'static, ServiceResult<()>> + Send + Sync>;
 pub type Grant = (PermissionMode, HarnessProcesses);
-pub(crate) type CommitCheck = fleet_harness::spi::CommitGate;
+#[derive(Clone)]
+pub(crate) struct CommitCheck {
+    pub gate: fleet_harness::spi::CommitGate,
+    pub direct_slack: bool,
+}
 
 /// Shared authority checks for socket requests and scheduled delivery.
 #[derive(Debug)]

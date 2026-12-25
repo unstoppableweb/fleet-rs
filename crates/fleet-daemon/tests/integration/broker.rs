@@ -353,8 +353,9 @@ impl HarnessSession for Spy {
         turn: TurnId,
         steer: fleet_core::RequestId,
         input: TurnInput,
+        epoch: Option<fleet_harness::AuthorityEpoch>,
     ) -> Result<(), HarnessError> {
-        self.inner.steer_report(turn, steer, input).await
+        self.inner.steer_report(turn, steer, input, epoch).await
     }
     async fn interrupt(&self) -> Result<(), HarnessError> {
         self.inner.interrupt().await

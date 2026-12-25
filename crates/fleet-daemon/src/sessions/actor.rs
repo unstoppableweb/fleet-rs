@@ -1439,6 +1439,7 @@ pub(super) struct Actor {
     env: Arc<Env>,
     live: Arc<Live>,
     id: SessionId,
+    slack_root: tokio::sync::OnceCell<Option<(String, String)>>,
     rx: mpsc::Receiver<Command>,
     stream: EventStream,
     /// Owned here so observations accepted during a harness call can be
@@ -1506,6 +1507,7 @@ pub(super) struct Actor {
     /// Whether the answer being handled came from the person (plan
     /// feedback is their words only then).
     answer_by_person: bool,
+    local_answer: bool,
     /// A compaction asked for while a turn ran: it starts as soon as the
     /// session is idle again, before the next command is taken.
     queued_compact: Option<QueuedCompact>,
@@ -1752,6 +1754,7 @@ impl Actor {
             },
             admitted: Some(admitted),
             id: live.id,
+            slack_root: tokio::sync::OnceCell::new(),
             env,
             live,
             rx,
@@ -1785,6 +1788,7 @@ impl Actor {
             focus_originals,
             last_input_n: 0,
             answer_by_person: true,
+            local_answer: false,
             queued_compact: None,
             compact_hold: None,
             dispatch_hold: None,
@@ -2581,18 +2585,19 @@ impl Actor {
                 let _ = reply.send(result);
             }
             Command::Steer(c) => {
+                let person = c.explicit && c.provenance == Provenance::Human;
                 let result = match c.turn {
                     Some(want) if !self.has_turn(want) => {
                         Err(ServiceError::conflict("that turn is not running").into())
                     }
                     _ if c.explicit => match self.check_steer_available() {
                         Ok(()) => match self.preflight_explicit_steer(&c.input) {
-                            Ok(()) => self.steer(c.input, &c.provenance, c.guard).await,
+                            Ok(()) => self.steer(c.input, &c.provenance, c.guard, person).await,
                             Err(error) => Err(error),
                         },
                         Err(error) => Err(error),
                     },
-                    _ => self.steer(c.input, &c.provenance, c.guard).await,
+                    _ => self.steer(c.input, &c.provenance, c.guard, person).await,
                 };
                 // A person's steer is them writing into the running turn.
                 if result.is_ok() && c.provenance == Provenance::Human {
@@ -2724,7 +2729,9 @@ impl Actor {
             }
             Command::Respond(c) => {
                 self.answer_by_person = c.by_person;
+                self.local_answer = c.origin == OpenOrigin::Person;
                 let result = self.respond(c.request, c.decision, c.origin).await;
+                self.local_answer = false;
                 self.answer_by_person = true;
                 let _ = c.reply.send(result);
             }
@@ -3534,7 +3541,7 @@ impl Actor {
                 .map(|t| t.id)
                 .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id))
             {
-                self.steer(input, &provenance, guard)
+                self.steer(input, &provenance, guard, interactive_person)
                     .await
                     .inspect_err(|error| {
                         known_unsent = matches!(error, CallError::Rejected(e) if e.not_sent)
@@ -4406,16 +4413,34 @@ impl Actor {
         }
     }
 
+    async fn slack_gate(&mut self, exempt: bool) -> Option<fleet_harness::spi::CommitGate> {
+        if exempt {
+            return None;
+        }
+        let root = self.live.row.lock().root;
+        let mode = self.live.autonomy().ceiling;
+        let remote = self.env.deps.canopy.remote_control();
+        remote.slack_turn_gate(root, &self.slack_root, mode).await
+    }
+
+    async fn slack_refusal(&mut self) -> ServiceError {
+        let message = "The Slack permission level ended. Lower the chat mode or send a message from this computer.";
+        let notice = super::plugins::notice(Severity::Warning, "slack_level_ended", message);
+        let _ = self.emitter.retain_notice(self.env.store(), notice).await;
+        ServiceError::new(fleet_protocol::error::ErrorCode::Unauthorized, message)
+            .unsent(UnsentCause::SlackLevelEnded)
+    }
+
     async fn dispatch_turn(
         &mut self,
         turn: TurnId,
-        input: TurnInput,
+        mut input: TurnInput,
         provenance: Provenance,
         (restart, guard): (&mut RestartDispatch, Option<crate::reach::SendGuard>),
         TurnAdditions {
             send,
             commit_check,
-            riders,
+            mut riders,
             mut delivery,
             mail,
             dispatch_fence,
@@ -4423,6 +4448,35 @@ impl Actor {
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
         let restart_continuation = restart.at;
+        let person = match dispatch {
+            Dispatch::Turn {
+                interactive_person, ..
+            } => interactive_person,
+            Dispatch::Compact { .. } => false,
+        };
+        let held = |origin: &InputOrigin| matches!(origin, InputOrigin::Mail | InputOrigin::Report);
+        let local_only = person && !input.meta.origins().iter().any(held);
+        let direct_slack = commit_check.as_ref().is_some_and(|own| own.direct_slack);
+        let mut slack = self.slack_gate(local_only || direct_slack).await;
+        if person && delivery.is_some() && slack.as_ref().is_some_and(|gate| !gate(&mut || {})) {
+            for index in (0..input.meta.origins().len()).rev() {
+                if held(&input.meta.origins()[index]) {
+                    input.content.remove(index);
+                    input.meta.remove_origin(index);
+                }
+            }
+            delivery = None;
+            riders.clear();
+            slack = None;
+        }
+        let commit_check = match (commit_check.map(|check| check.gate), slack.clone()) {
+            (Some(outer), Some(inner)) => Some(Arc::new(move |submit: &mut dyn FnMut()| {
+                let mut sent = false;
+                outer(&mut || sent = inner(submit));
+                sent
+            }) as fleet_harness::spi::CommitGate),
+            (own, limit) => own.or(limit),
+        };
         let scheduled = matches!(
             dispatch,
             Dispatch::Turn {
@@ -4552,6 +4606,9 @@ impl Actor {
                         Some(guard) => guard().await,
                         None => Ok(()),
                     };
+                    if slack.as_ref().is_some_and(|check| !check(&mut || {})) {
+                        own = Err(self.slack_refusal().await);
+                    }
                     if own.is_ok()
                         && let Some(expected) = dispatch_fence
                             .as_ref()
@@ -4616,6 +4673,10 @@ impl Actor {
                                 error: CallError::Rejected(refused.not_sent()),
                                 outcome: StartOutcome::Refused,
                             });
+                        }
+                        if scheduled && refused.unsent_cause == Some(UnsentCause::SlackLevelEnded) {
+                            self.end_refused_input(turn, refused.clone()).await;
+                            return Err(refused.into());
                         }
                         self.end_refused_input(turn, refused).await;
                         return Ok(());
@@ -6144,7 +6205,9 @@ impl Actor {
 
     async fn submit_report_steer(&mut self, command: ReportSteerCmd) {
         let ReportSteerCmd { mut request, reply } = command;
-        if self.provider_turn.is_some() {
+        let slack = self.slack_gate(false).await;
+        let epoch = slack.map(|gate| AuthorityEpoch::now(Arc::default()).with_check(gate));
+        if self.provider_turn.is_some() || AuthorityEpoch::check(epoch.as_ref()).is_err() {
             let _ = reply.send(Ok(ReportSteerOutcome::HeldForProviderEnd));
             return;
         }
@@ -6212,9 +6275,10 @@ impl Actor {
                     &Provenance::System,
                     EchoKind::JoinedReport,
                 );
+                let handle = &self.live.handle;
                 let result = tokio::time::timeout(
                     CALL_TIMEOUT,
-                    self.live.handle.steer_report(request.turn, steer, sent),
+                    handle.steer_report(request.turn, steer, sent, epoch),
                 )
                 .await;
                 let verdict = match result {
@@ -6428,6 +6492,7 @@ impl Actor {
         mut input: TurnInput,
         provenance: &Provenance,
         guard: Option<crate::reach::SendGuard>,
+        person: bool,
     ) -> Result<(), CallError> {
         self.check_steer_available()?;
         self.check_input_references(&mut input)
@@ -6460,6 +6525,7 @@ impl Actor {
         // polls the steer.
         // A floor lowered after the guard settled, before the adapter sent
         // the steer, sent nothing: the guard runs again.
+        let slack = self.slack_gate(person).await;
         let mut rechecks = 0;
         loop {
             let mut epoch = None;
@@ -6473,6 +6539,13 @@ impl Actor {
                     .await
                     .map_err(ServiceError::not_sent)?;
                 epoch = Some(self.env.deps.credentials.authority_epoch(generation));
+            }
+            if let Some(gate) = &slack {
+                if !gate(&mut || {}) {
+                    return Err(self.slack_refusal().await.into());
+                }
+                let current = epoch.unwrap_or_else(|| AuthorityEpoch::now(Arc::default()));
+                epoch = Some(current.with_check(gate.clone()));
             }
             let handle = Arc::clone(&self.live.handle);
             // As for a turn: recorded when the harness's user item for this
@@ -7445,7 +7518,9 @@ impl Actor {
                 )
                 .into());
             }
-            return self.steer(input, &Provenance::Human, None).await;
+            return self
+                .steer(input, &Provenance::Human, None, self.local_answer)
+                .await;
         }
         self.start_person_turn(TurnId::new(), input)
             .await
@@ -7471,7 +7546,7 @@ impl Actor {
             turn,
             prepared.input,
             Provenance::Human,
-            (None, false, false),
+            (None, self.local_answer, false),
             None,
             TurnAdditions {
                 send: None,

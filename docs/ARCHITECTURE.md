@@ -12945,7 +12945,10 @@ controller code over the stub relay.
   `fleet remote messaging channel slack --permission-mode ask|accept_edits|full_access` changes only the Slack mode.
   With `full_access`, a Slack message that reaches this computer can run any command with the user's account without approval.
   Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
-  A chat that was raised keeps its level after the raise ends; until a later version, Fleet can continue interrupted work there at that level.
+  Fleet binds a Slack root to its origin and account in `remote.slack-owner/<id>` before creation. Delegates share that root. A local fork has its own root and keeps its mode.
+  Older Slack chats have no binding and skip this check because no channel had a raise before this version.
+  When the Slack limit drops, Fleet refuses new turns above it, including recovery, retries and scheduled messages. A missing or unreadable level means Ask.
+  A running turn may finish. Only the local person's own input can start a turn at the chat's mode without this check.
   Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.
   `fleet remote status` and Remote Control changes return the full `RemoteControl` object.
