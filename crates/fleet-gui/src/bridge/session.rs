@@ -180,7 +180,7 @@ const fn verb(action: &Action) -> &'static str {
         Action::RemoveWorktreeGroup { .. } => "ungroup the group",
         Action::MoveWorktreeGroup { .. } => "move the group",
         Action::MoveSession { .. } => "move the session",
-        Action::RespondApproval { .. } => "answer the approval",
+        Action::DismissPlan(..) | Action::RespondApproval { .. } => "answer the approval",
         Action::CreateWorktree { .. } => "create the worktree",
         Action::RemoveWorktree { .. } => "remove the worktree",
         Action::RefreshWorktree(_) => "refresh the worktree status",
@@ -334,7 +334,9 @@ impl From<NewSession> for CreateSession {
         Self {
             mcp_servers: None,
             labels: fleet_core::session_labels::SessionLabels::default(),
-            select: new.select.map(|choice| Box::new(choice.1)),
+            select: new
+                .select
+                .map(|choice| Box::new(fleet_core::capabilities::HarnessSelection::Acp(choice.1))),
             harness: new.harness,
             worktree: Some(new.worktree),
             cwd: None,
@@ -464,6 +466,7 @@ async fn run(
             anchor,
             place,
         } => client.move_worktree_group(group, anchor, place).await?,
+        Action::DismissPlan(id, request) => client.dismiss_plan(id, request).await?,
         Action::RespondApproval {
             session,
             request,
@@ -480,7 +483,9 @@ async fn run(
             client.create_worktree(params).await?;
         }
         Action::RemoveWorktree { worktree, force } => {
-            client.remove_worktree(worktree, force).await?;
+            if let Some(text) = client.remove_worktree(worktree, force).await? {
+                mailbox.push(Update::RemovalWarning(text));
+            }
         }
         Action::RefreshWorktree(worktree) => {
             client.refresh_worktree_status(vec![worktree]).await?;
@@ -504,7 +509,7 @@ async fn run(
         Action::RetryProject(project) => {
             client.retry_project(project).await?;
         }
-        Action::RemoveProject(project) => client.remove_project(project).await?,
+        Action::RemoveProject(project) => client.remove_project(project, false).await?,
         Action::SetSessionSettings {
             session,
             model,

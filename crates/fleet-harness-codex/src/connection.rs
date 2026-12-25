@@ -1652,20 +1652,36 @@ async fn handle_response(inner: &Arc<Inner>, id: &RequestId, outcome: Result<&Ra
     }
 }
 
+/// Logs one `thread/archive` when it ends, also when its task is aborted.
+struct ArchiveLog(ThreadIdParams, Instant, bool);
+
+impl Drop for ArchiveLog {
+    fn drop(&mut self) {
+        let Self(ThreadIdParams { thread_id: thread }, started, confirmed) = &*self;
+        tracing::info!(thread, took = ?started.elapsed(), confirmed, "codex thread archive");
+    }
+}
+
 impl Connection {
+    pub(crate) async fn archive_thread(
+        &self,
+        thread_id: String,
+        timeout: Duration,
+    ) -> Result<Value, CodexError> {
+        let mut log = ArchiveLog(ThreadIdParams { thread_id }, Instant::now(), false);
+        let reply = self
+            .request::<_, Value>(client::THREAD_ARCHIVE, &log.0, timeout)
+            .await;
+        log.2 = reply.is_ok();
+        reply
+    }
+
     pub(crate) async fn discard_fork(
         &self,
         thread_id: String,
         timeout: Duration,
     ) -> Result<(), CodexError> {
-        match self
-            .request::<_, serde_json::Value>(
-                client::THREAD_ARCHIVE,
-                &ThreadIdParams { thread_id },
-                timeout,
-            )
-            .await
-        {
+        match self.archive_thread(thread_id, timeout).await {
             Ok(_) => Ok(()),
             Err(CodexError::Rpc { ref error, .. })
                 if [

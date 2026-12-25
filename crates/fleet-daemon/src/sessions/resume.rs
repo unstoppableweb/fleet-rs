@@ -178,7 +178,7 @@ impl Env {
                 Ok((first, model_choice_only))
             }) {
             Ok(first) => first,
-            Err(error) => {
+            Err(mut error) => {
                 if !matches!(
                     error.unsent_cause,
                     Some(UnsentCause::AntigravityLaunchDisabled | UnsentCause::WaitExpiryCheck)
@@ -189,12 +189,32 @@ impl Env {
                         &RowPatch {
                             interruption: Some(InterruptionEdit::ResumeError {
                                 at: record.at,
-                                error: error.message.clone(),
+                                error: error.clone().for_resume().message,
                             }),
                             ..RowPatch::default()
                         },
                     )
                     .await?;
+                }
+                if let Some(message) = error.resume_reply.take() {
+                    let code = if error.code == fleet_protocol::ErrorCode::Unauthorized {
+                        "sign_in"
+                    } else if *message == crate::error::SESSION_GONE {
+                        "missing"
+                    } else if *message == crate::error::OPEN_UNKNOWN {
+                        "unknown"
+                    } else {
+                        error
+                            .message
+                            .rsplit_once(" (code ")
+                            .and_then(|(_, tail)| tail.strip_suffix(')')?.parse::<i32>().ok())
+                            .map_or("other", |code| match code {
+                                -32700 | -32602 => "unreadable",
+                                _ => "refused",
+                            })
+                    };
+                    tracing::warn!(session = %id, %code, "ACP Resume failed");
+                    error.message = (*message).into();
                 }
                 return Err(error);
             }
@@ -499,7 +519,9 @@ impl Env {
         let gate_deadline = caller_deadline.map_or(started + ACP_REOPEN_GATE, |deadline| {
             deadline.min(started + ACP_REOPEN_GATE)
         });
+        let place = self.line_up(id, false);
         loop {
+            place.may_open()?;
             if tokio::time::Instant::now() >= gate_deadline
                 || matches!(reach, Reach::Open(request) if request.caller.is_cancelled())
             {
@@ -539,7 +561,11 @@ impl Env {
                     if matches!(reach, Reach::Open(_)) {
                         self.source_uses.check_priority(id)?;
                     }
-                    if let Ok(claim) = self.claim(id) {
+                    // Asked with the claim held: a stop lines up before it
+                    // ends the reopen that holds the claim.
+                    if let Ok(claim) = self.claim(id)
+                        && place.may_open()?
+                    {
                         let mut result = Box::pin(self.reopen_cold(
                             claim,
                             id,
@@ -663,7 +689,8 @@ impl Env {
                     .await
                     .map_err(|_| gate_error())??;
                 self.check_reopen_guard(guard).await?;
-                self.settle_stopped_reopen(id).await?;
+                self.stoppable_reopen(id, self.settle_stopped_reopen(id))
+                    .await?;
                 let mut writer_reopen = match self.hooks() {
                     Some(hooks) => hooks.begin_writer_reopen(id).await?,
                     None => None,

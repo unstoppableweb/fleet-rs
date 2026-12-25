@@ -3,12 +3,15 @@
 //! All three work on `&[u8]` (git paths are bytes) and borrow from the input
 //! until a value has to be owned.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
-use fleet_core::model::WorktreeStatus;
+use fleet_core::model::{LocalWork, LocalWorkKind, WorktreeStatus};
 use thiserror::Error;
+
+use crate::error::GitError;
 
 /// Output that did not look like what the command promises.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -380,6 +383,65 @@ pub fn parse_worktree_list(out: &[u8]) -> Result<Vec<WorktreeEntry>, ParseError>
     Ok(entries)
 }
 
+/// Parses `git log --decorate=full --format=%H%x00%P%x00%D` over the commits
+/// that no remote branch has. Each one is reachable from an entry of the
+/// result: a tip without a name is a worktree's detached `HEAD`. Each entry
+/// walks its commits again, so the whole count fails after `limit`.
+pub fn parse_local_commits(log: &str, limit: Duration) -> Result<Vec<LocalWork>, GitError> {
+    let started = Instant::now();
+    let mut parents = HashMap::new();
+    let mut rows = Vec::new();
+    for line in log.lines() {
+        let [oid, ups, refs] = line.split('\0').collect::<Vec<_>>()[..] else {
+            return Err(malformed("local commit", line.as_bytes()).into());
+        };
+        parents.insert(oid, ups);
+        rows.push((oid, refs));
+    }
+    let inner: HashSet<_> = parents.values().flat_map(|ups| ups.split(' ')).collect();
+    let mut work = Vec::new();
+    for (oid, refs) in rows {
+        let refs = refs.split(", ").map(|r| r.trim_start_matches("HEAD -> "));
+        let mut names: Vec<_> = refs
+            .filter_map(|name| {
+                if name == "refs/stash" {
+                    return Some((LocalWorkKind::Stash, name));
+                }
+                let branch = name.strip_prefix("refs/heads/");
+                let tag = name.strip_prefix("tag: refs/tags/");
+                let branch = branch.map(|name| (LocalWorkKind::Branch, name));
+                branch.or(tag.map(|name| (LocalWorkKind::Tag, name)))
+            })
+            .collect();
+        if names.is_empty() && !inner.contains(oid) {
+            names.push((LocalWorkKind::DetachedCommit, oid));
+        }
+        for (kind, name) in names {
+            if started.elapsed() >= limit {
+                return Err(GitError::Timeout {
+                    argv: "commit count".to_owned(),
+                    timeout: limit,
+                });
+            }
+            let (mut seen, mut next) = (HashSet::new(), vec![oid]);
+            while let Some(commit) = next.pop() {
+                if let Some(ups) = parents.get(commit)
+                    && seen.insert(commit)
+                {
+                    next.extend(ups.split(' '));
+                }
+            }
+            let (name, commits) = (name.to_owned(), seen.len());
+            work.push(LocalWork {
+                kind,
+                name,
+                commits,
+            });
+        }
+    }
+    Ok(work)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +451,14 @@ mod tests {
     }
 
     const OID: &str = "fef20055d7532dfb3c5876994d835d586c809e99";
+
+    #[test]
+    fn local_commit_count_has_a_time_limit() {
+        let log = format!("{OID}\0\0refs/heads/a");
+        let count = |limit| parse_local_commits(&log, limit);
+        assert_eq!(count(Duration::MAX).unwrap()[0].commits, 1);
+        assert!(count(Duration::ZERO).unwrap_err().is_timeout());
+    }
 
     #[test]
     fn status_clean_with_upstream() {

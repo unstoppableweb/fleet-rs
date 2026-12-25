@@ -62,7 +62,7 @@ pub(super) enum Outbound {
 
 #[derive(Debug)]
 pub(super) struct RunToolReply {
-    pub(super) list: Option<crate::kernel::McpListGuard>,
+    pub(super) list: Option<crate::kernel::LocalReadGuard>,
     pub(super) reply: Response,
     pub(super) caller: Caller,
     pub(super) generation: Option<u64>,

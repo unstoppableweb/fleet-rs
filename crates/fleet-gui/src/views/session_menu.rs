@@ -57,7 +57,7 @@ fn menu_height(rows: &[Entry], divider: f32) -> f32 {
         .windows(2)
         .filter(|w| w[0].action.group() != w[1].action.group())
         .count();
-    #[expect(clippy::cast_precision_loss, reason = "at most seven rows")]
+    #[expect(clippy::cast_precision_loss, reason = "at most eight rows")]
     let (rows, groups) = (rows.len() as f32, groups as f32);
     2. * MENU_PADDING + MENU_ROW_HEIGHT * rows + divider * groups
 }
@@ -73,6 +73,7 @@ pub(crate) enum MenuAction {
     Park,
     /// Bring a stopped session back (Park's place while it is stopped).
     Resume,
+    DismissPlan(crate::state::PlanDismissal),
     /// Start a new session on a fork of this one's conversation.
     Fork,
     /// Stop the session only.
@@ -91,6 +92,7 @@ impl MenuAction {
             Self::EditPlugins => "Edit plugins",
             Self::Park => "Park",
             Self::Resume => "Resume",
+            Self::DismissPlan(_) => "Dismiss plan",
             Self::Fork => "Fork",
             Self::Stop => "Stop",
             Self::StopTree => "Stop tree",
@@ -105,6 +107,7 @@ impl MenuAction {
             Self::EditPlugins => IconName::Puzzle,
             Self::Park => IconName::Pause,
             Self::Resume => IconName::Play,
+            Self::DismissPlan(_) => IconName::X,
             Self::Fork => IconName::RepoForked,
             Self::Stop => IconName::Square,
             Self::StopTree => IconName::Network,
@@ -121,7 +124,7 @@ impl MenuAction {
     const fn group(self) -> u8 {
         match self {
             Self::EditLabel | Self::EditPlugins => 0,
-            Self::Park | Self::Resume | Self::Fork => 1,
+            Self::Park | Self::Resume | Self::Fork | Self::DismissPlan(_) => 1,
             Self::Stop | Self::StopTree | Self::Remove => 2,
         }
     }
@@ -132,6 +135,10 @@ impl MenuAction {
     pub(crate) const fn explanation(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::EditLabel | Self::EditPlugins => None,
+            Self::DismissPlan(_) => Some((
+                "Plan unavailable",
+                "Dismiss the unanswered plan without starting the agent.",
+            )),
             Self::Park => Some((
                 "Free this agent's process",
                 "Shuts down the agent's process to free a live slot and its memory. The \
@@ -338,8 +345,9 @@ pub(super) struct SessionMenu {
     /// The one lit row, for the pointer and the keyboard alike; the
     /// explanation card is always this row's. The pointer can light an
     /// unavailable row (its explanation shows, its fill does not); the
-    /// keyboard skips them.
-    highlight: Option<usize>,
+    /// keyboard skips them. Kept by action: when its row goes away, no other
+    /// row takes its place.
+    highlight: Option<MenuAction>,
     /// Where the keyboard goes when the menu closes.
     focus_after: FocusAfter,
     closed: bool,
@@ -416,7 +424,18 @@ impl SessionMenu {
         s.model.session(id).map_or_else(SmallVec::new, |row| {
             let harness_forks = s.harnesses.entry(&row.harness).map(|e| e.caps.fork);
             let fork = fork_offer(row, s.can_fork(), harness_forks);
-            entries(&row.state, s.model.has_delegates(id), fork)
+            let mut rows = entries(&row.state, s.model.has_delegates(id), fork);
+            if let Some(plan) = s.plan_dismissal(id).filter(|plan| !plan.listed) {
+                rows.insert(
+                    3,
+                    Entry {
+                        action: MenuAction::DismissPlan(plan),
+                        enabled: true,
+                        why_not: None,
+                    },
+                );
+            }
+            rows
         })
     }
 
@@ -424,8 +443,8 @@ impl SessionMenu {
     #[cfg(any(test, feature = "headless"))]
     pub(crate) fn probe(&self, cx: &gpui::App) -> MenuProbe {
         let rows = self.entries(cx);
-        let lit = self
-            .highlight
+        let highlight = self.lit(&rows);
+        let lit = highlight
             .and_then(|ix| rows.get(ix))
             .and_then(|e| Some((e.action.label(), e.explanation()?.1)));
         MenuProbe {
@@ -440,27 +459,34 @@ impl SessionMenu {
                     explained: e.action.explanation().is_some(),
                 })
                 .collect(),
-            highlight: self.highlight,
+            highlight,
         }
     }
 
+    /// The row of the lit action, if it is still there.
+    fn lit(&self, rows: &[Entry]) -> Option<usize> {
+        let lit = self.highlight?;
+        rows.iter().position(|row| row.action == lit)
+    }
+
     fn step(&mut self, delta: isize, cx: &mut Context<'_, Self>) {
-        let enabled: SmallVec<[bool; 7]> = self.entries(cx).iter().map(|e| e.enabled).collect();
-        let next = menu_step(self.highlight, delta, &enabled);
+        let rows = self.entries(cx);
+        let enabled: SmallVec<[bool; 7]> = rows.iter().map(|e| e.enabled).collect();
+        let next = menu_step(self.lit(&rows), delta, &enabled).map(|ix| rows[ix].action);
         if next != self.highlight {
             self.highlight = next;
             cx.notify();
         }
     }
 
-    /// The pointer entered (`on`) or left row `ix`: it takes the one
+    /// The pointer entered (`on`) or left the row of `action`: it takes the one
     /// highlight, so pointer and keyboard never light two rows and the
     /// explanation is always the lit row's.
-    fn hover(&mut self, ix: usize, on: bool, cx: &mut Context<'_, Self>) {
+    fn hover(&mut self, action: MenuAction, on: bool, cx: &mut Context<'_, Self>) {
         let highlight = if on {
-            Some(ix)
+            Some(action)
         } else {
-            self.highlight.filter(|h| *h != ix)
+            self.highlight.filter(|lit| *lit != action)
         };
         if highlight != self.highlight {
             self.highlight = highlight;
@@ -469,11 +495,9 @@ impl SessionMenu {
     }
 
     fn choose_highlighted(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(ix) = self.highlight else {
-            return;
-        };
-        if let Some(entry) = self.entries(cx).get(ix).copied().filter(|e| e.enabled) {
-            self.choose(entry.action, cx);
+        let rows = self.entries(cx);
+        if let Some(ix) = self.lit(&rows).filter(|ix| rows[*ix].enabled) {
+            self.choose(rows[ix].action, cx);
         }
     }
 
@@ -486,7 +510,9 @@ impl SessionMenu {
         // was before the menu opened, as the header buttons did.
         let after = match action {
             MenuAction::EditLabel => FocusAfter::Leave,
-            MenuAction::EditPlugins | MenuAction::Remove => FocusAfter::HandOff,
+            MenuAction::EditPlugins | MenuAction::Remove | MenuAction::DismissPlan(_) => {
+                FocusAfter::HandOff
+            }
             _ => FocusAfter::Restore,
         };
         self.close(after, cx);
@@ -501,6 +527,7 @@ impl SessionMenu {
             }
             MenuAction::Park => s.act(Action::Park(id), cx),
             MenuAction::Resume => s.act(Action::Resume(id), cx),
+            MenuAction::DismissPlan(plan) => s.request_plan_dismissal(plan, cx),
             // The new session is selected, its composer focused, when the
             // daemon answers (`Update::SelectSession`).
             MenuAction::Fork => s.act(Action::Fork(id), cx),
@@ -549,16 +576,16 @@ impl Render for SessionMenu {
             let mut item = MenuItem::new(("session-menu", ix), action.label())
                 .icon(action.icon())
                 .disabled(!entry.enabled)
-                .highlighted(self.highlight == Some(ix))
+                .highlighted(self.highlight == Some(action))
                 .host_highlight()
                 .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                    this.hover(ix, *on, cx);
+                    this.hover(action, *on, cx);
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(action, cx)));
             if action.destructive() {
                 item = item.destructive();
             }
-            if self.highlight == Some(ix)
+            if self.highlight == Some(action)
                 && let Some((title, body)) = entry.explanation()
             {
                 // Level with the row's top, so the title lines up with the
@@ -728,6 +755,7 @@ mod tests {
             native_key: 0,
             has_history: true,
             awaits_plan: false,
+            unanswered_plan: None,
             last_turn_failed: false,
             last_turn_sign_in: None,
             interrupted: None,

@@ -423,8 +423,18 @@ async fn eof_fails_pending_requests() {
 
 #[tokio::test]
 async fn methods_missing_from_the_manifest_are_unsupported_and_never_sent() {
-    let script = Script::default().without_method("interrupt");
+    let script = Script::default()
+        .without_method("interrupt")
+        .without_method("dismiss_plan");
     let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let request = fleet_core::RequestId::new();
+    let result = client.dismiss_plan(SessionId::new(), request).await;
+    assert!(matches!(
+        result,
+        Err(ClientError::Unsupported {
+            method: "dismiss_plan"
+        })
+    ));
     let error = client.interrupt(SessionId::new()).await.unwrap_err();
     assert!(
         matches!(
@@ -575,6 +585,24 @@ async fn request_timeout_is_local_and_the_connection_survives() {
     let request = fake.request().await;
     fake.respond(request.id, ResponseBody::Pong).await;
     ping.await.unwrap().unwrap();
+}
+
+/// The connection stays open and the process (this test's own) lives on.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn shutdown_and_wait_takes_its_timeout_once() {
+    let script = Script {
+        daemon_pid: Some(std::process::id()),
+        ..Script::default()
+    };
+    let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let (timeout, started) = (Duration::from_secs(10), tokio::time::Instant::now());
+    let (stopped, ()) = tokio::join!(client.shutdown_and_wait(timeout), async {
+        let request = fake.request().await;
+        fake.respond(request.id, ResponseBody::Ok).await;
+    });
+    assert!(matches!(stopped, Err(ClientError::Timeout { .. })));
+    assert!(started.elapsed() < timeout * 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1741,8 +1769,11 @@ async fn project_source_is_gated_even_when_an_old_daemon_serves_update_project()
     let mut script = Script::default();
     script.manifest.features.retain(|feature| {
         feature != fleet_protocol::handshake::feature::UPDATE_PROJECT_ALLOW_UNRELATED_HISTORY
+            && feature != fleet_protocol::handshake::feature::REMOVE_PROJECT_FORCE
     });
     let (old, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let error = old.remove_project(project, true).await.unwrap_err();
+    assert!(error.to_string().contains("remove_project.force"));
     let error = old
         .set_project_source_with_options(project, url.into(), None, true)
         .await
@@ -1829,8 +1860,8 @@ async fn project_replacements_send_only_ordinary_choices() {
                 mcp_servers,
                 (!explicit).then(|| original.mcp_servers.clone())
             );
-            fake.respond(request.id, ResponseBody::ProjectPlugins(original.clone()))
-                .await;
+            let reply = ResponseBody::ProjectPlugins(original.clone().into());
+            fake.respond(request.id, reply).await;
         };
         let (result, ()) = tokio::join!(replace, respond);
         assert_eq!(result.unwrap(), original);
@@ -2362,6 +2393,31 @@ async fn acp_select_old_daemon() {
         let error = tokio::select! { result = call => result.err(), _ = fake.request() => None };
         let message = "This daemon cannot set an ACP select option. Upgrade and restart fleetd.";
         assert_eq!(error.map(|err| err.to_string()).as_deref(), Some(message));
+    }
+}
+
+#[tokio::test]
+async fn native_subagent_overrides_require_a_supporting_daemon() {
+    use RequestBody::{CreateSession, CreateSessionWithTurn, CreateSessionWithTurnAndSubscribe};
+    let mut script = Script::default();
+    script.manifest.features.clear();
+    let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let subscribe = CreateSessionWithTurnAndSubscribe;
+    for form in [CreateSession, CreateSessionWithTurn, subscribe] {
+        let request = serde_json::from_value(serde_json::json!({
+            "harness": {"kind": "codex"}, "disable_native_subagents": false
+        }))
+        .unwrap();
+        let error = tokio::select! {
+            result = client.request(form(request)) => result.err(),
+            _ = fake.request() => None,
+        };
+        assert!(matches!(
+            error,
+            Some(ClientError::Unsupported {
+                method: "session.disable_native_subagents"
+            })
+        ));
     }
 }
 

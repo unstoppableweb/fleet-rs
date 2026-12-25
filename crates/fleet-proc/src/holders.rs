@@ -1102,6 +1102,9 @@ mod platform {
 }
 
 #[cfg(windows)]
+pub(crate) use platform::{query_process_image_path, same_sid, user_sid};
+
+#[cfg(windows)]
 mod platform {
     use std::collections::{HashMap, HashSet};
     use std::ffi::{OsString, c_void};
@@ -1593,7 +1596,7 @@ mod platform {
         }
     }
 
-    pub(super) struct TokenIdentity {
+    pub(crate) struct TokenIdentity {
         user_sid: UserSid,
         logon_id: LogonId,
     }
@@ -3051,6 +3054,15 @@ mod platform {
         })
     }
 
+    pub(crate) fn user_sid() -> io::Result<(TokenIdentity, PSID)> {
+        let id = current_token_identity().map_err(|e| io::Error::other(e.to_string()))?;
+        let sid = id.user_sid.psid();
+        Ok((id, sid))
+    }
+    pub(crate) fn same_sid(own: &TokenIdentity, h: BorrowedHandle<'_>) -> Option<bool> {
+        let r = query_token_identity(h.as_raw_handle().cast()).ok()?;
+        Some(r.user_sid.equals(&own.user_sid))
+    }
     pub(super) fn current_token_identity() -> Result<TokenIdentity> {
         // SAFETY: `GetCurrentProcess` returns the pseudo-handle for the current process.
         let current = unsafe { GetCurrentProcess() };
@@ -3342,7 +3354,7 @@ mod platform {
         Ok(processes)
     }
 
-    fn query_process_image_path(handle: BorrowedHandle<'_>) -> Option<PathBuf> {
+    pub(crate) fn query_process_image_path(handle: BorrowedHandle<'_>) -> Option<PathBuf> {
         let mut cap = INITIAL_IMAGE_NAME_CAP;
         while cap <= MAX_IMAGE_NAME_CAP {
             let mut buf = vec![0u16; cap];

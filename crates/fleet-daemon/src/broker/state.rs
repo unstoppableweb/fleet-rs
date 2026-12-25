@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -35,6 +36,7 @@ use fleet_harness::LaunchCancellation;
 use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{EndEvidence, GenerationId, InputOwner};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -280,6 +282,16 @@ impl Job {
         }
     }
 
+    /// The follow-ups in the text of the job.
+    pub(super) fn followups(&self) -> &[Uuid] {
+        let authority = match self {
+            Self::Spawn(j) => j.authority.as_ref(),
+            Self::Resume(j) => j.authority.as_ref(),
+            Self::Person(_) | Self::Wake { .. } => None,
+        };
+        authority.map_or(&[], |authority| &authority.followups)
+    }
+
     /// Bytes of prompt or message text the job holds while it waits.
     pub(crate) fn bytes(&self) -> usize {
         match self {
@@ -365,6 +377,8 @@ pub(crate) struct Run {
     /// This is in-memory broker state; the persisted `Delegation` stays unchanged.
     pub(crate) planned_mode: Option<PermissionMode>,
     pub(crate) reservation: Option<SlotReservation>,
+    pub(super) wake_operation: Option<Uuid>,
+    pub(super) settlement_retry: Option<std::sync::Arc<tokio::sync::Notify>>,
     pub(super) wake_undo: Option<WakeUndo>,
     pub(super) report_park_pending: bool,
     /// The run is being settled by the event consumer; other paths leave it.
@@ -497,6 +511,8 @@ impl Run {
             planned_mode: None,
             reservation: None,
             wake_undo: None,
+            wake_operation: None,
+            settlement_retry: None,
             report_park_pending: false,
             settling: false,
             settlement_pending: false,
@@ -659,7 +675,18 @@ impl Run {
         .then_some((proof, wait.epoch))
     }
 
+    pub(super) fn retire_wait_settlement(&mut self) {
+        self.settlement_retry = None;
+        self.settling = false;
+        self.settlement_pending = false;
+        self.settlement_waiters.clear();
+        self.resume_after_stop = false;
+    }
+
     pub(super) fn notify_wake_undo(&self) {
+        if let Some(retry) = &self.settlement_retry {
+            retry.notify_one();
+        }
         if let Some(undo) = &self.wake_undo {
             let _ = undo.notify.try_send(());
         }
@@ -841,8 +868,9 @@ pub(crate) enum Hold {
     /// restart): it waits for the person's next turn, or rides along with
     /// news.
     ForPerson,
-    /// Settled while the parent was being reopened: news once the reopen is
-    /// over, unless the turn the reopen carries took it.
+    /// Settled while the parent was being reopened, or a wait that a daemon
+    /// restart ended: news once the reopen is over, unless the turn the reopen
+    /// carries took it.
     UntilOpen,
 }
 
@@ -1420,6 +1448,8 @@ pub(crate) struct State {
     pub(crate) lives: u64,
     dropped_report_revision: u64,
     pub(crate) intents: HashMap<SessionId, StopIntent>,
+    /// The messages that a running `fleet_delegate_stop` took, for its answer.
+    pub(super) stop_answers: HashMap<SessionId, Weak<Mutex<Vec<Uuid>>>>,
     /// Bytes of text held in queues (see the module docs). Only the methods
     /// below change it.
     pub(crate) queued_bytes: usize,
@@ -1893,6 +1923,7 @@ impl State {
             return;
         };
         if run.reservation.take().is_some() {
+            run.wake_operation = None;
             run.wake_undo = None;
             if run.wait_completion.is_none() || run.retry_wait.is_some() {
                 run.retry_sender = None;
@@ -2124,13 +2155,9 @@ impl State {
     /// A tree stop reached `in_tree` (the sessions about to be stopped, all
     /// in the tree rooted at `root`): cancels the spawns of the tree that are
     /// starting a session under them, and removes the queued work of those
-    /// sessions. Returns the delegations whose queued work was cancelled (to
-    /// settle); a queued notice turn just never happens.
-    pub(crate) fn cancel_in(
-        &mut self,
-        root: SessionId,
-        in_tree: &HashSet<SessionId>,
-    ) -> Vec<SessionId> {
+    /// sessions. Returns the cancelled work of delegations (to settle); a
+    /// queued notice turn just never happens.
+    pub(crate) fn cancel_in(&mut self, root: SessionId, in_tree: &HashSet<SessionId>) -> Vec<Job> {
         let Some(tree) = self.trees.get_mut(&root) else {
             return Vec::new();
         };
@@ -2156,11 +2183,27 @@ impl State {
             match job {
                 Job::Person(send) => send.refused("send_cancelled: the session tree stopped"),
                 Job::Wake { .. } => {}
-                other => doomed.push(other.owner()),
+                other => doomed.push(other),
             }
         }
         tree.queue = keep;
         doomed
+    }
+
+    /// Takes the message for `child` that waits in the queue of its tree, if any.
+    pub(super) fn take_queued_message(&mut self, child: SessionId) -> Option<Job> {
+        let root = self.runs.get(&child)?.rec.root;
+        let queue = &mut self.trees.get_mut(&root)?.queue;
+        let at = queue.iter().position(|job| {
+            matches!(job, Job::Resume(resume) if resume.child == child
+                && resume.retry.is_none() && resume.restart.is_none())
+        })?;
+        let job = queue.remove(at)?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
+        if !queue.iter().any(|job| job.owner() == child) {
+            self.set_waiting(child, None);
+        }
+        Some(job)
     }
 
     // ---- follow-ups held behind a run ------------------------------------------
