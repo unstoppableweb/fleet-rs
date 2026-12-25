@@ -519,10 +519,60 @@ async fn exit_observation_outlives_the_worker() {
     }
 }
 
+#[tokio::test]
+async fn shutdown_flushes_exit_proof_through_a_full_queue() {
+    use fleet_store::{Store, StoreConfig, WriteCmd};
+    let rig = Rig::new();
+    let mut jobs = rig.open();
+    let store = recorded_pool(&rig).await;
+    jobs.store = Some(store.clone());
+    let (release, delay) = oneshot::channel();
+    *rig.pool.reap_pause.lock() = Some(delay);
+    start_agent(&rig, &mut jobs, &["/bin/sh", "-c", "exit 0"]);
+    assert!(matches!(event(&mut jobs).await, Event::Started(_)));
+    assert!(matches!(event(&mut jobs).await, Event::Finished(..)));
+    let (entered, mut waiting) = mpsc::channel(1);
+    let (resume, paused) = std::sync::mpsc::channel();
+    let paused = Mutex::new(paused);
+    let pause = move || {
+        entered.try_send(()).unwrap();
+        paused.lock().recv_timeout(Duration::from_secs(10)).is_ok()
+    };
+    let blocked = store.write_if(WriteCmd::Batch(vec![]), pause);
+    tokio::pin!(blocked);
+    tokio::select! {
+        _ = &mut blocked => panic!("writer did not pause"),
+        Some(()) = waiting.recv() => {}
+    }
+    if store.has_room(1) {
+        store.try_write_nowait(WriteCmd::Batch(vec![])).unwrap();
+    }
+    assert!(!store.has_room(1));
+    rig.pool.close();
+    release.send(()).unwrap();
+    drop(jobs.slots.acquire_many(4).await.unwrap());
+    resume.send(()).unwrap();
+    rig.pool.drain().await;
+    blocked.await.unwrap();
+    store.clone().close().await.unwrap();
+    let reopened = Store::open(rig.home.path().join("jobs.db"), StoreConfig::default()).unwrap();
+    let rows = reopened
+        .read(|conn| fleet_store::kv::entries_with_prefix(conn, "agent-job:"))
+        .await
+        .unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&rows[0].1).unwrap();
+    assert_eq!(data["state"], "finished");
+    let delete = WriteCmd::DeleteSession(rig.owner.0);
+    reopened.write(delete).await.unwrap();
+}
+
 async fn recorded_pool(rig: &Rig) -> fleet_store::Store {
     let store = fleet_store::Store::open(
         rig.home.path().join("jobs.db"),
-        fleet_store::StoreConfig::default(),
+        fleet_store::StoreConfig {
+            queue_capacity: 1,
+            ..Default::default()
+        },
     )
     .unwrap();
     let mut row = crate::sessions::tabs::tests::row();
