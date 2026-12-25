@@ -10122,9 +10122,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   cancelled by the same stop (they have no session row for the walk to find),
   and a child is never created under a parent that was stopped while the child
   waited. `fleet_delegate_stop` cancels such a spawn the same way (it settles
-  `stopped_by_parent`), and any stop of a parked delegate whose resume waits
-  for a live session abandons that wait (`Env::cancel_queued_open`) instead of
-  finding the session "starting". The same `scope` applies to interrupt. Completion
+  `stopped_by_parent`), and any stop of a session whose reopen waits abandons
+  that wait (`Env::cancel_queued_open`) instead of finding the session
+  "starting". A reopen of a stopped session waits first until the store has the
+  end of its old run, then for a live session, so the first wait holds none.
+  A session-scoped stop first checks the caller, as for a live session. It takes
+  a message that the run still holds, also from a waiting reopen, so no later
+  end starts a run with it, and writes a notice to the sender's transcript.
+  The same `scope` applies to interrupt. Completion
   notices travel one level up (each parent hears only from its direct
   children), so fan-in is bounded per node; identity, depth and root come
   from the transport, never from tool arguments; the tree is acyclic by
