@@ -558,6 +558,13 @@ fn catalog(
 fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement>) {
     use fleet_core::plugins::{ApprovalAction, ApprovalScope};
     let manager = &app.manager;
+    if let Some(result) = &manager.approval_note {
+        let notice = match result {
+            Ok(text) => Notice::new(NoticeIntent::Neutral, text.clone()),
+            Err(text) => Notice::new(NoticeIntent::Destructive, text.clone()),
+        };
+        page.push(notice.into_any_element());
+    }
     let data = match &manager.approvals {
         Some(Ok(data)) => data,
         Some(Err(error)) => {
@@ -566,13 +573,6 @@ fn approvals(app: &AppState, state: &Entity<AppState>, page: &mut Vec<AnyElement
         }
         None => return,
     };
-    if let Some(result) = &manager.approval_note {
-        let notice = match result {
-            Ok(text) => Notice::new(NoticeIntent::Neutral, text.clone()),
-            Err(text) => Notice::new(NoticeIntent::Destructive, text.clone()),
-        };
-        page.push(notice.into_any_element());
-    }
     let title = if let Some((on, off)) = data.session_totals {
         let new = data.unseen;
         format!("Extension approvals · {new} new · Sessions: {on} on, {off} off")

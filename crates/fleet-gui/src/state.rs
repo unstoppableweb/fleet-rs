@@ -1155,10 +1155,18 @@ impl AppState {
                     self.manager.set_usage(usage);
                     true
                 }
-                Update::Approvals(after, result) => {
-                    if after != self.manager.after {
+                Update::Approvals(read, result) => {
+                    let first = self.manager.approval_floor;
+                    let latest = self.manager.approval_read;
+                    let cursor = read == first && self.manager.after.is_some();
+                    if !(first..=latest).contains(&read) || (cursor && read != latest) {
                         continue;
                     }
+                    if read > first {
+                        self.manager.after = None;
+                        self.clear_approval_confirmation();
+                    }
+                    self.manager.approval_floor = read;
                     self.manager.approvals = Some(result);
                     true
                 }
@@ -1175,7 +1183,7 @@ impl AppState {
                     }
                     self.manager.approval_note = Some(result);
                     if self.plugins_page_open() {
-                        self.send_command(Command::ListApprovals(self.manager.after.clone()), cx);
+                        self.load_approvals(None, cx);
                     }
                     true
                 }
@@ -2415,11 +2423,27 @@ impl AppState {
         after: Option<ApprovalCursor>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.manager.after.clone_from(&after);
         self.manager.approval_note = None;
-        self.manager.approvals = None;
-        self.send_command(Command::ListApprovals(after), cx);
+        self.load_approvals(after, cx);
         cx.notify();
+    }
+
+    fn load_approvals(&mut self, after: Option<ApprovalCursor>, cx: &mut Context<'_, Self>) {
+        self.manager.approval_read += 1;
+        let read = self.manager.approval_read;
+        self.manager.approval_floor = read;
+        self.manager.after.clone_from(&after);
+        self.manager.approvals = None;
+        self.clear_approval_confirmation();
+        self.send_command(Command::ListApprovals(read, after), cx);
+    }
+
+    fn clear_approval_confirmation(&mut self) {
+        if self.manager.disable.take().is_some()
+            && matches!(self.overlay, Some(OverlayRequest::RemovePlugin))
+        {
+            self.overlay = None;
+        }
     }
 
     pub(crate) fn request_approval(
@@ -2443,6 +2467,12 @@ impl AppState {
         action: ApprovalAction,
         cx: &mut Context<'_, Self>,
     ) {
+        if action == ApprovalAction::Disable
+            && matches!(key.scope, ApprovalScope::Project(_))
+            && self.manager.confirmation(&key).is_none()
+        {
+            return;
+        }
         if !self.manager.is_busy() {
             if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
                 let row = self.manager.approval(&key);
@@ -2539,7 +2569,8 @@ impl AppState {
             self.send_command(command, cx);
         }
         if usage && self.plugins_page_open() {
-            self.send_command(Command::ListApprovals(self.manager.after.clone()), cx);
+            self.manager.approval_read += 1;
+            self.send_command(Command::ListApprovals(self.manager.approval_read, None), cx);
         }
         // Numbered by the page, so not in the list above.
         if canopy {

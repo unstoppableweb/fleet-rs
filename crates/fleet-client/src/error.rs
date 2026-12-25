@@ -166,6 +166,10 @@ pub enum ClientError {
     NamedForceUnsupported,
     #[error("This daemon cannot set an ACP select option. Upgrade and restart fleetd.")]
     SelectUnsupported,
+    #[error(
+        "The running Fleet daemon is too old to list more than one page of approvals. Ask the owner to restart Fleet."
+    )]
+    ApprovalSnapshotUnsupported,
     /// The daemon answered with a response variant the method never returns.
     #[error("unexpected response to `{method}`: {got}")]
     UnexpectedResponse {

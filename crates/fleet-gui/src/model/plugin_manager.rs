@@ -236,6 +236,8 @@ pub struct ManagerModel {
     pub(crate) disable: Option<ApprovalKey>,
     pub(crate) approvals: Option<Result<fleet_core::plugins::ApprovalPage, String>>,
     pub(crate) after: Option<fleet_core::plugins::ApprovalCursor>,
+    pub(crate) approval_floor: u64,
+    pub(crate) approval_read: u64,
     pub(crate) editing: bool,
     pub(crate) project_change: Option<String>,
     pub(crate) approval_note: Option<Result<String, String>>,
@@ -436,6 +438,9 @@ impl ManagerModel {
     }
 
     pub(crate) fn confirmation(&self, key: &ApprovalKey) -> Option<String> {
+        if self.disable.as_ref() != Some(key) {
+            return None;
+        }
         let row = self.approval(key)?;
         let copies = row.session_copies.as_ref()?;
         let scope = &row.scope_label;

@@ -414,6 +414,8 @@ pub fn render_manager_shots(dir: &Path) -> Result<Vec<PathBuf>> {
     // -- remove, with who uses it ---------------------------------------------
     app.with_state(|s, cx| s.request_remove_plugin("ud-perf".into(), cx));
     expect(app.has_overlay(), "Remove did not ask for a confirmation")?;
+    app.with_state(|s, cx| s.read_approvals(None, cx));
+    expect(app.has_overlay(), "refresh closed plugin removal")?;
     shot(&mut app, "plugins-remove-dark.png")?;
     app.toggle_theme();
     shot(&mut app, "plugins-remove-light.png")?;
@@ -525,8 +527,10 @@ fn approval_shots(
 ) -> Result<()> {
     use crate::bridge::Command;
     use fleet_core::plugins::{ApprovalAction, ApprovalPage, ApprovalRow, ApprovalScope};
+    use fleet_protocol::{Catalog, EventBody};
     let mut capture = |app: &mut HeadlessApp, label: &str, page: &ApprovalPage| -> Result<()> {
-        app.push(&mut vec![Update::Approvals(None, Ok(page.clone()))]);
+        let read = app.with_state(|s, _| s.manager.approval_read);
+        app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
         shot(app, &format!("approvals-{label}-dark.png"))?;
         app.toggle_theme();
         shot(app, &format!("approvals-{label}-light.png"))?;
@@ -539,7 +543,7 @@ fn approval_shots(
     };
     app.push(&mut vec![Update::PluginCatalog(demo_plugin_catalog())]);
     app.show_plugins_page(None);
-    let opened = app.with_state(|s, _| s.commands.last() == Some(&Command::ListApprovals(None)));
+    let opened = app.with_state(|s, _| s.commands.last() == Some(&Command::ListApprovals(0, None)));
     expect(opened, "open must read approvals")?;
     capture(app, "empty", &page)?;
     let row = |scope: ApprovalScope, origin: &str| -> serde_json::Result<ApprovalRow> {
@@ -576,8 +580,14 @@ fn approval_shots(
     page.rows.insert(0, new);
     page.unseen = 1;
     capture(app, "new", &page)?;
+    let expected = "Approval for notes is off in project demo. Session copies stay approved: 1 on, 1 off. You can disable them below.";
     for (index, action) in [(0, ApprovalAction::Seen), (1, ApprovalAction::Disable)] {
         let key = page.rows[index].key.clone();
+        let cursor = Some((None, key.scope, "opaque".into()));
+        app.with_state(|s, cx| s.read_approvals(cursor, cx));
+        let old = app.with_state(|s, _| s.manager.approval_read);
+        app.push(&mut vec![Update::Approvals(old, Ok(page.clone()))]);
+        app.settle();
         app.with_state(|s, cx| s.request_approval(key.clone(), action, cx));
         if action == ApprovalAction::Disable {
             expect(app.has_overlay(), "Disable must ask before sending")?;
@@ -586,6 +596,23 @@ fn approval_shots(
             let both = counts.is_some_and(|text| text.contains("1 on, 1 off"));
             expect(!busy && both, "show both counts before confirmation")?;
             capture(app, "confirm", &page)?;
+            let changed = EventBody::CatalogChanged(Catalog::Plugins);
+            app.push(&mut vec![Update::Event(changed)]);
+            app.settle();
+            let refresh = app.with_state(|state, _| state.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(refresh, Ok(page.clone()))]);
+            app.settle();
+            expect(
+                !app.has_overlay() && app.with_state(|state, _| state.manager.after.is_none()),
+                "page one must close Disable and replace the older page",
+            )?;
+            app.with_state(|state, cx| state.request_approval(key.clone(), action, cx));
+            app.with_state(|s, cx| s.read_approvals(None, cx));
+            expect(!app.has_overlay(), "refresh left Disable open")?;
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+            app.settle();
+            app.with_state(|s, cx| s.request_approval(key.clone(), action, cx));
             app.dismiss_overlay();
             app.with_state(|s, cx| s.edit_approval(key.clone(), action, cx));
         }
@@ -600,15 +627,30 @@ fn approval_shots(
             page.rows.remove(index);
             "notes: session approvals: 1 on, 1 off. List: fleet plugin approvals. Remove each: fleet session plugins <session> --disable-extension notes"
         };
+        app.push(&mut vec![Update::ApprovalEdited(Ok(message.into()))]);
+        app.settle();
+        let note = match action {
+            ApprovalAction::Seen => message,
+            ApprovalAction::Disable => expected,
+        };
+        expect(
+            app.with_state(|s, _| {
+                s.commands.last() == Some(&Command::ListApprovals(0, None))
+                    && s.manager.approvals.is_none()
+                    && s.manager.disable.is_none()
+                    && s.manager.approval_note.as_ref() == Some(&Ok(note.into()))
+            }),
+            "an edit must read page one again and keep the result",
+        )?;
+        let read = app.with_state(|s, _| s.manager.approval_read);
         app.push(&mut vec![
-            Update::ApprovalEdited(Ok(message.into())),
-            Update::Approvals(None, Ok(page.clone())),
+            Update::Approvals(read, Ok(page.clone())),
+            Update::Approvals(old, Err("old page".into())),
         ]);
         app.settle();
         let visible = app.with_state(|s, _| s.manager.approvals == Some(Ok(page.clone())));
         expect(visible, "the current rows must stay visible")?;
     }
-    let expected = "Approval for notes is off in project demo. Session copies stay approved: 1 on, 1 off. You can disable them below.";
     let note = app.with_state(|s, _| s.manager.approval_note.clone());
     expect(note == Some(Ok(expected.into())), "project approval notice")?;
     capture(app, "disabled", &page)?;
