@@ -70,7 +70,7 @@ use super::env::{Admitted, Env, Hold};
 use super::index::EvictionClaim;
 use super::pool::{Lane, LivePermit, LivePool};
 use crate::ctx::AdmissionQueue;
-use crate::error::{ServiceError, ServiceResult};
+use crate::error::{ServiceError, ServiceResult, UnsentCause};
 
 /// Suggested client back-off when admission is exhausted.
 const RETRY_AFTER_MS: u64 = 1_000;
@@ -281,7 +281,8 @@ impl Env {
         let waited = waited.filter(|_| !stop.is_cancelled()).unwrap_or_else(|| {
             Err(ServiceError::conflict(format!(
                 "session {id} is being stopped; its start was abandoned"
-            )))
+            ))
+            .unsent(UnsentCause::ReopenStopped))
         });
         if waited.is_ok() {
             abandoned.disarm();
