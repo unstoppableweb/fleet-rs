@@ -854,6 +854,46 @@ async fn final_record(kernel: &Kernel, id: ScheduledSendId) -> ScheduledSend {
     .await
 }
 
+// A record from before Fleet stored the creator does not say who made it. With
+// a file it is refused, and the reason says what to do. Without one it is sent.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheduled_file_without_a_recorded_creator_is_refused() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let target = session(&kernel, cwd.path()).await;
+    let row = kernel.sessions.get(target).await.unwrap();
+    kernel.shutdown().await;
+    let note = cwd.path().canonicalize().unwrap().join("note.txt");
+    std::fs::write(&note, b"note").unwrap();
+    // Two due times: Fleet sends one message to a session at a time, and one
+    // that must wait stays in line until the clock moves again.
+    let mut with_file = seeded_client_send(&row, Timestamp(T0.0 + 60_000));
+    let plain = seeded_client_send(&row, Timestamp(T0.0 + 120_000));
+    with_file.input = TurnInput::text("see note")
+        .with_attachments([fleet_core::attachment::AttachmentRequest::new(note)]);
+    let sends = vec![with_file.clone(), plain.clone()];
+    seed_scheduled_rows(home.path(), Vec::new(), sends).await;
+
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    clock.advance(MINUTE);
+    let failed = final_record(&kernel, with_file.id).await;
+    assert_eq!(failed.state, ScheduledState::Failed, "{failed:?}");
+    let error = failed.error.unwrap();
+    assert_eq!(error.code, "unauthorized");
+    assert!(
+        error.message.contains("ask the person to send it again"),
+        "{}",
+        error.message
+    );
+    clock.advance(MINUTE);
+    let sent = final_record(&kernel, plain.id).await;
+    assert_eq!(sent.state, ScheduledState::Sent, "{sent:?}");
+    assert_eq!(turns_started(&kernel, target).await, [sent.turn.unwrap()]);
+    kernel.shutdown().await;
+}
+
 // An agent needs full access when it schedules a file and again when the send
 // is due. The refusal is the same when the file is gone.
 #[cfg(unix)]
@@ -872,6 +912,15 @@ async fn a_scheduled_file_needs_full_access_at_creation_and_at_delivery() {
         creator,
         PermissionMode::FullAccess,
     );
+    // A second session of the same process. It is closed before the first send
+    // is due: its recorded mode still counts.
+    let closed = session_with_mode(&kernel, cwd.path(), PermissionMode::FullAccess).await;
+    let closed_binding = kernel.deps.credentials.bind_process(
+        process.pid,
+        process.start_time,
+        closed,
+        PermissionMode::FullAccess,
+    );
     let note = cwd.path().canonicalize().unwrap().join("note.txt");
     std::fs::write(&note, b"note").unwrap();
     let ctx = session_ctx(creator, process);
@@ -886,6 +935,8 @@ async fn a_scheduled_file_needs_full_access_at_creation_and_at_delivery() {
     };
     let allowed = schedule(&note, 60_000).await.unwrap();
     let narrowed = schedule(&note, 120_000).await.unwrap();
+    drop(closed_binding);
+    kernel.sessions.stop(closed).await.unwrap();
     clock.advance(MINUTE);
     let sent = final_record(&kernel, allowed.id).await;
     assert_eq!(sent.state, ScheduledState::Sent, "{sent:?}");

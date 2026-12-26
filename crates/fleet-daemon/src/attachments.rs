@@ -728,12 +728,12 @@ impl Attachments {
             }
             #[cfg(test)]
             self.note_caller_path_probe();
-            let location = SourceLocation::resolve(&request.path)
-                .map_err(|_| read_failure(io::ErrorKind::PermissionDenied.into()))?;
-            let stored = [Some(&*dir.path), Some(&*staged)].contains(&location.path().parent());
+            let stored = [Some(&*dir.path), Some(&*staged)].contains(&request.path.parent());
             if stored_only && !stored {
                 return Err(read_failure(io::ErrorKind::PermissionDenied.into()));
             }
+            let location = SourceLocation::resolve(&request.path)
+                .map_err(|_| read_failure(io::ErrorKind::PermissionDenied.into()))?;
             if let Some((index, scope)) = receiver {
                 index.reference_checkout(location.path(), scope.owner, &scope.cwd)?;
             }
@@ -1045,11 +1045,7 @@ impl Attachments {
                         Ok(path) if path.parent() == Some(staged.as_path()) => {
                             uploads.push((file.path, Some(path)));
                         }
-                        Err(_)
-                            if file.path.parent() == Some(staged.as_path())
-                                || SourceLocation::resolve(&file.path)
-                                    .is_ok_and(|source| source.path().starts_with(&staged)) =>
-                        {
+                        Err(_) if file.path.parent() == Some(staged.as_path()) => {
                             uploads.push((file.path, None));
                         }
                         _ => {}

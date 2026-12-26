@@ -399,14 +399,20 @@ impl Reach {
         let (Some(floor), true) = (auth.floor, any) else {
             return Ok(());
         };
+        let refused = || ServiceError::invalid(FILES_REFUSED).not_sent();
         let mut all = auth.tree.clone();
         for &id in &auth.tree {
-            all.extend(self.sessions.get(id).await.map(|row| row.root));
+            let row = self.sessions.get(id).await.map_err(|_| refused())?;
+            all.push(row.root);
+        }
+        // Without a session there is no mode to read.
+        if all.is_empty() {
+            return Err(refused());
         }
         if self.creator_floor(&all, floor, auth.process).await == PermissionMode::FullAccess {
             return Ok(());
         }
-        Err(ServiceError::invalid(FILES_REFUSED).not_sent())
+        Err(refused())
     }
 
     pub(crate) fn replacement_floor(
@@ -620,6 +626,71 @@ mod tests {
             assert_eq!(caller.kind(), "remote");
             assert!(Reach::check_mode(&auth, PermissionMode::FullAccess, "create session").is_ok());
         }
+        kernel.shutdown().await;
+    }
+
+    /// The first read of a session fails and every later read works. The root
+    /// of that session has less than full access.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_session_read_refuses_files() {
+        let home = tempfile::tempdir().expect("home");
+        let kernel = crate::test_support::open(
+            Paths::new(home.path()),
+            DaemonConfig::default(),
+            DriverRegistry::new().with(Arc::new(FakeDriver::new(FakeConfig::default()))),
+            Supervisor::new(),
+        )
+        .await
+        .expect("kernel");
+        let root = session(&kernel, home.path(), PermissionMode::Ask).await;
+        let mut row = root.clone();
+        row.id = fleet_core::SessionId::new();
+        row.parent = Some(root.id);
+        row.depth = 1;
+        row.permission_mode = PermissionMode::FullAccess;
+        row.state = fleet_core::model::SessionState::Stopped;
+        row.native = fleet_core::model::NativeRef::default();
+        let auth = CallerAuthority {
+            floor: Some(PermissionMode::FullAccess),
+            tree: vec![row.id],
+            process: None,
+            own: OwnSessions::default(),
+        };
+        let (reach, store) = (Arc::clone(&kernel.reach), kernel.deps.store.clone());
+        // Store reads run on the blocking threads of the runtime that asks.
+        // This one has a single thread, so its reads run one after the other.
+        let checked = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async move {
+                    let (open, gate) = std::sync::mpsc::channel::<()>();
+                    let held = tokio::task::spawn_blocking(move || gate.recv());
+                    let mut check = Box::pin(reach.check_files(&auth, true));
+                    let waits = std::future::poll_fn(|cx| {
+                        std::task::Poll::Ready(check.as_mut().poll(cx).is_pending())
+                    });
+                    assert!(waits.await, "the first read waits for the thread");
+                    open.send(()).expect("open the gate");
+                    held.await.expect("gate thread").expect("gate");
+                    // The first read stands in line before this empty task.
+                    let read = tokio::task::spawn_blocking(|| ());
+                    read.await.expect("the first read ended without a row");
+                    store
+                        .write(fleet_store::WriteCmd::UpsertSession(row))
+                        .await
+                        .expect("the row is there for the next read");
+                    check.await
+                })
+        });
+        let error = checked
+            .await
+            .expect("check")
+            .expect_err("an unread mode refuses the file");
+        assert_eq!(error.message, super::FILES_REFUSED);
+        assert!(error.not_sent);
         kernel.shutdown().await;
     }
 

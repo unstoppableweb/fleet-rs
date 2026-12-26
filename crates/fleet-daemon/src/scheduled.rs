@@ -2329,7 +2329,9 @@ impl ScheduledSendService {
         };
         let mut ctx = RequestCtx::internal();
         ctx.cancel = self.shutdown.child_token();
-        let creator_guard = match send.creator.as_ref() {
+        let files = !send.input.attachments.is_empty();
+        let unknown = files.then_some(ScheduledCreator::Unknown);
+        let creator_guard = match send.creator.clone().or(unknown).as_ref() {
             Some(ScheduledCreator::Session {
                 tree,
                 floor,
@@ -2341,7 +2343,6 @@ impl ScheduledSendService {
                 let process = (*process).map(process_identity);
                 let target = send.session;
                 let reach = Arc::clone(&self.reach);
-                let files = !send.input.attachments.is_empty();
                 let guard: crate::reach::SendGuard = Arc::new(move || {
                     let tree = Arc::clone(&tree);
                     let reach = Arc::clone(&reach);

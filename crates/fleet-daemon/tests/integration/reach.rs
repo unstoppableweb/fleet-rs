@@ -897,7 +897,7 @@ fn stored_files(folder: &std::path::Path) -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| entry.path().is_file())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
@@ -981,9 +981,16 @@ async fn only_full_access_attaches_a_file_by_path() {
         conflicting_session_evidence: false,
     };
 
-    // From the upload folder up to `/` and down again.
-    let climb = staged.join("../".repeat(staged.components().count() - 1));
-    let climb = |name: &str| climb.join(other.strip_prefix("/").expect("absolute").join(name));
+    // A link in the folder of the receiver does not lead out of it.
+    let out = folder(target).join("out.txt");
+    std::os::unix::fs::symlink(other.join("note.txt"), &out).expect("link");
+    // From `from` up to `/` and down again to `to`.
+    let climb = |from: &std::path::Path, to: &std::path::Path| {
+        let up = "../".repeat(from.components().count() - 1);
+        from.join(up).join(to.strip_prefix("/").expect("absolute"))
+    };
+    let (copy, gone) = (folder(target).join("note.txt"), staged.join("gone.txt"));
+    let absent = root.join("absent");
     let paths = [
         own.join("note.txt"),
         own.join("missing.txt"),
@@ -993,10 +1000,18 @@ async fn only_full_access_attaches_a_file_by_path() {
         other.join("missing.txt"),
         folder(stranger).join("note.txt"),
         folder(stranger).join("missing.txt"),
-        climb("note.txt"),
-        climb("missing.txt"),
+        climb(staged, &other.join("note.txt")),
+        climb(staged, &other.join("missing.txt")),
+        // The answer does not tell if the first folder of the path exists.
+        climb(&own, &copy),
+        climb(&absent, &copy),
+        climb(&own, &gone),
+        climb(&absent, &gone),
+        out,
     ];
-    assert!(paths[8].is_file(), "{:?}", paths[8]);
+    for path in [&paths[8], &paths[10], &paths[14]] {
+        assert!(path.is_file(), "{path:?}");
+    }
     let mut answers = Vec::new();
     for who in [&planner, &below, &unplaced] {
         for path in &paths {
@@ -1028,13 +1043,37 @@ async fn only_full_access_attaches_a_file_by_path() {
     }
     assert_eq!(stored_files(&folder(target)), ["note.txt"]);
 
-    let copy = folder(target).join("note.txt");
     let sent = send_file(kernel, &planner, target, &copy).await;
     turn_ended(kernel, target, sent).await;
     assert_eq!(stored_files(&folder(target)), ["note.txt"]);
     let sent = send_file(kernel, &full, target, &other.join("note.txt")).await;
     turn_ended(kernel, target, sent).await;
     assert_eq!(stored_files(&folder(target)), ["note-2.txt", "note.txt"]);
+
+    // The process of the full-access agent runs on without a session, and then
+    // serves the session again.
+    guards.clear();
+    let error = send_file(kernel, &full, target, &other.join("note.txt"))
+        .await
+        .expect_err("a process without a session is refused");
+    assert!(
+        error.message.contains("cannot attach a file by path"),
+        "{error}"
+    );
+    assert_eq!(stored_files(&folder(target)), ["note-2.txt", "note.txt"]);
+    let Caller::Session(SessionCaller {
+        harness: Some(process),
+        session: Some(id),
+        ..
+    }) = &full
+    else {
+        panic!("a session caller");
+    };
+    let mode = PermissionMode::FullAccess;
+    let credentials = &kernel.deps.credentials;
+    guards.push(credentials.bind_process(process.pid, process.start_time, *id, mode));
+    let sent = send_file(kernel, &full, target, &other.join("note.txt")).await;
+    turn_ended(kernel, target, sent).await;
 
     for process in &mut children {
         process.kill().await.expect("kill child");
