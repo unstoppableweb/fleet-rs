@@ -2075,6 +2075,8 @@ pub(crate) fn delete_session_rows(
         return Err(StoreError::Constraint(message));
     }
     conn.execute("DELETE FROM kv WHERE key GLOB ?1", [pattern])?;
+    let told = crate::kv::told_prefix(session) + "*";
+    conn.execute("DELETE FROM kv WHERE key GLOB ?1", [told])?;
     conn.prepare_cached("DELETE FROM kv WHERE key = ?1")?
         .execute([crate::items::account_state_key(SessionId::from_uuid(
             Uuid::from_bytes(*id),
