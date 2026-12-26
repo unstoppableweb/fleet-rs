@@ -380,11 +380,14 @@ impl ExtWorkers {
         }
         let worker = launched.ok().and_then(Result::ok).flatten();
         let mut worker = worker.ok_or(failure)?;
-        worker.upload(component).await?;
         #[cfg(test)]
         if let Some(id) = self.pause_start {
             crate::ext_scope::tests::DURING_START.pause(id).await;
-            worker.pause = Some(id);
+        }
+        worker.upload(component).await?;
+        #[cfg(test)]
+        {
+            worker.pause = self.pause_start;
         }
         slots.compile_ended();
         cancel.disarm();
