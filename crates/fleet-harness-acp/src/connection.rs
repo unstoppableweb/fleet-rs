@@ -1301,7 +1301,7 @@ async fn initialize(
             }
             return Err(ConnectError::Refused(format!(
                 "initialize failed: {}",
-                error.message
+                agent_message(&error.message)
             )));
         }
         Ok(Ok(response)) => response,

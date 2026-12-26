@@ -2413,6 +2413,7 @@ struct Launch {
     owner: fleet_core::SessionId,
     build_check: Option<OpenCheck>,
     open_check: Option<OpenCheck>,
+    authority: Option<AuthorityEpoch>,
     conn: Arc<Connection>,
     cx: Cx,
     caps: AgentCaps,
@@ -2729,6 +2730,7 @@ pub(crate) async fn open(
         owner: spec.session,
         build_check: spec.check_open.clone(),
         open_check: spec.launch_check(),
+        authority: spec.open_authority.as_ref().map(|(epoch, _)| epoch.clone()),
         cx: up.cx.clone(),
         caps: up.caps.clone(),
         agent: Arc::clone(&conn.agent),
@@ -3524,7 +3526,6 @@ async fn fork_session(
     } = dispatch;
     let additional = sent_dirs_blocking(dirs).await?;
     guard.confirm_ingress()?;
-    check_admission(launch.open_check.as_ref())?;
     let request = ForkSessionRequest::new(source.to_owned(), cwd.to_path_buf())
         .additional_directories(additional)
         .mcp_servers(mcp_servers)
@@ -3539,19 +3540,29 @@ async fn fork_session(
     let sink = launch.sink.clone();
     let ingress = guard.ingress_check();
     let admission = launch.open_check.clone();
+    let authority = launch.authority.clone();
     let dirs = dirs.to_vec();
     let deadline = guard.deadline();
     let (refuse, mut refusal) = oneshot::channel();
+    // Runs on the connection task directly before the write: no file access here.
     let check: OpenCheck = Arc::new(move || {
         ingress()?;
-        check_admission(admission.as_ref())
+        AuthorityEpoch::check(authority.as_ref())
     });
     let (deliver, received) = oneshot::channel();
     tokio::spawn(async move {
-        let dirs = tokio::time::timeout_at(deadline, sent_dirs_blocking(&dirs))
-            .await
-            .unwrap_or(Err(HarnessError::Timeout("ACP provisional ingress")));
-        if let Err(error) = dirs {
+        let ready = tokio::time::timeout_at(deadline, async {
+            sent_dirs_blocking(&dirs).await?;
+            if let Some(admit) = admission {
+                tokio::task::spawn_blocking(move || check_admission(Some(&admit)))
+                    .await
+                    .map_err(|e| HarnessError::Unavailable(format!("open check: {e}")))??;
+            }
+            Ok::<_, HarnessError>(())
+        })
+        .await
+        .unwrap_or(Err(HarnessError::Timeout("ACP provisional ingress")));
+        if let Err(error) = ready {
             let _ = deliver.send(Err(error));
             return;
         }
@@ -3609,7 +3620,15 @@ async fn fork_session(
             .await;
         }
     });
-    let result = tokio::time::timeout(open_timeout, received).await;
+    // A refused request was never sent, so its RPC result adds nothing.
+    let reply = async {
+        tokio::select! {
+            biased;
+            Ok(error) = &mut refusal => Ok(Err(error)),
+            reply = received => reply,
+        }
+    };
+    let result = tokio::time::timeout(open_timeout, reply).await;
     if let Ok(error) = refusal.try_recv() {
         return Err(error);
     }
@@ -8724,7 +8743,8 @@ impl Actor {
                         None => "the agent requires authentication".to_owned(),
                     }
                 } else {
-                    format!("session/prompt failed: {}", error.message)
+                    let text = crate::connection::agent_message(&error.message);
+                    format!("session/prompt failed: {text}")
                 };
                 // The final text reaches the `TurnEnded` event: the agent's
                 // message and the login hint (built from the executable's

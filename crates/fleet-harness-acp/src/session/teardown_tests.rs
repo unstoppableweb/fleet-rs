@@ -524,6 +524,7 @@ fn launch_in_mode(
         owner: fleet_core::SessionId::new(),
         build_check: None,
         open_check: None,
+        authority: None,
         cx,
         agent: Arc::clone(&conn.agent),
         conn,
@@ -4645,7 +4646,9 @@ async fn assert_form_reply_precedes_cancel(close: bool) {
 async fn ingress_loss_during_dir_check_sends_no_new_or_fork_request() {
     use tokio::sync::Notify;
     let cwd = std::env::temp_dir();
-    let cases = ["new", "fork", "auth", "deny", "early", "late", "lost"];
+    let cases = [
+        "new", "fork", "auth", "deny", "early", "late", "held", "lost",
+    ];
     for case in cases {
         let sign_in = matches!(case, "auth" | "deny");
         let is_fork = !sign_in && case != "new";
@@ -4662,6 +4665,8 @@ async fn ingress_loss_during_dir_check_sends_no_new_or_fork_request() {
             }
             Ok(())
         }));
+        let floor = Arc::new(AtomicU64::new(0));
+        ln.authority = Some(AuthorityEpoch::now(Arc::clone(&floor)));
         let (entered, mut writer) = oneshot::channel();
         let (release, blocked) = oneshot::channel();
         let bridge = Arc::clone(conn.publications.as_ref().unwrap());
@@ -4689,12 +4694,17 @@ async fn ingress_loss_during_dir_check_sends_no_new_or_fork_request() {
                 }
                 let code = i32::from(agent_client_protocol::ErrorCode::AUTH_REQUIRED);
                 peer.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":code,"message":"login"}})).await;
-            } else if matches!(case, "late" | "lost") {
+            } else if matches!(case, "late" | "held" | "lost") {
                 tokio::time::timeout(STALL, &mut writer)
                     .await
                     .unwrap()
                     .unwrap();
-                refuse.store(true, Ordering::Release);
+                floor.fetch_add(1, Ordering::SeqCst);
+                // The RPC result of the refused request never arrives.
+                let held = case == "held";
+                bridge
+                    .pause_sdk_until_response
+                    .store(held, Ordering::Release);
                 if case == "lost" {
                     tokio::time::advance(STALL / 2).await;
                 }
@@ -4720,13 +4730,14 @@ async fn ingress_loss_during_dir_check_sends_no_new_or_fork_request() {
             }
         });
         let (res, ()) = tokio::join!(call, gate);
-        if matches!(case, "early" | "late" | "deny") {
-            assert!(matches!(res, Err(HarnessError::Busy)), "{case}: {res:?}");
-        } else {
-            assert!(
-                matches!(res, Err(HarnessError::Timeout("ACP provisional ingress"))),
-                "{case}: {res:?}"
-            );
+        let refused = match case {
+            "early" | "deny" => matches!(res, Err(HarnessError::Busy)),
+            "late" | "held" => matches!(res, Err(HarnessError::AuthorityChanged)),
+            _ => matches!(res, Err(HarnessError::Timeout("ACP provisional ingress"))),
+        };
+        assert!(refused, "{case}: {res:?}");
+        if case == "held" {
+            assert!(Instant::now() < end, "the refusal waited for the RPC");
         }
         if case == "early" {
             assert!(writer.try_recv().is_err());
@@ -4734,4 +4745,94 @@ async fn ingress_loss_during_dir_check_sends_no_new_or_fork_request() {
         let ms = Duration::from_millis(50);
         assert!(tokio::time::timeout(ms, peer.recv()).await.is_err());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_fork_check_does_not_stop_another_reply() {
+    let budget = STALL * 30;
+    let (conn, mut peer) = connect_prompt_peer(Connection::in_memory(budget)).await;
+    let up = conn.wait_ready().await.unwrap();
+    let (mut ln, _events) =
+        launch_in_mode(up.cx.clone(), Arc::clone(&conn), false, PermissionMode::Ask);
+    ln.tuning.new_session_timeout = budget;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let (checking, gate) = (Arc::clone(&entered), Mutex::new(gate));
+    ln.open_check = Some(Arc::new(move || {
+        checking.notify_one();
+        let _ = gate.lock().recv_timeout(STALL * 10);
+        Ok(())
+    }));
+    let end = Instant::now() + budget;
+    let guard = conn.router.begin_fork(end, None).await.unwrap();
+    let cwd = std::env::temp_dir();
+    let slot = Slot::in_memory(Arc::clone(&conn));
+    let dispatch = ForkDispatch {
+        source: "s",
+        guard: &guard,
+        late: None,
+        proof: Arc::default(),
+    };
+    let fork = fork_session(&ln, &cwd, vec![], None, &[], slot, dispatch);
+    let other = async {
+        entered.notified().await;
+        let request = acp::AuthenticateRequest::new("mock");
+        let reply = up.cx.send_request(request).block_task();
+        let sent = peer.recv().await;
+        assert_eq!(sent["method"], "authenticate");
+        peer.send(json!({"jsonrpc":"2.0","id":sent["id"],"result":{}}))
+            .await;
+        tokio::time::timeout(STALL * 5, reply)
+            .await
+            .expect("the slow check must not hold the connection")
+            .unwrap();
+        release.send(()).unwrap();
+        let sent = peer.recv().await;
+        assert_eq!(sent["method"], "session/fork");
+        peer.send(json!({"jsonrpc":"2.0","id":sent["id"],"result":{"sessionId":"child"}}))
+            .await;
+    };
+    let (result, ()) = Box::pin(async { tokio::join!(fork, other) }).await;
+    assert_eq!(result.unwrap().0.id.0.as_ref(), "child");
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_limit_error_keeps_the_limit_and_shows_a_short_text() {
+    let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
+    agent.limit_stops = true;
+    let conn = Connection::in_memory_with_config(STALL, agent);
+    let (conn, mut peer) = connect_prompt_peer(conn).await;
+    let up = conn.wait_ready().await.unwrap();
+    let (session, mut events) = attach(up.cx.clone(), Arc::clone(&conn), false);
+    session.shared.ready.store(true, Ordering::Release);
+    let input = TurnInput::text("mail");
+    session.start_turn(TurnId::new(), input).await.unwrap();
+    let prompt = peer.recv().await;
+    let message = format!(
+        "Error 429, Details: [quotaResetDelay:3600s reason:QUOTA_EXHAUSTED]{}",
+        " long".repeat(1000)
+    );
+    peer.send(json!({"jsonrpc":"2.0","id":prompt["id"],"error":{"code":-32603,"message":message}}))
+        .await;
+    let mut limit = None;
+    let shown = loop {
+        let event = tokio::time::timeout(STALL, events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            HarnessEvent::Event(EventKind::Notice { notice }) if notice.code == "rate_limited" => {
+                limit = notice.limit;
+            }
+            HarnessEvent::Event(EventKind::TurnEnded {
+                outcome: TurnOutcome::Failed { message, .. },
+                ..
+            }) => break message,
+            _ => {}
+        }
+    };
+    let limit = limit.expect("a long 429 message is still a limit");
+    assert_eq!(limit.kind, Some(fleet_core::model::UsageLimitKind::Account));
+    assert!(limit.resets_at.is_some());
+    assert_eq!(shown, "session/prompt failed: [agent message too long]");
 }
