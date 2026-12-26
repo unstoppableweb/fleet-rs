@@ -1015,6 +1015,19 @@ impl SessionManager {
             .map(|(turn, _, life)| (turn, life))
     }
 
+    pub(crate) async fn slack_root_limit(&self, root: SessionId) -> Option<PermissionMode> {
+        self.env
+            .deps
+            .canopy
+            .remote_control()
+            .slack_root_limit(root)
+            .await
+    }
+
+    pub(crate) fn note_authority_lowered(&self) {
+        self.env.deps.credentials.floor_lowered();
+    }
+
     #[cfg(feature = "test-support")]
     pub async fn checked_test_send(&self, id: SessionId) -> ServiceResult<TurnId> {
         let ctx = RequestCtx::internal();
@@ -1498,8 +1511,8 @@ impl SessionManager {
         &self.env.fork_held_pause
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_hold_fork_source(&self, id: SessionId) -> ServiceResult<impl Send + use<>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_hold_fork_source(&self, id: SessionId) -> ServiceResult<impl Send + use<>> {
         self.env.source_uses.fork(id)
     }
 

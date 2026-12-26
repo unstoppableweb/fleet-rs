@@ -93,6 +93,9 @@ pub struct PlanImplement {
     /// open that finishes it did, not what a later attempt did.
     #[serde(default)]
     pub attempt: u64,
+    /// Whether the approval came directly from the local person (app or CLI).
+    #[serde(default)]
+    pub local_person: bool,
 }
 
 impl PendingPlan {
@@ -325,6 +328,7 @@ mod tests {
                 before: Some(PermissionMode::AcceptEdits),
                 from_plan: true,
                 attempt: 7,
+                local_person: false,
             }),
         };
         let json = serde_json::to_string(&claimed).unwrap();

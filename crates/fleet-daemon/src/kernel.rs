@@ -3316,19 +3316,17 @@ impl Kernel {
                 all,
                 continue_turns,
                 cause,
-            } => self
-                .sessions
-                .resume_interrupted_filtered(
-                    ctx,
-                    &self.broker,
-                    sessions,
-                    all,
-                    continue_turns,
-                    cause,
-                    &self.reach,
-                )
-                .await
-                .map(S::InterruptedOutcome),
+            } => Box::pin(self.sessions.resume_interrupted_filtered(
+                ctx,
+                &self.broker,
+                sessions,
+                all,
+                continue_turns,
+                cause,
+                &self.reach,
+            ))
+            .await
+            .map(S::InterruptedOutcome),
             R::DismissInterrupted {
                 sessions,
                 all,

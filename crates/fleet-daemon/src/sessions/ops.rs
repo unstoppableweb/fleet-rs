@@ -1922,7 +1922,8 @@ impl Env {
                 // A crash left an in-place claim: this answer is the retry on
                 // purpose.
                 if let Some(claim) = kept.and_then(|p| p.claim) {
-                    self.retry_in_place(id, request, claim.attempt).await?;
+                    self.retry_in_place(id, request, claim.attempt, answer.2)
+                        .await?;
                     return self
                         .open_to_implement(id, request, claim.attempt, answer.1)
                         .await;
@@ -2212,7 +2213,10 @@ impl Env {
                         origin,
                     ),
                     None,
-                    TurnPlan::default(),
+                    TurnPlan {
+                        local_person,
+                        ..TurnPlan::default()
+                    },
                 ))
                 .await
                 .map(|_| ())
@@ -2392,6 +2396,7 @@ impl Env {
         id: SessionId,
         request: RequestId,
         attempt: u64,
+        local_person: bool,
     ) -> ServiceResult<()> {
         let _claim = self.claim_cold(id, "answer the plan again").await?;
         let mut row = self.load(id).await?;
@@ -2402,7 +2407,10 @@ impl Env {
             return Ok(());
         };
         row.pending_plan = Some(fleet_core::plan::PendingPlan {
-            implementing: Some(claim),
+            implementing: Some(fleet_core::plan::PlanImplement {
+                local_person,
+                ..claim
+            }),
             claim: None,
             ..pending
         });
