@@ -16592,13 +16592,15 @@ mod leases {
             let row = kernel.sessions.get(second).await.unwrap();
             assert_eq!(row.state, SessionState::Parked);
             assert_eq!(row.last_turn.unwrap().turn, turn);
-            let turns = kernel
-                .deps
-                .store
-                .read(move |db| fleet_store::turns::list(db, second, &fleet_store::Page::default()))
-                .await
-                .unwrap();
-            assert_eq!(turns.rows.len(), 1);
+            for id in [first, second] {
+                let turns = kernel
+                    .deps
+                    .store
+                    .read(move |db| fleet_store::turns::list(db, id, &fleet_store::Page::default()))
+                    .await
+                    .unwrap();
+                assert_eq!(turns.rows.len(), 1, "chat {id}");
+            }
         };
         check_retry(&reopened, "msg").await;
         restored.advance_slack_time();
@@ -16606,6 +16608,11 @@ mod leases {
         let key = format!("remote.slack-turns/{}", provider.origin.key());
         write_fixture_kv(&reopened, key, b"[]".to_vec()).await;
         let empty = Box::pin(reopen_slack(&reopened, slack_drivers())).await;
+        check_retry(&empty, "msg").await;
+        let ctx = RequestCtx::internal();
+        let resume = empty.sessions.resume(&ctx, first, StopScope::Session);
+        assert!(Box::pin(resume).await.unwrap().session.state.is_live());
+        empty.remote_control().advance_slack_time();
         check_retry(&empty, "msg").await;
         empty.shutdown().await;
     }
