@@ -115,6 +115,7 @@ impl Env {
                             reply,
                             ancestor: false,
                             tree_stop: None,
+                            accepted: None,
                             guard: None,
                         })
                         .await;
@@ -209,6 +210,7 @@ impl Env {
                             reply,
                             ancestor: false,
                             tree_stop: None,
+                            accepted: None,
                             guard: None,
                         })
                         .await

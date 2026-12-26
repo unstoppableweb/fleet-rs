@@ -1479,15 +1479,14 @@ async fn open_session_inner(
     let actor_env = Arc::clone(&env);
     let task = tokio::spawn(async move {
         // A selection change that landed while the harness was opening.
-        if is_fork {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                actor_env.sync_plugin_generation(live_id),
-            )
-            .await;
+        let sync = actor_env.sync_plugin_generation(live_id);
+        actor.pending_copies = if is_fork {
+            tokio::time::timeout(Duration::from_secs(5), sync)
+                .await
+                .unwrap_or(true)
         } else {
-            actor_env.sync_plugin_generation(live_id).await;
-        }
+            sync.await
+        };
         actor.run().await;
     });
     #[cfg(any(test, feature = "test-support"))]
@@ -1574,6 +1573,7 @@ async fn open_session_inner(
             reply,
             ancestor: false,
             tree_stop: None,
+            accepted: None,
             guard: None,
         });
         if is_fork {

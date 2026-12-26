@@ -915,7 +915,6 @@ impl Prepared {
                     record.child,
                     incarnation,
                 )?;
-                ownership::followup::admit(conn, record.child, &admission.followups)?;
                 delivery.reservations.push(reservation);
                 return Ok(1);
             }

@@ -460,6 +460,9 @@ pub enum HarnessError {
     /// A turn is already running and the harness cannot accept another.
     #[error("session busy")]
     Busy,
+    /// The steer queue was full. The harness did not take this input.
+    #[error("steer queue full; message not sent. Send it again later.")]
+    SteerFull,
     /// The request id is unknown or already resolved.
     #[error("unknown request {0}")]
     UnknownRequest(RequestId),
@@ -1478,6 +1481,13 @@ pub trait HarnessSession: Send + Sync + std::fmt::Debug {
     /// end the compaction or be copied by the fork. Ordinary turns are not
     /// affected.
     fn needs_fresh_process(&self) -> bool {
+        false
+    }
+
+    /// Whether the agent still has steers that it accepted and did not take
+    /// yet. After the end of a turn it runs them as a turn of its own, so a
+    /// message that Fleet holds for the next turn waits for that turn, too.
+    fn has_waiting_steers(&self) -> bool {
         false
     }
 

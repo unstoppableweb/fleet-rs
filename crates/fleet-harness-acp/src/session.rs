@@ -6852,7 +6852,7 @@ fn steer_receipt(result: &PromptResult) -> Result<(), HarnessError> {
                 }
                 Some("not_started") => "The turn had not started when the steer arrived.",
                 Some("cancelled") => "The turn was cancelled.",
-                Some("full") => "The steer queue was full.",
+                Some("full") => return Err(HarnessError::SteerFull),
                 _ => return Err(steer_unknown()),
             };
             return Err(HarnessError::Unavailable(message.into()));
@@ -7485,7 +7485,10 @@ impl Actor {
                 }
                 drop(settlement);
                 let accepted = outcome.is_ok();
-                let refused = matches!(outcome, Err(HarnessError::Unavailable(_)));
+                let refused = matches!(
+                    outcome,
+                    Err(HarnessError::Unavailable(_) | HarnessError::SteerFull)
+                );
                 let echo = content.0;
                 if accepted {
                     self.record_prompt(turn, content);

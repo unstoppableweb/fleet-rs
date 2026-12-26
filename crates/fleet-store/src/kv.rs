@@ -10,6 +10,66 @@ pub fn external_root_key(id: fleet_core::SessionId) -> String {
     format!("remote.external-root/{id}")
 }
 
+pub(crate) static BOOT: std::sync::LazyLock<Option<uuid::Uuid>> = std::sync::LazyLock::new(|| {
+    let text = if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?
+    } else if cfg!(target_os = "macos") {
+        let output = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.bootsessionuuid"])
+            .env_clear()
+            .output()
+            .ok()?;
+        output.status.success().then_some(())?;
+        String::from_utf8(output.stdout).ok()?
+    } else {
+        return None;
+    };
+    uuid::Uuid::parse_str(text.trim())
+        .ok()
+        .filter(|id| !id.is_nil())
+});
+
+pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
+    let boot = *BOOT;
+    let mut warnings = Vec::new();
+    let mut query = conn.prepare_cached(
+        "SELECT key,value FROM kv WHERE key GLOB ?1 AND
+         CASE WHEN length(value)<>8 THEN json_extract(CAST(value AS TEXT),'$.state') END IS NOT 'finished'",
+    )?;
+    let mut rows = query.query([pattern])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let bytes: Vec<u8> = row.get(1)?;
+        let data: serde_json::Value = if let Ok(raw) = bytes.as_slice().try_into() {
+            let id = key.split(':').nth(1).and_then(|text| text.parse().ok());
+            let session = id
+                .map(|id| crate::sessions::get(conn, id))
+                .transpose()?
+                .flatten();
+            let tree = session.and_then(|row| row.worktree_id.or(row.checkout));
+            serde_json::json!({"since": i64::from_le_bytes(raw), "worktree": tree})
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
+        let saved = data["boot"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        let advice = match saved.filter(|id| !id.is_nil()).zip(boot) {
+            Some((then, now)) if then != now => continue,
+            Some(_) => "After a restart of the computer you can delete this session.",
+            None => "Fleet cannot confirm a restart because a boot ID is missing.",
+        };
+        let since = fleet_core::Timestamp(data["since"].as_i64().unwrap_or_default()).utc();
+        let tree = data["worktree"].as_str().unwrap_or("unknown");
+        let process = match data["pid"].as_u64() {
+            Some(pid) => format!(" (PID {pid}, start {})", data["start"]),
+            None => String::new(),
+        };
+        warnings.push(format!("Job {key}{process} in worktree {tree} may still run. Its record starts at {since}. {advice}"));
+    }
+    Ok(warnings)
+}
+
 /// Prefix of all hosted message ID entries belonging to `session`.
 pub fn hosted_message_prefix(session: fleet_core::SessionId) -> String {
     format!("remote.hosted-message/{session}/")

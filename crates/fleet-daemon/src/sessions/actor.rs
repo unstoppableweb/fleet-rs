@@ -563,6 +563,7 @@ pub(super) enum Command {
         policy: ClosePolicy,
         reply: Reply<()>,
         tree_stop: Option<Arc<super::tree::TreeStop>>,
+        accepted: Option<Arc<std::sync::atomic::AtomicBool>>,
         guard: Option<ParkGuard>,
         /// Closed because an ancestor was stopped (a tree stop): say so.
         ancestor: bool,
@@ -876,6 +877,7 @@ pub(super) struct FirstTurn {
     pub(super) guard: Option<crate::reach::SendGuard>,
     pub(super) commit_check: Option<crate::reach::CommitCheck>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
+    pub(super) followups: Arc<[uuid::Uuid]>,
     pub(super) launch_cancel: Option<LaunchCancellation>,
     pub(super) choice_authority: Option<AuthorityEpoch>,
     pub(super) usage_stop: Option<super::UsageStopGuard>,
@@ -927,6 +929,7 @@ struct TurnAdditions {
     delivery: Option<super::hooks::PendingTurnClaim>,
     mail: Option<crate::broker::MailClaimHandle>,
     dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
+    followups: Arc<[uuid::Uuid]>,
 }
 
 struct RestartDispatch {
@@ -1451,6 +1454,7 @@ pub(super) struct Actor {
     emitter: Emitter,
     caps: Capabilities,
     state: SessionState,
+    pub(super) pending_copies: bool,
     turn: Option<ActiveTurn>,
     pending_turn: Option<(TurnId, Provenance)>,
     held_input: Option<Box<held_input::Queue>>,
@@ -1764,6 +1768,7 @@ impl Actor {
             emitter,
             caps,
             state: SessionState::Starting,
+            pending_copies: false,
             turn: None,
             pending_turn: None,
             held_input: None,
@@ -1901,7 +1906,11 @@ impl Actor {
             }
             if self.closing.is_none()
                 && let Some(completed) = self.held_input_end()
-                && (!completed || !self.env.is_closing() && !self.compact_due())
+                && (!completed
+                    || !self.env.is_closing()
+                        && !self.compact_due()
+                        && !self.is_busy()
+                        && !self.held_input_waits())
             {
                 Box::pin(self.start_held_input(completed)).await;
                 continue;
@@ -1914,6 +1923,9 @@ impl Actor {
             let flush_deadline = self.pending.deadline();
             let name_retry = self.name_retry.map(|(at, _)| at);
             let grace_at = self.background_grace.as_ref().map(|grace| grace.at);
+            // Held messages wait here for steers that the agent still has. It
+            // can drop those without an event.
+            let held_check = (self.held_input_end()).map(|_| Instant::now() + HELD_CHECK_EVERY);
             tokio::select! {
                 biased;
                 () = sleep_until_opt(grace_at), if self.live.phase() == Phase::Idle => {
@@ -1957,6 +1969,7 @@ impl Actor {
                 () = sleep_until_opt(self.model_timeout_poll) => Box::pin(self.poll_model_timeout()).await,
                 () = sleep_until_opt(flush_deadline) => self.flush_items_timed().await,
                 () = sleep_until_opt(name_retry) => self.retry_names(),
+                () = sleep_until_opt(held_check) => {}
                 failed = names_done(&mut self.names_in_flight) => self.on_names_written(failed),
                 () = sleep_until_opt(exit_deadline) => {
                     tracing::warn!(session = %self.id, "harness did not report exit after close");
@@ -2421,7 +2434,8 @@ impl Actor {
     }
 
     fn hold_predecessor(&self, input: &TurnInput) -> Option<TurnId> {
-        let turn = self.started_turn_for_hold()?;
+        let waits = || self.held_input.as_ref().filter(|_| self.held_input_waits());
+        let turn = (self.started_turn_for_hold()).or_else(|| Some(waits()?.predecessor()))?;
         (self.provider_turn.is_none_or(|provider| provider == turn)
             && !self.env.is_closing()
             && self.can_receive_held_input(false)
@@ -2552,6 +2566,7 @@ impl Actor {
                                 delivery,
                                 mail,
                                 dispatch_fence,
+                                followups: Arc::default(),
                             },
                             cancel,
                             hold_policy,
@@ -2582,19 +2597,19 @@ impl Actor {
                     .await;
                 let _ = reply.send(result);
             }
-            Command::Steer(c) => {
+            Command::Steer(mut c) => {
                 let result = match c.turn {
                     Some(want) if !self.has_turn(want) => {
                         Err(ServiceError::conflict("that turn is not running").into())
                     }
                     _ if c.explicit => match self.check_steer_available() {
                         Ok(()) => match self.preflight_explicit_steer(&c.input) {
-                            Ok(()) => self.steer(c.input, &c.provenance, c.guard).await,
+                            Ok(()) => self.steer(&mut c.input, &c.provenance, c.guard).await,
                             Err(error) => Err(error),
                         },
                         Err(error) => Err(error),
                     },
-                    _ => self.steer(c.input, &c.provenance, c.guard).await,
+                    _ => self.steer(&mut c.input, &c.provenance, c.guard).await,
                 };
                 // A person's steer is them writing into the running turn.
                 if result.is_ok() && c.provenance == Provenance::Human {
@@ -2737,6 +2752,7 @@ impl Actor {
                 reply,
                 ancestor,
                 tree_stop,
+                accepted,
                 guard,
             } => {
                 if policy == ClosePolicy::Unused
@@ -2778,6 +2794,9 @@ impl Actor {
                 }
                 self.close(mode, policy, reply, tree_stop.as_deref(), guard.as_ref())
                     .await;
+                if let Some(flag) = accepted.filter(|_| self.close_reply.is_some()) {
+                    flag.store(true, Ordering::Release);
+                }
                 if ancestor && !self.finished && self.closing.is_none() {
                     self.closing_ancestor = false;
                 }
@@ -3127,6 +3146,7 @@ impl Actor {
             // A downgrade withdraws automatic authority before anything else.
             self.automatic_withdrawn = true;
             self.live.jobs_revoked.store(true, Ordering::Release);
+            self.env.jobs.revoke(self.id);
             self.env.jobs.stop(self.id).await;
         }
         let deferred_mode = match patch.permission_mode {
@@ -3382,13 +3402,37 @@ impl Actor {
                 row.parent.is_none(),
                 fleet_protocol::SessionStateKind::from(&row.state),
                 match hold_policy {
-                    HoldPolicy::Never => false,
+                    HoldPolicy::Never | HoldPolicy::SteerOverflow => false,
                     _ if !self.is_busy() || row.parent.is_some() => false,
                     HoldPolicy::ImplicitAntigravity => self.implicit_hold_receiver(&row),
                     HoldPolicy::NextTurn => true,
                 },
             )
         };
+        // The next turn of the agent is about to start: as during a running
+        // turn, a message waits in the queue or is refused as busy.
+        if self.held_input_waits() {
+            if matches!(
+                hold_policy,
+                HoldPolicy::NextTurn | HoldPolicy::SteerOverflow
+            ) && let Some(options) = options
+                && (options.if_state.as_ref())
+                    .is_none_or(|states| states.contains(&fleet_protocol::SessionStateKind::Idle))
+                && !hidden
+                && !cancel.is_cancelled()
+            {
+                let sender = held_input::Sender {
+                    provenance,
+                    guard,
+                    interactive_person,
+                    origin,
+                };
+                if self.hold_input(turn, input, options, sender, options.steer) {
+                    return Ok(StartTurnOutcome::Held(turn));
+                }
+            }
+            return Err(CallError::Busy(self.busy_send()));
+        }
         // Accepted by the harness, but TurnStarted has not arrived yet.
         if actual == fleet_protocol::SessionStateKind::Idle && self.is_busy() {
             actual = fleet_protocol::SessionStateKind::Running;
@@ -3416,7 +3460,7 @@ impl Actor {
                 interactive_person,
                 origin,
             };
-            if self.hold_input(turn, input, options, sender) {
+            if self.hold_input(turn, input, options, sender, false) {
                 return Ok(StartTurnOutcome::Held(turn));
             }
             super::ops::check_state(self.id, actual, Some(options))
@@ -3504,7 +3548,7 @@ impl Actor {
         if marked {
             self.publish_row().await;
         }
-        let (input, undo) = if options.is_some() {
+        let (mut input, undo) = if options.is_some() {
             let receiver = {
                 let row = self.live.row.lock();
                 crate::attachments::ReferenceScope::new(&row, row.harness.kind)
@@ -3537,8 +3581,25 @@ impl Actor {
                 .map(|t| t.id)
                 .or_else(|| self.pending_turn.as_ref().map(|(id, _)| *id))
             {
-                self.steer(input, &provenance, guard)
-                    .await
+                let result = self.steer(&mut input, &provenance, guard.clone()).await;
+                if hold_policy == HoldPolicy::SteerOverflow
+                    && let Err(CallError::Rejected(error)) = &result
+                    && error.unsent_cause == Some(UnsentCause::SteerBlocked)
+                    && let Some(options) = options
+                    && !cancel.is_cancelled()
+                    && self.started_turn_for_hold() == Some(active)
+                {
+                    let sender = held_input::Sender {
+                        provenance: provenance.clone(),
+                        guard,
+                        interactive_person,
+                        origin,
+                    };
+                    if self.hold_input(turn, input, options, sender, true) {
+                        return Ok(StartTurnOutcome::Held(turn));
+                    }
+                }
+                result
                     .inspect_err(|error| {
                         known_unsent = matches!(error, CallError::Rejected(e) if e.not_sent)
                             || matches!(error, CallError::Busy(_));
@@ -3951,6 +4012,7 @@ impl Actor {
                 delivery: first.delivery,
                 mail: first.mail,
                 dispatch_fence: first.dispatch_fence,
+                followups: first.followups,
             },
             Dispatch::Turn {
                 interactive_person: first.interactive_person,
@@ -4422,6 +4484,7 @@ impl Actor {
             mut delivery,
             mail,
             dispatch_fence,
+            followups,
         }: TurnAdditions,
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
@@ -4708,9 +4771,13 @@ impl Actor {
                 handoff,
                 waiting,
                 superseding,
-                followups: dispatch_fence
-                    .as_ref()
-                    .map_or_else(Arc::default, |fence| Arc::clone(&fence.followups)),
+                followups: if followups.is_empty() {
+                    dispatch_fence
+                        .as_ref()
+                        .map_or_else(Arc::default, |fence| Arc::clone(&fence.followups))
+                } else {
+                    Arc::clone(&followups)
+                },
             };
             let mut origin_lock = None;
             if conditions
@@ -6463,12 +6530,12 @@ impl Actor {
 
     async fn steer(
         &mut self,
-        mut input: TurnInput,
+        input: &mut TurnInput,
         provenance: &Provenance,
         guard: Option<crate::reach::SendGuard>,
     ) -> Result<(), CallError> {
         self.check_steer_available()?;
-        self.check_input_references(&mut input)
+        self.check_input_references(input)
             .await
             .map_err(ServiceError::not_sent)?;
         if !self.caps.steer_mid_turn {
@@ -6511,6 +6578,17 @@ impl Actor {
                     .await
                     .map_err(ServiceError::not_sent)?;
                 epoch = Some(self.env.deps.credentials.authority_epoch(generation));
+            }
+            if self
+                .held_input
+                .as_ref()
+                .is_some_and(|queue| queue.has_steer_from(provenance))
+            {
+                return Err(ServiceError::conflict(
+                    "earlier message held; message not sent. Send it again later.",
+                )
+                .unsent(UnsentCause::SteerBlocked)
+                .into());
             }
             let handle = Arc::clone(&self.live.handle);
             // As for a turn: recorded when the harness's user item for this
@@ -6569,8 +6647,10 @@ impl Actor {
                 self.forget_echo(echo);
             }
             let ended = turn.filter(|turn| !self.has_turn(*turn));
-            if !matches!(steered, Err(HarnessError::AuthorityChanged))
-                && (steered.is_err() && !(acp && refused) || !acp && ended.is_some())
+            if !matches!(
+                steered,
+                Err(HarnessError::AuthorityChanged | HarnessError::SteerFull)
+            ) && (steered.is_err() && !(acp && refused) || !acp && ended.is_some())
             {
                 if ended.is_some() {
                     self.history_quiet = None;
@@ -7475,7 +7555,7 @@ impl Actor {
     /// Sends the answer to an async question as the person's message:
     /// steered into the running turn, else starting one (with whatever the
     /// broker holds for the person, like any message of theirs).
-    async fn deliver_answer(&mut self, input: TurnInput) -> Result<(), CallError> {
+    async fn deliver_answer(&mut self, mut input: TurnInput) -> Result<(), CallError> {
         if self.is_busy() {
             if !self.caps.steer_mid_turn {
                 return Err(ServiceError::conflict(
@@ -7483,7 +7563,7 @@ impl Actor {
                 )
                 .into());
             }
-            return self.steer(input, &Provenance::Human, None).await;
+            return self.steer(&mut input, &Provenance::Human, None).await;
         }
         self.start_person_turn(TurnId::new(), input)
             .await
@@ -7523,6 +7603,7 @@ impl Actor {
                     )
                 }),
                 dispatch_fence: None,
+                followups: Arc::default(),
             },
         )
         .await?;
@@ -7769,7 +7850,7 @@ impl Actor {
             ) => MailboxClose::ParkBeforeDispatch,
             _ => MailboxClose::Other,
         });
-        if acp {
+        if acp || policy == ClosePolicy::Stop {
             *self.live.acp_close.lock() = Some(super::index::AcpClose {
                 mode,
                 tree_stop_admitted: policy == ClosePolicy::Stop,
@@ -7834,7 +7915,7 @@ impl Actor {
                 // down next), and `transition` records it when it parks or stops.
                 self.sync_phase();
                 let error = ServiceError::from(e);
-                if acp && let Some(close) = self.live.acp_close.lock().take() {
+                if let Some(close) = self.live.acp_close.lock().take() {
                     close.result.send_replace(Some(Err(error.clone())));
                 }
                 let _ = reply.send(Err(error.into()));
@@ -8665,6 +8746,7 @@ impl Actor {
             effort,
             speed,
         });
+        self.note_held_input_start(turn);
         if accepted {
             self.accept_turn(turn, continuation);
         }
@@ -11916,6 +11998,9 @@ impl Actor {
         self.drop_background();
         if terminal != SessionState::Parked || requested.is_none() {
             self.live.jobs_revoked.store(true, Ordering::Release);
+            if requested.is_none() {
+                self.env.jobs.cancel_for(self.id, "harness_ended");
+            }
             self.env.jobs.stop(self.id).await;
         }
         if terminal == SessionState::Parked
@@ -12272,6 +12357,32 @@ impl Actor {
         if let Some(turn) = settle {
             cmd = WriteCmd::Batch(vec![cmd, WriteCmd::SettleCleanHistory(self.id, turn)]);
         }
+        let mut selection_guard = None;
+        let mut copies_read = false;
+        if idle && self.pending_copies {
+            let service = &self.env.deps.plugins;
+            selection_guard = Some(service.selection_lock().lock_owned().await);
+            let selection = match self.env.store().flush().await {
+                Ok(()) => service.session_selection(self.id).await.ok(),
+                Err(_) => None,
+            };
+            copies_read = selection.is_some();
+            if let Some(mut record) = selection.flatten() {
+                let desired = &self.live.plugins.desired;
+                desired.fetch_max(record.generation, Ordering::AcqRel);
+                for copy in &mut record.selection.extensions {
+                    if let Some(project) = copy.stamp.pending_from.take() {
+                        copy.stamp.inherited_from = Some(project);
+                    }
+                }
+                let settle = WriteCmd::UpdatePluginSelection {
+                    scope: fleet_store::SelectionScope::Session(self.id),
+                    record,
+                    required: true,
+                };
+                cmd = WriteCmd::Batch(vec![cmd, settle]);
+            }
+        }
         let mut holds = Some((history, dispatch, compact));
         let write = self.emitter.state_committed(
             self.env.store(),
@@ -12306,7 +12417,18 @@ impl Actor {
         } else {
             write.await
         };
+        drop(selection_guard);
         let acknowledged = result.is_ok();
+        if idle && self.pending_copies {
+            self.pending_copies = !(copies_read && acknowledged);
+            if self.pending_copies {
+                tracing::warn!(
+                    session = %self.id,
+                    copies_read,
+                    "session approval copies stay pending until the next Idle"
+                );
+            }
+        }
         if let Err(e) = result {
             if settle.is_some() {
                 self.history_settlement_failed = true;
@@ -12962,6 +13084,9 @@ async fn names_done(
         None => std::future::pending().await,
     }
 }
+
+/// How often held messages look whether the agent took its last steers.
+const HELD_CHECK_EVERY: Duration = Duration::from_millis(250);
 
 /// Sleeps until `deadline`, or forever when there is none.
 async fn sleep_until_opt(deadline: Option<Instant>) {
