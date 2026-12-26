@@ -4144,6 +4144,16 @@ async fn queued_reach_mail_riders_are_rechecked_after_opening() {
         rig.user_texts(peer.id).await.last().unwrap(),
         "person continues"
     );
+    // The sender of the refused message is told once, the other one never.
+    let told = wait_for("the notice of the refused rider", || async {
+        let told = rig.notices(sender.id, "held_turn_not_sent").await;
+        (!told.is_empty()).then_some(told)
+    })
+    .await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("(revoked rider)"), "{told:?}");
+    let other = rig.notices(control.id, "held_turn_not_sent").await;
+    assert_eq!(other.len(), 0, "{other:?}");
     rig.kernel.shutdown().await;
 }
 

@@ -2477,15 +2477,17 @@ impl State {
         mail
     }
 
-    /// Every message waiting for `to`, oldest first.
-    pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
-        self.mail_claims.remove(&to);
+    /// Every message waiting for `to`, oldest first, and whether its agent may
+    /// have it: a claimed one can be on its way.
+    pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<(Mail, bool)> {
+        let claimed = self.mail_claims.remove(&to).map_or(0, |claim| claim.count);
         self.mail_refused.remove(&to);
         self.mail_waits.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
         self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
-        taken
+        let taken = taken.into_iter().enumerate();
+        taken.map(|(at, mail)| (mail, at < claimed)).collect()
     }
 
     /// Reinserts messages that were already accepted, in their original order.

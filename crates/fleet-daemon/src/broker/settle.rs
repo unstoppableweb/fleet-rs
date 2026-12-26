@@ -17,6 +17,7 @@ use fleet_core::model::{
     Delegation, DelegationPhase, DelegationResult, DelegationStatus, MAX_RESULT_EXCERPT, Session,
     SessionState,
 };
+use fleet_core::session_credential::cut_end;
 use fleet_core::{Capabilities, ItemId, ReservationId, SessionId, Timestamp, TurnId};
 use fleet_store::WriteCmd;
 use fleet_store::broker_delivery::OwnerSnapshot;
@@ -33,7 +34,7 @@ use uuid::Uuid;
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
-    Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life,
+    Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life, Mail,
     NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
@@ -860,6 +861,21 @@ impl Inner {
         }
     }
 
+    /// Tells the senders of mail that left the queue of `to`: the agent may have
+    /// it (`true`), or does not have it. Starts no turn.
+    pub(super) fn tell_senders(self: &Arc<Self>, to: SessionId, gone: Vec<(Mail, bool)>) {
+        for (mail, may_have) in gone {
+            let (code, end) = [
+                ("held_turn_not_sent", "The agent did not get it."),
+                ("delivery_unknown", "The agent may have it."),
+            ][usize::from(may_have)];
+            let words = &mail.text[..cut_end(&mail.text, 80)];
+            let message = format!("Message to {to} ({words}): {end} Fleet will not send it again.");
+            let inner = Arc::clone(self);
+            tokio::spawn(async move { inner.capacity_notice(mail.from, code, message).await });
+        }
+    }
+
     async fn capacity_notice(&self, child: SessionId, code: &str, message: String) -> bool {
         let notice = Notice {
             severity: Severity::Warning,
@@ -1380,7 +1396,9 @@ impl Inner {
         // It can no longer take notices or messages; delegates it started
         // keep running and their records stay unnotified until a reopen
         // loads them (a report the reopen could not load stays, held).
-        let had = st.notices.contains_key(&ev.session) | !st.take_mail(ev.session).is_empty();
+        let mail = st.take_mail(ev.session);
+        let had = st.notices.contains_key(&ev.session) || !mail.is_empty();
+        self.tell_senders(ev.session, mail);
         st.drop_batch(ev.session);
         if st.kids_of(ev.session) > 0 {
             st.away.insert(ev.session, Away::Stopped);

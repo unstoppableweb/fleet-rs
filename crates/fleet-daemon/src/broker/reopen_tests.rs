@@ -1945,6 +1945,110 @@ async fn a_dropped_worker_on_each_side_of_may_send_settles_the_claim() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Each way on which accepted mail leaves the queue tells its sender once, and
+/// says that the agent did not get it only when that is sure.
+#[tokio::test]
+async fn the_sender_of_lost_mail_is_told_once() {
+    use super::state::Mail;
+    use crate::reach::{HarnessProcesses, QueuedAuthority};
+    use crate::sessions::SessionHooks;
+
+    const LOST: &str = "held_turn_not_sent";
+    const UNKNOWN: &str = "delivery_unknown";
+    let (rig, _root, mut attempts) = gated_mail_rig().await;
+    let inner = rig.inner();
+    let sender = Box::pin(rig.root()).await;
+    let mut want = Vec::new();
+    for (case, head, tail) in [
+        ("taken", None, None),
+        ("refused", Some(LOST), None),
+        ("ambiguous", Some(UNKNOWN), None),
+        ("outside reach", Some(LOST), None),
+        ("report wait", Some(UNKNOWN), Some(LOST)),
+        ("stop", Some(UNKNOWN), Some(LOST)),
+        ("worktree", Some(UNKNOWN), Some(LOST)),
+    ] {
+        let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+        let mut queue = |part: &str, code: Option<&str>, floor: Option<PermissionMode>| {
+            let text = format!("{case} {part} {}", "x".repeat(90));
+            if let Some(code) = code {
+                let end = if code == LOST {
+                    "The agent did not get it."
+                } else {
+                    "The agent may have it."
+                };
+                let words = &text[..80];
+                let end = format!("{end} Fleet will not send it again.");
+                want.push((
+                    code.to_owned(),
+                    format!("Message to {root} ({words}): {end}"),
+                ));
+            }
+            let authority = floor.map(|floor| QueuedAuthority {
+                floor,
+                processes: HarnessProcesses::default(),
+                senders: vec![sender],
+                followups: Vec::new(),
+            });
+            let mail = Mail {
+                from: sender,
+                text,
+                authority,
+            };
+            let mut state = inner.state.lock();
+            state.restore_mail(root, vec![mail]);
+            inner.interest_changed(&state, root);
+        };
+        if case == "outside reach" {
+            queue("head", head, Some(PermissionMode::Plan));
+            prepare_mail_carrier(&rig, root).claim.unwrap().undo();
+            assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+            continue;
+        }
+        let (taken, send) = inner.gates.mail_taken.arm(root);
+        let (finished, _signal) = inner.gates.mail_finished.arm(root);
+        queue("head", head, None);
+        inner.spawn_mail(root, false);
+        mail_step("the worker has the head", taken).await.unwrap();
+        if tail.is_some() {
+            queue("tail", tail, None);
+        }
+        match case {
+            "report wait" => {
+                super::Hooks(Arc::downgrade(inner)).report_wait_exit(root, false);
+            }
+            "stop" => Box::pin(rig.kernel.sessions.stop(root)).await.unwrap(),
+            "worktree" => {
+                let settled = rig.kernel.broker.settle_worktree_mail(rig.worktree, true);
+                Box::pin(settled).await.unwrap();
+            }
+            _ => {}
+        }
+        send.send(()).unwrap();
+        let reply = match case {
+            "taken" => Some(Ok(())),
+            "refused" => Some(Err(HarnessError::Unsupported("mail").not_dispatched())),
+            "ambiguous" => Some(Err(HarnessError::Protocol("reply lost".into()))),
+            _ => None,
+        };
+        if let Some(reply) = reply {
+            let attempt = retry_dispatch(&mut attempts).await;
+            attempt.reply.send(reply).unwrap();
+        }
+        mail_step("the worker ends", finished).await.unwrap();
+        assert_eq!(mail_queue(&rig, root), Vec::<String>::new(), "{case}");
+    }
+    let mut told = wait_for("the notices of the sender", || async {
+        let told = stored_notices(&rig, sender, &[LOST, UNKNOWN]).await;
+        (told.len() >= want.len()).then_some(told)
+    })
+    .await;
+    told.sort();
+    want.sort();
+    assert_eq!(told, want);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 async fn finish_gated_mail(rig: &Rig, root: SessionId, attempt: Option<DispatchAttempt>) {
     if let Some(attempt) = attempt {
         let refusal = Err(HarnessError::Unsupported("mail"));
