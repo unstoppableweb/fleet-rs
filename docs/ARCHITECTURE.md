@@ -1737,7 +1737,7 @@ daemon restart without a persisted counter or deleted-child records.
     receiver and settings again before it sends the oldest held message.
     If the send cannot start, Fleet posts a notice in this session. The session that sent
     the message gets it too, one time, with its first words, in its transcript: best effort,
-    without a new turn there, and not at a shutdown or a crash. If pending delegate reports
+    without a new turn there; it may not arrive at a shutdown or a crash. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
     A sender guard refusal skips only that message. An attempted start that is

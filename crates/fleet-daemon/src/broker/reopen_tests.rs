@@ -2215,6 +2215,66 @@ async fn next_turn_rechecks_the_senders_guard_before_dispatch() {
     }
 }
 
+/// The store loses the answer to the submission of a held message, so Fleet
+/// ends its turn before it posts the notice. The sender is still told, and the
+/// first words hold no part of a credential that goes over their end.
+#[tokio::test]
+async fn a_held_message_that_is_refused_after_its_commit_is_told_to_its_sender() {
+    use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
+    use fleet_core::session_credential::SessionCredential;
+
+    let rig = Box::pin(Rig::new()).await;
+    enable_cutover(&rig).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = rig.root_with("fake:chunks=1,steer=1,dispatch_gate=1").await;
+    let from = rig.root().await;
+    let mut sender = RequestCtx::internal();
+    sender.caller = Caller::Session(SessionCaller {
+        session: Some(from),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let sessions = &rig.kernel.sessions;
+    let (turn, ()) = tokio::join!(rig.send(root, "!wait"), async {
+        let start = retry_dispatch(&mut attempts).await;
+        start.reply.send(Ok(())).unwrap();
+    });
+    rig.wait_state(root, &SessionState::Running { turn }).await;
+    let secret = SessionCredential::generate(SessionId::new()).to_env_value();
+    let (lost, held) = sessions
+        .submit_send(
+            &sender,
+            root,
+            TurnInput::text(format!("first words of the message {secret}")),
+            fleet_protocol::request::SendOptions::default(),
+            None,
+            (HoldPolicy::NextTurn, None),
+        )
+        .await
+        .unwrap();
+    assert!(held);
+    sessions.lose_next_submission_ack();
+    let finish = TurnInput::text("finish");
+    sessions.steer(root, finish).await.unwrap();
+    let told = wait_for("the notice of the sender", || async {
+        let page = sessions.transcript(from, PageRequest::first(500));
+        let items = page.await.unwrap().items.into_iter();
+        let notices = items.filter_map(|item| match item.body {
+            ItemBody::Notice(notice) if notice.code == "held_turn_not_sent" => Some(notice.message),
+            _ => None,
+        });
+        let notices = notices.collect::<Vec<_>>();
+        (!notices.is_empty()).then_some(notices)
+    })
+    .await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&lost.to_string()) && told[0].contains("first words of the message"));
+    assert!(!told[0].contains(&secret[..40]), "{told:?}");
+    assert!(attempts.try_recv().is_err(), "nothing went to the agent");
+    rig.kernel.shutdown().await;
+}
+
 async fn recheck_held_sender(writer: bool) {
     use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
     use fleet_core::event::EventKind;

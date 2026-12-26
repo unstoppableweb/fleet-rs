@@ -311,8 +311,8 @@ fails without a stop, Fleet writes the notice at once. When the session itself e
 before the follow-up is committed, or when Fleet shuts down, the next start writes the notice.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
-`true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering
-and queue behind a busy recipient on any harness (`delivery: "queued"`).
+`true`), `next_turn` (default `false`). Except for a Claude session, set `next_turn: true` to skip steering
+and queue behind a busy recipient (`delivery: "queued"`).
 This uses the same bounded peer mail and sender checks, not a delegate slot
 or a dedicated turn. Idle recipients start immediately; `wake` still governs
 parked recipients. For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,

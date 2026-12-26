@@ -1030,7 +1030,7 @@ Every result is bounded; nothing is unbounded text.
 ## Conditional sends
 
 `fleet_session_send {session, text, next_turn: true}` starts normally if idle.
-On a busy top-level Claude, Codex or ACP session it holds nonempty plain text for a
+On a busy top-level Codex or ACP session it holds nonempty plain text for a
 new turn, without steering. A held send returns `status: "held"` and its
 reserved `turn` immediately, even with `wait: true`. Do not resend. This is
 not a delegate slot (`if_busy`), and does not change the sender's authority.
@@ -1044,7 +1044,7 @@ Claude session: if it still has a late steer at the end of a turn, the held text
 or get the answer of the steer. Use `fleet_send_message`.
 The shared limit is 64 messages and 1 MiB of encoded input. Within that total, non-person
 callers together may hold 32 messages and 512 KiB. For peer mail, use
-`fleet_send_message` with `next_turn: true` instead (see delegation).
+`fleet_send_message` instead (see delegation).
 
 If the person sends to an idle delegate that is waiting and its tree has no
 free slot, `fleet_session_send` returns `status: "queued"`, `turn`, and
@@ -1192,7 +1192,7 @@ moving on cancels it (`error.code` `superseded`). The owner turns it off with
 Messages name the failure class and the next step. Common ones: `NotFound` (list ids with
 `fleet_projects` / `fleet_worktrees` / `fleet_sessions`), `InvalidRequest` (fix arguments),
 `Conflict` (state does not allow it: a running session refuses a plain send;
-use `next_turn: true`, `fleet_session_wait`, `fleet_session_steer` or `fleet_session_interrupt`),
+use `next_turn: true` (not for Claude), `fleet_session_wait`, `fleet_session_steer` or `fleet_session_interrupt`),
 `Unavailable` / `ResourceExhausted` (transient: retry shortly), `Timeout` (the operation
 may have been applied: check state first). If the daemon cannot be reached the message
 says to check `fleetd` and `FLEET_HOME`.

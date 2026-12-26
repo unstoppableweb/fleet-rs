@@ -10155,7 +10155,9 @@ impl Actor {
 
     async fn settle_held_start(&mut self, turn: TurnId) {
         match self.live.handle.start_verdict(turn) {
-            StartVerdict::Taken => {}
+            StartVerdict::Taken => {
+                self.held_sent.remove(&turn);
+            }
             StartVerdict::Refused => self.finish_held_input(false, Some(turn)).await,
             StartVerdict::Unknown => {
                 self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
