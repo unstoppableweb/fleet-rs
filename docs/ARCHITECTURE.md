@@ -10507,10 +10507,29 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       that it does not list stays in the batch. More than 32 reports are all
       accepted, and the text names `fleet_delegates`.
     - Nothing opens a stopped, parked, closed or deleted session for a line.
-      A stop drops the lines; the notices stay in the transcript.
+      The line stays in the batch, held for the next turn of the person.
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
-    - Lines are in memory only. A restart loses the ones that no turn took.
+    - *Exactly once.* Each untold line has one `kv` key,
+      `broker.told/<session id>/<UUID v7>`, with the text as its value.
+      `WriteCmd::AddLine` writes it in one transaction: only if the session row
+      exists, and then it deletes all but the newest 32 keys of the session.
+      Credentials are removed from the text before that. After the write, the
+      line joins the batch. The transaction that accepts an input deletes the
+      keys of the lines that the text lists (`InputConditions.told`).
+    - *One place in memory.* A line comes into memory in one of two ways: from
+      its producer, or from the load at the start of Fleet, before a session
+      opens (`load_lines`). No open of a session loads a line. A stop keeps the
+      lines in the batch. So a line is in the batch or in one claim, and cannot
+      come two times.
+    - After a restart, a line starts a turn in a tab that was idle, as a late
+      report does. A line older than one day (the time in its UUID) starts no
+      turn at any time, and comes with the next one.
+    - If the write fails, the line is in memory only. A crash before the write
+      loses the line. A crash after an input is accepted and before the agent
+      has it can lose the turn, but does not repeat it. The store keeps 32
+      lines; a running Fleet also tells older ones that it still has. The delete
+      of a session deletes its keys.
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked

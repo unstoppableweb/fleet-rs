@@ -13467,6 +13467,226 @@ async fn lose_message(rig: &Rig, from: SessionId, to: SessionId, text: &str) -> 
     line
 }
 
+/// The stored lines that the agent of `session` did not get yet, oldest first.
+async fn saved_lines(rig: &Rig, session: SessionId) -> Vec<String> {
+    use fleet_store::kv::{entries_with_prefix, told_prefix};
+
+    let prefix = told_prefix(session);
+    let store = &rig.kernel.deps.store;
+    let rows = store.read(move |conn| entries_with_prefix(conn, &prefix));
+    let text = |(_, text)| String::from_utf8(text).unwrap();
+    rows.await.unwrap().into_iter().map(text).collect()
+}
+
+/// The input that carries a line deletes its key in the same write.
+#[tokio::test]
+async fn an_accepted_input_deletes_the_keys_of_its_lines() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let tab = Box::pin(rig.root()).await;
+    let other = Box::pin(rig.root()).await;
+    let line = lose_message(&rig, tab, other, "one").await;
+    let (writing, write) = inner.gates.report_acceptance_writing.arm(tab);
+    let (committed, go) = inner.gates.report_acceptance_committed.arm(tab);
+    let broker = Arc::clone(inner);
+    let delivery = tokio::spawn(async move { broker.deliver_now(tab).await });
+    mail_step("before the write", writing).await.unwrap();
+    assert_eq!(saved_lines(&rig, tab).await, [line.as_str()]);
+    write.send(()).unwrap();
+    mail_step("after the write", committed).await.unwrap();
+    assert_eq!(saved_lines(&rig, tab).await, Vec::<String>::new());
+    go.send(()).unwrap();
+    assert_eq!(delivery.await.unwrap(), Some(Delivery::Delivered));
+    assert_eq!(texts_of_turns(&rig, tab, 1).await, [line]);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// 40 lines at the same time: the store keeps the newest 32, and a restart
+/// would load them. The running Fleet has them all, and tells each one time.
+#[tokio::test]
+async fn the_store_keeps_the_newest_lines_of_a_session() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let tab = Box::pin(rig.root()).await;
+    let lines: Vec<_> = (1..=40).map(|n| format!("line {n}.")).collect();
+    let told = lines.iter().map(|line| inner.told(tab, line.clone(), true));
+    Box::pin(futures::future::join_all(told)).await;
+    assert_eq!(saved_lines(&rig, tab).await, lines[8..]);
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    texts_of_turns(&rig, tab, 1).await;
+    assert_eq!(rig.queued(tab).len(), 8);
+    rig.person_writes(tab, "go on").await;
+    let texts = texts_of_turns(&rig, tab, 2).await.concat();
+    for line in &lines {
+        let count = texts.matches(&format!("- {line}")).count();
+        assert_eq!(count, 1, "{line} {texts}");
+    }
+    assert_eq!(saved_lines(&rig, tab).await, Vec::<String>::new());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The session opens again after its line is stored and before the line is in
+/// the batch, and the person writes. The open loads no line, so it comes one
+/// time. A credential in the text is gone before the store has it.
+#[tokio::test]
+async fn an_open_between_the_store_and_the_batch_does_not_double_a_line() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    for stop in [true, false] {
+        let tab = Box::pin(rig.root()).await;
+        rig.person_writes(tab, "hello").await;
+        if stop {
+            Box::pin(sessions.stop(tab)).await.unwrap();
+        } else {
+            Box::pin(sessions.park(tab)).await.unwrap();
+        }
+        let secret = fleet_core::session_credential::SessionCredential::generate(tab);
+        let text = format!("a line with {}.", secret.to_env_value());
+        let mut told = Box::pin(inner.told(tab, text, true));
+        assert!(futures::poll!(&mut told).is_pending());
+        let saved = Box::pin(wait_for("the line in the store", || async {
+            saved_lines(&rig, tab).await.pop()
+        }))
+        .await;
+        assert!(saved.contains("[redacted]"), "no credential in the store");
+        if stop {
+            Box::pin(rig.resume(tab)).await;
+        }
+        rig.person_writes(tab, "go on").await;
+        rig.actor_idle(tab).await;
+        told.await;
+        let delivery = Box::pin(inner.deliver_now(tab)).await;
+        assert_eq!(delivery, Some(Delivery::Delivered), "stop={stop}");
+        let texts = texts_of_turns(&rig, tab, 3).await;
+        assert_eq!(texts[2], saved);
+        assert_eq!(texts.concat().matches(&saved).count(), 1);
+        assert_eq!(saved_lines(&rig, tab).await, Vec::<String>::new());
+        assert_eq!(rig.queued(tab).len(), 0);
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The store refuses a line: it still comes, and no other key goes. A line that
+/// gets one day old while it waits starts no turn, and rides with the next one.
+#[tokio::test]
+async fn a_line_that_is_not_stored_still_comes_and_an_old_one_waits() {
+    use super::state::Hold;
+
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let tab = Box::pin(rig.root()).await;
+    let days = Duration::from_hours(48).as_secs();
+    let then = u64::try_from(Timestamp::now().0 / 1000).unwrap() - days;
+    let old = uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, then, 0));
+    inner.add_line(tab, old, "an old line.".into(), Hold::Lost);
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Held));
+    Box::pin(inner.told(tab, "stored.".into(), true)).await;
+    {
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse_line BEFORE INSERT ON kv WHEN NEW.key GLOB 'broker.told/*'
+             BEGIN SELECT RAISE(ABORT, 'synthetic refusal'); END;",
+        )
+        .unwrap();
+    }
+    Box::pin(inner.told(tab, "not stored.".into(), true)).await;
+    assert_eq!(saved_lines(&rig, tab).await, ["stored."]);
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let texts = texts_of_turns(&rig, tab, 1).await;
+    let list = "3 updates from Fleet:\n- an old line.\n- stored.\n- not stored.";
+    assert_eq!(texts, [list]);
+    assert_eq!(saved_lines(&rig, tab).await, Vec::<String>::new());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A restart between the loss and the turn: one line, one turn, and nothing
+/// more after the next restart. An old line starts no turn. After a stop or a
+/// park the person's next turn has the line, and a delete leaves no key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_line_reaches_its_agent_one_time_across_restarts() {
+    for crash in [false, true] {
+        Box::pin(line_across_restarts(crash)).await;
+    }
+}
+
+async fn line_across_restarts(crash: bool) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let other = rig.root().await;
+    let tab = rig.root().await;
+    let line = lose_message(&rig, tab, other, "before the restart").await;
+
+    for stop in [true, false] {
+        let away = rig.root().await;
+        rig.person_writes(away, "hello").await;
+        let kept = lose_message(&rig, away, other, "before it went").await;
+        if stop {
+            rig.kernel.sessions.stop(away).await.unwrap();
+            rig.resume(away).await;
+            assert_eq!(rig.user_texts(away).await, ["hello"]);
+        } else {
+            rig.kernel.sessions.park(away).await.unwrap();
+        }
+        rig.person_writes(away, "go on").await;
+        let texts = rig.user_texts(away).await;
+        assert_eq!(texts[1], format!("[delegate update]\n{kept}\n\ngo on"));
+        assert_eq!(saved_lines(&rig, away).await, Vec::<String>::new());
+    }
+
+    let deleted = rig.root().await;
+    lose_message(&rig, deleted, other, "before the delete").await;
+    rig.kernel.sessions.stop(deleted).await.unwrap();
+    let store = &rig.kernel.deps.store;
+    let delete = fleet_store::WriteCmd::DeleteSession(deleted);
+    store.write(delete).await.unwrap();
+    assert_eq!(saved_lines(&rig, deleted).await, Vec::<String>::new());
+
+    let late = rig.root().await;
+    let days = Duration::from_hours(48).as_secs();
+    let then = u64::try_from(Timestamp::now().0 / 1000).unwrap() - days;
+    let id = uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, then, 0));
+    let row = fleet_store::WriteCmd::PutKv {
+        key: format!("{}{id}", fleet_store::kv::told_prefix(late)),
+        value: b"an old line".to_vec(),
+    };
+    store.write(row).await.unwrap();
+
+    rig.limits.notice_quiet = Duration::from_millis(50);
+    rig.limits.notice_cap = Duration::from_millis(200);
+    let mut copies = Vec::new();
+    for round in 1..=2 {
+        copies.push(crash.then(|| TempDir::new().unwrap()));
+        let copy = copies.last().unwrap().as_ref();
+        Box::pin(next_daemon(&mut rig, copy)).await;
+        rig.kernel.release_startup_wakes().await;
+        wait_for("the tabs are back", || async {
+            let sessions = &rig.kernel.sessions;
+            (sessions.is_live(tab) && sessions.is_live(late)).then_some(())
+        })
+        .await;
+        let texts = texts_of_turns(&rig, tab, 1).await;
+        assert_eq!(texts, [line.as_str()], "round {round}, crash={crash}");
+        assert_eq!(rig.queued(tab).len(), 0);
+        assert_eq!(saved_lines(&rig, tab).await, Vec::<String>::new());
+        assert!(lines_wait(&rig, late), "an old line starts no turn");
+        assert_eq!(rig.user_texts(late).await, Vec::<String>::new());
+        let codes = ["held_turn_not_sent"];
+        assert_eq!(stored_notices(&rig, tab, &codes).await.len(), 1);
+    }
+    rig.person_writes(late, "go on").await;
+    let texts = rig.user_texts(late).await;
+    assert_eq!(texts, ["[delegate update]\nan old line\n\ngo on"]);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// Whether `session` has lines that wait and start no turn.
 fn lines_wait(rig: &Rig, session: SessionId) -> bool {
     let state = rig.inner().state.lock();
@@ -13699,7 +13919,8 @@ async fn only_a_turn_that_ran_lets_the_next_line_start_one() {
         }
         rig.actor_idle(tab).await;
         if case == "no start of a delegate" {
-            inner.told(tab, "Delegate x did not start.".into(), false);
+            let text = "Delegate x did not start.".into();
+            Box::pin(inner.told(tab, text, false)).await;
         } else {
             lose_message(&rig, tab, other, case).await;
         }
@@ -13762,7 +13983,7 @@ async fn a_report_comes_before_forty_lines_and_each_line_comes_one_time() {
     let child = Box::pin(rig.root()).await;
     let report = Box::pin(commit_test_report(inner, tab, child)).await;
     for n in 1..=40 {
-        inner.told(tab, format!("line {n}."), true);
+        Box::pin(inner.told(tab, format!("line {n}."), true)).await;
     }
     rig.report(tab, child);
     let delivery = Box::pin(inner.deliver_now(tab)).await;
@@ -13785,14 +14006,15 @@ async fn a_report_comes_before_forty_lines_and_each_line_comes_one_time() {
     Box::pin(rig.send_into_wait(waiting, "!wait")).await;
     Box::pin(commit_test_report(inner, waiting, child)).await;
     rig.report(waiting, child);
-    inner.told(waiting, "a line.".into(), true);
+    Box::pin(inner.told(waiting, "a line.".into(), true)).await;
     let (sending, release) = inner.gates.send.arm(waiting);
     let broker = Arc::clone(inner);
     let steer = tokio::spawn(async move { broker.deliver_now(waiting).await });
     mail_step("the steer has its reports", sending)
         .await
         .unwrap();
-    assert_eq!(rig.queued(waiting), [waiting], "the line stays");
+    let left = rig.queued(waiting);
+    assert!(left.len() == 1 && left[0] != child, "the line stays");
     release.send(()).unwrap();
     mail_step("the steer is over", steer).await.unwrap();
     Box::pin(rig.kernel.shutdown()).await;
@@ -13807,7 +14029,7 @@ async fn a_waiting_delegate_gets_one_turn_for_lost_messages() {
     let inner = rig.inner();
     let root = Box::pin(rig.root()).await;
     let delegate = Box::pin(rig.idle_waiting_delegate(root)).await;
-    inner.told(delegate, "first.".into(), true);
+    Box::pin(inner.told(delegate, "first.".into(), true)).await;
     let tomorrow = Timestamp(Timestamp::now().0 + 86_400_000);
     let late = {
         let state = inner.state.lock();
@@ -13825,7 +14047,7 @@ async fn a_waiting_delegate_gets_one_turn_for_lost_messages() {
     }))
     .await;
     rig.actor_idle(delegate).await;
-    inner.told(delegate, "second.".into(), true);
+    Box::pin(inner.told(delegate, "second.".into(), true)).await;
     assert_eq!(rig.queued(delegate).len(), 0);
     Box::pin(rig.kernel.shutdown()).await;
 }
@@ -13922,8 +14144,8 @@ async fn a_lost_message_opens_no_stopped_parked_closed_or_deleted_sender() {
             };
             let posted = Box::pin(sessions.post_notice(tab, notice)).await;
             posted.unwrap_err();
-            let delivery = inner.deliver_now(tab).await;
-            assert_eq!(delivery, Some(Delivery::Undeliverable));
+            assert_eq!(inner.deliver_now(tab).await, None);
+            assert_eq!(saved_lines(&rig, tab).await, Vec::<String>::new());
             assert!(sessions.get_optional(tab).await.unwrap().is_none());
             continue;
         }
@@ -13943,7 +14165,7 @@ async fn a_lost_message_opens_no_stopped_parked_closed_or_deleted_sender() {
             "{case}"
         );
         assert_eq!(rig.user_texts(tab).await, ["hello"], "{case}");
-        assert_eq!(rig.queued(tab).len(), usize::from(parked), "{case}");
+        assert_eq!(rig.queued(tab).len(), 1, "{case}: the line waits");
     }
     Box::pin(rig.kernel.shutdown()).await;
 }
@@ -14043,7 +14265,7 @@ async fn a_waiting_delegate_goes_on_when_its_last_child_never_started() {
         })
         .await;
         assert!(!rig.delegation_settled(root, waiting).await);
-        assert_eq!(rig.queued(waiting), [waiting]);
+        assert_eq!(rig.queued(waiting).len(), 1);
         let delivery = inner.deliver_now(waiting).await;
         assert_eq!(delivery, Some(Delivery::Delivered));
         let end = settled_record(&rig, root, waiting).await;

@@ -495,10 +495,12 @@ impl Inner {
 struct Hooks(Weak<Inner>);
 
 impl SessionHooks for Hooks {
-    fn told(&self, session: SessionId, text: String) {
-        if let Some(inner) = self.0.upgrade() {
-            inner.told(session, text, true);
-        }
+    fn told(&self, session: SessionId, text: String) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(inner) = self.0.upgrade() {
+                inner.told(session, text, true).await;
+            }
+        })
     }
 
     fn has_recovered_charge(&self, session: SessionId) -> bool {
@@ -1175,6 +1177,7 @@ impl Broker {
     pub async fn start(&self) -> ServiceResult<()> {
         if self.inner.deps.config.delegation {
             if self.inner.delivery.get().is_some() {
+                self.inner.load_lines().await?;
                 self.inner.restore_recovery_charges().await?;
                 self.inner.seed_cutover_wakes().await?;
             } else {

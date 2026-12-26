@@ -828,7 +828,7 @@ pub(crate) struct NoticeEntry {
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).
     pub(crate) hold: Hold,
-    /// A line of Fleet's own, not a report: the store does not have it.
+    /// A line of Fleet's own, not a report. `child` is its ID in the store, a v7 UUID.
     pub(super) told: Option<String>,
 }
 
@@ -867,6 +867,13 @@ fn after(at: Timestamp, delay: Duration) -> Timestamp {
 impl NoticeEntry {
     pub(super) fn key(&self) -> (SessionId, u32) {
         (self.child, self.generation)
+    }
+
+    /// After one day, a line of Fleet's own starts no turn.
+    fn is_fresh(&self) -> bool {
+        let at = self.child.as_uuid().get_timestamp();
+        let at = at.map_or(0, |at| at.to_unix().0.cast_signed());
+        self.told.is_none() || Timestamp::now().0 / 1000 < at + 86_400
     }
 
     pub(super) fn busy_deadline(at: Instant, quiet: Duration, cap: Duration) -> Option<Instant> {
@@ -1269,7 +1276,7 @@ impl Notices {
     /// [`Notices::has_news`], and whether [`Hold::Lost`] counts.
     pub(super) fn wakes(&self, lost: bool) -> bool {
         let news = |e: &NoticeEntry| e.hold == Hold::No || (lost && e.hold == Hold::Lost);
-        self.entries.iter().any(news)
+        self.entries.iter().any(|e| news(e) && e.is_fresh())
     }
 
     /// Holds every queued news entry for the parent's next turn from a
@@ -1288,7 +1295,11 @@ impl Notices {
         let mut any = false;
         for e in &mut self.entries {
             if e.hold == Hold::UntilOpen {
-                e.hold = Hold::No;
+                e.hold = if e.told.is_some() {
+                    Hold::Lost
+                } else {
+                    Hold::No
+                };
                 e.busy_steer_at = busy_steer_at;
                 any = true;
             }
@@ -1474,7 +1485,6 @@ pub(crate) struct State {
     pub(super) released_waits: VecDeque<(SessionId, SessionId, u32)>,
     pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
-    pub(super) told: u32,
     /// The last turn that Fleet started with a line of its own, and the generation of its run.
     pub(super) told_turns: HashMap<SessionId, (TurnId, Option<u32>)>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
@@ -1625,6 +1635,7 @@ impl State {
                     .get(&e.child)
                     .is_some_and(|r| r.rec.generation > e.generation)
                     || matches!(e.reason, Some((_, true)))
+                    || e.told.is_some() // only the start of Fleet loads lines
             })
             .map(|e| NoticeEntry {
                 hold: Hold::ForPerson,

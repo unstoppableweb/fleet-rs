@@ -309,6 +309,10 @@ turn from the person or with the next report. In plan mode, with an open plan or
 at a usage limit, a line about a lost message also waits. A line about a delegate that did not
 start comes as a report does. A stopped or parked session is not opened for a line, except a
 delegate that still waits for its own delegates.
+A restart of Fleet does not lose a stored line and does not repeat it. Fleet stores the newest 32
+lines of each session. A line older than one day starts no turn.
+A restart of Fleet does not lose a stored line and does not repeat it. Fleet stores the newest 32
+lines of each session. A line older than one day starts no turn.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level

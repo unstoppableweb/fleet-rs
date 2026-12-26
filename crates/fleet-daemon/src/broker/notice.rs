@@ -980,7 +980,8 @@ impl Inner {
             }
             wake_attempt
         };
-        let first = entries[0].child;
+        let ids = report_ids(parent, &entries);
+        let first = ids.first().map_or(parent, |id| id.child);
         let text = self.report_batch(&entries, kids);
         if let Some((turn, method)) = steer
             && self.delivery.get().is_some()
@@ -2296,7 +2297,7 @@ impl TurnClaim for Claim {
         if self.life.is_none() || self.inner.delivery.get().is_none() {
             return Box::pin(std::future::ready(Ok(false)));
         }
-        let Some((owner, conditions)) = owner else {
+        let Some((owner, mut conditions)) = owner else {
             return Box::pin(std::future::ready(Err(ServiceError::conflict(
                 "turn_owner_required",
             )
@@ -2309,6 +2310,10 @@ impl TurnClaim for Claim {
             input: input.clone(),
             reports: report_ids(parent, &self.entries),
         };
+        let prefix = fleet_store::kv::told_prefix(parent);
+        let own = self.entries.iter().filter(|e| e.told.is_some());
+        let keys = own.map(|e| format!("{prefix}{}", e.child.as_uuid()));
+        conditions.told = keys.collect();
         let cancel = cancel.clone();
         Box::pin(async move {
             let inner = Arc::clone(&self.inner);

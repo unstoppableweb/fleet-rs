@@ -26,7 +26,7 @@ use fleet_store::broker_delivery::{
     EndDisposition, EndEvidence, EndOwner, Generation, GenerationId, OwnerPhase, Write,
     owner_snapshot, settlement_receipt, steer, unread, unread_generation, unread_wake_parents,
 };
-use fleet_store::delegations;
+use fleet_store::{delegations, kv};
 use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -883,23 +883,65 @@ impl Inner {
         }
     }
 
+    /// Loads the stored lines, one time and before a session opens. Later, a line comes only from
+    /// [`Inner::told`]. So it is in one place in memory: in the batch or in one claim.
+    pub(super) async fn load_lines(self: &Arc<Self>) -> ServiceResult<()> {
+        let lines = self
+            .deps
+            .store
+            .read(|conn| kv::entries_with_prefix(conn, kv::TOLD));
+        let resumes = self.deps.on_restart.info().on_restart;
+        for (key, text) in lines.await? {
+            let ids = key[kv::TOLD.len()..].split_once('/');
+            let ids = ids.map(|(to, id)| (to.parse::<SessionId>(), Uuid::parse_str(id)));
+            let Some((Ok(to), Ok(id))) = ids else {
+                continue;
+            };
+            let Some(row) = self.sessions.get_optional(to).await? else {
+                continue;
+            };
+            // Nothing else starts a turn of a tab that the restart found idle.
+            let idle = row.interrupted.is_some_and(|stop| !stop.mid_turn);
+            let mut hold = Hold::ForPerson;
+            if idle && row.parent.is_none() && resumes == fleet_core::model::OnRestart::AutoResume {
+                self.state.lock().hold_startup_wake(to);
+                hold = Hold::UntilOpen;
+            }
+            self.add_line(to, id, String::from_utf8_lossy(&text).into_owned(), hold);
+        }
+        Ok(())
+    }
+
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
-    pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+    /// It is stored first: the input that carries it deletes it, else the next start loads it.
+    pub(super) async fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+        let id = Uuid::now_v7();
+        let text = fleet_core::session_credential::display_text(&text).into_owned();
+        let write = WriteCmd::AddLine(to, id, text.clone());
+        match self.deps.store.write(write).await {
+            Ok(stored) if stored.rows == 0 => return, // the session is deleted
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(session = %to, %error, "could not save a line for an agent");
+            }
+        }
+        let news = if lost { Hold::Lost } else { Hold::No };
+        self.add_line(to, id, text, news);
+    }
+
+    pub(super) fn add_line(self: &Arc<Self>, to: SessionId, id: Uuid, text: String, news: Hold) {
         let mut st = self.state.lock();
         // In a run, a line that waits would keep the run open: so one turn for each run.
         let run = st.runs.get(&to).map(|run| run.rec.generation);
         let again = run.is_some() && st.told_turns.get(&to).is_some_and(|told| told.1 == run);
-        let stopped = st.away.get(&to) == Some(&Away::Stopped);
-        if stopped || (lost && again) || self.delivery.get().is_none() {
+        if (news == Hold::Lost && again) || self.delivery.get().is_none() {
             return;
         }
-        let news = if lost { Hold::Lost } else { Hold::No };
-        st.told += 1;
         let entry = NoticeEntry {
             unconfirmed_children: Vec::new(),
             retried: false,
-            child: to,
-            generation: st.told,
+            child: SessionId::from_uuid(id),
+            generation: 0,
             status: DelegationStatus::Failed,
             title: CompactString::default(),
             reason: None,
@@ -1901,7 +1943,7 @@ impl Inner {
                 .then(|| (record.status, record.reason.clone().unwrap_or_default()));
             if let Some((status, reason)) = &not_started {
                 let line = not_started_line(child, *status == DelegationStatus::Failed, reason);
-                inner.told(generation.parent, line, false);
+                Box::pin(inner.told(generation.parent, line, false)).await;
             }
             let finish = |st: &mut State, state| {
                 let run = st.runs.get_mut(&child).filter(|run| same_run(run))?;

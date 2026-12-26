@@ -10,6 +10,13 @@ pub fn external_root_key(id: fleet_core::SessionId) -> String {
     format!("remote.external-root/{id}")
 }
 
+/// The untold lines of Fleet for agents: one key each. The session and a v7 UUID follow.
+pub const TOLD: &str = "broker.told/";
+
+pub fn told_prefix(id: fleet_core::SessionId) -> String {
+    format!("{TOLD}{id}/")
+}
+
 pub(crate) static BOOT: std::sync::LazyLock<Option<uuid::Uuid>> = std::sync::LazyLock::new(|| {
     let text = if cfg!(target_os = "linux") {
         std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?
@@ -120,4 +127,29 @@ pub fn entries_with_prefix(conn: &Connection, prefix: &str) -> Result<Vec<(Strin
             Ok((row.get(0)?, row.get(1)?))
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `entries_with_prefix` runs at each open of a session: it must read the
+    /// keys of its prefix, not the table.
+    #[test]
+    fn a_prefix_is_read_through_the_key_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("migrations/0001_init.sql"))
+            .unwrap();
+        let sql = "SELECT key, value FROM kv WHERE key >= ?1 AND key < ?2 ORDER BY key";
+        assert!(include_str!("kv.rs").contains(&format!("prepare_cached(\"{sql}\")")));
+        let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let plan: Vec<String> = explain
+            .query_map(["a", "b"], |row| row.get(3))
+            .unwrap()
+            .map(rusqlite::Result::unwrap)
+            .collect();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        let search = "SEARCH kv USING INDEX sqlite_autoindex_kv_1 (key>? AND key<?)";
+        assert_eq!(plan[0], search);
+    }
 }

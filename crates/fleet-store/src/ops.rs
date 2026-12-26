@@ -570,6 +570,8 @@ pub enum WriteCmd {
     /// Delete the plugin selection of a session or project.
     DeletePluginSelection(SelectionScope),
     AgentJob(SessionId, String, serde_json::Value),
+    /// Store a line under [`crate::kv::TOLD`] if its session exists. The newest 32 stay.
+    AddLine(SessionId, Uuid, String),
     /// Set a key-value entry.
     PutKv {
         /// Key.
@@ -1072,6 +1074,7 @@ pub(crate) enum Op {
         id: IdBytes,
     },
     AgentJob(SessionId, String, String, bool),
+    AddLine(SessionId, Uuid, String),
     PutKv {
         key: String,
         value: Vec<u8>,
@@ -1816,6 +1819,7 @@ impl WriteCmd {
                 }
                 Op::AgentJob(id, job, serde_json::to_string(&data)?, insert)
             }
+            Self::AddLine(id, line, text) => Op::AddLine(id, line, text),
             Self::PutKv { key, value } => Op::PutKv { key, value },
             Self::DeleteKv(key) => Op::DeleteKv(key),
             Self::RequireKvValue(key, value) => Op::RequireKvValue(key, value),
@@ -2075,6 +2079,8 @@ pub(crate) fn delete_session_rows(
         return Err(StoreError::Constraint(message));
     }
     conn.execute("DELETE FROM kv WHERE key GLOB ?1", [pattern])?;
+    let told = crate::kv::told_prefix(session) + "*";
+    conn.execute("DELETE FROM kv WHERE key GLOB ?1", [told])?;
     conn.prepare_cached("DELETE FROM kv WHERE key = ?1")?
         .execute([crate::items::account_state_key(SessionId::from_uuid(
             Uuid::from_bytes(*id),
@@ -3200,6 +3206,18 @@ impl Op {
                 )?.execute([format!("agent-job:{id}:*")])?;
                 rows
             }
+            Self::AddLine(id, line, text) => {
+                let first = crate::kv::told_prefix(*id);
+                let rows = conn.prepare_cached(
+                    "INSERT INTO kv(key,value) SELECT ?1, CAST(?2 AS BLOB) FROM sessions WHERE id=?3"
+                )?.execute(params![format!("{first}{line}"), text, id.as_bytes()])?;
+                conn.prepare_cached(
+                    "DELETE FROM kv WHERE key IN (SELECT key FROM kv WHERE key >= ?1 AND key < ?2
+                     ORDER BY key DESC LIMIT -1 OFFSET 32)",
+                )?
+                .execute(params![first, format!("{first}\u{10ffff}")])?;
+                rows
+            }
             Self::PutKv { key, value } => conn
                 .prepare_cached(
                     "INSERT INTO kv (key, value) VALUES (?1, ?2) \
@@ -3338,6 +3356,7 @@ impl Op {
             self,
             Self::DeleteSession(_)
                 | Self::AgentJob(..)
+                | Self::AddLine(..)
                 // The prompt's write and its turn's naming land together or
                 // not at all (`WriteCmd::UpsertTurnPrompt`).
                 | Self::UpsertItem {
