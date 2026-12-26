@@ -963,7 +963,7 @@ impl SessionManager {
                     let env = Arc::clone(&env);
                     let context = context.clone();
                     let continuation_authority = continuation_authority.clone();
-                    async move {
+                    Box::pin(async move {
                         let id = row.id;
                         let record = row
                             .interrupted
@@ -1116,7 +1116,7 @@ impl SessionManager {
                                 .map(|_| ());
                         }
                         Ok::<_, ServiceError>((id, result))
-                    }
+                    })
                 })
                 .buffered(CONCURRENCY)
                 .collect()
