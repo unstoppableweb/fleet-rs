@@ -3154,6 +3154,43 @@ async fn retried_create_after_a_crash_adopts_the_complete_checkout() -> TestResu
     Ok(())
 }
 
+/// The daemon ended while Git still filled the folder of a new worktree.
+#[tokio::test]
+async fn restart_does_not_call_a_half_filled_checkout_ready() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let ctx = Env::ctx(Some("cut"));
+    let service = &env.kernel.worktrees;
+    let create = service.create(&ctx, project.id, None, None, None);
+    let wt = create.await?.worktree;
+    rewind_create(&env.kernel, "cut", &wt).await?;
+    // What Git leaves when it is killed at this point.
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    std::fs::remove_file(admin.join("index"))?;
+    std::fs::write(admin.join("locked"), "initializing")?;
+    std::fs::remove_file(wt.path.join("README"))?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, wt.id).await?;
+    let state = kernel.worktrees.get(wt.id).await?.state;
+    let kept = format!("files kept at {}", wt.path.display());
+    assert!(
+        matches!(&state, WorktreeState::Failed { reason } if reason.contains(&kept)),
+        "{state:?}"
+    );
+    kernel.worktrees.remove(wt.id, true).await?;
+    assert!(!wt.path.exists());
+    // The next create takes the name and the branch again.
+    let ctx = Env::ctx(None);
+    let create = kernel
+        .worktrees
+        .create(&ctx, project.id, Some(wt.slug), None, Some(wt.branch));
+    let again = create.await?.worktree;
+    assert_eq!(again.state, WorktreeState::Ready);
+    assert!(again.path.join("README").exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> TestResult {
     let env = Env::new().await?;

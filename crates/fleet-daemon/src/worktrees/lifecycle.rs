@@ -1287,6 +1287,15 @@ impl Inner {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => admin.map(|_| None),
                     Err(e) => Err(format!("cannot check .git during create recovery: {e}")),
                 };
+                let checkout = match checkout {
+                    Ok(Some(admin)) => {
+                        match worktree::add_unfinished(&project.mirror_path, &admin).await {
+                            Ok(unfinished) => Ok((!unfinished).then_some(admin)),
+                            Err(e) => Err(format!("cannot check the lock of an add: {e}")),
+                        }
+                    }
+                    other => other,
+                };
                 if let Err(reason) = checkout {
                     self.mark_failed_with_group_leave(&row, reason, true).await;
                 } else if let Ok(Some(admin)) = checkout {
@@ -1321,14 +1330,20 @@ impl Inner {
                         .publish(EventBody::WorktreeUpserted(published));
                 } else {
                     // Git links its folder to the mirror before it fills it.
-                    // Without that link nothing proves who made this folder.
+                    // Without that link nothing proves who made this folder,
+                    // and an add that never ended left files out.
                     let reason = match tokio::fs::symlink_metadata(&row.path).await {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => registered
                             .map_or_else(
                                 || "interrupted".to_owned(),
                                 |kept| format!("create interrupted; registration kept for {kept}"),
                             ),
-                        _ => format!("create interrupted; files kept at {}", row.path.display()),
+                        _ => format!(
+                            "create interrupted; files kept at {}. Look into that folder; if nothing \
+                             there is needed, run `fleet wt rm {} --force`",
+                            row.path.display(),
+                            row.id
+                        ),
                     };
                     self.mark_failed_with_group_leave(&row, reason, true).await;
                     tracing::warn!(worktree = %row.id, "recovered interrupted create: marked failed");
