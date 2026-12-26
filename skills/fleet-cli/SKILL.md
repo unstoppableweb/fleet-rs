@@ -1044,8 +1044,9 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   `git status --porcelain --ignored` in it, and save what somebody needs.
   If a session has a peer message waiting, open it and start a turn to receive the message.
   `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
-  After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
-  is missing. Every other case is `failed` with the path in its reason. Move files that you want to
+  After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
+  is missing. Every other case is `failed` with the path in its reason. After a crash, first make
+  sure that no Git still works in that folder, and look into it. Move files that you want to
   keep out of the path first; `--force` deletes them. Then run `fleet wt rm <wt>` again.
   A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change

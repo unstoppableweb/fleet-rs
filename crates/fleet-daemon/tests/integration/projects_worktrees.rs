@@ -3168,10 +3168,21 @@ async fn restart_does_not_call_a_half_filled_checkout_ready() -> TestResult {
     let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
     std::fs::remove_file(admin.join("index"))?;
     std::fs::write(admin.join("locked"), "initializing")?;
-    std::fs::remove_file(wt.path.join("README"))?;
+    std::fs::rename(wt.path.join("README"), wt.path.join("other"))?;
+    // Here only Git's own lock is left: the index says that the folder is full.
+    let ctx = Env::ctx(Some("full"));
+    let create = service.create(&ctx, project.id, None, None, None);
+    let full = create.await?.worktree;
+    rewind_create(&env.kernel, "full", &full).await?;
+    let lock = PathBuf::from(git(&full.path, &["rev-parse", "--absolute-git-dir"])?);
+    std::fs::write(lock.join("locked"), "initializing")?;
 
     let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, full.id).await?;
+    let state = kernel.worktrees.get(full.id).await?.state;
+    assert_eq!(state, WorktreeState::Ready);
     settled(&kernel, wt.id).await?;
+    assert!(wt.path.join("other").exists());
     let state = kernel.worktrees.get(wt.id).await?.state;
     let kept = format!("files kept at {}", wt.path.display());
     assert!(

@@ -1339,8 +1339,8 @@ impl Inner {
                                 |kept| format!("create interrupted; registration kept for {kept}"),
                             ),
                         _ => format!(
-                            "create interrupted; files kept at {}. Look into that folder; if nothing \
-                             there is needed, run `fleet wt rm {} --force`",
+                            "create interrupted; look into the folder first; files kept at {}. If no Git \
+                             still works there and nothing in it is needed: `fleet wt rm {} --force`",
                             row.path.display(),
                             row.id
                         ),
