@@ -28422,6 +28422,8 @@ async fn an_agent_message_does_not_wait_when_recovery_owes_no_turn() {
         row.interrupted.is_none().then_some(())
     })
     .await;
+    // Its text comes a moment after the acceptance; a restart between them loses it.
+    texts_with(&rig, cut, crate::sessions::RESTART_CONTINUATION).await;
     rig.restart().await;
     let row = rig.kernel.sessions.get(cut).await.unwrap();
     assert!(row.interrupted.is_some_and(|record| record.continued));
