@@ -4152,8 +4152,14 @@ async fn queued_reach_mail_riders_are_rechecked_after_opening() {
     .await;
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("(revoked rider)"), "{told:?}");
-    let other = rig.notices(control.id, "held_turn_not_sent").await;
-    assert_eq!(other.len(), 0, "{other:?}");
+    for (session, code) in [
+        (sender.id, "delivery_unknown"),
+        (control.id, "held_turn_not_sent"),
+        (control.id, "delivery_unknown"),
+    ] {
+        let other = rig.notices(session, code).await;
+        assert_eq!(other.len(), 0, "{other:?}");
+    }
     rig.kernel.shutdown().await;
 }
 
