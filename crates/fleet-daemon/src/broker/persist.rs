@@ -568,6 +568,7 @@ async fn write_unused_end(
         record: record.clone(),
         owner,
         report,
+        restart: false,
     }));
     tokio::time::timeout(WRITE_BUDGET, store.write(write))
         .await

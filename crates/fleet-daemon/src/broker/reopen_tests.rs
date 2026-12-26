@@ -27972,16 +27972,48 @@ async fn second_restart_leaves_a_delegate(crash: bool) {
     enable_cutover(&rig).await;
     let root = rig.root().await;
     let delegate = rig.delegate(root, LONG, &"x".repeat(6000)).await;
+    let stopped_tab = rig.root().await;
+    let stopped_child = rig.delegate(stopped_tab, LONG, &"x".repeat(6000)).await;
 
     Box::pin(next_daemon(&mut rig, None)).await;
     rig.kernel.release_startup_wakes().await;
-    wait_for("the delegate goes on", || async {
-        let on = matches!(rig.state(delegate).await, SessionState::Running { .. });
-        (on && record(&rig, root, delegate).await.generation == 2).then_some(())
+    wait_for("the delegates go on", || async {
+        let first = matches!(rig.state(delegate).await, SessionState::Running { .. })
+            && record(&rig, root, delegate).await.generation == 2;
+        let second = matches!(rig.state(stopped_child).await, SessionState::Running { .. })
+            && record(&rig, stopped_tab, stopped_child).await.generation == 2;
+        (first && second).then_some(())
     })
     .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rig.user_texts(root).await, Vec::<String>::new());
+    assert_eq!(rig.user_texts(stopped_tab).await, Vec::<String>::new());
+
+    Box::pin(rig.kernel.sessions.park(stopped_tab))
+        .await
+        .unwrap();
+    Box::pin(rig.kernel.sessions.stop(stopped_child))
+        .await
+        .unwrap();
+    wait_for("the person-stopped delegate settles", || async {
+        (rig.state(stopped_child).await == SessionState::Stopped
+            && rig.delegation_settled(stopped_tab, stopped_child).await)
+            .then_some(())
+    })
+    .await;
+    let stopped_row = rig.kernel.sessions.get(stopped_child).await.unwrap();
+    assert!(stopped_row.interrupted.is_none());
+    Box::pin(rig.resume(stopped_tab)).await;
+    assert_eq!(rig.user_texts(stopped_tab).await, Vec::<String>::new());
+
+    let other = rig.root().await;
+    let ended_child = rig
+        .delegate(
+            other,
+            "fake:chunks=9000,interval_ms=100,resume=0",
+            &"x".repeat(6000),
+        )
+        .await;
 
     let copy = crash.then(|| TempDir::new().unwrap());
     Box::pin(next_daemon(&mut rig, copy.as_ref())).await;
@@ -27998,10 +28030,66 @@ async fn second_restart_leaves_a_delegate(crash: bool) {
     let ended = record(&rig, root, delegate).await;
     assert_eq!(ended.reason.as_deref(), Some("daemon_restarted_again"));
 
+    wait_for("the unresumable delegate's idle tab turn ends", || async {
+        let row = rig.kernel.sessions.get(other).await.unwrap();
+        (row.last_turn.is_some() && row.state == SessionState::Idle).then_some(())
+    })
+    .await;
+    let other_texts = rig.user_texts(other).await;
+    assert_eq!(other_texts.len(), 1, "crash={crash}: {other_texts:?}");
+    {
+        let ended_line = format!(
+            "({ended_child}) was interrupted before it finished: the daemon restarted; \
+             its session has ended, so it cannot be continued; \
+             call fleet_delegate_output to see how far it got"
+        );
+        assert_eq!(
+            other_texts[0].matches(&ended_line).count(),
+            1,
+            "crash={crash}: {other_texts:?}"
+        );
+        assert!(
+            !other_texts[0].contains("fleet_delegate_message"),
+            "crash={crash}: {other_texts:?}"
+        );
+        let ended_rec = record(&rig, other, ended_child).await;
+        assert_eq!(ended_rec.generation, 1);
+        assert_eq!(ended_rec.reason.as_deref(), Some("daemon_restarted"));
+        let child_state = rig.state(ended_child).await;
+        if crash {
+            assert!(
+                matches!(child_state, SessionState::Failed { .. }),
+                "{child_state:?}"
+            );
+        } else {
+            assert_eq!(child_state, SessionState::Stopped);
+        }
+    }
+
+    wait_for("the stopped delegate's tab is back", || async {
+        let sessions = &rig.kernel.sessions;
+        (sessions.is_live(stopped_tab) && rig.state(stopped_tab).await == SessionState::Idle)
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        rig.user_texts(stopped_tab).await,
+        Vec::<String>::new(),
+        "crash={crash}"
+    );
+
     Box::pin(next_daemon(&mut rig, None)).await;
     rig.kernel.release_startup_wakes().await;
+    wait_for("all tabs are back", || async {
+        let sessions = &rig.kernel.sessions;
+        (sessions.is_live(root) && sessions.is_live(other) && sessions.is_live(stopped_tab))
+            .then_some(())
+    })
+    .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(rig.user_texts(root).await, texts);
+    assert_eq!(rig.user_texts(other).await, other_texts);
+    assert_eq!(rig.user_texts(stopped_tab).await, Vec::<String>::new());
     let args = json!({"delegate": delegate, "message": "go on"});
     let sent = rig.tool(root, "fleet_delegate_message", args).await;
     assert_eq!(sent["generation"], 3, "{sent}");

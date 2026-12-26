@@ -68,7 +68,9 @@ cannot grant consent or change an extension mode.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
-   continue it.
+   continue it. When a restarted delegate's session has ended (for example, an agent that
+   cannot resume), the notice says so and you cannot continue it with
+   `fleet_delegate_message`.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:
