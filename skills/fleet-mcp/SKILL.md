@@ -1032,7 +1032,8 @@ Omit `steer`, attachments and `idempotency_key`. An `if_state` must allow
 `idle` to hold and is checked at delivery. Holds run in order after normal
 completion. Fleet skips a sender who loses permission and tries the next hold.
 An interrupt, failed start or turn, stop or shutdown cancels later holds; check the
-transcript for `held_turn_not_sent` or `delivery_unknown` on the reserved turn.
+transcript for `held_turn_not_sent` or `delivery_unknown` on the reserved turn. Fleet writes
+the same notice, with the turn ID, into the transcript of the session that sent the message.
 The shared limit is 64 messages and 1 MiB of encoded input. Within that total, non-person
 callers together may hold 32 messages and 512 KiB. For peer mail, use
 `fleet_send_message` with `next_turn: true` instead (see delegation).

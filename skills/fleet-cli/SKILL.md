@@ -1299,7 +1299,7 @@ The daemon holds at most 64 messages and 1 MiB of encoded input in total.
 Within that total, non-person callers together may hold 32 messages and 512 KiB.
 An interrupted or failed predecessor, stop or shutdown cancels the hold.
 Fleet sends a held message when its turn can start. If the turn cannot start,
-Fleet posts a notice.
+Fleet posts a notice in this session and in the session that sent the message.
 Empty text cannot be held. If a sender loses permission, Fleet skips only
 that message. A refused start cancels later holds with a notice for each.
 

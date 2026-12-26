@@ -1453,6 +1453,8 @@ pub(super) struct Actor {
     pending_turn: Option<(TurnId, Provenance)>,
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
+    held_sender: Option<Provenance>,
+    held_back: bool,
     accepted_start: Option<(TurnId, bool)>,
     last_end: Option<Instant>,
     waiting_starts: std::collections::VecDeque<Box<StartTurnCmd>>,
@@ -1768,6 +1770,8 @@ impl Actor {
             pending_turn: None,
             held_input: None,
             held_start: None,
+            held_sender: None,
+            held_back: false,
             accepted_start: None,
             last_end: None,
             waiting_starts: std::collections::VecDeque::new(),
@@ -3432,6 +3436,8 @@ impl Actor {
                     return Ok(StartTurnOutcome::Held(turn));
                 }
             }
+            let running = fleet_protocol::SessionStateKind::Running;
+            super::ops::check_state(self.id, running, options).map_err(ServiceError::not_sent)?;
             return Err(CallError::Busy(self.busy_send()));
         }
         // Accepted by the harness, but TurnStarted has not arrived yet.
@@ -5124,6 +5130,11 @@ impl Actor {
                 | HarnessError::AuthorityChanged => StartOutcome::Refused,
                 _ => StartOutcome::Ambiguous,
             };
+            // The agent was faster with a turn of its own. Not for ever.
+            let recent = |end: Instant| end.elapsed() < Duration::from_secs(20);
+            let waits = self.provider_turn.is_some() || self.last_end.is_some_and(recent);
+            let busy = matches!(error, HarnessError::Busy) && !reports_committed;
+            self.held_back = held && busy && waits;
             let mail_unknown = if outcome == StartOutcome::Ambiguous {
                 self.own_acp_mail(echo, worker_mail, &mut legacy_claim, true)
             } else {

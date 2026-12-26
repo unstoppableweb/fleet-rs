@@ -82,6 +82,7 @@ impl Charge {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Sender {
     pub(super) provenance: Provenance,
     pub(super) guard: Option<SendGuard>,
@@ -102,6 +103,8 @@ struct Entry {
 pub(super) struct Queue {
     predecessor: TurnId,
     completed: Option<bool>,
+    /// The agent refused the first message as busy: not again before this.
+    retry: Option<Instant>,
     entries: VecDeque<Entry>,
 }
 
@@ -109,10 +112,10 @@ pub(super) struct Queue {
 const STEERS_WAIT: Duration = Duration::from_secs(10);
 
 impl Queue {
+    /// `System` names no one caller, so it keeps no order.
     pub(super) fn has_steer_from(&self, sender: &Provenance) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.steer && entry.sender.provenance == *sender)
+        let mut steers = self.entries.iter().filter(|entry| entry.steer);
+        *sender != Provenance::System && steers.any(|entry| entry.sender.provenance == *sender)
     }
 
     pub(super) fn predecessor(&self) -> TurnId {
@@ -148,6 +151,7 @@ impl Actor {
                 Box::new(Queue {
                     predecessor,
                     completed: None,
+                    retry: None,
                     entries: VecDeque::new(),
                 })
             })
@@ -186,7 +190,10 @@ impl Actor {
 
     /// The turn is over, but the agent still has steers and runs them next.
     pub(super) fn held_input_waits(&self) -> bool {
-        self.held_input_end() == Some(true) && self.has_last_steers()
+        let retry = |queue: &Queue| queue.retry > Some(Instant::now());
+        let retry = self.held_input.as_deref().is_some_and(retry);
+        self.held_input_end() == Some(true)
+            && (self.has_last_steers() || self.provider_turn.is_some() || retry)
     }
 
     fn has_last_steers(&self) -> bool {
@@ -225,7 +232,8 @@ impl Actor {
             return;
         };
         let turn = entry.turn;
-        let sender = entry.sender;
+        let sender = entry.sender.clone();
+        self.held_sender = Some(sender.provenance.clone());
         queue.predecessor = turn;
         queue.completed = None;
         self.held_input = (!queue.entries.is_empty()).then_some(queue);
@@ -234,7 +242,7 @@ impl Actor {
         let result = self
             .send_turn(
                 turn,
-                entry.input,
+                entry.input.clone(),
                 sender.provenance,
                 Some(&entry.options),
                 (
@@ -254,8 +262,23 @@ impl Actor {
                 ),
             )
             .await;
-        if self.held_start.take().is_some() {
-            if let Err(CallError::Rejected(error)) = result
+        if let Some((charge, applied)) = self.held_start.take() {
+            if std::mem::take(&mut self.held_back) && !matches!(result, Err(CallError::Rejected(_)))
+            {
+                let rest = self.held_input.take();
+                let mut entries = rest.map_or_else(VecDeque::new, |queue| queue.entries);
+                entries.push_front(Entry {
+                    charge,
+                    applied,
+                    ..entry
+                });
+                self.held_input = Some(Box::new(Queue {
+                    predecessor: self.provider_turn.unwrap_or(turn),
+                    completed: Some(true),
+                    retry: Some(Instant::now() + super::HELD_CHECK_EVERY),
+                    entries,
+                }));
+            } else if let Err(CallError::Rejected(error)) = result
                 && error.unsent_cause == Some(UnsentCause::HeldSenderRefused)
             {
                 self.held_input_notice(turn, "held_turn_not_sent", "Sender permission changed.")
@@ -278,19 +301,29 @@ impl Actor {
             return;
         }
         let rest = queue.into_iter().flat_map(|queue| queue.entries);
+        let rest = rest.map(|entry| (entry.turn, Some(entry.sender.provenance)));
+        let first = first.map(|turn| (turn, self.held_sender.take()));
         let message = if canceled {
             "Fleet canceled the message before the next turn started."
         } else {
             "The next turn did not start. Fleet did not send the message."
         };
-        for turn in first.into_iter().chain(rest.map(|entry| entry.turn)) {
+        for (turn, sender) in first.into_iter().chain(rest) {
+            self.held_sender = sender;
             self.held_input_notice(turn, "held_turn_not_sent", message)
                 .await;
         }
         self.flush_items().await;
     }
 
+    /// Also tells the session that sent the message (`held_sender`).
     pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
+        if let Some(Provenance::Agent { from }) = self.held_sender.take() {
+            let told = format!("Message to {} (turn {turn}): {message}", self.id);
+            let notice = super::super::plugins::notice(Severity::Warning, code, told);
+            let env = Arc::clone(&self.env);
+            tokio::spawn(async move { env.post_notice(from, notice).await });
+        }
         self.on_item(Item {
             id: ItemId::from_uuid(turn.as_uuid()),
             turn: Some(turn),
