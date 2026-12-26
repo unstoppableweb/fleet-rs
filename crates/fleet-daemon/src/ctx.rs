@@ -17,7 +17,6 @@ pub(crate) enum HoldPolicy {
     #[default]
     Never,
     ImplicitAntigravity,
-    SteerOverflow,
     NextTurn,
 }
 
@@ -102,7 +101,10 @@ impl RequestCtx {
     pub(crate) fn allows_hold(&self) -> bool {
         self.held_turn_replies
             && self.meta.idempotency_key.is_none()
-            && (self.meta.next_turn || self.meta.hold_if_busy)
+            && (self.meta.next_turn
+                || self.meta.hold_if_busy
+                    && matches!(self.caller, Caller::Person)
+                    && !matches!(self.client.kind, ClientKind::McpStdio | ClientKind::McpHttp))
     }
 
     pub(crate) fn hold_policy(
@@ -117,6 +119,7 @@ impl RequestCtx {
 
         let eligible = self.allows_hold()
             && self.meta.deadline_ms.is_none()
+            && !options.steer
             && input.attachments.is_empty()
             && input
                 .content
@@ -127,7 +130,7 @@ impl RequestCtx {
                 .iter()
                 .all(|block| matches!(block, ContentBlock::Text { .. }));
         if self.meta.next_turn {
-            if !eligible || options.steer {
+            if !eligible {
                 return Err(ServiceError::invalid(
                     "next_turn requires held replies and nonempty plain text without steer, a key or a deadline",
                 )
@@ -135,19 +138,8 @@ impl RequestCtx {
             }
             return Ok(HoldPolicy::NextTurn);
         }
-        if !eligible || !if_busy.is_queue() {
-            return Ok(HoldPolicy::Never);
-        }
-        if options.steer
-            && options
-                .if_state
-                .as_ref()
-                .is_none_or(|states| states.contains(&Idle))
-        {
-            Ok(HoldPolicy::SteerOverflow)
-        } else if !options.steer
-            && matches!(self.caller, Caller::Person)
-            && !matches!(self.client.kind, ClientKind::McpStdio | ClientKind::McpHttp)
+        if eligible
+            && if_busy.is_queue()
             && matches!(
                 options.if_state.as_deref(),
                 None | Some([Idle, Parked] | [Parked, Idle])

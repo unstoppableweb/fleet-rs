@@ -18,7 +18,6 @@ pub(crate) enum UnsentCause {
     OpeningInProgress,
     StartupEffortRefused,
     WaitExpiryCheck,
-    SteerBlocked,
     /// A stop of the session ended its reopen.
     ReopenStopped,
     HeldSenderRefused,
@@ -255,7 +254,6 @@ impl From<fleet_harness::HarnessError> for ServiceError {
                 Self::unavailable(shown(&message)).unsent(UnsentCause::HistoryUnavailable)
             }
             H::Busy => Self::conflict("session busy"),
-            H::SteerFull => Self::conflict(e.to_string()).unsent(UnsentCause::SteerBlocked),
             H::UnknownRequest(id) => Self::not_found(id),
             H::Closed => Self::unavailable("session closed"),
             H::Auth(m) => Self::new(ErrorCode::Unauthorized, shown(&m)),

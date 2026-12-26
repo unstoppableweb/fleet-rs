@@ -1490,7 +1490,7 @@ daemon restart without a persisted counter or deleted-child records.
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not
     steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
-    the turn ends. Unsupported or full-queue steers wait there and check `if_state`
+    the turn ends. Unsupported steers wait in the same queue and check `if_state`
     at delivery. Editing a pending occurrence preserves its wait for idle.
     A failed send an agent made posts one `scheduled_send_failed` notice with the
     reason to the session that made it
@@ -1696,22 +1696,7 @@ daemon restart without a persisted counter or deleted-child records.
     `if_busy` still controls only delegate slot admission on this path.
     No delegate can acquire a turn outside its broker generation this way.
 
-    *Steer overflow.* Claude tracks eight steers until the CLI folds them in
-    at a tool boundary or runs them later. Codex buffers eight while waiting
-    for the native turn ID from `turn/start`. Steers that Claude runs later get a
-    turn of their own; held messages start after its end. Until that turn starts, at
-    most ten seconds, the session counts as running for each new send. Only a definite `SteerFull`
-    refusal (including an exact ACP `full` receipt) permits fallback, never
-    a timeout, unknown outcome or generic busy error. A later steer from
-    the same sender cannot pass a held steer, even if a slot opens.
-    It may pass a message that the sender held for the next turn.
-    In either case `send_turn` may join the FIFO with `hold_if_busy`,
-    negotiated held replies and `if_busy: queue`. The same top-level, text,
-    key, deadline and idle requirements apply. Otherwise, including when
-    full, return `Conflict` marked not sent. Direct steers never acquire
-    a hold. Schedules, peer mail and reports retain their own retry paths.
-
-    The session actor owns one volatile FIFO for all
+    The session actor owns one volatile FIFO for both explicit and implicit
     holds, not a timer or a waiting client. Each entry retains the authenticated
     source, provenance, open origin, interactive-person status and send guard.
     Normal dispatch rechecks reach and the authority epoch; an agent cannot
@@ -1737,7 +1722,7 @@ daemon restart without a persisted counter or deleted-child records.
     after the matching normal end, before reading another mailbox command.
     A failed hold still returns the original state mismatch. No board label,
     prompt inspection, broker identity, interrupt or mid-turn steer is involved.
-    All policies share one pool of 1 MiB of encoded input and 64 messages
+    Both policies share one pool of 1 MiB of encoded input and 64 messages
     per daemon. Within that total, all callers other than the person together
     may hold at most 32 messages and 512 KiB. The actor checks both limits
     before enqueueing. Overflow refuses the send without changing the queue.
@@ -3788,7 +3773,7 @@ that harness is gone or at its usage limit and costs no model call.
   A separate park does not preserve the idle state.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
   and has no delivery side effects. `running`/`awaiting_approval` predicates require
-  `steer: true`. A steer taken now returns `TurnStarted { turn }` with
+  `steer: true`. A steer returns the existing `TurnStarted { turn }` shape with
   the active turn id; no new response variant or protocol bump. A busy plain
   send returns `Conflict` unless it qualifies for a hold. If Fleet holds it,
   the client receives `TurnHeld`.
