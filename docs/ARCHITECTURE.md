@@ -5590,8 +5590,9 @@ updates instead:
   not re-dirty every checkout. Work-tree contents are re-scanned
   on demand only: at turn end of any session in that worktree, on
   `RefreshWorktreeStatus` (`fleet wt refresh`, the GUI's refresh button, and
-  the GUI opening an *attached* worktree's page, debounced to once per 10 s per
-  worktree), and when the watcher reports git-state changes. A running daemon
+  the GUI on open or focus, with a 30 s debounce per worktree), and when the
+  watcher reports a change. A page opens for this purpose when the worktree is
+  ready, the window is visible, and the daemon is connected. A running daemon
   has no periodic rescan (a slow tier is deferred); the 6 h age bound below
   applies at start-up only. Never poll every worktree per
   tick. Statuses are persisted as a snapshot with a fingerprint (admin-dir
@@ -5915,8 +5916,7 @@ Implementation notes:
   name)` to attached worktree ids, and answers `refs/remotes/**` /
   `packed-refs` changes with one `for-each-ref` in the user's repo. Statuses
   go through the same scheduler. As for owned worktrees, edits to work-tree
-  *contents* are only noticed on refresh, at turn end and (attached, GUI) when
-  the worktree's page is opened.
+  *contents* are only noticed on refresh or at turn end.
 - **Bulk attach** (`attach_many`): the project and the common dir of its local
   repository are looked up once per request; each path is validated
   (`rev-parse`, `symbolic-ref`) up to 16 at a time and outside the attach
@@ -6066,8 +6066,7 @@ Implementation notes:
 - **Known blind spot.** The fingerprint covers git state, not work-tree
   contents, so edits the user made in an attached checkout while the daemon
   was down (or between the daemon's scans) are not seen until one of: a
-  `RefreshWorktreeStatus`, the GUI opening that worktree's page (it refreshes
-  attached worktrees on open, debounced), the next turn in it, a git-state
+  `RefreshWorktreeStatus`, the next turn in it, a git-state
   change the watcher reports, or the next *start* more than 6 h after the
   status was taken. The 6 h bound is checked at start-up only: a daemon that
   stays up does not rescan an adopted status on its own (a periodic slow tier
