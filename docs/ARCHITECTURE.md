@@ -12618,6 +12618,7 @@ binds the hosted message ID uniquely per chat in `kv` under `remote.hosted-messa
 and stores the turn alias under `remote.hosted-message/<session id>/<turn id>` (no schema migration).
 Reusing a hosted message ID in the same chat under a different command ID is refused inside the acceptance transaction
 with no durable writes (`HostedError::MessageIdInUse`); exact retries of the same command ID keep their replay verdict.
+A message ID keeps its one turn also when the person signs in with another account.
 A definitely unsent turn or refused start clears both `kv` keys, and session deletion removes both prefixes.
 The hosted message ID never goes into `items.data` and is not copied on session fork (a fork keeps its normal Fleet item IDs).
 Two additive optional wire fields carry this identity from the daemon to `fleet-remote` (both default to `None` and are omitted on the wire when absent, so older and newer peers interoperate):

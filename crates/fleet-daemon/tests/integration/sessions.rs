@@ -16069,6 +16069,9 @@ mod leases {
         assert_eq!(web.send().await, retry);
         web.request.command.pop();
         web.source = next;
+        // The key belongs to the sender, but a message ID keeps its one turn.
+        assert_eq!(web.send().await, Err(HostedError::MessageIdInUse));
+        web.request.message.push('2');
         assert!(matches!(web.send().await, Ok(Started(other)) if other != turn));
         kernel.shutdown().await;
     }
