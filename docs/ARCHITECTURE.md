@@ -11378,6 +11378,12 @@ WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
 M2b plan: the daemon will launch the separate worker only behind a Cargo feature that is off by default.
 
+The worker takes one argument: the pid of its parent. It exits with status 1
+if the argument is missing, if the pid is not its parent, or if it cannot start
+the check. It compares the pid every 20 ms, also during a compile or a call, and
+exits when its parent is gone. End of input alone does not stop that work. The
+worker does not start on a platform without this check.
+
 Private stdio uses `FrameCodec` with the JSON tag. The 1 MiB limit includes
 the tag, not the four-byte length. Both directions enforce it. A bad frame
 ends the stream. Each request has one reply in order. The worker takes no
@@ -11400,10 +11406,20 @@ One process has at most four stores. Each has one linear memory of at most
 64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
 The 256 MiB total bounds linear memory, not process RSS. Instantiation and
 each invocation get 10 million fuel units and a two-second epoch deadline.
-Guest transfers have a separate 256 KiB lifting budget. Epochs cannot stop
-compilation. Production use needs independent process supervision, compile
-limits, admission checks and panel validation. To reproduce the components,
-run `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
+Guest transfers have a separate 256 KiB lifting budget. The worker compiles
+without memory images and precomputed tables, because their size follows the
+declared sizes and not the upload. Memories and tables get their data at `open`.
+Epochs cannot stop compilation, and the worker does not limit its own process
+memory. The process that starts it must bound the time and the memory. The
+planned limit is 1 GiB. On macOS that process can only check the memory in
+short intervals, so this is not a hard limit. 50 ms is the planned interval,
+not a bound. The highest value within 50 ms after 1 GiB was 1,148 MiB, with one
+or two runs for each input. The largest growth within 50 ms was 724 MiB, so the
+estimated worst case is 1,748 MiB for the measured inputs. The measurement ran
+on a loaded machine, so an idle machine can show faster growth. Production use
+needs independent process supervision, compile limits, admission checks and
+panel validation. To reproduce the components, run
+`sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
 
 The catalog uses the existing Claude, Codex or source layout when a plugin
 also has an Antigravity manifest. Native-only Antigravity plugins list skills
