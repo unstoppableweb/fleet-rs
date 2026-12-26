@@ -1423,7 +1423,8 @@ daemon restart without a persisted counter or deleted-child records.
     a path is at most 4 KiB, every attached file must exist, and one under
     `$FLEET_HOME/attachments` (a staged upload), compared after resolving
     `..` and symlinks, is refused because uploads are swept after a day or
-    when the session stops), its `SendOptions` (`if_state`,
+    when the session stops, and an agent needs full access, at creation and
+    when it fires, to attach any file: §3, Attachments), its `SendOptions` (`if_state`,
     `steer`, checked when it fires), who created it (`ScheduledBy::Client {
     client }`, the handshake's client name, at most 64 bytes, or
     `ScheduledBy::UsageLimit { attempt, resets_at, limit_kind, stop_at }` for
@@ -1908,6 +1909,31 @@ daemon restart without a persisted counter or deleted-child records.
   entries back to their recorded home and unlocking empty DACLs in place), while
   keeping `OWNER RIGHTS` read-only, unrecorded, conflicted, or inconclusive
   leftovers untouched on disk with path-free counts and logs.
+  **Who can attach by path** (`Reach::check_files`). The person and a caller
+  with full access can. Another caller can attach only a copy that Fleet stored
+  for the receiving session: the path as it is written, and then the resolved
+  file, must be directly in `$FLEET_HOME/attachments/<session>/` or its
+  `staged/` folder. Fleet compares the written path first, so its answer does
+  not depend on other folders. The folder of the receiver is the record of the
+  copies: only Fleet writes copies there. The reason: the folder belongs to one
+  session, so the place of a file says for whom Fleet stored it, and no second
+  record can differ from the files. Fleet opens the file from the open folder,
+  and checks that it has one link and is still the same file. The permission
+  mode at the time of the check counts. Fleet reads the mode of each session
+  that the caller's process serves and the mode of the root session of each. It
+  refuses when it cannot read one of these sessions, and when the caller has no
+  session whose mode it can read. A caller that Fleet cannot place and an HTTP
+  MCP client count as `plan`. The check runs at a send, a steer and a create,
+  and once more after the copy, before the harness gets the message. A scheduled
+  send with a recorded creator is checked when it is created and when it is due,
+  with the sessions recorded at its creation. A record from before Fleet stored
+  the creator does not say who made it: with a file it is refused when it is
+  due, and the reason says to send it again. The refusal for a file is the same
+  if the file exists or not. Local file references in the text have their own
+  rule (above). The `prompt_file` of a delegate has its own rule too ("Delegate
+  prompt"): the file must be in the checkout of the parent or in the temp
+  folder, and a link does not lead outside. Remote Control and Slack messages
+  carry text only.
   A message names
   files in `TurnInput.attachments` (`AttachmentRequest{path, name?}`, paths on
   the daemon's machine). Before the turn reaches the harness the daemon checks
@@ -10555,7 +10581,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     recovery. The parent's next turn is prefixed with a notice that says so
     ("The daemon restarted; N delegates were interrupted before they
     finished", or "N delegates reported (K interrupted because the daemon
-    restarted)" when mixed) and that the delegate's session is kept: a
+    restarted)" when mixed). For each delegate that the restart cut, the text says
+    what Fleet knows when the turn is built (`Inner::mark_cut`). A delegate with
+    a later run: such a run exists, and the parent looks at it before it sends a
+    message. The run can be refused before it reaches the agent, or come from
+    another message, so the text does not say that it continued the work. While
+    automatic recovery is not over (`State::startup_wakes`): Fleet may continue
+    it. The hold is for the whole start and says nothing about one delegate, so
+    the parent looks at `fleet_delegates` before it ends its turn.
+    In all other cases, also with manual recovery: its session is kept, and a
     `fleet_delegate_message` starts its next generation on the same
     conversation. A delegate that had to be stopped at shutdown (it could not
     resume) settles with the same reason. Before it closes the store, shutdown
@@ -10571,6 +10605,39 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     `daemon_restarted_again`, and for a restart report whose delegate session
     has ended (`Stopped` or `Failed`) and cannot be continued automatically. A turn cut under
     a wait whose end nobody hears is not continued automatically, but by a message.
+    The same turn carries each unread `completed` or `failed` report of the last 24
+    hours: the restart came before its own turn. When the hold of the start ends
+    (recovery is over, or 2 minutes after the worktrees are loaded), one log line
+    has the number of tabs in which such a result waits then. It is not the
+    number of turns: a tab that recovery opens later gets its turn and is not
+    counted, and a counted result can also go out with another turn. Recovery
+    does not open a stopped or closed tab, or one at an open usage limit, so its
+    results stay unread. A tab whose
+    own restart continuation was cut by a second restart is not continued again,
+    so it gets this turn too.
+  - *Slow report load.* A reopen waits until its load has read the row of the
+    session: recovery changes that row after the reopen, and the row decides
+    whether the reports wake the tab. This wait for one row has no limit of its
+    own. Only the deadline of the open ends it, where the open has one. Then the
+    reopen waits at most 5 s for the reports. A page that comes after the
+    end of the reopen is news at once (`load_cutover_unread`), and it starts a
+    turn when the hold of the start allows it.
+  - *Reports at a usage limit.* A turn at an open usage-limit stop fails, but
+    its input is accepted, so it would use up the reports that it carries. So a
+    tab with such a stop gets no turn for reports. Fleet looks at the start of a
+    delivery and again, with the live row, when the store accepts the input. The
+    reports stay in the batch as news, and the next turn that takes reports
+    carries them. That is a turn of the person or the automatic retry after the
+    limit; a retry that fails at the limit again still uses them up.
+  - *Order after a restart.* The recovery task (`resume_interrupted`) holds the
+    order of the continuations. It works by depth, so a parent is continued
+    before its delegates. The `interrupted` record of a session says that its
+    continuation is still to come, and each accepted turn clears the record. The
+    broker holds the order of reports. The continuation of a parent takes the
+    reports that wait (`prepare_restart_turn`). A report that needs a turn of its
+    own waits in `State::startup_wakes` until recovery is over. Any other input
+    that has to come after a continuation waits on recovery and the record, and
+    not on the report batch or on `startup_wakes`.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
 
@@ -11411,17 +11478,19 @@ and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
-It does not start with Fleet. It accepts synthetic input only in this phase.
+It does not start with Fleet. No client can dispatch a call in this phase.
 No CLI, build script or installer depends on it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
 The Cargo feature `ext-host` of `fleetd` is off by default. It adds the module
-`fleet_daemon::ext_worker`, which starts and supervises workers. Nothing calls
-the module yet.
+`fleet_daemon::ext_worker`, which starts and supervises workers.
 
-**Extension admission.** On Linux and macOS, the same feature adds a read-only
+**Extension admission.** On Linux and macOS, the same feature adds an admission
 check for a tool call. No request uses it yet. The daemon verifies the local
-peer, the credential and a live full-access session with a dedicated process.
+peer, the credential and a live full-access session with a dedicated process
+and a Fleet tool grant. The check reads but does not change stored approvals.
+It can create a scope in the live session. Only the scope number, not a new
+number for each call, identifies the activation in the worker.
 It checks the session's own selection under the selection lock. The plugin must
 be on. The approval must be current, settled and valid for tools (§10, Extension
 consent). A project default cannot substitute for a session approval.
@@ -11429,8 +11498,32 @@ consent). A project default cannot substitute for a session approval.
 The daemon reads the complete stored root into a bounded file map. It checks
 the root digest, manifest grants and tool name against that same map and takes
 the component bytes from it. Arguments must be a JSON object. Admission does
-not start a worker or authorize a later write. Dispatch must check the caller
-and selection again before it sends the first byte. There is no panel caller.
+not start a worker or authorize a later write. There is no panel caller.
+
+**Extension dispatch (2026-12-26).** Before starting a worker or sending data,
+the daemon checks that the encoded tool request fits one frame, including the
+tag and space for the largest request ID. A worker runs one exchange at a time.
+The session keeps the same store while the approval and plugin switch stay
+active and unchanged. The daemon retires a scope before it writes a withdrawal.
+If the write fails, the old approval stays in the store but the scope can end.
+The next admission then gets a new scope and an empty worker store. A new
+approval after withdrawal also gets a new, empty store.
+The daemon checks the caller and the scope when it writes the first byte of
+`open` or `invoke` and again when it accepts the tool reply. A lower permission
+mode blocks the reply but does not close the store. The daemon never repeats
+a sent call.
+
+Withdrawal, close and park retire the scope without waiting for the worker.
+If the first byte has not gone out, the call does not run. Otherwise, the
+daemon reports that the call may have run and discards its reply. It lets the
+exchange finish within its original three seconds and closes only that store.
+A timeout still stops the worker. Stopping it on every withdrawal would lose
+the state of up to three other sessions.
+
+This rule depends on guest isolation. It applies only while no host function
+can reach files, network, processes, secrets or another session. Before adding
+such a function, revise the rule and deny every host call from a retired
+store, including host calls during an exchange already in progress.
 
 The worker takes one argument: the pid of its parent. It exits with status 1
 if the argument is missing, if the pid is not its parent, or if it cannot start
