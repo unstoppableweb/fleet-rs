@@ -42,8 +42,10 @@ use std::{
 };
 use tempfile::TempDir;
 
-const CONTINUE: &str =
-    "The fleet daemon restarted and interrupted your last turn. Continue where you left off.";
+const CONTINUE: &str = "The fleet daemon restarted and interrupted your last turn. \
+    Continue where you left off. If all of that work was already complete, do not do it again: \
+    give its result once more. If you are not sure, check the state first \
+    (files, branch, tasks) and then go on.";
 
 /// Claude can still be settling its native turn when initialize has answered.
 #[derive(Default)]

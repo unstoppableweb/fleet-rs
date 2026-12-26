@@ -22,9 +22,10 @@ use crate::runner::{GitCall, GitRunner, Priority, RepoGuard, RunCleanup};
 ///
 /// Refuses an existing `path`. If git's exit is unconfirmed after 500 ms,
 /// rollback stops before it can race a live checkout. Otherwise, on failure
-/// rollback removes the partial checkout, its verified registration and
-/// the unused branch it created. Cancellation runs asynchronously under the
-/// repository lock. Missing initialization debris is recovered on retry.
+/// rollback removes the unused branch it created, and the partial checkout and
+/// its registration if Git linked them to each other. A folder without that
+/// link stays, and the error names it. Cancellation runs asynchronously under
+/// the repository lock. Missing initialization debris is recovered on retry.
 pub async fn add(
     runner: &GitRunner,
     mirror: &Path,
@@ -106,6 +107,7 @@ async fn checkout(
     priority: Priority,
     reply: &mut tokio::sync::oneshot::Sender<Result<(), GitError>>,
 ) -> Result<(), GitError> {
+    let git_path = crate::git_path_arg(path)?;
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => return Err(GitError::PathExists(path.to_owned())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -142,7 +144,7 @@ async fn checkout(
         }
         let call = || {
             GitCall::new(["worktree", "add", "--quiet"])
-                .arg(path)
+                .arg(&git_path)
                 .arg(branch)
                 .git_dir(mirror)
                 .priority(priority)
@@ -156,7 +158,7 @@ async fn checkout(
         // must not scan the mirror's thousands of admin directories.
         if result.is_err() && recoverable_collision(result.as_ref().err()) {
             let retry = async {
-                if recover_missing(guard, mirror, path, priority).await? {
+                if recover_missing(guard, mirror, path, path).await? {
                     return Ok(true);
                 }
                 if matches!(result, Err(GitError::BranchInUse(_))) {
@@ -165,7 +167,7 @@ async fn checkout(
                         .iter()
                         .filter(|e| e.branch_short() == Some(branch))
                     {
-                        if recover_missing(guard, mirror, &entry.path, priority).await? {
+                        if recover_missing(guard, mirror, &entry.path, path).await? {
                             return Ok(true);
                         }
                     }
@@ -195,27 +197,9 @@ async fn checkout(
                     io::ErrorKind::WouldBlock.into(),
                 ));
             }
-            let may_remove_path = may_leave_checkout(&error);
-            #[cfg(windows)]
-            let may_remove_path = may_remove_path && run_cleanup.may_have_started;
-            let remove_partial = may_remove_path
-                && match has_deliberate_lock(mirror, path).await {
-                    Ok(locked) => !locked,
-                    Err(err) => {
-                        tracing::warn!(path = %path.display(), %err, "could not verify worktree lock");
-                        return Ok(());
-                    }
-                };
-            if remove_partial {
-                let target = path.to_owned();
-                tokio::task::spawn_blocking(move || remove_dir_all_repairing(&target))
-                    .await
-                    .map_err(|e| GitError::io("remove partial checkout task", io::Error::other(e)))?
-                    .map_err(|e| GitError::io("remove partial checkout", e))?;
-                if !clear_registration(guard, mirror, path).await {
-                    tracing::warn!(path = %path.display(), "could not verify or clear registration");
-                }
-            }
+            let unproven = run_cleanup.may_have_started
+                && may_leave_checkout(&error)
+                && !remove_partial_checkout(guard, mirror, path).await?;
             if base.is_some() {
                 let mut oid = created;
                 // Keep a moved branch, a symbolic ref, or a branch in any
@@ -270,6 +254,12 @@ async fn checkout(
                         .await?;
                 }
             }
+            if unproven {
+                return Err(GitError::io(
+                    "kept",
+                    io::Error::other("nothing proves that Fleet made it"),
+                ));
+            }
             Ok::<_, GitError>(())
         }
         .await;
@@ -307,47 +297,47 @@ async fn list_entries(
     Ok(parse_worktree_list(&out.stdout)?)
 }
 
-/// Only recover missing checkouts; a user's explicit portable-worktree lock
-/// must survive. Git's temporary `initializing` lock identifies failed adds.
+/// Clears the registration of the missing checkout at `path` if nothing is
+/// lost with it. `near` is the path that the new checkout takes.
 async fn recover_missing(
     guard: &RepoGuard,
     mirror: &Path,
     path: &Path,
-    _priority: Priority,
+    near: &Path,
 ) -> Result<bool, GitError> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => return Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(GitError::io("stat missing checkout", e)),
     }
-    let Some(admin) = admin_for_path(mirror, path)
+    let Some(_admin) = admin_for_path(mirror, path)
         .await
         .map_err(|e| GitError::io("find stale registration", e))?
     else {
         return Ok(false);
     };
-    match tokio::fs::read_to_string(admin_dir(mirror, &admin).join("locked")).await {
-        Ok(reason) if reason.trim() == "initializing" => {}
-        Ok(_) => {
-            return Err(GitError::InvalidInput(format!(
-                "{} is missing but deliberately locked; inspect it before using git worktree unlock and prune",
-                path.display()
-            )));
+    let why = if has_deliberate_lock(mirror, path).await? {
+        LOCKED
+    } else {
+        match Registration::missing(guard, mirror, path, near).await {
+            Ok(admin) => {
+                if admin.clear_missing(guard).await {
+                    return Ok(true);
+                }
+                UNVERIFIED
+            }
+            Err(why) => why,
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(GitError::io("read worktree lock", e)),
-    }
-    if clear_registration(guard, mirror, path).await {
-        return Ok(true);
-    }
-    Err(GitError::InvalidInput(format!(
-        "{} has an old Git registration that could not be verified; nothing was changed; use another name or branch",
-        path.display()
-    )))
+    };
+    Err(GitError::MissingCheckout {
+        mirror: mirror.to_owned(),
+        path: path.to_owned(),
+        why,
+    })
 }
 
-// A cancelled call may never have acquired a git permit. In that case
-// any deliberate registration lock belongs to an earlier operation.
+/// Whether somebody locked it: any lock but the one of an add that never ended.
+/// It only gives a refusal its words; `Registration::read` decides.
 async fn has_deliberate_lock(mirror: &Path, path: &Path) -> Result<bool, GitError> {
     let Some(admin) = admin_for_path(mirror, path)
         .await
@@ -355,32 +345,78 @@ async fn has_deliberate_lock(mirror: &Path, path: &Path) -> Result<bool, GitErro
     else {
         return Ok(false);
     };
+    let index = admin_dir(mirror, &admin).join("index");
     match tokio::fs::read_to_string(admin_dir(mirror, &admin).join("locked")).await {
-        Ok(reason) => Ok(reason.trim() != "initializing"),
+        Ok(reason) => Ok(reason.trim() != "initializing" || !is_missing(&index)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(GitError::io("read worktree lock before rollback", e)),
     }
 }
 
-async fn clear_registration(guard: &RepoGuard, mirror: &Path, path: &Path) -> bool {
-    match Registration::missing(mirror, path, true).await {
-        Some(admin) => admin.clear_missing(guard).await,
-        None => false,
+/// Whether Git never ended the add of this registration: its own lock is there,
+/// and no index, which Git writes when the folder is full.
+pub async fn add_unfinished(mirror: &Path, admin: &str) -> io::Result<bool> {
+    let dir = admin_dir(mirror, admin);
+    match tokio::fs::read_to_string(dir.join("locked")).await {
+        Ok(reason) => Ok(reason.trim() == "initializing" && is_missing(&dir.join("index"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
+}
+
+/// Deletes what a failed `worktree add` left at `path`, and its registration.
+/// Git refuses a path that is already registered, and it links the folder it
+/// makes to a new registration before it fills it. So that link proves that the
+/// add made the folder, while Git's lock is there. `false`: something is kept.
+async fn remove_partial_checkout(
+    guard: &RepoGuard,
+    mirror: &Path,
+    path: &Path,
+) -> Result<bool, GitError> {
+    let missing = tokio::fs::symlink_metadata(path)
+        .await
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    let cleared = if missing {
+        match Registration::missing(guard, mirror, path, path).await {
+            Ok(admin) if admin.initializing => admin.clear_missing(guard).await,
+            _ => matches!(admin_for_path(mirror, path).await, Ok(None)),
+        }
+    } else {
+        let (repo, target) = (mirror.to_owned(), path.to_owned());
+        let removed = tokio::task::spawn_blocking(move || {
+            let pin = DirectoryPin::read(&target).ok();
+            let admin = Registration::prove(&repo, &target, Way::Create(&target));
+            let Some((pin, admin)) = pin.zip(admin) else {
+                return Ok(None);
+            };
+            crate::reaper::delete_pinned(&target, &pin).map(|()| Some(admin))
+        })
+        .await
+        .map_err(|e| GitError::io("remove partial checkout task", io::Error::other(e)))?
+        .map_err(|e| GitError::io("remove partial checkout", e))?;
+        let Some(admin) = removed else {
+            return Ok(false);
+        };
+        admin.clear_missing(guard).await
+    };
+    if !cleared {
+        tracing::warn!(path = %path.display(), "could not verify or clear registration");
+    }
+    Ok(cleared)
 }
 
 /// Whether a failed `worktree add` may have left a directory or an admin
 /// entry behind. Git validates branch/ref/path conflicts up front, so those
 /// classes cannot.
 fn may_leave_checkout(err: &GitError) -> bool {
-    !matches!(
-        err,
-        GitError::PathExists(_)
-            | GitError::BranchExists(_)
-            | GitError::BranchInUse(_)
-            | GitError::BadRef(_)
-            | GitError::InvalidInput(_)
-    )
+    !recoverable_collision(Some(err))
+        && !matches!(
+            err,
+            GitError::BranchExists(_)
+                | GitError::BadRef(_)
+                | GitError::InvalidInput(_)
+                | GitError::MissingCheckout { .. }
+        )
 }
 
 fn classify_add_error(err: GitError, branch: &str, path: &Path) -> GitError {
@@ -531,14 +567,29 @@ pub async fn trash_path_with_deletion(
     move_path(path, trash_dir, deleted, None).await
 }
 
-async fn last_removal_check(runner: &GitRunner, path: &Path) -> Result<(), GitError> {
+async fn last_removal_check(
+    runner: &GitRunner,
+    path: &Path,
+    admin: &Path,
+    keep: &[CompactString],
+) -> Result<(), GitError> {
+    let modules = crate::status::has_submodules(runner, path, admin).await;
+    crate::status::refuse_ignored_files(runner, path, keep).await?;
     let (status, names) = crate::status::status_for_removal(runner, path)
         .await
-        .map_err(|_| GitError::RemovalRefused("could not read git status".into()))?;
+        .map_err(|e| match e {
+            GitError::RemovalRefused(_) => e,
+            _ => GitError::RemovalRefused("could not read git status".into()),
+        })?;
     if status.is_dirty() {
         return Err(GitError::RemovalRefused(format!(
             "uncommitted changes: {names:?}"
         )));
+    }
+    if modules {
+        return Err(GitError::RemovalRefused(
+            "it has or may have local submodule data".into(),
+        ));
     }
     Ok(())
 }
@@ -560,7 +611,10 @@ async fn move_path(
         .map_err(|e| GitError::io(format!("create {}", trash_dir.display()), e))?;
     let dest = trash_dir.join(unique_trash_name(path));
     let pin = if let Some((runner, pin)) = check {
-        last_removal_check(runner, path).await?;
+        let admin = pin
+            .worktree_admin()
+            .ok_or_else(|| GitError::RemovalRefused("missing registration".into()))?;
+        last_removal_check(runner, path, admin, &pin.keep).await?;
         Some(pin)
     } else {
         None
@@ -622,8 +676,63 @@ fn delete_checkout(path: &Path, expected: Option<DirectoryPin>) -> io::Result<bo
     Ok(links == Some(0))
 }
 
+const UNVERIFIED: &str = "its registration could not be verified";
+const UNCHECKED: &str = "could not check it";
+/// Git refuses to remove a locked registration.
+pub const LOCKED: &str = "it is locked: ask who locked it";
+
+/// The disk of the directory at `path`, if that directory can be read.
+fn disk(path: &Path) -> Option<u64> {
+    std::fs::read_dir(path).ok()?;
+    #[cfg(unix)]
+    let id = std::os::unix::fs::MetadataExt::dev(&path.metadata().ok()?);
+    #[cfg(windows)]
+    let id = open_windows_entry(path)
+        .and_then(|dir| fleet_core::win_fs::file_identity(&dir)?.stable_id())
+        .ok()?
+        .0;
+    Some(id)
+}
+
+/// Whether the Git links of the registration at `admin` and of the checkout at
+/// `path` are absolute. A missing checkout has no link.
+#[must_use]
+pub fn absolute_links(admin: &Path, path: &Path) -> bool {
+    use crate::attach::{read_gitdir, read_small_file};
+    read_small_file(&admin.join("gitdir")).is_some_and(|raw| path_from_bytes(&raw).is_absolute())
+        && (is_missing(path)
+            || read_gitdir(&path.join(".git")).is_some_and(|raw| Path::new(&raw).is_absolute()))
+}
+
+fn is_missing(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Whether anything but folders is below `dir`. Git leaves empty folders in
+/// `refs` after a bisect or a rebase.
+fn holds_file(dir: &Path) -> io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || holds_file(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Who reads a registration to delete something. `Create` is the create of the
+/// checkout at this path, its rollback, its recovery and its reattach.
+#[derive(Clone, Copy, PartialEq)]
+enum Way<'a> {
+    Removal,
+    Create(&'a Path),
+}
+
+type Ended = Result<bool, &'static str>;
+
 #[derive(Debug, PartialEq)]
-pub struct Registration {
+struct Registration {
     initializing: bool,
     dir: PathBuf,
     pin: DirectoryPin,
@@ -631,13 +740,17 @@ pub struct Registration {
 }
 
 impl Registration {
-    fn read(dir: PathBuf, initializing: bool) -> Option<Self> {
+    /// The one decision what may be deleted. A create needs absolute links, and
+    /// `initializing` means Git's own lock and no index, which Git writes last:
+    /// the add never ended. Each other lock keeps all.
+    fn read(dir: PathBuf, way: Way<'_>) -> Option<Self> {
         let reverse = dir.join("gitdir");
         let lock = dir.join("locked");
         let allowed = match lock.symlink_metadata() {
             Err(e) => e.kind() == io::ErrorKind::NotFound,
             Ok(meta) => {
-                initializing
+                way != Way::Removal
+                    && is_missing(&dir.join("index"))
                     && meta.is_file()
                     && crate::attach::read_small_file(&lock)?.trim_ascii() == b"initializing"
             }
@@ -650,17 +763,81 @@ impl Registration {
         }
         let pin = DirectoryPin::read(&dir).ok()?;
         let backlink = crate::attach::read_small_file(&reverse)?;
+        if matches!(way, Way::Create(path) if !absolute_links(&dir, path)) {
+            return None;
+        }
         Some(Self {
-            initializing,
+            initializing: lock.symlink_metadata().is_ok(),
             dir,
             pin,
             backlink,
         })
     }
 
-    /// The registration of a missing checkout. Only a retry of its create may
-    /// accept Git's `initializing` lock; a person can use the same word.
-    pub async fn missing(mirror: &Path, path: &Path, initializing: bool) -> Option<Self> {
+    /// The registration of the missing checkout at `path`, if nothing is lost
+    /// with it; otherwise what keeps it. `near` is a path beside the other
+    /// worktrees of the project.
+    async fn missing(
+        guard: &RepoGuard,
+        mirror: &Path,
+        path: &Path,
+        near: &Path,
+    ) -> Result<Self, &'static str> {
+        let found = Self::find_missing(mirror, path, near).await;
+        let (ended, admin) = found.ok_or(UNVERIFIED)?;
+        if !ended? {
+            return Ok(admin);
+        }
+        let git = |args: &'static str| {
+            let call = GitCall::new(args.split(' ')).git_dir(&admin.dir);
+            guard.run(call.priority(Priority::Interactive))
+        };
+        let staged = "diff-index --cached --quiet --ignore-submodules=none HEAD";
+        match git(staged).await {
+            Err(e) if e.exit_code() == Some(1) => return Err("it has staged files"),
+            checked => checked.map_err(|_| UNCHECKED)?,
+        };
+        let lone = git("rev-list --max-count=1 HEAD --not --branches --remotes").await;
+        if !lone.map_err(|_| UNCHECKED)?.stdout.is_empty() {
+            return Err("its commits are on no branch");
+        }
+        Ok(admin)
+    }
+
+    /// `false` for an add that never ended. `true` if it ended, nothing is in
+    /// progress, and the disk of the missing folder is there. A file that Fleet
+    /// does not know is only named.
+    fn check_ended(&self, path: &Path, near: &Path) -> Ended {
+        if self.initializing {
+            return Ok(false);
+        }
+        let parent = path.parent().and_then(disk);
+        if parent.is_none() || parent != near.parent().and_then(disk) {
+            return Err("its disk may not be connected");
+        }
+        // Submodules have their own repositories in `modules`.
+        let mut blocks = vec!["index.lock", "modules"];
+        blocks.extend(crate::status::OPEN_OPERATIONS.map(|(name, _)| name));
+        let settled =
+            "COMMIT_EDITMSG FETCH_HEAD HEAD MERGE_RR ORIG_HEAD commondir gitdir index logs refs";
+        for entry in std::fs::read_dir(&self.dir).map_err(|_| UNCHECKED)? {
+            let name = entry.map_err(|_| UNCHECKED)?.file_name();
+            if blocks.iter().any(|block| name == *block) {
+                return Err("it holds an open Git operation or submodules");
+            }
+            if !settled.split(' ').any(|known| name == known) {
+                tracing::warn!(path = %path.display(), ?name, "unknown file in a Git registration");
+            }
+        }
+        // Git before 2.44 makes no such folder.
+        let refs = self.dir.join("refs");
+        if !is_missing(&refs) && holds_file(&refs).map_err(|_| UNCHECKED)? {
+            return Err("it has refs of its own");
+        }
+        Ok(true)
+    }
+
+    async fn find_missing(mirror: &Path, path: &Path, near: &Path) -> Option<(Ended, Self)> {
         if tokio::fs::symlink_metadata(path).await.err()?.kind() != io::ErrorKind::NotFound {
             return None;
         }
@@ -671,19 +848,21 @@ impl Registration {
             }
         }
         let dir = admin_dir(&tokio::fs::canonicalize(mirror).await.ok()?, &target);
-        let admin = tokio::task::spawn_blocking(move || Self::read(dir, initializing))
-            .await
-            .ok()??;
+        let (checkout, near) = (path.to_owned(), near.to_owned());
+        let read = move || {
+            let admin = Self::read(dir, Way::Create(&checkout))?;
+            Some((admin.check_ended(&checkout, &near), admin))
+        };
+        let (ended, admin) = tokio::task::spawn_blocking(read).await.ok()??;
         let back = path_from_bytes(admin.backlink.trim_ascii_end());
-        same_path(&back, &path.join(".git")).await.then_some(admin)
+        let same = same_path(&back, &path.join(".git")).await;
+        same.then_some((ended, admin))
     }
 
-    pub async fn clear_missing(self, _guard: &RepoGuard) -> bool {
+    async fn clear_missing(self, _guard: &RepoGuard) -> bool {
         tokio::task::spawn_blocking(move || {
-            let back = path_from_bytes(self.backlink.trim_ascii_end());
-            if Self::read(self.dir.clone(), self.initializing)? != self
-                || back.parent()?.symlink_metadata().err()?.kind() != io::ErrorKind::NotFound
-            {
+            let path = gitdir_to_checkout(&self.backlink)?;
+            if Self::read(self.dir.clone(), Way::Create(&path))? != self || !is_missing(&path) {
                 return None;
             }
             crate::reaper::delete_pinned(&self.dir, &self.pin).ok()
@@ -692,7 +871,8 @@ impl Registration {
         .is_ok_and(|result| result.is_some())
     }
 
-    fn prove(mirror: &Path, path: &Path) -> Option<Self> {
+    /// The registration that Git linked to the folder at `path`, both ways.
+    fn prove(mirror: &Path, path: &Path, way: Way<'_>) -> Option<Self> {
         let dotgit = path.join(".git");
         let crate::attach::CheckoutLink::GitDir(dir) = crate::attach::resolve_link(path) else {
             return None;
@@ -703,7 +883,7 @@ impl Registration {
         {
             return None;
         }
-        let admin = Self::read(dir, false)?;
+        let admin = Self::read(dir, way).filter(|a| a.initializing == (way != Way::Removal))?;
         let back = std::str::from_utf8(&admin.backlink).ok()?.trim_end();
         (admin.dir.join(back).canonicalize().ok()? == dotgit.canonicalize().ok()?).then_some(admin)
     }
@@ -729,7 +909,8 @@ pub async fn remove_checked(
 ) -> Result<Removal, GitError> {
     let _guard = runner.lock_repo(mirror).await;
     let (repo, checkout) = (mirror.to_owned(), path.to_owned());
-    let proof = tokio::task::spawn_blocking(move || Registration::prove(&repo, &checkout));
+    let proof =
+        tokio::task::spawn_blocking(move || Registration::prove(&repo, &checkout, Way::Removal));
     let admin = proof.await.ok().flatten();
     let reaper = crate::Reaper::shared_async(trash_dir, 2).await;
     let mut deleted = false;
@@ -740,7 +921,7 @@ pub async fn remove_checked(
     if checkout_removed {
         let verified = tokio::task::spawn_blocking(move || {
             let admin = admin?;
-            (Registration::read(admin.dir.clone(), false)? == admin).then_some(admin)
+            (Registration::read(admin.dir.clone(), Way::Removal)? == admin).then_some(admin)
         });
         if let Ok(Some(admin)) = verified.await
             && let dest = trash_dir.join(unique_trash_name(&admin.dir))
@@ -795,8 +976,22 @@ pub async fn path_for_admin(mirror: &Path, name: &str) -> io::Result<Option<Path
     if !valid_admin_name(name) {
         return Ok(None);
     }
-    match tokio::fs::read(admin_dir(mirror, name).join("gitdir")).await {
-        Ok(bytes) => Ok(gitdir_to_checkout(&bytes)),
+    let admin = admin_dir(mirror, name);
+    match tokio::fs::read(admin.join("gitdir")).await {
+        Ok(bytes) => match gitdir_to_checkout(&bytes) {
+            Some(path) if path.is_relative() => {
+                let mut checkout = tokio::fs::canonicalize(admin).await?;
+                for part in path.components() {
+                    if part == std::path::Component::ParentDir {
+                        checkout.pop();
+                    } else {
+                        checkout.push(part);
+                    }
+                }
+                Ok(Some(checkout))
+            }
+            path => Ok(path),
+        },
         Err(e)
             if matches!(
                 e.kind(),
@@ -805,7 +1000,10 @@ pub async fn path_for_admin(mirror: &Path, name: &str) -> io::Result<Option<Path
         {
             Ok(None)
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            let error = format!("registration {name}: {e}");
+            Err(io::Error::new(e.kind(), error))
+        }
     }
 }
 
@@ -1001,6 +1199,15 @@ pub async fn admin_for_path(mirror: &Path, path: &Path) -> io::Result<Option<Com
 /// Every `(admin name, checkout path)` registered in the mirror, read
 /// straight from `<mirror>/worktrees/*/gitdir` without spawning git.
 pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, PathBuf)>> {
+    read_admin_dirs(mirror, false).await
+}
+
+/// [`list_admin_dirs`]; `strict` fails on a registration that names no
+/// checkout. Git and the other callers leave it out.
+pub(crate) async fn read_admin_dirs(
+    mirror: &Path,
+    strict: bool,
+) -> io::Result<Vec<(CompactString, PathBuf)>> {
     let mut dir = match tokio::fs::read_dir(mirror.join("worktrees")).await {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1011,6 +1218,9 @@ pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, Pa
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(path) = path_for_admin(mirror, &name).await? {
             out.push((CompactString::from(name), path));
+        } else if strict && entry.file_type().await?.is_dir() {
+            let why = format!("registration {name} has no readable gitdir");
+            return Err(io::Error::other(why));
         }
     }
     out.sort_unstable();
@@ -1020,6 +1230,68 @@ pub async fn list_admin_dirs(mirror: &Path) -> io::Result<Vec<(CompactString, Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_registration_uses_real_admin_root_not_checkout_target() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&root, &alias)?;
+        let mirror = alias.join("mirror");
+        let admin = admin_dir(&mirror, "wt");
+        std::fs::create_dir_all(&admin)?;
+        let checkout = root.join("wt");
+        std::os::unix::fs::symlink(root.join("elsewhere"), &checkout)?;
+        std::fs::write(admin.join("gitdir"), "../../../wt/.git\n")?;
+        let name = admin_for_path(&mirror, &checkout).await?;
+        assert_eq!(name.as_deref(), Some("wt"));
+        let expected = [(CompactString::from("wt"), checkout)];
+        assert_eq!(list_admin_dirs(&mirror).await?, expected);
+        Ok(())
+    }
+
+    /// Only the rest of an add that never ended goes, between absolute links.
+    #[tokio::test]
+    async fn only_a_proved_rest_is_deleted() {
+        let runner = GitRunner::new(crate::runner::RunnerConfig::default());
+        for row in 0..256_usize {
+            let lock = ["initializing", "portable disk", "", ""][row >> 6];
+            let [rollback, same, there, back, link, index] =
+                [0, 1, 2, 3, 4, 5].map(|bit| row & (1 << bit) != 0);
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            #[cfg(windows)]
+            let root = crate::strip_verbatim_path(&root);
+            let (mirror, path, new) = (root.join("p.git"), root.join("rest"), root.join("new"));
+            let admin = admin_dir(&mirror, "rest");
+            let up = [Path::new("../../../rest"), &path][usize::from(back)].display();
+            let down = [Path::new("../p.git/worktrees/rest"), &admin][usize::from(link)].display();
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join("gitdir"), format!("{up}/.git\n")).unwrap();
+            if !lock.is_empty() {
+                std::fs::write(admin.join("locked"), lock).unwrap();
+            }
+            if index {
+                std::fs::write(admin.join("index"), "").unwrap();
+            }
+            if there {
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join(".git"), format!("gitdir: {down}\n")).unwrap();
+            }
+            let guard = runner.lock_repo(&mirror).await;
+            let deleted = if rollback {
+                remove_partial_checkout(&guard, &mirror, &path).await
+            } else {
+                recover_missing(&guard, &mirror, &path, [&new, &path][usize::from(same)]).await
+            };
+            let rest = back && (link || !there) && lock == "initializing" && !index;
+            let expected = rest && (rollback || !there);
+            assert_eq!(deleted.unwrap_or(false), expected, "{row:#b}");
+            assert_eq!(admin.exists(), !expected, "{row:#b}");
+            assert_eq!(path.join(".git").exists(), there && !expected, "{row:#b}");
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]

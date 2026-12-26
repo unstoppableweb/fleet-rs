@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -35,6 +36,7 @@ use fleet_harness::LaunchCancellation;
 use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{EndEvidence, GenerationId, InputOwner};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -280,6 +282,16 @@ impl Job {
         }
     }
 
+    /// The follow-ups in the text of the job.
+    pub(super) fn followups(&self) -> &[Uuid] {
+        let authority = match self {
+            Self::Spawn(j) => j.authority.as_ref(),
+            Self::Resume(j) => j.authority.as_ref(),
+            Self::Person(_) | Self::Wake { .. } => None,
+        };
+        authority.map_or(&[], |authority| &authority.followups)
+    }
+
     /// Bytes of prompt or message text the job holds while it waits.
     pub(crate) fn bytes(&self) -> usize {
         match self {
@@ -365,6 +377,8 @@ pub(crate) struct Run {
     /// This is in-memory broker state; the persisted `Delegation` stays unchanged.
     pub(crate) planned_mode: Option<PermissionMode>,
     pub(crate) reservation: Option<SlotReservation>,
+    pub(super) wake_operation: Option<Uuid>,
+    pub(super) settlement_retry: Option<std::sync::Arc<tokio::sync::Notify>>,
     pub(super) wake_undo: Option<WakeUndo>,
     pub(super) report_park_pending: bool,
     /// The run is being settled by the event consumer; other paths leave it.
@@ -389,6 +403,7 @@ pub(crate) struct Run {
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
+    pub(super) read_reports: HashSet<Key>,
     pub(super) delivery_teardown: Option<TurnStamp>,
     /// A follow-up received while a turn was in flight: starts the next
     /// generation when the current one settles.
@@ -490,6 +505,17 @@ impl Drop for BackgroundWait {
 }
 
 impl Run {
+    /// The children whose unconfirmed reports the run did not read.
+    pub(super) fn unread_unconfirmed(&self) -> Vec<SessionId> {
+        let unread = |key: &&(SessionId, u32)| !self.read_reports.contains(*key);
+        let mut children: Vec<_> = (self.unresolved_delivery.iter().filter(unread))
+            .map(|key| key.0)
+            .collect();
+        children.dedup();
+        children.truncate(fleet_core::model::MAX_UNCONFIRMED_CHILDREN);
+        children
+    }
+
     pub(crate) fn new(rec: Delegation) -> Self {
         Self {
             settlement_status: rec.status,
@@ -497,6 +523,8 @@ impl Run {
             planned_mode: None,
             reservation: None,
             wake_undo: None,
+            wake_operation: None,
+            settlement_retry: None,
             report_park_pending: false,
             settling: false,
             settlement_pending: false,
@@ -518,6 +546,7 @@ impl Run {
             owned_wait: None,
             failed_reports: HashSet::new(),
             unresolved_delivery: BTreeSet::new(),
+            read_reports: HashSet::new(),
             delivery_teardown: None,
             queued_followup: None,
             wake_queued: false,
@@ -659,7 +688,18 @@ impl Run {
         .then_some((proof, wait.epoch))
     }
 
+    pub(super) fn retire_wait_settlement(&mut self) {
+        self.settlement_retry = None;
+        self.settling = false;
+        self.settlement_pending = false;
+        self.settlement_waiters.clear();
+        self.resume_after_stop = false;
+    }
+
     pub(super) fn notify_wake_undo(&self) {
+        if let Some(retry) = &self.settlement_retry {
+            retry.notify_one();
+        }
         if let Some(undo) = &self.wake_undo {
             let _ = undo.notify.try_send(());
         }
@@ -777,6 +817,7 @@ fn merge_authority(recorded: &mut Option<QueuedAuthority>, incoming: Option<Queu
 /// One finished delegate a parent has not yet been told about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoticeEntry {
+    pub(super) unconfirmed_children: Vec<SessionId>,
     pub(super) retried: bool,
     pub(crate) child: SessionId,
     pub(crate) generation: u32,
@@ -841,8 +882,9 @@ pub(crate) enum Hold {
     /// restart): it waits for the person's next turn, or rides along with
     /// news.
     ForPerson,
-    /// Settled while the parent was being reopened: news once the reopen is
-    /// over, unless the turn the reopen carries took it.
+    /// Settled while the parent was being reopened, or a wait that a daemon
+    /// restart ended: news once the reopen is over, unless the turn the reopen
+    /// carries took it.
     UntilOpen,
 }
 
@@ -945,6 +987,12 @@ impl Notices {
         if self.reports.contains_key(&key) {
             self.outputs_read.insert(key);
         }
+    }
+
+    /// The reports of `entries` whose output the parent has read.
+    pub(super) fn read_of(&self, entries: &[NoticeEntry]) -> Vec<Key> {
+        let keys = entries.iter().map(NoticeEntry::key);
+        keys.filter(|key| self.outputs_read.contains(key)).collect()
     }
 
     pub(super) fn retry_unconfirmed(&mut self, mut entries: Vec<NoticeEntry>) {
@@ -1309,6 +1357,8 @@ pub(crate) struct Mail {
     pub(crate) from: SessionId,
     pub(crate) text: String,
     pub(crate) authority: Option<QueuedAuthority>,
+    /// The agent may have it from an earlier send. Never taken back.
+    pub(crate) may_have: bool,
 }
 
 struct MailClaim {
@@ -1420,6 +1470,8 @@ pub(crate) struct State {
     pub(crate) lives: u64,
     dropped_report_revision: u64,
     pub(crate) intents: HashMap<SessionId, StopIntent>,
+    /// The messages that a running `fleet_delegate_stop` took, for its answer.
+    pub(super) stop_answers: HashMap<SessionId, Weak<Mutex<Vec<Uuid>>>>,
     /// Bytes of text held in queues (see the module docs). Only the methods
     /// below change it.
     pub(crate) queued_bytes: usize,
@@ -1893,6 +1945,7 @@ impl State {
             return;
         };
         if run.reservation.take().is_some() {
+            run.wake_operation = None;
             run.wake_undo = None;
             if run.wait_completion.is_none() || run.retry_wait.is_some() {
                 run.retry_sender = None;
@@ -2124,13 +2177,9 @@ impl State {
     /// A tree stop reached `in_tree` (the sessions about to be stopped, all
     /// in the tree rooted at `root`): cancels the spawns of the tree that are
     /// starting a session under them, and removes the queued work of those
-    /// sessions. Returns the delegations whose queued work was cancelled (to
-    /// settle); a queued notice turn just never happens.
-    pub(crate) fn cancel_in(
-        &mut self,
-        root: SessionId,
-        in_tree: &HashSet<SessionId>,
-    ) -> Vec<SessionId> {
+    /// sessions. Returns the cancelled work of delegations (to settle); a
+    /// queued notice turn just never happens.
+    pub(crate) fn cancel_in(&mut self, root: SessionId, in_tree: &HashSet<SessionId>) -> Vec<Job> {
         let Some(tree) = self.trees.get_mut(&root) else {
             return Vec::new();
         };
@@ -2156,11 +2205,27 @@ impl State {
             match job {
                 Job::Person(send) => send.refused("send_cancelled: the session tree stopped"),
                 Job::Wake { .. } => {}
-                other => doomed.push(other.owner()),
+                other => doomed.push(other),
             }
         }
         tree.queue = keep;
         doomed
+    }
+
+    /// Takes the message for `child` that waits in the queue of its tree, if any.
+    pub(super) fn take_queued_message(&mut self, child: SessionId) -> Option<Job> {
+        let root = self.runs.get(&child)?.rec.root;
+        let queue = &mut self.trees.get_mut(&root)?.queue;
+        let at = queue.iter().position(|job| {
+            matches!(job, Job::Resume(resume) if resume.child == child
+                && resume.retry.is_none() && resume.restart.is_none())
+        })?;
+        let job = queue.remove(at)?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
+        if !queue.iter().any(|job| job.owner() == child) {
+            self.set_waiting(child, None);
+        }
+        Some(job)
     }
 
     // ---- follow-ups held behind a run ------------------------------------------
@@ -2348,6 +2413,13 @@ impl State {
             .is_some_and(|claim| claim.token == token)
     }
 
+    /// Whether the agent may have the mail of this claim. `None`: an old claim.
+    pub(super) fn claim_was_sent(&self, to: SessionId, token: Life) -> Option<bool> {
+        let claim = self.mail_claims.get(&to).filter(|c| c.token == token)?;
+        let refused = Some(MailVerdict::Refused);
+        Some(matches!(claim.phase, MailPhase::Submitting { outcome, .. } if outcome != refused))
+    }
+
     /// Transfers the prefix to the receipt owner and fences the old worker.
     pub(super) fn transfer_mail(&mut self, to: SessionId, token: Life) -> Option<Life> {
         if !self.mail_claim_is_current(to, token) {
@@ -2414,15 +2486,17 @@ impl State {
         mail
     }
 
-    /// Every message waiting for `to`, oldest first.
-    pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
-        self.mail_claims.remove(&to);
+    /// Every message waiting for `to`, oldest first, and whether its agent may
+    /// have it: a claimed one can be on its way.
+    pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<(Mail, bool)> {
+        let claimed = self.mail_claims.remove(&to).map_or(0, |claim| claim.count);
         self.mail_refused.remove(&to);
         self.mail_waits.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
         self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
-        taken
+        let taken = taken.into_iter().enumerate();
+        taken.map(|(at, mail)| (mail, at < claimed)).collect()
     }
 
     /// Reinserts messages that were already accepted, in their original order.
@@ -2809,6 +2883,7 @@ mod tests {
                 authority: None,
                 from: d,
                 text: "mail".into(),
+                may_have: false,
             },
             Caps::UNBOUNDED,
         )
@@ -2825,7 +2900,8 @@ mod tests {
                 Mail {
                     authority: None,
                     from: d,
-                    text: "z".into()
+                    text: "z".into(),
+                    may_have: false,
                 },
                 Caps::budget(14)
             )
@@ -2847,11 +2923,13 @@ mod tests {
                     authority: None,
                     from: d,
                     text: "a".into(),
+                    may_have: false,
                 },
                 Mail {
                     authority: None,
                     from: d,
                     text: "b".into(),
+                    may_have: false,
                 },
             ],
         );
@@ -2900,6 +2978,7 @@ mod tests {
         assert_eq!(st.pin_of(root), 1, "a user's tab stays");
         let now = Instant::now();
         let entry = |hold| NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3019,6 +3098,7 @@ mod tests {
             authority: None,
             from: d,
             text: text.into(),
+            may_have: false,
         };
         st.push_mail(me, mail("one"), small).unwrap();
         let err = st.push_mail(me, mail("two"), small).unwrap_err();
@@ -3071,6 +3151,7 @@ mod tests {
         let tab = SessionId::new();
         let mut st = State::default();
         let entry = NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3101,6 +3182,7 @@ mod tests {
         let t0 = Instant::now();
         let mut n = Notices::new(t0, State::default().new_life());
         let entry = |child| NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child,
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3134,6 +3216,7 @@ mod tests {
         let t0 = Instant::now();
         let mut n = Notices::new(t0, State::default().new_life());
         let entry = |g| NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: g,
             status: DelegationStatus::Completed,
@@ -3169,6 +3252,7 @@ mod tests {
     fn a_report_is_listed_once_however_its_copies_meet() {
         let t0 = Instant::now();
         let entry = |hold| NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3234,6 +3318,7 @@ mod tests {
     fn a_report_delivered_during_a_paged_load_is_not_loaded_back() {
         let t0 = Instant::now();
         let entry = || NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,

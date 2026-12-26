@@ -12,7 +12,7 @@ use compact_str::CompactString;
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::capabilities::HarnessSelection::DisableNativeSubagents;
 use fleet_core::event::{Notice, Severity};
-use fleet_core::model::{HarnessKind, NativeRef, Session, SessionState};
+use fleet_core::model::{HarnessKind, NativeRef, PermissionMode, Session, SessionState};
 use fleet_core::order::Place;
 use fleet_core::{OperationId, SessionId};
 use fleet_harness::acp::{ForkCommitCheck, ForkDiscard, ForkDiscardProof};
@@ -27,6 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
+use super::create::ChoiceSource;
 use super::env::Env;
 use super::source_use::SourceHold;
 use super::tabs::MAX_TITLE_CHARS;
@@ -70,7 +71,7 @@ struct AttemptState {
     copy_started: bool,
     reply: Option<oneshot::Sender<ServiceError>>,
     acp: Option<AcpForkStage>,
-    acp_pin: Option<Arc<()>>,
+    acp_pin: Option<(OperationId, Arc<()>)>,
 }
 
 pub(super) struct AcpForkStage {
@@ -138,8 +139,12 @@ impl ForkAttempt {
         self.state.lock().acp.take()
     }
 
-    pub(super) fn pin_acp(&self, pin: Arc<()>) {
-        self.state.lock().acp_pin = Some(pin);
+    pub(super) fn pin_acp(&self, attempt: OperationId, pin: Arc<()>) {
+        self.state.lock().acp_pin = Some((attempt, pin));
+    }
+
+    pub(super) fn unpin_acp(&self, attempt: OperationId) {
+        self.state.lock().acp_pin.take_if(|pin| pin.0 == attempt);
     }
 
     pub(super) async fn run<T>(
@@ -227,9 +232,12 @@ impl ForkAttempt {
                 drop(route_permit);
                 match opened {
                     Ok(result) => {
-                        if result.is_err() {
+                        if let Err(error) = &result {
                             let mut state = attempt.state.lock();
-                            if state.native_launch == NativeLaunch::Opening {
+                            if matches!(error, HarnessError::AuthorityChanged) {
+                                // The adapter refused before it sent the fork request.
+                                state.native_launch = NativeLaunch::NotInvoked;
+                            } else if state.native_launch == NativeLaunch::Opening {
                                 state.native_launch = NativeLaunch::RefusedBeforeStart;
                             }
                         }
@@ -298,6 +306,8 @@ impl ForkAttempt {
 
     async fn cleanup(&self, env: &Env, handle: Option<Arc<dyn HarnessSession>>) {
         let native_launch = self.state.lock().native_launch;
+        // ACP records its intent, which sets this pin, before it sends the fork request.
+        let unsent = self.journaled && self.state.lock().acp_pin.is_none();
         let cleaned = timeout(CLEANUP_LIMIT, async {
             if let Some(handle) = &handle {
                 if self.journaled {
@@ -334,7 +344,8 @@ impl ForkAttempt {
                         }
                         reservation.reap_confirmed = true;
                     }
-                    let no_launch = native_launch == NativeLaunch::NotInvoked
+                    let no_launch = unsent
+                        || native_launch == NativeLaunch::NotInvoked
                         || (reservation.source.harness.kind == HarnessKind::Claude
                             && native_launch == NativeLaunch::RefusedBeforeStart);
                     if (reservation.acp_cleanup_owned || !no_launch)
@@ -1047,6 +1058,38 @@ impl Env {
         fork_write_result(source, written)
     }
 
+    /// Refuses a fork in `mode` that is above its source now.
+    pub(super) async fn check_fork_mode(
+        &self,
+        source: SessionId,
+        mode: PermissionMode,
+    ) -> ServiceResult<()> {
+        if mode.within(self.get_session(source).await?.reopen_mode()) {
+            return Ok(());
+        }
+        Err(ServiceError::conflict(
+            "the source got a lower permission mode; retry the fork",
+        ))
+    }
+
+    /// `caller`, and then [`Env::check_fork_mode`].
+    pub(super) fn fork_mode_guard(
+        self: &Arc<Self>,
+        source: SessionId,
+        mode: PermissionMode,
+        caller: SendGuard,
+    ) -> SendGuard {
+        let env = Arc::clone(self);
+        Arc::new(move || {
+            let env = Arc::clone(&env);
+            let caller = caller();
+            Box::pin(async move {
+                caller.await?;
+                env.check_fork_mode(source, mode).await
+            })
+        })
+    }
+
     pub(super) async fn fork_session(
         self: &Arc<Self>,
         ctx: &RequestCtx,
@@ -1090,14 +1133,8 @@ impl Env {
                 None
             };
             let source = self.get_session(id).await?;
-            let mode = if fresh {
-                source
-                    .authorized_mode
-                    .filter(|ceiling| ceiling.within(source.permission_mode))
-                    .unwrap_or(source.permission_mode)
-            } else {
-                source.permission_mode
-            };
+            // Not a higher mode that only the agent reported.
+            let mode = source.reopen_mode();
             let mut guard: Option<SendGuard> = None;
             if let Some((reach, authority)) = authority {
                 Reach::check_mode(authority, mode, &format!("fork session {id}"))?;
@@ -1198,7 +1235,14 @@ impl Env {
                 disabled_skills: selection.disabled_skills,
             };
             Ok::<_, ServiceError>((
-                req,
+                (
+                    req,
+                    ChoiceSource::Stored {
+                        source: id,
+                        root: source.root,
+                        deadline: admission_deadline,
+                    },
+                ),
                 driver,
                 guard,
                 checkout_hold,
@@ -1213,8 +1257,7 @@ impl Env {
                     ServiceError::unavailable("fork preflight did not finish in time")
                 })??;
         let created = if fresh {
-            let req = (req, super::create::ChoiceSource::Stored);
-            self.create_session(ctx, req, Some(id)).await?
+            self.create_session(ctx, req).await?
         } else {
             self.create_fork(ctx, req, driver, (id, native_id), guard, admission_deadline)
                 .await?

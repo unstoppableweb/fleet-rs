@@ -205,7 +205,8 @@ impl HarnessDriver for Flaky {
         if spec.harness.agent.as_deref() == Some("fail-open") {
             return Err(HarnessError::Launch {
                 program: "fake".into(),
-                message: "refusing to start".into(),
+                // As stderr can quote it.
+                message: format!("refusing to start {}.{}", spec.session, "ab".repeat(32)),
             });
         }
         let id = spec.session;
@@ -930,6 +931,22 @@ impl Rig {
     /// Texts of the user messages in `session`'s transcript.
     async fn user_texts(&self, session: SessionId) -> Vec<String> {
         self.texts(session, Role::User).await
+    }
+
+    /// The text of the notices with `code` in `session`'s transcript.
+    async fn notices(&self, session: SessionId, code: &str) -> Vec<String> {
+        let page = PageRequest::first(500);
+        let page = self
+            .kernel
+            .sessions
+            .transcript(session, page)
+            .await
+            .unwrap();
+        let notices = page.items.into_iter().filter_map(|item| match item.body {
+            ItemBody::Notice(notice) if notice.code == code => Some(notice.message),
+            _ => None,
+        });
+        notices.collect()
     }
 
     /// The text of `session`'s messages by `role`, in order.
@@ -4127,6 +4144,22 @@ async fn queued_reach_mail_riders_are_rechecked_after_opening() {
         rig.user_texts(peer.id).await.last().unwrap(),
         "person continues"
     );
+    // The sender of the refused message is told once, the other one never.
+    let told = wait_for("the notice of the refused rider", || async {
+        let told = rig.notices(sender.id, "held_turn_not_sent").await;
+        (!told.is_empty()).then_some(told)
+    })
+    .await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("(revoked rider)"), "{told:?}");
+    for (session, code) in [
+        (sender.id, "delivery_unknown"),
+        (control.id, "held_turn_not_sent"),
+        (control.id, "delivery_unknown"),
+    ] {
+        let other = rig.notices(session, code).await;
+        assert_eq!(other.len(), 0, "{other:?}");
+    }
     rig.kernel.shutdown().await;
 }
 
@@ -4968,6 +5001,14 @@ async fn tree_queued_rowless_messages_check_planned_mode_and_a_narrowed_spawn_ne
         rig.kernel.sessions.get(*full_access).await.is_err(),
         "the refused delegate has no session"
     );
+    let told = wait_for("the notice of the refused start", || async {
+        let told = rig.notices(parent.id, "delegate_not_started").await;
+        (!told.is_empty()).then_some(told)
+    })
+    .await;
+    let start = format!("Delegate {full_access} did not start: failed (policy_blocked: ");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with(&start), "{told:?}");
     let ask_row = rig.session(*ask).await;
     assert_eq!(ask_row.permission_mode, PermissionMode::Ask);
     assert_eq!(ask_row.model.as_deref(), Some("fake-deep"));
@@ -7758,12 +7799,11 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
         .await;
     assert!(failed);
     assert_eq!(out["error"]["code"], "launch_failed");
-    assert!(
-        out["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("refusing to start")
-    );
+    let clean = |what: &str, text: &str| {
+        let shown = text.contains("refusing to start") && text.contains(".[redacted]");
+        assert!(shown && !text.contains("abababab"), "{what}");
+    };
+    clean("reply", out["error"]["message"].as_str().unwrap());
     let d = wait_for("failed record", || async {
         let d = rig.delegations(root.id).await.pop()?;
         d.status.is_terminal().then_some(d)
@@ -7771,13 +7811,15 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
     .await;
     assert_eq!(d.status, DelegationStatus::Failed);
     assert!(d.reason.as_deref().unwrap().starts_with("launch_failed"));
+    clean("delegation", d.reason.as_deref().unwrap());
     rig.reported(root.id, d.child).await;
     let stats = rig.kernel.broker.tree_stats(root.id);
     assert_eq!((stats.running, stats.queued, stats.active), (0, 0, 0));
-    assert!(
-        rig.kernel.sessions.get(d.child).await.is_ok(),
-        "the failed session row is kept"
-    );
+    let row = rig.kernel.sessions.get(d.child).await;
+    let SessionState::Failed { reason } = row.expect("the failed session row is kept").state else {
+        panic!("expected a failed session");
+    };
+    clean("stored row", &reason);
 
     // The slot is free again: a good delegate runs.
     let (out, failed) = rig
@@ -7811,6 +7853,7 @@ async fn a_delegate_that_cannot_start_fails_cleanly_and_frees_its_slot() {
     })
     .await;
     assert!(text.contains("finished: failed (launch_failed"), "{text}");
+    clean("notice", &text);
     let stats = rig.kernel.broker.tree_stats(root.id);
     assert_eq!(stats.queued, 0);
 }
@@ -8714,7 +8757,13 @@ async fn child_consent() {
         (root.id, "declared"),
     ] {
         let info = rig.kernel.sessions.plugins(session).await.unwrap();
-        assert_eq!(json!(info.selection)["extensions"][0]["mode"], mode);
+        let approval = &info.selection.extensions[0];
+        assert_eq!(approval.mode.as_str(), mode);
+        if session != root.id {
+            assert_eq!(approval.stamp.session, Some(root.id));
+            assert_eq!(approval.stamp.changed_by.as_deref(), Some("session"));
+            assert_eq!(approval.stamp.origin.as_deref(), Some("inheritance"));
+        }
     }
 }
 
@@ -10906,6 +10955,7 @@ async fn activation_pages_through_legacy_delegations_without_replaying_reports()
     let settled = || {
         let mut d = rec(DelegationStatus::Completed, DelegationPhase::Idle, false);
         d.push_result(fleet_core::model::DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: 1,
             status: DelegationStatus::Completed,
             item: None,
@@ -11666,13 +11716,17 @@ async fn token_usage_is_durable_and_limited_to_the_callers_project_or_tree() {
         effort: Some("high".into()),
         ..fleet_core::usage::TokenUsage::default()
     }));
+    row.outcome = Some(TurnOutcome::Failed {
+        message: "synthetic failure".into(),
+        retryable: true,
+    });
     rig.kernel
         .deps
         .store
         .write(fleet_store::WriteCmd::UpsertTurn(row))
         .await
         .unwrap();
-    let (own, failed) = rig
+    let (mut own, failed) = rig
         .host_call(root.id, "fleet_session_usage", json!({}))
         .await;
     assert!(!failed, "{own}");
@@ -11685,6 +11739,10 @@ async fn token_usage_is_durable_and_limited_to_the_callers_project_or_tree() {
         .host_call(peer.id, "fleet_session_usage", json!({"session": root.id}))
         .await;
     assert!(!failed, "{peer_read}");
+    // A peer reads the same report without the failure text.
+    let message = &mut own["turns"]["items"][0]["outcome"]["message"];
+    assert_eq!(message.take(), "synthetic failure");
+    *message = json!("");
     assert_eq!(peer_read, own);
     let outside = tempfile::tempdir().unwrap();
     let mut request = create(FAST, rig.worktree);
@@ -11711,10 +11769,14 @@ async fn token_usage_is_durable_and_limited_to_the_callers_project_or_tree() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
     use fleet_core::model::{InterruptionCause, OnRestart};
+    use fleet_protocol::ErrorCode::Unavailable;
     use fleet_protocol::request::RequestBody;
     use fleet_protocol::response::{InterruptedOutcome, ResponseBody};
 
     let rig = rig(limits()).await;
+    let host = rig.root(FAST).await.id;
+    let (_, child) = rig.delegate_row(host, json!({"prompt": "x"})).await;
+    rig.reported(host, child.id).await;
     let root = rig.root(FAST).await;
     rig.kernel
         .deps
@@ -11755,7 +11817,31 @@ async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
             .unwrap()
             .is_some()
     );
-    assert!(kernel.worktrees.lease(worktree).is_err());
+    let ctx = RequestCtx::internal();
+    let send = |id| kernel.sessions.send_turn(&ctx, id, TurnInput::text("hi"));
+    let refused = send(root.id).await.unwrap_err();
+    assert_eq!(refused.code, Unavailable, "{refused}");
+    assert!(refused.not_sent && refused.retry_after_ms.is_some());
+    // The refused send keeps the mark: the recovery below continues the turn.
+    let kept = kernel.sessions.get(root.id).await.unwrap();
+    assert_eq!(kept.interrupted, parked.interrupted);
+    let (id, force) = (worktree, true);
+    let removal = kernel.handle(&ctx, RequestBody::RemoveWorktree { id, force });
+    assert_eq!(removal.await.unwrap_err().code, Unavailable);
+    // A parent outside the worktrees opens; its follow-up waits for the load.
+    let mut row = kernel.sessions.get(host).await.unwrap();
+    row.worktree_id = None;
+    row.cwd.clone_from(&rig.home);
+    let write = fleet_store::WriteCmd::UpsertSession(row);
+    kernel.deps.store.write(write).await.unwrap();
+    send(host).await.unwrap();
+    let args = json!({"delegate": child.id, "message": "again"});
+    let tools = kernel.broker.tool_host(host);
+    let from = fleet_harness::ToolCallCtx::default();
+    let out = tools.call(from, "fleet_delegate_message", args).await;
+    assert!(!out.is_error, "{}", out.text);
+    let waits = tokio::time::timeout(WAIT, wait_entered.notified()).await;
+    waits.expect("the follow-up waits for the worktree index");
 
     for cancel in [true, false] {
         let ctx = RequestCtx::internal();
@@ -11799,6 +11885,12 @@ async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
             assert!(outcome.failed.is_empty(), "{outcome:?}");
         }
     }
+    wait_for("the follow-up ran after the load", || async {
+        let page = kernel.broker.list(host, PageRequest::default()).await;
+        let d = page.unwrap().items.remove(0);
+        (d.generation == 2 && d.status == DelegationStatus::Completed).then_some(())
+    })
+    .await;
     kernel.shutdown().await;
 }
 

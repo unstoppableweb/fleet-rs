@@ -54,6 +54,9 @@
 
 #[cfg(any(unix, windows))]
 mod conn;
+#[cfg(all(unix, feature = "test-support"))]
+#[doc(hidden)]
+pub use conn::github_session_read_fixture;
 #[cfg(all(test, unix))]
 pub(crate) use conn::queued_run_tool_response_for_test;
 #[cfg(any(unix, windows))]
@@ -66,6 +69,14 @@ mod idle;
 mod peer;
 #[cfg(unix)]
 pub(crate) use peer::ListPeer;
+#[cfg(all(
+    test,
+    feature = "ext-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) fn test_peer(root: crate::ctx::ProcessIdentity) -> ListPeer {
+    ListPeer(root, u32::MAX - 1)
+}
 #[cfg(any(unix, windows))]
 mod sub;
 #[cfg(windows)]
@@ -385,6 +396,8 @@ impl Drop for ConnGuard {
 /// a running daemon's children, then hands it to [`Server::bind_locked`].
 #[derive(Debug)]
 pub struct InstanceLock {
+    /// The child list of this daemon: closed before the lock is given up.
+    pub children: Option<fleet_proc::OrphanRegistry>,
     #[cfg(unix)]
     _file: FileLock,
     #[cfg(windows)]
@@ -410,7 +423,16 @@ pub struct InstanceLock {
     #[cfg(windows)]
     swept_shared_session: bool,
     #[cfg(windows)]
-    pending_pipe_rollback: Option<fleet_core::win_fs::StableFileId>,
+    pending_startup: Option<Box<PendingStartup>>,
+}
+
+#[cfg(windows)]
+type WinId = fleet_core::win_fs::StableFileId;
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+enum PendingStartup {
+    Unrotated(Option<WinId>),
+    Rotated(Option<WinId>, WinId),
 }
 
 /// Owned handle keeping the Windows instance lock alive across blocking startup sweeps.
@@ -709,20 +731,21 @@ impl InstanceLock {
                 }
             };
             Ok(Self {
+                children: None,
                 _file: file,
                 starting,
             })
         }
         #[cfg(windows)]
         {
-            let (run_dir, p) = (paths.run_dir.clone(), abs_run.join("starting.json"));
+            let (run_dir, p) = (PathBuf::from("run"), abs_run.join("starting.json"));
             let status = format!("{{\"pid\":{},\"state\":\"starting\"}}", std::process::id());
             // Build `InstanceLock` inside the blocking task while holding `file`.
             // Dropping `InstanceLock` on cancellation removes `starting.json` before releasing `fleetd.lock`.
             tokio::task::spawn_blocking(move || {
                 use fleet_core::win_ipc_acl as acl;
                 before_sweep();
-                let pipe_file = abs_run.join(win_pipe::PIPE_NAME_FILE);
+                let pipe_file = PathBuf::from("run/pipe-name");
                 let stored = win_pipe::read_pipe_name_in_dir(&run_dir_h)
                     .map_err(|e| ServerError::io("read named pipe name", &pipe_file, e))?;
                 let (pipe, need_write) = match stored {
@@ -793,9 +816,9 @@ impl InstanceLock {
                         instance_id.as_bytes(),
                     );
                     files::lock_and_publish_holder(&run_dir, &file, files::LOCK_RETRY_BUDGET, || {
-                        holder
-                            .write_to_file(&file)
-                            .map_err(|e| ServerError::io("write lock holder", &run_dir, e))
+                        holder.write_to_file(&file).map_err(|e| {
+                            ServerError::io("write lock holder", Path::new("run/fleetd.lock"), e)
+                        })
                     })?;
                     Ok((pipe_name_file, pinned_pipe, instance_id, creation_time))
                 })();
@@ -822,6 +845,7 @@ impl InstanceLock {
                     }
                 };
                 Ok::<_, ServerError>(Self {
+                    children: None,
                     pipe_name_file: Some(pipe_name_file),
                     file: Arc::new(file),
                     run_dir: run_dir_h,
@@ -832,7 +856,7 @@ impl InstanceLock {
                     starting,
                     mcp_token_id: std::sync::OnceLock::new(),
                     swept_shared_session,
-                    pending_pipe_rollback: None,
+                    pending_startup: Some(Box::new(PendingStartup::Unrotated(None))),
                 })
             })
             .await
@@ -861,9 +885,15 @@ impl InstanceLock {
         }
     }
     #[cfg(windows)]
-    fn commit_pipe_rotation(&mut self) {
+    fn pending_token_mut(&mut self) -> Option<&mut Option<WinId>> {
+        match self.pending_startup.as_deref_mut()? {
+            PendingStartup::Unrotated(t) | PendingStartup::Rotated(t, _) => Some(t),
+        }
+    }
+    #[cfg(windows)]
+    fn commit_startup(&mut self) {
         use fleet_core::win_ipc_acl as acl;
-        if self.pending_pipe_rollback.take().is_some() {
+        if let Some(PendingStartup::Rotated(..)) = self.pending_startup.take().as_deref() {
             warn_rollback(
                 "unlock lock holder",
                 acl::unlock_range(&self.file, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN),
@@ -873,23 +903,70 @@ impl InstanceLock {
     #[cfg(windows)]
     fn teardown_windows(&mut self, before_unpin: impl FnOnce()) {
         use fleet_core::win_ipc_acl as acl;
-        if let Some(id) = self.pending_pipe_rollback.take() {
-            rollback_rotated_pipe_blocking(self, id);
+        match self.pending_startup.take().map(|b| *b) {
+            Some(PendingStartup::Rotated(tok, id)) => {
+                rollback_rotated_pipe_blocking(self, id);
+                delete_pending_token(&self.run_dir, tok);
+            }
+            other => {
+                let _ =
+                    acl::unlock_range(&self.file, acl::LOCK_MARKER_OFFSET, acl::LOCK_MARKER_LEN);
+                if let Some(PendingStartup::Unrotated(tok)) = other {
+                    let (f, b) = (&*self.file, files::LOCK_RETRY_BUDGET);
+                    match files::lock_holder_write_guard(Path::new("run"), f, b) {
+                        Ok(_g) => {
+                            warn_rollback("truncate lock holder", f.set_len(0));
+                            warn_rollback("flush lock holder", std::io::Write::flush(&mut &*f));
+                            warn_rollback("sync lock holder", f.sync_data());
+                        }
+                        Err(e) => warn_rollback("lock holder", Err(std::io::Error::other(e))),
+                    }
+                    delete_pending_token(&self.run_dir, tok);
+                }
+            }
         }
-        let _ = acl::unlock_range(&self.file, acl::LOCK_MARKER_OFFSET, acl::LOCK_MARKER_LEN);
         before_unpin();
         self.pipe_name_file = None;
+        #[cfg(test)]
+        let pipe_closed = probe_pipe_if_hooked(self.instance_id.as_bytes(), &self.pipe);
         let _ = acl::unlock_range(
             &self.file,
             acl::INSTANCE_MARKER_OFFSET,
             acl::INSTANCE_MARKER_LEN,
         );
+        #[cfg(test)]
+        fire_rollback_hook(self.instance_id.as_bytes(), pipe_closed);
+    }
+}
+
+#[cfg(all(test, windows))]
+type RollbackHook = (
+    [u8; 32],
+    tokio::sync::oneshot::Sender<(std::thread::ThreadId, bool)>,
+);
+#[cfg(all(test, windows))]
+static ROLLBACK_HOOKS: parking_lot::Mutex<Vec<RollbackHook>> = parking_lot::Mutex::new(Vec::new());
+#[cfg(all(test, windows))]
+fn probe_pipe_if_hooked(id: &[u8; 32], pipe: &Path) -> bool {
+    let hooked = ROLLBACK_HOOKS.lock().iter().any(|(k, _)| k == id);
+    hooked
+        && matches!(std::fs::File::open(pipe), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+#[cfg(all(test, windows))]
+fn fire_rollback_hook(id: &[u8; 32], closed: bool) {
+    let mut h = ROLLBACK_HOOKS.lock();
+    if let Some(i) = h.iter().position(|(k, _)| k == id) {
+        let tx = h.swap_remove(i).1;
+        let _ = tx.send((std::thread::current().id(), closed));
     }
 }
 
 #[cfg(any(unix, windows))]
 impl Drop for InstanceLock {
     fn drop(&mut self) {
+        if let Some(children) = &self.children {
+            children.close();
+        }
         // Still holding the instance lock: a successor cannot publish its
         // marker until this one has been removed.
         self.startup_complete();
@@ -975,7 +1052,6 @@ impl Server {
 #[cfg(windows)]
 struct RollbackOnDrop {
     lock: Option<InstanceLock>,
-    new_pipe_id: fleet_core::win_fs::StableFileId,
     #[cfg(test)]
     on_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
 }
@@ -983,8 +1059,7 @@ struct RollbackOnDrop {
 #[cfg(windows)]
 impl RollbackOnDrop {
     fn run(&mut self) {
-        if let Some(mut lock) = self.lock.take() {
-            rollback_rotated_pipe_blocking(&mut lock, self.new_pipe_id);
+        if let Some(lock) = self.lock.take() {
             drop(lock);
             #[cfg(test)]
             if let Some(tx) = self.on_drop.take() {
@@ -1005,21 +1080,19 @@ impl Drop for RollbackOnDrop {
 struct PendingPipeRotation {
     rollback: Option<RollbackOnDrop>,
     new_pipe: PathBuf,
+    rt: Option<tokio::runtime::Handle>,
 }
 
 #[cfg(windows)]
 impl PendingPipeRotation {
     fn into_uncommitted_lock(mut self) -> Option<InstanceLock> {
-        let mut guard = self.rollback.take()?;
-        let mut lock = guard.lock.take()?;
-        lock.pending_pipe_rollback = Some(guard.new_pipe_id);
-        Some(lock)
+        self.rollback.take()?.lock.take()
     }
 
     #[cfg(test)]
     fn commit(self) -> Option<InstanceLock> {
         let mut lock = self.into_uncommitted_lock()?;
-        lock.commit_pipe_rotation();
+        lock.commit_startup();
         Some(lock)
     }
 
@@ -1041,8 +1114,9 @@ impl Drop for PendingPipeRotation {
         let Some(mut guard) = self.rollback.take() else {
             return;
         };
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn_blocking(move || guard.run());
+        let rt = self.rt.take();
+        if let Some(rt) = rt.or_else(|| tokio::runtime::Handle::try_current().ok()) {
+            drop(rt.spawn_blocking(move || guard.run()));
         } else {
             guard.run();
         }
@@ -1109,17 +1183,19 @@ fn rotate_pipe_name_blocking(
     })();
     match publish {
         Ok((pin, pinned_pipe)) => {
+            write_guard.disarm();
             lock.pipe_name_file = Some(pin);
             lock.pipe.clone_from(&pinned_pipe);
-            write_guard.disarm();
+            let tok = lock.pending_token_mut().and_then(Option::take);
+            lock.pending_startup = Some(Box::new(PendingStartup::Rotated(tok, new_pipe_id)));
             let pending = PendingPipeRotation {
                 rollback: Some(RollbackOnDrop {
                     lock: Some(lock),
-                    new_pipe_id,
                     #[cfg(test)]
                     on_drop,
                 }),
                 new_pipe: pinned_pipe,
+                rt: tokio::runtime::Handle::try_current().ok(),
             };
             #[cfg(test)]
             if let Some(hook) = before_return {
@@ -1130,8 +1206,21 @@ fn rotate_pipe_name_blocking(
         Err(err) => {
             rollback_lock_and_pipe(&lock.file, lock.run_dir(), new_pipe_id);
             drop(write_guard);
+            let tok = lock.pending_token_mut().and_then(Option::take);
+            lock.pending_startup = None;
+            delete_pending_token(lock.run_dir(), tok);
             Err(err)
         }
+    }
+}
+
+#[cfg(windows)]
+fn delete_pending_token(run_dir: &std::fs::File, token_id: Option<WinId>) {
+    if let Some(id) = token_id
+        && let Err(e) = crate::win_fs::delete_private_child_in_dir(run_dir, "token", id)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        warn_rollback("delete token", Err(e));
     }
 }
 
@@ -1166,6 +1255,60 @@ fn rollback_rotated_pipe_blocking(
         acl::unlock_range(&lock.file, acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN),
     );
 }
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WinStartResources {
+    listener: Option<Listener>,
+    files: Option<FilesGuard>,
+    lock: Option<InstanceLock>,
+}
+#[cfg(windows)]
+struct WinStartOwner {
+    res: Option<Box<WinStartResources>>,
+    rt: tokio::runtime::Handle,
+    blocking: Option<std::thread::ThreadId>,
+}
+#[cfg(windows)]
+impl WinStartOwner {
+    fn new(lock: InstanceLock, rt: tokio::runtime::Handle) -> Self {
+        let mut inner = Box::<WinStartResources>::default();
+        inner.lock = Some(lock);
+        let (res, blocking) = (Some(inner), None);
+        Self { res, rt, blocking }
+    }
+    fn missing() -> ServerError {
+        let e = std::io::Error::other("missing");
+        ServerError::io("win start", Path::new("run"), e)
+    }
+    fn res_mut(&mut self) -> Result<&mut WinStartResources> {
+        self.res.as_deref_mut().ok_or_else(Self::missing)
+    }
+    fn take_lock(&mut self) -> Result<InstanceLock> {
+        self.res_mut()?.lock.take().ok_or_else(Self::missing)
+    }
+    fn commit(mut self) -> Option<(Listener, FilesGuard)> {
+        let mut res = self.res.take()?;
+        let (listener, mut files) = (res.listener.take()?, res.files.take()?);
+        files.lock.commit_startup();
+        Some((listener, files))
+    }
+}
+#[cfg(windows)]
+impl Drop for WinStartOwner {
+    fn drop(&mut self) {
+        let Some(res) = self.res.take() else { return };
+        if self.blocking == Some(std::thread::current().id()) {
+            drop(res);
+        } else {
+            drop(self.rt.spawn_blocking(move || drop(res)));
+        }
+    }
+}
+#[cfg(unix)]
+type FinalizedIpc = (Listener, FilesGuard, String, peer::Sessions);
+#[cfg(windows)]
+type FinalizedIpc = (WinStartOwner, String, peer::Sessions);
 
 #[cfg(any(unix, windows))]
 impl Server {
@@ -1230,11 +1373,17 @@ impl Server {
             None,
             #[cfg(test)]
             None,
+            #[cfg(test)]
+            None,
         )
         .await
     }
 
     #[cfg(windows)]
+    #[cfg_attr(
+        test,
+        expect(clippy::too_many_arguments, reason = "Windows test hooks")
+    )]
     async fn publish_ipc_with_hooks(
         paths: &crate::config::Paths,
         info: &fleet_protocol::DaemonInfo,
@@ -1243,22 +1392,44 @@ impl Server {
         mut bind_pipe: impl FnMut(PathBuf) -> win_pipe::BindResult,
         #[cfg(test)] before_rotate_return: Option<Box<dyn FnOnce() + Send>>,
         #[cfg(test)] on_rotate_drop: Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>,
+        #[cfg(test)] on_sessions: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send>>,
     ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
         let token = files::new_token();
-        files::write_atomic_in_dir(
+        let rt = tokio::runtime::Handle::current();
+        let mut socket_buf = lock.pipe_path().to_path_buf();
+        let mut owner = WinStartOwner::new(lock, rt.clone());
+        let lock = owner
+            .res_mut()?
+            .lock
+            .as_mut()
+            .ok_or_else(WinStartOwner::missing)?;
+        let tok_res = files::write_atomic_in_dir(
             lock.run_dir(),
             &paths.token,
             "token".as_ref(),
             token.as_bytes(),
-        )?;
+        );
+        match tok_res {
+            Ok(token_id) => {
+                if let Some(slot) = lock.pending_token_mut() {
+                    *slot = Some(token_id);
+                }
+            }
+            Err(err) => {
+                if let Some(res) = owner.res.take() {
+                    let _ = rt.spawn_blocking(move || drop(res)).await;
+                }
+                return Err(err);
+            }
+        }
 
-        let mut socket_buf = lock.pipe_path().to_path_buf();
-        let (listener, lock) = match bind_pipe(socket_buf.clone()) {
-            Ok(l) => (l, lock),
+        match bind_pipe(socket_buf.clone()) {
+            Ok(l) => owner.res_mut()?.listener = Some(l),
             Err(e) if e.is_first_instance_denied() => {
                 tracing::warn!(
                     "first-instance named pipe creation from run/pipe-name was denied; rotating pipe name"
                 );
+                let lock = owner.take_lock()?;
                 let fresh = win_pipe::generate_pipe_path();
                 let (run_dir, pipe_name) = (paths.run_dir.clone(), paths.pipe_name.clone());
                 let pending = tokio::task::spawn_blocking(move || {
@@ -1291,7 +1462,8 @@ impl Server {
                                 std::io::Error::other("missing rotated instance lock"),
                             ));
                         };
-                        (l, rotated_lock)
+                        owner = WinStartOwner::new(rotated_lock, rt);
+                        owner.res_mut()?.listener = Some(l);
                     }
                     Err(e2) => {
                         if let Some(mut guard) = pending.take_rollback() {
@@ -1306,14 +1478,38 @@ impl Server {
                 }
             }
             Err(e) => {
+                if let Some(res) = owner.res.take() {
+                    let _ = tokio::task::spawn_blocking(move || drop(res)).await;
+                }
                 return Err(ServerError::io(
                     "bind named pipe from run/pipe-name",
                     Path::new("run/pipe-name"),
                     e.1,
                 ));
             }
-        };
-        Self::finalize_ipc(paths, &socket_buf, info, mcp_http, lock, listener, token)
+        }
+        let (paths, info, mcp_http) = (paths.clone(), info.clone(), mcp_http.cloned());
+        let fin_err =
+            |e: std::io::Error| ServerError::io("finalize ipc", Path::new("run/daemon.json"), e);
+        let (pending, token, sessions) = tokio::task::spawn_blocking(move || {
+            owner.blocking = Some(std::thread::current().id());
+            Self::finalize_ipc(
+                &paths,
+                &socket_buf,
+                &info,
+                mcp_http.as_ref(),
+                owner,
+                token,
+                #[cfg(test)]
+                on_sessions,
+            )
+        })
+        .await
+        .map_err(|e| fin_err(std::io::Error::other(e)))??;
+        let (listener, files) = pending
+            .commit()
+            .ok_or_else(|| fin_err(std::io::Error::other("missing finalized ipc")))?;
+        Ok((listener, files, token, sessions))
     }
 
     fn finalize_ipc(
@@ -1321,19 +1517,25 @@ impl Server {
         socket: &Path,
         info: &fleet_protocol::DaemonInfo,
         mcp_http: Option<&fleet_protocol::McpHttpInfo>,
-        lock: InstanceLock,
-        listener: Listener,
+        #[cfg(unix)] lock: InstanceLock,
+        #[cfg(unix)] listener: Listener,
+        #[cfg(windows)] mut owner: WinStartOwner,
         token: String,
-    ) -> Result<(Listener, FilesGuard, String, peer::Sessions)> {
+        #[cfg(all(test, windows))] on_sessions: Option<
+            Box<dyn FnOnce() -> std::io::Result<()> + Send>,
+        >,
+    ) -> Result<FinalizedIpc> {
         // From here on the guard removes the socket if anything below fails.
         #[cfg(windows)]
-        let mut files = FilesGuard {
+        let lock = owner.take_lock()?;
+        #[cfg(windows)]
+        let files = owner.res_mut()?.files.insert(FilesGuard {
             socket: socket.to_path_buf(),
             discovery: paths.discovery.clone(),
             mcp_token: paths.mcp_token.clone(),
             discovery_id: None,
             lock,
-        };
+        });
         #[cfg(unix)]
         let files = FilesGuard {
             socket: socket.to_path_buf(),
@@ -1382,6 +1584,14 @@ impl Server {
             pid = info.pid,
             "fleetd listening"
         );
+        #[cfg(all(test, windows))]
+        if let Some(hook) = on_sessions {
+            hook().map_err(|source| ServerError::Io {
+                context: "record the shared terminal session in",
+                path: paths.run_dir.clone(),
+                source,
+            })?;
+        }
         let sessions = peer::sessions_at_start(
             &paths.run_dir,
             #[cfg(windows)]
@@ -1397,9 +1607,10 @@ impl Server {
         })?;
         #[cfg(windows)]
         {
-            files.lock.commit_pipe_rotation();
             files.lock.startup_complete();
+            Ok((owner, token, sessions))
         }
+        #[cfg(unix)]
         Ok((listener, files, token, sessions))
     }
 
@@ -1610,6 +1821,9 @@ impl Server {
             requests = shared.metrics.requests.load(Ordering::Relaxed),
             "server stopped"
         );
+        if let Some(children) = &files.lock.children {
+            let _ = tokio::time::timeout(Duration::from_millis(500), children.flush()).await;
+        }
         drop(files); // removes the socket and discovery file, releases the lock
         Ok(())
     }
@@ -2050,6 +2264,7 @@ mod win_tests {
                     release_rx.recv().unwrap();
                 })),
                 Some(dropped_tx),
+                None,
             )
             .await
         });
@@ -2121,6 +2336,7 @@ mod win_tests {
                 release_rx.recv().unwrap();
             })),
             Some(dropped_tx),
+            None,
         ));
 
         let wake = Arc::new(NotifyWaker(tokio::sync::Notify::new()));
@@ -2405,6 +2621,10 @@ mod win_tests {
         assert!(matches!(err, Err(ServerError::Io { .. })) && calls == 2 && !p.pipe_name.exists());
         assert_eq!(std::fs::read(&lp).unwrap(), b"");
         std::fs::remove_dir(&p.discovery).unwrap();
+        std::fs::create_dir(&p.pipe_name).unwrap();
+        let pe = InstanceLock::acquire(&p).await.unwrap_err();
+        assert!(!pe.to_string().contains(&*h) && !format!("{pe:?}").contains(&*h));
+        std::fs::remove_dir(&p.pipe_name).unwrap();
         let hh = open_dir(&p.home).unwrap();
         let rh = open_dir(&p.run_dir).unwrap();
         let lf = std::ffi::OsStr::new("run");
@@ -2413,5 +2633,164 @@ mod win_tests {
         let perm_err = pin_run_dir_under(&hh, lf, &rh, &p.run_dir).unwrap_err();
         let pd = ErrorKind::PermissionDenied;
         assert!(matches!(perm_err, ServerError::Io { ref source, .. } if source.kind() == pd));
+    }
+
+    #[tokio::test]
+    async fn sessions_at_start_failure_rolls_back_rotated_startup_and_restarts() {
+        use fleet_core::win_ipc_acl as acl;
+        use std::io::Error;
+        use tokio::{sync::oneshot, time::timeout};
+        use win_pipe::{BindError, BindStage, WinPipeListener};
+        type Hook = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+        let d = crate::test_tempdir::tempdir().unwrap();
+        let (p, wait) = (crate::config::Paths::new(d.path()), Duration::from_secs(5));
+        let async_tid = std::thread::current().id();
+        let info = fleet_protocol::DaemonInfo {
+            pid: 1,
+            version: "t".into(),
+            started_at: fleet_core::Timestamp::now(),
+            build: None,
+        };
+        let deny = || BindError(BindStage::AnchorCreate, Error::from_raw_os_error(5));
+        let clean = || {
+            let no_start = !p.run_dir.join("starting.json").exists();
+            assert!(
+                !p.discovery.exists() && !p.pipe_name.exists() && !p.token.exists() && no_start
+            );
+            assert_eq!(std::fs::read(p.run_dir.join("fleetd.lock")).unwrap(), b"");
+        };
+        let rot = || {
+            let mut c = 0usize;
+            move |pipe| {
+                c += 1;
+                if c == 1 {
+                    return Err(deny());
+                }
+                WinPipeListener::bind(pipe)
+            }
+        };
+        let watch = |l: &InstanceLock| {
+            let (tx, rx) = oneshot::channel();
+            ROLLBACK_HOOKS.lock().push((*l.instance_id.as_bytes(), tx));
+            rx
+        };
+        let lock = InstanceLock::acquire(&p).await.unwrap();
+        let (disc, rb_rx) = (p.discovery.clone(), watch(&lock));
+        let h: Hook = Box::new(move || {
+            assert!(disc.exists());
+            Err(Error::other("sessions failure"))
+        });
+        let err =
+            Server::publish_ipc_with_hooks(&p, &info, None, lock, rot(), None, None, Some(h)).await;
+        assert!(matches!(err, Err(ServerError::Io { .. })));
+        let rb = rb_rx.await.unwrap();
+        assert!(rb.0 != async_tid && rb.1);
+        clean();
+        let l2 = InstanceLock::acquire(&p).await.unwrap();
+        let s2 = Server::publish_ipc(&p, &info, None, l2).await.unwrap();
+        assert!(p.discovery.exists() && p.pipe_name.exists());
+        drop(s2);
+        // Cancel after finalize_ipc succeeds on the blocking worker still rolls back and restarts.
+        let (ent_tx, ent_rx) = oneshot::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::sync_channel(1);
+        let (p_t, info_t, disc2, bind2) = (p.clone(), info.clone(), p.discovery.clone(), rot());
+        let lock3 = InstanceLock::acquire(&p).await.unwrap();
+        let rb2_rx = watch(&lock3);
+        let task = tokio::spawn(async move {
+            let h: Hook = Box::new(move || {
+                assert!(disc2.exists());
+                ent_tx.send(()).unwrap();
+                rel_rx.recv().unwrap();
+                Ok(())
+            });
+            Server::publish_ipc_with_hooks(&p_t, &info_t, None, lock3, bind2, None, None, Some(h))
+                .await
+        });
+        timeout(wait, ent_rx).await.unwrap().unwrap();
+        task.abort();
+        let _ = task.await;
+        rel_tx.send(()).unwrap();
+        assert_ne!(timeout(wait, rb2_rx).await.unwrap().unwrap().0, async_tid);
+        clean();
+        // Non-rotated bind failure offloads drop, removes token, truncates lock, keeps pipe-name.
+        let rd_b = |f: &Path| std::fs::read(f).unwrap();
+        let lp = p.run_dir.join("fleetd.lock");
+        let lock4 = InstanceLock::acquire(&p).await.unwrap();
+        let (kept, rb3_rx) = (rd_b(&p.pipe_name), watch(&lock4));
+        let bad = |_| Err(BindError(BindStage::AnchorCreate, Error::other("bind")));
+        let err = Server::publish_ipc_with(&p, &info, None, lock4, bad).await;
+        assert!(matches!(err, Err(ServerError::Io { .. })) && rb3_rx.await.unwrap().0 != async_tid);
+        assert!(!p.token.exists() && rd_b(&p.pipe_name) == kept && rd_b(&lp).is_empty());
+        // Replaced token stays intact; holder lock timeout skips truncate and still cleans up.
+        let (lock5, tok) = (InstanceLock::acquire(&p).await.unwrap(), p.token.clone());
+        let rb4 = watch(&lock5);
+        let h5: Hook = Box::new(move || {
+            files::write_atomic(&tok, b"other", 0o600).unwrap();
+            Err(Error::other("sessions"))
+        });
+        let (ho, hl) = (acl::LOCK_HOLDER_OFFSET, acl::LOCK_HOLDER_LEN);
+        let b = WinPipeListener::bind;
+        let e5 =
+            Server::publish_ipc_with_hooks(&p, &info, None, lock5, b, None, None, Some(h5)).await;
+        assert!(e5.is_err() && rb4.await.unwrap().1 && !p.discovery.exists());
+        assert!(rd_b(&p.token) == b"other" && rd_b(&lp).is_empty());
+        let lock6 = InstanceLock::acquire(&p).await.unwrap();
+        let rd = acl::open_private_read(&lp).unwrap();
+        assert!(acl::try_lock_range(&rd, ho, hl, false).unwrap());
+        let e6 = Server::publish_ipc_with(&p, &info, None, lock6, bad).await;
+        assert!(e6.is_err() && !p.token.exists() && !rd_b(&lp).is_empty());
+        acl::unlock_range(&rd, ho, hl).unwrap();
+        drop(rd);
+        let l7 = InstanceLock::acquire(&p).await.unwrap();
+        let rb5 = watch(&l7);
+        std::fs::create_dir(&p.token).unwrap();
+        let e7 = Server::publish_ipc(&p, &info, None, l7).await;
+        assert!(e7.is_err() && rb5.await.unwrap().0 != async_tid);
+        std::fs::remove_dir(&p.token).unwrap();
+        let l5 = InstanceLock::acquire(&p).await.unwrap();
+        let s5 = Server::publish_ipc(&p, &info, None, l5).await.unwrap();
+        assert!(p.discovery.exists() && p.pipe_name.exists() && p.token.exists());
+        drop(s5);
+    }
+
+    #[test]
+    fn windows_start_shutdown_closes_pipe_before_lock() {
+        use std::sync::mpsc::sync_channel;
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let pa = crate::config::Paths::new(tmp.path());
+        let wait = Duration::from_secs(5);
+        let ts = fleet_core::Timestamp::now();
+        let inf =
+            serde_json::from_value(serde_json::json!({"pid":1,"version":"t","started_at":ts}))
+                .unwrap();
+        let mut bld = tokio::runtime::Builder::new_multi_thread();
+        bld.worker_threads(1).max_blocking_threads(1).enable_all();
+        let rt = bld.build().unwrap();
+        let lock = rt.block_on(InstanceLock::acquire(&pa)).unwrap();
+        let (tx, rb_rx) = tokio::sync::oneshot::channel();
+        ROLLBACK_HOOKS
+            .lock()
+            .push((*lock.instance_id.as_bytes(), tx));
+        let ((otx, orx), (rtx, rrx)) = (sync_channel(1), sync_channel(1));
+        let ((btx, brx), mut rrx) = (sync_channel(1), Some(rrx));
+        let (p1, h_rt) = (pa.clone(), rt.handle().clone());
+        rt.spawn(async move {
+            let _ = Server::publish_ipc_with(&p1, &inf, None, lock, move |pipe| {
+                let listener = win_pipe::WinPipeListener::bind(pipe)?;
+                if let Some(rx) = rrx.take() {
+                    let tx = otx.clone();
+                    drop(h_rt.spawn_blocking(move || (tx.send(()), rx.recv())));
+                    let _ = orx.recv_timeout(wait);
+                }
+                let _ = btx.send(());
+                Ok(listener)
+            })
+            .await;
+        });
+        brx.recv_timeout(wait).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        rt.shutdown_timeout(Duration::from_millis(50));
+        let _ = rtx.send(());
+        assert!(rb_rx.blocking_recv().unwrap().1 && !pa.discovery.exists());
     }
 }

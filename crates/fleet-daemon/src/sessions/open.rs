@@ -7,7 +7,7 @@
 //! *waiting* happens before this, in the caller, where cancellation is free.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fleet_core::capabilities::HarnessSelection;
@@ -17,11 +17,12 @@ use fleet_core::model::{
     HarnessKind, HarnessRef, ModelChoiceAttempt, ModelChoicePhase, NativeRef, Session, SessionState,
 };
 use fleet_core::{Capabilities, OperationId, Timestamp};
+use fleet_harness::acp::is_fleet_reason;
 use fleet_harness::agent_build::reserved_var;
 use fleet_harness::sink::{DEFAULT_SINK_CAPACITY, EventStream, channel};
 use fleet_harness::{
-    AuthorityEpoch, CloseMode, HarnessDriver, HarnessError, NativeSubagents, ProcessHook,
-    ResumeMode, SessionSpec, StartupEffortCheck,
+    CloseMode, HarnessDriver, HarnessError, NativeSubagents, ProcessHook, ResumeMode, SessionSpec,
+    StartupEffortCheck,
 };
 use fleet_protocol::event::EventBody;
 use fleet_store::broker_delivery::{
@@ -33,8 +34,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::actor::{
-    Actor, ActorParts, COMMAND_CAPACITY, CallError, ClosePolicy, Command, Emitter, FirstTurn,
-    FirstTurnFailed, Startup, initial_prompt_failed,
+    Actor, ActorParts, COMMAND_CAPACITY, CallError, CloseCmd, ClosePolicy, Command, Emitter,
+    FirstTurn, FirstTurnFailed, Startup, initial_prompt_failed,
 };
 use super::admission::Wait;
 use super::endpoint;
@@ -122,7 +123,6 @@ pub(super) struct OpenParams {
     /// source's).
     pub(super) resume_mode: ResumeMode,
     pub(super) fork_history: Option<ForkHistory>,
-    pub(super) fork_authority: Option<AuthorityEpoch>,
     /// The endpoint profile to route through (activated here, once the
     /// session is admitted); `None` = the harness's own authentication.
     pub(super) endpoint: Option<crate::endpoints::Prepared>,
@@ -278,7 +278,6 @@ async fn open_session_inner(
         resume,
         resume_mode,
         mut fork_history,
-        fork_authority,
         mut endpoint,
         route_choice,
         explicit,
@@ -346,12 +345,6 @@ async fn open_session_inner(
     let reopen_guard = launch_guard.as_ref().filter(|_| !is_new);
     let writer_reopen = if !is_new && let Some(hooks) = env.hooks() {
         env.check_reopen_guard(reopen_guard).await?;
-        if matches!(
-            &previous,
-            Some(SessionState::Stopped | SessionState::Failed { .. })
-        ) {
-            env.settle_stopped_reopen(session.id).await?;
-        }
         hooks.begin_writer_reopen(session.id).await?
     } else {
         None
@@ -685,12 +678,7 @@ async fn open_session_inner(
     let fork_attempt = fork_history
         .as_ref()
         .map(|fork| Arc::downgrade(&fork.attempt));
-    let fork_epoch = fork_authority.map(|epoch| (epoch, Arc::<AtomicBool>::default()));
-    let launch = fork_epoch.clone();
     let on_process: ProcessHook = Arc::new(move |pid| {
-        if let Some((_, started)) = &launch {
-            started.store(true, Ordering::Relaxed);
-        }
         if let Some(attempt) = fork_attempt.as_ref().and_then(std::sync::Weak::upgrade) {
             attempt.process_started();
         }
@@ -738,7 +726,7 @@ async fn open_session_inner(
         credential: Some(credential),
         on_process: Some(on_process),
         check_open,
-        open_authority: fork_epoch.clone(),
+        open_authority: None,
         resume_mode: resume_mode.clone(),
         reasoning_effort: session.reasoning_effort.clone().or(explicit.effort),
         select,
@@ -776,9 +764,7 @@ async fn open_session_inner(
     let credentials = Arc::clone(&env.deps.credentials);
     let mut rechecks = 0;
     let authorized = async {
-        if fork_history.is_none()
-            && let Some(guard) = launch_guard.as_ref()
-        {
+        if let Some(guard) = launch_guard.as_ref() {
             let generation = credentials
                 .settled_check_within(|| guard(), &mut rechecks)
                 .await?;
@@ -963,13 +949,17 @@ async fn open_session_inner(
     } else {
         false
     };
-    let can_retry = spawning && !starts_managed_stdio;
+    let can_retry = !starts_managed_stdio;
     let retry = launch_guard.clone().filter(|_| can_retry);
     let open_cancel = caller.clone();
+    // A repeated check's own refusal, which replaces the harness error.
+    let refusal = Arc::new(parking_lot::Mutex::new(None));
+    let refused = Arc::clone(&refusal);
+    let bindings = Arc::clone(&process_bindings);
     let open_driver = async move {
         managed_open_check?;
         let attempt = async |candidate: SessionSpec, events| {
-            if retry.is_some() && open_cancel.is_cancelled() {
+            if spawning && retry.is_some() && open_cancel.is_cancelled() {
                 return Err(HarnessError::LaunchCancelled);
             }
             candidate.ensure_can_open()?;
@@ -983,14 +973,21 @@ async fn open_session_inner(
                     return result;
                 }
                 rechecks += 1;
+                bindings.revoke(true);
                 let check = credentials.settled_check_within(|| guard(), &mut rechecks);
                 let seen = tokio::select! {
                     biased;
                     () = open_cancel.cancelled() => return Err(HarnessError::LaunchCancelled),
-                    result = check => result.map_err(|error| HarnessError::Auth(error.message))?,
+                    result = check => result.map_err(|error| {
+                        *refused.lock() = Some(error.not_sent());
+                        HarnessError::AuthorityChanged
+                    })?,
                 };
-                spec.open_authority =
-                    Some((credentials.authority_epoch(seen), Arc::clone(&committed)));
+                // Each check of a repeat also asks if the caller is still there.
+                let gone = open_cancel.clone();
+                let here = move |go: &mut dyn FnMut()| (!gone.is_cancelled()).then(go).is_some();
+                let epoch = credentials.authority_epoch(seen).with_check(Arc::new(here));
+                spec.open_authority = Some((epoch, Arc::clone(&committed)));
             }
         }
         attempt(spec, sink).await
@@ -1030,6 +1027,7 @@ async fn open_session_inner(
                     | HarnessError::Unsupported(_)
                     | HarnessError::Auth(_)
                     | HarnessError::HistoryUnavailable(_)
+                    | HarnessError::LaunchCancelled
             ) || refused_restore
                 || matches!(e, HarnessError::MissingStartFile(_));
             let unchanged_history = known_refusal
@@ -1045,27 +1043,55 @@ async fn open_session_inner(
                 && (matches!(e, HarnessError::Auth(_))
                     || matches!(&e, HarnessError::RestoreRefused(source)
                         if matches!(source.as_ref(), HarnessError::Auth(_))));
-            let mut error = match (e, fork_epoch) {
-                (HarnessError::AuthorityChanged, Some((_, started))) => {
-                    let unstarted =
-                        admitted.managed_stdio.is_none() && !started.load(Ordering::Relaxed);
-                    ServiceError::fork_authority_changed(unstarted)
+            let mut cause = &e;
+            while let HarnessError::RestoreRefused(inner) | HarnessError::NotDispatched(inner) =
+                cause
+            {
+                cause = inner;
+            }
+            let resume_reply = match (session.harness.kind, cause) {
+                (HarnessKind::Acp, HarnessError::Protocol(why))
+                    if why.starts_with(fleet_harness::acp::SESSION_UNLISTED) =>
+                {
+                    Some(&crate::error::SESSION_GONE)
                 }
-                (error, _) => error.into(),
+                (HarnessKind::Acp, HarnessError::Protocol(why)) if !is_fleet_reason(why) => {
+                    Some(&crate::error::OPEN_UNKNOWN)
+                }
+                (HarnessKind::Acp, HarnessError::AgentRefused(_)) => Some(
+                    &"The agent refused to open this session or sent a reply that Fleet could not read. Check the agent, then resume again.",
+                ),
+                (HarnessKind::Acp, HarnessError::Auth(_)) => Some(
+                    &"The agent needs you to sign in. Sign in with the agent's own program, then resume again.",
+                ),
+                _ if handoff.is_some() && cause.conversation_gone() => {
+                    Some(&crate::error::SESSION_GONE)
+                }
+                _ => None,
             };
+            // Fleet ended the open itself: only its own checks make these two errors.
+            let ended = matches!(
+                cause,
+                HarnessError::LaunchCancelled | HarnessError::AuthorityChanged
+            );
+            let mut error = refusal.lock().take().unwrap_or_else(|| match e {
+                _ if ended && caller.is_cancelled() => HarnessError::LaunchCancelled.into(),
+                e => e.into(),
+            });
+            error.resume_reply = resume_reply;
             if provider_refusal {
                 error = error.unsent(UnsentCause::WakeOpenRefused);
             } else if known_refusal && first_turn.is_some() {
                 error = error.not_sent();
             }
-            error.harness_open = true;
+            error.harness_open = !ended;
             record_failed_open_model_choice(
                 &env,
                 &mut session,
                 &mut emitter,
                 &stream,
                 &mut error,
-                known_refusal,
+                known_refusal || ended,
             )
             .await;
             if reopen_checkpoint
@@ -1229,6 +1255,9 @@ async fn open_session_inner(
             })??;
             let mut starting = emitter.state_item(None, &session);
             starting.order = Some(emitter.seq() + 2);
+            // The only check of a later lowering for a person's fork, which has no guard.
+            env.check_fork_mode(attempt.source, session.permission_mode)
+                .await?;
             attempt
                 .register(
                     &env,
@@ -1451,15 +1480,14 @@ async fn open_session_inner(
     let actor_env = Arc::clone(&env);
     let task = tokio::spawn(async move {
         // A selection change that landed while the harness was opening.
-        if is_fork {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                actor_env.sync_plugin_generation(live_id),
-            )
-            .await;
+        let sync = actor_env.sync_plugin_generation(live_id);
+        actor.pending_copies = if is_fork {
+            tokio::time::timeout(Duration::from_secs(5), sync)
+                .await
+                .unwrap_or(true)
         } else {
-            actor_env.sync_plugin_generation(live_id).await;
-        }
+            sync.await
+        };
         actor.run().await;
     });
     #[cfg(any(test, feature = "test-support"))]
@@ -1540,13 +1568,16 @@ async fn open_session_inner(
                 },
             )
         };
-        let close = live.call(|reply| Command::Close {
-            mode,
-            policy,
-            reply,
-            ancestor: false,
-            tree_stop: None,
-            guard: None,
+        let close = live.call(|reply| {
+            Command::Close(Box::new(CloseCmd {
+                mode,
+                policy,
+                reply,
+                ancestor: false,
+                tree_stop: None,
+                accepted: None,
+                guard: None,
+            }))
         });
         if is_fork {
             let _ = tokio::time::timeout(Duration::from_secs(30), close).await;
@@ -1935,7 +1966,6 @@ mod origin_tests {
                         resume: None,
                         resume_mode: ResumeMode::Continue,
                         fork_history: None,
-                        fork_authority: None,
                         endpoint: None,
                         route_choice: crate::sessions::DelegateRouteChoice::default(),
                         explicit: crate::sessions::settings::Explicit::default(),

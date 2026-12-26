@@ -31,6 +31,7 @@ use crate::sys::{self, ChildState, Target};
 pub(crate) struct Gate {
     /// The child's pid while it is unreaped; `None` once closed.
     leader: Mutex<Option<u32>>,
+    exited: std::sync::OnceLock<()>,
     #[cfg(all(test, unix))]
     pub(crate) kill_requested: std::sync::atomic::AtomicBool,
 }
@@ -59,6 +60,7 @@ impl Gate {
         {
             Self {
                 leader: Mutex::new(Some(pid)),
+                exited: std::sync::OnceLock::new(),
                 #[cfg(all(test, unix))]
                 kill_requested: std::sync::atomic::AtomicBool::new(false),
             }
@@ -87,12 +89,20 @@ impl Gate {
     /// closed.
     #[cfg(not(windows))]
     pub(crate) fn signal(&self, sig: Sig) -> Result<()> {
+        self.signal_observed(sig).1
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn signal_observed(&self, sig: Sig) -> (ChildState, Result<()>) {
         #[cfg(all(test, unix))]
         if matches!(sig, Sig::Kill) {
             self.kill_requested
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let mut leader = self.leader.lock();
+        if self.exited.get().is_some() {
+            return (ChildState::Exited, Ok(()));
+        }
         send(&mut leader, sig)
     }
 
@@ -122,7 +132,8 @@ impl Gate {
     #[cfg(unix)]
     pub(crate) fn sweep_and_close(&self) {
         let mut leader = self.leader.lock();
-        if let Err(error) = send(&mut leader, Sig::Kill) {
+        let _ = self.exited.set(());
+        if let Err(error) = send(&mut leader, Sig::Kill).1 {
             tracing::debug!(pid = ?*leader, %error, "group sweep at the leader's exit failed");
         }
         *leader = None;
@@ -131,15 +142,14 @@ impl Gate {
     /// The leader has exited (or the reaper is tearing down): close the gate
     /// and terminate its Job Object so no descendants survive.
     #[cfg(windows)]
-    pub(crate) fn sweep_and_close(&self) {
-        let Some(state) = self.state.lock().take() else {
-            return;
-        };
-        if let Some(job) = state.job
+    pub(crate) fn sweep_and_close(&self) -> Option<Arc<crate::win_job::JobHandle>> {
+        let state = self.state.lock().take()?;
+        if let Some(job) = &state.job
             && let Err(error) = job.terminate(1)
         {
             tracing::debug!(pid = state.pid, %error, "job sweep at the leader's exit failed");
         }
+        state.job
     }
 
     /// Run an operation under the gate lock while the leader is unreaped.
@@ -149,6 +159,37 @@ impl Gate {
         #[cfg(windows)]
         let guard = self.state.lock();
         guard.as_ref().map(|_| action())
+    }
+
+    /// Runs an operation on the pid under the gate lock, only while the child is
+    /// seen running. `None` once it exited or the gate is closed. An ending child
+    /// can give an error for a short time, until its exit is confirmed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn while_running<T>(
+        &self,
+        probe: impl Fn(u32) -> ChildState,
+        action: impl FnOnce(u32) -> std::io::Result<T>,
+    ) -> Option<std::io::Result<T>> {
+        let leader = self.leader.lock();
+        let pid = (*leader)?;
+        match probe(pid) {
+            ChildState::Running => match action(pid) {
+                Err(_) if matches!(probe(pid), ChildState::Exited | ChildState::NotOurs) => None,
+                result => Some(result),
+            },
+            ChildState::Exited | ChildState::NotOurs => None,
+            ChildState::Unknown => Some(Err(std::io::ErrorKind::Other.into())),
+        }
+    }
+
+    /// [`Self::signal`] with `Kill`, but only if no other call holds the gate.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn try_kill(&self) {
+        if let Some(mut leader) = self.leader.try_lock()
+            && self.exited.get().is_none()
+        {
+            let _ = send(&mut leader, Sig::Kill);
+        }
     }
 
     /// Whether signals may still pass (the leader is unreaped).
@@ -218,22 +259,30 @@ impl Gate {
 /// child right before the signal. The caller holds the gate lock. An exit
 /// seen by another path (`ECHILD`) closes the gate here, with no signal.
 #[cfg(not(windows))]
-fn send(leader: &mut Option<u32>, sig: Sig) -> Result<()> {
+fn send(leader: &mut Option<u32>, sig: Sig) -> (ChildState, Result<()>) {
     let Some(pid) = *leader else {
-        return Ok(());
+        return (ChildState::Unknown, Ok(()));
     };
     let state = sys::child_state(pid);
+    #[cfg(all(test, unix))]
+    let state = if crate::tests::UNKNOWN_ONCE.replace(false) {
+        ChildState::Unknown
+    } else {
+        state
+    };
     let leads_group =
         matches!(state, ChildState::Running | ChildState::Exited) && sys::leads_own_group(pid);
     let decision = sys::decide(Some(pid), state, leads_group);
+    let mut observed = state;
     if decision.close {
         tracing::warn!(
             pid,
             "a child's exit was reaped outside fleet; its gate is closed unsignalled"
         );
         *leader = None;
+        observed = ChildState::Unknown;
     }
-    deliver(decision.target, sig)
+    (observed, deliver(decision.target, sig))
 }
 
 /// Sends `sig` to `target` (the one place the gate signals).
@@ -253,6 +302,40 @@ mod tests {
     //! a real signal path.
     use super::Gate;
     use crate::sys::{ChildState, Target};
+
+    /// Only a confirmed exit replaces the error of a failed operation.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_failed_operation_stays_an_error_until_the_exit_is_confirmed() {
+        use std::io::{Error, ErrorKind};
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let gate = Gate::new(child.id());
+        for (state, gone) in [
+            (ChildState::Running, false),
+            (ChildState::Unknown, false),
+            (ChildState::Exited, true),
+            (ChildState::NotOurs, true),
+        ] {
+            // The child is seen running, the operation fails, then `state` is seen.
+            let states = std::cell::Cell::new(ChildState::Running);
+            let failed = gate.while_running(
+                |_| states.replace(state),
+                |_| Err::<(), _>(Error::from(ErrorKind::NotFound)),
+            );
+            let kind = failed.map(|result| result.unwrap_err().kind());
+            assert_eq!(kind, (!gone).then_some(ErrorKind::NotFound), "{state:?}");
+            // In any other first state, the operation never runs.
+            if state != ChildState::Running {
+                let refused = gate.while_running(|_| state, |_| -> Result<(), _> { panic!() });
+                assert_eq!(refused.is_none(), gone, "{state:?}");
+            }
+        }
+        drop(child.stdin.take());
+        child.wait().unwrap();
+    }
 
     /// One state read feeds both the signal and "owned"; the probe is
     /// `FnOnce`, so a second read cannot compile.

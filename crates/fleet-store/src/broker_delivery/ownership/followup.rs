@@ -65,6 +65,18 @@ pub(in crate::broker_delivery) fn pending(conn: &Connection, limit: u32) -> Resu
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The follow-ups for `target` with an id up to `until` (they grow with time)
+/// that its harness did not take.
+pub fn held(conn: &Connection, target: SessionId, until: Uuid) -> Result<Vec<Uuid>> {
+    let mut rows = conn.prepare_cached(
+        "SELECT operation_id FROM broker_delivery_owner_operations
+         WHERE followup_target = ?1 AND kind = 'held_followup' AND outcome = 'held'
+           AND operation_id <= ?2 ORDER BY operation_id",
+    )?;
+    let rows = rows.query_map(params![target.as_uuid(), until], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 pub(in crate::broker_delivery) fn pending_for(
     conn: &Connection,
     target: SessionId,
@@ -128,6 +140,7 @@ pub(in crate::broker_delivery) fn recover(
             native_id: None,
             parent: None,
             order: None,
+            hosted_message_id: None,
         },
     )))
 }

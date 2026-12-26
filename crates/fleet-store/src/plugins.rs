@@ -1,10 +1,17 @@
 //! Read helpers for the `plugins` catalog and `plugin_selections` tables.
 
-use fleet_core::plugins::{PluginEntry, SelectionRecord};
+use std::collections::VecDeque;
+
+use fleet_core::plugins::{
+    ApprovalKey, ApprovalPage, ApprovalRow, ApprovalScope, PluginEntry, SelectionRecord,
+};
+use fleet_core::source::clean_label_with_limit;
+use fleet_core::{ProjectId, SessionId};
 use rusqlite::Connection;
 use rusqlite::types::Value;
+use uuid::Uuid;
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use crate::repo::{blob, json_col, query_opt, query_rows};
 use crate::types::SelectionScope;
 
@@ -27,6 +34,221 @@ pub fn list(conn: &Connection) -> Result<Vec<PluginEntry>> {
         Vec::new(),
         |row| json_col::<PluginEntry>(row, 0),
     )
+}
+
+pub(crate) fn revoke_pending(conn: &Connection, project: ProjectId, next: &str) -> Result<()> {
+    let mut removed = conn.prepare_cached(
+        "SELECT item.value->>'id', item.value->>'mode', item.value->>'digest', item.value->>'grants'
+         FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
+         WHERE p.scope='project' AND p.scope_id=?1
+         EXCEPT SELECT value->>'id', value->>'mode', value->>'digest', value->>'grants'
+         FROM json_each(?2,'$.selection.extensions')")?;
+    let mut ids = removed.query(rusqlite::params![project.as_bytes(), next])?;
+    while let Some(row) = ids.next()? {
+        conn.prepare_cached(
+            "UPDATE plugin_selections AS pending SET data=json_set(json_remove(pending.data, copy.fullkey),
+                '$.generation', (pending.data->>'generation')+1)
+             FROM (SELECT p.scope_id, item.fullkey FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
+                   WHERE p.scope='session' AND instr(p.data,'pending_from')
+                   AND item.value->>'pending_from'=?1 AND item.value->>'id'=?2) copy
+             WHERE pending.scope='session' AND pending.scope_id=copy.scope_id")?
+            .execute(rusqlite::params![project.to_string(), row.get::<_, String>(0)?])?;
+    }
+    Ok(())
+}
+
+type Counts = std::collections::HashMap<(ProjectId, String), (usize, usize)>;
+
+fn visit_approvals(
+    conn: &Connection,
+    check: impl Fn() -> Result<()>,
+    mut visit: impl FnMut(ApprovalRow, Option<ProjectId>) -> Result<()>,
+) -> Result<usize> {
+    check()?;
+    let mut stale_count = 0;
+    let catalog: std::collections::HashMap<_, _> = list(conn)?
+        .into_iter()
+        .map(|entry| (entry.name.clone(), entry))
+        .collect();
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.scope, p.scope_id, p.data, s.project_id,
+         CASE WHEN p.scope='project' THEN 'project ' || pr.slug ELSE
+         coalesce('project ' || pr.slug || ' · ', '') || 'session' END, s.data->>'title'
+         FROM plugin_selections p
+         LEFT JOIN sessions s ON p.scope='session' AND s.id=p.scope_id
+         LEFT JOIN projects pr ON pr.id=CASE WHEN p.scope='project' THEN p.scope_id ELSE s.project_id END
+         WHERE json_array_length(p.data,'$.selection.extensions') > 0 AND
+         (s.id IS NOT NULL OR (p.scope='project' AND pr.id IS NOT NULL))")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        check()?;
+        let id = Uuid::from_bytes(row.get(1)?);
+        let project = row
+            .get::<_, Option<[u8; 16]>>(3)?
+            .map(|bytes| ProjectId::from_uuid(Uuid::from_bytes(bytes)));
+        let scope = if row.get::<_, String>(0)? == "session" {
+            ApprovalScope::Session(SessionId::from_uuid(id))
+        } else {
+            ApprovalScope::Project(ProjectId::from_uuid(id))
+        };
+        let SelectionRecord {
+            mut selection,
+            generation,
+        } = json_col(row, 2)?;
+        for approval in std::mem::take(&mut selection.extensions) {
+            if approval.stale {
+                stale_count += 1;
+                continue;
+            }
+            let enabled = selection.is_enabled(&approval.id);
+            let entry = catalog.get(&approval.id);
+            if entry.is_some_and(|entry| approval.matches(entry)) {
+                let key = ApprovalKey {
+                    scope,
+                    id: approval.id.clone(),
+                    generation,
+                };
+                let label = clean_label_with_limit(&row.get::<_, String>(4)?, 512);
+                let scope_label = match scope {
+                    ApprovalScope::Session(id) => {
+                        let title = clean_label_with_limit(&row.get::<_, String>(5)?, 512);
+                        format!("{label} {title:?} {id}")
+                    }
+                    ApprovalScope::Project(_) => label.into(),
+                };
+                visit(
+                    ApprovalRow {
+                        key,
+                        approval,
+                        enabled,
+                        scope_label,
+                        requester: None,
+                        session_copies: None,
+                    },
+                    project,
+                )?;
+            }
+        }
+    }
+    Ok(stale_count)
+}
+
+fn count(counts: &mut Counts, row: &ApprovalRow, owner: Option<ProjectId>) {
+    if let Some(owner) = owner {
+        let (on, off) = counts.entry((owner, row.key.id.to_string())).or_default();
+        *on += usize::from(row.enabled);
+        *off += usize::from(!row.enabled);
+    }
+}
+
+fn check_limit(found: usize, limit: usize, unit: &str) -> Result<()> {
+    if found > limit {
+        return Err(StoreError::Exhausted(format!(
+            "Approval list limit: {limit} {unit}. Found at least {found} {unit}. \
+             `fleet project plugins <project> --disable-extension <id>` removes the project approval, \
+             not existing session copies. `fleet plugin rm <name>` removes the plugin and its approvals everywhere."
+        )));
+    }
+    Ok(())
+}
+
+pub fn approvals(conn: &Connection, check: impl Fn() -> Result<()>) -> Result<VecDeque<Box<[u8]>>> {
+    const MAX_ROWS: usize = 16_384;
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    let snapshot = conn.unchecked_transaction()?;
+    let mut page = ApprovalPage::default();
+    let mut totals = (0, 0);
+    let mut rows = std::collections::BTreeMap::new();
+    let mut counts = Counts::new();
+    let mut found = 0;
+    let mut bytes = 0;
+    let stale_count = visit_approvals(&snapshot, &check, |mut row, owner| {
+        found += 1;
+        if found > MAX_ROWS || bytes > MAX_BYTES {
+            return Ok(());
+        }
+        count(&mut counts, &row, owner);
+        if matches!(row.key.scope, ApprovalScope::Session(_)) {
+            totals.0 += usize::from(row.enabled);
+            totals.1 += usize::from(!row.enabled);
+        }
+        page.unseen += usize::from(!row.approval.stamp.seen);
+        let id = row.key.id.clone();
+        let key = (row.approval.stamp.changed_at, row.key.scope, id);
+        if let Some(session) = row.approval.stamp.session {
+            row.requester = query_opt(
+                &snapshot,
+                "SELECT data->>'title' FROM sessions WHERE id=?1",
+                vec![blob(session.as_bytes())],
+                |row| Ok(clean_label_with_limit(&row.get::<_, String>(0)?, 512).into()),
+            )?;
+        }
+        let len = serde_json::to_vec(&row)?.len();
+        bytes += len;
+        rows.insert(key, (row, len));
+        Ok(())
+    })?;
+    check_limit(found, MAX_ROWS, "rows")?;
+    check_limit(bytes, MAX_BYTES, "bytes")?;
+    drop(snapshot);
+    page.session_totals = Some(totals);
+    page.stale_count = Some(stale_count);
+    let mut pages = VecDeque::new();
+    let mut encoded = 0;
+    let mut save = |page: &ApprovalPage| -> Result<()> {
+        let data = serde_json::to_vec(page)?;
+        encoded += data.len().max(rmp_serde::to_vec_named(page)?.len());
+        check_limit(encoded, MAX_BYTES, "bytes")?;
+        pages.push_back(data.into_boxed_slice());
+        Ok(())
+    };
+    let mut used = 0;
+    for (mut row, mut len) in rows.into_values().rev() {
+        check()?;
+        if let ApprovalScope::Project(project) = row.key.scope {
+            row.session_copies = Some(summary(&counts, project, &row.key.id));
+            len = serde_json::to_vec(&row)?.len();
+        }
+        let size = len.max(rmp_serde::to_vec_named(&row)?.len()) + 1;
+        check_limit(size, 64 * 1024, "bytes per row")?;
+        if page.rows.len() == 32 || used + size > 64 * 1024 {
+            if let Some(last) = page.rows.last() {
+                page.next = Some((
+                    last.approval.stamp.changed_at,
+                    last.key.scope,
+                    Uuid::now_v7().to_string().into(),
+                ));
+            }
+            save(&page)?;
+            page.rows.clear();
+            page.next = None;
+            used = 0;
+        }
+        used += size;
+        page.rows.push(row);
+    }
+    save(&page)?;
+    Ok(pages)
+}
+
+pub fn summary(counts: &Counts, project: ProjectId, id: &str) -> String {
+    let key = (project, id.to_owned());
+    let (on, off) = counts.get(&key).copied().unwrap_or_default();
+    format!("{on} on, {off} off")
+}
+
+pub fn session_approval_counts(conn: &Connection) -> Result<Counts> {
+    let snapshot = conn.unchecked_transaction()?;
+    let mut counts = Counts::new();
+    visit_approvals(
+        &snapshot,
+        || Ok(()),
+        |row, owner| {
+            count(&mut counts, &row, owner);
+            Ok(())
+        },
+    )?;
+    Ok(counts)
 }
 
 /// The stored selection of `scope`, if one was ever set.

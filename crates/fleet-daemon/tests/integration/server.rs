@@ -15,8 +15,11 @@ use crate::test_tempdir as tempfile;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,24 +28,31 @@ use bytes::{BufMut, BytesMut};
 use fleet_core::event::{Delta, EventKind};
 use fleet_core::{ItemId, ProjectId, SessionEvent, SessionId, Timestamp};
 use fleet_daemon::bus::BusConfig;
-use fleet_daemon::server::{Discovery, Server, ServerError, ServerOptions};
+#[cfg(unix)]
+use fleet_daemon::server::Discovery;
+use fleet_daemon::server::{Server, ServerError, ServerOptions};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths};
 use fleet_harness::fake::FakeDriver;
 use fleet_proc::Supervisor;
 use fleet_protocol::{
-    Auth, CallerKind, CallerView, ClientCodec, ClientInfo, ClientKind, ClientMessage, Codec,
-    Cursor, Epoch, ErrorCode, EventBody, GoodbyeReason, Hello, Proof, ProtoError, ProtocolRange,
-    Request, RequestBody, ResponseBody, ServerMessage, SnapshotReason, SubscriptionFilter,
-    SubscriptionId, Topics, Welcome, auth_proof,
+    Auth, ClientCodec, ClientInfo, ClientKind, ClientMessage, Codec, Cursor, Epoch, ErrorCode,
+    EventBody, GoodbyeReason, Hello, Proof, ProtoError, ProtocolRange, Request, RequestBody,
+    ResponseBody, ServerMessage, SnapshotReason, SubscriptionFilter, SubscriptionId, Topics,
+    Welcome, auth_proof,
 };
+#[cfg(unix)]
+use fleet_protocol::{CallerKind, CallerView};
 use futures::{SinkExt as _, StreamExt as _};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt as _, BufReader};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+#[cfg(unix)]
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
+
+use crate::ipc::{self, IpcStream};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -60,10 +70,16 @@ async fn open_kernel(config: DaemonConfig) -> (TempDir, Paths, Arc<Kernel>) {
     let home = tempfile::tempdir().expect("tempdir");
     let paths = Paths::new(home.path());
     let drivers = DriverRegistry::new().with(Arc::new(FakeDriver::default()));
-    let kernel =
-        fleet_daemon::test_support::open(paths.clone(), config, drivers, Supervisor::new())
-            .await
-            .expect("kernel opens");
+    #[cfg(windows)]
+    let supervisor = Supervisor::with_outer_job(
+        fleet_proc::SupervisorConfig::default(),
+        fleet_proc::create_anonymous_job().expect("agents job"),
+    );
+    #[cfg(not(windows))]
+    let supervisor = Supervisor::new();
+    let kernel = fleet_daemon::test_support::open(paths.clone(), config, drivers, supervisor)
+        .await
+        .expect("kernel opens");
     (home, paths, kernel)
 }
 
@@ -161,7 +177,7 @@ async fn endpoint_api_extensions_are_opt_in_on_the_socket() {
 }
 
 pub(super) struct Client {
-    io: Framed<UnixStream, ClientCodec>,
+    io: Framed<IpcStream, ClientCodec>,
     next_id: u64,
     /// Pushed messages seen while waiting for a response.
     pending: VecDeque<ServerMessage>,
@@ -210,7 +226,7 @@ fn read_token_file(path: &Path) -> Vec<u8> {
         .to_vec()
 }
 
-async fn recv_raw(io: &mut Framed<UnixStream, ClientCodec>) -> Option<ServerMessage> {
+async fn recv_raw(io: &mut Framed<IpcStream, ClientCodec>) -> Option<ServerMessage> {
     let next = tokio::time::timeout(WAIT, io.next())
         .await
         .expect("timed out waiting for the server");
@@ -232,7 +248,8 @@ impl Client {
         codec: Codec,
         features: Vec<compact_str::CompactString>,
     ) -> Self {
-        Self::connect_at(&paths.socket, &paths.token, codec, features).await
+        let endpoint = ipc::endpoint(paths).expect("endpoint");
+        Self::connect_at(&endpoint, &paths.token, codec, features).await
     }
 
     async fn connect_at(
@@ -253,7 +270,7 @@ impl Client {
         features: Vec<compact_str::CompactString>,
         kind: ClientKind,
     ) -> Self {
-        let stream = UnixStream::connect(socket).await.expect("connect");
+        let stream = ipc::connect(socket).await.expect("connect");
         let mut io = Framed::new(stream, ClientCodec::new(codec));
         io.send(hello_as(codec, features, kind))
             .await
@@ -393,6 +410,8 @@ fn delta_event(session: SessionId, item: ItemId, text: &str) -> EventBody {
 
 // -- files -------------------------------------------------------------------
 
+// Uses POSIX file-mode bits and Unix socket discovery assertions.
+#[cfg(unix)]
 #[tokio::test]
 async fn bind_publishes_token_and_discovery_with_private_modes() {
     let d = start().await;
@@ -414,6 +433,8 @@ async fn bind_publishes_token_and_discovery_with_private_modes() {
     d.finish().await;
 }
 
+// Uses Unix domain socket files via std::os::unix::net::UnixListener.
+#[cfg(unix)]
 #[tokio::test]
 async fn stale_socket_file_is_replaced() {
     let (_home, paths, kernel) = open_kernel(DaemonConfig::default()).await;
@@ -452,6 +473,8 @@ async fn second_server_on_same_paths_is_refused() {
     d.finish().await;
 }
 
+// Uses Unix domain socket files via std::os::unix::net::UnixListener.
+#[cfg(unix)]
 #[tokio::test]
 async fn live_foreign_socket_without_lock_is_refused() {
     let (_home, paths, kernel) = open_kernel(DaemonConfig::default()).await;
@@ -489,7 +512,7 @@ async fn handshake_succeeds_with_either_codec() {
 #[tokio::test]
 async fn wrong_proof_is_rejected_with_goodbye() {
     let d = start().await;
-    let stream = UnixStream::connect(&d.paths.socket).await.unwrap();
+    let stream = ipc::connect_paths(&d.paths).await.unwrap();
     let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
     io.send(hello(Codec::MessagePack)).await.unwrap();
     let Some(ServerMessage::Challenge(challenge)) = recv_raw(&mut io).await else {
@@ -519,7 +542,7 @@ async fn session_only_handshake(
     paths: &Paths,
     credential: &fleet_core::session_credential::SessionCredential,
 ) -> Option<ServerMessage> {
-    let stream = UnixStream::connect(&paths.socket).await.unwrap();
+    let stream = ipc::connect_paths(paths).await.unwrap();
     let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
     io.send(hello(Codec::MessagePack)).await.unwrap();
     let Some(ServerMessage::Challenge(challenge)) = recv_raw(&mut io).await else {
@@ -587,7 +610,7 @@ async fn an_old_client_without_a_session_proof_still_connects() {
 #[tokio::test]
 async fn version_mismatch_is_rejected() {
     let d = start().await;
-    let stream = UnixStream::connect(&d.paths.socket).await.unwrap();
+    let stream = ipc::connect_paths(&d.paths).await.unwrap();
     let mut io = Framed::new(stream, ClientCodec::new(Codec::Json));
     io.send(ClientMessage::Hello(Hello {
         protocol: ProtocolRange { min: 900, max: 901 },
@@ -611,7 +634,7 @@ async fn version_mismatch_is_rejected() {
 #[tokio::test]
 async fn request_before_auth_is_a_protocol_violation() {
     let d = start().await;
-    let stream = UnixStream::connect(&d.paths.socket).await.unwrap();
+    let stream = ipc::connect_paths(&d.paths).await.unwrap();
     let mut io = Framed::new(stream, ClientCodec::new(Codec::MessagePack));
     io.send(ClientMessage::Request(Request::new(1, RequestBody::Ping)))
         .await
@@ -628,7 +651,7 @@ async fn request_before_auth_is_a_protocol_violation() {
 #[tokio::test]
 async fn oversized_pre_auth_frame_closes_the_connection() {
     let d = start().await;
-    let mut stream = UnixStream::connect(&d.paths.socket).await.unwrap();
+    let mut stream = ipc::connect_paths(&d.paths).await.unwrap();
     // Declares 1 MiB: far over the 64 KiB pre-auth cap, rejected on the header.
     let mut header = BytesMut::new();
     header.put_u32(1 << 20);
@@ -649,7 +672,7 @@ async fn silent_peer_hits_the_handshake_timeout() {
         ..ServerOptions::default()
     })
     .await;
-    let mut stream = UnixStream::connect(&d.paths.socket).await.unwrap();
+    let mut stream = ipc::connect_paths(&d.paths).await.unwrap();
     let mut sink = Vec::new();
     tokio::time::timeout(WAIT, stream.read_to_end(&mut sink))
         .await
@@ -660,6 +683,8 @@ async fn silent_peer_hits_the_handshake_timeout() {
 
 // -- requests ----------------------------------------------------------------
 
+// Uses Unix parent-PID process-tree attribution without a Job Object.
+#[cfg(unix)]
 #[tokio::test]
 async fn daemon_status_reports_process_tree_attribution() {
     let d = start().await;
@@ -798,6 +823,7 @@ async fn write_caller_report(client: &mut Client) {
     stdout.flush().expect("flush caller JSON");
 }
 
+#[cfg(unix)]
 async fn next_caller_report<R>(stdout: &mut tokio::io::Lines<R>, attempt: &str) -> CallerView
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -953,6 +979,39 @@ async fn idle_connections_lose_their_lease() {
     ));
     // ...and silence does not.
     assert_eq!(c.drain_to_eof().await, Some(GoodbyeReason::LeaseExpired));
+    d.finish().await;
+}
+
+/// Every read connection of the store is taken. A status still answers, so the
+/// connection goes on and its lease can be renewed.
+#[tokio::test]
+async fn status_answers_while_the_store_is_busy() {
+    let d = start().await;
+    let mut c = d.client().await;
+    assert!(c.call(RequestBody::DaemonStatus).await.is_ok());
+    let (taken, mut all) = tokio::sync::mpsc::unbounded_channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(std::sync::Mutex::new(held));
+    for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
+        let (store, taken, held) = (d.kernel.deps.store.clone(), taken.clone(), held.clone());
+        tokio::spawn(async move {
+            store
+                .read(move |_| {
+                    let _ = taken.send(());
+                    // Ends when the test drops `release`.
+                    let _ = held.lock().map(|held| held.recv());
+                    Ok(())
+                })
+                .await
+        });
+        all.recv().await.unwrap();
+    }
+    let status = tokio::time::timeout(Duration::from_secs(5), c.call(RequestBody::DaemonStatus));
+    let Ok(Ok(ResponseBody::DaemonStatus(status))) = status.await else {
+        panic!("the status waits for the store");
+    };
+    assert_eq!(status.counters.projects, 0);
+    drop(release);
     d.finish().await;
 }
 
@@ -1280,6 +1339,8 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("clear_mcp_server_secret", Routing),
         // 3. Code that loads into the person's sessions.
         ("add_plugin", Code),
+        ("list_extension_approvals", Code),
+        ("edit_extension_approval", Code),
         ("remove_plugin", Code),
         ("update_plugin", Code),
         ("add_marketplace", Code),
@@ -1292,6 +1353,7 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("set_on_restart", Lifecycle),
         ("set_usage_resume", Lifecycle),
         ("reaffirm_model_choice", Lifecycle),
+        ("dismiss_plan", Lifecycle),
         ("discard_staged_uploads", Lifecycle),
         ("repair_compaction_marker", Lifecycle),
         ("repair_acp_binding", NativeBinding),
@@ -1341,8 +1403,9 @@ async fn consent_person() {
     use serde_json::json;
 
     let daemon = start().await;
+    let endpoint = ipc::endpoint(&daemon.paths).unwrap();
     let mut bridge = Client::connect_at_as(
-        &daemon.paths.socket,
+        &endpoint,
         &daemon.paths.token,
         Codec::MessagePack,
         Vec::new(),
@@ -1611,8 +1674,9 @@ async fn agent_mcp_sign_in_grant_admits_only_local_agents_to_the_sign_in_methods
 #[tokio::test]
 async fn every_person_only_method_is_refused_on_the_socket_to_an_unverified_caller() {
     let d = start().await;
+    let endpoint = ipc::endpoint(&d.paths).unwrap();
     let mut bridge = Client::connect_at_as(
-        &d.paths.socket,
+        &endpoint,
         &d.paths.token,
         Codec::MessagePack,
         Vec::new(),
@@ -1649,6 +1713,7 @@ async fn a_real_child_process_is_refused_person_only_methods_whatever_it_claims(
     let d = start().await;
     for kind in ["cli", "gui"] {
         let executable = std::env::current_exe().expect("integration test executable");
+        #[cfg(unix)]
         let status = Command::new(executable)
             .args([
                 "--exact",
@@ -1665,19 +1730,68 @@ async fn a_real_child_process_is_refused_person_only_methods_whatever_it_claims(
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .status();
+        #[cfg(unix)]
         let status = tokio::time::timeout(WAIT, status)
             .await
             .expect("child test exits")
             .expect("run child test");
+        #[cfg(windows)]
+        let status = {
+            let endpoint = ipc::endpoint(&d.paths).expect("endpoint");
+            let spec = fleet_proc::SpawnSpec::new(executable)
+                .args(["--exact", "server::caller_status_child_helper"])
+                .set_env("FLEET_TEST_CALLER_MODE", "person_only")
+                .set_env("FLEET_TEST_CALLER_KIND", kind)
+                .set_env("FLEET_TEST_CALLER_SOCKET", endpoint)
+                .set_env("FLEET_TEST_CALLER_TOKEN", &d.paths.token)
+                .remove_env(fleet_core::session_credential::SESSION_CREDENTIAL_ENV)
+                .remove_env(fleet_core::session_credential::SESSION_HOME_ENV)
+                .stdin(fleet_proc::StdioMode::Null)
+                .stdout(fleet_proc::StdioMode::Null);
+            let child = d.kernel.deps.supervisor.spawn(spec).expect("spawn child");
+            tokio::time::timeout(WAIT, child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+        };
         assert!(status.success(), "child claiming {kind}: {status}");
         assert!(!d.kernel.is_shutting_down(), "a child stopped the daemon");
     }
+    assert!(matches!(
+        d.client().await.call(RequestBody::Ping).await,
+        Ok(ResponseBody::Pong)
+    ));
     d.finish().await;
+}
+
+#[cfg_attr(
+    unix,
+    allow(clippy::unused_async, reason = "async on Windows for named-pipe probe")
+)]
+async fn assert_endpoint_closed(paths: &Paths, endpoint: &Path) {
+    #[cfg(unix)]
+    {
+        let _ = endpoint;
+        assert!(!paths.socket.exists(), "socket removed");
+    }
+    #[cfg(windows)]
+    {
+        let _ = paths;
+        let err = ipc::connect_once(endpoint)
+            .await
+            .expect_err("endpoint closed");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "endpoint closed: {err}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn shutdown_request_replies_then_says_goodbye_and_cleans_up() {
     let d = start().await;
+    let endpoint = ipc::endpoint(&d.paths).unwrap();
     let mut a = d.client().await;
     let mut b = d.client().await;
     assert!(matches!(
@@ -1693,21 +1807,22 @@ async fn shutdown_request_replies_then_says_goodbye_and_cleans_up() {
         .expect("run finishes")
         .unwrap()
         .expect("clean exit");
-    assert!(!d.paths.socket.exists(), "socket removed");
+    assert_endpoint_closed(&d.paths, &endpoint).await;
     assert!(!d.paths.discovery.exists(), "discovery removed");
     assert!(d.kernel.is_shutting_down());
-    assert!(UnixStream::connect(&d.paths.socket).await.is_err());
+    assert!(ipc::connect_once(&endpoint).await.is_err());
 }
 
 #[tokio::test]
 async fn external_stop_token_shuts_down_gracefully() {
     let d = start().await;
+    let endpoint = ipc::endpoint(&d.paths).unwrap();
     let mut c = d.client().await;
     d.stop.cancel();
     assert_eq!(c.drain_to_eof().await, Some(GoodbyeReason::Shutdown));
     let paths = d.paths.clone();
     d.finish().await;
-    assert!(!paths.socket.exists());
+    assert_endpoint_closed(&paths, &endpoint).await;
 }
 
 #[tokio::test]
@@ -1735,8 +1850,9 @@ async fn a_new_daemon_can_start_after_a_clean_shutdown() {
     let server = Server::bind(kernel2, ServerOptions::default())
         .await
         .expect("lock and socket were released");
+    let endpoint = ipc::endpoint(&paths).unwrap();
     drop(server);
-    assert!(!paths.socket.exists(), "dropping an unrun server cleans up");
+    assert_endpoint_closed(&paths, &endpoint).await;
 }
 
 // -- Gate 2a hardening ---------------------------------------------------------
@@ -1964,13 +2080,14 @@ async fn idle_exit_waits_for_clients_and_sessions_then_stops_the_server() {
     assert!(!d.task.is_finished(), "exited with a send pending");
 
     // None of them: it leaves on its own, gracefully.
+    let endpoint = ipc::endpoint(&d.paths).unwrap();
     d.kernel.scheduled.cancel(later.id).await.unwrap();
     let result = tokio::time::timeout(WAIT, d.task)
         .await
         .expect("idle daemon exits")
         .expect("run task did not panic");
     result.expect("run returned Ok");
-    assert!(!d.paths.socket.exists());
+    assert_endpoint_closed(&d.paths, &endpoint).await;
 }
 
 #[tokio::test]
@@ -2024,6 +2141,8 @@ async fn status_reports_projects_and_session_counters() {
     d.finish().await;
 }
 
+// Uses POSIX directory mode bits via DirBuilderExt and PermissionsExt.
+#[cfg(unix)]
 #[tokio::test]
 async fn kernel_open_makes_the_data_root_and_its_directories_private() {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -2209,6 +2328,7 @@ async fn focused_responses_are_negotiated_per_client() {
         body: ItemBody::FocusedResponse {
             text: "The build is green.".into(),
         },
+        hosted_message_id: None,
     };
     d.kernel
         .deps
@@ -2324,6 +2444,7 @@ async fn harness_transitions_are_negotiated_per_client() {
                 code: fleet_core::handoff::HandoffFailure::SignIn,
             },
         })),
+        hosted_message_id: None,
     };
     d.kernel
         .deps
@@ -2566,10 +2687,12 @@ async fn turn_end_rows_are_downgraded_for_a_client_without_the_feature() {
 
 #[tokio::test]
 async fn startup_marker_publication_failure_does_not_abort_or_release_instance_lock() {
-    let home = tempfile::Builder::new()
-        .prefix("fl.")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("fl.");
+    #[cfg(unix)]
+    let home = builder.tempdir_in("/tmp").unwrap();
+    #[cfg(not(unix))]
+    let home = builder.tempdir().unwrap();
     let paths = Paths::new(home.path());
     std::fs::create_dir_all(paths.run_dir.join("starting.json")).unwrap();
     let lock = fleet_daemon::server::InstanceLock::acquire(&paths)
@@ -2586,6 +2709,8 @@ async fn startup_marker_publication_failure_does_not_abort_or_release_instance_l
     );
 }
 
+// Uses Unix flock via rustix::fs::flock.
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn transient_client_probe_does_not_reject_the_real_starter() {
     use rustix::fs::{FlockOperation, flock};

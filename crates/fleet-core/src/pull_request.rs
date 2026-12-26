@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
 
+/// Safe refusal shown to session callers whose chat tree has an external root mark.
+pub const EXTERNAL_ROOT_GITHUB_REFUSAL: &str = "This chat has input from outside this computer, so Fleet does not lend its GitHub access here. Ask the person to start a new chat in the Fleet app for GitHub work.";
+
 pub const PR_VIEW_FIELDS: &[&str] = &[
     "number",
     "state",

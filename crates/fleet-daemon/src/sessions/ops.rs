@@ -57,6 +57,7 @@ const BUSY_POLL: Duration = Duration::from_millis(250);
 
 /// The turn an opening session starts as its first act.
 pub(super) struct FirstTurnSpec {
+    send: Option<super::OwnedSend>,
     initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -67,6 +68,7 @@ pub(super) struct FirstTurnSpec {
     pub(super) guard: Option<SendGuard>,
     pub(super) commit_check: Option<crate::reach::CommitCheck>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
+    pub(super) followups: Arc<[uuid::Uuid]>,
     pub(super) launch_cancel: Option<fleet_harness::LaunchCancellation>,
     pub(super) choice_authority: Option<fleet_harness::AuthorityEpoch>,
     pub(super) usage_stop: Option<UsageStopGuard>,
@@ -94,6 +96,7 @@ impl From<FirstTurn> for FirstTurnSpec {
     fn from(turn: FirstTurn) -> Self {
         Self {
             initial_copies: turn.initial_copies,
+            send: turn.send,
             turn: turn.turn,
             input: turn.input,
             preflight_input: turn.preflight_input,
@@ -101,6 +104,7 @@ impl From<FirstTurn> for FirstTurnSpec {
             guard: turn.guard,
             commit_check: turn.commit_check,
             dispatch_fence: turn.dispatch_fence,
+            followups: turn.followups,
             launch_cancel: turn.launch_cancel,
             choice_authority: turn.choice_authority,
             usage_stop: turn.usage_stop,
@@ -365,6 +369,7 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
+    pub(super) send: Option<super::OwnedSend>,
     pub(super) hold_policy: HoldPolicy,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
@@ -468,6 +473,7 @@ impl Env {
         let mut turn = plan.turn.unwrap_or_default();
         let mut attempts = 0;
         let mut restart_park = None;
+        let place = self.line_up(id, false);
         while attempts < MAX_ATTEMPTS {
             if plan.scheduled && request.caller.is_cancelled() {
                 return Err(self.send_cancelled());
@@ -496,6 +502,7 @@ impl Env {
                                         turn,
                                         input: input.clone(),
                                         hold_policy: plan.hold_policy,
+                                        send: plan.send.clone(),
                                         provenance: provenance.clone(),
                                         origin: request.origin,
                                         options: options.cloned(),
@@ -638,7 +645,7 @@ impl Env {
                                         Command::HandoffPark(Box::new(HandoffParkCmd {
                                             pending,
                                             attachments: !input.attachments.is_empty(),
-                                            guard: plan.guard.clone(),
+                                            guard: plan.restart_guard(),
                                             reply,
                                         }))
                                     })
@@ -658,7 +665,7 @@ impl Env {
                                 self.close_session(
                                     id,
                                     CloseMode::Park,
-                                    ClosePolicy::RequestPark(request.origin),
+                                    ClosePolicy::Restart(request.origin),
                                     false,
                                     None,
                                     None,
@@ -669,10 +676,7 @@ impl Env {
                             };
                             match parked {
                                 Ok(()) => {}
-                                Err(e)
-                                    if continuation
-                                        && e.unsent_cause == Some(UnsentCause::Superseded) =>
-                                {
+                                Err(e) if e.unsent_cause == Some(UnsentCause::Superseded) => {
                                     return Err(e);
                                 }
                                 Err(e) if e.code == fleet_protocol::error::ErrorCode::Conflict => {
@@ -737,7 +741,9 @@ impl Env {
                             "interrupted session closed before continuation",
                         ));
                     }
-                    if let Ok(claim) = self.claim(id) {
+                    if let Ok(claim) = self.claim(id)
+                        && place.may_open()?
+                    {
                         plan.restarted_idle = restart_park
                             .as_ref()
                             .is_some_and(|parked| self.index.was_last_live(id, parked));
@@ -1023,6 +1029,13 @@ impl Env {
         if let Some(guard) = &plan.guard {
             guard().await.map_err(refuse)?;
         }
+        // During the worktree load: refuse before the interruption is dismissed.
+        if let Some(worktree) = session.worktree_id
+            && let Err(error) = self.worktrees.lease(worktree)
+            && error.code == fleet_protocol::ErrorCode::Unavailable
+        {
+            return Err(refuse(error));
+        }
         // Held until the turn has started (or the start failed).
         let mut reopening = None;
         let mut reopen_history = None;
@@ -1070,8 +1083,12 @@ impl Env {
                     "session {id} failed: {reason}"
                 ))));
             }
+            // A parent's follow-up takes the held reports, too. A retry only repeats
+            // a turn, so it leaves them unread.
             SessionState::Parked
-                if matches!(provenance, Provenance::Human) || plan.held_first() =>
+                if matches!(provenance, Provenance::Human)
+                    || plan.held_first()
+                    || matches!(&plan.dispatch_fence, Some(fence) if fence.retry_cancel.is_none()) =>
             {
                 reopening = Some(
                     self.announce_reopened(id, false, None)
@@ -1137,6 +1154,7 @@ impl Env {
             .clone()
             .filter(|_| plan.explicit && reopening.is_none());
         let first = FirstTurnSpec {
+            send: plan.send,
             initial_copies,
             turn,
             input: prepared.input,
@@ -1145,6 +1163,7 @@ impl Env {
             guard: plan.guard,
             commit_check: plan.commit_check,
             dispatch_fence: plan.dispatch_fence,
+            followups: Arc::default(),
             launch_cancel: None,
             choice_authority: None,
             usage_stop: plan.usage_stop,
@@ -1284,7 +1303,7 @@ impl Env {
             .close_session(
                 id,
                 CloseMode::Park,
-                ClosePolicy::RequestPark(request.origin),
+                ClosePolicy::Restart(request.origin),
                 false,
                 None,
                 None,
@@ -1397,6 +1416,7 @@ impl Env {
         let saved_row = session.clone();
         let current = super::replay::family(&session.harness);
         let id = session.id;
+        let stopped = matches!(session.state, SessionState::Stopped);
         let applying_handoff = session.handoff.as_ref().is_some_and(|handoff| {
             handoff.applying.is_some()
                 || (handoff.pending.is_some() && first.as_ref().is_some_and(|turn| turn.hand_off))
@@ -1444,7 +1464,7 @@ impl Env {
         let hold = if let Some(worktree) = session.worktree_id {
             self.hold(Some(worktree))
                 .map_err(|e| {
-                    if applying_handoff {
+                    if applying_handoff || e.code == fleet_protocol::ErrorCode::Unavailable {
                         e
                     } else {
                         ServiceError::conflict(format!(
@@ -1650,12 +1670,24 @@ impl Env {
         )
         .await
         .map_err(refuse_preflight)?;
+        if stopped {
+            self.check_reopen_guard(reopen_guard)
+                .await
+                .map_err(refuse_preflight)?;
+        }
         // Nothing reaches the harness before admission: an admission that
         // shutdown (or the caller going away) ended sent nothing.
-        let admitted = self.admit_reopen(id, wait, hold, caller, gate).await;
+        let admitted = self
+            .admit_reopen(id, stopped, wait, hold, caller, gate)
+            .await;
         let admitted = match admitted {
             Ok(admitted) => admitted,
-            Err(error) if caller.is_cancelled() || self.deps.shutdown.is_cancelled() => {
+            // A stop is not a failed handoff: the pending one stays.
+            Err(error)
+                if caller.is_cancelled()
+                    || self.deps.shutdown.is_cancelled()
+                    || error.unsent_cause == Some(UnsentCause::ReopenStopped) =>
+            {
                 return Err(error.not_sent());
             }
             Err(e) => {
@@ -1739,13 +1771,13 @@ impl Env {
             resume,
             resume_mode: fleet_harness::ResumeMode::Continue,
             fork_history: None,
-            fork_authority: None,
             endpoint,
             route_choice: endpoint::DelegateRouteChoice::default(),
             explicit,
             caps,
             notices: open_notices,
             first_turn: first.map(|f| FirstTurn {
+                send: f.send,
                 initial_copies: f.initial_copies,
                 turn: f.turn,
                 input: f.input,
@@ -1754,6 +1786,7 @@ impl Env {
                 guard: f.guard,
                 commit_check: f.commit_check,
                 dispatch_fence: f.dispatch_fence,
+                followups: f.followups,
                 launch_cancel: f.launch_cancel,
                 choice_authority: f.choice_authority,
                 usage_stop: f.usage_stop,
@@ -2208,7 +2241,7 @@ impl Env {
             Some(request),
             decision,
             None,
-            "answer the plan again",
+            self.claim_cold(id, "answer the plan again").await?,
             Some(saw_record),
         )
         .await
@@ -2250,6 +2283,7 @@ impl Env {
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
         if lowering.is_some() {
+            self.jobs.revoke(id);
             self.jobs.stop(id).await;
         }
         self.store()
@@ -2309,7 +2343,8 @@ impl Env {
         notice: Option<Notice>,
         retry: &str,
     ) -> ServiceResult<bool> {
-        self.settle_kept(id, request, decision, notice, retry, None)
+        let claim = self.claim_cold(id, retry).await?;
+        self.settle_kept(id, request, decision, notice, claim, None)
             .await
     }
 
@@ -2376,16 +2411,15 @@ impl Env {
         Ok(())
     }
 
-    async fn settle_kept(
+    pub(super) async fn settle_kept(
         self: &Arc<Self>,
         id: SessionId,
         request: Option<RequestId>,
         decision: Decision,
         notice: Option<Notice>,
-        retry: &str,
+        _claim: Claim,
         answer: Option<bool>,
     ) -> ServiceResult<bool> {
-        let _claim = self.claim_cold(id, retry).await?;
         let mut row = self.load(id).await?;
         let Some(pending) = row
             .pending_plan
@@ -2412,6 +2446,7 @@ impl Env {
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
         if lowering.is_some() {
+            self.jobs.revoke(id);
             self.jobs.stop(id).await;
         }
         self.store()
@@ -2495,12 +2530,13 @@ impl Env {
     pub(super) async fn park(
         self: &Arc<Self>,
         id: SessionId,
+        policy: ClosePolicy,
         expected: Option<&super::index::Generation>,
     ) -> ServiceResult<()> {
         self.close_session(
             id,
             CloseMode::Park,
-            ClosePolicy::IdleOnly,
+            policy,
             false,
             None,
             None,

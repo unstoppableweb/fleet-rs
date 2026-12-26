@@ -484,7 +484,7 @@ async fn projects_worktrees_and_events_flow_through_a_subscription() {
     assert!(matches!(worktrees[0].worktree.state, WorktreeState::Ready));
 
     client.remove_worktree(id, true).await.unwrap();
-    client.remove_project(project.id).await.unwrap();
+    client.remove_project(project.id, false).await.unwrap();
 }
 
 #[tokio::test]

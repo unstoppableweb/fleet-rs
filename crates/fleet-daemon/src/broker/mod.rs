@@ -136,7 +136,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, OnceLock, Weak};
 
 use fleet_core::model::{Delegation, Session};
-use fleet_core::{Capabilities, SessionId, TurnId};
+use fleet_core::{Capabilities, SessionId, TurnId, WorktreeId};
 use fleet_harness::{InjectedTools, ToolHost};
 use fleet_protocol::page::{Page, PageRequest};
 use fleet_store::slot_reservation::ReservationIssuer;
@@ -169,10 +169,29 @@ pub(crate) struct FollowupDispatch {
 
 impl FollowupDispatch {
     pub(crate) fn check(&self) -> ServiceResult<()> {
+        self.check_current()?;
         self.owner
             .upgrade()
             .ok_or_else(|| ServiceError::unavailable("the delegation broker is closing"))?
-            .check_resume(self.attempt, self.deadline)
+            .check_resume_owner(self.attempt)
+    }
+
+    /// The part of [`Self::check`] that takes no lock, for a decision under the row lock.
+    pub(crate) fn check_current(&self) -> ServiceResult<()> {
+        if self
+            .retry_cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Err(ServiceError::conflict("the follow-up retry was cancelled").not_sent());
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Err(ServiceError::conflict("the follow-up retry deadline expired").not_sent());
+        }
+        Ok(())
     }
 }
 
@@ -234,6 +253,7 @@ pub(crate) struct Inner {
     /// same process and tree floor a socket caller from it is held to.
     pub(crate) reach: Arc<crate::reach::Reach>,
     pub(crate) state: Mutex<State>,
+    send_keys: crate::worktrees::ledger::KeyedLocks,
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
@@ -332,6 +352,8 @@ pub(crate) struct Gates {
     pub(crate) wait_write_failed: crate::test_gate::Gate<(uuid::Uuid, uuid::Uuid)>,
     pub(crate) install_released: crate::test_gate::Gate,
     pub(crate) settlement_receipt_ready: crate::test_gate::Gate,
+    pub(crate) settlement_trigger: crate::test_gate::Gate<bool>,
+    pub(crate) settlement_exit: crate::test_gate::Gate,
     /// A `fleet_delegate` call of this parent, after its awaits and before
     /// it takes the state lock to decide admission.
     pub(crate) admit: crate::test_gate::Gate,
@@ -340,6 +362,8 @@ pub(crate) struct Gates {
     pub(crate) message: crate::test_gate::Gate,
     pub(crate) retune_checked: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
+    pub(crate) person_key_busy: crate::test_gate::Gate,
+    pub(crate) person_key_read: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
     pub(crate) followup_wake_claimed: crate::test_gate::Gate,
     pub(crate) peer_conflict_read: crate::test_gate::Gate,
@@ -359,6 +383,7 @@ pub(crate) struct Gates {
     /// `run_spawn` of a child of this parent, after its launch and before it
     /// takes the spawn off the registry (where a late stop lands).
     pub(crate) launched: crate::test_gate::Gate,
+    pub(crate) delegation_answer: crate::test_gate::Gate,
 }
 
 /// The set of sessions the broker holds something for (see [`Inner`]).
@@ -671,17 +696,29 @@ impl SessionHooks for Hooks {
         owner: fleet_store::broker_delivery::InputOwner,
         person: bool,
     ) {
-        if let Some(inner) = self.0.upgrade()
-            && let Some(run) = inner.state.lock().runs.get_mut(&session)
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        let mut state = inner.state.lock();
+        if let Some(run) = state.runs.get_mut(&session)
             && run.matches_owner(owner)
         {
-            run.owned_wait = None;
+            let saved = run.wake_undo.take().and_then(|undo| undo.settlement);
+            let pending =
+                run.settlement_pending && (run.settlement_retry.is_some() || saved.is_some());
+            if pending {
+                run.retire_wait_settlement();
+            }
             if person {
                 run.retries = 0;
                 run.capacity_progress = None;
                 run.retry_sender = None;
             }
             run.submit_turn(turn, None);
+            if run.owned_wait.take().is_some() || pending {
+                run.pending_end = None;
+                state.ends.remove(&session);
+            }
         }
     }
 
@@ -871,7 +908,7 @@ impl SessionHooks for Hooks {
             }
             st.away.insert(session, state::Away::Stopped);
             st.drop_batch(session);
-            st.take_mail(session);
+            inner.tell_senders(session, st.take_mail(session));
             inner.interest_changed(&st, session);
         }
     }
@@ -975,6 +1012,12 @@ impl SessionHooks for Hooks {
         })
     }
 
+    fn reopen_stopped(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.reopen_stopped(session);
+        }
+    }
+
     fn reopen_ended(&self, session: SessionId, id: ReopenId) {
         if let Some(inner) = self.0.upgrade() {
             inner.reopen_ended(session, id);
@@ -1015,6 +1058,50 @@ impl std::fmt::Debug for Broker {
 }
 
 impl Broker {
+    /// Checks or discards held mail after the worktree has begun draining.
+    pub(crate) async fn settle_worktree_mail(
+        &self,
+        worktree: WorktreeId,
+        force: bool,
+    ) -> ServiceResult<()> {
+        let ids: Vec<_> = self.inner.state.lock().mail.keys().copied().collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let recipients = self
+            .inner
+            .deps
+            .store
+            .read(move |conn| {
+                let mut recipients = Vec::new();
+                for id in ids {
+                    if let Some(row) = fleet_store::sessions::get(conn, id)?
+                        && row.worktree_id.or(row.checkout) == Some(worktree)
+                    {
+                        recipients.push((id, row.title));
+                    }
+                }
+                Ok(recipients)
+            })
+            .await?;
+        let mut state = self.inner.state.lock();
+        for (id, title) in recipients {
+            if force {
+                let gone = state.take_mail(id);
+                for (mail, _) in &gone {
+                    tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail for forced worktree removal");
+                }
+                self.inner.tell_senders(id, gone);
+                self.inner.interest_changed(&state, id);
+            } else if state.mail.contains_key(&id) {
+                return Err(ServiceError::conflict(format!(
+                    "session {id} ({title}) has a message waiting. Open the session and start a turn to receive it, or remove the worktree with --force"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Pauses notice loading for the next reopen of a session.
     #[cfg(feature = "test-support")]
     pub fn reopen_load_pause(&self) -> &crate::sessions::TestPause {
@@ -1064,6 +1151,7 @@ impl Broker {
             drivers,
             reach,
             state: Mutex::new(State::starting()),
+            send_keys: crate::worktrees::ledger::KeyedLocks::default(),
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),

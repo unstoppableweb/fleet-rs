@@ -204,8 +204,9 @@ pub(crate) const AUTHORITY_RECHECKS: u32 = 3;
 pub(crate) fn authority_unsettled() -> crate::error::ServiceError {
     crate::error::ServiceError::new(
         fleet_protocol::error::ErrorCode::Unauthorized,
-        "Refused: autonomy floors kept changing while this input's authority was checked, so it \
-         was not sent. Check whether it is still allowed, and send it again if it is.",
+        "Refused: the permissions of a Fleet session changed at the same moment, possibly of a \
+         session that has nothing to do with this request. The request was not completed, and no \
+         message was sent. Try again.",
     )
 }
 
@@ -238,9 +239,10 @@ tokio::task_local! {
     pub(crate) static DURING_LIVENESS: Box<dyn Fn() -> Liveness>;
 }
 
-/// [`Liveness`] from the OS. A missing start time is `Gone` only when
-/// `kill(pid, 0)` proves the pid absent (`ESRCH`); any other failure to read
-/// it is `Unknown`, never taken for an exit.
+/// [`Liveness`] from the OS. A missing start time is `Gone` only when the OS
+/// proves the pid absent (`ESRCH` on Unix, `process_exists == Some(false)` on
+/// Windows); any other failure to read it is `Unknown`, never taken for an
+/// exit.
 pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
     #[cfg(test)]
     if let Ok(answer) = DURING_LIVENESS.try_with(|check| check()) {
@@ -274,11 +276,23 @@ pub(crate) fn os_liveness(identity: ProcessIdentity) -> Liveness {
                     _ => Liveness::Unknown,
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                missing_start_liveness(fleet_proc::process_exists(identity.pid))
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 Liveness::Unknown
             }
         }
+    }
+}
+
+#[cfg(windows)]
+const fn missing_start_liveness(exists: Option<bool>) -> Liveness {
+    match exists {
+        Some(false) => Liveness::Gone,
+        Some(true) | None => Liveness::Unknown,
     }
 }
 
@@ -577,6 +591,13 @@ impl Credentials {
             inner.prune(identity);
         }
         (inner, status)
+    }
+
+    pub(crate) fn serves_now(&self, process: ProcessIdentity, session: SessionId) -> bool {
+        let (inner, status) = self.probed_process(process);
+        let bindings = inner.processes.get(&process);
+        status == Liveness::Current
+            && bindings.is_some_and(|list| list.iter().any(|(id, _)| *id == session))
     }
 
     /// Atomically snapshots a process's active sessions and sticky floor.
@@ -1717,5 +1738,37 @@ mod tests {
             registry.check(&proof(&stranger, &nonce), &nonce),
             ProofCheck::Unknown
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_liveness_recognizes_exited_process_and_fails_closed() {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        assert_eq!(super::missing_start_liveness(Some(false)), Liveness::Gone);
+        assert_eq!(super::missing_start_liveness(Some(true)), Liveness::Unknown);
+        assert_eq!(super::missing_start_liveness(None), Liveness::Unknown);
+
+        let mut child = Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("spawn child");
+        let pid = child.id();
+        let start_time = fleet_proc::process_start_time(pid).expect("child start time");
+        let identity = ProcessIdentity { pid, start_time };
+        let registry = Credentials::new();
+        let _binding =
+            registry.bind_process(pid, start_time, SessionId::new(), PermissionMode::Ask);
+        assert_eq!(super::os_liveness(identity), Liveness::Current);
+        drop(child.stdin.take());
+        let _ = child.wait().expect("wait child");
+        drop(child);
+        assert_eq!(super::os_liveness(identity), Liveness::Gone);
+        assert_eq!(registry.process_authority(identity), None);
     }
 }

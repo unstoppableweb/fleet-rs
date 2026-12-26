@@ -442,6 +442,7 @@ pub(crate) fn delegation() -> Delegation {
         tool_item: Some(item_id()),
         reason: None,
         results: vec![DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: 1,
             status: DelegationStatus::Completed,
             item: Some(item_id()),
@@ -469,6 +470,7 @@ pub(crate) fn item() -> Item {
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 
@@ -615,7 +617,10 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             id: project_id(),
             default_branch: None,
         },
-        RequestBody::RemoveProject { id: project_id() },
+        RequestBody::RemoveProject {
+            id: project_id(),
+            force: false,
+        },
         RequestBody::UpdateProject {
             source: Some("https://example.com/demo.git".into()),
             allow_unrelated_history: false,
@@ -1147,6 +1152,19 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             number: 42,
             fields: vec!["title".into()],
         },
+        RequestBody::DismissPlan {
+            session: session_id(),
+            request: request_id(),
+        },
+        RequestBody::ListExtensionApprovals { after: None },
+        RequestBody::EditExtensionApproval {
+            key: fleet_core::plugins::ApprovalKey {
+                scope: fleet_core::plugins::ApprovalScope::Project(project_id()),
+                id: "notes".into(),
+                generation: 1,
+            },
+            action: fleet_core::plugins::ApprovalAction::Seen,
+        },
     ]
 }
 
@@ -1534,7 +1552,9 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             dispatch_unconfirmed: None,
             dispatch_repair: None,
             last_turn_user_item: Some(item_id()),
+            last_turn_hosted_message_id: None,
             running_turn_user_item: Some(ItemId::from_uuid(Uuid::from_u128(0x0506))),
+            running_turn_hosted_message_id: None,
         })),
         ResponseBody::Plugins(vec![plugin_entry()]),
         ResponseBody::Plugin(plugin_entry()),
@@ -1551,7 +1571,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             sessions_live: 1,
         }]),
         ResponseBody::SessionPlugins(session_plugins_info()),
-        ResponseBody::ProjectPlugins(plugin_selection()),
+        ResponseBody::ProjectPlugins(plugin_selection().into()),
         ResponseBody::Harnesses(vec![HarnessInfo {
             kind: HarnessKind::Acp,
             agents: vec![
@@ -1887,6 +1907,8 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             structured_content: None,
         }),
         ResponseBody::GithubRead(response::GithubRead::Quota { retry_at: T0 }),
+        ResponseBody::ExtensionApprovals(fleet_core::plugins::ApprovalPage::default()),
+        ResponseBody::ExtensionApprovalEdited("Marked as seen".into()),
     ]
 }
 

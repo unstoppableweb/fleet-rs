@@ -98,10 +98,11 @@ pub(super) struct Env {
     pub(super) shutdown_cutoff: OnceLock<tokio::time::Instant>,
     /// Idempotent creates currently executing in this process.
     pub(super) inflight_ops: Mutex<HashSet<OperationId>>,
-    /// Parked sessions whose reopen waits in the delegates' queue for a live
-    /// session (no deadline): a stop of the session cancels the wait instead
-    /// of finding it "starting" for as long as the queue is.
+    /// Sessions whose reopen waits for the store or for a live session: a
+    /// stop of the session cancels the wait instead of finding it "starting".
     pub(super) queued_opens: Mutex<HashMap<SessionId, CancellationToken>>,
+    /// The reopens and stops of each session that did not end yet.
+    pub(super) reopen_lines: Mutex<HashMap<SessionId, super::admission::ReopenLine>>,
     tab_reads: Mutex<HashMap<SessionId, Weak<AtomicBool>>>,
     /// The delegation broker's hooks, registered once after construction
     /// (the broker needs the manager, so the manager cannot take it).
@@ -207,8 +208,6 @@ pub(super) struct Env {
     pub(crate) compaction_marker_write_pause: TestPause,
     #[cfg(test)]
     pub(crate) lose_submission_ack: AtomicBool,
-    #[cfg(feature = "test-support")]
-    pub(crate) fork_admission_pause: TestPause,
     /// Pauses a fork after admission, before it holds its source
     /// (`SessionManager::fork_admitted_pause`).
     #[cfg(feature = "test-support")]
@@ -382,7 +381,9 @@ pub struct ClosePauses {
     pub retrying: TestPause,
     pub job_inspection: TestPause,
     pub job_closing: TestPause,
+    pub close_accepted: TestPause,
     pub job_start: Arc<TestPause>,
+    pub job_reply: TestPause<String>,
 }
 
 #[cfg(feature = "test-support")]
@@ -630,6 +631,7 @@ impl Env {
         worktrees: Arc<WorktreeService>,
     ) -> Arc<Self> {
         let limits = deps.limits.current();
+        let jobs = super::jobs::Pool::new(deps.supervisor.clone(), &deps.shutdown);
         Arc::new(Self {
             admission: Admission {
                 live: LivePool::new(limits.max_live_sessions),
@@ -638,12 +640,13 @@ impl Env {
             },
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
+            reopen_lines: Mutex::default(),
             tab_reads: Mutex::default(),
-            jobs: super::jobs::Pool::new(deps.supervisor.clone(), &deps.shutdown),
+            index: Index::with_jobs(jobs.clone()),
+            jobs,
             deps,
             drivers,
             worktrees,
-            index: Index::default(),
             counters: Counters::default(),
             turn_signal_tap: super::TurnSignalTap::default(),
             ingest_tap: super::IngestTap::default(),
@@ -711,8 +714,6 @@ impl Env {
             dispatch_pause: TestPause::default(),
             #[cfg(test)]
             lose_submission_ack: AtomicBool::new(false),
-            #[cfg(feature = "test-support")]
-            fork_admission_pause: TestPause::default(),
             #[cfg(feature = "test-support")]
             compaction_preflight_pause: TestPause::default(),
             #[cfg(feature = "test-support")]
@@ -876,6 +877,8 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         if self.armed {
+            // A reopen dropped while it waited did not take its entry back.
+            self.env.queued_opens.lock().remove(&self.id);
             self.env.index.release_opening(self.id, &self.generation);
         }
     }

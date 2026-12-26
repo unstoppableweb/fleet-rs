@@ -7,24 +7,24 @@ mod attach;
 // Uses Unix file-mode and symlink test helpers.
 #[cfg(unix)]
 mod attachments;
-// Uses Unix path test setup for git worktrees.
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod branch_follow;
 // Uses Unix process and socket test helpers.
 #[cfg(unix)]
 mod broker;
-// Uses Unix file-read and path test setup.
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod canopy;
 // Shares helpers from the Unix-only plugins module.
 #[cfg(unix)]
 mod catalog_events;
-// Uses Unix plugin link-farm test setup.
-#[cfg(unix)]
 mod commands;
 #[path = "../common/mod.rs"]
 mod common;
 mod compact;
+#[path = "../common/ipc.rs"]
+mod ipc;
 // Uses Unix GitLog shell wrapper helper.
 #[cfg(unix)]
 mod diff_stats;
@@ -51,13 +51,10 @@ mod plugins;
 // Uses Unix GitLog, symlink, and /tmp test helpers.
 #[cfg(unix)]
 mod projects_worktrees;
-// Uses Unix socket and permission test helpers.
-#[cfg(unix)]
 mod remote_gate;
 mod remote_state;
 mod session_rows;
 // One of every request, from the protocol's own test catalog.
-#[cfg(unix)]
 #[path = "../../../fleet-protocol/tests/common/mod.rs"]
 #[allow(
     clippy::unwrap_used,
@@ -82,8 +79,6 @@ mod scheduled_sends;
 // Helper module used only by Unix-only modules.
 #[cfg(unix)]
 mod send_records;
-// Uses Unix socket and /tmp test helpers.
-#[cfg(unix)]
 mod server;
 mod session_tools;
 // Uses Unix socket, shell, and permission test helpers.
@@ -94,10 +89,14 @@ mod setting_sources;
 #[cfg(unix)]
 mod settings;
 mod shutdown_resume;
-// Uses Unix path test setup for repositories.
+// The fixture sets Unix permissions.
+#[cfg(unix)]
+#[path = "../../../fleet/tests/fixtures/steer_agent.rs"]
+mod steer_agent;
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod tabs_transcripts;
-// Uses Unix path test setup for worktrees.
+// Not enabled on this platform yet.
 #[cfg(unix)]
 mod turn_outcomes;
 #[path = "../common/wait.rs"]

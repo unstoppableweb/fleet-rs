@@ -377,6 +377,24 @@ async fn dedicated_metadata_redacts_the_credential() {
         caps.contains("agent [redacted]") && !caps.contains(&value),
         "unsafe metadata"
     );
+
+    // The vendor key goes back to the agent as it came, also when it has the
+    // text of the credential.
+    let key = "0".repeat(16);
+    let agent = mock("mock")
+        .max_sessions_per_process(1)
+        .env("MOCK_SYSTEM_PROMPT", "1")
+        .env("MOCK_SYSTEM_PROMPT_KEY", key.as_str());
+    let (driver, _) = driver(vec![agent]);
+    let mut request = dedicated_spec("mock");
+    request.system_prompt_append = Some("Be brief.".into());
+    let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+    let events = run_turn(&session, &mut stream, "meta").await;
+    let sent = assistant_texts(&events).pop().unwrap();
+    let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    let expected = serde_json::json!({ key.as_str(): {"systemPrompt": {"append": "Be brief."}} });
+    assert_eq!(sent, expected);
+    driver.shutdown().await;
 }
 
 #[tokio::test]
@@ -425,20 +443,18 @@ async fn dedicated_crash_redacts_stderr_before_reporting() {
     let request = dedicated_spec("mock");
     let value = request.credential.as_ref().unwrap().to_env_value();
     let (_, bare) = value.split_once('.').unwrap();
-    let wrapped = format!("{}\n{}", &bare[..23], &bare[23..]);
-    let agent = mock("mock")
-        .max_sessions_per_process(1)
-        .env("MOCK_ROUTE_VALUE", format!("crash {value} / {wrapped}"));
+    let agent = mock("mock").max_sessions_per_process(1);
     let (driver, _) = driver(vec![agent]);
     let (session, mut stream) = open_spec(&driver, request).await.unwrap();
     session
-        .start_turn(TurnId::new(), TurnInput::text("crashroute"))
+        .start_turn(TurnId::new(), TurnInput::text("crashcredential"))
         .await
         .unwrap();
     let (_, error) = wait_for_exit(&mut stream).await;
     let message = error.unwrap();
     assert!(
-        message.contains("crash [redacted] / [redacted]") && !message.contains(&bare[..16]),
+        message.contains("crash [value of FLEET_SESSION_CREDENTIAL] / [redacted]")
+            && !message.contains(&bare[..16]),
         "unsafe crash error"
     );
     assert!(!log_text(&log).contains(&value), "unsafe stderr log");
@@ -3082,7 +3098,7 @@ async fn authentication_required_is_surfaced_with_the_listed_methods() {
     assert!(message.contains("key (API key)"), "{message}");
     driver.shutdown().await;
 
-    for (listed, methods) in [(true, "key (API key)"), (false, "none listed")] {
+    for listed in [true, false] {
         let mut agent = routed_mock("mock").env("MOCK_AUTH_MESSAGE", "auth-marker");
         if listed {
             agent = agent.env("MOCK_AUTH", "1");
@@ -3094,10 +3110,7 @@ async fn authentication_required_is_surfaced_with_the_listed_methods() {
         let HarnessError::Auth(message) = error else {
             panic!("expected Auth");
         };
-        assert!(
-            message.contains(&format!("available methods: {methods}")),
-            "missing auth methods"
-        );
+        assert!(!message.contains("available methods"));
         assert!(message.contains("run mock login"));
         assert!(message.contains("session/new") && message.contains("-32000"));
         assert!(!message.contains("auth-marker"));
@@ -3279,6 +3292,8 @@ async fn a_prompt_goes_only_on_a_model_the_agent_confirms_and_a_plain_agent_warn
         (notice.code.as_str(), notice.severity),
         ("model_select_failed", Severity::Warning)
     );
+    assert!(notice.message.contains("-32603"));
+    assert!(notice.message.contains("synthetic-settings-private-marker"));
     let events = run_turn(&session, &mut stream, "model").await;
     assert_eq!(assistant_texts(&events).pop().unwrap(), "fast");
     driver.shutdown().await;
@@ -5234,10 +5249,16 @@ async fn routed_process_exit_reports_status() {
 
 #[tokio::test]
 async fn routed_rpc_errors_report_the_failed_operation() {
+    let mut gone = mock("gone");
+    gone.command = "/bin/sh".into();
+    gone.args = vec!["-c".into(), "read line".into()];
     let (driver, _) = driver(vec![
+        gone,
         routed_mock("init").env("MOCK_INIT_ERROR", "1"),
         routed_mock("prompt"),
     ]);
+    let gone = open_spec(&driver, spec("gone")).await.err().unwrap();
+    assert!(gone.to_string().contains("ACP connection closed before"));
     let init = open_spec(&driver, routed_spec("init"))
         .await
         .err()
@@ -5278,6 +5299,135 @@ async fn acp_routed_error_text_is_fixed_for_mode_changes() {
     driver.shutdown().await;
     assert!(!log_text(&trace).contains(MARKER));
     assert!(reply == fixed, "unexpected mode RPC reply");
+}
+
+#[tokio::test]
+async fn agent_text_stays_out_of_routed_notices_and_of_mode_errors() {
+    let agent = routed_mock("mock").env("MOCK_MODES", "1");
+    let (driver, _) = driver(vec![agent.env("MOCK_MODE_IDS", "default,agent-text")]);
+    let mut seen = Vec::new();
+    for request in [routed_spec("mock"), spec("mock")] {
+        let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+        for event in run_turn(&session, &mut stream, "notices").await {
+            if let EventKind::Notice { notice } = event {
+                seen.push(notice.message);
+            }
+        }
+        let refused = session.set_permission_mode(PermissionMode::Plan).await;
+        seen.push(refused.unwrap_err().to_string());
+    }
+    let error = "The agent reported an error. Fleet does not show its text for this session.";
+    let info = "The agent sent a notice. Fleet does not show its text for this session.";
+    let mode = "protocol error: ACP agent has no mode for the permission mode Plan. Choose another permission mode.";
+    let plain = "agent-text: more";
+    assert_eq!(seen, [error, info, mode, plain, plain, mode]);
+}
+
+#[tokio::test]
+async fn model_messages_hold_no_endpoint_secret() {
+    let mut seen = String::new();
+    for (guarded, model, switch) in [
+        (true, "gone-route-token", "MOCK_NONE"),
+        (true, "fast-route-token", "MOCK_SET_CONFIG_FAILS"),
+        (false, "gone-route-token", "MOCK_NONE"),
+        (false, "fast-route-token", "MOCK_SET_CONFIG_FAILS"),
+        (false, "fast-route-token", "MOCK_MODEL_STUCK"),
+    ] {
+        let agent = routed_mock("mock").env("MOCK_MODELS", "1").env(switch, "1");
+        let mut agent = agent.env("MOCK_SELECT_VALUE", "fast-route-token");
+        agent.require_model = guarded;
+        let (driver, _) = driver(vec![agent]);
+        let mut request = routed_spec("mock");
+        request.model = Some(model.into());
+        let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+        let turn = session.start_turn(TurnId::new(), TurnInput::text("ok"));
+        let turn = turn.await;
+        let chosen = session.choose_settings(Some(model.into()), None).await;
+        let replies = format!("{turn:?} {:?}", chosen.err());
+        seen += &replies;
+        let _ = session.close(CloseMode::Stop).await;
+        let start = seen.len();
+        // `Exited` or `UnconfirmedExit`.
+        while !seen[start..].contains("Exit") {
+            let event = format!("{:?}", recv(&mut stream).await);
+            seen += &event;
+        }
+        driver.shutdown().await;
+    }
+    for text in [
+        "asks for model `gone-[redacted]`, and the agent offers no model `gone-[redacted]`",
+        "asks for model `fast-[redacted]`, and setting the model to `fast-[redacted]` failed",
+        "reason: Some(\"the agent offers no model `gone-[redacted]`",
+        "the agent did not take model `gone-[redacted]`",
+        "offers no model matching `gone-[redacted]`; the agent keeps its own",
+        "offers no model matching `gone-[redacted]`\")",
+        "message: \"setting the model to `fast-[redacted]` failed: protocol error: session/set_config_option failed (code -32603); the agent keeps its own\"",
+        "message: \"the agent did not switch the model to `fast-[redacted]`; the agent keeps its own\"",
+    ] {
+        assert!(seen.contains(text), "{text}: {seen}");
+    }
+    assert!(!seen.contains("route-token"), "{seen}");
+}
+
+#[tokio::test]
+async fn menus_hold_no_endpoint_secret_and_a_choice_sends_the_agents_id() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,fleet_harness_acp=warn")
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let agent = routed_mock("mock")
+        .env("MOCK_COMMANDS", "1")
+        .env("MOCK_MODELS", "1")
+        .env("MOCK_SELECT_VALUE", "tiny-route-token")
+        .env("MOCK_MENU_TEXT", "route-token");
+    let (driver, _) = driver(vec![agent]);
+    let (session, mut stream) = open_spec(&driver, routed_spec("mock")).await.unwrap();
+
+    let report = next_report(&mut stream).await;
+    let commands: Vec<_> = report
+        .commands
+        .iter()
+        .map(|c| (c.name.as_str(), &*c.description, &*c.argument_hint))
+        .collect();
+    let review = ("review", "Review [redacted] now", "<[redacted]>");
+    assert_eq!(commands, [review]);
+    let log = log_text(&log);
+    assert!(!log.contains("route-token"), "{log}");
+
+    let models = driver.models(Some("mock")).await;
+    let models: Vec<_> = models.iter().map(|m| (m.id.as_str(), &*m.name)).collect();
+    let expected = [
+        ("fast", "Fast"),
+        ("smart", "Smart"),
+        ("a-route-token", "Model [redacted]"),
+        ("b-route-token", "Model [redacted]"),
+    ];
+    assert_eq!(models, expected);
+    let selects = driver.observed_select_options(Some("mock"), None).unwrap();
+    assert_eq!(selects.len(), 1);
+    assert_eq!(selects[0].name, "Compaction model[redacted]");
+    let value = &selects[0].values[0];
+    let value = (value.id.as_str(), value.name.as_str());
+    assert_eq!(value, ("tiny-route-token", "Compact[redacted]"));
+
+    session.set_model("b-route-token".into()).await.unwrap();
+    let events = run_turn(&session, &mut stream, "model").await;
+    assert_eq!(assistant_texts(&events).pop().unwrap(), "b-route-token");
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unchecked_restore_does_not_name_the_session() {
+    let agent = routed_mock("mock").env("MOCK_RESUME", "1");
+    let (driver, _) = driver(vec![agent.env("MOCK_ENDLESS_LIST", "1")]);
+    let mut request = resuming("mock", "old-route-token");
+    request.resume.as_mut().unwrap().extra = serde_json::json!({ "prompted": true });
+    request.endpoint = routed_spec("mock").endpoint;
+    let (_session, mut stream) = open_spec(&driver, request).await.unwrap();
+    let text = first_notice(&mut stream).await.message;
+    assert!(text.starts_with("the session was not found in"), "{text}");
 }
 
 fn routed_mock(id: &str) -> AcpAgentConfig {
@@ -5785,7 +5935,8 @@ async fn ask_is_refused_when_the_agent_is_stuck_in_a_permissive_mode() {
             .env("MOCK_START_MODE", "acceptEdits"),
     ]);
     let error = open_spec(&driver, spec("mock")).await.expect_err("fails");
-    assert!(matches!(error, HarnessError::Protocol(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("already in a more permissive mode"), "{text}");
     driver.shutdown().await;
 }
 
@@ -8773,7 +8924,7 @@ async fn agy_resume_of_an_unknown_session_fails_the_open() {
     // before any `session/resume` (the strict replay refuses one).
     let error = open_spec(&driver, spec).await.expect_err("unknown id");
     assert!(
-        matches!(&error, HarnessError::Protocol(m) if m.contains("session/list")),
+        matches!(&error, HarnessError::Protocol(m) if m.contains("session/list") && !m.contains("gone")),
         "{error:?}"
     );
     driver.shutdown().await;

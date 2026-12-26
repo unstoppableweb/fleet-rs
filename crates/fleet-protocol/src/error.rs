@@ -22,6 +22,7 @@ pub enum ErrorCode {
     Conflict,
     /// Conditional send refused without side effects; see `actual_state`.
     StateMismatch,
+    StartedCleanupPending,
     /// The daemon (or a dependency) cannot serve the request right now.
     Unavailable,
     /// A capacity limit (admission control, quotas) was hit.
@@ -70,6 +71,11 @@ pub struct ProtoError {
     /// Delivery uses `send_turn.options`, `send_turn.next_turn` or `steer_mid_turn`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_feature: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_accepted: bool,
+    /// Why `remove_project` was refused: what only the mirror has, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_work: Vec<fleet_core::model::LocalWork>,
 }
 
 /// The holder of a retry reservation. This is not connection identity.
@@ -103,6 +109,8 @@ impl ProtoError {
             holder: None,
             actual_state: None,
             unsupported_feature: None,
+            stop_accepted: false,
+            local_work: Vec::new(),
         }
     }
 

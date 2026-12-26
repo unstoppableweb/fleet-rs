@@ -32,6 +32,7 @@ use fleet_core::event::{
     ContentBlock, Delta, EventKind, Item, ItemBody, Notice, PlanEntry, PlanStatus, Role, Severity,
     ToolCall, ToolKind, ToolStatus, TurnOutcome, Usage, UsageScope,
 };
+use fleet_core::session_credential::cut_end;
 use fleet_core::{ItemId, TurnId};
 use fleet_harness::sink::{ApprovalDisplayUpdate, ApprovalItemOrder, HarnessEvent};
 use serde_json::Value;
@@ -449,10 +450,10 @@ impl Normalizer {
             // State, not transcript: the session reports it as
             // `HarnessEvent::Commands` (see `commands_report`).
             SessionUpdate::AvailableCommandsUpdate(_) => {}
-            SessionUpdate::CurrentModeUpdate(u) => debug_notice(
+            SessionUpdate::CurrentModeUpdate(_) => debug_notice(
                 out,
                 "acp_mode_changed",
-                format!("mode is now `{}`", u.current_mode_id),
+                "the agent changed its mode".to_owned(),
             ),
             SessionUpdate::ConfigOptionUpdate(u) => debug_notice(
                 out,
@@ -574,10 +575,14 @@ impl Normalizer {
     }
 
     fn append_text(open: &mut OpenText, text: &str, out: &mut Output) {
+        if open.truncated {
+            return; // A later chunk can hold the rest of a credential.
+        }
         if open.text.len() + text.len() <= MAX_ITEM_TEXT {
             open.text.push_str(text);
-        } else if !open.truncated {
+        } else {
             open.truncated = true;
+            open.text.truncate(cut_end(&open.text, open.text.len()));
             out.push(EventKind::Notice {
                 notice: Notice {
                     severity: Severity::Warning,
@@ -671,6 +676,7 @@ impl Normalizer {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         }
     }
@@ -981,6 +987,7 @@ impl Normalizer {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         });
     }
@@ -1199,6 +1206,7 @@ fn tool_item(entry: &ToolEntry, turn: Option<TurnId>) -> Item {
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 
@@ -1334,11 +1342,7 @@ fn truncate_with(mut s: String, max: usize, mark: &str) -> String {
     if s.len() <= max {
         return s;
     }
-    let mut cut = max;
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    s.truncate(cut);
+    s.truncate(cut_end(&s, max));
     s.push_str(mark);
     s
 }
@@ -1412,24 +1416,34 @@ const MAX_COMMANDS_READ: usize = 1024;
 /// The commands an `available_commands_update` offers, as a report in `/`
 /// syntax. The update replaces the whole list. A name an agent sends with its
 /// slash (`/compact`) is stored without it; an unstructured input hint becomes
-/// the argument hint.
-pub(crate) fn commands_report(update: &acp::AvailableCommandsUpdate) -> CommandReport {
+/// the argument hint. `clean` takes the secrets out of a shown text. The person
+/// types the name, so a command whose name holds a secret is left out and counted.
+pub(crate) fn commands_report(
+    update: &acp::AvailableCommandsUpdate,
+    clean: impl Fn(&str) -> String,
+) -> (CommandReport, usize) {
+    let mut left_out = 0_usize;
     let commands = update
         .available_commands
         .iter()
         .take(MAX_COMMANDS_READ)
-        .map(|command| {
+        .filter_map(|command| {
             let name = command.name.trim().trim_start_matches('/');
-            let info = CommandInfo::new(name, CommandKind::Command)
-                .described(command.description.as_str());
-            match &command.input {
+            if clean(name) != name {
+                left_out += 1;
+                return None;
+            }
+            let info =
+                CommandInfo::new(name, CommandKind::Command).described(clean(&command.description));
+            Some(match &command.input {
                 Some(acp::AvailableCommandInput::Unstructured(input)) => {
-                    info.hinted(input.hint.as_str())
+                    info.hinted(clean(&input.hint))
                 }
                 _ => info,
-            }
+            })
         });
-    CommandReport::new(CommandSyntax::Slash, commands)
+    let report = CommandReport::new(CommandSyntax::Slash, commands);
+    (report, left_out)
 }
 
 fn debug_notice(out: &mut Output, code: &str, message: String) {
@@ -1455,6 +1469,7 @@ mod tests {
         ContentChunk, Plan, PlanEntry as AcpPlanEntry, PlanEntryPriority, ToolCall as AcpToolCall,
         ToolKind as AcpToolKind,
     };
+    use fleet_core::session_credential::SessionCredential;
     use serde_json::json;
 
     use super::*;
@@ -1474,8 +1489,10 @@ mod tests {
             acp::AvailableCommand::new("alpha", "first\n  line"),
             acp::AvailableCommand::new("two words", "cannot be typed"),
             acp::AvailableCommand::new("alpha", "duplicate"),
+            acp::AvailableCommand::new("/run-secret", "the name holds a secret"),
         ]);
-        let report = commands_report(&update);
+        let (report, left_out) = commands_report(&update, |text| text.replace("secret", "-"));
+        assert_eq!(left_out, 1);
         let seen: Vec<_> = report
             .commands
             .iter()
@@ -1723,6 +1740,35 @@ mod tests {
         let out = truncate_preview(big);
         assert!(out.len() <= OUTPUT_PREVIEW_BYTES + TRUNCATION_MARK.len());
         assert!(out.ends_with("[truncated]"));
+    }
+
+    #[test]
+    fn a_cut_text_holds_no_part_of_a_credential() {
+        let id = fleet_core::SessionId::new();
+        let value = SessionCredential::new(id, [0xab; 32]).to_env_value();
+        let pad = " ".repeat(OUTPUT_PREVIEW_BYTES - 50);
+        let mut n = Normalizer::default();
+        let call = AcpToolCall::new("t1", "ls").raw_output(json!(format!("{pad}{value}")));
+        let events = run(&mut n, SessionUpdate::ToolCall(call));
+        let EventKind::ItemUpserted { item } = &events[0] else {
+            panic!("expected upsert");
+        };
+        let ItemBody::ToolCall(call) = &item.body else {
+            panic!("expected tool call");
+        };
+        let whole = call.output == Some(pad + TRUNCATION_MARK);
+        assert!(whole);
+
+        // The chunk with the rest does not fit; a later short one would.
+        let pad = " ".repeat(MAX_ITEM_TEXT - 50);
+        let mut out = Output::default();
+        let first = format!("{pad}{}", &value[..50]);
+        for text in [first.as_str(), &value[50..], "ab"] {
+            n.update(SessionUpdate::AgentMessageChunk(text_chunk(text)), &mut out);
+        }
+        n.flush_text(&mut out);
+        let whole = upserted_text(&out).last() == Some(&pad);
+        assert!(whole);
     }
 
     #[test]

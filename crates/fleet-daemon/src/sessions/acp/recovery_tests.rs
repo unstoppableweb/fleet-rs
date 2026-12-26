@@ -865,10 +865,10 @@ async fn run3_pruning_keeps_unsent_proof_for_a_queued_close_retry() {
             &key,
             OperationChange::FinishOrphanClose {
                 attempt: previous,
-                outcome: Err(OperationFailure {
-                    reason: "synthetic confirmed predecessor".into(),
+                outcome: Err(failure(AcpFailure {
+                    reason: format!("synthetic {id}.{}", "ab".repeat(32)),
                     settled: true,
-                }),
+                })),
             },
         )
         .await
@@ -927,9 +927,73 @@ async fn run3_pruning_keeps_unsent_proof_for_a_queued_close_retry() {
         operation.attempt, previous,
         "NotDispatched preserves the previous retry"
     );
-    assert!(matches!(
-        operation.state,
-        OperationState::Failed { settled: true, .. }
-    ));
+    let reason = format!("synthetic {id}.[redacted]");
+    let fences = env.acp_fences(None).await.unwrap().entries;
+    assert_eq!(fences[0].reason, reason);
+    let settled = true;
+    assert_eq!(operation.state, OperationState::Failed { reason, settled });
     kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_fork_that_was_not_sent_leaves_no_reservation() {
+    use crate::sessions::fork::{ForkAttempt, ForkRequest};
+
+    for case in ["no intent", "ingress", "sent"] {
+        let (_dir, kernel, row, key) = recovery_rig(Arc::default()).await;
+        let env = &kernel.sessions.env;
+        let (source, child) = (row.id, SessionId::new());
+        let reserve = WriteCmd::ReserveFork {
+            child,
+            source,
+            endpoint: row.endpoint,
+        };
+        env.store().write(reserve).await.unwrap();
+        let (unconfirmed, _reply) = tokio::sync::oneshot::channel();
+        let now = Instant::now();
+        let request = ForkRequest {
+            source,
+            source_native_id: row.native.id,
+            admission_deadline: now,
+            unconfirmed,
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let fork = ForkAttempt::new(request, child, cancel, now, true);
+        let link = Some(Arc::downgrade(&fork));
+        let journal = Journal::opening(env, None, None, None, None, link);
+        let started = Arc::clone(&fork);
+        let open = async move {
+            // The adapter reports its process before it records the intent.
+            started.process_started();
+            let attempt = OperationId::new();
+            if case != "no intent" {
+                let work = AcpWork::Fork;
+                journal.begin(&key, source, None, attempt, work).await?;
+            }
+            if case == "ingress" {
+                journal.not_dispatched(&key, attempt).await?;
+            } else if case == "sent" {
+                let failure = AcpFailure {
+                    reason: "synthetic reply".into(),
+                    settled: false,
+                };
+                journal.finish_open(&key, attempt, Err(failure)).await?;
+            }
+            Err(HarnessError::Timeout("ACP provisional ingress"))
+        };
+        let opening = async {
+            let opened = fork.open_native(env, None, open).await;
+            opened.map_err(ServiceError::from)
+        };
+        let error = fork.run(env, opening).await.err().unwrap();
+        assert_eq!(error.code, ErrorCode::Timeout, "{case}: {error:?}");
+        assert_eq!(error.message, "ACP provisional ingress");
+        let left = env
+            .store()
+            .read(move |conn| forks::reservation(conn, child))
+            .await
+            .unwrap();
+        assert_eq!(left.is_some(), case == "sent", "{case}: {left:?}");
+        kernel.shutdown().await;
+    }
 }

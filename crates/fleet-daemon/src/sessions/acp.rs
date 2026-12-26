@@ -1,5 +1,6 @@
 use fleet_core::acp_lifecycle::{Namespace, NativeBinding, NativeKey};
 use fleet_core::model::{HarnessKind, NativeRef, Session, SessionState};
+use fleet_core::session_credential::display_text;
 use fleet_core::{EndpointId, ItemId, OperationId, SessionId, Timestamp};
 use fleet_harness::acp::{AcpFailure, AcpJournal, AcpWork, ForkCommitCheck, ForkDiscardProof};
 use fleet_harness::{HarnessError, SessionSpec};
@@ -26,6 +27,11 @@ mod recovery_tests;
 
 #[cfg(feature = "test-support")]
 pub(super) static ACP_RETRY_INTENT_COMMITTED: std::sync::LazyLock<super::env::TestPause> =
+    std::sync::LazyLock::new(super::env::TestPause::default);
+
+/// Holds the start-up recovery before it clears a session's settled failure.
+#[cfg(feature = "test-support")]
+pub(super) static ACP_RECOVERY_PAUSE: std::sync::LazyLock<super::env::TestPause> =
     std::sync::LazyLock::new(super::env::TestPause::default);
 
 pub(super) struct Journal {
@@ -272,6 +278,9 @@ impl Journal {
                 if let Some(binding) = acp_lifecycle::binding(&snapshot, session)?
                     && let Some(operation) = acp_lifecycle::operation(&snapshot, &binding.key)?
                 {
+                    if clears_on_restore(&operation) {
+                        return Ok(());
+                    }
                     let message = match operation.state {
                         OperationState::Pending => {
                             "ACP native session has an unconfirmed lifecycle operation".into()
@@ -294,6 +303,29 @@ impl Journal {
             })
             .await
             .map_err(unavailable)?;
+        Ok(())
+    }
+
+    async fn clear_settled(&self, key: &NativeKey) -> Result<(), HarnessError> {
+        let read_key = key.clone();
+        let current = self
+            .store
+            .read(move |conn| acp_lifecycle::operation(conn, &read_key))
+            .await
+            .map_err(unavailable)?;
+        if let Some(operation) = current.filter(clears_on_restore) {
+            // The start-up recovery can clear it first. If it is still there,
+            // the next Begin is refused.
+            let _ = self
+                .change(
+                    key,
+                    OperationChange::Reconcile {
+                        attempt: operation.attempt,
+                        proof: Reconciliation::Settled,
+                    },
+                )
+                .await;
+        }
         Ok(())
     }
 
@@ -371,6 +403,16 @@ impl Journal {
     }
 }
 
+/// A settled failure left no native work, so the next Restore replaces it, as
+/// the start-up recovery does. A failed Close stays for its own retry.
+fn clears_on_restore(operation: &acp_lifecycle::Operation) -> bool {
+    operation.kind != OperationKind::Close
+        && matches!(
+            operation.state,
+            OperationState::Failed { settled: true, .. }
+        )
+}
+
 fn unavailable(error: StoreError) -> HarnessError {
     match error {
         StoreError::Refused(reason) => HarnessError::Unavailable(reason),
@@ -397,10 +439,10 @@ fn fence_store_error(
     }
 }
 
-pub(super) fn failure(report: AcpFailure) -> OperationFailure {
+pub(super) fn failure(AcpFailure { reason, settled }: AcpFailure) -> OperationFailure {
     OperationFailure {
-        reason: report.reason,
-        settled: report.settled,
+        reason: display_text(&reason).into(),
+        settled,
     }
 }
 
@@ -654,6 +696,9 @@ impl AcpJournal for Journal {
         work: AcpWork,
     ) -> Result<(), HarnessError> {
         self.reconcile_unsent(key).await?;
+        if matches!(work, AcpWork::Restore) {
+            self.clear_settled(key).await?;
+        }
         let (kind, reply_deadline) = match work {
             AcpWork::Detach => (OperationKind::Detach, None),
             AcpWork::Close(deadline) => (OperationKind::Close, Some(deadline)),
@@ -676,7 +721,7 @@ impl AcpJournal for Journal {
                 .as_ref()
                 .and_then(Weak::upgrade)
                 .ok_or(HarnessError::Closed)?;
-            fork.pin_acp(self.recovery.pin(attempt));
+            fork.pin_acp(attempt, self.recovery.pin(attempt));
             WriteCmd::Batch(vec![
                 change,
                 WriteCmd::ReserveAcpForkOpen {
@@ -707,6 +752,9 @@ impl AcpJournal for Journal {
             .proof
             .lock()
             .insert(attempt, (key.clone(), NativeProof::Unsent));
+        if let Some(fork) = self.fork.as_ref().and_then(Weak::upgrade) {
+            fork.unpin_acp(attempt);
+        }
     }
 
     async fn finish_open(
@@ -1384,6 +1432,8 @@ impl Env {
         {
             return Ok(());
         }
+        #[cfg(feature = "test-support")]
+        ACP_RECOVERY_PAUSE.pause(record.operation.session).await;
         let lookup = key.clone();
         let identity = self
             .store()

@@ -269,6 +269,28 @@ impl PluginStore {
         Ok(read_dir(&path, &verify_options())?)
     }
 
+    pub fn extension_tool(
+        &self,
+        plugin: &PluginRef,
+        name: &str,
+        grants: &[String],
+        tool: &str,
+    ) -> Option<bytes::Bytes> {
+        let path = self.root_path(plugin);
+        if !path.symlink_metadata().ok()?.is_dir() {
+            return None;
+        }
+        let options = ReadDirOptions {
+            limits: FileMapLimits::default(),
+            exclude_names: Vec::new(),
+        };
+        let files = read_dir(&path, &options).ok()?;
+        if root_id(&files) != plugin.id() {
+            return None;
+        }
+        crate::extension::tool_component(files, name, grants, tool)
+    }
+
     /// Re-hashes the root on disk and compares it with its name.
     pub fn verify(&self, plugin: &PluginRef) -> Result<(), StoreError> {
         let files = self.read_root(plugin)?;

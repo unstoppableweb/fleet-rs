@@ -403,6 +403,11 @@ mod platform {
         else {
             return Ok(None);
         };
+        // The kernel gives -1 as the group of a process that has already ended.
+        let fields = contents.rsplit(')').next().unwrap_or_default();
+        if fields.split_ascii_whitespace().nth(2) == Some("-1") {
+            return Ok(None);
+        }
         parse_stat(&contents)
             .map(Some)
             .ok_or_else(|| invalid_process_data(pid, "malformed /proc stat"))
@@ -607,6 +612,21 @@ mod platform {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             });
             assert!(matches!(denied, Ok(None)), "PermissionDenied stays skipped");
+        }
+
+        /// A process that has ended has no group any more: the kernel writes
+        /// `-1` for it, with no parent and no session.
+        #[test]
+        fn an_ended_process_is_skipped_and_a_cut_stat_is_an_error() {
+            let rest = "0 -1 4194564 0 0 0 0 0 0 0 0 20 0 0 0 7310 0 0";
+            let read = |text: String| process_stat(LISTED_PID, |_| Ok(text));
+            let ended = read(format!("123 (a) b) X 0 -1 -1 {rest}"));
+            assert!(matches!(ended, Ok(None)), "{ended:?}");
+            let runs = read(format!("123 (a) b) S 1 77 77 {rest}"));
+            assert!(matches!(runs, Ok(Some(stat)) if stat.process_group == 77));
+            for cut in ["", "123 (a) b) S 1 77 77"] {
+                assert!(read(cut.into()).is_err(), "{cut:?}");
+            }
         }
     }
 }
@@ -1102,6 +1122,9 @@ mod platform {
 }
 
 #[cfg(windows)]
+pub(crate) use platform::{query_process_image_path, same_sid, user_sid};
+
+#[cfg(windows)]
 mod platform {
     use std::collections::{HashMap, HashSet};
     use std::ffi::{OsString, c_void};
@@ -1593,7 +1616,7 @@ mod platform {
         }
     }
 
-    pub(super) struct TokenIdentity {
+    pub(crate) struct TokenIdentity {
         user_sid: UserSid,
         logon_id: LogonId,
     }
@@ -3051,6 +3074,15 @@ mod platform {
         })
     }
 
+    pub(crate) fn user_sid() -> io::Result<(TokenIdentity, PSID)> {
+        let id = current_token_identity().map_err(|e| io::Error::other(e.to_string()))?;
+        let sid = id.user_sid.psid();
+        Ok((id, sid))
+    }
+    pub(crate) fn same_sid(own: &TokenIdentity, h: BorrowedHandle<'_>) -> Option<bool> {
+        let r = query_token_identity(h.as_raw_handle().cast()).ok()?;
+        Some(r.user_sid.equals(&own.user_sid))
+    }
     pub(super) fn current_token_identity() -> Result<TokenIdentity> {
         // SAFETY: `GetCurrentProcess` returns the pseudo-handle for the current process.
         let current = unsafe { GetCurrentProcess() };
@@ -3342,7 +3374,7 @@ mod platform {
         Ok(processes)
     }
 
-    fn query_process_image_path(handle: BorrowedHandle<'_>) -> Option<PathBuf> {
+    pub(crate) fn query_process_image_path(handle: BorrowedHandle<'_>) -> Option<PathBuf> {
         let mut cap = INITIAL_IMAGE_NAME_CAP;
         while cap <= MAX_IMAGE_NAME_CAP {
             let mut buf = vec![0u16; cap];
