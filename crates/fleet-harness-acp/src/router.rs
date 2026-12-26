@@ -1803,10 +1803,6 @@ impl Router {
             return;
         }
         self.stalled_routes.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!(
-            session = id,
-            "session input backlog exceeded its bounds; dropping its route"
-        );
         (route.on_stall)(route.token);
         self.detach_dispatch(id, route.token);
     }
@@ -1823,7 +1819,7 @@ impl Router {
             // A model or effort reply for a session that is not open (parked,
             // closed): the next open's reply is authoritative and reconciles
             // it (the session's hold reports the pair the agent runs then).
-            tracing::debug!(session = id, "a late setting reply found no open session");
+            tracing::debug!("a late setting reply found no open session");
         }
     }
 
