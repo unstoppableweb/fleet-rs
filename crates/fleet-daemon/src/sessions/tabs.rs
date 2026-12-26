@@ -146,11 +146,14 @@ impl ValidatedSettings {
 
 impl RowPatch {
     /// Taken where no other edit can change `row` before this one is applied.
-    pub(super) fn for_row(mut self, row: &Session) -> Self {
+    /// Boxed: the futures that hold it are large.
+    pub(super) fn for_row(&self, row: &Session) -> Box<Self> {
         let raises = |mode: PermissionMode| !mode.within(row.reopen_mode());
-        self.permission_mode
-            .take_if(|mode| self.lower_only && raises(*mode));
-        self
+        let mut patch = Box::new(self.clone());
+        if self.lower_only && self.permission_mode.is_some_and(raises) {
+            patch.permission_mode = None;
+        }
+        patch
     }
 
     fn restore(&self) -> Option<&Restore> {
@@ -666,7 +669,7 @@ impl Env {
     ) -> ServiceResult<Session> {
         patch.refuse_at_shutdown(self.is_closing())?;
         let mut row = self.load(id).await?;
-        let patch = &patch.clone().for_row(&row);
+        let patch = &*patch.for_row(&row);
         patch.check_settings(&row, false)?;
         // After the load's await, until no floor was lowered while the check
         // ran, and with none before the write.
