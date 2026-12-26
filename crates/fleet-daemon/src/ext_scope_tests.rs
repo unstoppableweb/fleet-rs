@@ -17,7 +17,19 @@ use crate::plugins::SelectionChange;
 use crate::test_gate::{Gate, Switch};
 use crate::{DaemonConfig, DriverRegistry, Paths, test_support, test_tempdir};
 
-const COMPONENT: &[u8] = b"\0asm\x0d\0\x01\0";
+static COMPONENT: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let guest = include_str!("../../fleet-ext-host/fixtures/guest.wat");
+    wat::parse_str(guest.replace(
+        "      i32.const 0)",
+        "      (i32.store8 (i32.const 64) (i32.add (i32.load8_u (i32.const 64)) (i32.const 1)))
+        i32.const 0)",
+    ))
+    .unwrap()
+});
+pub(crate) static DURING_START: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static BEFORE_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(crate) static AFTER_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static AFTER_REPLY: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static BEFORE_RECHECK: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static AFTER_REFUSAL: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::default);
@@ -73,7 +85,7 @@ impl Fixture {
             r#"{"name":"notes"}"#,
         )
         .unwrap();
-        fs::write(path.join("extension.wasm"), COMPONENT).unwrap();
+        fs::write(path.join("extension.wasm"), COMPONENT.as_slice()).unwrap();
         let manifest = r"
             api = '0.1'
             grants = ['tools', 'ui.session_panel']
@@ -225,6 +237,23 @@ impl Fixture {
             .await;
     }
 
+    async fn lower(&self) {
+        use fleet_core::Change;
+        let row = self
+            .kernel
+            .sessions
+            .update_settings(
+                self.id,
+                Change::Keep,
+                Change::Keep,
+                Some(PermissionMode::Ask),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.permission_mode, PermissionMode::Ask);
+    }
+
     fn lower_other_floor(&self) -> crate::credentials::ProcessGuard {
         let other = ProcessIdentity {
             pid: u32::MAX,
@@ -321,23 +350,7 @@ async fn reapproval_after_an_authority_change_does_not_reverse_a_refusal() {
 
 #[tokio::test]
 async fn lower_mode_during_read_refuses() {
-    let result = during_read(async |rig| {
-        use fleet_core::Change;
-        let row = rig
-            .kernel
-            .sessions
-            .update_settings(
-                rig.id,
-                Change::Keep,
-                Change::Keep,
-                Some(PermissionMode::Ask),
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(row.permission_mode, PermissionMode::Ask);
-    })
-    .await;
+    let result = during_read(async |rig| rig.lower().await).await;
     assert!(refused(result));
 }
 
@@ -407,8 +420,8 @@ async fn an_approved_session_is_admitted_once() {
         Some(admission.session),
         rig.ctx().tool_credential_generation
     );
-    assert_ne!(admission.activation, 0);
-    assert_eq!(admission.component, COMPONENT);
+    assert_ne!(admission.scope.activation, 0);
+    assert_eq!(admission.component, COMPONENT.as_slice());
     assert_eq!(admission.tool, "add");
     assert_eq!(admission.arguments, "{}");
     assert_eq!(rig.record().await, before);
@@ -425,9 +438,29 @@ async fn an_equal_approval_keeps_the_store() {
         .await
         .unwrap();
     let second = rig.call(&rig.ctx()).await.unwrap();
-    assert_ne!(first.activation, second.activation);
+    assert_eq!(first.scope.activation, second.scope.activation);
     assert!(Arc::ptr_eq(&first.scope, &second.scope));
     assert!(!first.scope.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_withdrawal_can_retire_the_scope() {
+    let rig = approved().await;
+    let first = rig.scope().await;
+    let saved = rig.record().await;
+    let mut withdrawn = saved.clone();
+    withdrawn.selection.extensions.clear();
+    let result = rig
+        .kernel
+        .deps
+        .plugins
+        .insert_duplicate_selection(rig.id, withdrawn)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(saved, rig.record().await);
+    assert!(first.retired.is_cancelled());
+    assert_ne!(first.activation, rig.scope().await.activation);
     rig.kernel.shutdown().await;
 }
 
@@ -558,7 +591,7 @@ async fn replacing_a_wrapper_with_a_managed_server_retires_its_scope() {
         r#"{"mcpServers":{"search":{"command":"npx","args":["-y","sample-mcp"]}}}"#,
     )
     .unwrap();
-    fs::write(path.join("extension.wasm"), COMPONENT).unwrap();
+    fs::write(path.join("extension.wasm"), COMPONENT.as_slice()).unwrap();
     fs::copy(
         rig.dir.path().join("notes/fleet-extension.toml"),
         path.join("fleet-extension.toml"),
@@ -660,6 +693,287 @@ async fn a_closed_session_leaves_no_store() {
         rig.kernel.shutdown().await;
         assert!(retired);
     }
+}
+
+struct Calls {
+    workers: ExtWorkers,
+    dispatch: Dispatch,
+}
+
+impl Calls {
+    fn new() -> Self {
+        Self {
+            workers: crate::ext_worker::tests::built(),
+            dispatch: Dispatch::default(),
+        }
+    }
+
+    async fn invoke(&self, rig: &Fixture) -> Result<Value, WorkerError> {
+        let ctx = rig.ctx();
+        let call = rig.call(&ctx).await.unwrap();
+        self.dispatch
+            .invoke(&self.workers, &rig.kernel, &ctx, call)
+            .await
+    }
+
+    async fn count(&self, rig: &Fixture, expected: &str) {
+        let reply = self.invoke(rig).await.unwrap();
+        assert_eq!(reply["output"]["tool"]["Ok"], expected, "{reply}");
+    }
+
+    async fn replace(&self, rig: &Fixture, edit: impl AsyncFnOnce()) {
+        let first = rig.scope().await;
+        let (reached, release) = AFTER_REPLY.arm(rig.id);
+        let mut old = Box::pin(self.invoke(rig));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut old => panic!("call ended before the pause: {result:?}"),
+        }
+        edit().await;
+        let ctx = rig.ctx();
+        let replacement = rig.call(&ctx).await.unwrap();
+        assert!(first.retired.is_cancelled());
+        assert_ne!(first.activation, replacement.scope.activation);
+        let mut next =
+            Box::pin(
+                self.dispatch
+                    .invoke(&self.workers, &rig.kernel, &ctx, replacement),
+            );
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        release.send(()).unwrap();
+        assert_eq!(old.await, denied(true));
+        assert_eq!(next.await.unwrap()["output"]["tool"]["Ok"], "1");
+    }
+
+    async fn paused(
+        &self,
+        rig: &Fixture,
+        gate: &Gate,
+        edit: impl AsyncFnOnce(),
+    ) -> Result<Value, WorkerError> {
+        let (reached, release) = gate.arm(rig.id);
+        let mut call = Box::pin(self.invoke(rig));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut call => panic!("call ended before the pause: {result:?}"),
+        }
+        edit().await;
+        release.send(()).unwrap();
+        call.await
+    }
+}
+
+async fn approved() -> Fixture {
+    Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await
+}
+
+async fn approve_again(rig: &Fixture) {
+    rig.kernel
+        .sessions
+        .change_plugins(rig.id, rig.approval(true))
+        .await
+        .unwrap();
+}
+
+fn denied(may_have_run: bool) -> Result<Value, WorkerError> {
+    Err(WorkerError::Denied { may_have_run })
+}
+
+#[tokio::test]
+async fn a_large_argument_starts_nothing() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    let ctx = rig.ctx();
+    let args = json!({"text":"\\".repeat(fleet_protocol::extension::MAX_FRAME / 4)});
+    let call = rig
+        .kernel
+        .admit_extension(&ctx, "notes", "add", &args)
+        .await
+        .unwrap();
+    let result = calls
+        .dispatch
+        .invoke(&calls.workers, &rig.kernel, &ctx, call)
+        .await;
+    assert_eq!(result, denied(false));
+    assert!(calls.dispatch.0.lock().await.is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_withdrawal_during_worker_start_prevents_open() {
+    let rig = approved().await;
+    let mut calls = Calls::new();
+    calls.workers.pause_start = Some(rig.id);
+    let (mut sent, release) = AFTER_WRITE.arm(rig.id);
+    release.send(()).unwrap();
+    let result = calls
+        .paused(&rig, &DURING_START, async || rig.withdraw().await)
+        .await;
+    assert_eq!(result, denied(false));
+    assert!(sent.try_recv().is_err(), "the worker got an open");
+    let slot = calls.dispatch.0.lock().await;
+    assert!(slot.as_ref().unwrap().stores.is_empty());
+    drop(slot);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_withdrawal_before_the_first_byte_wins() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    let (mut sent, release) = AFTER_WRITE.arm(rig.id);
+    let result = calls
+        .paused(&rig, &BEFORE_WRITE, async || {
+            rig.withdraw().await;
+            release.send(()).unwrap();
+        })
+        .await;
+    assert!(sent.try_recv().is_err(), "the worker got an invoke");
+    assert_eq!(result, denied(false));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_withdrawal_during_a_call_drops_the_reply() {
+    let rig = approved().await;
+    let other = approved().await;
+    let calls = Calls::new();
+    calls.count(&other, "1").await;
+    let result = calls
+        .paused(&rig, &AFTER_REPLY, async || rig.withdraw().await)
+        .await;
+    assert_eq!(result, denied(true));
+    calls.count(&other, "2").await;
+    rig.kernel.shutdown().await;
+    other.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_lower_mode_during_a_call_drops_the_reply() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    let scope = rig.scope().await;
+    let result = calls
+        .paused(&rig, &AFTER_REPLY, async || rig.lower().await)
+        .await;
+    assert_eq!(result, denied(true));
+    assert!(!scope.retired.is_cancelled());
+    assert_eq!(
+        calls.dispatch.0.lock().await.as_ref().unwrap().stores.len(),
+        1
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_lower_mode_before_the_first_byte_refuses() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    let result = calls
+        .paused(&rig, &BEFORE_WRITE, async || rig.lower().await)
+        .await;
+    assert_eq!(result, denied(false));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_withdrawn_call_that_is_too_slow_stops_the_worker() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    let (sent, _hold) = AFTER_WRITE.arm(rig.id);
+    let mut call = Box::pin(calls.invoke(&rig));
+    tokio::select! {
+        ready = sent => ready.unwrap(),
+        result = &mut call => panic!("call did not reach the worker: {result:?}"),
+    }
+    rig.withdraw().await;
+    assert_eq!(
+        call.await,
+        Err(WorkerError::Ended {
+            cause: crate::ext_worker::End::TimeLimit,
+            may_have_run: true,
+        })
+    );
+    crate::ext_worker::tests::all_slots_return(&calls.workers).await;
+    assert!(refused(rig.call(&rig.ctx()).await));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_withdrawal_returns_while_the_call_runs() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    let result = calls
+        .paused(&rig, &AFTER_WRITE, async || rig.withdraw().await)
+        .await;
+    assert_eq!(result, denied(true));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_approval_given_again_never_uses_the_old_store() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    approve_again(&rig).await;
+    calls.count(&rig, "2").await;
+    calls
+        .replace(&rig, async || {
+            rig.withdraw().await;
+            approve_again(&rig).await;
+        })
+        .await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_reopened_session_never_gets_the_old_reply() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls
+        .replace(&rig, async || {
+            rig.kernel.sessions.park(rig.id).await.unwrap();
+            rig.kernel
+                .sessions
+                .resume(
+                    &RequestCtx::internal(),
+                    rig.id,
+                    fleet_protocol::StopScope::Session,
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_idle_withdrawal_closes_its_store() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let watcher = {
+        let mut slot = calls.dispatch.0.lock().await;
+        slot.as_mut().unwrap().stores[0].watcher.take().unwrap()
+    };
+    rig.withdraw().await;
+    watcher.await.expect("the retirement watcher did not run");
+    let slot = calls.dispatch.0.lock().await;
+    assert!(slot.as_ref().unwrap().stores.is_empty());
+    drop(slot);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn repeated_approvals_do_not_exhaust_store_capacity() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    for _ in 0..=fleet_protocol::extension::MAX_STORES {
+        calls.count(&rig, "1").await;
+        rig.withdraw().await;
+        approve_again(&rig).await;
+    }
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]

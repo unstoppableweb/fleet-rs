@@ -21,7 +21,7 @@ fn workers(program: &Path) -> ExtWorkers {
     ExtWorkers::new(Supervisor::new(), CancellationToken::new(), program.into()).unwrap()
 }
 
-fn built() -> ExtWorkers {
+pub(crate) fn built() -> ExtWorkers {
     let deps = std::env::current_exe().unwrap();
     let program = deps.parent().unwrap().with_file_name(WORKER);
     assert!(
@@ -157,7 +157,7 @@ fn free(workers: &ExtWorkers) -> (usize, usize) {
 }
 
 /// The slots come back only after the confirmed exit.
-async fn all_slots_return(workers: &ExtWorkers) {
+pub(crate) async fn all_slots_return(workers: &ExtWorkers) {
     let start = Instant::now();
     while free(workers) != (MAX_WORKERS, MAX_COMPILES) {
         assert!(start.elapsed() < LONG, "slots: {:?}", free(workers));

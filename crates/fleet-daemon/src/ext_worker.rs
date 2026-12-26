@@ -1,11 +1,12 @@
 //! Starts and supervises extension workers (ARCHITECTURE, "Standalone extension
-//! worker"). Nothing in the product calls this module yet.
+//! worker"). There is no client entry point yet.
 //!
 //! One exchange runs at a time, and its reply must have the id of its request. An
 //! uncertain order always ends the worker.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ use parking_lot::Mutex;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::codec::{Decoder as _, Encoder as _};
@@ -58,6 +59,8 @@ pub enum WorkerError {
     /// The worker did not accept the component. Holds its reply.
     #[error("the extension worker refused the component")]
     Refused(Value),
+    #[error("extension call denied (may have run: {may_have_run})")]
+    Denied { may_have_run: bool },
     /// `may_have_run` is true once a byte of an `invoke` was written. Such a call
     /// is never sent again.
     #[error("the extension worker ended ({cause:?})")]
@@ -268,6 +271,8 @@ fn watch(shared: Arc<Shared>, sample: Sample, ready: &mpsc::Sender<()>) {
 /// Starts workers. One per daemon, because it owns the slots.
 #[derive(Debug, Clone)]
 pub struct ExtWorkers {
+    #[cfg(test)]
+    pub(crate) pause_start: Option<fleet_core::SessionId>,
     supervisor: Supervisor,
     program: PathBuf,
     slots: Slots,
@@ -289,6 +294,8 @@ impl ExtWorkers {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(Self {
+            #[cfg(test)]
+            pause_start: None,
             supervisor,
             program,
             slots: Slots {
@@ -342,6 +349,11 @@ impl ExtWorkers {
         let worker = launched.ok().and_then(Result::ok).flatten();
         let mut worker = worker.ok_or(failure)?;
         worker.upload(component).await?;
+        #[cfg(test)]
+        if let Some(id) = self.pause_start {
+            crate::ext_scope::tests::DURING_START.pause(id).await;
+            worker.pause = Some(id);
+        }
         slots.compile_ended();
         cancel.disarm();
         Ok(worker)
@@ -421,6 +433,8 @@ fn launch(
         stdout,
         input: BytesMut::new(),
         id: 0,
+        #[cfg(test)]
+        pause: None,
     })
 }
 
@@ -454,6 +468,8 @@ pub struct Worker {
     input: BytesMut,
     /// The id of the last request.
     id: u64,
+    #[cfg(test)]
+    pub(crate) pause: Option<fleet_core::SessionId>,
 }
 
 impl Drop for Worker {
@@ -471,7 +487,7 @@ impl Worker {
             .map(|chunk| json!({"op": "chunk", "data": BASE64.encode(chunk)}));
         let compile = json!({"op": "compile"});
         for request in std::iter::once(begin).chain(chunks).chain([compile]) {
-            let reply = self.request(&request).await?;
+            let reply = self.request(&request, None).await?;
             if reply != json!({"ok": true}) {
                 return Err(WorkerError::Refused(reply));
             }
@@ -482,15 +498,27 @@ impl Worker {
     /// Sends one `open`, `invoke` or `close` and returns the reply, also an error
     /// reply of the worker. If this future is dropped, the worker ends.
     pub async fn exchange(&mut self, request: &Value) -> Result<Value, WorkerError> {
+        self.guarded(request, None).await
+    }
+
+    pub(crate) async fn guarded(
+        &mut self,
+        request: &Value,
+        caller: Option<&crate::ext_scope::CallerCheck<'_>>,
+    ) -> Result<Value, WorkerError> {
         self.shared.state.lock().deadline = Some(Instant::now() + EXCHANGE_LIMIT);
-        let reply = self.request(request).await?;
+        let reply = self.request(request, caller).await?;
         if reply["error"] == "protocol" {
             self.shared.end(End::Protocol);
         }
         Ok(reply)
     }
 
-    async fn request(&mut self, request: &Value) -> Result<Value, WorkerError> {
+    async fn request(
+        &mut self,
+        request: &Value,
+        caller: Option<&crate::ext_scope::CallerCheck<'_>>,
+    ) -> Result<Value, WorkerError> {
         let shared = Arc::clone(&self.shared);
         let mut guard = EndOnDrop(Arc::clone(&shared), Some(End::Stopped));
         let mut sent = 0;
@@ -503,15 +531,17 @@ impl Worker {
         }
         let answer = tokio::select! {
             biased;
-            answer = self.transfer(request, &mut sent) => answer,
+            answer = self.transfer(request, &mut sent, caller) => answer,
             cause = shared.overdue() => Err(cause),
         };
         let mut state = shared.state.lock();
         let result = state.take(|| {
-            let answer = answer?;
+            let Some(answer) = answer? else {
+                return Ok(None);
+            };
             self.silent()?;
             let good = answer.id == self.id && expected(&request["op"], &answer.reply);
-            good.then_some(answer.reply).ok_or(End::Protocol)
+            good.then_some(Some(answer.reply)).ok_or(End::Protocol)
         });
         // The clock of a start runs until the compile ends.
         if result.is_ok() && request["op"] != "begin" && request["op"] != "chunk" {
@@ -521,7 +551,9 @@ impl Worker {
         match result {
             Ok(reply) => {
                 guard.1 = None;
-                Ok(reply)
+                reply.ok_or(WorkerError::Denied {
+                    may_have_run: false,
+                })
             }
             Err(cause) => Err(error(shared.end(cause), sent)),
         }
@@ -536,7 +568,12 @@ impl Worker {
         poll_output(&self.stdout)
     }
 
-    async fn transfer(&mut self, request: &Value, sent: &mut usize) -> Result<Answer, End> {
+    async fn transfer(
+        &mut self,
+        request: &Value,
+        sent: &mut usize,
+        caller: Option<&crate::ext_scope::CallerCheck<'_>>,
+    ) -> Result<Option<Answer>, End> {
         self.silent()?;
         self.id += 1;
         let request = json!({"id": self.id, "request": request});
@@ -548,12 +585,29 @@ impl Worker {
             .map_err(|_| End::Protocol)?;
         let stdin = self.stdin.as_mut().ok_or(End::Stopped)?;
         while !output.is_empty() {
-            let count = stdin.write(&output).await.map_err(|_| End::WorkerEnded)?;
+            let write = if let Some(check) = caller.filter(|_| *sent == 0) {
+                let result = check
+                    .run(|cx| Pin::new(&mut *stdin).poll_write(cx, &output[..1]))
+                    .await;
+                let Some(result) = result else {
+                    return Ok(None);
+                };
+                result
+            } else {
+                stdin.write(&output).await
+            };
+            let count = write.map_err(|_| End::WorkerEnded)?;
             if count == 0 {
                 return Err(End::WorkerEnded);
             }
             *sent += count;
             output.advance(count);
+        }
+        #[cfg(test)]
+        if request["request"]["op"] != "close"
+            && let Some(id) = self.pause.take()
+        {
+            crate::ext_scope::tests::AFTER_WRITE.pause(id).await;
         }
         loop {
             if let Some(frame) = codec.decode(&mut self.input).map_err(|_| End::Protocol)? {
@@ -561,7 +615,9 @@ impl Worker {
                 if frame.codec != Codec::Json || !frame.payload.starts_with(b"{") {
                     return Err(End::Protocol);
                 }
-                return serde_json::from_slice(&frame.payload).map_err(|_| End::Protocol);
+                return serde_json::from_slice(&frame.payload)
+                    .map(Some)
+                    .map_err(|_| End::Protocol);
             }
             let count = self.stdout.read_buf(&mut self.input).await;
             if count.map_err(|_| End::WorkerEnded)? == 0 {
@@ -580,4 +636,4 @@ impl Worker {
 
 #[cfg(test)]
 #[path = "ext_worker_tests.rs"]
-mod tests;
+pub(crate) mod tests;
