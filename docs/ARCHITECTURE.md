@@ -10040,8 +10040,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
   it may have it. This holds for a refusal, an unknown dispatch, a stop or
   failure of the recipient, a report wait that ends without a confirmation,
-  and a forced worktree removal. The notice starts no turn. A shutdown sends
-  none: queued mail is in memory only.
+  and a forced worktree removal. A message whose send had an unknown result
+  keeps that mark when it goes back into the queue, so a later loss is always
+  `delivery_unknown`. The notice starts no turn. It is posted once, without a
+  second try. Queued mail is in memory only: a crash or a restart loses it, and
+  at a shutdown the notice can be missing. A message whose turn is stored
+  before the agent refuses it can also be lost without a notice.
   Dropped mail logs at `warn` on `fleet::audit`, without message text:
   mail outside its sender's reach logs sender, target and the floor and
   ceiling modes; mail refused at delivery logs sender, target and the

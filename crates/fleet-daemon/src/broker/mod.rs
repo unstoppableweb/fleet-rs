@@ -364,6 +364,7 @@ pub(crate) struct Gates {
     /// `run_spawn` of a child of this parent, after its launch and before it
     /// takes the spawn off the registry (where a late stop lands).
     pub(crate) launched: crate::test_gate::Gate,
+    pub(crate) delegation_answer: crate::test_gate::Gate,
 }
 
 /// The set of sessions the broker holds something for (see [`Inner`]).

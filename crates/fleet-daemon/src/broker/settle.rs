@@ -865,6 +865,7 @@ impl Inner {
     /// it (`true`), or does not have it. Starts no turn.
     pub(super) fn tell_senders(self: &Arc<Self>, to: SessionId, gone: Vec<(Mail, bool)>) {
         for (mail, may_have) in gone {
+            let may_have = may_have || mail.may_have;
             let (code, end) = [
                 ("held_turn_not_sent", "The agent did not get it."),
                 ("delivery_unknown", "The agent may have it."),
