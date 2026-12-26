@@ -12,3 +12,4 @@ pub(crate) const MAX_LIFT: usize = 256 * 1024;
 pub(crate) const FUEL: u64 = 10_000_000;
 pub(crate) const TICK_MS: u64 = 10;
 pub(crate) const DEADLINE_MS: u64 = 2_000;
+pub(crate) const PARENT_CHECK_MS: u64 = 20;
