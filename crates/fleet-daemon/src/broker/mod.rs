@@ -910,7 +910,7 @@ impl SessionHooks for Hooks {
             }
             st.away.insert(session, state::Away::Stopped);
             st.drop_batch(session);
-            inner.tell_senders(session, st.take_mail(session));
+            inner.tell_senders(session, st.take_mail(session), None);
             inner.interest_changed(&st, session);
         }
     }
@@ -1093,7 +1093,7 @@ impl Broker {
                 for (mail, _) in &gone {
                     tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail for forced worktree removal");
                 }
-                self.inner.tell_senders(id, gone);
+                self.inner.tell_senders(id, gone, None);
                 self.inner.interest_changed(&state, id);
             } else if state.mail.contains_key(&id) {
                 return Err(ServiceError::conflict(format!(
@@ -1113,6 +1113,11 @@ impl Broker {
     #[cfg(feature = "test-support")]
     pub async fn pause_notice_claim_for_test(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         self.inner.notice_claim_gate.write().await
+    }
+
+    #[cfg(feature = "test-support")]
+    pub async fn deliver_report_for_test(&self, id: SessionId) -> bool {
+        self.inner.deliver_now(id).await == Some(notice::Delivery::Delivered)
     }
 
     #[cfg(feature = "test-support")]

@@ -85,6 +85,7 @@ pub(super) struct Sender {
     pub(super) provenance: Provenance,
     pub(super) guard: Option<SendGuard>,
     pub(super) interactive_person: bool,
+    pub(super) local_person: bool,
     pub(super) origin: OpenOrigin,
 }
 
@@ -195,7 +196,7 @@ impl Actor {
                     None,
                     false,
                     false,
-                    sender.interactive_person,
+                    (sender.interactive_person, sender.local_person),
                     false,
                     sender.origin,
                 ),
@@ -209,9 +210,13 @@ impl Actor {
             .await;
         if self.held_start.take().is_some() {
             if let Err(CallError::Rejected(error)) = result
-                && error.unsent_cause == Some(UnsentCause::HeldSenderRefused)
+                && let Some(reason) = match error.unsent_cause {
+                    Some(UnsentCause::HeldSenderRefused) => Some("Sender permission changed."),
+                    Some(UnsentCause::SlackLevelEnded) => Some(error.message.as_str()),
+                    _ => None,
+                }
             {
-                self.held_input_notice(turn, "held_turn_not_sent", "Sender permission changed.")
+                self.held_input_notice(turn, "held_turn_not_sent", reason)
                     .await;
                 self.flush_items().await;
                 self.note_held_input_end(turn, true);

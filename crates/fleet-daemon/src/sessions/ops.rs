@@ -79,6 +79,7 @@ pub(super) struct FirstTurnSpec {
     pub(super) scheduled: bool,
     retry_busy: bool,
     pub(super) interactive_person: bool,
+    pub(super) local_person: bool,
     reopen_history: Option<SourceHold>,
     /// Announce a refusal on the session (see `FirstTurn::announce_failure`).
     pub(super) announce_failure: bool,
@@ -114,6 +115,7 @@ impl From<FirstTurn> for FirstTurnSpec {
             scheduled: turn.scheduled,
             retry_busy: turn.retry_busy,
             interactive_person: turn.interactive_person,
+            local_person: turn.local_person,
             reopen_history: None,
             announce_failure: turn.announce_failure,
             confirm_startup_effort: turn.confirm_startup_effort,
@@ -372,6 +374,7 @@ pub(super) struct TurnPlan {
     pub(super) send: Option<super::OwnedSend>,
     pub(super) hold_policy: HoldPolicy,
     pub(super) interactive_person: bool,
+    pub(super) local_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
     pub(super) guard: Option<SendGuard>,
     pub(super) commit_check: Option<crate::reach::CommitCheck>,
@@ -512,6 +515,7 @@ impl Env {
                                         scheduled: plan.scheduled,
                                         dequeued: dequeued.clone(),
                                         interactive_person: plan.interactive_person,
+                                        local_person: plan.local_person,
                                         handoff_deferred: plan.handoff_deferred,
                                         guard: plan.guard.clone(),
                                         commit_check: plan.commit_check.clone(),
@@ -1177,6 +1181,7 @@ impl Env {
             scheduled: plan.scheduled,
             retry_busy,
             interactive_person: plan.interactive_person,
+            local_person: plan.local_person,
             reopen_history,
             announce_failure: false,
             confirm_startup_effort: false,
@@ -1798,6 +1803,7 @@ impl Env {
                 scheduled: f.scheduled,
                 retry_busy: f.retry_busy,
                 interactive_person: f.interactive_person,
+                local_person: f.local_person,
             }),
             on_failure: OnFailure::Repark,
             admitted,
@@ -1890,7 +1896,7 @@ impl Env {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        answer: (bool, OpenOrigin),
+        answer: (bool, OpenOrigin, bool),
     ) -> ServiceResult<()> {
         let row = self.get_session(id).await?;
         let kept = row.pending_plan.filter(|p| p.request == request);
@@ -1953,7 +1959,7 @@ impl Env {
         id: SessionId,
         request: RequestId,
         decision: Decision,
-        (by_person, origin): (bool, OpenOrigin),
+        (by_person, origin, local_person): (bool, OpenOrigin, bool),
     ) -> ServiceResult<()> {
         let recorded = self
             .live_command(id, "respond to an approval", None, |reply| {
@@ -1962,6 +1968,7 @@ impl Env {
                     decision,
                     by_person,
                     origin,
+                    local_person,
                     reply,
                 }))
             })
@@ -2158,7 +2165,7 @@ impl Env {
         request: RequestId,
         decision: Decision,
         saw_record: bool,
-        (by_person, origin): (bool, OpenOrigin),
+        (by_person, origin, local_person): (bool, OpenOrigin, bool),
     ) -> ServiceResult<()> {
         let decision = vet_plan_answer(decision)?;
         match plan::read(&decision) {
@@ -2177,7 +2184,7 @@ impl Env {
                 .await?;
                 // A pooled agent restarts once more, in the mode it
                 // implements in (see `respond_live`).
-                self.respond_live(id, request, decision, (by_person, origin))
+                self.respond_live(id, request, decision, (by_person, origin, local_person))
                     .await
             }
             // Feedback is the person's message: sent like any (it resumes the

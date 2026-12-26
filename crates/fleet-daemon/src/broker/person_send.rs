@@ -73,6 +73,7 @@ pub(crate) struct PersonSend {
     _uploads: Option<fleet_core::file_lock::FileLock<Arc<std::fs::File>>>,
     options: SendOptions,
     origin: OpenOrigin,
+    local_person: bool,
     receipt: Arc<PersonSendReceipt>,
 }
 
@@ -409,6 +410,7 @@ impl Broker {
                                 _uploads: uploads,
                                 options: options.clone(),
                                 origin: ctx.caller.open_origin(),
+                                local_person: ctx.is_direct_person(),
                                 receipt: Arc::clone(&receipt),
                             })),
                             false,
@@ -504,7 +506,7 @@ impl Broker {
         };
         Arc::clone(inner)
             .send_person(
-                (ctx, ctx.caller.open_origin()),
+                (ctx, ctx.caller.open_origin(), ctx.is_direct_person()),
                 attempt,
                 None,
                 input.clone(),
@@ -586,7 +588,7 @@ impl Inner {
         };
         let sent = self
             .send_person(
-                (&ctx, send.origin),
+                (&ctx, send.origin, send.local_person),
                 attempt,
                 Some(send.receipt.wake),
                 send.input,
@@ -598,7 +600,7 @@ impl Inner {
 
     async fn send_person(
         self: Arc<Self>,
-        request: (&RequestCtx, OpenOrigin),
+        request: (&RequestCtx, OpenOrigin, bool),
         attempt: ResumeAttempt,
         person: Option<PersonWake>,
         input: TurnInput,

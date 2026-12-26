@@ -866,7 +866,12 @@ impl Inner {
 
     /// Tells the senders of mail that left the queue of `to`: the agent may have
     /// it (`true`), or does not have it. Starts no turn.
-    pub(super) fn tell_senders(self: &Arc<Self>, to: SessionId, gone: Vec<(Mail, bool)>) {
+    pub(super) fn tell_senders(
+        self: &Arc<Self>,
+        to: SessionId,
+        gone: Vec<(Mail, bool)>,
+        reason: Option<&str>,
+    ) {
         for (mail, may_have) in gone {
             let may_have = may_have || mail.may_have;
             let (code, end) = [
@@ -874,7 +879,10 @@ impl Inner {
                 ("delivery_unknown", "The agent may have it."),
             ][usize::from(may_have)];
             let words = &mail.text[..cut_end(&mail.text, 80)];
-            let message = format!("Message to {to} ({words}): {end} Fleet will not send it again.");
+            let (space, reason) = reason.map_or(("", ""), |text| (" ", text));
+            let message = format!(
+                "Message to {to} ({words}): {end} Fleet will not send it again.{space}{reason}"
+            );
             let inner = Arc::clone(self);
             tokio::spawn(async move { inner.capacity_notice(mail.from, code, message).await });
         }
@@ -1402,7 +1410,7 @@ impl Inner {
         // loads them (a report the reopen could not load stays, held).
         let mail = st.take_mail(ev.session);
         let had = st.notices.contains_key(&ev.session) || !mail.is_empty();
-        self.tell_senders(ev.session, mail);
+        self.tell_senders(ev.session, mail, None);
         st.drop_batch(ev.session);
         if st.kids_of(ev.session) > 0 {
             st.away.insert(ev.session, Away::Stopped);

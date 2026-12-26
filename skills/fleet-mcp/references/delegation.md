@@ -302,6 +302,7 @@ recipient: it is dropped from the recipient's next turn instead of delivered.
 
 When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
 a forced worktree removal, your transcript gets one notice with its first words.
+If the Slack permission limit caused the refusal, this notice gives the reason.
 `held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
 it, so do not repeat it blindly. The notice starts no turn. Not every loss has a notice: a
 restart of Fleet loses held mail, and a stored turn that the agent refuses can lose it too. No

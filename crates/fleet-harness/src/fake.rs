@@ -941,7 +941,9 @@ impl HarnessSession for FakeSession {
         turn: TurnId,
         steer: RequestId,
         input: TurnInput,
+        epoch: Option<AuthorityEpoch>,
     ) -> Result<(), HarnessError> {
+        AuthorityEpoch::check(epoch.as_ref())?;
         if !self.shared.busy.load(Ordering::Acquire) {
             return Err(HarnessError::Protocol("no running turn to steer".into()));
         }

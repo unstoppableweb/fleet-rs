@@ -1099,14 +1099,16 @@ impl SessionManager {
                             && error.unsent_cause
                                 != Some(crate::error::UnsentCause::WaitExpiryCheck)
                         {
+                            let ended = Some(crate::error::UnsentCause::SlackLevelEnded);
+                            let clear = (error.unsent_cause == ended).then_some(InterruptionEdit::ClearAt(at));
                             let _ = env
                                 .edit_row(
                                     id,
                                     &RowPatch {
-                                        interruption: Some(InterruptionEdit::ResumeError {
+                                        interruption: clear.or_else(|| Some(InterruptionEdit::ResumeError {
                                             at,
                                             error: error.message.clone(),
-                                        }),
+                                        })),
                                         ..RowPatch::default()
                                     },
                                 )

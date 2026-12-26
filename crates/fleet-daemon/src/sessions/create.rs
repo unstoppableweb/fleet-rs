@@ -699,13 +699,47 @@ impl Env {
         let mut external_marked = false;
         if let ChoiceSource::Stored(root, deadline) = choice_source {
             let mark = self.inherit_external_root_mark(root, id, &mut notices);
+            let inherit = async {
+                let marked = mark.await?;
+                if !ctx.is_direct_person() && !matches!(ctx.caller, crate::ctx::Caller::Session(_))
+                {
+                    let remote = self.deps.canopy.remote_control();
+                    remote.inherit_slack_owner(&[root], false, id).await?;
+                }
+                Ok::<_, ServiceError>(marked)
+            };
             // An unused mark is harmless if the fork stops before saving a session.
             external_marked = tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => return Err(ServiceError::unavailable("fork request cancelled")),
                 () = tokio::time::sleep_until(deadline) => return Err(ServiceError::unavailable("fork admission timed out")),
-                result = mark => result?,
+                result = inherit => result?,
             };
+        }
+        if lineage.is_none()
+            && let crate::ctx::Caller::Session(caller) = &ctx.caller
+        {
+            let mut sources: Vec<SessionId> = match &choice_source {
+                ChoiceSource::Stored(root, _) => vec![*root],
+                ChoiceSource::Requested => Vec::new(),
+            };
+            let caller_root = match caller.session {
+                Some(cid) => self.get_session(cid).await.ok().map(|r| r.root),
+                None => None,
+            };
+            sources.extend(caller_root);
+            let remote = self.deps.canopy.remote_control();
+            if remote
+                .inherit_slack_owner(&sources, caller_root.is_none(), id)
+                .await?
+            {
+                notices.push(super::plugins::notice(
+                    fleet_core::event::Severity::Warning,
+                    "slack_caller_unknown",
+                    "Fleet could not identify the calling session while Slack is set up, so this \
+                     chat runs at Ask. Start the chat yourself in the Fleet app to avoid this limit.",
+                ));
+            }
         }
         let CreateOptions {
             fork: fork_request,
@@ -1323,6 +1357,7 @@ impl Env {
                     scheduled: false,
                     retry_busy: false,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
+                    local_person: ctx.is_direct_person(),
                 }
             });
             crate::plugins::attributed(

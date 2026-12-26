@@ -531,7 +531,7 @@ impl Inner {
     /// What `parent`'s batching timer does when it fires, done now (tests
     /// force the moment it happens at).
     /// `None`: nothing to deliver.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) async fn deliver_now(self: &Arc<Self>, parent: SessionId) -> Option<Delivery> {
         let life = self.claim_batch(parent)?;
         Some(self.deliver_claimed(parent, None, life, false).await)
@@ -539,7 +539,7 @@ impl Inner {
 
     /// Marks `parent`'s batch as being delivered: its life, or `None` if
     /// it is empty or claimed already.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn claim_batch(&self, parent: SessionId) -> Option<Life> {
         let mut st = self.state.lock();
         match st.notices.get_mut(&parent) {
@@ -1889,7 +1889,10 @@ impl Inner {
         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
         let failed = sent.as_ref().err();
         let lost = failed.map(|e| !e.not_sent && e.code != ErrorCode::Unauthorized);
-        if let Some(idle) = worker.finish(retry, lost, sent_by)
+        let reason = failed
+            .filter(|error| error.unsent_cause == Some(UnsentCause::SlackLevelEnded))
+            .map(|error| error.message.as_str());
+        if let Some(idle) = worker.finish(retry, lost, sent_by, reason)
             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
             self.spawn_mail(session, idle);
@@ -1988,7 +1991,13 @@ struct MailWorker {
 
 impl MailWorker {
     /// `lost`: the send had no success; `true` when the agent may have the mail.
-    fn finish(&mut self, keep: bool, lost: Option<bool>, by: Option<ActorLife>) -> Option<bool> {
+    fn finish(
+        &mut self,
+        keep: bool,
+        lost: Option<bool>,
+        by: Option<ActorLife>,
+        reason: Option<&str>,
+    ) -> Option<bool> {
         let token = self.token.take()?;
         let mut st = self.inner.state.lock();
         let was_sent = st.claim_was_sent(self.session, token)?;
@@ -1996,7 +2005,8 @@ impl MailWorker {
         head.may_have |= was_sent || lost == Some(true);
         let lost = lost.filter(|_| !keep).map(|may| (head.clone(), may));
         let idle = st.finish_mail(self.session, token, keep)?;
-        self.inner.tell_senders(self.session, Vec::from_iter(lost));
+        self.inner
+            .tell_senders(self.session, Vec::from_iter(lost), reason);
         if let Some(actor) = by {
             self.inner.arm_mail_wait(&mut st, self.session, actor);
         }
@@ -2008,7 +2018,7 @@ impl MailWorker {
 impl TurnClaim for MailWorker {
     fn commit(mut self: Box<Self>) {
         let actor = self.receipt_actor.take();
-        if let Some(idle) = self.finish(false, None, actor) {
+        if let Some(idle) = self.finish(false, None, actor, None) {
             self.inner.spawn_mail(self.session, idle);
         }
     }
@@ -2029,7 +2039,7 @@ impl TurnClaim for MailWorker {
 
     fn retire_unknown_mail(mut self: Box<Self>, wake_tail: bool) {
         let actor = self.receipt_actor.take().filter(|_| wake_tail);
-        let _ = self.finish(false, Some(true), actor);
+        let _ = self.finish(false, Some(true), actor, None);
     }
 
     fn restore_after_unknown_dispatch(self: Box<Self>) {
@@ -2039,7 +2049,7 @@ impl TurnClaim for MailWorker {
 
 impl Drop for MailWorker {
     fn drop(&mut self) {
-        if let Some(idle) = self.finish(!self.may_send, Some(true), None) {
+        if let Some(idle) = self.finish(!self.may_send, Some(true), None, None) {
             if self.may_send {
                 tracing::warn!(session = %self.session, "queued mail delivery is unknown");
             }
@@ -2209,7 +2219,7 @@ impl Claim {
                 if !refused && !unknown {
                     mail.push(rider);
                 } else if mail_idle.is_some() {
-                    inner.tell_senders(self.session, vec![(rider, !refused)]);
+                    inner.tell_senders(self.session, vec![(rider, !refused)], None);
                 }
             }
             if let ClaimDisposition::RetireUnknownMail { wake_tail } = disposition {
