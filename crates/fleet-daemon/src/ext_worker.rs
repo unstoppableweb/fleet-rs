@@ -185,11 +185,19 @@ impl Shared {
     }
 }
 
-/// The next pause between two attempts to kill, and whether to log the worker now.
-fn pace(waited: Duration) -> (Duration, bool) {
-    let pause = waited.clamp(WATCH_INTERVAL, KILL_PAUSE);
-    let report = waited < KILL_REPORT && waited + pause >= KILL_REPORT;
-    (pause, report)
+fn pace(pid: u32, waited: &mut Duration, _elapsed: Duration) -> Duration {
+    let pause = (*waited).clamp(WATCH_INTERVAL, KILL_PAUSE);
+    if *waited < KILL_REPORT && *waited + pause >= KILL_REPORT {
+        tracing::error!(pid, "extension worker does not end; its slot stays taken");
+    }
+    *waited += pause;
+    pause
+}
+
+fn poll_output(stdout: &impl std::os::fd::AsFd) -> Result<(), End> {
+    let mut output = [PollFd::new(stdout, PollFlags::IN)];
+    let open = poll(&mut output, Some(&Timespec::default())) == Ok(0);
+    open.then_some(()).ok_or(End::WorkerEnded)
 }
 
 /// The one kill thread of a worker. It starts before the process and waits for the
@@ -198,17 +206,13 @@ fn pace(waited: Duration) -> (Duration, bool) {
 fn kill_when_ended(ended: &mpsc::Receiver<Arc<Shared>>) {
     let Ok(shared) = ended.recv() else { return };
     let (pid, mut waited) = (shared.child.pid(), Duration::ZERO);
+    let started = Instant::now();
     let mut kill = || {
         #[cfg(test)]
         tests::before_kill(pid);
         while shared.child.peak_memory().is_some() {
             let _ = shared.child.kill_tree();
-            let (pause, report) = pace(waited);
-            if report {
-                tracing::error!(pid, "extension worker does not end; its slot stays taken");
-            }
-            thread::sleep(pause);
-            waited += pause;
+            thread::sleep(pace(pid, &mut waited, started.elapsed()));
         }
     };
     while catch_unwind(AssertUnwindSafe(&mut kill)).is_err() {
@@ -356,6 +360,8 @@ fn launch(
     let (supervisor, sample) = (&workers.supervisor, workers.sample);
     let (notify, mut started) = oneshot::channel();
     let child = supervisor.spawn_guarded_with_env_removals(spec, None, Some(notify), |start| {
+        #[cfg(all(test, target_os = "linux"))]
+        tests::before_spawn(&stop);
         start();
         Ok(())
     });
@@ -519,9 +525,7 @@ impl Worker {
         if waiting > 0 || !self.input.is_empty() {
             return Err(End::Protocol);
         }
-        let mut output = [PollFd::new(&self.stdout, PollFlags::IN)];
-        let open = poll(&mut output, Some(&Timespec::default())) == Ok(0);
-        open.then_some(()).ok_or(End::WorkerEnded)
+        poll_output(&self.stdout)
     }
 
     async fn transfer(&mut self, request: &Value, sent: &mut usize) -> Result<Answer, End> {
