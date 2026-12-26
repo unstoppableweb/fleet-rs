@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Change, Timestamp};
+use crate::{Change, Timestamp, model::PermissionMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +47,39 @@ pub fn valid_hosted_message_id(id: &str) -> bool {
         && !id.chars().any(char::is_control)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagingMode {
+    #[default]
+    Ask,
+    AcceptEdits,
+    FullAccess,
+}
+
+impl MessagingMode {
+    pub const fn session_mode(self) -> PermissionMode {
+        match self {
+            Self::Ask => PermissionMode::Ask,
+            Self::AcceptEdits => PermissionMode::AcceptEdits,
+            Self::FullAccess => PermissionMode::FullAccess,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AcceptEdits => "accept_edits",
+            Self::FullAccess => "full_access",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionChannel {
+    Slack,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChannelSettings {
@@ -55,6 +88,17 @@ pub struct ChannelSettings {
     pub model: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl ChannelSettings {
+    pub fn mode(&self) -> MessagingMode {
+        let mode = self.extra.get("permission_mode");
+        match mode.and_then(serde_json::Value::as_str) {
+            Some("accept_edits") => MessagingMode::AcceptEdits,
+            Some("full_access") => MessagingMode::FullAccess,
+            _ => MessagingMode::Ask,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,11 +126,29 @@ fn deserialize_channels<'de, D: serde::Deserializer<'de>>(
     Ok(channels)
 }
 
+fn permission_change<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<(PermissionChannel, MessagingMode), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        channel: PermissionChannel,
+        permission_mode: MessagingMode,
+    }
+    let fields = Fields::deserialize(input)?;
+    Ok((fields.channel, fields.permission_mode))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum MessagingChange {
     Master {
         enabled: bool,
+    },
+    #[serde(deserialize_with = "permission_change")]
+    PermissionMode {
+        channel: PermissionChannel,
+        permission_mode: MessagingMode,
     },
     Channel {
         channel: MessagingChannel,
@@ -101,14 +163,23 @@ pub enum MessagingChange {
 
 impl Default for RemoteMessaging {
     fn default() -> Self {
-        Self {
+        let mut settings = Self {
             master: true,
             channels: default_channels(),
-        }
+        };
+        settings.set_slack_mode(MessagingMode::Ask);
+        settings
     }
 }
 
 impl RemoteMessaging {
+    pub fn set_slack_mode(&mut self, mode: MessagingMode) {
+        let slack = self.channels.entry("slack".into()).or_default();
+        slack
+            .extra
+            .insert("permission_mode".into(), mode.as_str().into());
+    }
+
     pub fn active(&self, channel: MessagingChannel) -> bool {
         self.master
             && self
@@ -120,6 +191,10 @@ impl RemoteMessaging {
     pub fn apply(&mut self, change: MessagingChange) {
         match change {
             MessagingChange::Master { enabled } => self.master = enabled,
+            MessagingChange::PermissionMode {
+                channel: PermissionChannel::Slack,
+                permission_mode,
+            } => self.set_slack_mode(permission_mode),
             MessagingChange::Channel {
                 channel,
                 enabled,

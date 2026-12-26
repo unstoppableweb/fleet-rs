@@ -10,7 +10,8 @@ use anyhow::{Result, bail};
 use fleet_client::{Client, ClientError};
 use fleet_core::Change;
 use fleet_core::remote::{
-    MessagingChange, MessagingChannel, RemoteControl, RemoteDevice, RemoteKind, RemoteState,
+    MessagingChange, MessagingChannel, PermissionChannel, RemoteControl, RemoteDevice, RemoteKind,
+    RemoteState,
 };
 use fleet_protocol::{ErrorCode, SubscriptionFilter, Topics};
 
@@ -97,6 +98,7 @@ fn setting<T>(value: Option<T>, clear: bool) -> Change<T> {
 async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Result<()> {
     use MessagingChannel::{Discord, Slack, Telegram};
 
+    let mut raise = false;
     let change = match command {
         MessagingCommand::Show => None,
         MessagingCommand::Master { enabled } => Some(MessagingChange::Master {
@@ -104,6 +106,21 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
         }),
         MessagingCommand::Channel {
             channel,
+            permission_mode: Some(permission_mode),
+            ..
+        } => {
+            if channel != Slack {
+                bail!("Only Slack accepts --permission-mode.");
+            }
+            raise = permission_mode != fleet_core::remote::MessagingMode::Ask;
+            Some(MessagingChange::PermissionMode {
+                channel: PermissionChannel::Slack,
+                permission_mode,
+            })
+        }
+        MessagingCommand::Channel {
+            channel,
+            permission_mode: None,
             enabled,
             worktree,
             clear_worktree,
@@ -121,11 +138,15 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
         None => client.get_remote_messaging().await?,
     };
     if ctx.json {
+        if raise {
+            let warning = "Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
+            note(warning);
+        }
         return json(&settings).map_err(Into::into);
     }
     let switch = |enabled| if enabled { "on" } else { "off" };
     line(&format!("master: {}", switch(settings.master)))?;
-    let mut table = Table::new(&["CHANNEL", "ENABLED", "WORKTREE", "MODEL"]);
+    let mut table = Table::new(&["CHANNEL", "ENABLED", "WORKTREE", "MODEL", "PERMISSION_MODE"]);
     for channel in [Slack, Telegram, Discord] {
         let name = channel.as_str();
         let Some(target) = settings.channels.get(name) else {
@@ -138,6 +159,10 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
                 .worktree
                 .map_or_else(|| "-".into(), |id| id.to_string()),
             printable(target.model.as_deref().unwrap_or("-")),
+            match channel {
+                Slack => target.mode().as_str().to_owned(),
+                Telegram | Discord => "-".into(),
+            },
         ]);
     }
     table.print("No messaging channels.")?;
