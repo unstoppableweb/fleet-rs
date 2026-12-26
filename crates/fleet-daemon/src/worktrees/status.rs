@@ -1009,8 +1009,34 @@ impl Inner {
                 })
                 .collect()
         };
-        for (id, path) in targets {
+        self.mark_group("names", 0, targets);
+    }
+
+    /// Every group of worktrees goes through here, whatever found it. The ones
+    /// in use keep their priority. The others take the slow queue, so a group
+    /// never fills the Git budget; a request for one worktree lifts it out.
+    pub(super) fn mark_group(
+        &self,
+        cause: &str,
+        ref_events: usize,
+        mut idle: Vec<(WorktreeId, PathBuf)>,
+    ) {
+        let live: Vec<_> = {
+            let state = self.state.read();
+            idle.extract_if(.., |(id, _)| {
+                state.get(*id).is_some_and(|entry| entry.leases > 0)
+            })
+            .collect()
+        };
+        let (background, sweep) = (live.len(), idle.len());
+        if background + sweep > 1 {
+            tracing::info!(cause, background, sweep, ref_events, "status group");
+        }
+        for (id, path) in live {
             self.scheduler.mark_dirty(id, path, Priority::Background);
+        }
+        for (id, path) in idle {
+            self.scheduler.mark_sweep(id, path);
         }
     }
 
@@ -1027,9 +1053,7 @@ impl Inner {
                 })
                 .collect()
         };
-        for (id, path) in targets {
-            self.scheduler.mark_dirty(id, path, Priority::Background);
-        }
+        self.mark_group("overflow", 0, targets);
     }
 
     /// Resolves a project's base only when this particular entry has not
@@ -1169,9 +1193,7 @@ impl Inner {
                 })
                 .collect()
         };
-        for (id, path) in targets {
-            self.scheduler.mark_dirty(id, path, Priority::Background);
-        }
+        self.mark_group("names", 0, targets);
     }
 
     /// Marks every ready attached worktree of the repository dirty.
@@ -1185,9 +1207,7 @@ impl Inner {
                 })
                 .collect()
         };
-        for (id, path) in targets {
-            self.scheduler.mark_dirty(id, path, Priority::Background);
-        }
+        self.mark_group("overflow", 0, targets);
     }
 
     /// One `for-each-ref` for the user's repository; folds ahead/behind/head
@@ -1553,9 +1573,7 @@ impl Inner {
             });
         }
         if schedule_scans {
-            for (id, path) in dirty {
-                self.scheduler.mark_dirty(id, path, Priority::Background);
-            }
+            self.mark_group("refs", 0, dirty);
             Vec::new()
         } else {
             dirty
@@ -2050,16 +2068,18 @@ async fn watch_loop(
         match event {
             WatchEvent::WorktreesDirty(names) => inner.mark_admin_dirty(project, &names).await,
             WatchEvent::RefsChanged => {
-                inner.refresh_tracking(project, &mirror, true).await;
+                let dirty = inner.refresh_tracking(project, &mirror, false).await;
+                inner.mark_group("refs", 1, dirty);
             }
             WatchEvent::LocalRefsChanged(refs) => {
                 let needed = inner.state.read().has_diff_dependency(&mirror, &refs);
                 if needed {
-                    inner.refresh_tracking(project, &mirror, true).await;
+                    let dirty = inner.refresh_tracking(project, &mirror, false).await;
+                    inner.mark_group("refs", 1, dirty);
                 }
             }
             WatchEvent::Overflow => {
-                inner.refresh_tracking(project, &mirror, true).await;
+                inner.refresh_tracking(project, &mirror, false).await;
                 inner.mark_project_dirty(project);
             }
         }
@@ -2149,16 +2169,18 @@ async fn repo_watch_loop(inner: Arc<Inner>, common: PathBuf, mut rx: mpsc::Recei
         match event {
             WatchEvent::WorktreesDirty(names) => inner.mark_user_dirty(&common, &names).await,
             WatchEvent::RefsChanged => {
-                inner.refresh_user_tracking(&common, true).await;
+                let dirty = inner.refresh_user_tracking(&common, false).await;
+                inner.mark_group("refs", 1, dirty);
             }
             WatchEvent::LocalRefsChanged(refs) => {
                 let needed = inner.state.read().has_diff_dependency(&common, &refs);
                 if needed {
-                    inner.refresh_user_tracking(&common, true).await;
+                    let dirty = inner.refresh_user_tracking(&common, false).await;
+                    inner.mark_group("refs", 1, dirty);
                 }
             }
             WatchEvent::Overflow => {
-                inner.refresh_user_tracking(&common, true).await;
+                inner.refresh_user_tracking(&common, false).await;
                 inner.mark_repo_dirty(&common);
             }
         }
