@@ -336,8 +336,6 @@ fn launch(
     #[cfg(target_os = "linux")]
     shared
         .child
-        .shared
-        .child
         .limit_address_space(MAX_PROCESS_MEMORY * 1024)?
         .ok()?;
     let (stdin, stdout) = pipes?;
