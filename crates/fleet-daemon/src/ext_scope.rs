@@ -424,7 +424,9 @@ impl Dispatch {
         let running = if let Some(running) = slot.as_mut() {
             running
         } else {
-            let worker = workers.start(&call.component).await?;
+            let worker = workers
+                .start_for(Some(&approval.id), &call.component)
+                .await?;
             self.watch_end(&worker);
             slot.insert(Running {
                 extension: approval.id.clone(),

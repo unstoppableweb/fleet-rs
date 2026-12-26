@@ -11464,7 +11464,10 @@ Only a new call can request another start.
 An approved new root of the same extension replaces the old worker between
 calls. The daemon removes the old stores and closes the input. It waits up to
 one second for the worker permit, then requests a kill if necessary. It checks
-the caller again before the new start. The normal slot limits still apply.
+the caller again before the new start. A slot reserves the extension ID across
+all versions until the reaper confirms exit, even after dispatch removes the
+worker. A free second slot does not permit overlap. A call before release gets
+`Busy` without running. A warning names the extension that still holds its slot.
 Withdrawal does not interrupt a start in progress. The compile can serve
 another session, but the retired scope cannot open a store.
 

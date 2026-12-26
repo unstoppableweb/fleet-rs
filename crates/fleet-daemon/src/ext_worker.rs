@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use bytes::{Buf as _, BytesMut};
+use compact_str::CompactString;
 use data_encoding::{BASE64, HEXLOWER};
 use fleet_proc::{Child, EnvPolicy, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::extension::{
@@ -50,7 +51,7 @@ pub enum End {
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum WorkerError {
-    #[error("no extension worker slot is free")]
+    #[error("the extension or a required worker slot is still busy")]
     Busy,
     #[error("an extension worker of an earlier run is not proven gone")]
     EarlierWorker,
@@ -77,17 +78,31 @@ struct Slots {
     workers: Arc<Semaphore>,
     compiles: Arc<Semaphore>,
     compiled: Arc<AtomicBool>,
+    extensions: Arc<Mutex<Vec<CompactString>>>,
+    extension: Option<CompactString>,
 }
 
 impl Slots {
-    fn take(&self) -> Option<Self> {
+    fn take(&self, extension: Option<&CompactString>) -> Option<Self> {
+        let mut extensions = self.extensions.lock();
+        if let Some(id) = extension
+            && extensions.contains(id)
+        {
+            drop(extensions);
+            tracing::warn!(extension = %id, "previous extension worker still holds its slot");
+            return None;
+        }
         let permits = (
             self.workers.try_acquire().ok()?,
             self.compiles.try_acquire().ok()?,
         );
         permits.0.forget();
         permits.1.forget();
+        if let Some(id) = extension {
+            extensions.push(id.clone());
+        }
         Some(Self {
+            extension: extension.cloned(),
             compiled: Arc::default(),
             ..self.clone()
         })
@@ -100,8 +115,12 @@ impl Slots {
     }
 
     fn worker_gone(&self) {
+        let mut extensions = self.extensions.lock();
         self.compile_ended();
         self.workers.add_permits(1);
+        if let Some(id) = &self.extension {
+            extensions.retain(|held| held != id);
+        }
     }
 }
 
@@ -305,6 +324,8 @@ impl ExtWorkers {
                 workers: Arc::new(Semaphore::new(MAX_WORKERS)),
                 compiles: Arc::new(Semaphore::new(MAX_COMPILES)),
                 compiled: Arc::default(),
+                extensions: Arc::default(),
+                extension: None,
             },
             stop,
             start_limit: START_LIMIT,
@@ -318,6 +339,14 @@ impl ExtWorkers {
 
     /// Starts a worker and compiles `component` in it, in at most [`START_LIMIT`].
     pub async fn start(&self, component: &[u8]) -> Result<Worker, WorkerError> {
+        self.start_for(None, component).await
+    }
+
+    pub(crate) async fn start_for(
+        &self,
+        extension: Option<&CompactString>,
+        component: &[u8],
+    ) -> Result<Worker, WorkerError> {
         let deadline = Instant::now() + self.start_limit;
         let ended = |cause| WorkerError::Ended {
             cause,
@@ -331,7 +360,7 @@ impl ExtWorkers {
         }) {
             return Err(WorkerError::EarlierWorker);
         }
-        let slots = self.slots.take().ok_or(WorkerError::Busy)?;
+        let slots = self.slots.take(extension).ok_or(WorkerError::Busy)?;
         let taken = slots.clone();
         // A start that ends early cancels the launch and ends the worker.
         let (workers, stop) = (self.clone(), self.stop.child_token());

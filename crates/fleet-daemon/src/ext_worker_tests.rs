@@ -781,7 +781,7 @@ async fn a_launch_that_is_cancelled_or_late_spawns_nothing() {
         if !late {
             stop.cancel();
         }
-        let slots = workers.slots.take().unwrap();
+        let slots = workers.slots.take(None).unwrap();
         assert!(launch(&workers, &spec, slots, stop, deadline).is_none());
         assert_eq!(workers.supervisor.spawned_total(), 0, "late: {late}");
         assert_eq!(free(&workers), (MAX_WORKERS, MAX_COMPILES));
@@ -795,7 +795,7 @@ async fn a_cancel_before_the_spawn_retry_starts_no_process() {
     let workers = workers(&script.program());
     let spec = SpawnSpec::new(&workers.program);
     let stop = CancellationToken::new();
-    let slots = workers.slots.take().unwrap();
+    let slots = workers.slots.take(None).unwrap();
     let busy = std::fs::OpenOptions::new()
         .write(true)
         .open(script.program())
