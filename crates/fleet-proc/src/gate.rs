@@ -162,7 +162,8 @@ impl Gate {
     }
 
     /// Runs an operation on the pid under the gate lock, only while the child is
-    /// seen running. `None` once it exited or the gate is closed.
+    /// seen running. `None` once it exited or the gate is closed. An operation that
+    /// fails because the child ends is not an error.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn while_running<T>(
         &self,
@@ -171,7 +172,10 @@ impl Gate {
         let leader = self.leader.lock();
         let pid = (*leader)?;
         match sys::child_state(pid) {
-            ChildState::Running => Some(action(pid)),
+            ChildState::Running => match action(pid) {
+                Err(_) if sys::child_state(pid) != ChildState::Running => None,
+                result => Some(result),
+            },
             ChildState::Exited | ChildState::NotOurs => None,
             ChildState::Unknown => Some(Err(std::io::ErrorKind::Other.into())),
         }

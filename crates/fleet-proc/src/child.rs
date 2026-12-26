@@ -319,7 +319,7 @@ impl Child {
     }
 
     /// The highest memory use of the child since its start, in bytes. `None` once
-    /// it exited or its gate is closed: then no signal can have an effect.
+    /// it exited or its gate is closed. A value that cannot be read is an error.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn peak_memory(&self) -> Option<io::Result<u64>> {
         self.shared.gate.while_running(crate::sys::peak_memory)
