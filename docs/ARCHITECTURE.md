@@ -1489,7 +1489,7 @@ daemon restart without a persisted counter or deleted-child records.
     path with the creator's provenance (`Human` for a client's record), so a parked
     session resumes and a person's record reopens a stopped one; a `System`
     record lets held delegate reports lead it (`TurnPlan.held_first`, as the
-    restart continuation). A due send waits in line, still `pending` and
+    restart continuation), but not the retry of a usage-limit stop. A due send waits in line, still `pending` and
     without a delivery slot, while its session is getting another scheduled
     send (one per session at a time, so two due together go one after the
     other), is settling (starting, resuming or closing: every send waits,
@@ -10479,9 +10479,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       messages wait. A delegate whose run is open gets no more of them in that
       time, because a line that waits would keep its run open.
     - Lines start no turn in a tab in plan mode, with an open plan or question,
-      or with an open interruption such as a usage limit, and none for a
-      delegate that has finished. They wait for the next turn that takes
-      reports. A report that starts a turn there leaves them in the batch.
+      or that a restart or a crash interrupted, and none for a delegate that
+      has finished. They wait for the next turn that takes reports. A report
+      that starts a turn there leaves them in the batch.
     - Nothing opens a stopped, parked, closed or deleted session for a line.
       The line stays stored, and the reopen loads it.
     - A steer carries no line, because it names stored reports.
@@ -10499,6 +10499,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       transcript. The delete of a session deletes its keys. A crash before the
       key is written loses the line. A crash after the input is accepted and
       before the agent has it can lose the turn, but does not repeat it.
+  - *Reports at a usage limit.* A turn at an open usage-limit stop fails, but
+    its input is accepted, so it would use up the reports and the lines that it
+    carries. A tab with such a stop gets no turn for them, and its automatic
+    retry carries none (`TurnPlan.usage_stop`). They stay in the batch as news.
+    When a retry starts, everything that waits in the batch becomes news, also
+    what waited for the person (`SessionHooks::limit_retried`). The end of the
+    retry then delivers it, or keeps it when the retry fails at the limit
+    again. A turn of the person carries reports at each time.
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked

@@ -13472,17 +13472,109 @@ async fn lost_messages_start_one_turn_until_somebody_else_starts_one() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
-/// A tab in which the person is to act, or that a usage limit stopped, gets no
-/// turn. A report can start one there, and it does not use the line up.
+/// Ends a turn of `tab` at the usage limit, and waits until the stop is open.
+async fn wait_for_limit(rig: &Rig, tab: SessionId) -> Timestamp {
+    Box::pin(wait_for("the usage-limit stop", || async {
+        let row = rig.kernel.sessions.get(tab).await.unwrap();
+        let idle = row.state == SessionState::Idle;
+        row.interrupted.filter(|_| idle).map(|stop| stop.at)
+    }))
+    .await
+}
+
+/// Sends the automatic retry of the usage-limit stop, as the scheduler does.
+async fn retry_after_limit(rig: &Rig, tab: SessionId, text: &str) {
+    let row = rig.kernel.sessions.get(tab).await.unwrap();
+    let guard = crate::sessions::UsageStopGuard {
+        schedule: fleet_core::ScheduledSendId::new(),
+        stop_at: row.interrupted.expect("an open stop").at,
+    };
+    let turn = TurnId::new();
+    let ctx = RequestCtx::internal();
+    let options = fleet_protocol::request::SendOptions::default();
+    let sent = rig.kernel.sessions.send_turn_scheduled_guarded(
+        &ctx,
+        tab,
+        TurnInput::text(text),
+        &options,
+        fleet_core::event::Provenance::System,
+        turn,
+        (None, Some(guard)),
+        false,
+    );
+    assert_eq!(Box::pin(sent).await.unwrap(), turn);
+    rig.turn_ended(tab, turn).await;
+}
+
+/// A turn at an open usage limit fails and uses its reports up. So a report and
+/// a line wait, also when the automatic retry fails again or opens a parked
+/// tab. The end of the retry that works brings both in one turn. The start of
+/// Fleet is not over here: it holds no tab that somebody opens.
 #[tokio::test]
-async fn a_lost_message_waits_while_the_person_is_to_act_or_a_limit_holds() {
+async fn a_report_and_a_line_wait_until_the_usage_limit_is_over() {
+    for parked in [false, true] {
+        Box::pin(wait_out_a_limit(parked)).await;
+    }
+}
+
+async fn wait_out_a_limit(parked: bool) {
+    // A failed test shows these lines: the last one is the step where it stopped.
+    let step = |text: &str| eprintln!("parked={parked}: {text}");
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let inner = rig.inner();
+    let store = &inner.deps.store;
+    let tab = rig.root().await;
+    let other = rig.root().await;
+    let child = rig.root().await;
+    step("a turn of the person fails at the limit");
+    rig.person_writes(tab, "!limit 100\n!fail limit").await;
+    let first = wait_for_limit(&rig, tab).await;
+    if parked {
+        rig.kernel.sessions.park(tab).await.unwrap();
+    }
+    step("a report and a line come during the limit");
+    let report = commit_test_report(inner, tab, child).await;
+    rig.report(tab, child);
+    let line = lose_message(&rig, tab, other, "during the limit").await;
+    assert_eq!(inner.deliver_now(tab).await, Some(Delivery::Held));
+
+    step("a retry fails again");
+    let failing = "!limit 100\n!fail again";
+    retry_after_limit(&rig, tab, failing).await;
+    assert!(wait_for_limit(&rig, tab).await > first);
+    step("the retry that failed is the last turn");
+    let texts = texts_of_turns(&rig, tab, 2).await;
+    assert_eq!(texts[1], failing, "the retry carries nothing");
+    assert_eq!(inner.deliver_now(tab).await, Some(Delivery::Held));
+    assert!(accepted_test_report(store, report).await.is_none());
+    assert_eq!(saved_lines(&rig, tab).await, [line.as_str()]);
+
+    step("a retry works");
+    rig.set_notice_quiet(0).await;
+    retry_after_limit(&rig, tab, "go on").await;
+    step("one turn brings the report and the line");
+    let texts = texts_of_turns(&rig, tab, 4).await;
+    assert_eq!(texts[2], "go on");
+    assert!(texts[3].starts_with("2 updates from Fleet:"), "{texts:?}");
+    assert_eq!(texts[3].matches(&line).count(), 1, "{texts:?}");
+    let child = child.to_string();
+    assert_eq!(texts[3].matches(&child).count(), 1, "{texts:?}");
+    assert!(accepted_test_report(store, report).await.is_some());
+    assert_eq!(saved_lines(&rig, tab).await, Vec::<String>::new());
+    assert_eq!(rig.queued(tab).len(), 0);
+    rig.kernel.shutdown().await;
+}
+
+/// A tab in which the person is to act gets no turn for a line.
+#[tokio::test]
+async fn a_lost_message_waits_while_the_person_is_to_act() {
     let ask = r#"!ask-async [{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
     let rig = Box::pin(Rig::new()).await;
     Box::pin(enable_cutover(&rig)).await;
     let inner = rig.inner();
     let other = Box::pin(rig.root()).await;
     for (case, mode, first) in [
-        ("usage limit", None, "!limit 100\n!fail limit"),
         ("plan mode", Some(PermissionMode::Plan), "think"),
         ("open plan", None, "!plan \"Do it\""),
         ("open question", None, ask),
@@ -13493,7 +13585,6 @@ async fn a_lost_message_waits_while_the_person_is_to_act_or_a_limit_holds() {
         Box::pin(wait_for(case, || async {
             let row = rig.kernel.sessions.get(tab).await.unwrap();
             let there = match case {
-                "usage limit" => row.interrupted.is_some(),
                 "plan mode" => row.permission_mode == PermissionMode::Plan,
                 "open plan" => row.pending_plan.is_some(),
                 _ => row.open_questions > 0,
@@ -13505,7 +13596,7 @@ async fn a_lost_message_waits_while_the_person_is_to_act_or_a_limit_holds() {
         assert_eq!(inner.deliver_now(tab).await, Some(Delivery::Held), "{case}");
         assert!(lines_wait(&rig, tab), "{case}");
         assert_eq!(rig.user_texts(tab).await.len(), 1, "{case}");
-        if case == "usage limit" {
+        if case == "plan mode" {
             let child = Box::pin(rig.root()).await;
             Box::pin(commit_test_report(inner, tab, child)).await;
             rig.report(tab, child);

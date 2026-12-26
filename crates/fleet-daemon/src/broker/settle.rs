@@ -3255,7 +3255,9 @@ impl Inner {
             let hold = [Hold::ForPerson, Hold::UntilOpen][usize::from(wakes)];
             for (key, text) in &lines {
                 if let Some(entry) = Self::told_entry(key, text, hold) {
-                    st.hold_startup_wake(parent);
+                    if wakes {
+                        st.hold_startup_wake(parent);
+                    }
                     st.notices_of(parent, now).add_late(entry, now);
                 }
             }

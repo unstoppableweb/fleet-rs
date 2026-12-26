@@ -503,6 +503,16 @@ impl SessionHooks for Hooks {
         })
     }
 
+    fn limit_retried(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            let mut st = inner.state.lock();
+            if let Some(batch) = st.notices.get_mut(&session) {
+                batch.release();
+                inner.arm_notice_locked(&mut st, session);
+            }
+        }
+    }
+
     fn has_recovered_charge(&self, session: SessionId) -> bool {
         self.0
             .upgrade()
