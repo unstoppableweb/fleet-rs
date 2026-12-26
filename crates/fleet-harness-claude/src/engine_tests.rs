@@ -3564,6 +3564,7 @@ async fn a_steering_message_folded_into_the_turn_joins_it_and_adds_no_turn() {
 
     r.cli.send_all(&steer_fixture("steer_folded", &uuid)).await;
     let evs = r.events.until_turn_end().await;
+    assert!(!r.session.has_waiting_steers(), "the turn took it");
     assert_eq!(turn_ends(&evs), [&TurnOutcome::Completed]);
     assert_eq!(
         tags(&evs).iter().filter(|t| *t == "turn_started").count(),
@@ -3595,8 +3596,11 @@ async fn a_steering_message_the_cli_runs_as_the_next_turn_moves_into_that_turn()
     let (first, _) = r.start("write the numbers 1 to 10").await;
     let uuid = steer(&mut r, "now reply with just the word pong").await;
 
-    let lines = steer_fixture("steer_next_turn", &uuid);
-    let (first_turn, own_turn) = lines.split_at(4);
+    let mut lines = steer_fixture("steer_next_turn", &uuid);
+    // The turn can end before the CLI says that the message is queued.
+    let queued = lines.remove(1);
+    assert!(queued.contains(r#""state":"queued""#), "{queued}");
+    let (first_turn, own_turn) = lines.split_at(3);
     r.cli.send_all(first_turn).await;
     // The first turn ends with the CLI's first `result`...
     let mut evs = r.events.until_turn_end().await;

@@ -41,6 +41,8 @@ pub enum EndEvidence {
 #[derive(Debug, Clone, Serialize)]
 pub enum EndDisposition {
     Idle,
+    /// `Idle`, and the same turn starts again: its unsent input goes.
+    Requeue,
     Wait(Uuid),
     ExpireWait(Option<DispatchTransport>),
     FailReleasedWait,
@@ -248,7 +250,7 @@ pub(in crate::broker_delivery) fn apply(
         DispatchAttempt::Retry => 2_i64,
     });
     let (outcome, next_wait) = match &end.disposition {
-        EndDisposition::Idle
+        EndDisposition::Idle | EndDisposition::Requeue
             if !current.slot_held && owner.generation.is_none() && previous_wait.is_none() =>
         {
             ("idle", None)
@@ -367,6 +369,14 @@ pub(in crate::broker_delivery) fn apply(
             freed
         ])?;
         clear_unsent_handoff(conn, end)?;
+        if matches!(end.disposition, EndDisposition::Requeue) {
+            conn.prepare_cached(
+                "DELETE FROM broker_delivery_inputs AS input
+                 WHERE parent_id = ?1 AND turn_id = ?2 AND steer_id = zeroblob(16) AND NOT EXISTS (
+                     SELECT 1 FROM broker_delivery_generations WHERE accepted_by = input.operation)",
+            )?
+            .execute([end.session.as_bytes(), end.turn.turn.as_bytes()])?;
+        }
         conn.prepare_cached(
             "DELETE FROM session_restart_turns WHERE session_id = ?1 AND turn_id = ?2",
         )?

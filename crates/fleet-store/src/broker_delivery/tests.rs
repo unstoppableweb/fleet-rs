@@ -2997,6 +2997,87 @@ async fn dispatch_retry_requires_the_exact_definite_refusal() {
     close(store).await;
 }
 
+/// Only a proved refusal that goes back to the queue removes the stored input,
+/// and never one that a delegate report points to.
+#[tokio::test]
+async fn a_requeued_turn_can_store_its_input_again() {
+    for (disposition, reported) in [
+        (EndDisposition::Idle, false),
+        (EndDisposition::Requeue, true),
+        (EndDisposition::Requeue, false),
+    ] {
+        let goes = matches!(disposition, EndDisposition::Requeue) && !reported;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fleet.db");
+        let (store, claim) = accepted_dispatch_fixture(&path).await;
+        let inputs = "SELECT operation FROM broker_delivery_inputs WHERE turn_id = ?1";
+        let stored = move |conn: &Connection| {
+            let turn = claim.turn.turn.as_uuid();
+            Ok(conn
+                .query_row(inputs, [turn], |row| row.get::<_, Uuid>(0))
+                .optional()?)
+        };
+        let first = store.read_blocking(stored).unwrap().unwrap();
+        if reported {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO broker_delivery_generations
+                    (parent_id, child_id, generation, state, data, report, accepted_by)
+                 VALUES (?1, ?2, 1, 'settled', '{}', 1, ?3)",
+                params![claim.session.as_uuid(), SessionId::new().as_uuid(), first],
+            )
+            .unwrap();
+        }
+        let dispatch = |claim| Write::DispatchOwner(Box::new(claim));
+        write(&store, dispatch(claim)).await.unwrap();
+        let end = Write::EndOwner(Box::new(EndOwner {
+            operation: Uuid::now_v7(),
+            session: claim.session,
+            owner: claim.owner,
+            turn: claim.turn,
+            evidence: EndEvidence::DefinitelyUnsent(Some(DispatchAttempt::First)),
+            disposition,
+        }));
+        // The agent has the input, or nobody knows.
+        refused_write(&store, end.clone()).await;
+        assert_eq!(store.read_blocking(stored).unwrap(), Some(first));
+        let refusal = DispatchOwner {
+            operation: Uuid::now_v7(),
+            update: DispatchUpdate::Resolve(DispatchVerdict::DefinitelyRefused),
+            ..claim
+        };
+        write(&store, dispatch(refusal)).await.unwrap();
+        write(&store, end).await.unwrap();
+        let left = store.read_blocking(stored).unwrap();
+        assert_eq!(left, (!goes).then_some(first));
+
+        let idle = store.read_blocking(|conn| owner_snapshot(conn, claim.session));
+        let operation = Uuid::now_v7();
+        let again = write(
+            &store,
+            Write::AcceptOwned {
+                operation,
+                acceptance: Acceptance {
+                    parent: claim.session,
+                    target: InputTarget {
+                        turn: claim.turn.turn,
+                        steer: None,
+                    },
+                    input: TurnInput::text("send exactly once"),
+                    reports: Vec::new(),
+                },
+                owner: idle.unwrap().unwrap().key,
+                conditions: InputConditions::default(),
+            },
+        )
+        .await;
+        assert_eq!(again.is_ok(), goes);
+        let last = if goes { operation } else { first };
+        assert_eq!(store.read_blocking(stored).unwrap(), Some(last));
+        close(store).await;
+    }
+}
+
 #[tokio::test]
 async fn uncharged_timeout_retires_its_stamp_without_proving_non_submission() {
     let directory = tempfile::tempdir().unwrap();

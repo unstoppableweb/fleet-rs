@@ -1700,10 +1700,20 @@ daemon restart without a persisted counter or deleted-child records.
     at a tool boundary or runs them later. Codex buffers eight while waiting
     for the native turn ID from `turn/start`. Steers that Claude runs later get a
     turn of their own; held messages start after its end. Until that turn starts, at
-    most ten seconds, the session counts as running for each new send. Only a definite `SteerFull`
+    most ten seconds, the session counts as running for each new send when it has held
+    messages. Else the actor keeps a new start (`starts_wait`) until then, and it finds the
+    session busy: the CLI runs the steers first, and their result would end the new turn.
+    If the agent is faster and refuses the first held message as busy, nothing was sent: the
+    message goes back to the front, and the queue waits for the end of the agent's own turn.
+    An agent that stays busy for twenty seconds without a turn cancels the queue.
+    Only then the stored input of the refused start is removed (`EndDisposition::Requeue`),
+    because the same turn ID starts again. Each other unsent end keeps it. A crash of the
+    daemon loses such a message like each held message that has not started yet.
+    A stop or an interrupt refuses such a start at once, as not sent. Only a definite `SteerFull`
     refusal (including an exact ACP `full` receipt) permits fallback, never
     a timeout, unknown outcome or generic busy error. A later steer from
-    the same sender cannot pass a held steer, even if a slot opens.
+    the same sender cannot pass a held steer, even if a slot opens. Callers
+    without a session (`System`) have no such order.
     It may pass a message that the sender held for the next turn.
     In either case `send_turn` may join the FIFO with `hold_if_busy`,
     negotiated held replies and `if_busy: queue`. The same top-level, text,
@@ -1743,11 +1753,15 @@ daemon restart without a persisted counter or deleted-child records.
     before enqueueing. Overflow refuses the send without changing the queue.
     Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
-    If the send cannot start, Fleet posts a notice. If pending delegate reports
+    A message that Fleet has accepted is either delivered, or its sender is told, never only
+    the chat of the receiver: the notice (`held_turn_not_sent`, `delivery_unknown`) also goes
+    into the transcript of the session that sent it, best effort and without a new turn there.
+    A person reads the receiver's chat. A caller without a session, and a sender at a
+    shutdown of the daemon, get no notice of their own. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
-    A sender guard refusal skips only that message. An attempted start that is
-    refused or unconfirmed cancels the tail. The actor asks the adapter for
+    A sender guard refusal skips only that message, and a busy agent keeps all. Any other
+    start that is refused or unconfirmed cancels the tail. The actor asks the adapter for
     one verdict per held start: taken, refused or unknown. Claude commits on
     enqueue, Codex uses native start evidence and ACP uses work on the turn
     or the first prompt's receipt, not a steer's. An error after work fails

@@ -544,7 +544,11 @@ impl Actor {
             owner: owner.key,
             turn: owner.stamp,
             evidence,
-            disposition: EndDisposition::Idle,
+            disposition: if self.held_back {
+                EndDisposition::Requeue
+            } else {
+                EndDisposition::Idle
+            },
         }));
         let handoff_refusal = source == TurnEndSource::DefinitelyUnsent
             && self

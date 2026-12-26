@@ -4148,8 +4148,10 @@ struct Probe {
     hang_start_turn: std::sync::atomic::AtomicBool,
     opened_managed_stdio: std::sync::atomic::AtomicBool,
     ambiguous_start: std::sync::atomic::AtomicBool,
+    busy_starts: AtomicU64,
     proven_start_timeout: std::sync::atomic::AtomicBool,
     definite_start_refusal: std::sync::atomic::AtomicBool,
+    busy_start: std::sync::atomic::AtomicBool,
     startup_effort_refusal: bool,
     unconfirmed_native_end: std::sync::atomic::AtomicBool,
     confirmed_process_exit: std::sync::atomic::AtomicBool,
@@ -4730,6 +4732,15 @@ impl HarnessSession for ProbeSession {
             return Err(HarnessError::Unsupported(
                 "use compaction instead of sending /compact as prompt text",
             ));
+        }
+        if self.probe.busy_start.load(Ordering::Acquire) {
+            self.probe.busy_starts.fetch_add(1, Ordering::Release);
+            let entry = self.probe.dispatch_entry.lock().unwrap().take();
+            if let Some(entry) = entry {
+                entry.entered.add_permits(1);
+                entry.release.acquire().await.unwrap().forget();
+            }
+            return Err(HarnessError::Busy);
         }
         *self.probe.last_start.lock().unwrap() = Some(turn);
         if let Some(observer) = &self.probe.start_observer {
@@ -5967,11 +5978,205 @@ async fn ninth_steer_waits_once_and_the_tenth_cannot_pass_it() {
     }
 }
 
+fn stored_inputs(rig: &Rig, turn: TurnId) -> i64 {
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    let count = "SELECT count(*) FROM broker_delivery_inputs WHERE turn_id = ?1";
+    db.query_row(count, [turn.as_uuid()], |row| row.get(0))
+        .unwrap()
+}
+
+/// The agent opens its own turn after the wait and refuses the first message as
+/// busy. All messages of all senders stay, in their order. If it stays busy without
+/// a turn, each message gets its notice.
+#[tokio::test]
+async fn a_busy_refusal_puts_the_first_held_message_back() {
+    for case in [
+        "refused twice",
+        "read first",
+        "read while it asks",
+        "always busy",
+    ] {
+        let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
+        let mut person = hold_person();
+        person.meta.next_turn = true;
+        let mut senders = vec![person; 4];
+        for sender in &mut senders[1..] {
+            sender.caller = steer_sender().caller;
+        }
+        let mut held = Vec::new();
+        for n in 0..64 {
+            // The person takes 32 places, the other three callers the rest.
+            let sender = &senders[if n % 2 == 0 { 0 } else { 1 + n / 2 % 3 }];
+            let body = hold_request(session, TurnInput::text(format!("message {n}")));
+            let sent = rig.kernel.handle(sender, body).await.unwrap();
+            let ResponseBody::TurnHeld { turn, .. } = sent else {
+                panic!("message {n} must wait");
+            };
+            held.push(turn);
+        }
+        probe.waiting_steers.store(true, Ordering::Release);
+        probe.busy_start.store(true, Ordering::Release);
+        hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        wait_for("the first turn to end", || async {
+            let row = rig.kernel.sessions.get(session).await.unwrap();
+            (row.state == SessionState::Idle).then_some(())
+        })
+        .await;
+        // In this time a predicate without `running` gets the state, not `busy`.
+        let mut idle_only = hold_request(session, TurnInput::text("idle only"));
+        if let RequestBody::SendTurn { options, .. } = &mut idle_only {
+            options.if_state = Some(vec![SessionStateKind::Idle]);
+        }
+        let (error, not_sent) = hold_send(&rig, hold_person(), idle_only, false)
+            .await
+            .unwrap_err();
+        assert!(
+            not_sent && error.code == ErrorCode::StateMismatch,
+            "{error:?}"
+        );
+        assert_eq!(probe.busy_starts.load(Ordering::Acquire), 0);
+
+        let own = TurnId::new();
+        let asks = Arc::new(Gate::new());
+        if case == "read while it asks" {
+            *probe.dispatch_entry.lock().unwrap() = Some(Arc::clone(&asks));
+        }
+        if case != "read first" {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(11)).await;
+            tokio::time::resume();
+        }
+        if case == "refused twice" || case == "always busy" {
+            wait_for("two refused starts", || async {
+                (probe.busy_starts.load(Ordering::Acquire) >= 2).then_some(())
+            })
+            .await;
+        }
+        if case == "always busy" {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::time::resume();
+            wait_for("a notice for each message", || async {
+                (held_refusals(&rig, session).await == held).then_some(())
+            })
+            .await;
+            assert_eq!(
+                stored_inputs(&rig, held[0]),
+                1,
+                "a final refusal keeps the text"
+            );
+            continue;
+        }
+        if case == "read while it asks" {
+            asks.wait().await;
+        }
+        let mut events = rig.subscribe();
+        hold_start_event(&probe, session, own).await;
+        let started = held_dispatch_event(&mut events, own).await;
+        assert!(matches!(started, EventKind::TurnStarted { .. }));
+        asks.release.add_permits(1);
+        let asked = probe.busy_starts.load(Ordering::Acquire);
+        probe.waiting_steers.store(false, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(probe.busy_starts.load(Ordering::Acquire), asked, "{case}");
+        assert!(starts.try_recv().is_err(), "it waits for the end");
+        probe.busy_start.store(false, Ordering::Release);
+        hold_end(&probe, session, own, TurnOutcome::Completed).await;
+        for turn in held {
+            let next = tokio::time::timeout(WAIT, starts.recv()).await;
+            assert_eq!(next.unwrap().unwrap().0, turn);
+            hold_start_event(&probe, session, turn).await;
+            hold_end(&probe, session, turn, TurnOutcome::Completed).await;
+            assert_eq!(stored_inputs(&rig, turn), 1);
+        }
+        assert_eq!(held_refusals(&rig, session).await.len(), 0);
+    }
+}
+
+/// A held message that is not sent, or perhaps not sent, is named in the
+/// transcript of the session that sent it.
+#[tokio::test]
+async fn the_sender_of_a_lost_held_message_is_told() {
+    use fleet_daemon::ctx::{Evidence, SessionCaller};
+
+    for lost in ["refused", "unknown", "interrupted"] {
+        let (rig, probe, session, active, _starts) = next_turn_rig(HarnessKind::Claude).await;
+        let mut held = Vec::new();
+        for text in ["first", "second"] {
+            let person = hold_person();
+            let mut request = rig.req(None, None);
+            request.harness.kind = HarnessKind::Claude;
+            let from = rig.kernel.sessions.create(&person, request);
+            let from = from.await.unwrap().id;
+            let mut sender = hold_person();
+            sender.meta.next_turn = true;
+            sender.caller = Caller::Session(SessionCaller {
+                session: Some(from),
+                harness: None,
+                evidence: Evidence::Credential,
+            });
+            let body = hold_request(session, TurnInput::text(text));
+            let sent = rig.kernel.handle(&sender, body).await.unwrap();
+            let ResponseBody::TurnHeld { turn, .. } = sent else {
+                panic!("{text} must wait");
+            };
+            held.push((from, turn));
+        }
+        match lost {
+            "refused" => probe.definite_start_refusal.store(true, Ordering::Release),
+            "unknown" => probe.ambiguous_start.store(true, Ordering::Release),
+            _ => rig.kernel.sessions.interrupt(session).await.unwrap(),
+        }
+        if lost != "interrupted" {
+            hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        }
+        for (n, (from, turn)) in held.into_iter().enumerate() {
+            let code = if lost == "unknown" && n == 0 {
+                "delivery_unknown"
+            } else {
+                "held_turn_not_sent"
+            };
+            wait_for("the notice of the sender", || async {
+                let page = rig.kernel.sessions.transcript(from, PageRequest::default());
+                let items = page.await.unwrap().items;
+                let told = items.iter().any(|item| {
+                    matches!(&item.body, ItemBody::Notice(notice)
+                    if notice.code == code && notice.message.contains(&turn.to_string()))
+                });
+                told.then_some(())
+            })
+            .await;
+        }
+    }
+}
+
+/// Two outside callers without a session are not one sender.
+#[tokio::test]
+async fn a_held_steer_of_an_unknown_caller_blocks_no_other_caller() {
+    use fleet_daemon::ctx::{Evidence, SessionCaller};
+
+    let (rig, probe, session, active, _starts) = next_turn_rig(HarnessKind::Claude).await;
+    let mut unknown = steer_sender();
+    unknown.caller = Caller::Session(SessionCaller {
+        session: None,
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    *probe.steer_failure.lock().unwrap() = Some(HarnessError::SteerFull);
+    let full = steer_request(session, "full");
+    let held = hold_send(&rig, unknown.clone(), full, true).await.unwrap();
+    assert!(matches!(held, ResponseBody::TurnHeld { .. }));
+    *probe.steer_failure.lock().unwrap() = None;
+    let other = steer_request(session, "other");
+    let sent = hold_send(&rig, unknown, other, true).await.unwrap();
+    assert!(matches!(sent, ResponseBody::TurnStarted { turn } if turn == active));
+}
+
 /// The agent has steers left at the end of the turn. It runs them as a turn of
 /// its own, drops them, or does neither.
 #[tokio::test]
 async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
-    for left in ["own turn", "dropped", "nothing"] {
+    for left in ["own turn", "interrupted", "dropped", "nothing"] {
         let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
         let mut person = hold_person();
         person.meta.next_turn = true;
@@ -6004,7 +6209,7 @@ async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
             panic!("a steer in this time must wait");
         };
         assert!(starts.try_recv().is_err());
-        if left == "own turn" {
+        if left == "own turn" || left == "interrupted" {
             let own = TurnId::new();
             hold_start_event(&probe, session, own).await;
             let started = held_dispatch_event(&mut events, own).await;
@@ -6012,6 +6217,16 @@ async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
             probe.waiting_steers.store(false, Ordering::Release);
             tokio::time::sleep(Duration::from_millis(600)).await;
             assert!(starts.try_recv().is_err(), "it waits for the end");
+            if left == "interrupted" {
+                hold_end(&probe, session, own, TurnOutcome::Interrupted).await;
+                wait_for("the notices of the held messages", || async {
+                    (held_refusals(&rig, session).await.len() == 3).then_some(())
+                })
+                .await;
+                assert_eq!(held_refusals(&rig, session).await, [first, second, third]);
+                assert!(starts.try_recv().is_err(), "an interrupt sends nothing");
+                continue;
+            }
             hold_end(&probe, session, own, TurnOutcome::Completed).await;
         } else {
             tokio::time::sleep(Duration::from_millis(600)).await;
@@ -6031,6 +6246,140 @@ async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
             hold_end(&probe, session, turn, TurnOutcome::Completed).await;
         }
     }
+}
+
+/// The same without a held message: a new message waits until the agent
+/// starts its last steers, or drops them, or does neither.
+#[tokio::test]
+async fn a_new_message_waits_for_the_steers_that_the_agent_still_has() {
+    for (left, next_turn) in [
+        ("own turn", false),
+        ("own turn", true),
+        ("own turn fails", true),
+        ("dropped", false),
+        ("nothing", false),
+    ] {
+        let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
+        probe.waiting_steers.store(true, Ordering::Release);
+        hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        wait_for("the first turn to end", || async {
+            let row = rig.kernel.sessions.get(session).await.unwrap();
+            (row.state == SessionState::Idle).then_some(())
+        })
+        .await;
+        let mut person = hold_person();
+        person.meta.next_turn = next_turn;
+        let text = TurnInput::text("new");
+        let new = hold_request(session, text.clone());
+        let send = hold_send(&rig, person, new, false);
+        let own = TurnId::new();
+        let agent = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(starts.try_recv().is_err(), "it waits for the steers");
+            match left {
+                "own turn" | "own turn fails" => hold_start_event(&probe, session, own).await,
+                "dropped" => probe.waiting_steers.store(false, Ordering::Release),
+                _ => {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                    tokio::time::resume();
+                }
+            }
+        };
+        let (sent, ()) = tokio::join!(send, agent);
+        if left == "dropped" || left == "nothing" {
+            assert!(sent.is_ok(), "{left}: {sent:?}");
+            let next = tokio::time::timeout(WAIT, starts.recv()).await;
+            assert_eq!(next.unwrap().unwrap().1.content, text.content);
+            continue;
+        }
+        assert!(starts.try_recv().is_err(), "the agent runs its own turn");
+        if !next_turn {
+            let (error, not_sent) = sent.unwrap_err();
+            assert!(not_sent && error.code == ErrorCode::Conflict, "{error:?}");
+            continue;
+        }
+        let Ok(ResponseBody::TurnHeld { turn, .. }) = sent else {
+            panic!("the message for the next turn must wait");
+        };
+        probe.waiting_steers.store(false, Ordering::Release);
+        if left == "own turn" {
+            hold_end(&probe, session, own, TurnOutcome::Completed).await;
+            let next = tokio::time::timeout(WAIT, starts.recv()).await;
+            assert_eq!(next.unwrap().unwrap().1.content, text.content);
+            continue;
+        }
+        // The error stays with the turn of the steers, and the sender is told.
+        let mut events = rig.subscribe();
+        let failed = TurnOutcome::Failed {
+            message: "synthetic usage limit".into(),
+            retryable: false,
+        };
+        hold_end(&probe, session, own, failed.clone()).await;
+        hold_notice(&mut events, turn).await;
+        let last = rig.kernel.sessions.get(session).await.unwrap().last_turn;
+        let last = last.unwrap();
+        assert_eq!((last.turn, last.outcome), (own, failed));
+    }
+}
+
+/// A stop or an interrupt does not wait behind the new message.
+#[tokio::test]
+async fn a_stop_ends_the_wait_of_a_new_message_at_once() {
+    for stop in [false, true] {
+        let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
+        probe.waiting_steers.store(true, Ordering::Release);
+        hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        wait_for("the first turn to end", || async {
+            let row = rig.kernel.sessions.get(session).await.unwrap();
+            (row.state == SessionState::Idle).then_some(())
+        })
+        .await;
+        let new = hold_request(session, TurnInput::text("new"));
+        let send = hold_send(&rig, hold_person(), new, false);
+        let person = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if stop {
+                rig.kernel.sessions.stop(session).await.unwrap();
+            } else {
+                let idle = rig.kernel.sessions.interrupt(session).await.unwrap_err();
+                assert_eq!(idle.code, ErrorCode::Conflict);
+            }
+        };
+        let both = Box::pin(async { tokio::join!(send, person) });
+        let both = tokio::time::timeout(Duration::from_secs(5), both).await;
+        let (sent, ()) = both.unwrap();
+        let (error, not_sent) = sent.unwrap_err();
+        assert!(not_sent && error.code == ErrorCode::Conflict, "{error:?}");
+        assert!(starts.try_recv().is_err());
+    }
+}
+
+/// A report that finds the agent in its own turn comes after that turn.
+#[tokio::test]
+async fn a_report_waits_for_the_steers_and_comes_after_their_turn() {
+    use fleet_core::model::DelegationDeliveryState::ReportAccepted;
+
+    let (rig, probe, session, active) = hold_rig().await;
+    let starts = || probe.starts.load(Ordering::Relaxed);
+    let claim = rig.kernel.broker.pause_notice_claim_for_test().await;
+    queue_held_test_report(&rig, session).await;
+    probe.waiting_steers.store(true, Ordering::Release);
+    hold_end(&probe, session, active, TurnOutcome::Completed).await;
+    drop(claim);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(starts(), 1, "it waits for the steers");
+    let own = TurnId::new();
+    hold_start_event(&probe, session, own).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(starts(), 1, "the agent runs its own turn");
+    probe.waiting_steers.store(false, Ordering::Release);
+    hold_end(&probe, session, own, TurnOutcome::Completed).await;
+    wait_for("the report after that turn", || async {
+        (held_test_report_state(&rig, session).await == ReportAccepted && starts() == 2)
+            .then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]
