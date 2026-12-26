@@ -3109,7 +3109,10 @@ impl Inner {
 
     async fn hold_cutover_unread(self: &Arc<Self>, parent: SessionId, life: Life) {
         let inner = Arc::clone(self);
-        let scan = tokio::spawn(async move { inner.load_cutover_unread(parent, life).await });
+        let (read, row) = oneshot::channel();
+        let scan = tokio::spawn(async move { inner.load_cutover_unread(parent, life, read).await });
+        // The load reads the row before the reopen changes it. Its `Loading` outlives this future.
+        let _ = row.await;
         let _ = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, scan).await;
     }
 
@@ -3130,7 +3133,12 @@ impl Inner {
         }
     }
 
-    async fn load_cutover_unread(self: &Arc<Self>, parent: SessionId, life: Life) {
+    async fn load_cutover_unread(
+        self: &Arc<Self>,
+        parent: SessionId,
+        life: Life,
+        read: oneshot::Sender<()>,
+    ) {
         let _loading = Loading {
             inner: self,
             parent,
@@ -3139,11 +3147,14 @@ impl Inner {
         // With manual recovery, a person who only opens the tab starts no turn.
         let automatic =
             self.deps.on_restart.info().on_restart == fleet_core::model::OnRestart::AutoResume;
+        #[cfg(test)]
+        self.gates.load_row.pause(parent).await;
         // Nothing else starts a turn of a tab that the restart found idle.
         let wakes = automatic
             && matches!(self.sessions.get_optional(parent).await, Ok(Some(row))
             if row.parent.is_none()
-                && row.interrupted.as_deref().is_some_and(|record| !record.mid_turn));
+                && row.interrupted.as_deref().is_some_and(|r| !r.mid_turn || r.continued));
+        let _ = read.send(());
         let mut cursor = None;
         let mut delay = REPORT_READ_RETRY_MIN;
         loop {
@@ -3189,7 +3200,12 @@ impl Inner {
                 if super::notice::restarted(&entry) && ended.contains(&entry.child) {
                     entry.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
                 }
-                entry.hold = if wakes && super::notice::left_by_restart(&entry) {
+                // A result of the last day that came too late for a turn before the restart.
+                let result = entry.status != DelegationStatus::Stopped
+                    && matches!(entry.timing, ReportTiming::Recovered(at)
+                        if Timestamp::now().since(at) < Duration::from_hours(24));
+                st.late_results.extend((wakes && result).then_some(parent));
+                entry.hold = if wakes && (result || super::notice::left_by_restart(&entry)) {
                     st.hold_startup_wake(parent);
                     Hold::UntilOpen
                 } else {
@@ -3198,7 +3214,10 @@ impl Inner {
                 st.notices_of(parent, now).add_late(entry, now);
             }
             self.interest_changed(&st, parent);
-            if st.runs.contains_key(&parent) {
+            // After a slow read the reopen is over, and nothing else makes this news.
+            let over = !matches!(st.away.get(&parent), Some(Away::Reopening(_)));
+            let batch = st.notices.get_mut(&parent).filter(|_| over);
+            if batch.is_some_and(|batch| batch.opened(None)) || st.runs.contains_key(&parent) {
                 self.arm_notice_locked(&mut st, parent);
             }
             if page.len() < UNREAD_PAGE as usize {
