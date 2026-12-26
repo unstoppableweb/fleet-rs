@@ -329,6 +329,9 @@ pub trait SessionHooks: Send + Sync + 'static {
         Box::pin(std::future::ready(()))
     }
 
+    /// The retry after a usage limit started: at its end the agent gets what waits.
+    fn limit_retried(&self, _session: SessionId) {}
+
     fn has_recovered_charge(&self, _session: SessionId) -> bool {
         false
     }

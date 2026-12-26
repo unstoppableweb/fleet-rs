@@ -1280,6 +1280,13 @@ impl Notices {
         }
     }
 
+    /// What waits for the person is news too.
+    pub(super) fn release(&mut self) {
+        for e in &mut self.entries {
+            e.hold = Hold::No;
+        }
+    }
+
     /// The reopen is over: what settled during it is news now. Whether
     /// anything changed.
     pub(crate) fn opened(&mut self, busy_steer_at: Option<Instant>) -> bool {
