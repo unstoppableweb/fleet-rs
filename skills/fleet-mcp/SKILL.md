@@ -423,6 +423,7 @@ Create and change things:
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude, Codex, and ACP agents that advertise steering, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
+  Without full access, a caller cannot attach a file by path. Write the path into the text, or the person can attach the file in the app or with the CLI. An HTTP MCP client is such a caller. Such a caller can attach again only a copy that Fleet stored for the receiving session. The refusal is the same if the file does not exist.
   Claude and ACP sessions read the image bytes that Fleet checked.
   A Codex session gets an image by file path, so an image that is swapped after the check can be read.
   Configured credential stores are protected too. A refusal for a protected source does not identify the file or say whether it exists.
@@ -1140,7 +1141,10 @@ the next `due_at`, and `last_occurrence` when available. Cancel while the send i
 List pages reflect live data. Keep only the highest revision for each schedule ID across pages.
 When it is due the daemon sends it through `fleet_session_send`'s path: it resumes a parked
 session, and checks `if_state` and `steer` and reads attachments then. It holds text and files
-on disk only; a pasted upload is refused. It returns the record: `id` (`sch_...`), `state`,
+on disk only; a pasted upload is refused.
+Without full access, a caller cannot attach a file by path. Write the path into the text, or the person
+can attach the file in the app or with the CLI.
+Fleet checks this when you schedule and again when the send is due. It returns the record: `id` (`sch_...`), `state`,
 `due_at` (ms since the epoch), `revision`.
 States: `pending`, then `sending`, then `sent` (with `turn`), `failed` (with `error.code`,
 for example `state_mismatch`), `outcome_unknown` or `cancelled`. A send that came due while fleetd was down is

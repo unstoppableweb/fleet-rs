@@ -31,6 +31,7 @@ use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use super::notice::{left_by_restart, restarted};
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
@@ -54,6 +55,8 @@ pub(super) const DAEMON_RESTARTED_WAITING: &str = "daemon_restarted_waiting";
 pub(super) const DAEMON_RESTARTED_AGAIN: &str = "daemon_restarted_again";
 /// In-memory reason for a restart report whose delegate session has ended.
 pub(super) const DAEMON_RESTARTED_ENDED: &str = "daemon_restarted_ended";
+/// What Fleet knows of a cut delegate: no other run, recovery may start one, a later run exists.
+pub(super) const CUT: [&str; 3] = [DAEMON_RESTARTED, "daemon_restarted_tried", "later_run"];
 /// Rows read per store query while recovering; recovery pages through all.
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
@@ -2376,6 +2379,20 @@ impl Inner {
 
     fn continues(run: &super::state::Run, status: DelegationStatus) -> bool {
         run.queued_followup.is_some() && Self::can_follow(run, status)
+    }
+
+    /// Gives each cut delegate its word of [`CUT`].
+    pub(super) fn mark_cut(&self, st: &State, entries: &mut [NoticeEntry]) {
+        let seen: HashSet<_> = entries.iter().map(|e| (e.child, e.generation)).collect();
+        let tries = st.startup_wakes.is_some()
+            && self.deps.on_restart.info().on_restart == fleet_core::model::OnRestart::AutoResume;
+        let cut = |e: &&mut NoticeEntry| restarted(e) && !left_by_restart(e);
+        for e in entries.iter_mut().filter(cut) {
+            let run = st.runs.get(&e.child).map_or(0, |run| run.rec.generation);
+            let later = run > e.generation || seen.contains(&(e.child, e.generation + 1));
+            let now = if later { 2 } else { usize::from(tries) };
+            e.reason = Some((CUT[now].into(), false));
+        }
     }
 
     /// Counts active children after applying the exact settlements in this batch.

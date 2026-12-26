@@ -49,8 +49,7 @@ use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{
-    DAEMON_RESTARTED, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING,
-    Outcome,
+    CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING, Outcome,
 };
 use super::state::{
     Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
@@ -109,7 +108,8 @@ pub(super) enum Delivery {
 /// Whether the delegate was cut off by the daemon going down (it did not
 /// finish, fail or get stopped by anyone).
 pub(super) fn restarted(e: &NoticeEntry) -> bool {
-    e.status == DelegationStatus::Stopped && (left_by_restart(e) || because(e, DAEMON_RESTARTED))
+    e.status == DelegationStatus::Stopped
+        && (left_by_restart(e) || CUT.iter().any(|word| because(e, word)))
 }
 
 fn because(e: &NoticeEntry, word: &str) -> bool {
@@ -168,6 +168,14 @@ fn line(e: &NoticeEntry) -> String {
             "; its session has ended, so it cannot be continued; \
              call fleet_delegate_output to see how far it got",
         );
+    } else if restarted(e) && because(e, CUT[1]) {
+        s.push_str(
+            "; Fleet may continue it by itself, so send it no message now. When you have no other \
+             work, look at fleet_delegates before you end your turn: if it still shows it as \
+             stopped, call fleet_delegate_message",
+        );
+    } else if restarted(e) && because(e, CUT[2]) {
+        s.push_str("; a later run of it exists: check it in fleet_delegates before you message it");
     } else if restarted(e) {
         s.push_str(
             "; its session is kept: call fleet_delegate_message to continue it, \
@@ -921,7 +929,7 @@ impl Inner {
             let mut st = self.state.lock();
             let waiting = st.runs.contains_key(&parent);
             let limits = self.limits();
-            let entries = match st.notices_in(parent, life) {
+            let mut entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.has_news() => {
                     let mut entries = n.take_for_delivery(limits.notice_quiet);
                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
@@ -933,6 +941,7 @@ impl Inner {
                 }
                 _ => Vec::new(),
             };
+            self.mark_cut(&st, &mut entries);
             let kids = Self::kids_after_reports(&st, parent, &entries);
             (entries, kids)
         };
@@ -1557,7 +1566,7 @@ impl Inner {
             let mut st = self.state.lock();
             let limits = self.limits();
             let wait = matches!(from, TurnFrom::HeldPerson) && st.startup_wake_held(session);
-            let (entries, life) = match st.notices.get_mut(&session) {
+            let (mut entries, life) = match st.notices.get_mut(&session) {
                 Some(n) if takes_notices && !wait && !n.is_empty() && !n.delivering => {
                     if matches!(from, TurnFrom::HeldPerson) && self.delivery.get().is_some() {
                         return PreparedTurn {
@@ -1599,6 +1608,7 @@ impl Inner {
                 outside.push((mail.clone(), Arc::new(AtomicBool::new(true))));
                 false
             });
+            self.mark_cut(&st, &mut entries);
             let kids = Self::kids_after_reports(&st, session, &entries);
             (entries, life, mail, mail_life, kids)
         };
@@ -1904,21 +1914,15 @@ pub struct MailAttempt {
     actor: crate::sessions::MailActor,
     id: uuid::Uuid,
     writer: Arc<OnceLock<uuid::Uuid>>,
-    provider_receipt: bool,
 }
 
 impl MailClaimHandle {
-    pub(crate) fn bind(
-        self,
-        actor: crate::sessions::MailActor,
-        provider_receipt: bool,
-    ) -> MailAttempt {
+    pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> MailAttempt {
         let attempt = MailAttempt {
             claim: self,
             actor,
             id: uuid::Uuid::now_v7(),
             writer: Arc::new(OnceLock::new()),
-            provider_receipt,
         };
         attempt.observe(super::MailEvidence::Bind);
         attempt
@@ -2120,12 +2124,9 @@ impl Claim {
             ClaimDisposition::Consumed | ClaimDisposition::Committed
         );
         let entries = std::mem::take(&mut self.entries);
-        let preserve_mail = matches!(disposition, ClaimDisposition::Committed)
-            && self
-                .mail_attempt
-                .as_ref()
-                .is_some_and(|mail| mail.provider_receipt);
-        let (mail_life, riders) = if preserve_mail {
+        // The store has the input, the agent does not: the mail stays claimed
+        // until the verdict of the dispatch.
+        let (mail_life, riders) = if matches!(disposition, ClaimDisposition::Committed) {
             (None, Vec::new())
         } else {
             (self.mail_life.take(), std::mem::take(&mut self.mail))
@@ -2190,13 +2191,15 @@ impl Claim {
                     inner.arm_notice_locked(&mut st, self.session);
                 }
             }
+            // True also when a panic ends the actor in the submission.
+            let was_sent = mail_life.and_then(|token| st.claim_was_sent(self.session, token));
             let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
             let mut mail = Vec::new();
             for (mut rider, refused) in riders {
                 // A refused rider is consumed even if the surrounding turn fails.
                 let refused = refused.load(Ordering::Relaxed);
                 let restored = matches!(disposition, ClaimDisposition::RestoreWithoutWake);
-                rider.may_have |= restored && !refused;
+                rider.may_have |= (restored || was_sent == Some(true)) && !refused;
                 if !refused && !unknown {
                     mail.push(rider);
                 } else if mail_idle.is_some() {
@@ -2225,9 +2228,7 @@ impl Claim {
         if mail_idle == Some(true)
             && matches!(
                 disposition,
-                ClaimDisposition::Restore
-                    | ClaimDisposition::Consumed
-                    | ClaimDisposition::Committed
+                ClaimDisposition::Restore | ClaimDisposition::Consumed
             )
         {
             inner.spawn_mail(self.session, true);
@@ -2412,6 +2413,7 @@ impl Drop for Claim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::settle::DAEMON_RESTARTED;
     use crate::broker::state::{Hold, ReportTiming};
 
     fn entry(title: &str, status: DelegationStatus, generation: u32) -> NoticeEntry {
@@ -2476,15 +2478,14 @@ mod tests {
 
     #[test]
     fn failed_turn_with_restart_reason_does_not_wake_or_use_ended_text() {
-        let mut e = entry("job", DelegationStatus::Failed, 1);
-        e.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
-        assert!(!left_by_restart(&e));
-        let text = notice_text(std::slice::from_ref(&e));
-        assert!(
-            text.contains("finished: failed (daemon_restarted_ended)"),
-            "{text}"
-        );
-        assert!(!text.contains("its session has ended"), "{text}");
+        for word in [DAEMON_RESTARTED_ENDED, CUT[1], CUT[2]] {
+            let mut e = entry("job", DelegationStatus::Failed, 1);
+            e.reason = Some((word.into(), false));
+            assert!(!left_by_restart(&e));
+            let text = notice_text(std::slice::from_ref(&e));
+            let end = format!("finished: failed ({word}); call fleet_delegate_output for details");
+            assert!(text.ends_with(&end), "{text}");
+        }
     }
 
     #[test]

@@ -449,6 +449,7 @@ struct MetaFields {
     authorship: Vec<Authorship>,
     source: Option<crate::source::SentSource>,
     held_settings: Option<HeldSettings>,
+    stored_only: bool,
 }
 
 impl InputMeta {
@@ -459,6 +460,11 @@ impl InputMeta {
 
     pub fn set_held_settings(&mut self, settings: HeldSettings) {
         self.fields().held_settings = Some(settings);
+    }
+
+    /// Whether the sender may attach only copies stored for the receiver.
+    pub fn stored_only(&mut self) -> &mut bool {
+        &mut self.fields().stored_only
     }
 
     /// Keeps the daemon's descriptor for delivery; never serialized with a turn.
