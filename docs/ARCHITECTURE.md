@@ -644,7 +644,14 @@ daemon restart without a persisted counter or deleted-child records.
 
     A shutdown or crash record resumed with continuation gets one System turn:
     "The fleet daemon restarted and interrupted your last turn. Continue
-    where you left off." Held delegate reports lead this turn just as they
+    where you left off. If all of that work was already complete, do not do it
+    again: give its result once more. If you are not sure, check the state
+    first (files, branch, tasks) and then go on." The record keeps `mid_turn`
+    also when the turn completed during the shutdown, and the text covers this
+    case: the outcome does not decide, because without this turn a waiting
+    delegate could stay stopped, an unread report would not wake its parent,
+    and a routed 429 that reads as `Completed` would not be continued.
+    Held delegate reports lead this turn just as they
     lead a person's message, with the same claim rollback if rejected. Its
     record stays until the actor accepts the turn. A continuation
     waits up to 30 s when the actor or resumed native harness refuses it as
@@ -1730,7 +1737,9 @@ daemon restart without a persisted counter or deleted-child records.
     before enqueueing. Overflow refuses the send without changing the queue.
     Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
-    If the send cannot start, Fleet posts a notice. If pending delegate reports
+    If the send cannot start, Fleet posts a notice in this session. The session that sent
+    the message gets it too, one time, with its first words, in its transcript: best effort,
+    without a new turn there; it may not arrive at a shutdown or a crash. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
     A sender guard refusal skips only that message. An attempted start that is
@@ -11378,6 +11387,19 @@ The sole host function, `invalidate()`, sets a bit in the calling store.
 The Cargo feature `ext-host` of `fleetd` is off by default. It adds the module
 `fleet_daemon::ext_worker`, which starts and supervises workers. Nothing calls
 the module yet.
+
+**Extension admission.** On Linux and macOS, the same feature adds a read-only
+check for a tool call. No request uses it yet. The daemon verifies the local
+peer, the credential and a live full-access session with a dedicated process.
+It checks the session's own selection under the selection lock. The plugin must
+be on. The approval must be current, settled and valid for tools (§10, Extension
+consent). A project default cannot substitute for a session approval.
+
+The daemon reads the complete stored root into a bounded file map. It checks
+the root digest, manifest grants and tool name against that same map and takes
+the component bytes from it. Arguments must be a JSON object. Admission does
+not start a worker or authorize a later write. Dispatch must check the caller
+and selection again before it sends the first byte. There is no panel caller.
 
 The worker takes one argument: the pid of its parent. It exits with status 1
 if the argument is missing, if the pid is not its parent, or if it cannot start

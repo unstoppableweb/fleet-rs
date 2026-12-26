@@ -72,6 +72,8 @@ jobs:
             crates/fleet-proc/ crates/fleetd/Cargo.toml crates/fleet-daemon/Cargo.toml \
             crates/fleet-daemon/src/lib.rs crates/fleet-daemon/src/ext_worker.rs \
             crates/fleet-daemon/src/ext_worker_tests.rs \
+            crates/fleet-daemon/src/ext_scope.rs crates/fleet-daemon/src/ext_scope_tests.rs \
+            crates/fleet-daemon/src/sessions/plugins.rs crates/fleet-plugins/src/ \
             Cargo.toml Cargo.lock rust-toolchain.toml .cargo/ clippy.toml rustfmt.toml \
             .github/workflows/ci.yml; then
             echo 'changed=false' >> "$GITHUB_OUTPUT"
@@ -100,7 +102,7 @@ jobs:
       - run: cargo build --locked -p fleet-ext-host
       - run: cargo clippy --locked -p fleet-daemon --features ext-host --lib --tests -- -D warnings
       - run: cargo check --locked -p fleetd --features ext-host
-      - run: cargo test --locked -p fleet-daemon --features ext-host --lib ext_worker::tests
+      - run: cargo test --locked -p fleet-daemon --features ext-host --lib -- ext_worker::tests ext_scope::tests
 
   # Format and lint on their own runner so they report in minutes and do not
   # add to the test job's critical path.

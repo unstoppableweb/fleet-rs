@@ -62,7 +62,8 @@ Root `cargo test` skips `fleet-gui` and `fleet-ext-host`. Linux CI uses
 `--workspace --exclude fleet-gui --exclude fleet-ext-host` for Clippy and tests.
 The separate `fleet-ext-host` job runs for changes to `crates/fleet-ext-host/`
 (including fixtures), `crates/fleet-protocol/`, `crates/fleet-core/`,
-`crates/fleet-proc/`, the daemon's extension worker files,
+`crates/fleet-proc/`, `crates/fleet-plugins/src/`, the daemon's extension
+worker and admission files, `crates/fleet-daemon/src/sessions/plugins.rs`,
 `wit/fleet-extension.wit`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
 `.cargo/`, `clippy.toml`, `rustfmt.toml` or `.github/workflows/ci.yml`.
 Otherwise the job is skipped. The required `linux (headless crates)` check
@@ -76,7 +77,7 @@ cargo fmt -p fleet-ext-host --check &&
   cargo test --locked -p fleet-ext-host &&
   cargo build --locked -p fleet-ext-host &&
   cargo clippy --locked -p fleet-daemon --features ext-host --lib --tests -- -D warnings &&
-  cargo test --locked -p fleet-daemon --features ext-host --lib ext_worker::tests
+  cargo test --locked -p fleet-daemon --features ext-host --lib -- ext_worker::tests ext_scope::tests
 ```
 
 Agent verification selects `--lib --bins --tests` so rustdoc does not create
