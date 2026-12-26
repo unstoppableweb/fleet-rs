@@ -209,7 +209,12 @@ async fn guarded_start_distinguishes_pipe_setup_from_refusal() {
 #[tokio::test]
 async fn peak_memory_is_read_only_while_the_child_runs() {
     let supervisor = Supervisor::new();
-    let mut child = supervisor.spawn(sh("read -r line")).unwrap();
+    let mut child = supervisor.spawn(sh("echo ready; read -r line")).unwrap();
+    // Right after the start, the shell can still have only a few pages.
+    let mut line = String::new();
+    let mut stdout = BufReader::new(child.take_stdout().unwrap());
+    stdout.read_line(&mut line).await.unwrap();
+    assert_eq!(line, "ready\n");
     let bytes = child.peak_memory().unwrap().unwrap();
     assert!((64 * 1024..64 * 1024 * 1024).contains(&bytes), "{bytes}");
     drop(child.take_stdin());
