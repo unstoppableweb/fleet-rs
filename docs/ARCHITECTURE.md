@@ -11416,9 +11416,10 @@ planned limit is 1 GiB. On macOS that process can only check the memory in
 short intervals, so this is not a hard limit. 50 ms is the planned interval,
 not a bound. The highest value within 50 ms after 1 GiB was 1,148 MiB, with one
 or two runs for each input. The largest growth within 50 ms was 724 MiB, so the
-estimated worst case is 1,748 MiB for the measured inputs. Production use needs
-independent process supervision, compile limits, admission checks and panel
-validation. To reproduce the components, run
+estimated worst case is 1,748 MiB for the measured inputs. The measurement ran
+on a loaded machine, so an idle machine can show faster growth. Production use
+needs independent process supervision, compile limits, admission checks and
+panel validation. To reproduce the components, run
 `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
 
 The catalog uses the existing Claude, Codex or source layout when a plugin
