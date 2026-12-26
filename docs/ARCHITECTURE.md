@@ -10480,16 +10480,32 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     the agent that sent the message, and `delegate_not_started` for the
     parent. The line names the message (at most its first 80 bytes) or the
     delegate, says why, and says what the agent can do. A message of the
-    person makes only the notice in the chat. The batch window and the
+    person makes only the notice in the chat. When the person changed the text
+    of a scheduled send, its agent gets no notice of it (`notify` is cleared);
+    the record in the list shows the failure. The batch window and the
     delivery are those of reports, with these differences:
-    - Lines alone start a turn in an idle tab. While the latest turn of a tab
-      had such a line and nobody else started one since, more lines about lost
-      messages wait. A delegate whose run is open gets no more of them in that
-      time, because a line that waits would keep its run open.
-    - Lines start no turn in a tab in plan mode, with an open plan or question,
-      or with an open interruption such as a usage limit, and none for a
-      delegate that has finished. They wait for the next turn that takes
-      reports. A report that starts a turn there leaves them in the batch.
+    - A line about a lost message starts a turn in an idle tab only if Fleet
+      did not start the last turn of the tab with a line, and only if the tab is
+      not in plan mode and has no open plan, question or interruption
+      (`State::line_may_wake`). Else it waits for the next turn that takes
+      reports. After an open interruption, a report leaves the lines in the
+      batch, because its turn can fail at a usage limit.
+    - *No circle.* The broker keeps the ID of the last turn that it started with
+      a line, when the store accepted the turn, and compares it with `last_turn`
+      of the row. A start that is refused puts `last_turn` back, and a steer
+      does not change it, so neither lets the next line start a turn. A
+      compaction is a turn that ran, and lets it. In one tab, lines start at
+      most one turn more than all others together.
+    - The store writer looks at the live row again before it accepts a turn that
+      only lines about lost messages start. If the tab changed, the turn is
+      refused, and the lines stay.
+    - `delegate_not_started` is the answer to a call, so it starts a turn as a
+      report does. A delegate whose run is open gets its lines at each time, and
+      for lost messages one turn in one run: a line that waits would keep the
+      run open.
+    - The text lists reports first, and at most 32 entries with lines. A line
+      that it does not list stays in the batch. More than 32 reports are all
+      accepted, and the text names `fleet_delegates`.
     - Nothing opens a stopped, parked, closed or deleted session for a line.
       A stop drops the lines; the notices stay in the transcript.
     - A steer carries no line, because it names stored reports.

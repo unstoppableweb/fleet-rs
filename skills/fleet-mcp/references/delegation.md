@@ -306,7 +306,9 @@ You also read each such notice as one line: which message, to whom, why, and wha
 Lines that come close together make one turn. If you are idle, they start that turn. When you
 send again in it and lose the message again, no new turn starts: the line comes with your next
 turn from the person or with the next report. In plan mode, with an open plan or question, or
-at a usage limit, the line also waits. A stopped or parked session is not opened for it.
+at a usage limit, a line about a lost message also waits. A line about a delegate that did not
+start comes as a report does. A stopped or parked session is not opened for a line, except a
+delegate that still waits for its own delegates.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level
