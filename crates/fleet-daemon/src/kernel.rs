@@ -3657,11 +3657,11 @@ impl Kernel {
         if policy.on_restart != fleet_core::model::OnRestart::AutoResume {
             return;
         }
-        *self.sessions.restart_turns().lock() = None;
+        *self.sessions.restart_turns().0.lock() = None;
         let (sessions, ended) = (Arc::clone(&self.sessions), self.recovered.clone());
         tokio::spawn(async move {
             let _ = tokio::time::timeout(RECOVERY_TURN_LIMIT, ended.cancelled()).await;
-            *sessions.restart_turns().lock() = Some(HashSet::new());
+            *sessions.restart_turns().0.lock() = Some(HashSet::new());
         });
         let kernel = Arc::clone(self);
         tokio::spawn(async move {
