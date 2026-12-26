@@ -427,7 +427,7 @@ fn expected(op: &Value, reply: &Value) -> bool {
         (3, Some("output" | "trap")) => invoke && invalidated && reply["message"].is_string(),
         (1, None) => !invoke && reply["ok"] == true,
         (2, None) => invoke && invalidated && field("output").is_some(),
-        _ => true,
+        _ => false,
     }
 }
 
@@ -495,7 +495,8 @@ impl Worker {
         let mut state = shared.state.lock();
         let result = state.take(|| {
             let answer = answer?;
-            let good = answer.id > 0 || expected(&request["op"], &answer.reply);
+            self.silent()?;
+            let good = answer.id == self.id && expected(&request["op"], &answer.reply);
             good.then_some(answer.reply).ok_or(End::Protocol)
         });
         // The clock of a start runs until the compile ends.
