@@ -316,6 +316,9 @@ pub(crate) fn plan(cfg: &ClaudeConfig, spec: &SessionSpec) -> Result<Launch, Har
     if cfg.strict_mcp_config {
         push("--strict-mcp-config");
     }
+    if spec.native_subagents.disabled(cfg.disable_native_subagents) {
+        push("--disallowedTools=Agent,Task,Workflow");
+    }
 
     let model = spec
         .endpoint
@@ -697,12 +700,38 @@ mod tests {
                 "--thinking-display=summarized",
                 "--setting-sources=",
                 "--strict-mcp-config",
+                "--disallowedTools=Agent,Task,Workflow",
                 "--permission-mode=default",
                 &format!("--session-id={id}"),
             ]
         );
         assert!(launch.fresh);
         assert!(Uuid::parse_str(id).is_ok());
+    }
+
+    #[test]
+    fn native_subagent_deny_list_respects_the_session_override() {
+        use fleet_harness::NativeSubagents::{Disabled, HarnessDefault, Unrestricted};
+        let disabled = ClaudeConfig {
+            disable_native_subagents: true,
+            ..ClaudeConfig::default()
+        };
+        let defaults = ClaudeConfig::default();
+        let mut session = spec();
+        for (config, choice, denied) in [
+            (&defaults, HarnessDefault, false),
+            (&defaults, Disabled, true),
+            (&disabled, HarnessDefault, true),
+            (&disabled, Unrestricted, false),
+        ] {
+            session.native_subagents = choice;
+            let args = argv(&plan(config, &session).unwrap());
+            let deny = args.iter().find(|arg| arg.starts_with("--disallowedTools"));
+            assert_eq!(
+                deny.map(String::as_str),
+                denied.then_some("--disallowedTools=Agent,Task,Workflow")
+            );
+        }
     }
 
     #[test]

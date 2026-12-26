@@ -636,7 +636,7 @@ impl SentInput {
         origins: &[InputOrigin],
     ) -> Self {
         use crate::event::ContentBlock;
-        let parts = content
+        let parts = crate::session_credential::clean_blocks(content)
             .iter()
             .zip(origins)
             .map(|(block, &origin)| {

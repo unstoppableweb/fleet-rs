@@ -60,16 +60,19 @@ impl Ctx {
         };
         Self {
             paths: Paths::resolve(home.or(session_home.as_deref())),
-            json: cli.json,
+            json: cli.json.is_some(),
             spawn,
         }
     }
 
     fn options() -> ConnectOptions {
-        ConnectOptions::new(ClientKind::Cli, "fleet")
+        use fleet_protocol::handshake::feature::REPLAYED_TURN_REPLIES;
+        let mut options = ConnectOptions::new(ClientKind::Cli, "fleet")
             .build_id(crate::BUILD_ID)
             .queued_turn_replies()
-            .held_turn_replies()
+            .held_turn_replies();
+        options.features.push(REPLAYED_TURN_REPLIES.into());
+        options
     }
 
     /// The options every command connects with (they carry the session

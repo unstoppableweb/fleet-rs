@@ -245,6 +245,8 @@ async fn checked_fork(
     (child, attempt, pin)
 }
 
+// The ferric build guard is not implemented on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn cold_close_and_checked_fork_use_guarded_launch_settings() {
     let driver = Arc::new(ForkCleanupDriver {
@@ -289,6 +291,8 @@ async fn cold_close_and_checked_fork_use_guarded_launch_settings() {
     kernel.shutdown().await;
 }
 
+// The ferric build guard is not implemented on Windows.
+#[cfg(unix)]
 #[tokio::test]
 async fn recovery_checks_the_endpoint_before_a_new_launch() {
     use fleet_core::endpoint::{
@@ -861,10 +865,10 @@ async fn run3_pruning_keeps_unsent_proof_for_a_queued_close_retry() {
             &key,
             OperationChange::FinishOrphanClose {
                 attempt: previous,
-                outcome: Err(OperationFailure {
-                    reason: "synthetic confirmed predecessor".into(),
+                outcome: Err(failure(AcpFailure {
+                    reason: format!("synthetic {id}.{}", "ab".repeat(32)),
                     settled: true,
-                }),
+                })),
             },
         )
         .await
@@ -923,9 +927,10 @@ async fn run3_pruning_keeps_unsent_proof_for_a_queued_close_retry() {
         operation.attempt, previous,
         "NotDispatched preserves the previous retry"
     );
-    assert!(matches!(
-        operation.state,
-        OperationState::Failed { settled: true, .. }
-    ));
+    let reason = format!("synthetic {id}.[redacted]");
+    let fences = env.acp_fences(None).await.unwrap().entries;
+    assert_eq!(fences[0].reason, reason);
+    let settled = true;
+    assert_eq!(operation.state, OperationState::Failed { reason, settled });
     kernel.shutdown().await;
 }

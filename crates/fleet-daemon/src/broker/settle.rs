@@ -30,7 +30,7 @@ use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof};
+use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
     Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life,
@@ -47,6 +47,10 @@ use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd
 const MAX_REASON_CHARS: usize = 300;
 /// The reason of a delegation interrupted by the daemon going down.
 pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
+/// The same for one that waited, with no turn of its own to continue.
+pub(super) const DAEMON_RESTARTED_WAITING: &str = "daemon_restarted_waiting";
+/// Why a delegate that a restart cut in its restart continuation is settled.
+pub(super) const DAEMON_RESTARTED_AGAIN: &str = "daemon_restarted_again";
 /// Rows read per store query while recovering; recovery pages through all.
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
@@ -739,8 +743,8 @@ impl Inner {
                 run.rec.updated_at = Timestamp::now();
                 inner.persist.upsert(run.rec.clone());
                 st.release_slot(child);
-                if retry_turn && let Some((_, _, authority)) = st.take_followup(child) {
-                    inner.report_unsent_followups(authority.as_ref());
+                if retry_turn && let Some((_, _, Some(authority))) = st.take_followup(child) {
+                    inner.report_unsent(&st, child, &authority.followups);
                 }
                 if retry_turn && let Some(ended) = st.ends.get(&child) {
                     let outcome =
@@ -911,7 +915,9 @@ impl Inner {
         st: &mut State,
         parent: SessionId,
     ) {
+        // A shutdown cuts the last delegate, too. The next start ends such a wait.
         if self.delivery.get().is_none()
+            || self.closing()
             || st.kids_of(parent) != 0
             || Self::report_work(st, parent)
             || st.intents.contains_key(&parent)
@@ -1344,6 +1350,10 @@ impl Inner {
             return scope;
         }
         st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
+        if ev.state == SessionState::Stopped && !shutting_down {
+            self.drop_waiting_messages(&mut st, ev.session);
+            self.tell_held(ev.session);
+        }
         if delivery {
             st.senders.remove(&ev.session);
             st.cancel_waiting_person_sends(ev.session);
@@ -1437,7 +1447,9 @@ impl Inner {
                         Outcome::new(
                             DelegationStatus::Stopped,
                             Some(
-                                if shutting_down {
+                                if shutting_down && ev.continued {
+                                    DAEMON_RESTARTED_AGAIN
+                                } else if shutting_down {
                                     DAEMON_RESTARTED
                                 } else {
                                     "interrupted"
@@ -1625,16 +1637,43 @@ impl Inner {
         run.background_wait
             .take_if(|wait| matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred));
         run.wait_completion = None;
-        let (operation, mut ack, activation_checked) =
-            self.persist.settle_tracked(record.clone(), proof);
-
+        run.settlement_retry = proof
+            .and_then(SettlementProof::waiting)
+            .map(|_| Arc::default());
+        let ticket = self.persist.settle_tracked(record.clone(), proof);
+        let signal = run.settlement_retry.clone();
         let inner = Arc::clone(self);
-        tokio::spawn(async move {
+        tokio::spawn(inner.run_settlement(record, life, proof, ticket, exhausted, signal));
+    }
+
+    async fn run_settlement(
+        self: Arc<Self>,
+        record: Delegation,
+        life: Uuid,
+        proof: Option<SettlementProof>,
+        mut ticket: SettlementTicket,
+        exhausted: bool,
+        signal: Option<Arc<tokio::sync::Notify>>,
+    ) {
+        let inner = self;
+        let child = record.child;
+        let waiting = proof
+            .and_then(SettlementProof::waiting)
+            .zip(signal.as_ref())
+            .filter(|_| record.reason.as_deref() != Some("background_wait_timeout"));
+        let mut failures = 0_u32;
+        let mut backoff = REPORT_READ_RETRY_MIN;
+        loop {
+            let (operation, mut ack, activation_checked) = ticket;
             let generation = GenerationId::from(&record);
             let same_run = |run: &super::state::Run| {
                 run.settlement_pending
-                    && run.turn_life == life
                     && GenerationId::from(&run.rec) == generation
+                    && match (&signal, &run.settlement_retry) {
+                        (Some(ours), Some(active)) => Arc::ptr_eq(ours, active),
+                        (None, None) => run.turn_life == life,
+                        _ => false,
+                    }
             };
             let ack_result = tokio::time::timeout(SETTLEMENT_ACK_BUDGET, &mut ack).await;
             let mut verdict = if let Ok(Ok(verdict)) = ack_result {
@@ -1659,9 +1698,13 @@ impl Inner {
                     });
                     let mut observed = None;
                     if let Some(mut end) = waiting
-                        && let Ok(Some(owner)) =
-                            store.read(move |db| owner_snapshot(db, child)).await
+                        && let Some(Ok(Some(owner))) = inner
+                            .deps
+                            .shutdown
+                            .run_until_cancelled(store.read(move |db| owner_snapshot(db, child)))
+                            .await
                         && owner.phase == OwnerPhase::WaitExpiring
+                        && inner.released_wait(child).await
                         && owner.turn == Some(end.turn)
                         && owner.wait.map(EndEvidence::Waiting) == Some(end.evidence)
                     {
@@ -1692,18 +1735,21 @@ impl Inner {
                 {
                     return;
                 }
-                tracing::error!(
-                    ?generation,
-                    ?operation,
-                    ?verdict,
-                    "storage_error: exact settlement unconfirmed; keeping the charge"
-                );
+                if verdict != SettlementCommit::Refused || waiting.is_none() {
+                    tracing::error!(
+                        ?generation,
+                        ?operation,
+                        ?verdict,
+                        "storage_error: exact settlement unconfirmed; keeping the charge"
+                    );
+                }
                 let waiters = inner
                     .state
                     .lock()
                     .runs
                     .get_mut(&child)
                     .filter(|run| same_run(run))
+                    .filter(|_| verdict != SettlementCommit::Refused || waiting.is_none())
                     .map(|run| std::mem::take(&mut run.settlement_waiters))
                     .unwrap_or_default();
                 for waiter in waiters {
@@ -1747,6 +1793,34 @@ impl Inner {
             };
             #[cfg(test)]
             inner.gates.settlement_receipt_ready.pause(child).await;
+            if verdict == SettlementCommit::Refused
+                && let Some((original, signal)) = waiting
+            {
+                failures = failures.saturating_add(1);
+                if failures.is_power_of_two() {
+                    tracing::warn!(?generation, failures, "retrying refused wait settlement");
+                }
+                let next =
+                    inner.retry_wait_settlement(&record, original, signal, same_run, &mut backoff);
+                let retry = tokio::select! {
+                    biased;
+                    () = inner.deps.shutdown.cancelled() => None,
+                    retry = next => retry,
+                };
+                if let Some(next) = retry {
+                    ticket = next;
+                    continue;
+                }
+                let mut state = inner.state.lock();
+                if !inner.closing()
+                    && let Some(run) = state.runs.get_mut(&child).filter(|run| same_run(run))
+                {
+                    run.retire_wait_settlement();
+                }
+                #[cfg(test)]
+                inner.gates.settlement_exit.signal(child);
+                return;
+            }
             let finish = |st: &mut State, state| {
                 let run = st.runs.get_mut(&child).filter(|run| same_run(run))?;
                 let waiters = std::mem::take(&mut run.settlement_waiters);
@@ -1780,7 +1854,115 @@ impl Inner {
             if exhausted && confirmed {
                 post_exhausted.await;
             }
-        });
+            break;
+        }
+    }
+
+    async fn released_wait(&self, child: SessionId) -> bool {
+        use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
+
+        let read = self.deps.store.read(move |db| wait_expiry_state(db, child));
+        let state = self.deps.shutdown.run_until_cancelled(read).await;
+        matches!(state, Some(Ok(WaitExpiryState::Marked)))
+    }
+
+    async fn retry_wait_settlement(
+        self: &Arc<Self>,
+        record: &Delegation,
+        original: OwnedEnd,
+        retry: &tokio::sync::Notify,
+        same_run: impl Fn(&super::state::Run) -> bool,
+        delay: &mut Duration,
+    ) -> Option<SettlementTicket> {
+        use fleet_store::broker_delivery::{WaitingTurn, WakeReservation};
+
+        let child = record.child;
+        let EndEvidence::Waiting(wait) = original.evidence else {
+            return None;
+        };
+        let store = &self.deps.store;
+        while self.state.lock().runs.get(&child).is_some_and(&same_run) {
+            let notified = tokio::select! {
+                biased;
+                () = retry.notified() => true,
+                elapsed = self.retry_report_read(delay) => {
+                    elapsed.then_some(())?;
+                    false
+                }
+            };
+            #[cfg(test)]
+            self.gates
+                .settlement_trigger
+                .pause_with(child, notified)
+                .await;
+            let Ok(snapshot) = store.read(move |db| owner_snapshot(db, child)).await else {
+                continue;
+            };
+            let owner = snapshot?;
+            let awaiting_close =
+                owner.phase == OwnerPhase::WaitExpiring && !self.released_wait(child).await;
+            let claim = {
+                let mut state = self.state.lock();
+                let run = state.runs.get_mut(&child).filter(|run| same_run(run))?;
+                let mut end = run.owned_wait?;
+                if self.closing()
+                    || end.turn != original.turn
+                    || end.evidence != original.evidence
+                    || end.key.incarnation != original.key.incarnation
+                    || owner.key.incarnation != original.key.incarnation
+                    || owner.key.generation != Some(record.generation)
+                    || owner.key.generation != original.key.generation
+                    || owner.key.parent != Some(record.parent)
+                    || owner.key.parent_incarnation != original.key.parent_incarnation
+                    || owner.turn != Some(original.turn)
+                    || owner.wait != Some(wait)
+                {
+                    return None;
+                }
+                if owner.reopening || owner.provider_fence.is_some() || run.wake_undo.is_some() {
+                    continue;
+                }
+                match owner.phase {
+                    OwnerPhase::WaitExpiring | OwnerPhase::WaitClosed => {
+                        end.key.revision = owner.key.revision;
+                        if awaiting_close || end.key != owner.key {
+                            continue;
+                        }
+                        run.pending_expiry = Some(end);
+                        run.settlement_pending = false;
+                        let reason = Some("background_wait_timeout".into());
+                        let outcome = Outcome::new(DelegationStatus::Failed, reason);
+                        self.begin_durable_settlement_with(&mut state, child, outcome, Some(end));
+                        return None;
+                    }
+                    OwnerPhase::Waiting => {
+                        if owner.key.revision < end.key.revision {
+                            continue;
+                        }
+                        end.key = owner.key;
+                        let proof = Some(SettlementProof::Turn(end));
+                        return Some(self.persist.settle_tracked(record.clone(), proof));
+                    }
+                    OwnerPhase::Reserved if notified || !run.matches_owner(owner.key) => continue,
+                    OwnerPhase::Reserved => WakeReservation {
+                        operation: run.wake_operation?,
+                        receiver: child,
+                        predecessor: end.key,
+                        waiting: WaitingTurn {
+                            stamp: end.turn,
+                            wait,
+                        },
+                        reservation: owner.key.reservation?,
+                    },
+                    _ => return None,
+                }
+            };
+            if self.restore_continuation(&claim, None).await.is_ok() {
+                let jobs = self.undo_wake_locked(&mut self.state.lock(), child, claim.reservation);
+                self.launch(jobs);
+            }
+        }
+        None
     }
 
     async fn read_settlement_verdict(
@@ -2028,16 +2210,28 @@ impl Inner {
             Self::observe_settlement(&mut st, child)
         };
         if let Some(completion) = completion
-            && !matches!(
-                tokio::time::timeout(REOPEN_SETTLEMENT_BUDGET, completion).await,
-                Ok(Ok(true))
-            )
+            && !self.settlement_confirmed(child, completion).await
         {
             return Err(ServiceError::unavailable(
                 "could not confirm the queued delegation's settlement",
             ));
         }
         Ok(())
+    }
+
+    async fn settlement_confirmed(&self, child: SessionId, rx: oneshot::Receiver<bool>) -> bool {
+        struct Prune<'a>(&'a Inner, SessionId);
+        impl Drop for Prune<'_> {
+            fn drop(&mut self) {
+                if let Some(run) = self.0.state.lock().runs.get_mut(&self.1) {
+                    run.settlement_waiters.retain(|sender| !sender.is_closed());
+                }
+            }
+        }
+        let _prune = Prune(self, child);
+        let wait = tokio::time::timeout(REOPEN_SETTLEMENT_BUDGET, rx);
+        let verdict = self.deps.shutdown.run_until_cancelled(wait).await;
+        matches!(verdict, Some(Ok(Ok(true))))
     }
 
     fn observe_settlement(st: &mut State, child: SessionId) -> Option<oneshot::Receiver<bool>> {
@@ -2084,8 +2278,7 @@ impl Inner {
     ) -> Option<Delegation> {
         let run = st.runs.get(&child).filter(|run| !run.settlement_pending)?;
         let outcome = if !run.unresolved_delivery.is_empty()
-            && (outcome.status == DelegationStatus::Completed
-                || outcome.reason.as_deref() == Some("resume_failed"))
+            && outcome.reason.as_deref() == Some("resume_failed")
         {
             let mut failed = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
             failed.excerpt = steer::unresolved_detail(run.unresolved_delivery.iter().copied());
@@ -2120,6 +2313,11 @@ impl Inner {
             status: outcome.status,
             item: outcome.item,
             excerpt: outcome.excerpt,
+            unconfirmed_children: if outcome.status == DelegationStatus::Completed {
+                run.unread_unconfirmed()
+            } else {
+                Vec::new()
+            },
             reason: outcome.reason,
             finished_at: now,
         });
@@ -2173,9 +2371,13 @@ impl Inner {
             .runs
             .get(&child)
             .is_some_and(|run| Self::can_follow(run, status));
-        let followup = st
-            .take_followup(child)
-            .filter(|_| can_follow && !matches!(durability, SettlementState::Quarantined));
+        let mut followup = st.take_followup(child);
+        if !can_follow || matches!(durability, SettlementState::Quarantined) {
+            // Not at a shutdown: the next start tells the sender.
+            if let Some((_, _, Some(authority))) = followup.take().filter(|_| !self.closing()) {
+                self.report_unsent(st, child, &authority.followups);
+            }
+        }
         let continues = followup.is_some();
         st.waiting.remove(&child);
         st.release_slot(child);
@@ -2207,6 +2409,11 @@ impl Inner {
                     status,
                     title: record.description.clone(),
                     reason: record.reason.clone().map(|reason| (reason, false)),
+                    unconfirmed_children: record
+                        .latest_result()
+                        .map(|result| result.unconfirmed_children.clone())
+                        .unwrap_or_default(),
+                    retried: false,
                     timing: ReportTiming::Queued(self.deps.clock.now()),
                     busy_steer_at,
                     hold,
@@ -2229,8 +2436,10 @@ impl Inner {
                 run.dropped_reports.clear();
                 run.failed_reports.clear();
                 run.unresolved_delivery.clear();
+                run.read_reports.clear();
                 run.settling = false;
                 run.settlement_pending = false;
+                run.settlement_retry = None;
                 run.resume_after_stop = false;
                 run.pending_end = None;
                 run.reset_turns(false);
@@ -2308,13 +2517,33 @@ impl Inner {
     /// ancestor, past the stop's walk). Only that tree's state is touched.
     pub(super) fn tree_stopping(self: &Arc<Self>, tree: SessionId, ids: &[SessionId]) {
         let in_tree: HashSet<SessionId> = ids.iter().copied().collect();
-        let doomed = self.state.lock().cancel_in(tree, &in_tree);
-        for child in doomed {
+        let doomed = {
+            let mut st = self.state.lock();
+            let doomed = st.cancel_in(tree, &in_tree);
+            for job in &doomed {
+                self.report_unsent(&st, job.owner(), job.followups());
+            }
+            doomed
+        };
+        for job in doomed {
             self.settle_and_follow(
-                child,
+                job.owner(),
                 Outcome::new(DelegationStatus::Stopped, Some("ancestor_stopped".into()))
                     .silent(true),
             );
+        }
+    }
+
+    /// A stop ended a reopen of the stopped `session`. A run whose only work was
+    /// a message in the queue ends with it: the session itself does not end again.
+    pub(super) fn reopen_stopped(self: &Arc<Self>, session: SessionId) {
+        self.tell_held(session);
+        let mut st = self.state.lock();
+        let queued = self.drop_waiting_messages(&mut st, session)
+            && (st.runs.get(&session)).is_some_and(|run| run.rec.phase == DelegationPhase::Queued);
+        if queued {
+            let outcome = Outcome::new(DelegationStatus::Stopped, Some("stopped".into()));
+            self.settle_locked(st, session, outcome);
         }
     }
 
@@ -2346,6 +2575,7 @@ impl Inner {
             for mut rec in page {
                 let reason = CompactString::from(DAEMON_RESTARTED);
                 rec.push_result(DelegationResult {
+                    unconfirmed_children: Vec::new(),
                     generation: rec.generation,
                     status: DelegationStatus::Stopped,
                     item: None,
@@ -2799,10 +3029,7 @@ impl Inner {
             (ended.map(|ended| ended.at), completion)
         };
         if let Some(completion) = completion
-            && !matches!(
-                tokio::time::timeout(REOPEN_SETTLEMENT_BUDGET, completion).await,
-                Ok(Ok(true))
-            )
+            && !self.settlement_confirmed(child, completion).await
         {
             return Err(ServiceError::unavailable(
                 "could not confirm the stopped delegation's settlement before reopen",
@@ -2848,6 +3075,14 @@ impl Inner {
             parent,
             life,
         };
+        // With manual recovery, a person who only opens the tab starts no turn.
+        let automatic =
+            self.deps.on_restart.info().on_restart == fleet_core::model::OnRestart::AutoResume;
+        // Nothing else starts a turn of a tab that the restart found idle.
+        let wakes = automatic
+            && matches!(self.sessions.get_optional(parent).await, Ok(Some(row))
+            if row.parent.is_none()
+                && row.interrupted.as_deref().is_some_and(|record| !record.mid_turn));
         let mut cursor = None;
         let mut delay = REPORT_READ_RETRY_MIN;
         loop {
@@ -2880,7 +3115,12 @@ impl Inner {
             let now = tokio::time::Instant::now().into_std();
             for mut entry in page.iter().filter_map(durable_entry) {
                 Self::mark_released(&mut st, parent, &mut entry);
-                entry.hold = Hold::ForPerson;
+                entry.hold = if wakes && super::notice::left_by_restart(&entry) {
+                    st.hold_startup_wake(parent);
+                    Hold::UntilOpen
+                } else {
+                    Hold::ForPerson
+                };
                 st.notices_of(parent, now).add_late(entry, now);
             }
             self.interest_changed(&st, parent);
@@ -3000,6 +3240,8 @@ fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {
         status: result.status,
         title: rec.description.clone(),
         reason: result.reason.clone().map(|reason| (reason, false)),
+        unconfirmed_children: result.unconfirmed_children.clone(),
+        retried: false,
         timing: ReportTiming::Recovered(result.finished_at),
         busy_steer_at: None,
         hold: Hold::ForPerson,

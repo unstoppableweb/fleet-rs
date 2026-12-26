@@ -18,8 +18,9 @@ use crate::error::{ServiceError, ServiceResult};
 const MAX_SCAN_PERIOD: Duration = Duration::from_secs(30);
 /// Shortest scan period (only reachable with a tiny `idle_park_after`).
 const MIN_SCAN_PERIOD: Duration = Duration::from_millis(25);
-/// Parks in flight during an idle pass.
-const IDLE_PARK_CONCURRENCY: usize = 8;
+/// Parks in flight during an idle pass. Few: each one writes files. At the
+/// live limit a start can wait for one, or the reclaimer evicts another.
+const IDLE_PARK_CONCURRENCY: usize = 2;
 /// Sessions closed concurrently when a worktree is removed by force.
 const SHUTDOWN_CONCURRENCY: usize = 32;
 /// Sessions closed concurrently at daemon shutdown. Closing is mostly waiting
@@ -114,6 +115,7 @@ impl Env {
                             reply,
                             ancestor: false,
                             tree_stop: None,
+                            accepted: None,
                             guard: None,
                         })
                         .await;
@@ -208,6 +210,7 @@ impl Env {
                             reply,
                             ancestor: false,
                             tree_stop: None,
+                            accepted: None,
                             guard: None,
                         })
                         .await

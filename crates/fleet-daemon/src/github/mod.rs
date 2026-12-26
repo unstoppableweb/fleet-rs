@@ -2,7 +2,7 @@
 //!
 //! The driver owns the planner and the indexes it needs to react to project,
 //! worktree, and status events. Listings only take an O(1) lookup in the
-//! shared pull-request projection; no request path talks to GitHub.
+//! shared pull-request projection. Explicit live reads share the driver's broker.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::bus::{Delivery, EventBus, Subscription};
+use crate::error::{ServiceError, ServiceResult};
 use crate::worktrees::WorktreeService;
 
 const COMMAND_CAPACITY: usize = 64;
@@ -125,6 +126,23 @@ impl Service {
             .inner
             .commands_tx
             .try_send(Command::Refresh { ids: ids.to_vec() });
+    }
+
+    pub(crate) async fn pr_view(
+        &self,
+        repo: &RepoId,
+        number: i32,
+        fields: &[String],
+    ) -> ServiceResult<fleet_protocol::response::GithubRead> {
+        use fleet_protocol::response::GithubRead;
+        match self.inner.github.pr_view(repo, number, fields).await {
+            Ok((login, fields)) => Ok(GithubRead::View { login, fields }),
+            Err(GithubError::RateLimited { retry_at, .. }) => Ok(GithubRead::Quota { retry_at }),
+            Err(GithubError::HeadChanged) => Ok(GithubRead::HeadChanged),
+            Err(_) => Err(ServiceError::unavailable(
+                "cannot read the GitHub pull request",
+            )),
+        }
     }
 }
 
@@ -1153,12 +1171,12 @@ fn auth_refresh_deadline(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::test_tempdir as tempfile;
 
     use super::*;
 
-    mod inflight;
+    pub(crate) mod inflight;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1193,7 +1211,9 @@ mod tests {
         .await
     }
 
-    async fn driver_fixture_with_config(mut github: fleet_github::Config) -> TestResult<Fixture> {
+    async fn test_kernel(
+        mut github: fleet_github::Config,
+    ) -> TestResult<(tempfile::TempDir, Arc<crate::Kernel>, Arc<SwitchToken>)> {
         github.token_cache = Duration::ZERO;
         let home = tempfile::tempdir()?;
         let token = Arc::new(SwitchToken(
@@ -1216,6 +1236,11 @@ mod tests {
         .await?;
         // No indexed worktrees exist, so the background driver stays idle.
         kernel.worktrees.github_snapshot().await?;
+        Ok((home, kernel, token))
+    }
+
+    async fn driver_fixture_with_config(github: fleet_github::Config) -> TestResult<Fixture> {
+        let (home, kernel, token) = test_kernel(github).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             while kernel.deps.github.status().auth != GithubAuth::Ready {
                 tokio::task::yield_now().await;

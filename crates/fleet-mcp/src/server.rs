@@ -13,7 +13,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fleet_client::{Client, SubscriptionItem, UpdateWorktreeGroup};
+use fleet_client::{Client, SubscriptionItem, TurnSubmission, UpdateWorktreeGroup};
 use fleet_core::event::{ApprovalRequest, Decision, TurnInput};
 use fleet_core::group::{TopBlock, label_key};
 use fleet_core::model::{HarnessRef, PermissionMode, SessionState, WorktreeState};
@@ -127,6 +127,13 @@ impl FleetMcp {
 fn reply(result: Result<String, ToolError>) -> CallToolResult {
     match result {
         Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+        Err(ToolError::Client(fleet_client::ClientError::Daemon(error)))
+            if error.code == fleet_protocol::ErrorCode::Timeout && error.stop_accepted =>
+        {
+            CallToolResult::success(vec![ContentBlock::text(
+                r#"{"state":"Stopping","status":"in_progress"}"#,
+            )])
+        }
         Err(ToolError::Client(fleet_client::ClientError::Daemon(error)))
             if error.code == fleet_protocol::ErrorCode::StateMismatch
                 || error.code == fleet_protocol::ErrorCode::Conflict && error.holder.is_some() =>
@@ -632,7 +639,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_recycle",
-        description = "Mark a fleet-owned worktree as recyclable, or clear the mark with undo=true. This keeps the checkout in place for later reuse. Without force, it is refused while sessions are live or uncommitted changes exist. DESTRUCTIVE with force=true: it stops live sessions and permits uncommitted work to be discarded as part of recycling/reuse. Requires the daemon's worktree.reuse feature.",
+        description = "Mark a fleet-owned worktree as recyclable, or clear the mark with undo=true. This keeps the checkout in place for later reuse. Without force, it is refused while sessions are live, or while uncommitted changes or a file that Git ignores directly in the main folder (not a path in Project.reuse.keep) exist. DESTRUCTIVE with force=true: it stops live sessions and permits uncommitted work to be discarded as part of recycling/reuse. Requires the daemon's worktree.reuse feature.",
         annotations(
             title = "Recycle worktree",
             read_only_hint = false,
@@ -650,7 +657,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_reuse",
-        description = "DESTRUCTIVE: take a fleet-owned checkout for a new task, keeping its path and slug. A named checkout that was not recycled must be clean and idle unless force=true stops its sessions and permits discarding uncommitted changes. Recycled checkouts are reset as finished tasks. Every reuse discards tracked changes and deletes untracked and ignored files, preserving target/ and paths in Project.reuse.keep. If worktree is absent, the most recently recycled checkout is selected; create_if_none defaults true only in that case and creates a fresh worktree when none is recyclable. Returns the worktree Ready directly, with a note identifying the retired worktree id or fresh-worktree fallback. Requires the daemon's worktree.reuse feature.",
+        description = "DESTRUCTIVE: take a fleet-owned checkout for a new task, keeping its path and slug. Without force=true a named checkout must be recycled, idle and unchanged since, with no file that Git ignores directly in the main folder; force=true stops its sessions and permits discarding uncommitted changes. Recycled checkouts are reset as finished tasks. Every reuse discards tracked changes and deletes untracked and ignored files, preserving target/ and paths in Project.reuse.keep. If worktree is absent, the most recently recycled checkout is selected; create_if_none defaults true only in that case and creates a fresh worktree when none is recyclable. Returns the worktree Ready directly, with a note identifying the retired worktree id or fresh-worktree fallback. Requires the daemon's worktree.reuse feature.",
         annotations(
             title = "Reuse worktree",
             read_only_hint = false,
@@ -806,7 +813,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_remove",
-        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes or live sessions; with force=true uncommitted work is permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
+        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes, live sessions or a file that Git ignores directly in the main folder; ignored files in folders, and paths in Project.reuse.keep, are deleted without a refusal. With force=true uncommitted work is permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
         annotations(
             title = "Remove worktree",
             read_only_hint = false,
@@ -846,7 +853,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_usage",
-        description = "Read durable session token totals and a bounded page of turn reports. Counters include input, output, cache reads, cache writes and reasoning. Each report includes model and effort. Unknown values are null. Category flags describe cache and reasoning overlap. Generic ACP flags are null. Totals exclude history inherited at fork. Use cursor for the next page. A total counter is null if any recorded turn lacks it.",
+        description = "Read durable session token totals and a bounded page of turn reports. Counters include input, output, cache reads, cache writes and reasoning. Each report includes model and effort, and `outcome` if the turn has a known end. Unknown values are null. Category flags describe cache and reasoning overlap. Generic ACP flags are null. Totals exclude history inherited at fork. Use cursor for the next page. A total counter is null if any recorded turn lacks it.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -879,7 +886,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_send",
-        description = "Send a message to a session that is not running a turn, starting one; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. For them, wait with fleet_session_wait or interrupt with fleet_session_interrupt, then use fleet_session_send. Running and awaiting_approval in if_state require steer=true. Without steer a session with a turn running refuses the message (it is not queued): fleet_session_wait, fleet_session_steer, or fleet_session_interrupt. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. To retry the same queued send, reuse its idempotency_key. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later.",
+        description = "Send a message, starting a turn when idle; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. A full steer queue or your own earlier held message can return held for eligible text; if_busy=reject prevents this fallback. Running and awaiting_approval in if_state require steer=true. Use next_turn=true to hold plain text on a busy top-level Claude, Codex or ACP session instead of steering. Omit steer, attachments and idempotency_key. A held send returns status held and its turn immediately even with wait=true; do not resend. Otherwise a busy plain send returns Conflict. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. Reuse idempotency_key for the same start or queued send. A steer stores no key and can add the message again. The turn ID alone does not distinguish a start from a steer. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later. A repeated start with a known end returns its original outcome immediately; end_unknown: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.",
         annotations(
             title = "Send message to session",
             read_only_hint = false,
@@ -896,7 +903,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_steer",
-        description = "Add guidance to a running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. For them, wait with fleet_session_wait or interrupt with fleet_session_interrupt, then use fleet_session_send. For an idle session, use fleet_session_send.",
+        description = "Add guidance to a running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. For them, wait with fleet_session_wait or interrupt with fleet_session_interrupt, then use fleet_session_send. For an idle session, use fleet_session_send. A steer stores no key. Each accepted call adds the message again.",
         annotations(
             title = "Steer running turn",
             read_only_hint = false,
@@ -963,7 +970,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_stop",
-        description = "DESTRUCTIVE: end a session's agent for good unless someone reopens it with fleet_session_resume (use fleet_session_park to keep it resumable). Its transcript is kept. scope=tree also stops every delegated descendant.",
+        description = "DESTRUCTIVE: end a session's agent for good unless someone reopens it with fleet_session_resume (use fleet_session_park to keep it resumable). Its transcript is kept. scope=tree also stops every delegated descendant. Stopping means the daemon accepted Stop but has not returned the result. Check the session before resuming.",
         annotations(
             title = "Stop session",
             read_only_hint = false,
@@ -1745,7 +1752,8 @@ impl FleetMcp {
 
     async fn worktree_remove(&self, args: WorktreeRemoveArgs) -> Result<String, ToolError> {
         let id = parse_id::<WorktreeId>("worktree", "wt", &args.worktree)?;
-        let meta = meta(args.idempotency_key)?;
+        let mut meta = meta(args.idempotency_key)?;
+        meta.include_removal_warning = true;
         let client = self.client().await?;
         let body = RequestBody::RemoveWorktree {
             id,
@@ -1756,6 +1764,7 @@ impl FleetMcp {
                 None,
                 Some("removal accepted; the checkout is deleted in the background"),
             ),
+            ResponseBody::RemovalWarning(text) => ack(None, Some(&text)),
             other => Err(unexpected("remove_worktree", &other)),
         }
     }
@@ -1862,13 +1871,17 @@ impl FleetMcp {
             (Some(_), None) => None,
         };
         let mut meta = meta(args.idempotency_key)?;
+        let has_select = args.select.is_some();
         let params = CreateSession {
-            select: args.select.map(|choice| {
-                Box::new(fleet_core::capabilities::SelectChoice {
-                    id: choice.id,
-                    value: choice.value,
-                })
-            }),
+            select: fleet_core::capabilities::HarnessSelection::from_parts(
+                args.select
+                    .map(|choice| fleet_core::capabilities::SelectChoice {
+                        id: choice.id,
+                        value: choice.value,
+                    }),
+                args.disable_native_subagents,
+            )
+            .map_err(ToolError::invalid)?,
             labels: fleet_core::session_labels::SessionLabels::default(),
             harness: HarnessRef {
                 kind: args
@@ -1894,7 +1907,7 @@ impl FleetMcp {
             initial_prompt: opt_text(args.prompt).map(TurnInput::text),
         };
         let has_prompt = params.initial_prompt.is_some();
-        if has_prompt && params.select.is_some() {
+        if has_prompt && has_select {
             return Err(ToolError::invalid("Use select without a prompt."));
         }
         meta.include_initial_turn = has_prompt;
@@ -1935,10 +1948,9 @@ impl FleetMcp {
         } else {
             args.text
         };
-        let meta = meta(Some(
-            args.idempotency_key
-                .unwrap_or_else(|| fleet_core::TurnId::new().to_string()),
-        ))?;
+        let mut meta = meta(args.idempotency_key)?;
+        meta.next_turn = args.next_turn.unwrap_or(false);
+        meta.hold_if_busy = args.steer == Some(true) && meta.idempotency_key.is_none();
         let wait = args.wait.unwrap_or(false);
         let budget = wait_budget(args.timeout_s, self.limits());
         let (client, _lease) = self.watching(wait, budget).await?;
@@ -1948,23 +1960,46 @@ impl FleetMcp {
         } else {
             None
         };
-        let body = RequestBody::SendTurn {
-            if_busy: args
-                .if_busy
-                .map_or(fleet_protocol::request::SendTurnIfBusy::Queue, Into::into),
-            options: fleet_protocol::request::SendOptions {
-                if_state: args
-                    .if_state
-                    .map(|states| states.into_iter().map(Into::into).collect()),
-                steer: args.steer.unwrap_or(false),
-            },
-            session,
-            input: TurnInput::text(text).with_attachments(attachments),
-            source_label: None,
-        };
-        let turn = match mutate(&client, meta, body).await? {
-            ResponseBody::TurnStarted { turn } => turn,
-            ResponseBody::TurnQueued {
+        let submission = client
+            .submit_turn(
+                session,
+                TurnInput::text(text).with_attachments(attachments),
+                fleet_protocol::request::SendOptions {
+                    if_state: args
+                        .if_state
+                        .map(|states| states.into_iter().map(Into::into).collect()),
+                    steer: args.steer.unwrap_or(false),
+                },
+                args.if_busy.map(Into::into).unwrap_or_default(),
+                meta,
+                None,
+            )
+            .await?;
+        let turn = match submission {
+            TurnSubmission::Started(turn) => turn,
+            TurnSubmission::Replayed(turn, state) => {
+                let mut watch = TurnWatch::new(session, Some(turn));
+                let ended = matches!(state, fleet_protocol::response::TurnReplay::Ended { .. });
+                if watch.replay(state, wait) {
+                    if ended
+                        && wait
+                        && let Ok(Some(text)) = last_reply(&client, session, Some(turn)).await
+                    {
+                        watch.set_reply(text);
+                    }
+                    return to_text(&watch.view(self.limits()));
+                }
+                turn
+            }
+            TurnSubmission::Held(turn) => {
+                return to_text(&serde_json::json!({
+                    "session": session,
+                    "turn": turn,
+                    "status": "held",
+                    "message": fleet_protocol::response::HELD_TURN_MESSAGE,
+                }));
+            }
+            TurnSubmission::Queued {
                 turn,
                 queue_position,
             } => {
@@ -1976,7 +2011,6 @@ impl FleetMcp {
                     "next": "the send starts when a slot is free; do not send it again",
                 }));
             }
-            other => return Err(unexpected("send_turn", &other)),
         };
         match sub {
             Some(sub) => {
@@ -2061,7 +2095,8 @@ impl FleetMcp {
                 let watch = TurnWatch::new(id, None).ending_when_idle();
                 let mut view = await_turn(client, sub, watch, budget, limits).await?;
                 if view.status == "idle"
-                    && let Some(text) = retry_busy(deadline, || last_reply(client, id)).await?
+                    && let Some(text) =
+                        retry_busy(deadline, || last_reply(client, id, None)).await?
                 {
                     let (reply, truncated) = truncate(&text, limits.max_reply_chars);
                     view.reply = Some(reply);
@@ -2083,7 +2118,8 @@ impl FleetMcp {
                     .as_ref()
                     .and_then(|last| outcome_parts(&last.outcome).map(|parts| (last.turn, parts)));
                 if ended.is_none()
-                    && let Some(text) = retry_busy(deadline, || last_reply(client, id)).await?
+                    && let Some(text) =
+                        retry_busy(deadline, || last_reply(client, id, None)).await?
                 {
                     watch.set_reply(text);
                 }
@@ -2153,7 +2189,8 @@ impl FleetMcp {
 
     async fn session_stop(&self, args: SessionScopedArgs) -> Result<String, ToolError> {
         let id = parse_id::<SessionId>("session", "ses", &args.session)?;
-        let meta = meta(args.idempotency_key)?;
+        let mut meta = meta(args.idempotency_key)?;
+        meta.deadline_ms = Some(25_000);
         let client = self.client().await?;
         let body = RequestBody::StopSession {
             id,

@@ -12,6 +12,7 @@ use fleet_core::model::{
     CreatedVia, CreationKind, Delegation, DelegationPhase, DelegationStatus, DelegationWait,
     HarnessKind, HarnessRef, PermissionMode, Session, SessionState, WorktreeCreation,
 };
+use fleet_core::session_credential::display_text;
 use fleet_core::{ReservationId, SessionId, Timestamp, WorktreeId};
 use fleet_harness::{LaunchCancellation, ToolCallCtx};
 use fleet_protocol::error::ErrorCode;
@@ -161,7 +162,7 @@ fn first_line(text: &str, max: usize) -> CompactString {
     text.lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(|l| l.chars().take(max).collect::<CompactString>())
+        .map(|line| display_text(line).chars().take(max).collect())
         .unwrap_or_default()
 }
 
@@ -1148,6 +1149,7 @@ impl Inner {
             child,
             Outcome::new(DelegationStatus::Stopped, Some(reason)).silent(silent),
         );
+        self.tell_held(child);
         if let Some(reply) = reply {
             let _ = reply.send(Err(ToolError::conflict(message)));
         }
@@ -1285,6 +1287,9 @@ impl Inner {
                 )
                 .await
             {
+                if cancelled.is_some() {
+                    self.tell_held(child);
+                }
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(error.clone()));
                 }
@@ -1606,6 +1611,8 @@ impl Inner {
             |st: &mut State| self.launch(self.undo_wake_locked(st, child, attempt.reservation));
         let mut conflicts = 0;
         let mut retry_deadline = None;
+        // An open during the worktree load is refused: it would fail the delegation.
+        let _ = self.worktrees.wait_ready().await;
         let sent = loop {
             if !self.can_send_resume(attempt) {
                 return;
@@ -1850,6 +1857,7 @@ impl Inner {
                 return;
             }
         };
+        let sent = sent.map_err(|e| if restart.is_some() { e.for_resume() } else { e });
         if let Some(restart) = restart {
             if let Err(error) = &sent
                 && error.message != crate::sessions::USAGE_STOP_SUPERSEDED

@@ -618,6 +618,7 @@ async fn startup_failure_result_fails_initialize_with_the_cli_error() {
     let _req = r.cli.recv().await;
     r.cli.send_fixture("resume_failure").await;
     let err = init.await.unwrap().unwrap_err();
+    assert!(err.conversation_gone(), "{err:?}");
     assert!(
         matches!(&err, HarnessError::Launch { message, .. } if message.contains("No conversation found")),
         "{err:?}"
@@ -3594,13 +3595,16 @@ async fn a_steering_message_the_cli_runs_as_the_next_turn_moves_into_that_turn()
     let (first, _) = r.start("write the numbers 1 to 10").await;
     let uuid = steer(&mut r, "now reply with just the word pong").await;
 
-    r.cli
-        .send_all(&steer_fixture("steer_next_turn", &uuid))
-        .await;
+    let lines = steer_fixture("steer_next_turn", &uuid);
+    let (first_turn, own_turn) = lines.split_at(4);
+    r.cli.send_all(first_turn).await;
     // The first turn ends with the CLI's first `result`...
     let mut evs = r.events.until_turn_end().await;
+    assert!(r.session.has_waiting_steers());
     // ...and the message is run as a turn of its own, one `result` for it.
+    r.cli.send_all(own_turn).await;
     evs.extend(r.events.until_turn_end().await);
+    assert!(!r.session.has_waiting_steers());
     assert_eq!(
         turn_ends(&evs),
         [&TurnOutcome::Completed, &TurnOutcome::Completed]
@@ -3778,7 +3782,10 @@ async fn steering_is_refused_without_a_turn_while_interrupting_and_past_the_cap(
     for i in 0..8 {
         let _ = steer(&mut r, &format!("note {i}")).await;
     }
-    assert!(unsent(r.session.steer(TurnInput::text("one more")).await));
+    assert!(matches!(
+        r.session.steer(TurnInput::text("one more")).await,
+        Err(HarnessError::SteerFull)
+    ));
     // Once the turn is being interrupted a message is not part of it.
     r.session.interrupt().await.unwrap();
     let _req = r.cli.recv().await;

@@ -60,7 +60,8 @@ use fleet_core::mcp_servers::{McpServerEntry, McpServerName, McpServerUsage};
 use fleet_core::model::{HarnessRef, PermissionMode, WorktreeCandidate};
 use fleet_core::order::Place;
 use fleet_core::plugins::{
-    PluginEntry, PluginPatch, PluginSelection, PluginUsage, SessionPluginsInfo,
+    ApprovalAction, ApprovalCursor, ApprovalKey, ApprovalPage, PluginEntry, PluginPatch,
+    PluginSelection, PluginUsage, SessionPluginsInfo,
 };
 use fleet_core::{Change, EndpointId, ProjectId, RequestId, SessionId, Timestamp, WorktreeId};
 use fleet_protocol::response::AttachResult;
@@ -116,6 +117,7 @@ pub struct DaemonSummary {
     pub reorder: bool,
     /// Whether the daemon serves `fork_session` (`feature::SESSION_FORK`).
     pub fork: bool,
+    pub dismiss_plan: bool,
     /// Whether the daemon keeps pins on sessions and worktrees
     /// (`feature::PINS`). An older one ignores the field and keeps none.
     pub pins: bool,
@@ -315,6 +317,8 @@ pub enum Update {
     },
     /// Where each catalog plugin is selected, as last listed.
     PluginUsage(Vec<PluginUsage>),
+    Approvals(u64, Result<ApprovalPage, String>),
+    ApprovalEdited(Result<String, String>),
     /// The answer to a catalog operation the plugin manager asked for
     /// ([`Command::Plugin`]): what the daemon did, or its reason for refusing.
     PluginDone {
@@ -457,6 +461,7 @@ pub enum Update {
     /// An action failed; shown as a notice on the page showing when it
     /// arrived.
     ActionFailed(String),
+    RemovalWarning(String),
     /// Interrupted sessions whose continuation will be sent later.
     InterruptedQueued(usize),
     /// Failure of an action on a particular worktree, wherever the answer arrives.
@@ -503,6 +508,7 @@ pub enum Update {
         /// The route the request was about.
         route: crate::model::FocusRoute,
     },
+    StopSettled(SessionId, Option<String>),
     /// An action on a session failed; shown as a notice on that session's
     /// page and no other.
     SessionActionFailed {
@@ -758,6 +764,7 @@ pub enum Action {
         /// Where the session lands relative to `anchor`.
         place: Place,
     },
+    DismissPlan(SessionId, RequestId),
     /// Answer an approval with one of its options.
     RespondApproval {
         /// The session that asked.
@@ -1054,6 +1061,8 @@ pub enum Command {
     },
     /// List where each catalog plugin is selected.
     ListPluginUsage,
+    ListApprovals(u64, Option<ApprovalCursor>),
+    EditApproval(ApprovalKey, ApprovalAction),
     /// List the managed MCP servers (the answer is [`Update::McpServers`]).
     ListMcpServers,
     /// Add or save a managed server: `put`, then set each typed value with
@@ -1174,6 +1183,7 @@ impl Command {
     pub fn recorded(&self) -> Self {
         match self {
             Self::ListHarnesses(_) => Self::ListHarnesses(0),
+            Self::ListApprovals(_, after) => Self::ListApprovals(0, after.clone()),
             Self::SaveMcpServer { id, save } => Self::SaveMcpServer {
                 id: *id,
                 save: Box::new(save.redacted()),
@@ -1229,6 +1239,7 @@ pub(crate) struct Inbox {
 /// Where a failed action is reported. Computed before the action is consumed.
 #[derive(Debug, Clone)]
 enum FailureTarget {
+    Stop(SessionId),
     Worktree(WorktreeId),
     Project(ProjectId),
     /// A rename of a worktree group, shown in its configure popover.
@@ -1297,7 +1308,8 @@ impl FailureTarget {
             Action::RemoveProject(project) => Self::ProjectRemoval(*project),
             Action::RespondApproval {
                 session, request, ..
-            } => Self::Approval {
+            }
+            | Action::DismissPlan(session, request) => Self::Approval {
                 session: *session,
                 request: *request,
             },
@@ -1307,8 +1319,8 @@ impl FailureTarget {
             Action::SendTurn { session, .. } | Action::Steer { session, .. } => {
                 Self::Message { session: *session }
             }
+            Action::Stop { session, .. } => Self::Stop(*session),
             Action::Interrupt { session, .. }
-            | Action::Stop { session, .. }
             | Action::Park(session)
             | Action::Resume(session)
             | Action::Fork(session)
@@ -1328,6 +1340,7 @@ impl FailureTarget {
     /// daemon's row (`session::run`).
     fn accepted(&self) -> Option<Update> {
         match self {
+            Self::Stop(session) => Some(Update::StopSettled(*session, None)),
             Self::Message { session } => Some(Update::MessageSettled {
                 session: *session,
                 result: Ok(()),
@@ -1342,6 +1355,7 @@ impl FailureTarget {
 
     fn refused(self, message: String, precondition: bool) -> Update {
         match self {
+            Self::Stop(session) => Update::StopSettled(session, Some(message)),
             Self::General => Update::ActionFailed(message),
             Self::Worktree(worktree) => Update::WorktreeActionFailed {
                 worktree,
@@ -1488,6 +1502,12 @@ impl Bridge {
                 Command::Act(action) => self
                     .mailbox
                     .push(FailureTarget::of(&action).update(busy.to_owned())),
+                Command::EditApproval(..) => {
+                    self.mailbox.push(Update::ApprovalEdited(Err(busy.into())));
+                }
+                Command::ListApprovals(read, _) => {
+                    self.mailbox.push(Update::Approvals(read, Err(busy.into())));
+                }
                 // The plugin manager's page is waiting for this one: answer it.
                 Command::Plugin { id, .. } => self.mailbox.push(Update::PluginDone {
                     id,
@@ -1606,7 +1626,8 @@ mod tests {
             let stale = send(start(old), active);
             assert!(stale.is_none(), "sent on a replacement connection");
             let fresh = send(start(active), active);
-            assert_eq!(fresh, Some(Some(Box::new(choice.clone()))));
+            let expected = fleet_core::capabilities::HarnessSelection::Acp(choice.clone());
+            assert_eq!(fresh, Some(Some(Box::new(expected))));
         }
     }
 

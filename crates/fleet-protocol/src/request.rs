@@ -67,12 +67,17 @@ pub struct RequestMeta {
     /// Accept a held reply for this send.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hold_if_busy: bool,
+    /// Explicitly hold a busy send for the next turn on any harness.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub next_turn: bool,
     /// Use this key only on the delegate send path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegate_fallback_key: Option<CompactString>,
     /// Return a `SessionCreated` receipt from `create_session`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub include_initial_turn: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_removal_warning: bool,
 }
 
 impl RequestMeta {
@@ -83,8 +88,10 @@ impl RequestMeta {
             && self.deadline_ms.is_none()
             && self.trace_id.is_none()
             && !self.hold_if_busy
+            && !self.next_turn
             && self.delegate_fallback_key.is_none()
             && !self.include_initial_turn
+            && !self.include_removal_warning
     }
 
     /// Metadata carrying only an idempotency key.
@@ -96,13 +103,18 @@ impl RequestMeta {
         }
     }
 
-    /// Checks the length bounds.
+    /// Checks the length bounds and compatibility of send metadata.
     ///
     /// # Errors
     ///
     /// [`ProtoError`] with [`ErrorCode::InvalidRequest`](crate::ErrorCode::InvalidRequest) when a field is
-    /// empty or longer than its limit.
+    /// empty, longer than its limit, or incompatible with `next_turn`.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.next_turn && (self.idempotency_key.is_some() || self.deadline_ms.is_some()) {
+            return Err(ProtoError::invalid_request(
+                "next_turn cannot be combined with an idempotency key or deadline",
+            ));
+        }
         for (name, value, max) in [
             (
                 "idempotency_key",
@@ -154,8 +166,10 @@ impl Request {
                 deadline_ms: None,
                 trace_id: None,
                 hold_if_busy: false,
+                next_turn: false,
                 delegate_fallback_key: None,
                 include_initial_turn: false,
+                include_removal_warning: false,
             },
         }
     }
@@ -298,8 +312,12 @@ pub struct CreateSession {
     /// `Unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<CompactString>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub select: Option<Box<fleet_core::capabilities::SelectChoice>>,
+    /// ACP select choice or native subagent override; absent inherits the harness default.
+    #[serde(
+        flatten,
+        deserialize_with = "fleet_core::capabilities::HarnessSelection::deserialize_flat"
+    )]
+    pub select: Option<Box<fleet_core::capabilities::HarnessSelection>>,
     /// Inference speed; absent = normal. Requires `session.speed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<fleet_core::SessionSpeed>,
@@ -375,6 +393,25 @@ impl std::fmt::Debug for CallSessionMcpTool {
 pub enum BackgroundAction {
     Start { argv: Vec<String> },
     Get { id: String },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackgroundCommand {
+    Start {
+        argv: Vec<String>,
+        cwd: PathBuf,
+        path: Option<String>,
+        timeout: Option<std::time::Duration>,
+    },
+    Get(String),
+    Stop(String),
+}
+
+impl std::fmt::Debug for BackgroundCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("BackgroundCommand(<redacted>)")
+    }
 }
 
 /// Every method a client can call.
@@ -470,10 +507,15 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_branch: Option<CompactString>,
     },
-    /// Answered with `Ok`.
+    /// Answered with `Ok`. `Conflict` with `ProtoError::local_work` when the
+    /// project's mirror has work that no known remote branch has.
     RemoveProject {
         /// Project to remove.
         id: ProjectId,
+        /// Remove it with that work. Only the person's is honoured. Requires
+        /// the manifest feature `remove_project.force`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     /// Updates a project's source or local checkout. Without `source`, sets
     /// (`Some`) or clears (`None`) the local repository. With `source`, an
@@ -592,7 +634,7 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<ProjectId>,
     },
-    /// Answered with `Ok` once removal is journaled.
+    /// Returns `Ok` or, with `meta.include_removal_warning`, `RemovalWarning` on incomplete cleanup.
     RemoveWorktree {
         /// Worktree to remove.
         id: WorktreeId,
@@ -662,6 +704,11 @@ pub enum RequestBody {
     /// Lists managed MCP servers permitted to the authenticated Claude session.
     ListSessionMcpServers,
     CallSessionMcpTool(#[serde(deserialize_with = "crate::decode_mcp_payload")] CallSessionMcpTool),
+    GithubPrView {
+        repo: String,
+        number: i32,
+        fields: Vec<String>,
+    },
     /// Answered with `Sessions`.
     ListSessions {
         /// Server-side filter.
@@ -742,6 +789,13 @@ pub enum RequestBody {
         request: RequestId,
         /// The decision.
         decision: Decision,
+    },
+    /// Withdraws an unanswered plan without opening a session. Person only.
+    DismissPlan {
+        /// The session keeping the plan.
+        session: SessionId,
+        /// The exact proposal to withdraw.
+        request: RequestId,
     },
     /// Releases the harness process, keeping the session resumable. `Ok`.
     ParkSession {
@@ -1011,6 +1065,13 @@ pub enum RequestBody {
     /// Every plugin in the catalog with its inventory (skills, commands,
     /// agents, MCP servers). Answered with `Plugins`.
     ListPlugins,
+    ListExtensionApprovals {
+        after: Option<fleet_core::plugins::ApprovalCursor>,
+    },
+    EditExtensionApproval {
+        key: fleet_core::plugins::ApprovalKey,
+        action: fleet_core::plugins::ApprovalAction,
+    },
     /// Ingests a plugin (Claude, Codex, agent-plugins source or Antigravity)
     /// from a directory or a git URL into the content-addressed store and
     /// the catalog. Adding a plugin that is already in the catalog (same
@@ -1993,6 +2054,10 @@ impl RequestBody {
         "set_remote_messaging",
         "background_job",
         "call_session_mcp_tool",
+        "github_pr_view",
+        "dismiss_plan",
+        "list_extension_approvals",
+        "edit_extension_approval",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2029,6 +2094,7 @@ impl RequestBody {
             Self::RunTool { .. } => "run_tool",
             Self::ListSessionMcpServers => "list_session_mcp_servers",
             Self::CallSessionMcpTool(_) => "call_session_mcp_tool",
+            Self::GithubPrView { .. } => "github_pr_view",
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSession { .. } => "get_session",
             Self::GetSessionUsage { .. } => "get_session_usage",
@@ -2039,6 +2105,7 @@ impl RequestBody {
             Self::Steer { .. } => "steer",
             Self::Interrupt { .. } => "interrupt",
             Self::RespondApproval { .. } => "respond_approval",
+            Self::DismissPlan { .. } => "dismiss_plan",
             Self::ParkSession { .. } => "park_session",
             Self::StopSession { .. } => "stop_session",
             Self::GetTranscript { .. } => "get_transcript",
@@ -2065,6 +2132,8 @@ impl RequestBody {
             Self::TestEndpoint { .. } => "test_endpoint",
             Self::GetSessionRoute { .. } => "get_session_route",
             Self::ListPlugins => "list_plugins",
+            Self::ListExtensionApprovals { .. } => "list_extension_approvals",
+            Self::EditExtensionApproval { .. } => "edit_extension_approval",
             Self::AddPlugin { .. } => "add_plugin",
             Self::RemovePlugin { .. } => "remove_plugin",
             Self::AddMarketplace { .. } => "add_marketplace",
