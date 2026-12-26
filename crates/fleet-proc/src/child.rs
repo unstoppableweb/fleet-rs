@@ -319,19 +319,21 @@ impl Child {
     }
 
     /// The highest memory use of the child since its start, in bytes. `None` once
-    /// it exited or its gate is closed. A value that cannot be read is an error.
+    /// it exited or its gate is closed. A value that cannot be read is an error, also
+    /// for a short time while the child ends.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn peak_memory(&self) -> Option<io::Result<u64>> {
-        self.shared.gate.while_running(crate::sys::peak_memory)
+        let gate = &self.shared.gate;
+        gate.while_running(crate::sys::child_state, crate::sys::peak_memory)
     }
 
     /// Sets the address space limit of the running child and confirms it.
     /// `None` once it exited.
     #[cfg(target_os = "linux")]
     pub fn limit_address_space(&self, bytes: u64) -> Option<io::Result<()>> {
-        self.shared
-            .gate
-            .while_running(|pid| crate::sys::limit_address_space(pid, bytes))
+        let limit = |pid| crate::sys::limit_address_space(pid, bytes);
+        let gate = &self.shared.gate;
+        gate.while_running(crate::sys::child_state, limit)
     }
 
     /// Graceful stop: close stdin → wait `grace_stdin` → SIGTERM the group →

@@ -162,18 +162,19 @@ impl Gate {
     }
 
     /// Runs an operation on the pid under the gate lock, only while the child is
-    /// seen running. `None` once it exited or the gate is closed. An operation that
-    /// fails because the child ends is not an error.
+    /// seen running. `None` once it exited or the gate is closed. An ending child
+    /// can give an error for a short time, until its exit is confirmed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn while_running<T>(
         &self,
+        probe: impl Fn(u32) -> ChildState,
         action: impl FnOnce(u32) -> std::io::Result<T>,
     ) -> Option<std::io::Result<T>> {
         let leader = self.leader.lock();
         let pid = (*leader)?;
-        match sys::child_state(pid) {
+        match probe(pid) {
             ChildState::Running => match action(pid) {
-                Err(_) if sys::child_state(pid) != ChildState::Running => None,
+                Err(_) if matches!(probe(pid), ChildState::Exited | ChildState::NotOurs) => None,
                 result => Some(result),
             },
             ChildState::Exited | ChildState::NotOurs => None,
@@ -291,6 +292,40 @@ mod tests {
     //! a real signal path.
     use super::Gate;
     use crate::sys::{ChildState, Target};
+
+    /// Only a confirmed exit replaces the error of a failed operation.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_failed_operation_stays_an_error_until_the_exit_is_confirmed() {
+        use std::io::{Error, ErrorKind};
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let gate = Gate::new(child.id());
+        for (state, gone) in [
+            (ChildState::Running, false),
+            (ChildState::Unknown, false),
+            (ChildState::Exited, true),
+            (ChildState::NotOurs, true),
+        ] {
+            // The child is seen running, the operation fails, then `state` is seen.
+            let states = std::cell::Cell::new(ChildState::Running);
+            let failed = gate.while_running(
+                |_| states.replace(state),
+                |_| Err::<(), _>(Error::from(ErrorKind::NotFound)),
+            );
+            let kind = failed.map(|result| result.unwrap_err().kind());
+            assert_eq!(kind, (!gone).then_some(ErrorKind::NotFound), "{state:?}");
+            // In any other first state, the operation never runs.
+            if state != ChildState::Running {
+                let refused = gate.while_running(|_| state, |_| -> Result<(), _> { panic!() });
+                assert_eq!(refused.is_none(), gone, "{state:?}");
+            }
+        }
+        drop(child.stdin.take());
+        child.wait().unwrap();
+    }
 
     /// One state read feeds both the signal and "owned"; the probe is
     /// `FnOnce`, so a second read cannot compile.
