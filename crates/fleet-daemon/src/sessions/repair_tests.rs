@@ -1289,6 +1289,7 @@ async fn first_quiet_agreement_clears_only_repair_fence_and_fresh_fork_copies_no
                     order: None,
                     native_id: None,
                     parent: None,
+                    hosted_message_id: None,
                 },
             })
             .await

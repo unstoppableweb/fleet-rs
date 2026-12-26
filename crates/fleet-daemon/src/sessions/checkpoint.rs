@@ -672,6 +672,7 @@ impl Env {
                         order: None,
                         native_id: None,
                         parent: None,
+                        hosted_message_id: None,
                     },
                 });
             } else {

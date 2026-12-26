@@ -1698,6 +1698,8 @@ impl WriteCmd {
                 // The source lives in the send record (`turn_inputs`); reads
                 // re-attach it.
                 item.source = None;
+                // The hosted message ID lives in `kv`, never in `items.data`.
+                item.hosted_message_id = None;
                 let blob = crate::items::blob_digest(&item).map(str::to_owned);
                 // Tagged named-field MessagePack, zstd above 1 KiB: ~2-3x
                 // faster to encode/decode and markedly smaller than JSON for
@@ -2076,9 +2078,8 @@ pub(crate) fn delete_session_rows(
     }
     conn.execute("DELETE FROM kv WHERE key GLOB ?1", [pattern])?;
     conn.prepare_cached("DELETE FROM kv WHERE key = ?1")?
-        .execute([crate::items::account_state_key(SessionId::from_uuid(
-            Uuid::from_bytes(*id),
-        ))])?;
+        .execute([crate::items::account_state_key(session)])?;
+    crate::kv::delete_hosted_session(conn, session)?;
     seqs.forget(id);
     let mut rows = 0;
     for sql in [
@@ -2956,14 +2957,26 @@ impl Op {
                 }
                 1
             }
-            Self::PersonStart(session, turn, confirmed) => conn.prepare_cached(if *confirmed {
-                "UPDATE broker_delivery_owner_operations SET person_verdict = 'sent'
-                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
-            } else {
-                "UPDATE broker_delivery_owner_operations SET person_key = NULL, person_request = NULL,
-                 person_turn = NULL, person_verdict = NULL, person_ended_at = NULL
-                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
-            })?.execute(params![session, turn])?,
+            Self::PersonStart(session, turn, confirmed) => {
+                let changed = conn
+                    .prepare_cached(if *confirmed {
+                        "UPDATE broker_delivery_owner_operations SET person_verdict = 'sent'
+                         WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
+                    } else {
+                        "UPDATE broker_delivery_owner_operations SET person_key = NULL, person_request = NULL,
+                         person_turn = NULL, person_verdict = NULL, person_ended_at = NULL
+                         WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
+                    })?
+                    .execute(params![session, turn])?;
+                if !*confirmed && changed != 0 {
+                    crate::kv::delete_hosted_message(
+                        conn,
+                        SessionId::from_uuid(Uuid::from_bytes(*session)),
+                        TurnId::from_uuid(Uuid::from_bytes(*turn)),
+                    )?;
+                }
+                changed
+            }
             Self::RecordAcceptedTurn(session, turn, accepted_at) => {
                 if crate::dispatch_repair::retired(conn, session, turn)? {
                     return Err(StoreError::GuardRefused);
@@ -3367,6 +3380,7 @@ impl Op {
                 | Self::SetWorktreeRanks(_)
                 | Self::ApplyWorktreeGroups { .. }
                 | Self::Watch(_)
+                | Self::PersonStart(_, _, false)
                 | Self::BrokerDelivery(_)
                 | Self::Batch(_)
                 | Self::BatchOneRowEach(_)

@@ -50,6 +50,8 @@ pub(super) struct Data {
     during_load: Vec<EventBody>,
     /// The user item that started a turn, once the turn is named.
     items: HashMap<TurnId, ItemId>,
+    /// Hosted client message IDs for hosted turns.
+    hosted_items: HashMap<TurnId, String>,
     approvals: HashMap<SessionId, Vec<ApprovalRequest>>,
 }
 
@@ -227,9 +229,20 @@ fn detail_of(data: &Data, id: SessionId, index: usize) -> SessionDetail {
         SessionState::Running { turn } | SessionState::AwaitingApproval { turn } => Some(turn),
         _ => None,
     };
+    let last_turn = session.last_turn.as_ref().map(|last| last.turn);
+    let last_turn_user_item = item(last_turn);
+    let running_turn_user_item = item(running);
+    let hosted = |turn: Option<TurnId>, has_item: bool| {
+        has_item
+            .then_some(turn)
+            .flatten()
+            .and_then(|turn| data.hosted_items.get(&turn).cloned())
+    };
     SessionDetail {
-        last_turn_user_item: item(session.last_turn.as_ref().map(|last| last.turn)),
-        running_turn_user_item: item(running),
+        last_turn_hosted_message_id: hosted(last_turn, last_turn_user_item.is_some()),
+        running_turn_hosted_message_id: hosted(running, running_turn_user_item.is_some()),
+        last_turn_user_item,
+        running_turn_user_item,
         pending_approvals: data.approvals.get(&id).cloned().unwrap_or_default(),
         session,
         capabilities: None,
@@ -1224,6 +1237,7 @@ fn message(number: u32, role: Role, text: &str) -> Item {
             role,
             content: vec![ContentBlock::Text { text: text.into() }],
         },
+        hosted_message_id: None,
     }
 }
 
@@ -2725,4 +2739,108 @@ async fn a_snapshot_flood_gets_answers_or_queue_full_and_keeps_its_session() {
     assert_eq!(snapshot(&rpc, json!({})).await, golden);
     finish(host, controller).await;
     drop(watcher);
+}
+
+#[tokio::test]
+async fn hosted_message_id_is_projected_in_transcript_turn_groups_and_end_record() {
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    let mut data = chats();
+    data.hosted_items
+        .insert(id("turn", 1), "hosted-ended-1".into());
+    data.hosted_items
+        .insert(id("turn", 2), "hosted-running-2".into());
+
+    let mut opening = message(1, Role::User, "first prompt");
+    opening.hosted_message_id = Some("hosted-ended-1".into());
+    let steered = message(2, Role::User, "steered followup");
+    let mut assistant = message(3, Role::Assistant, "assistant reply");
+    // Even if an assistant item somehow carried a hosted_message_id, projection
+    // must apply it only to the opening user message.
+    assistant.hosted_message_id = Some("must-not-apply-to-assistant".into());
+    data.transcripts
+        .insert(id("ses", 1), vec![opening, steered, assistant]);
+
+    let _daemon = Daemon::start(&env, data);
+    pair(&env, &root).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted)
+        .await
+        .unwrap();
+    let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
+
+    let page = ask(&rpc, "ipc.invoke", page_request(1))
+        .await
+        .unwrap()
+        .to_json();
+    assert_eq!(
+        page,
+        json!({"transcriptRevision": 1, "messages": [
+            {"id": "hosted-ended-1", "role": "user", "timestamp": AT,
+             "blocks": [{"type": "text", "text": "first prompt"}]},
+            {"id": id::<ItemId>("item", 2), "role": "user", "timestamp": AT,
+             "blocks": [{"type": "text", "text": "steered followup"}]},
+            {"id": id::<ItemId>("item", 3), "role": "assistant", "timestamp": AT,
+             "blocks": [{"type": "text", "text": "assistant reply"}]}
+        ]})
+    );
+
+    let args = json!({"includeChatSummaries": true});
+    let shell = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = snapshot(&rpc, args.clone()).await;
+            let ready = current["chatSummaries"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["chatId"] == id::<SessionId>("ses", 1).to_string()
+                        && row["lastTurnEnd"]["userMessageId"] == "hosted-ended-1"
+                }) && rows.iter().any(|row| {
+                    row["chatId"] == id::<SessionId>("ses", 2).to_string()
+                        && row["chatTurnGroups"][0]["userMessageId"] == "hosted-running-2"
+                }) && rows.iter().any(|row| {
+                    row["chatId"] == id::<SessionId>("ses", 4).to_string()
+                        && row["lastTurnEnd"]["userMessageId"]
+                            == id::<ItemId>("item", 4).to_string()
+                })
+            });
+            if ready {
+                return current;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("chat summaries did not project hosted message IDs in time");
+    let by_chat = |number: u32| {
+        let target = id::<SessionId>("ses", number).to_string();
+        shell["chatSummaries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["chatId"] == target)
+            .unwrap()
+            .clone()
+    };
+    let ended = by_chat(1);
+    assert_eq!(ended["lastTurnEnd"]["userMessageId"], "hosted-ended-1");
+    assert_eq!(
+        ended["chatTurnGroups"][0]["userMessageId"],
+        "hosted-ended-1"
+    );
+    assert_eq!(ended["chatTurnGroups"][0]["complete"], true);
+
+    let running = by_chat(2);
+    assert_eq!(
+        running["chatTurnGroups"][0]["userMessageId"],
+        "hosted-running-2"
+    );
+    assert_eq!(running["chatTurnGroups"][0]["complete"], false);
+
+    let non_hosted = by_chat(4);
+    assert_eq!(
+        non_hosted["lastTurnEnd"]["userMessageId"],
+        id::<ItemId>("item", 4).to_string()
+    );
+    assert_eq!(
+        non_hosted["chatTurnGroups"][0]["userMessageId"],
+        id::<ItemId>("item", 4).to_string()
+    );
+    finish(host, root).await;
 }
