@@ -133,7 +133,8 @@ uses it, and harness crates never do. `fleet-remote` depends only on
 `fleet-core`, `fleet-client`, `fleet-protocol` and `fleet-relay` (never on
 `fleet-daemon`, GPUI or a harness crate); `fleetd` joins it to the daemon.
 `fleet-daemon` uses `fleet-relay` for the remote identity and pairing
-primitives. Only `fleet-gui` depends on GPUI.
+primitives. `fleet-client` uses `fleet-proc` on Windows for ancestor checks.
+Only `fleet-gui` depends on GPUI.
 `fleetd` must build headless on Linux with no GUI deps.
 
 ## 3. Domain model (`fleet-core`)

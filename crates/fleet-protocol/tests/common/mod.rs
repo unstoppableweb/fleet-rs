@@ -1468,6 +1468,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             outside_callers_limited: false,
             earlier_registry_problem: None,
             agent_build_error: None,
+            in_job: false,
         }),
         ResponseBody::Subscribed {
             sub: SubscriptionId(5),

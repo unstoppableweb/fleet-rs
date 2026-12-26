@@ -943,12 +943,18 @@ fn daemon_status_build_error_is_optional_and_old_clients_ignore_it() {
         .expect("daemon status sample");
     let older = serde_json::to_value(&status).unwrap();
     assert!(older.get("agent_build_error").is_none());
-    assert_eq!(
-        serde_json::from_value::<DaemonStatus>(older)
+    assert!(older.get("in_job").is_none());
+    let decoded = serde_json::from_value::<DaemonStatus>(older).unwrap();
+    assert_eq!((decoded.agent_build_error, decoded.in_job), (None, false));
+    status.in_job = true;
+    let with_job = serde_json::to_value(&status).unwrap();
+    assert_eq!(with_job.get("in_job"), Some(&serde_json::Value::Bool(true)));
+    assert!(
+        serde_json::from_value::<DaemonStatus>(with_job)
             .unwrap()
-            .agent_build_error,
-        None
+            .in_job
     );
+    status.in_job = false;
 
     status.agent_build_error = Some("Ferric startup check failed".into());
     let response = ResponseBody::DaemonStatus(status.clone());

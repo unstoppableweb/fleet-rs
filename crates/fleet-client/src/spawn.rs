@@ -458,6 +458,32 @@ fn terminate_and_wait<T>(
     }
 }
 
+// Stops accidental starts from an agent process tree only, not a hostile caller.
+#[cfg(windows)]
+fn allow_job_fallback_from(
+    walked: Option<&fleet_proc::ParentChain>,
+    mut image_of: impl FnMut(u32) -> io::Result<PathBuf>,
+) -> bool {
+    let is_fleetd = |p: PathBuf| {
+        p.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(FLEETD_BIN_NAME))
+    };
+    walked.is_none_or(|w| {
+        !w.chain
+            .iter()
+            .any(|&(pid, _)| image_of(pid).is_ok_and(is_fleetd))
+    })
+}
+
+#[cfg(windows)]
+fn allow_job_fallback() -> bool {
+    let w = fleet_proc::walk_parent_chain_current(64);
+    allow_job_fallback_from(
+        w.as_ref().map(|(_, c)| c),
+        fleet_core::win_fs::process_image_path,
+    )
+}
+
 #[cfg(windows)]
 fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Child, SpawnError> {
     use std::os::windows::io::AsRawHandle as _;
@@ -465,6 +491,7 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const REFUSE: &str = "cannot start fleetd inside a running fleetd's Windows job object";
     let path_free_err = |source| SpawnError::Launch {
         bin: PathBuf::from(FLEETD_BIN_NAME),
         source,
@@ -474,16 +501,23 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
     } else {
         CREATE_NO_WINDOW
     };
+    let mut fallback = false;
     let mut child = match cmd.creation_flags(flags).spawn() {
         Ok(child) => child,
         Err(source) if detach && source.raw_os_error() == Some(5) && current_process_in_job() => {
-            return Err(path_free_err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "detached launch with CREATE_BREAKAWAY_FROM_JOB failed \
-                     (the current job object may forbid breakaway): {source}"
-                ),
-            )));
+            if !allow_job_fallback() {
+                return Err(path_free_err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    REFUSE,
+                )));
+            }
+            fallback = true;
+            cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+                .spawn()
+                .map_err(|source| SpawnError::Launch {
+                    bin: bin.to_owned(),
+                    source,
+                })?
         }
         Err(source) => {
             return Err(SpawnError::Launch {
@@ -492,16 +526,17 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
             });
         }
     };
-    if detach {
+    if detach && !fallback {
         let b = Duration::from_secs(2);
         let f = |c: &mut Child| terminate_and_wait(c, Child::kill, Child::wait, Child::try_wait, b);
         match process_is_in_job(child.as_raw_handle()) {
             Ok(false) => {}
+            Ok(true) if allow_job_fallback() => {}
             Ok(true) => {
                 let n = f(&mut child);
                 return Err(path_free_err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!("detached process remained inside a Windows job object{n}"),
+                    format!("{REFUSE}{n}"),
                 )));
             }
             Err(source) => {
@@ -1717,6 +1752,29 @@ mod tests {
             write_result("CWD_IGNORED");
             return;
         }
+        if role == std::ffi::OsStr::new("fleetd_parent") {
+            let mut gate = [0u8; 1];
+            io::stdin().read_exact(&mut gate).unwrap();
+            let exe = PathBuf::from(std::env::var_os("FLEET_TEST_JOB_BIN").unwrap());
+            let out = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "spawn::tests::windows_detached_launch_job_helper",
+                    "--ignored",
+                ])
+                .env("FLEET_TEST_JOB_ROLE", "launcher")
+                .env("FLEET_TEST_JOB_EXPECT", "fleetd_ancestor")
+                .env_remove(fleet_core::session_credential::SESSION_CREDENTIAL_ENV)
+                .env_remove(fleet_core::session_credential::SESSION_HOME_ENV)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "ancestor agent failed: {}",
+                out.status
+            );
+            return;
+        }
         if role != std::ffi::OsStr::new("launcher") {
             return;
         }
@@ -1734,8 +1792,10 @@ mod tests {
         .collect();
 
         // Wait until the parent assigns this process to the test job object.
-        let mut gate = [0u8; 1];
-        io::stdin().read_exact(&mut gate).unwrap();
+        if expect != "fleetd_ancestor" {
+            let mut gate = [0u8; 1];
+            io::stdin().read_exact(&mut gate).unwrap();
+        }
 
         let _inner_job = if expect == "nested" {
             let inner = create_test_job(true);
@@ -1770,7 +1830,7 @@ mod tests {
 
         let op_deadline = std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
         match expect.as_str() {
-            "ok" => {
+            "ok" | "deny" | "nested" => {
                 let mut cmd = Command::new(&bin);
                 cmd.args(&child_argv)
                     .stdin(Stdio::null())
@@ -1780,26 +1840,19 @@ mod tests {
                             .map_or_else(|_| Stdio::null(), Stdio::from),
                     );
                 let mut child = spawn_with_job_check(cmd, &bin, true)
-                    .expect("detached launch in breakaway-ok job");
+                    .unwrap_or_else(|e| panic!("detached launch in {expect} job failed: {e}"));
                 write_result(&format!("OK:{}", child.id()));
                 // Stay alive inside the job until the parent closes the job handle.
                 let mut hold = [0u8; 1];
                 let _ = io::stdin().read(&mut hold);
                 let _ = child.wait();
             }
-            "deny" => {
+            "fleetd_ancestor" => {
                 let stderr = open_stderr_until(&paths, op_deadline)
                     .map_or_else(|_| Stdio::null(), Stdio::from);
                 let err = launch(&bin, &paths, &[], true, stderr).unwrap_err();
-                assert_path_free(err, "breakaway");
-                write_result("DENY");
-            }
-            "nested" => {
-                let stderr = open_stderr_until(&paths, op_deadline)
-                    .map_or_else(|_| Stdio::null(), Stdio::from);
-                let err = launch(&bin, &paths, &[], true, stderr).unwrap_err();
-                assert_path_free(err, "job object");
-                write_result("NESTED_DENY");
+                assert_path_free(err, "running fleetd");
+                write_result("ANCESTOR_DENY");
             }
             other => panic!("unknown expect mode: {other}"),
         }
@@ -1900,14 +1953,22 @@ mod tests {
             let stop = dir.path().join(format!("stop-{mode}.txt"));
             let result_file = dir.path().join(format!("result-{mode}.txt"));
 
-            let mut launcher = Command::new(&exe)
+            let (launcher_exe, role) = if mode == "fleetd_ancestor" {
+                let fake = dir.path().join(FLEETD_BIN_NAME);
+                let _ = std::fs::hard_link(&exe, &fake)
+                    .or_else(|_| std::fs::copy(&exe, &fake).map(|_| ()));
+                (fake, "fleetd_parent")
+            } else {
+                (exe.clone(), "launcher")
+            };
+            let mut launcher = Command::new(&launcher_exe)
                 .args([
                     "--exact",
                     "spawn::tests::windows_detached_launch_job_helper",
                     "--ignored",
                     "--nocapture",
                 ])
-                .env("FLEET_TEST_JOB_ROLE", "launcher")
+                .env("FLEET_TEST_JOB_ROLE", role)
                 .env("FLEET_TEST_JOB_HOME", &paths.home)
                 .env("FLEET_TEST_JOB_BIN", &exe)
                 .env("FLEET_TEST_JOB_EXPECT", mode)
@@ -1931,7 +1992,7 @@ mod tests {
             let result_line = wait_for_result_file(&mut launcher, &result_file);
 
             match mode {
-                "ok" => {
+                "ok" | "deny" | "nested" => {
                     let pid: u32 = result_line
                         .strip_prefix("OK:")
                         .unwrap_or_else(|| panic!("expected OK:<pid>, got {result_line}"))
@@ -1955,50 +2016,74 @@ mod tests {
                         )
                     };
                     assert_ne!(ok, 0);
-                    assert_eq!(in_job, 0, "detached child must not belong to any job");
+                    assert_eq!(in_job, i32::from(mode != "ok"), "{mode} job membership");
 
-                    // Closing the job terminates `launcher` and the detached child stays running.
+                    // Closing the job ends `launcher`; detached child survives iff `mode == "ok"`.
                     drop(job);
                     let _ = launcher.wait().unwrap();
                     drop(stdin);
-                    // SAFETY: `child_guard.0` has `SYNCHRONIZE`.
-                    let wait =
-                        unsafe { WaitForSingleObject(child_guard.0.as_raw_handle().cast(), 100) };
-                    assert_eq!(wait, WAIT_TIMEOUT, "detached child exited when job closed");
-
-                    std::fs::write(&stop, b"stop").unwrap();
+                    if mode == "ok" {
+                        // SAFETY: `child_guard.0` has `SYNCHRONIZE`.
+                        let wait = unsafe {
+                            WaitForSingleObject(child_guard.0.as_raw_handle().cast(), 100)
+                        };
+                        assert_eq!(wait, WAIT_TIMEOUT, "detached child exited when job closed");
+                        std::fs::write(&stop, b"stop").unwrap();
+                    }
                     // SAFETY: `child_guard.0` has `SYNCHRONIZE`.
                     let done =
                         unsafe { WaitForSingleObject(child_guard.0.as_raw_handle().cast(), 5_000) };
-                    assert_eq!(done, WAIT_OBJECT_0, "detached child did not exit cleanly");
-                    assert!(ran.exists(), "detached child did not execute");
+                    assert_eq!(done, WAIT_OBJECT_0, "{mode} child did not exit cleanly");
+                    if mode == "ok" {
+                        assert!(ran.exists(), "detached child did not execute");
+                    }
                 }
-                "deny" => {
-                    assert_eq!(result_line, "DENY");
+                "fleetd_ancestor" => {
+                    assert_eq!(result_line, "ANCESTOR_DENY");
                     drop(stdin);
-                    let status = launcher.wait().unwrap();
-                    assert!(status.success(), "helper failed: {status}");
+                    assert!(launcher.wait().unwrap().success());
                     drop(job);
-                    assert!(!ran.exists(), "child ran despite breakaway denial");
-                }
-                "nested" => {
-                    assert_eq!(result_line, "NESTED_DENY");
-                    drop(stdin);
-                    let status = launcher.wait().unwrap();
-                    assert!(status.success(), "helper failed: {status}");
-                    drop(job);
+                    assert!(!ran.exists(), "child ran under fleetd ancestor");
                 }
                 other => panic!("unexpected mode: {other}"),
             }
         };
 
-        // Direct non-breakaway job and nested outer-job containment fail closed.
+        // Direct non-breakaway job and nested outer-job fall back; fleetd ancestor refuses.
         run_case("deny", false);
         run_case("nested", false);
+        run_case("fleetd_ancestor", false);
         // Single-level breakaway survival runs when the test runner has no enclosing job.
         if !current_process_in_job() {
             run_case("ok", true);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_fallback_ancestor_guard_matrix() {
+        use fleet_proc::{ParentChain, ParentChainStop as S};
+        let (cmd, daemon) = (
+            PathBuf::from(r"C:\cmd.exe"),
+            PathBuf::from(r"C:\bin\FLEETD.EXE"),
+        );
+        for stop in [S::Root, S::ParentGone, S::AccessDenied, S::Incomplete] {
+            let c = ParentChain {
+                chain: vec![(10, 1), (20, 2)],
+                stop,
+            };
+            let hit = |p| Ok(if p == 10 { cmd.clone() } else { daemon.clone() });
+            let miss = |p| {
+                if p == 10 {
+                    Ok(cmd.clone())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                }
+            };
+            assert!(!allow_job_fallback_from(Some(&c), hit));
+            assert!(allow_job_fallback_from(Some(&c), miss));
+        }
+        assert!(allow_job_fallback_from(None, |_| unreachable!()));
     }
 
     #[cfg(windows)]

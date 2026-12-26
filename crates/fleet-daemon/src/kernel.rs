@@ -297,6 +297,7 @@ pub struct Kernel {
     projects_seen: parking_lot::Mutex<Option<i64>>,
     started: Instant,
     info: DaemonInfo,
+    in_job: bool,
 }
 
 /// A one-shot test gate for the direct steer authorization race.
@@ -1743,6 +1744,10 @@ impl Kernel {
             recovered: CancellationToken::new(),
             projects_seen: parking_lot::Mutex::new(None),
             started: Instant::now(),
+            #[cfg(windows)]
+            in_job: crate::server::win_pipe::current_process_in_job(),
+            #[cfg(not(windows))]
+            in_job: false,
             info: DaemonInfo {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -2059,6 +2064,7 @@ impl Kernel {
                 crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
                 _ => None,
             },
+            in_job: self.in_job,
         })
     }
 
