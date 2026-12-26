@@ -71,7 +71,7 @@ struct AttemptState {
     copy_started: bool,
     reply: Option<oneshot::Sender<ServiceError>>,
     acp: Option<AcpForkStage>,
-    acp_pin: Option<Arc<()>>,
+    acp_pin: Option<(OperationId, Arc<()>)>,
 }
 
 pub(super) struct AcpForkStage {
@@ -139,8 +139,12 @@ impl ForkAttempt {
         self.state.lock().acp.take()
     }
 
-    pub(super) fn pin_acp(&self, pin: Arc<()>) {
-        self.state.lock().acp_pin = Some(pin);
+    pub(super) fn pin_acp(&self, attempt: OperationId, pin: Arc<()>) {
+        self.state.lock().acp_pin = Some((attempt, pin));
+    }
+
+    pub(super) fn unpin_acp(&self, attempt: OperationId) {
+        self.state.lock().acp_pin.take_if(|pin| pin.0 == attempt);
     }
 
     pub(super) async fn run<T>(
@@ -302,6 +306,8 @@ impl ForkAttempt {
 
     async fn cleanup(&self, env: &Env, handle: Option<Arc<dyn HarnessSession>>) {
         let native_launch = self.state.lock().native_launch;
+        // ACP records its intent, which sets this pin, before it sends the fork request.
+        let unsent = self.journaled && self.state.lock().acp_pin.is_none();
         let cleaned = timeout(CLEANUP_LIMIT, async {
             if let Some(handle) = &handle {
                 if self.journaled {
@@ -338,7 +344,8 @@ impl ForkAttempt {
                         }
                         reservation.reap_confirmed = true;
                     }
-                    let no_launch = native_launch == NativeLaunch::NotInvoked
+                    let no_launch = unsent
+                        || native_launch == NativeLaunch::NotInvoked
                         || (reservation.source.harness.kind == HarnessKind::Claude
                             && native_launch == NativeLaunch::RefusedBeforeStart);
                     if (reservation.acp_cleanup_owned || !no_launch)
