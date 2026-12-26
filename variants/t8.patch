@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 9216797..0f93090 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -28496,8 +28496,6 @@ async fn tabs_that_stay_quiet(crash: bool) {
+         }
+         let child = finished_delegate(&rig, tab).await;
+         match case {
+-            "stopped" => rig.kernel.sessions.stop(tab).await.unwrap(),
+-            "closed" => close_tab(&rig, tab).await,
+             _ => {}
+         }
+         let last = rig.kernel.sessions.get(tab).await.unwrap().last_turn;

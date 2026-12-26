@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 4449914..8f2d530 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1181,7 +1181,7 @@ impl Broker {
+         let mut state = self.inner.state.lock();
+         if let Some(parents) = state.startup_wakes.take() {
+             let late = std::mem::take(&mut state.late_results);
+-            let news = |tab: &&SessionId| state.notices.get(*tab).is_some_and(Notices::has_news);
++            let news = |tab: &&SessionId| state.notices.get(*tab).is_none_or(|_| true);
+             let tabs = late.iter().filter(news).count();
+             if tabs > 0 {
+                 tracing::info!(tabs, "tabs with a waiting result when the start hold ended");

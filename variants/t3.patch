@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index ef3806e..f463e96 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3161,7 +3161,7 @@ impl Inner {
+                 // A result of the last day that came too late for a turn before the restart.
+                 let result = entry.status != DelegationStatus::Stopped
+                     && matches!(entry.timing, ReportTiming::Recovered(at)
+-                        if Timestamp::now().since(at) < Duration::from_hours(24));
++                        if Timestamp::now().since(at) < Duration::from_hours(2400));
+                 st.late_results.extend((wakes && result).then_some(parent));
+                 entry.hold = if wakes && (result || super::notice::left_by_restart(&entry)) {
+                     st.hold_startup_wake(parent);

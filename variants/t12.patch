@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index ef3806e..5bca639 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3173,7 +3173,7 @@ impl Inner {
+             }
+             self.interest_changed(&st, parent);
+             // After a slow read the reopen is over, and nothing else makes this news.
+-            let over = !matches!(st.away.get(&parent), Some(Away::Reopening(_)));
++            let over = st.away.contains_key(&parent) && false;
+             let batch = st.notices.get_mut(&parent).filter(|_| over);
+             if batch.is_some_and(|batch| batch.opened(None)) || st.runs.contains_key(&parent) {
+                 self.arm_notice_locked(&mut st, parent);

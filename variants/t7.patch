@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index ef3806e..3ff78a4 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3111,7 +3111,7 @@ impl Inner {
+         let wakes = automatic
+             && matches!(self.sessions.get_optional(parent).await, Ok(Some(row))
+             if row.parent.is_none()
+-                && row.interrupted.as_deref().is_some_and(|r| !r.mid_turn || r.continued));
++                && row.interrupted.as_deref().is_none_or(|_| true));
+         let _ = read.send(());
+         let mut cursor = None;
+         let mut delay = REPORT_READ_RETRY_MIN;

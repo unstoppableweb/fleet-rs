@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 9216797..f6835df 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -28491,8 +28491,7 @@ async fn tabs_that_stay_quiet(crash: bool) {
+     for case in ["stopped", "closed", "closed late", "at a limit"] {
+         let tab = rig.root().await;
+         if case == "at a limit" {
+-            rig.person_writes(tab, "!limit 100\n!fail limit").await;
+-            limit_stop(&rig, tab).await;
++            rig.person_writes(tab, "no limit").await;
+         }
+         let child = finished_delegate(&rig, tab).await;
+         match case {

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index ef3806e..d7620ac 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3070,7 +3070,7 @@ impl Inner {
+         let (read, row) = oneshot::channel();
+         let scan = tokio::spawn(async move { inner.load_cutover_unread(parent, life, read).await });
+         // The load reads the row before the reopen changes it. Its `Loading` outlives this future.
+-        let _ = row.await;
++        drop(row);
+         let _ = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, scan).await;
+     }
+ 

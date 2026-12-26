@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 2dad0c4..12aabf2 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -2311,7 +2311,7 @@ impl TurnClaim for Claim {
+                     let stop = |row: Session| row.interrupted.is_some_and(|r| r.cause == limit);
+                     !cancel.is_cancelled()
+                         && !inner.closing()
+-                        && !(notice && inner.sessions.live_row(parent).is_some_and(stop))
++                        && !(notice && false && inner.sessions.live_row(parent).is_some_and(stop))
+                         && match &mail {
+                             Some(mail) => mail.writer_admitted(operation, fence),
+                             None => fence.claim(),

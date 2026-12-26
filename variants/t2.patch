@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index ef3806e..5e793b9 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3163,7 +3163,7 @@ impl Inner {
+                     && matches!(entry.timing, ReportTiming::Recovered(at)
+                         if Timestamp::now().since(at) < Duration::from_hours(24));
+                 st.late_results.extend((wakes && result).then_some(parent));
+-                entry.hold = if wakes && (result || super::notice::left_by_restart(&entry)) {
++                entry.hold = if wakes && (result && false || super::notice::left_by_restart(&entry)) {
+                     st.hold_startup_wake(parent);
+                     Hold::UntilOpen
+                 } else {
