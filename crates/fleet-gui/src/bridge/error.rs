@@ -22,9 +22,7 @@ pub(super) fn explain(error: &ClientError, mailbox: &Mailbox) -> String {
             mailbox.push(Update::DaemonOutdated);
             OUTDATED.to_owned()
         }
-        // A force to a daemon that cannot limit it to the named tasks: its
-        // own words (nothing was sent), and the restart is offered.
-        ClientError::NamedForceUnsupported => {
+        ClientError::NamedForceUnsupported | ClientError::ApprovalSnapshotUnsupported => {
             mailbox.push(Update::DaemonOutdated);
             error.to_string()
         }

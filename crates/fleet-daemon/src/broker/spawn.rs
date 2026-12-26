@@ -12,6 +12,7 @@ use fleet_core::model::{
     CreatedVia, CreationKind, Delegation, DelegationPhase, DelegationStatus, DelegationWait,
     HarnessKind, HarnessRef, PermissionMode, Session, SessionState, WorktreeCreation,
 };
+use fleet_core::session_credential::display_text;
 use fleet_core::{ReservationId, SessionId, Timestamp, WorktreeId};
 use fleet_harness::{LaunchCancellation, ToolCallCtx};
 use fleet_protocol::error::ErrorCode;
@@ -161,7 +162,7 @@ fn first_line(text: &str, max: usize) -> CompactString {
     text.lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .map(|l| l.chars().take(max).collect::<CompactString>())
+        .map(|line| display_text(line).chars().take(max).collect())
         .unwrap_or_default()
 }
 
@@ -1148,6 +1149,7 @@ impl Inner {
             child,
             Outcome::new(DelegationStatus::Stopped, Some(reason)).silent(silent),
         );
+        self.tell_held(child);
         if let Some(reply) = reply {
             let _ = reply.send(Err(ToolError::conflict(message)));
         }
@@ -1187,6 +1189,9 @@ impl Inner {
         // or the parent's stop cancels it, and the session manager refuses to
         // create a child under a parent that was stopped while it waited.
         let reply: SharedReply = Arc::new(parking_lot::Mutex::new(reply));
+        let followups = authority.as_ref().map_or_else(Arc::default, |authority| {
+            Arc::from(authority.followups.as_slice())
+        });
         // Checked again at launch: a spawn can wait in its tree's queue while
         // its parent is narrowed. A refusal fails the launch, like any other.
         let refused = match &authority {
@@ -1200,9 +1205,6 @@ impl Inner {
         let launched = if let Some(error) = refused {
             Err(error)
         } else {
-            let followups = authority.as_ref().map_or_else(Arc::default, |authority| {
-                Arc::from(authority.followups.as_slice())
-            });
             let launch_guard: Option<SendGuard> = authority.clone().map(|authority| {
                 let inner = Arc::clone(self);
                 let mode = plan.permission_mode;
@@ -1233,7 +1235,7 @@ impl Inner {
                                 record: run.rec.clone(),
                                 reservation,
                                 lineage,
-                                followups,
+                                followups: Arc::clone(&followups),
                             })
                         })
                         .ok_or_else(|| {
@@ -1285,6 +1287,11 @@ impl Inner {
                 )
                 .await
             {
+                if cancelled.is_some() {
+                    self.tell_held(child);
+                } else {
+                    self.fail_unsent(child, &followups);
+                }
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(error.clone()));
                 }
@@ -1364,6 +1371,7 @@ impl Inner {
                     )
                     .silent(waiting),
                 );
+                self.fail_unsent(child, &followups);
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(error));
                 }
@@ -1606,6 +1614,8 @@ impl Inner {
             |st: &mut State| self.launch(self.undo_wake_locked(st, child, attempt.reservation));
         let mut conflicts = 0;
         let mut retry_deadline = None;
+        // An open during the worktree load is refused: it would fail the delegation.
+        let _ = self.worktrees.wait_ready().await;
         let sent = loop {
             if !self.can_send_resume(attempt) {
                 return;
@@ -1850,6 +1860,7 @@ impl Inner {
                 return;
             }
         };
+        let sent = sent.map_err(|e| if restart.is_some() { e.for_resume() } else { e });
         if let Some(restart) = restart {
             if let Err(error) = &sent
                 && error.message != crate::sessions::USAGE_STOP_SUPERSEDED
@@ -1874,6 +1885,9 @@ impl Inner {
                 let st = self.state.lock();
                 if !st.runs.get(&child).is_some_and(|run| attempt.can_send(run)) {
                     return;
+                }
+                if let Some(authority) = &authority {
+                    self.fail_unsent(child, &authority.followups);
                 }
                 let error = launch_error(&e);
                 self.settle_locked(
@@ -1936,6 +1950,9 @@ impl Inner {
                 .get(&child)
                 .is_some_and(|run| attempt.can_send(run) && run.pending_end.is_none())
             {
+                if let Some((_, authority)) = &st.runs[&child].retry_sender {
+                    self.fail_unsent(child, &authority.followups);
+                }
                 self.settle_locked(
                     st,
                     child,

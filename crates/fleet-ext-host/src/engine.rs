@@ -2,22 +2,21 @@ use std::collections::HashMap;
 use std::thread;
 use std::time::Duration;
 
+use fleet_protocol::extension::{
+    DEADLINE_MS, FUEL, MAX_CORE_INSTANCES, MAX_LIFT, MAX_MEMORIES, MAX_MEMORY, MAX_STORES,
+    MAX_TABLE_ELEMENTS, MAX_TABLES, TICK_MS,
+};
 use serde::{Deserialize, Serialize};
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
-use crate::Failure;
+use crate::{Failure, Reply, preflight};
 
 wasmtime::component::bindgen!({
     path: "../../wit/fleet-extension.wit",
     world: "extension",
     additional_derives: [serde::Serialize],
 });
-
-const MAX_STORES: usize = 4;
-const MAX_MEMORY: usize = 64 * 1024 * 1024;
-const FUEL: u64 = 10_000_000;
-const TICK_MS: u64 = 10;
 
 #[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -53,7 +52,7 @@ enum Output {
 #[derive(Serialize)]
 pub(crate) struct Response {
     output: Output,
-    invalidated: bool,
+    pub(crate) invalidated: bool,
 }
 
 struct State {
@@ -73,18 +72,18 @@ struct Guest {
 }
 
 fn budget(store: &mut Store<State>) -> wasmtime::Result<()> {
-    store.set_epoch_deadline(2_000 / TICK_MS);
+    store.set_epoch_deadline(DEADLINE_MS / TICK_MS);
     store.set_fuel(FUEL)
 }
 
 impl Guest {
     fn new(pre: &ExtensionPre<State>) -> wasmtime::Result<Self> {
         let limits = StoreLimitsBuilder::new()
-            .memories(1)
+            .memories(MAX_MEMORIES)
             .memory_size(MAX_MEMORY)
-            .tables(4)
-            .table_elements(10_000)
-            .instances(16)
+            .tables(MAX_TABLES)
+            .table_elements(MAX_TABLE_ELEMENTS)
+            .instances(MAX_CORE_INSTANCES)
             .trap_on_grow_failure(true)
             .build();
         let mut store = Store::new(
@@ -95,7 +94,7 @@ impl Guest {
             },
         );
         store.limiter(|state| &mut state.limits);
-        store.set_hostcall_fuel(256 * 1024);
+        store.set_hostcall_fuel(MAX_LIFT);
         budget(&mut store)?;
         let bindings = pre.instantiate(&mut store)?;
         Ok(Self { store, bindings })
@@ -134,10 +133,16 @@ pub(crate) struct Runtime {
 
 impl Runtime {
     pub(crate) fn compile(bytes: &[u8]) -> Result<Self, Failure> {
+        preflight::check(bytes)?;
+        #[cfg(test)]
+        tests::COMPILES.set(tests::COMPILES.get() + 1);
         let mut config = Config::new();
         config
             .consume_fuel(true)
             .epoch_interruption(true)
+            // These images grow with the declared sizes, not with the upload.
+            .memory_init_cow(false)
+            .table_lazy_init(false)
             .memory_reservation(MAX_MEMORY as u64);
         let engine = Engine::new(&config).map_err(|_| Failure::Engine)?;
         let component = Component::from_binary(&engine, bytes).map_err(|_| Failure::Compile)?;
@@ -176,19 +181,91 @@ impl Runtime {
         Ok(())
     }
 
-    pub(crate) fn invoke(
-        &mut self,
-        scope: Scope,
-        operation: Operation,
-    ) -> Result<Response, Failure> {
+    pub(crate) fn invoke(&mut self, scope: Scope, operation: Operation) -> Result<Reply, Failure> {
         let guest = self.guests.get_mut(&scope).ok_or(Failure::Scope)?;
-        guest.invoke(operation).map_err(|_| {
-            self.guests.remove(&scope);
-            Failure::Trap
-        })
+        match guest.invoke(operation) {
+            Ok(response) => Ok(Reply::Result(response)),
+            Err(error) => {
+                let invalidated = guest.store.data().invalidated;
+                self.guests.remove(&scope);
+                if error.downcast_ref::<wasmtime::Trap>()
+                    == Some(&wasmtime::Trap::HostcallFuelExhausted)
+                {
+                    return Ok(Reply::oversized("trap", invalidated));
+                }
+                Err(Failure::Trap)
+            }
+        }
     }
 
     pub(crate) fn close(&mut self, scope: Scope) -> Result<(), Failure> {
         self.guests.remove(&scope).map(|_| ()).ok_or(Failure::Scope)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::{Guest, Runtime};
+
+    thread_local! {
+        pub(super) static COMPILES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn a_refused_component_never_reaches_the_compiler() {
+        let one = "(core instance (instantiate $empty))";
+        for (count, compiles) in [(17, 0), (16, 1)] {
+            let source = format!("(component (core module $empty) {})", one.repeat(count));
+            // Neither component provides the extension world.
+            assert!(Runtime::compile(&wat::parse_str(source).unwrap()).is_err());
+            assert_eq!(COMPILES.get(), compiles, "{count} instances");
+        }
+    }
+
+    #[test]
+    fn the_epoch_ticker_interrupts_a_running_guest() {
+        let mut guest = guest();
+        guest.store.set_epoch_deadline(1);
+        // Without a tick, the guest ends on this fuel instead.
+        guest.store.set_fuel(10_000_000_000).unwrap();
+        let error = guest
+            .bindings
+            .call_on_event(&mut guest.store, "main", 11)
+            .unwrap_err();
+        let trap = error.downcast_ref::<wasmtime::Trap>();
+        assert_eq!(trap, Some(&wasmtime::Trap::Interrupt));
+    }
+
+    fn guest() -> Guest {
+        let bytes = include_bytes!("../fixtures/guest.wasm");
+        let runtime = Runtime::compile(bytes).ok().unwrap();
+        Guest::new(&runtime.pre).unwrap()
+    }
+
+    #[test]
+    fn epoch_interrupts_with_fuel_remaining() {
+        let mut guest = guest();
+        let invoke = |guest: &mut Guest| guest.bindings.call_on_event(&mut guest.store, "main", 1);
+        invoke(&mut guest).unwrap();
+        for _ in 0..200 {
+            guest.store.engine().increment_epoch();
+        }
+        let error = invoke(&mut guest).unwrap_err();
+        let trap = error.downcast_ref::<wasmtime::Trap>();
+        assert_eq!(trap, Some(&wasmtime::Trap::Interrupt));
+        assert!(guest.store.get_fuel().unwrap() > 0);
+    }
+
+    #[test]
+    fn store_caps_core_instances_independently_of_preflight() {
+        let mut guest = guest();
+        let bytes = wat::parse_str("(module)").unwrap();
+        let module = wasmtime::Module::from_binary(guest.store.engine(), &bytes).unwrap();
+        for _ in 1..16 {
+            wasmtime::Instance::new(&mut guest.store, &module, &[]).unwrap();
+        }
+        assert!(wasmtime::Instance::new(&mut guest.store, &module, &[]).is_err());
     }
 }

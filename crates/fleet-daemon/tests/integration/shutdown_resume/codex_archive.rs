@@ -38,6 +38,8 @@ const APPROVAL_TURN: &str = "approval turn";
 const STUBBORN_TURN: &str = "stubborn turn";
 /// A turn whose `turn/start` is never answered, so it never gets an id.
 const SILENT_START: &str = "silent start";
+const CLOSED_START: &str = "close before reply";
+const WATCHDOG: &str = "interrupt before reply";
 /// A turn that ends `SLOW_ARCHIVE` after its interrupt: later than the
 /// teardown's interrupt step, during its archive wait.
 const LATE_END_TURN: &str = "late end turn";
@@ -55,10 +57,12 @@ const LATE_GOAL: Duration = Duration::from_secs(6);
 struct ServerFactory {
     rollouts: TempDir,
     archive: Archive,
+    archive_seen: Arc<tokio::sync::Notify>,
     stop_error: bool,
     close_connection_on_close: bool,
     stop_gate: Arc<StopGate>,
     turn_gate: Arc<tokio::sync::Semaphore>,
+    start_pending: Arc<tokio::sync::Notify>,
     connections: std::sync::Mutex<Vec<Connection>>,
     /// The permission mode of each started process, in start order.
     modes: std::sync::Mutex<Vec<PermissionMode>>,
@@ -132,7 +136,9 @@ impl Connector for ServerFactory {
         let fake = FakeServer {
             home: self.rollouts.path().to_owned(),
             archive: self.archive,
+            archive_seen: Arc::clone(&self.archive_seen),
             turn_gate: Arc::clone(&self.turn_gate),
+            start_pending: Arc::clone(&self.start_pending),
             process,
         };
         let (client, server) = tokio::io::duplex(256 * 1024);
@@ -156,7 +162,9 @@ impl Connector for ServerFactory {
 struct FakeServer {
     home: PathBuf,
     archive: Archive,
+    archive_seen: Arc<tokio::sync::Notify>,
     turn_gate: Arc<tokio::sync::Semaphore>,
+    start_pending: Arc<tokio::sync::Notify>,
     process: usize,
 }
 
@@ -172,7 +180,9 @@ async fn serve(io: tokio::io::DuplexStream, fake: FakeServer, mut next_thread: u
     let FakeServer {
         home,
         archive,
+        archive_seen,
         turn_gate,
+        start_pending,
         process,
     } = fake;
     let (read, mut write) = tokio::io::split(io);
@@ -273,7 +283,10 @@ async fn serve(io: tokio::io::DuplexStream, fake: FakeServer, mut next_thread: u
                 continue;
             }
             "thread/archive" => match archive {
-                Archive::Hang => continue,
+                Archive::Hang => {
+                    archive_seen.notify_one();
+                    continue;
+                }
                 Archive::LostReply => {
                     std::fs::write(home.join(format!("{id}.archived")), "").unwrap();
                     continue;
@@ -309,14 +322,23 @@ async fn serve(io: tokio::io::DuplexStream, fake: FakeServer, mut next_thread: u
                     .filter_map(|v| v["text"].as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                if text == SILENT_START {
+                if text == CLOSED_START {
+                    let closed = json!({"method": "thread/closed", "params": {"threadId": id}});
+                    later_tx.send(closed).unwrap();
+                    start_pending.notify_one();
+                    continue;
+                }
+                if text == SILENT_START || text == WATCHDOG {
+                    start_pending.notify_one();
                     continue;
                 }
                 if text == REFUSED_START {
                     let refusal = json!({"id": req["id"], "error": {"code": -32600, "message": "turn refused"}});
                     let later = later_tx.clone();
+                    let delay = tokio::time::sleep(REFUSAL_DELAY);
+                    start_pending.notify_one();
                     tokio::spawn(async move {
-                        tokio::time::sleep(REFUSAL_DELAY).await;
+                        delay.await;
                         let _ = later.send(refusal);
                     });
                     continue;
@@ -407,10 +429,12 @@ fn factory(archive: Archive) -> Arc<ServerFactory> {
     Arc::new(ServerFactory {
         rollouts: TempDir::new().unwrap(),
         archive,
+        archive_seen: Arc::default(),
         stop_error: false,
         close_connection_on_close: false,
         stop_gate: Arc::new(StopGate::new()),
         turn_gate: Arc::new(tokio::sync::Semaphore::new(0)),
+        start_pending: Arc::default(),
         connections: std::sync::Mutex::new(Vec::new()),
         modes: std::sync::Mutex::new(Vec::new()),
         starts: AtomicUsize::new(0),
@@ -569,6 +593,109 @@ async fn say(rig: &Rig, session: SessionId, text: &str) {
     crate::wait::turn_ended(&rig.kernel, session, turn).await;
     rig.wait_state(session, "idle", |s| *s == SessionState::Idle)
         .await;
+}
+
+#[tokio::test]
+async fn held_codex_start_reports_refusal_and_timeout() {
+    for (text, expected, advance) in [
+        (REFUSED_START, "held_turn_not_sent", Duration::from_secs(1)),
+        (SILENT_START, "delivery_unknown", Duration::from_secs(6)),
+        (CLOSED_START, "delivery_unknown", Duration::ZERO),
+        (WATCHDOG, "delivery_unknown", Duration::from_secs(1)),
+    ] {
+        tokio::time::timeout(WAIT, check_held_start(text, expected, advance))
+            .await
+            .unwrap();
+    }
+}
+
+async fn check_held_start(text: &str, expected: &str, advance: Duration) {
+    use fleet_daemon::ctx::Caller;
+    use fleet_protocol::request::{SendOptions, SendTurnIfBusy};
+    use fleet_protocol::{RequestBody, ResponseBody};
+
+    let factory = factory(Archive::Hang);
+    let rig = Rig::new(drivers(&factory, 64)).await;
+    let session = create(&rig).await.id;
+    let mut events = rig.subscribe();
+    let active = rig.send(session, GATED_TURN).await;
+    loop {
+        if let Delivery::Event(entry) = events.next().await.unwrap()
+            && let EventBody::Session { event, .. } = &*entry.body
+            && matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == active)
+        {
+            break;
+        }
+    }
+    let mut sender = RequestCtx::internal();
+    sender.caller = Caller::Person;
+    sender.held_turn_replies = true;
+    sender.meta.next_turn = true;
+    let hold = async |message: &str| {
+        let request = RequestBody::SendTurn {
+            session,
+            input: TurnInput::text(message),
+            options: SendOptions::default(),
+            if_busy: SendTurnIfBusy::Queue,
+            source_label: None,
+        };
+        let ResponseBody::TurnHeld { turn, .. } =
+            rig.kernel.handle(&sender, request).await.unwrap()
+        else {
+            panic!("expected a held turn");
+        };
+        turn
+    };
+    let short = hold("short turn").await;
+    let head = hold(text).await;
+    let tail = hold("must not start").await;
+    factory.turn_gate.add_permits(1);
+    factory.start_pending.notified().await;
+    if text == WATCHDOG {
+        rig.kernel.sessions.interrupt(session).await.unwrap();
+    }
+    tokio::time::pause();
+    tokio::time::advance(advance).await;
+    tokio::time::resume();
+    let mut verdicts = Vec::new();
+    let mut ended = false;
+    loop {
+        let Delivery::Event(entry) = events.next().await.unwrap() else {
+            continue;
+        };
+        let EventBody::Session { event, .. } = &*entry.body else {
+            continue;
+        };
+        assert!(!matches!(event.kind, EventKind::TurnStarted { turn, .. } if turn == tail));
+        if let EventKind::TurnEnded { turn, outcome, .. } = &event.kind {
+            if *turn == short {
+                assert_eq!(*outcome, TurnOutcome::Completed);
+            } else if *turn == head {
+                assert_eq!(*outcome == TurnOutcome::Interrupted, text == WATCHDOG);
+                ended = true;
+            }
+        }
+        if let EventKind::ItemUpserted { item } = &event.kind
+            && let ItemBody::Notice(notice) = &item.body
+            && matches!(
+                notice.code.as_str(),
+                "delivery_unknown" | "held_turn_not_sent"
+            )
+        {
+            verdicts.push((item.turn, notice.code.to_string()));
+        }
+        if ended && verdicts.iter().any(|(turn, _)| *turn == Some(tail)) {
+            break;
+        }
+    }
+    verdicts.sort_by_key(|(turn, _)| *turn != Some(head));
+    assert_eq!(
+        verdicts,
+        [
+            (Some(head), expected.to_owned()),
+            (Some(tail), "held_turn_not_sent".to_owned())
+        ]
+    );
 }
 
 #[tokio::test]
@@ -997,11 +1124,18 @@ async fn stop_with_unconfirmed_interrupt_and_unload_retires_the_process() {
         }
         let mut events = rig.subscribe();
         let kernel = Arc::clone(&rig.kernel);
+        let was = rig.state(stubborn.id).await;
         let stop = tokio::spawn(async move { kernel.sessions.stop(stubborn.id).await });
         // Nothing else can end that turn: the process is stopped, and the
         // stop does not finish before the old process is gone.
+        let seen = factory.archive_seen.notified();
+        tokio::time::timeout(CODEX_EXIT_GRACE, seen).await.unwrap();
+        tokio::time::pause();
         factory.stop_gate.wait_started(1).await;
+        tokio::time::resume();
         assert!(!stop.is_finished());
+        let now = rig.state(stubborn.id).await;
+        assert!(now == was || text == SILENT_START && matches!(now, SessionState::Running { .. }));
         factory.stop_gate.finish(1);
         tokio::time::timeout(CODEX_EXIT_GRACE, stop)
             .await
@@ -1041,6 +1175,23 @@ async fn turn_end_during_the_archive_wait_quarantines_instead_of_retiring() {
         .expect("stop exceeded the Codex exit grace")
         .unwrap();
     assert_eq!(rig.state(late.id).await, SessionState::Stopped);
+    // That late end is proof only: the turn is recorded one time.
+    let id = late.id;
+    let turn = rig.kernel.sessions.get(id).await.unwrap().last_turn;
+    let turn = turn.unwrap().turn;
+    let record = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::turns::get(conn, id, turn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.started_at < record.ended_at.unwrap());
+    let page = fleet_protocol::page::PageRequest::default();
+    let page = rig.kernel.sessions.transcript(id, page).await.unwrap();
+    let is_end = |item: &&fleet_core::event::Item| matches!(item.body, ItemBody::TurnEnd(_));
+    assert_eq!(page.items.iter().filter(is_end).count(), 1);
     assert_eq!(factory.stops.load(Ordering::SeqCst), 0);
     assert!(matches!(
         rig.state(busy.id).await,
@@ -1312,7 +1463,10 @@ async fn shutdown_retirement_keeps_siblings_beyond_the_close_batch_interrupted()
     assert_remembers(
         &rig,
         id,
-        "hang turn | The fleet daemon restarted and interrupted your last turn. Continue where you left off. | after restart",
+        "hang turn | The fleet daemon restarted and interrupted your last turn. \
+         Continue where you left off. If all of that work was already complete, do not do it again: \
+         give its result once more. If you are not sure, check the state first \
+         (files, branch, tasks) and then go on. | after restart",
     )
     .await;
     rig.kernel.shutdown().await;

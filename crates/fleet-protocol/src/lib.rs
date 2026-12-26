@@ -83,6 +83,7 @@ pub mod auth;
 pub mod codec;
 pub mod error;
 pub mod event;
+pub mod extension;
 pub mod frame;
 pub mod handshake;
 pub mod message;

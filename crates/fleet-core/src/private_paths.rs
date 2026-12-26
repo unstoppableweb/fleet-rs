@@ -28,6 +28,9 @@ pub fn set_fleet_home(home: &Path) {
     let abs = std::path::absolute(home).ok();
     forms.extend(abs.as_deref().map(|p| p.to_string_lossy().into_owned()));
     let probe = abs.as_deref().unwrap_or(home);
+    if let Some(sh) = local_short_path(probe) {
+        forms.extend(expand_short_long_forms(&probe.to_string_lossy(), &sh));
+    }
     if let Some(drive) = windows_local_drive_letter(probe)
         && let Some(final_path) = w::ensure_local_drive_letter(drive)
             .ok()
@@ -37,7 +40,11 @@ pub fn set_fleet_home(home: &Path) {
         && windows_local_drive_letter(&final_path).is_some()
     {
         let raw = final_path.to_string_lossy().into_owned();
-        forms.extend([w::strip_verbatim(&raw), raw]);
+        let plain = w::strip_verbatim(&raw);
+        if let Some(sh) = local_short_path(Path::new(&plain)) {
+            forms.extend(expand_short_long_forms(&plain, &sh));
+        }
+        forms.extend([plain, raw]);
     }
     if let Ok(mut homes) = FLEET_HOME.write() {
         *homes = forms;
@@ -66,7 +73,13 @@ pub fn hide(text: &str) -> String {
             && !val.is_empty()
             && !users.iter().any(|u: &String| u.eq_ignore_ascii_case(&val))
         {
+            let extra = cached_short_user_home(&val);
             users.push(val);
+            for s in extra {
+                if !users.iter().any(|u: &String| u.eq_ignore_ascii_case(&s)) {
+                    users.push(s);
+                }
+            }
         }
     }
     hide_with_users(text, &homes, &users)
@@ -131,26 +144,145 @@ pub fn hide_with(text: &str, fleet_homes: &[String], user_home: Option<&str>) ->
 }
 
 #[cfg(windows)]
+fn local_short_path(path: &Path) -> Option<String> {
+    local_short_path_with(path, crate::win_fs::short_path_name)
+}
+
+#[cfg(windows)]
+fn local_short_path_with(
+    path: &Path,
+    lookup: impl FnOnce(&Path) -> Option<std::path::PathBuf>,
+) -> Option<String> {
+    use crate::win_fs as w;
+    // A non-listable parent with a non-8.3 direct child degrades to long-form-only.
+    let noop = || Ok(());
+    w::ensure_local_drive_letter(windows_local_drive_letter(path)?).ok()?;
+    let pinned = w::open_dir_walk_pinned_traverse_no_follow_checked(path, false, &noop).ok()?;
+    w::ensure_handle_on_local_disk(pinned.dir()).ok()?;
+    let final_path = w::handle_final_path(pinned.dir()).ok()?;
+    let base_id = w::file_identity(pinned.dir()).ok()?.stable_id().ok()?;
+    let short = lookup(&final_path)?;
+    w::ensure_local_drive_letter(windows_local_drive_letter(&short)?).ok()?;
+    let short_pin =
+        w::open_dir_walk_pinned_traverse_no_follow_checked(&short, false, &noop).ok()?;
+    w::ensure_handle_on_local_disk(short_pin.dir()).ok()?;
+    let short_id = w::file_identity(short_pin.dir()).ok()?.stable_id().ok()?;
+    (short_id == base_id).then(|| short.to_str().map(w::strip_verbatim))?
+}
+
+#[cfg(windows)]
+fn expand_short_long_forms(long: &str, short: &str) -> Vec<String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    let lc: Vec<_> = Path::new(long).components().collect();
+    let sc: Vec<_> = Path::new(short).components().collect();
+    if lc.len() != sc.len() {
+        return vec![long.into(), short.into()];
+    }
+    let w = |s: &std::ffi::OsStr| s.encode_wide().collect::<Vec<u16>>();
+    let eq = |a, b| crate::win_fs::eq_wide_ci(&w(a), &w(b));
+    let diff: Vec<usize> = (0..lc.len())
+        .filter(|&i| !eq(lc[i].as_os_str(), sc[i].as_os_str()))
+        .collect();
+    if !(1..=3).contains(&diff.len()) {
+        return if eq(long.as_ref(), short.as_ref()) {
+            vec![long.into()]
+        } else {
+            vec![long.into(), short.into()]
+        };
+    }
+    (0..(1usize << diff.len()))
+        .map(|m| {
+            let mut cur = lc.clone();
+            for (b, &i) in diff.iter().enumerate() {
+                if (m >> b) & 1 != 0 {
+                    cur[i] = sc[i];
+                }
+            }
+            let pb: std::path::PathBuf = cur.into_iter().collect();
+            pb.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn cached_short_user_home(raw: &str) -> Vec<String> {
+    static CACHE: std::sync::Mutex<Vec<(String, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+    if let Ok(g) = CACHE.lock()
+        && let Some((_, hit)) = g.iter().find(|(k, _)| k == raw)
+    {
+        return hit.clone();
+    }
+    let out = local_short_path(Path::new(raw))
+        .map(|sh| expand_short_long_forms(raw, &sh))
+        .unwrap_or_default();
+    if let Ok(mut g) = CACHE.lock()
+        && !g.iter().any(|(k, _)| k == raw)
+    {
+        if g.len() >= 16 {
+            g.clear();
+        }
+        g.push((raw.to_owned(), out.clone()));
+    }
+    out
+}
+
+#[cfg(windows)]
 fn hide_with_users(text: &str, fleet_homes: &[String], user_homes: &[String]) -> String {
-    let mut out = text.to_owned();
-    for (src, rep, bounded) in [(fleet_homes, "$FLEET_HOME", false), (user_homes, "~", true)] {
-        let mut posix: Vec<&str> = src
+    let mut spans = Vec::new();
+    for (src, rep, is_fleet) in [(fleet_homes, "$FLEET_HOME", true), (user_homes, "~", false)] {
+        for p in src
             .iter()
             .map(|s| s.trim_end_matches('/'))
             .filter(|s| s.starts_with('/') && s.len() > 1)
-            .collect();
-        posix.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        for p in posix {
-            out = if bounded {
-                replace_bounded(&out, p, rep)
-            } else {
-                out.replace(p, rep)
-            };
+        {
+            let mut off = 0;
+            while let Some(rel) = text[off..].find(p) {
+                let st = off + rel;
+                let en = st + p.len();
+                let mut after = text[en..].chars();
+                let ok = match after.next() {
+                    None => true,
+                    Some('.') => after
+                        .next()
+                        .is_none_or(|c| c.is_whitespace() || r#""'`)]}>"#.contains(c)),
+                    Some(c) => c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '`'),
+                };
+                if is_fleet || ok {
+                    spans.push((st, en, rep, is_fleet));
+                }
+                off = st + text[st..].chars().next().map_or(1, char::len_utf8);
+            }
         }
-        for v in collect_windows_variants(src) {
-            out = replace_windows_bounded(&out, &v, rep, true);
+        for (v, mode) in collect_windows_variants(src) {
+            scan_windows_spans(text, &v, mode, rep, is_fleet, true, &mut spans);
         }
     }
+    apply_spans(text, spans)
+}
+
+#[cfg(windows)]
+fn apply_spans(text: &str, mut spans: Vec<(usize, usize, &'static str, bool)>) -> String {
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_by_key(|&(s, e, _, fl)| (s, std::cmp::Reverse(e - s), !fl));
+    spans.dedup_by(|next, cur| {
+        if next.0 < cur.1 {
+            cur.1 = cur.1.max(next.1);
+            true
+        } else {
+            false
+        }
+    });
+    let (mut out, mut cursor) = (String::with_capacity(text.len()), 0);
+    for (start, end, rep, _) in spans {
+        if start >= cursor {
+            out.push_str(&text[cursor..start]);
+            out.push_str(rep);
+            cursor = end;
+        }
+    }
+    out.push_str(&text[cursor..]);
     out
 }
 
@@ -166,7 +298,14 @@ fn windows_local_drive_letter(path: &Path) -> Option<u8> {
 }
 
 #[cfg(windows)]
-fn collect_windows_variants(inputs: &[String]) -> Vec<String> {
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum SepMode {
+    AnySingle,
+    SlashOnly,
+}
+
+#[cfg(windows)]
+fn collect_windows_variants(inputs: &[String]) -> Vec<(String, SepMode)> {
     let mut variants = Vec::new();
     for raw in inputs {
         let trimmed = raw.trim_end_matches(['\\', '/']);
@@ -197,13 +336,21 @@ fn collect_windows_variants(inputs: &[String]) -> Vec<String> {
                 continue;
             }
             let norm = rest.replace('/', "\\");
+            let drive = norm.as_bytes()[0].to_ascii_lowercase() as char;
+            variants.push((
+                format!("/{drive}{}", norm[2..].replace('\\', "/")),
+                SepMode::SlashOnly,
+            ));
             [format!(r"\\?\{norm}"), norm]
         };
         for form in base_forms {
-            variants.extend([form.replace('\\', r"\\"), form]);
+            variants.extend([
+                (form.replace('\\', r"\\"), SepMode::AnySingle),
+                (form, SepMode::AnySingle),
+            ]);
         }
     }
-    variants.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    variants.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
     variants.dedup();
     variants
 }
@@ -215,42 +362,87 @@ thread_local! {
 }
 
 #[cfg(windows)]
-fn ascii_prefix_matches(text: &[u8], needle: &[u8]) -> bool {
+fn ascii_prefix_matches(text: &[u8], needle: &[u8], mode: SepMode) -> bool {
     needle.iter().take(3).enumerate().all(|(i, &nb)| {
         !nb.is_ascii()
             || text.get(i).is_some_and(|&tb| match (tb.is_ascii(), nb) {
                 (false, _) => nb.is_ascii_alphabetic(),
-                (true, b'\\' | b'/') => matches!(tb, b'\\' | b'/'),
+                (true, b'\\' | b'/') if mode == SepMode::AnySingle => matches!(tb, b'\\' | b'/'),
                 (true, b) if b.is_ascii_alphabetic() => tb.eq_ignore_ascii_case(&b),
                 (true, b) => tb == b,
             })
     })
 }
 
+#[cfg(all(windows, test))]
+fn replace_windows_bounded(
+    text: &str,
+    needle: &str,
+    with: &'static str,
+    prefilter: bool,
+) -> String {
+    let mut spans = Vec::new();
+    scan_windows_spans(
+        text,
+        needle,
+        SepMode::AnySingle,
+        with,
+        true,
+        prefilter,
+        &mut spans,
+    );
+    apply_spans(text, spans)
+}
+
 #[cfg(windows)]
-fn replace_windows_bounded(text: &str, needle: &str, with: &str, prefilter: bool) -> String {
+fn scan_windows_spans(
+    text: &str,
+    needle: &str,
+    mode: SepMode,
+    rep: &'static str,
+    is_fleet: bool,
+    prefilter: bool,
+    spans: &mut Vec<(usize, usize, &'static str, bool)>,
+) {
+    let norm = |c: char| {
+        if mode == SepMode::AnySingle && c == '/' {
+            '\\'
+        } else {
+            c
+        }
+    };
     let (mut needle_w, mut enc) = (Vec::with_capacity(needle.len()), [0u16; 2]);
     for ch in needle.chars() {
-        needle_w.extend_from_slice((if ch == '/' { '\\' } else { ch }).encode_utf16(&mut enc));
+        needle_w.extend_from_slice(norm(ch).encode_utf16(&mut enc));
     }
     let n = needle_w.len();
     if n == 0 || text.is_empty() {
-        return text.to_owned();
+        return;
     }
     let mut scratch = Vec::with_capacity(n);
-    let (mut out, mut last_byte, mut pos, mut prev) =
-        (String::with_capacity(text.len()), 0, 0, None::<char>);
+    let (mut pos, mut prev) = (0, None::<char>);
     while let Some(ch) = text[pos..].chars().next() {
-        if prev
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '\\' && c != '/')
-            && (!prefilter || ascii_prefix_matches(&text.as_bytes()[pos..], needle.as_bytes()))
+        let left_ok = match prev {
+            None => true,
+            Some('/') => {
+                pos >= 8
+                    && text.as_bytes()[pos - 8..pos].eq_ignore_ascii_case(b"file:///")
+                    && text[..pos - 8].chars().next_back().is_none_or(|c| {
+                        !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.' | '_')
+                    })
+            }
+            Some(c) => !c.is_alphanumeric() && c != '_' && c != '-' && c != '\\',
+        };
+        if left_ok
+            && (!prefilter
+                || ascii_prefix_matches(&text.as_bytes()[pos..], needle.as_bytes(), mode))
         {
             #[cfg(test)]
             WINDOWS_ENCODE_PROBES.with(|c| c.set(c.get() + 1));
             scratch.clear();
             let (mut end, mut probe) = (pos, text[pos..].char_indices());
             for (rel, pc) in &mut probe {
-                let units = (if pc == '/' { '\\' } else { pc }).encode_utf16(&mut enc);
+                let units = norm(pc).encode_utf16(&mut enc);
                 if scratch.len() + units.len() > n {
                     break;
                 }
@@ -262,28 +454,26 @@ fn replace_windows_bounded(text: &str, needle: &str, with: &str, prefilter: bool
             }
             #[cfg(test)]
             MAX_WINDOWS_SCAN_SCRATCH.with(|m| m.set(m.get().max(scratch.capacity())));
-            let trail_ok = probe
-                .next()
-                .is_none_or(|(_, c)| c.is_whitespace() || r#"\/:"'`)]}>,;"#.contains(c));
+            let trail_ok = match probe.next() {
+                None => true,
+                Some((_, '.')) => probe
+                    .next()
+                    .is_none_or(|(_, c)| c.is_whitespace() || r#""'`)]}>"#.contains(c)),
+                Some((_, c)) => c.is_whitespace() || r#"\/:"'`)]}>,;"#.contains(c),
+            };
             if scratch.len() == n && trail_ok && crate::win_fs::eq_wide_ci(&scratch, &needle_w) {
-                out.push_str(&text[last_byte..pos]);
-                out.push_str(with);
-                last_byte = end;
-                prev = text[pos..end].chars().next_back();
-                pos = end;
-                continue;
+                spans.push((pos, end, rep, is_fleet));
             }
         }
         prev = Some(ch);
         pos += ch.len_utf8();
     }
-    out.push_str(&text[last_byte..]);
-    out
 }
 
 /// `text` with every `needle` followed by the end of the text, `/`,
 /// whitespace or a quote (`"` `'` `` ` ``) replaced by `with`; `/u/me` in
 /// `/u/meter` or `/u/me+work` stays.
+#[cfg(not(windows))]
 fn replace_bounded(text: &str, needle: &str, with: &str) -> String {
     replace_matches(text, needle.len(), with, true, |rest| rest.find(needle))
 }
@@ -393,8 +583,29 @@ mod tests {
     }
 
     #[cfg(windows)]
+    struct FleetHomeGuard(std::sync::MutexGuard<'static, ()>, Vec<String>);
+    #[cfg(windows)]
+    impl Drop for FleetHomeGuard {
+        fn drop(&mut self) {
+            let _ = &self.0;
+            let _ = FLEET_HOME
+                .write()
+                .map(|mut h| *h = std::mem::take(&mut self.1));
+        }
+    }
+    #[cfg(windows)]
+    fn lock_fleet_home() -> FleetHomeGuard {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let g = LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        FleetHomeGuard(g, FLEET_HOME.read().map(|h| h.clone()).unwrap_or_default())
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_relative_fleet_home_and_ordinal_case_are_hidden() {
+        let _fh = lock_fleet_home();
         let rel = Path::new("fleet-home-rel-check");
         let abs = std::path::absolute(rel).expect("absolute relative home");
         let prev = FLEET_HOME.read().map(|h| h.clone()).unwrap_or_default();
@@ -459,5 +670,145 @@ mod tests {
                 assert_eq!(scan(s, n, "$H", true), scan(s, n, "$H", false));
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_single_pass_forms_short_names_and_corpus_parity() {
+        let (f0, u0, hw) = (r"C:\Users\alice\.fleet", r"C:\Users\alice", hide_with);
+        let (fa, ua, uc) = ([f0.to_owned()], Some(u0), [r"\\srv\u".to_owned()]);
+        let same = [u0.to_owned()];
+        assert_eq!(hw("//srv/u/alice/x", &uc, Some("//srv/u/alice")), "~/x");
+        assert_eq!(hw(r"C:\Users\alice\x", &same, ua), r"$FLEET_HOME\x");
+        let keep_a = "/foo/C:/Users/alice file://localhost/C:/Users/alice /foo/c/Users/alice";
+        let keep_b = r"C:\Users\alice.exe C:\Users\alice./foo C:\Users\alice.\bar C:\Users\alice..";
+        for (inp, exp) in [
+            (r"C:\Users\alice\.fleet\x", r"$FLEET_HOME\x"),
+            ("file:///C:/Users/alice/a.js", "file:///~/a.js"),
+            (r"FILE:///C:\Users\alice\b", r"FILE:///~\b"),
+            ("in /c/Users/alice/repo", "in ~/repo"),
+            (r"in C:\Users\alice. Next C:\Users\alice.", "in ~. Next ~."),
+            (keep_a, keep_a),
+            (keep_b, keep_b),
+        ] {
+            assert_eq!(hw(inp, &fa, ua), exp, "{inp}");
+        }
+        let s83 = Some(r"C:\Users\ALICE~1");
+        assert_eq!(hw(r"in C:\Users\ALICE~1\x", &[], s83), r"in ~\x");
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, other) = (
+            tmp.path().join("Fleet Long Home Dir"),
+            tmp.path().join("Other Dir"),
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let dl = dir.to_string_lossy();
+        let verified = local_short_path(&dir);
+        if let Some(sh) = crate::win_fs::short_path_name(&dir)
+            && !sh.to_string_lossy().eq_ignore_ascii_case(&dl)
+        {
+            eprintln!("short_8_3_active=true");
+            assert!(
+                verified
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&sh.to_string_lossy()))
+            );
+            let _fh = lock_fleet_home();
+            set_fleet_home(&dir);
+            let m = hide(&format!("in {}\\x", sh.display()));
+            assert_eq!(m, r"in $FLEET_HOME\x");
+        } else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none_or(|v| v != "true"),
+                "this disk makes no 8.3 short names; set TEMP to a folder on a disk that creates 8.3 short names"
+            );
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"SKIPPED: 8.3 short-path check (this disk makes no 8.3 short names; set TEMP to a disk with 8.3 names enabled)\n",
+            );
+            assert!(verified.is_some());
+        }
+        assert_eq!(local_short_path_with(&dir, |_| Some(other.clone())), None);
+        assert_eq!(local_short_path_with(&dir, |_| None), None);
+        let fh = [f0, "//srv/team/.fleet", "/u/me/.fleet"].map(String::from);
+        let uh = [u0, "//srv/u/alice", "/u/me"].map(String::from);
+        for (inp, exp) in [
+            (
+                r"a C:\Users\alice\.fleet\k b C:\Users\alice\r c /u/me/.fleet/d -I/u/me/inc",
+                r"a $FLEET_HOME\k b ~\r c $FLEET_HOME/d -I~/inc",
+            ),
+            (
+                r"\\srv\team\.fleet\z \\?\C:\Users\alice\w c:/users/alice/.fleet/q /u/me",
+                r"$FLEET_HOME\z ~\w $FLEET_HOME/q ~",
+            ),
+            (
+                "-I//srv/u/alice/inc file://srv/u/alice/y //srv/team/.fleet?x //srv/u/alice",
+                "-I~/inc file:~/y $FLEET_HOME?x ~",
+            ),
+        ] {
+            assert_eq!(hide_with_users(inp, &fh, &uh), exp, "{inp}");
+        }
+        let (o1, o2) = (r"in C:/Users/alice/work/f", "in /a/b/c/f");
+        assert_eq!(hw(o1, &same, Some("/Users/alice/work")), "in $FLEET_HOME/f");
+        assert_eq!(hw(o2, &["/b/c".to_owned()], Some("/a/b")), "in ~/f");
+        let ov = hw(
+            "/users/alex/alex/alex/log",
+            &["/users/alex".into()],
+            Some("/alex/alex"),
+        );
+        assert!(!ov.contains("alex") && ov == "$FLEET_HOME/log", "{ov}");
+        let fl = [f0.to_owned(), r"\\srv\team\.fleet".to_owned()];
+        for (inp, exp) in [
+            (
+                r"in \c\Users\alice\repo and \\c\\Users\\alice\\repo",
+                r"in \c\Users\alice\repo and \\c\\Users\\alice\\repo",
+            ),
+            (
+                r"in \\srv\team\.fleet\a and //srv/team/.fleet/b",
+                r"in $FLEET_HOME\a and $FLEET_HOME/b",
+            ),
+            (
+                "(file:///C:/Users/alice/a) profile:///C:/Users/alice/a my-file:///C:/Users/alice/a",
+                "(file:///~/a) profile:///C:/Users/alice/a my-file:///C:/Users/alice/a",
+            ),
+            (
+                r"a C:\Users\alice.,archive b C:\Users\alice.;x c (C:\Users\alice.)",
+                r"a C:\Users\alice.,archive b C:\Users\alice.;x c (~.)",
+            ),
+            (r"in C:\/Users\/alice\/a", r"in ~\/a"),
+            ("in C://Users//alice//a", "in ~//a"),
+            ("\u{00e9}file:///C:/Users/alice/a", "\u{00e9}file:///~/a"),
+        ] {
+            assert_eq!(hw(inp, &fl, ua), exp, "{inp}");
+        }
+        for (inp, exp) in [
+            (
+                "in /Users/alice. \"/Users/alice.\" (/Users/alice.)",
+                "in ~. \"~.\" (~.)",
+            ),
+            (
+                "/Users/alice.exe /Users/alice./x /Users/alice.. /Users/alice.,archive",
+                "/Users/alice.exe /Users/alice./x /Users/alice.. /Users/alice.,archive",
+            ),
+        ] {
+            assert_eq!(hw(inp, &[], Some("/Users/alice")), exp, "{inp}");
+        }
+        let exp = expand_short_long_forms;
+        let mx = exp(
+            r"C:\Users\Alice Long\Fleet Home",
+            r"C:\Users\ALICEL~1\FLEETH~1",
+        );
+        assert_eq!(mx.len(), 4);
+        for s in [
+            r"in C:\Users\Alice Long\Fleet Home\x",
+            r"in C:\Users\ALICEL~1\Fleet Home\x",
+            r"in C:\Users\Alice Long\FLEETH~1\x",
+            r"in C:\Users\ALICEL~1\FLEETH~1\x",
+        ] {
+            assert_eq!(hw(s, &mx, None), r"in $FLEET_HOME\x", "{s}");
+        }
+        let other_mix = r"a C:\Users\BOBLON~1\Fleet Home\x b C:\Users\ALICEL~1\Other Home\y";
+        assert_eq!(hw(other_mix, &mx, None), other_mix);
+        assert_eq!(exp(r"C:\a1\a2\a3\a4", r"C:\b1\b2\b3\b4").len(), 2);
     }
 }

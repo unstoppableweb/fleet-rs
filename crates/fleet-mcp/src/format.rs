@@ -829,7 +829,12 @@ impl From<Session> for SessionView {
             harness: harness_label(&s.harness),
             model: s.model.map(|m| m.to_string()),
             reasoning_effort: s.reasoning_effort.map(|e| e.to_string()),
-            select: s.select,
+            select: match s.select.map(|choice| *choice) {
+                Some(fleet_core::capabilities::HarnessSelection::Acp(choice)) => {
+                    Some(Box::new(choice))
+                }
+                _ => None,
+            },
             speed: s.speed,
             permission_mode: serde_json::to_value(s.permission_mode)
                 .ok()

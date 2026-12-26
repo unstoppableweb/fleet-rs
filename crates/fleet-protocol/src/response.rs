@@ -114,6 +114,25 @@ impl std::fmt::Debug for SessionMcpToolResult {
     }
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GithubRead {
+    View {
+        login: String,
+        fields: serde_json::Map<String, serde_json::Value>,
+    },
+    Quota {
+        retry_at: fleet_core::Timestamp,
+    },
+    HeadChanged,
+}
+
+impl std::fmt::Debug for GithubRead {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("GithubRead(<redacted>)")
+    }
+}
+
 /// A thread-level compaction does not have a Fleet turn identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactThreadResult {
@@ -809,6 +828,32 @@ pub struct AcpFencePage {
     pub next: Option<OperationId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TurnReplay {
+    Running,
+    Ended {
+        outcome: fleet_core::event::TurnOutcome,
+    },
+    /// Handed to the adapter; neither agent acceptance nor execution is known.
+    EndUnknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectPluginsReply {
+    #[serde(flatten)]
+    pub selection: PluginSelection,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub copies: String,
+}
+
+impl From<PluginSelection> for ProjectPluginsReply {
+    fn from(selection: PluginSelection) -> Self {
+        let copies = String::new();
+        Self { selection, copies }
+    }
+}
+
 /// Successful result of a request. Wire shape:
 /// `{"type": "sessions", "data": {..}}`; payload-less variants omit `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -876,6 +921,10 @@ pub enum ResponseBody {
     TurnStarted {
         /// The new turn.
         turn: TurnId,
+    },
+    TurnReplayed {
+        turn: TurnId,
+        state: TurnReplay,
     },
     /// Answer to `send_turn` when it is queued for a delegation slot. Only
     /// sent to a client that lists `send_turn.queued_reply` in its hello.
@@ -946,6 +995,7 @@ pub enum ResponseBody {
     SessionMcpToolResult(
         #[serde(deserialize_with = "crate::decode_mcp_payload")] SessionMcpToolResult,
     ),
+    GithubRead(GithubRead),
     /// Answer to `list_harnesses`.
     Harnesses(Vec<HarnessInfo>),
     /// Answer to `list_endpoints`.
@@ -958,6 +1008,8 @@ pub enum ResponseBody {
     SessionRoute(Option<SessionRoute>),
     /// Answer to `list_plugins` and `add_marketplace`.
     Plugins(Vec<PluginEntry>),
+    ExtensionApprovals(fleet_core::plugins::ApprovalPage),
+    ExtensionApprovalEdited(String),
     /// Answer to `add_plugin`.
     Plugin(PluginEntry),
     /// Answer to `preview_marketplace`.
@@ -974,7 +1026,7 @@ pub enum ResponseBody {
     /// Answer to `get_session_commands`.
     SessionCommands(SessionCommands),
     /// Answer to the project-default requests.
-    ProjectPlugins(PluginSelection),
+    ProjectPlugins(ProjectPluginsReply),
     /// Answer to `detect_imports`.
     ImportInstalls(Vec<ImportInstall>),
     /// Answer to `scan_import`.
@@ -1035,6 +1087,8 @@ pub enum ResponseBody {
     RemovalWarning(String),
 }
 
+pub const HANDOFF_NOTE: &str =
+    "Fleet gave this to the agent, but does not know if it ran. Look at the chat first.";
 pub const HELD_TURN_MESSAGE: &str = "Message accepted. Fleet sends it when its turn can start. If a notice says Fleet did not send the message, it was not sent. Otherwise, check the session before you send the message again.";
 
 impl ResponseBody {
@@ -1571,6 +1625,12 @@ pub struct TurnUsage {
     pub started_at: fleet_core::Timestamp,
     /// Turn end time, absent while running or after a crash.
     pub ended_at: Option<fleet_core::Timestamp>,
+    /// How the turn ended, from its stored end; a failure message is clipped.
+    /// Absent without a stored end, from an older daemon, and when only Fleet
+    /// observed a `completed` end or an older turn has no native evidence for
+    /// it. Absent never means "completed".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<fleet_core::event::TurnOutcome>,
     /// Native counts, model and effort for this turn.
     pub usage: Option<Box<fleet_core::usage::TokenUsage>>,
 }

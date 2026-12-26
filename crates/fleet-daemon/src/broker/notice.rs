@@ -17,7 +17,9 @@
 //! | being reopened | held; what settles during the reopen is news once it is over. A reopen that fails or is abandoned leaves what it loaded in memory, held, until the next settlement or reopen for that parent (at most its unread reports) |
 //!
 //! A held notice survives a restart (the `notified` column), and nobody
-//! resumes a user's parked tab just to tell it something. Reports a tab
+//! resumes a user's parked tab just to tell it something. One is news after an automatic
+//! restart: a delegate's wait ended with it, and its tab was idle then, so
+//! nothing else would start a turn there. Reports a tab
 //! missed while it was stopped or parked stay held when it is reopened
 //! without a turn; one that settles *during* a reopen is news once the
 //! reopen is over. Each batch has a [`Life`]: a delivery or turn that took
@@ -46,7 +48,10 @@ use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
-use super::settle::{DAEMON_RESTARTED, Outcome};
+use super::settle::{
+    DAEMON_RESTARTED, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING,
+    Outcome,
+};
 use super::state::{
     Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
 };
@@ -102,15 +107,40 @@ pub(super) enum Delivery {
 }
 
 /// Whether the delegate was cut off by the daemon going down (it did not
-/// finish, fail or get stopped by anyone: it can simply be continued).
-fn restarted(e: &NoticeEntry) -> bool {
+/// finish, fail or get stopped by anyone).
+pub(super) fn restarted(e: &NoticeEntry) -> bool {
+    e.status == DelegationStatus::Stopped && (left_by_restart(e) || because(e, DAEMON_RESTARTED))
+}
+
+fn because(e: &NoticeEntry, word: &str) -> bool {
+    matches!(&e.reason, Some((reason, _)) if reason == word)
+}
+
+/// Whether recovery does not continue it: it waited, with no turn of its own,
+/// this restart cut the turn that the last one had continued, or its session
+/// has ended.
+pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
     e.status == DelegationStatus::Stopped
-        && matches!(&e.reason, Some((reason, _)) if reason == DAEMON_RESTARTED)
+        && (because(e, DAEMON_RESTARTED_WAITING)
+            || because(e, DAEMON_RESTARTED_AGAIN)
+            || because(e, DAEMON_RESTARTED_ENDED))
 }
 
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
-    let mut s = if restarted(e) {
+    let mut s = if because(e, DAEMON_RESTARTED_WAITING) {
+        format!(
+            "delegate {} ({}) was waiting for its own delegates or background tasks \
+             when the daemon restarted",
+            e.title, e.child
+        )
+    } else if because(e, DAEMON_RESTARTED_AGAIN) {
+        format!(
+            "delegate {} ({}) stopped: the daemon restarted two times while it worked, \
+             so Fleet does not continue it by itself",
+            e.title, e.child
+        )
+    } else if restarted(e) {
         format!(
             "delegate {} ({}) was interrupted before it finished: the daemon restarted",
             e.title, e.child
@@ -133,13 +163,37 @@ fn line(e: &NoticeEntry) -> String {
     if e.generation > 1 {
         let _ = write!(s, ", run {}", e.generation);
     }
-    if restarted(e) {
+    if e.status == DelegationStatus::Stopped && because(e, DAEMON_RESTARTED_ENDED) {
+        s.push_str(
+            "; its session has ended, so it cannot be continued; \
+             call fleet_delegate_output to see how far it got",
+        );
+    } else if restarted(e) {
         s.push_str(
             "; its session is kept: call fleet_delegate_message to continue it, \
              or fleet_delegate_output to see how far it got",
         );
+        if because(e, DAEMON_RESTARTED_WAITING) {
+            s.push_str(". Stored reports of its delegates come first in its next turn");
+        }
     } else {
         s.push_str("; call fleet_delegate_output for details");
+    }
+    if because(e, "resume_failed") {
+        s.push_str(". Look for an answer in its transcript before you start the work again");
+    }
+    for (index, child) in e.unconfirmed_children.iter().enumerate() {
+        let start = if index == 0 {
+            "\nIt may not have read the reports of "
+        } else {
+            ", "
+        };
+        let _ = write!(s, "{start}{child}");
+    }
+    match e.unconfirmed_children.len() {
+        0 => {}
+        fleet_core::model::MAX_UNCONFIRMED_CHILDREN => s.push_str(" and maybe others."),
+        _ => s.push('.'),
     }
     s
 }
@@ -357,6 +411,10 @@ impl Inner {
         let gone = st.away.get(&parent) == Some(&Away::Stopped) || st.ends.contains_key(&parent);
         if self.closing() || gone || st.runs.contains_key(&child) || !modes.ceiling.within(limit) {
             skip("shutdown, session or authority changed");
+            return;
+        }
+        if self.worktrees.check_mail_target(&target).is_err() {
+            skip("parent worktree unavailable");
             return;
         }
         if let Err(error) = st.push_mail(parent, mail, super::state::Caps::of(&self.limits())) {
@@ -1171,11 +1229,20 @@ impl Inner {
             _ if method == steer::Method::CodexTransport && self.closing() => Delivery::InFlight,
             ReportSteerOutcome::Resolved(steer::Resolution::Unresolved) => {
                 let mut st = self.state.lock();
-                if method == steer::Method::NativeWait
-                    && let Some(stamp) = owner
+                let read = st
+                    .notices_in(parent, life)
+                    .map(|batch| batch.read_of(&entries));
+                if let Some(stamp) = owner
                     && let Some(run) = st.runs.get_mut(&parent)
                 {
-                    self.record_unresolved_steer(run, stamp, entries.iter().map(NoticeEntry::key));
+                    let ids = entries.iter().map(NoticeEntry::key);
+                    if method == steer::Method::NativeWait {
+                        self.record_unresolved_steer(run, stamp, ids);
+                    } else if run.rec.generation == stamp.generation {
+                        // Fleet can repeat this turn, so nothing ends the run here.
+                        run.unresolved_delivery.extend(ids);
+                    }
+                    run.read_reports.extend(read.into_iter().flatten());
                 }
                 Self::retire_claimed_reports(&mut st, parent, life, &entries);
                 Delivery::Fenced
@@ -1487,8 +1554,9 @@ impl Inner {
         let (entries, life, mail, mail_life, kids) = {
             let mut st = self.state.lock();
             let limits = self.limits();
+            let wait = matches!(from, TurnFrom::HeldPerson) && st.startup_wake_held(session);
             let (entries, life) = match st.notices.get_mut(&session) {
-                Some(n) if takes_notices && !n.is_empty() && !n.delivering => {
+                Some(n) if takes_notices && !wait && !n.is_empty() && !n.delivering => {
                     if matches!(from, TurnFrom::HeldPerson) && self.delivery.get().is_some() {
                         return PreparedTurn {
                             refused_for_reports: true,
@@ -2328,6 +2396,7 @@ mod tests {
 
     fn entry(title: &str, status: DelegationStatus, generation: u32) -> NoticeEntry {
         NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation,
             status,
@@ -2383,6 +2452,19 @@ mod tests {
             text.starts_with("2 delegates reported (1 interrupted because the daemon restarted):"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn failed_turn_with_restart_reason_does_not_wake_or_use_ended_text() {
+        let mut e = entry("job", DelegationStatus::Failed, 1);
+        e.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
+        assert!(!left_by_restart(&e));
+        let text = notice_text(std::slice::from_ref(&e));
+        assert!(
+            text.contains("finished: failed (daemon_restarted_ended)"),
+            "{text}"
+        );
+        assert!(!text.contains("its session has ended"), "{text}");
     }
 
     #[test]

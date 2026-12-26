@@ -3,13 +3,15 @@ use std::io::{Result as IoResult, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fleet_core::event::{Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::event::{ContentBlock, Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::session_credential::cut_end;
 use fleet_core::{ItemId, TurnId};
 use fleet_protocol::request::SendOptions;
 use tokio_util::sync::CancellationToken;
 
-use super::{Actor, TurnAdditions};
-use crate::ctx::OpenOrigin;
+use super::{Actor, CallError, TurnAdditions, UnsentCause};
+use crate::ctx::{HoldPolicy, OpenOrigin};
+use crate::reach::SendGuard;
 use crate::sessions::settings::Applied;
 
 const BYTES: u64 = 1024 * 1024;
@@ -33,15 +35,13 @@ impl Write for EncodedBytes {
     }
 }
 
-pub(super) struct Charge(Arc<AtomicU64>, u64);
+struct Reservation(Arc<AtomicU64>, u64);
 
-impl Charge {
-    fn reserve(pool: &Arc<AtomicU64>, input: &TurnInput) -> Option<Self> {
-        let mut bytes = EncodedBytes::default();
-        serde_json::to_writer(&mut bytes, input).ok()?;
-        let charge = ONE_ENTRY + bytes.0;
+impl Reservation {
+    fn reserve(pool: &Arc<AtomicU64>, bytes: u64, max_count: u64, max_bytes: u64) -> Option<Self> {
+        let charge = ONE_ENTRY + bytes;
         pool.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-            (used / ONE_ENTRY < COUNT && used % ONE_ENTRY + bytes.0 <= BYTES)
+            (used / ONE_ENTRY < max_count && used % ONE_ENTRY + bytes <= max_bytes)
                 .then_some(used + charge)
         })
         .ok()?;
@@ -49,14 +49,48 @@ impl Charge {
     }
 }
 
-impl Drop for Charge {
+impl Drop for Reservation {
     fn drop(&mut self) {
         self.0.fetch_sub(self.1, Ordering::Relaxed);
     }
 }
 
+pub(super) struct Charge {
+    _total: Reservation,
+    _non_person: Option<Reservation>,
+}
+
+impl Charge {
+    fn reserve(env: &super::Env, input: &TurnInput, interactive_person: bool) -> Option<Self> {
+        let mut bytes = EncodedBytes::default();
+        serde_json::to_writer(&mut bytes, input).ok()?;
+        let non_person = if interactive_person {
+            None
+        } else {
+            Some(Reservation::reserve(
+                &env.non_person_held_input_pool,
+                bytes.0,
+                COUNT / 2,
+                BYTES / 2,
+            )?)
+        };
+        Some(Self {
+            _total: Reservation::reserve(&env.held_input_pool, bytes.0, COUNT, BYTES)?,
+            _non_person: non_person,
+        })
+    }
+}
+
+pub(super) struct Sender {
+    pub(super) provenance: Provenance,
+    pub(super) guard: Option<SendGuard>,
+    pub(super) interactive_person: bool,
+    pub(super) origin: OpenOrigin,
+}
+
 struct Entry {
     turn: TurnId,
+    sender: Sender,
     input: TurnInput,
     options: SendOptions,
     charge: Charge,
@@ -81,6 +115,7 @@ impl Actor {
         turn: TurnId,
         mut input: TurnInput,
         options: &SendOptions,
+        sender: Sender,
     ) -> bool {
         if let Some(settings) = self.live.handle.held_settings() {
             input.meta.set_held_settings(settings);
@@ -89,9 +124,16 @@ impl Actor {
         let Some(predecessor) = self.hold_predecessor(&input) else {
             return false;
         };
-        let Some(charge) = Charge::reserve(&self.env.held_input_pool, &input) else {
+        let Some(charge) = Charge::reserve(&self.env, &input, sender.interactive_person) else {
             return false;
         };
+        if let Provenance::Agent { from } = sender.provenance
+            && from != self.id
+            && let Some(ContentBlock::Text { text }) = input.content.first()
+        {
+            let words = text[..cut_end(text, 80)].to_owned();
+            self.held_sent.insert(turn, (from, words));
+        }
         self.held_input
             .get_or_insert_with(|| {
                 Box::new(Queue {
@@ -103,6 +145,7 @@ impl Actor {
             .entries
             .push_back(Entry {
                 turn,
+                sender,
                 input,
                 options: options.clone(),
                 charge,
@@ -135,6 +178,7 @@ impl Actor {
             return;
         };
         let turn = entry.turn;
+        let sender = entry.sender;
         queue.predecessor = turn;
         queue.completed = None;
         self.held_input = (!queue.entries.is_empty()).then_some(queue);
@@ -144,19 +188,36 @@ impl Actor {
             .send_turn(
                 turn,
                 entry.input,
-                Provenance::Human,
+                sender.provenance,
                 Some(&entry.options),
-                (None, None, false, false, true, false, OpenOrigin::Person),
                 (
                     None,
+                    None,
+                    false,
+                    false,
+                    sender.interactive_person,
+                    false,
+                    sender.origin,
+                ),
+                (
+                    sender.guard,
                     TurnAdditions::default(),
                     CancellationToken::new(),
-                    false,
+                    HoldPolicy::Never,
                 ),
             )
             .await;
         if self.held_start.take().is_some() {
-            self.finish_held_input(false, Some(turn)).await;
+            if let Err(CallError::Rejected(error)) = result
+                && error.unsent_cause == Some(UnsentCause::HeldSenderRefused)
+            {
+                self.held_input_notice(turn, "held_turn_not_sent", "Sender permission changed.")
+                    .await;
+                self.flush_items().await;
+                self.note_held_input_end(turn, true);
+            } else {
+                self.finish_held_input(false, Some(turn)).await;
+            }
         } else if result.is_ok() || self.accepted_start == Some((turn, true)) {
             self.env.supersede_usage_resume(self.id, usage).await;
         } else {
@@ -182,7 +243,14 @@ impl Actor {
         self.flush_items().await;
     }
 
+    /// Also tells the session that sent the message, one time.
     pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
+        if let Some((from, words)) = self.held_sent.remove(&turn) {
+            let told = format!("Message to {}, turn {turn} ({words}): {message}", self.id);
+            let notice = super::super::plugins::notice(Severity::Warning, code, told);
+            let env = Arc::clone(&self.env);
+            tokio::spawn(async move { env.post_notice(from, notice).await });
+        }
         self.on_item(Item {
             id: ItemId::from_uuid(turn.as_uuid()),
             turn: Some(turn),

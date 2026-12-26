@@ -1,0 +1,827 @@
+//! Real child processes only. A signal goes only to the test's own child.
+//!
+//! Some tests use a shell script as the worker. It reads the upload, answers each
+//! frame, and then does what the test names. The other tests need the built
+//! `fleet-ext-host` in the target directory of this test binary.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::sync::atomic::AtomicUsize;
+
+use fleet_proc::{OrphanRecord, OrphanRegistry, SupervisorConfig};
+
+use super::*;
+
+const GUEST: &[u8] = include_bytes!("../../fleet-ext-host/fixtures/guest.wasm");
+const LONG: Duration = Duration::from_secs(20);
+
+fn workers(program: &Path) -> ExtWorkers {
+    ExtWorkers::new(Supervisor::new(), CancellationToken::new(), program.into()).unwrap()
+}
+
+fn built() -> ExtWorkers {
+    let deps = std::env::current_exe().unwrap();
+    let program = deps.parent().unwrap().with_file_name(WORKER);
+    assert!(
+        program.exists(),
+        "run `cargo build -p fleet-ext-host` first"
+    );
+    workers(&program)
+}
+
+static KILLS: Mutex<Vec<(u32, thread::ThreadId)>> = Mutex::new(Vec::new());
+static PANICS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Runs in the kill thread of the worker `pid` before its first attempt.
+pub(super) fn before_kill(pid: u32) {
+    KILLS.lock().push((pid, thread::current().id()));
+    while BLOCKS.lock().contains(&pid) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut panics = PANICS.lock();
+    if let Some(index) = panics.iter().position(|&one| one == pid) {
+        panics.remove(index);
+        drop(panics);
+        panic!("the kill panics once");
+    }
+}
+
+/// A shell command that writes `body` as one frame, and `extra` in the same write.
+fn print(body: &str, extra: &str) -> String {
+    let length = body.len() + 1;
+    let (high, low) = (length / 256, length % 256);
+    format!("printf '\\000\\000\\{high:03o}\\{low:03o}\\001%s' '{body}{extra}'\n")
+}
+
+/// Waits for the first request after the upload, then writes `body` and `extra`.
+fn answer(body: &str, extra: &str) -> String {
+    format!("/usr/bin/head -c 1 >/dev/null\n{}", print(body, extra))
+}
+
+/// A worker that accepts a one-byte component and then runs `then`. It copies all
+/// input to `<program>.in`.
+struct Script {
+    dir: tempfile::TempDir,
+}
+
+impl Script {
+    fn new(then: &str) -> Self {
+        let mut codec = FrameCodec::with_max_frame_len(MAX_FRAME);
+        let digest = HEXLOWER.encode(&Sha256::digest(b"x"));
+        let mut body = String::from("#!/bin/sh\n");
+        for (id, request) in [
+            (1, json!({"op": "begin", "size": 1, "sha256": digest})),
+            (2, json!({"op": "chunk", "data": "eA=="})),
+            (3, json!({"op": "compile"})),
+        ] {
+            let request = json!({"id": id, "request": request});
+            let mut frame = BytesMut::new();
+            let payload = serde_json::to_vec(&request).unwrap().into();
+            let request = Frame::new(Codec::Json, payload);
+            codec.encode(request, &mut frame).unwrap();
+            body += "/usr/bin/head -c ";
+            body += &frame.len().to_string();
+            body += " >> \"$0.in\"\n";
+            body += &print(&format!(r#"{{"id":{id},"reply":{{"ok":true}}}}"#), "");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = Self { dir };
+        std::fs::write(script.program(), body + then + "\n").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(script.program(), mode).unwrap();
+        script
+    }
+
+    fn program(&self) -> PathBuf {
+        self.dir.path().join("worker")
+    }
+
+    /// Blocks until the script has run [`READY`].
+    fn wait_until_ready(&self) {
+        let start = Instant::now();
+        while !self.program().with_extension("ready").exists() {
+            assert!(start.elapsed() < LONG, "the script is not ready");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn input(&self) -> usize {
+        std::fs::read(self.program().with_extension("in")).map_or(0, |bytes| bytes.len())
+    }
+}
+
+const SILENT: &str = "exec /bin/sleep 60";
+const READY: &str = ": > \"$0.ready\"\n";
+
+fn invoke() -> Value {
+    json!({"op": "invoke", "scope": {"session": 1, "activation": 1},
+        "operation": {"op": "call-tool", "name": "read", "arguments_json": "{}"}})
+}
+
+fn open(session: u64) -> Value {
+    json!({"op": "open", "scope": {"session": session, "activation": 1}})
+}
+
+fn ended(cause: End, may_have_run: bool) -> WorkerError {
+    WorkerError::Ended {
+        cause,
+        may_have_run,
+    }
+}
+
+fn free(workers: &ExtWorkers) -> (usize, usize) {
+    let slots = &workers.slots;
+    (
+        slots.workers.available_permits(),
+        slots.compiles.available_permits(),
+    )
+}
+
+/// The slots come back only after the confirmed exit.
+async fn all_slots_return(workers: &ExtWorkers) {
+    let start = Instant::now();
+    while free(workers) != (MAX_WORKERS, MAX_COMPILES) {
+        assert!(start.elapsed() < LONG, "slots: {:?}", free(workers));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(workers.supervisor.live_count(), 0);
+}
+
+#[tokio::test]
+async fn runs_calls_and_returns_each_slot_once() {
+    let workers = built();
+    let mut first = workers.start(GUEST).await.unwrap();
+    assert_eq!(free(&workers), (1, 1), "the compile slot is back");
+    assert_eq!(first.exchange(&open(1)).await.unwrap(), json!({"ok": true}));
+    let reply = json!({"output": {"tool": {"Ok": "0"}}, "invalidated": false});
+    assert_eq!(first.exchange(&invoke()).await.unwrap(), reply);
+    // A valid error reply is not the end of the worker.
+    let reply = json!({"error": "scope"});
+    assert_eq!(first.exchange(&open(1)).await.unwrap(), reply);
+
+    let second = workers.start(GUEST).await.unwrap();
+    assert_eq!(workers.start(GUEST).await.unwrap_err(), WorkerError::Busy);
+    first.stop().await;
+    drop(second);
+    all_slots_return(&workers).await;
+}
+
+/// Four stores with full memories fit under the limit of the process.
+#[tokio::test]
+async fn four_full_stores_fit_under_the_memory_limit() {
+    let source = include_str!("../../fleet-ext-host/fixtures/guest.wat");
+    let memory = "(memory (export \"memory\") 1)";
+    let full = "(memory (export \"memory\") 1024)";
+    assert!(source.contains(memory));
+    let guest = wat::parse_str(source.replace(memory, full)).unwrap();
+    let workers = built();
+    let mut worker = workers.start(&guest).await.unwrap();
+    for session in 1..=4 {
+        let reply = worker.exchange(&open(session)).await.unwrap();
+        assert_eq!(reply, json!({"ok": true}), "store {session}");
+    }
+    assert!(worker.exchange(&invoke()).await.unwrap()["output"].is_object());
+    worker.stop().await;
+    all_slots_return(&workers).await;
+}
+
+#[tokio::test]
+async fn a_refused_component_ends_the_worker() {
+    let workers = built();
+    let refused = workers.start(b"not a component").await.unwrap_err();
+    assert_eq!(refused, WorkerError::Refused(json!({"error": "compile"})));
+    all_slots_return(&workers).await;
+}
+
+/// Compiles for several seconds and needs more than the memory limit.
+fn heavy() -> Vec<u8> {
+    fn leb(mut value: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = u8::try_from(value & 0x7f).unwrap();
+            value >>= 7;
+            out.push(byte | if value > 0 { 0x80 } else { 0 });
+            if value == 0 {
+                return out;
+            }
+        }
+    }
+    let section = |id: u8, body: &[u8]| [&[id][..], &leb(body.len()), body].concat();
+    // (func (param i32) (result i32) local.get 0 (local.get 0 i32.add)* end)
+    let code = [
+        &[0, 0x20, 0][..],
+        &[0x20, 0, 0x6a].repeat(2_500_000),
+        &[0x0b],
+    ]
+    .concat();
+    let module = [
+        &b"\0asm\x01\0\0\0"[..],
+        &section(1, &[1, 0x60, 1, 0x7f, 1, 0x7f]),
+        &section(3, &[1, 0]),
+        &section(10, &[&[1][..], &leb(code.len()), &code].concat()),
+    ]
+    .concat();
+    let modules = section(1, &module).repeat(2);
+    [&b"\0asm\x0d\0\x01\0"[..], &modules].concat()
+}
+
+#[tokio::test]
+async fn a_long_compile_ends_at_the_time_limit() {
+    let mut workers = built();
+    workers.start_limit = Duration::from_millis(1500);
+    let begin = Instant::now();
+    let error = workers.start(&heavy()).await.unwrap_err();
+    assert_eq!(error, ended(End::TimeLimit, false));
+    assert!(begin.elapsed() < Duration::from_secs(4));
+    all_slots_return(&workers).await;
+}
+
+#[tokio::test]
+async fn a_large_compile_ends_at_the_memory_limit() {
+    let mut workers = built();
+    workers.start_limit = Duration::from_secs(60);
+    let error = workers.start(&heavy()).await.unwrap_err();
+    // Linux can refuse the memory first. The worker then ends by itself.
+    let causes = [
+        ended(End::MemoryLimit, false),
+        ended(End::WorkerEnded, false),
+        // On Linux both are right: the memory cannot be read while the worker ends.
+        ended(End::Unsupervised, false),
+    ];
+    let last = if cfg!(target_os = "macos") { 1 } else { 3 };
+    assert!(causes[..last].contains(&error), "{error:?}");
+    all_slots_return(&workers).await;
+}
+
+/// No worker gets input unless its watchdog runs and made a good check.
+#[tokio::test]
+async fn nothing_starts_without_a_running_watchdog() {
+    let samples: [Sample; 4] = [
+        |_| panic!("the watchdog dies"),
+        |_| Some(Err(io::ErrorKind::Other.into())),
+        |_| Some(Ok(MAX_PROCESS_MEMORY)),
+        |child| {
+            thread::sleep(Duration::from_secs(1));
+            child.peak_memory()
+        },
+    ];
+    for (index, sample) in samples.into_iter().enumerate() {
+        let script = Script::new(SILENT);
+        let mut workers = workers(&script.program());
+        workers.start_limit = Duration::from_millis(500);
+        workers.sample = sample;
+        workers.start(b"x").await.unwrap_err();
+        all_slots_return(&workers).await;
+        assert_eq!(script.input(), 0, "sample {index}");
+    }
+}
+
+#[tokio::test]
+async fn a_launch_that_ends_too_late_is_stopped_without_input() {
+    let script = Script::new(SILENT);
+    let mut workers = workers(&script.program());
+    workers.start_limit = Duration::ZERO;
+    let error = workers.start(b"x").await.unwrap_err();
+    assert_eq!(error, ended(End::TimeLimit, false));
+    all_slots_return(&workers).await;
+    assert_eq!(script.input(), 0);
+}
+
+#[tokio::test]
+async fn an_exchange_without_a_reply_ends_at_its_limit() {
+    for (request, may_have_run) in [(open(1), false), (invoke(), true)] {
+        let script = Script::new(SILENT);
+        let workers = workers(&script.program());
+        let mut worker = workers.start(b"x").await.unwrap();
+        let begin = Instant::now();
+        let error = worker.exchange(&request).await.unwrap_err();
+        assert_eq!(error, ended(End::TimeLimit, may_have_run));
+        assert!((3..5).contains(&begin.elapsed().as_secs()));
+        // The first cause stays, and nothing is sent any more.
+        let error = worker.exchange(&invoke()).await.unwrap_err();
+        assert_eq!(error, ended(End::TimeLimit, false));
+        all_slots_return(&workers).await;
+    }
+}
+
+#[test]
+fn a_long_gap_is_judged_before_the_new_check_is_stored() {
+    let start = Instant::now();
+    let mut state = State {
+        ended: None,
+        deadline: Some(start + LONG),
+        checked: start,
+        stop: CancellationToken::new(),
+    };
+    let almost = start + CHECK_LIMIT / 2;
+    assert_eq!(state.check(almost), None);
+    let late = almost + CHECK_LIMIT;
+    assert_eq!(state.check(late), Some(End::Unsupervised));
+    // A later good check does not clear the failure.
+    assert_eq!(state.check(late), Some(End::Unsupervised));
+}
+
+static STALL: AtomicBool = AtomicBool::new(false);
+
+/// The answer does not wait for the signal gate, and a later good check does not
+/// clear the failure. The kill follows when the gate is free.
+#[tokio::test]
+async fn a_watchdog_that_holds_the_gate_does_not_hold_the_answer() {
+    let script = Script::new(SILENT);
+    let mut workers = workers(&script.program());
+    workers.sample = |child| {
+        if STALL.swap(false, Ordering::Relaxed) {
+            child.hold_gate(|| thread::sleep(Duration::from_secs(5)));
+        }
+        child.peak_memory()
+    };
+    let mut worker = workers.start(b"x").await.unwrap();
+    STALL.store(true, Ordering::Relaxed);
+    while STALL.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let begin = Instant::now();
+    let error = worker.exchange(&invoke()).await.unwrap_err();
+    assert_eq!(error, ended(End::Unsupervised, true));
+    assert!(begin.elapsed() < Duration::from_secs(3));
+    assert_eq!(free(&workers).0, MAX_WORKERS - 1, "the worker still lives");
+    all_slots_return(&workers).await;
+    let error = worker.exchange(&invoke()).await.unwrap_err();
+    assert_eq!(error, ended(End::Unsupervised, false));
+}
+
+static ENDING_CHECKS: AtomicUsize = AtomicUsize::new(0);
+
+/// The read fails while the child ends, and the exit is confirmed after that.
+#[tokio::test]
+async fn a_failed_check_of_an_ending_worker_is_not_the_cause() {
+    let wait = "while [ ! -e \"$0.go\" ]; do /bin/sleep 0.01; done; exit 0";
+    let script = Script::new(wait);
+    let mut workers = workers(&script.program());
+    workers.sample = |child| {
+        if ENDING_CHECKS.fetch_add(1, Ordering::Relaxed) != 1 {
+            return child.peak_memory();
+        }
+        while child.peak_memory().is_some() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Some(Err(io::ErrorKind::Other.into()))
+    };
+    let mut worker = workers.start(b"x").await.unwrap();
+    std::fs::write(script.program().with_extension("go"), "").unwrap();
+    all_slots_return(&workers).await;
+    // Give the watchdog time to record its cause first.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let error = worker.exchange(&invoke()).await.unwrap_err();
+    assert_eq!(error, ended(End::WorkerEnded, false));
+}
+
+#[tokio::test]
+async fn a_dropped_exchange_ends_the_worker() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let mut worker = workers.start(b"x").await.unwrap();
+    let wait = Duration::from_millis(100);
+    let request = invoke();
+    let exchange = tokio::time::timeout(wait, worker.exchange(&request)).await;
+    assert!(exchange.is_err());
+    all_slots_return(&workers).await;
+    let error = worker.exchange(&invoke()).await.unwrap_err();
+    assert_eq!(error, ended(End::Stopped, false));
+}
+
+#[tokio::test]
+async fn unrequested_output_never_becomes_a_reply() {
+    let script = Script::new(&format!("/bin/sleep 0.2; printf x\n{READY}{SILENT}"));
+    let workers = workers(&script.program());
+    // The byte can also come together with the last reply of the start.
+    let error = match workers.start(b"x").await {
+        Ok(mut worker) => {
+            script.wait_until_ready();
+            worker.exchange(&invoke()).await.unwrap_err()
+        }
+        Err(error) => error,
+    };
+    assert_eq!(error, ended(End::Protocol, false));
+    all_slots_return(&workers).await;
+}
+
+#[tokio::test]
+async fn a_bad_reply_or_a_closed_pipe_ends_a_living_worker() {
+    let frame = "printf '\\000\\000\\000\\002\\001x'";
+    for (then, cause) in [
+        (
+            format!("/usr/bin/head -c 1 >/dev/null; {frame}; {SILENT}"),
+            End::Protocol,
+        ),
+        (
+            format!("/usr/bin/head -c 1 >/dev/null; {SILENT} >&-"),
+            End::WorkerEnded,
+        ),
+        (
+            "/usr/bin/head -c 1 >/dev/null; exit 0".into(),
+            End::WorkerEnded,
+        ),
+    ] {
+        let script = Script::new(&then);
+        let workers = workers(&script.program());
+        let mut worker = workers.start(b"x").await.unwrap();
+        let error = worker.exchange(&open(1)).await.unwrap_err();
+        assert_eq!(error, ended(cause, false), "{then}");
+        all_slots_return(&workers).await;
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_stop_ends_a_worker_and_refuses_the_next_start() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let mut worker = workers.start(b"x").await.unwrap();
+    workers.stop.cancel();
+    all_slots_return(&workers).await;
+    let error = worker.exchange(&invoke()).await.unwrap_err();
+    assert_eq!(error, ended(End::Stopped, false));
+    let error = workers.start(b"x").await.unwrap_err();
+    assert_eq!(error, ended(End::Stopped, false));
+}
+
+#[tokio::test]
+async fn an_earlier_worker_that_may_live_blocks_a_start() {
+    let script = Script::new(SILENT);
+    for (label, blocked) in [(WORKER, true), ("acp:other", false)] {
+        let file = script.dir.path().join("children.json");
+        let pid = std::process::id();
+        let children = json!({"version": 1, "children": [OrphanRecord::for_pid(pid, pid, label)]});
+        std::fs::write(&file, children.to_string()).unwrap();
+        let supervisor = Supervisor::with_config(SupervisorConfig {
+            orphans: Some(OrphanRegistry::open(&file).unwrap()),
+            ..SupervisorConfig::default()
+        });
+        let program = script.program();
+        let workers = ExtWorkers::new(supervisor, CancellationToken::new(), program).unwrap();
+        let error = workers.start(b"x").await.err();
+        assert_eq!(error, blocked.then_some(WorkerError::EarlierWorker));
+        all_slots_return(&workers).await;
+    }
+}
+
+#[test]
+fn a_missing_worker_has_no_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(WORKER);
+    for link in [false, true] {
+        if link {
+            std::os::unix::fs::symlink("/bin/sh", &path).unwrap();
+        }
+        let supervisor = Supervisor::new();
+        assert!(ExtWorkers::new(supervisor, CancellationToken::new(), path.clone()).is_err());
+    }
+}
+
+const TAKEN: &str = r#"{"id":4,"reply":{"output":{"tool":{"Ok":"0"}},"invalidated":false}}"#;
+
+fn taken() -> Value {
+    json!({"output": {"tool": {"Ok": "0"}}, "invalidated": false})
+}
+
+/// The same ready reply is taken only if nothing is due.
+#[test]
+fn an_end_that_is_due_wins_over_a_ready_reply() {
+    let now = Instant::now();
+    let good = || State {
+        ended: None,
+        deadline: Some(now + LONG),
+        checked: now,
+        stop: CancellationToken::new(),
+    };
+    let mut state = good();
+    assert_eq!(state.take(|| Ok("reply")), Ok("reply"));
+    assert_eq!(state.ended, None, "a taken reply ends nothing");
+    state.stop.cancel();
+    let next = state.take(|| -> Result<(), End> { panic!("the reply was looked at") });
+    assert_eq!(next, Err(End::Stopped));
+    assert_eq!(
+        good().take(|| Err::<(), _>(End::Protocol)),
+        Err(End::Protocol)
+    );
+    let past = now.checked_sub(CHECK_LIMIT).unwrap();
+    let stopped = good();
+    stopped.stop.cancel();
+    for (mut state, cause) in [
+        (
+            State {
+                ended: Some(End::MemoryLimit),
+                ..good()
+            },
+            End::MemoryLimit,
+        ),
+        (
+            State {
+                deadline: Some(now),
+                ..good()
+            },
+            End::TimeLimit,
+        ),
+        (
+            State {
+                checked: past,
+                ..good()
+            },
+            End::Unsupervised,
+        ),
+        (stopped, End::Stopped),
+    ] {
+        let looked = state.take(|| -> Result<(), End> { panic!("the reply was looked at") });
+        assert_eq!(looked, Err(cause));
+        assert_eq!(state.ended, Some(cause), "the end stays");
+    }
+}
+
+/// Polls the exchange once, blocks the runtime until the script is ready and for
+/// `block`, then lets it go on. Everything that is due then waits together.
+async fn exchange_after(
+    worker: &mut Worker,
+    script: &Script,
+    block: Duration,
+) -> Result<Value, WorkerError> {
+    let request = invoke();
+    let blocked = async {
+        script.wait_until_ready();
+        thread::sleep(block);
+    };
+    tokio::join!(biased; worker.exchange(&request), blocked).0
+}
+
+#[tokio::test]
+async fn a_reply_that_waits_past_the_limit_is_not_taken() {
+    let script = Script::new(&(answer(TAKEN, "") + READY + SILENT));
+    let workers = workers(&script.program());
+    let mut worker = workers.start(b"x").await.unwrap();
+    let error = exchange_after(&mut worker, &script, EXCHANGE_LIMIT + WATCH_INTERVAL).await;
+    assert_eq!(error.unwrap_err(), ended(End::TimeLimit, true));
+    all_slots_return(&workers).await;
+}
+
+#[tokio::test]
+async fn a_reply_taken_before_the_end_stays_valid() {
+    let script = Script::new(&(answer(TAKEN, "") + READY + SILENT));
+    let workers = workers(&script.program());
+    let mut worker = workers.start(b"x").await.unwrap();
+    let reply = exchange_after(&mut worker, &script, Duration::ZERO).await;
+    workers.stop.cancel();
+    assert_eq!(reply.unwrap(), taken());
+    let error = worker.exchange(&invoke()).await.unwrap_err();
+    assert_eq!(error, ended(End::Stopped, false));
+    all_slots_return(&workers).await;
+}
+
+#[tokio::test]
+async fn output_after_a_reply_is_a_failure() {
+    for (then, cause) in [
+        (answer(TAKEN, "x") + READY + SILENT, End::Protocol),
+        (
+            answer(TAKEN, "") + "exec >&-\n" + READY + SILENT,
+            End::WorkerEnded,
+        ),
+    ] {
+        let script = Script::new(&then);
+        let workers = workers(&script.program());
+        let mut worker = workers.start(b"x").await.unwrap();
+        let error = exchange_after(&mut worker, &script, Duration::ZERO).await;
+        assert_eq!(error.unwrap_err(), ended(cause, true), "{then}");
+        all_slots_return(&workers).await;
+    }
+}
+
+#[test]
+fn only_the_expected_shapes_count() {
+    let large = json!({"error": "trap", "message": "m", "invalidated": true});
+    let ok = json!({"ok": true});
+    let scope = json!({"error": "scope"});
+    for (op, good) in [
+        ("invoke", [&taken(), &large, &scope]),
+        ("open", [&ok, &ok, &scope]),
+    ] {
+        for reply in good {
+            assert!(expected(&json!(op), reply), "{op} {reply}");
+        }
+    }
+    for (op, bad) in [
+        ("invoke", ok.clone()),
+        ("invoke", json!({"output": 1})),
+        ("invoke", json!({"output": 1, "invalidated": "no"})),
+        ("invoke", json!({"output": 1, "invalidated": true, "x": 1})),
+        ("invoke", json!({"error": "trap", "output": 1})),
+        (
+            "invoke",
+            json!({"error": "scope", "message": "m", "invalidated": true}),
+        ),
+        ("open", taken()),
+        ("open", large),
+        ("open", json!({"ok": false})),
+        ("open", json!({"ok": true, "error": "scope"})),
+        ("open", json!({"error": "other"})),
+        ("open", json!({"error": ""})),
+        ("open", json!({"error": 1})),
+        ("open", json!({})),
+        ("open", json!([true])),
+        ("open", json!("ok")),
+    ] {
+        assert!(!expected(&json!(op), &bad), "{op} {bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_needs_the_id_of_its_request() {
+    let id = |id: u32| answer(&TAKEN.replacen('4', &id.to_string(), 1), "");
+    let array = r#"[4,{"output":{"tool":{"Ok":"0"}},"invalidated":false}]"#;
+    let other_codec = id(4).replacen("\\001%s", "\\002%s", 1);
+    for (then, good) in [
+        (id(4), true),
+        (id(3), false),
+        (id(5), false),
+        (answer(array, ""), false),
+        (other_codec, false),
+    ] {
+        let script = Script::new(&(then.clone() + SILENT));
+        let workers = workers(&script.program());
+        let mut worker = workers.start(b"x").await.unwrap();
+        let result = worker.exchange(&invoke()).await;
+        let expected = if good {
+            Ok(taken())
+        } else {
+            Err(ended(End::Protocol, true))
+        };
+        assert_eq!(result, expected, "{then}");
+        drop(worker);
+        all_slots_return(&workers).await;
+    }
+}
+
+/// The caller sees the reply. The worker ends after it.
+#[tokio::test]
+async fn a_protocol_error_is_taken_and_then_ends_the_worker() {
+    let body = r#"{"id":4,"reply":{"error":"protocol"}}"#;
+    let script = Script::new(&(answer(body, "") + SILENT));
+    let workers = workers(&script.program());
+    let mut worker = workers.start(b"x").await.unwrap();
+    let reply = worker.exchange(&invoke()).await;
+    assert_eq!(reply, Ok(json!({"error": "protocol"})));
+    all_slots_return(&workers).await;
+    let error = worker.exchange(&invoke()).await.unwrap_err();
+    assert_eq!(error, ended(End::Protocol, false));
+}
+
+#[tokio::test]
+async fn a_cancelled_launch_is_killed_at_once() {
+    let script = Script::new(SILENT);
+    let mut workers = workers(&script.program());
+    workers.sample = |child| {
+        thread::sleep(Duration::from_secs(4));
+        child.peak_memory()
+    };
+    let started = async {
+        while workers.supervisor.spawned_total() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        _ = workers.start(b"x") => panic!("the start ended before the cancel"),
+        () = started => {}
+    }
+    // Without the cancel, only the rule for a missing check ends it, after 2 seconds.
+    let begin = Instant::now();
+    all_slots_return(&workers).await;
+    assert!(
+        begin.elapsed() < CHECK_LIMIT * 3 / 4,
+        "{:?}",
+        begin.elapsed()
+    );
+    assert_eq!(
+        workers.supervisor.spawned_total(),
+        1,
+        "the process had started"
+    );
+    assert_eq!(script.input(), 0);
+}
+
+/// Row 2 in the state before the process: nothing is spawned, the slots come back.
+#[tokio::test]
+async fn a_launch_that_is_cancelled_or_late_spawns_nothing() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    for late in [false, true] {
+        let (spec, stop) = (SpawnSpec::new(&workers.program), CancellationToken::new());
+        let deadline = Instant::now() + if late { Duration::ZERO } else { LONG };
+        if !late {
+            stop.cancel();
+        }
+        let slots = workers.slots.take().unwrap();
+        assert!(launch(&workers, &spec, slots, stop, deadline).is_none());
+        assert_eq!(workers.supervisor.spawned_total(), 0, "late: {late}");
+        assert_eq!(free(&workers), (MAX_WORKERS, MAX_COMPILES));
+    }
+}
+
+/// The kill thread is held, so only the direct kill of the panic path can end it.
+#[tokio::test]
+async fn an_end_in_a_panic_kills_without_the_kill_thread() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let pid = worker.shared.child.pid();
+    BLOCKS.lock().push(pid);
+    let shared = Arc::clone(&worker.shared);
+    let panicked = thread::spawn(move || {
+        let _guard = EndOnDrop(shared, Some(End::Stopped));
+        panic!("the owner panics");
+    });
+    assert!(panicked.join().is_err());
+    let exit = tokio::time::timeout(LONG, worker.shared.child.wait()).await;
+    BLOCKS.lock().retain(|one| *one != pid);
+    assert!(exit.is_ok(), "the panic path did not kill");
+    all_slots_return(&workers).await;
+}
+
+#[tokio::test]
+async fn without_a_kill_thread_no_process_starts() {
+    let script = Script::new(SILENT);
+    let mut workers = workers(&script.program());
+    workers.start_kill_thread = |_| Err(io::ErrorKind::WouldBlock.into());
+    assert_eq!(workers.start(b"x").await.unwrap_err(), WorkerError::Start);
+    assert_eq!(workers.supervisor.spawned_total(), 0);
+    all_slots_return(&workers).await;
+}
+
+#[tokio::test]
+async fn all_ends_share_one_kill_thread_also_after_a_panic() {
+    for panics in [false, true] {
+        let script = Script::new(SILENT);
+        let workers = workers(&script.program());
+        let worker = workers.start(b"x").await.unwrap();
+        let pid = worker.shared.child.pid();
+        if panics {
+            PANICS.lock().push(pid);
+        }
+        for _ in 0..20 {
+            assert_eq!(worker.shared.end(End::Stopped), End::Stopped);
+        }
+        workers.stop.cancel();
+        drop(worker);
+        all_slots_return(&workers).await;
+        let kills = KILLS.lock();
+        let threads: Vec<_> = kills.iter().filter(|(one, _)| *one == pid).collect();
+        assert_eq!(threads.len(), if panics { 2 } else { 1 });
+        assert!(
+            threads.iter().all(|kill| kill.1 == threads[0].1),
+            "one thread"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_end_in_a_panic_does_not_wait_for_the_gate() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let (held, wait) = mpsc::channel();
+    let holder = Arc::clone(&worker.shared);
+    let holder = thread::spawn(move || {
+        holder.child.hold_gate(|| {
+            held.send(()).unwrap();
+            thread::sleep(Duration::from_secs(3));
+        });
+    });
+    wait.recv().unwrap();
+    let begin = Instant::now();
+    let shared = Arc::clone(&worker.shared);
+    let panicked = thread::spawn(move || {
+        let _guard = EndOnDrop(shared, Some(End::Stopped));
+        panic!("the owner panics");
+    });
+    assert!(panicked.join().is_err());
+    assert!(
+        begin.elapsed() < Duration::from_secs(2),
+        "it waited for the gate"
+    );
+    holder.join().unwrap();
+    all_slots_return(&workers).await;
+}
+
+#[test]
+fn the_kill_slows_down_and_logs_a_worker_once() {
+    let (mut waited, mut last, mut reports) = (Duration::ZERO, Duration::ZERO, Vec::new());
+    while waited < KILL_REPORT * 4 {
+        let (pause, report) = pace(waited);
+        assert!(pause >= last && pause >= WATCH_INTERVAL && pause <= KILL_PAUSE);
+        if report {
+            reports.push(waited);
+        }
+        waited += pause;
+        last = pause;
+    }
+    assert_eq!(last, KILL_PAUSE);
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0] < KILL_REPORT && reports[0] + KILL_PAUSE >= KILL_REPORT);
+}

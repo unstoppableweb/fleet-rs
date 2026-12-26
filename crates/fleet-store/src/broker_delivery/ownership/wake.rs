@@ -1,4 +1,4 @@
-use fleet_core::{ReservationId, SessionId};
+use fleet_core::{ReservationId, SessionId, Timestamp, TurnId};
 use rusqlite::{Connection, OptionalExtension, named_params, params};
 use uuid::Uuid;
 
@@ -11,18 +11,107 @@ use crate::slot_reservation::{ReservationAuthority, SlotReservationProof, Valida
 const CLAIM: &str = "claim_wake";
 const UNDO: &str = "undo_wake";
 
-pub(super) fn consume(conn: &Connection, receiver: SessionId, owner: InputOwner) -> Result<()> {
+#[derive(Debug, Clone, Copy)]
+pub struct PersonWake {
+    pub key: [u8; 32],
+    pub request: [u8; 32],
+    pub turn: TurnId,
+}
+
+#[derive(Debug)]
+pub enum PersonVerdict {
+    Sent(TurnId),
+    Unknown,
+    Mismatch,
+}
+
+fn cutoff(now: Timestamp) -> i64 {
+    now.0 - 7 * 24 * 60 * 60 * 1000
+}
+
+pub fn person_verdict(
+    conn: &Connection,
+    receiver: SessionId,
+    key: [u8; 32],
+    request: [u8; 32],
+) -> Result<Option<PersonVerdict>> {
+    person_verdict_at(conn, receiver, key, request, Timestamp::now())
+}
+
+pub(in crate::broker_delivery) fn person_verdict_at(
+    conn: &Connection,
+    receiver: SessionId,
+    key: [u8; 32],
+    request: [u8; 32],
+    now: Timestamp,
+) -> Result<Option<PersonVerdict>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT person_request IS ?3, person_turn, person_verdict IS 'sent' OR EXISTS (
+                 SELECT 1 FROM turns WHERE session_id = ?1 AND turn_id = person_turn
+                   AND ended_at IS NOT NULL AND json_type(native_end, '$.Native') = 'object')
+             FROM broker_delivery_owner_operations WHERE session_id = ?1 AND person_key = ?2
+               AND (person_ended_at IS NULL OR person_ended_at > ?4)",
+        )?
+        .query_row(
+            params![
+                receiver.as_uuid(),
+                key.as_slice(),
+                request.as_slice(),
+                cutoff(now)
+            ],
+            |row| {
+                Ok(if !row.get::<_, bool>(0)? {
+                    PersonVerdict::Mismatch
+                } else if row.get::<_, bool>(2)? {
+                    PersonVerdict::Sent(TurnId::from_uuid(row.get(1)?))
+                } else {
+                    PersonVerdict::Unknown
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn prune_person_wakes(
+    conn: &Connection,
+    adding: Option<(SessionId, &[u8])>,
+) -> Result<()> {
+    conn.prepare_cached(
+        "UPDATE broker_delivery_owner_operations
+         SET person_key = NULL, person_request = NULL, person_turn = NULL,
+             person_verdict = NULL, person_ended_at = NULL
+         WHERE sequence IN (SELECT sequence FROM broker_delivery_owner_operations
+                            WHERE person_ended_at <= ?1 ORDER BY person_ended_at LIMIT ?2)
+            OR (session_id = ?3 AND person_key = ?4 AND person_ended_at <= ?1)",
+    )?
+    .execute(params![
+        cutoff(Timestamp::now()),
+        if adding.is_some() { 32 } else { -1 },
+        adding.map(|(session, _)| session.as_uuid()),
+        adding.map(|(_, key)| key)
+    ])?;
+    Ok(())
+}
+
+pub(super) fn consume(
+    conn: &Connection,
+    receiver: SessionId,
+    owner: InputOwner,
+    turn: TurnId,
+) -> Result<()> {
     let changed = conn
         .prepare_cached(
             "UPDATE broker_delivery_owner_operations SET outcome = 'input_committed'
          WHERE session_id = ?1 AND session_incarnation = ?2 AND reservation_id = ?3
-           AND kind = ?4 AND json_valid(outcome)",
+           AND kind = ?4 AND json_valid(outcome) AND (person_turn IS NULL OR person_turn = ?5)",
         )?
         .execute(params![
             receiver.as_uuid(),
             owner.incarnation,
             owner.reservation.map(|reservation| reservation.as_uuid()),
-            CLAIM
+            CLAIM,
+            turn.as_uuid()
         ])?;
     if changed != 1 {
         return Err(refused("reservation_stale"));
@@ -35,10 +124,25 @@ pub(in crate::broker_delivery) fn claim(
     wake: WakeReservation,
     proof: &SlotReservationProof,
     authority: Option<&ReservationAuthority>,
+    person: Option<PersonWake>,
 ) -> Result<Option<ValidatedReservation>> {
     let fingerprint = super::fingerprint(wake)?;
     if let Some(matches) = super::operation_matches(conn, wake.operation, CLAIM, &fingerprint)? {
-        return if matches {
+        let same_person = conn
+            .prepare_cached(
+                "SELECT person_key IS ?2 AND person_request IS ?3 AND person_turn IS ?4
+             FROM broker_delivery_owner_operations WHERE operation_id = ?1",
+            )?
+            .query_row(
+                params![
+                    wake.operation,
+                    person.as_ref().map(|send| send.key.as_slice()),
+                    person.as_ref().map(|send| send.request.as_slice()),
+                    person.map(|send| send.turn.as_uuid())
+                ],
+                |row| row.get::<_, bool>(0),
+            )?;
+        return if matches && same_person {
             Ok(None)
         } else {
             Err(refused("operation_mismatch"))
@@ -71,6 +175,26 @@ pub(in crate::broker_delivery) fn claim(
         &fingerprint,
         &serde_json::to_string(&wake)?,
     )?;
+    if let Some(send) = person {
+        prune_person_wakes(conn, Some((wake.receiver, &send.key)))?;
+        let mut bound = conn.prepare_cached(
+            "SELECT 1 FROM broker_delivery_owner_operations
+             WHERE session_id = ?1 AND person_key = ?2",
+        )?;
+        if bound.exists(params![wake.receiver.as_uuid(), send.key.as_slice()])? {
+            return Err(refused("send_key_in_use"));
+        }
+        conn.prepare_cached(
+            "UPDATE broker_delivery_owner_operations
+             SET person_key = ?2, person_request = ?3, person_turn = ?4 WHERE operation_id = ?1",
+        )?
+        .execute(params![
+            wake.operation,
+            send.key.as_slice(),
+            send.request.as_slice(),
+            send.turn.as_uuid()
+        ])?;
+    }
     Ok(Some(grant))
 }
 
@@ -124,7 +248,9 @@ pub(in crate::broker_delivery) fn undo(
         };
     }
     let consumed = conn.prepare_cached(
-        "UPDATE broker_delivery_owner_operations SET outcome = 'unused'
+        "UPDATE broker_delivery_owner_operations SET outcome = 'unused',
+             person_key = NULL, person_request = NULL, person_turn = NULL,
+             person_verdict = NULL, person_ended_at = NULL
          WHERE operation_id = ?1 AND kind = ?2 AND request_fingerprint = ?3 AND json_valid(outcome)",
     )?.execute(params![wake.operation, CLAIM, super::fingerprint(wake)?.as_slice()])?;
     if consumed != 1 {

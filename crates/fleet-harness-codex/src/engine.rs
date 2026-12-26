@@ -184,7 +184,7 @@ pub(crate) struct SharedState {
     pub history_started_turn: Option<TurnId>,
     pub history_closed_turns: VecDeque<TurnId>,
     pub history_native_end: Option<(TurnId, String)>,
-    pub history_refused_turn: Option<TurnId>,
+    pub history_refused_turn: Option<(TurnId, crate::CodexError)>,
     pub unresolved_prompt_count: usize,
     pub pending_start_reply_count: usize,
     pub complete_turn_history: bool,
@@ -446,6 +446,7 @@ pub(crate) struct Engine {
     norm: Normalizer,
     ended_system: Option<(TurnId, String)>,
     ended_prompts: HashMap<TurnId, Option<String>>,
+    pub(crate) late_interrupt: Option<String>,
     ended_native: RecentTurnIds,
     compaction_items: HashMap<(String, String, String), bool>,
     unassigned: VecDeque<UnassignedTurn>,
@@ -492,6 +493,7 @@ impl Engine {
             norm: Normalizer::new(fleet_tools),
             ended_system: None,
             ended_prompts: HashMap::new(),
+            late_interrupt: None,
             ended_native: RecentTurnIds::default(),
             compaction_items: HashMap::new(),
             unassigned: VecDeque::new(),
@@ -1202,6 +1204,7 @@ impl Engine {
                 self.echo_owners.insert(fleet);
             }
             if native.is_none() {
+                let first_binding = echoed || !self.echo_owners.contains(&fleet);
                 *native = Some(codex.to_owned());
                 if echoed || self.reply_ids.contains_key(&fleet) {
                     self.replay_history_items(fleet, codex, out);
@@ -1221,6 +1224,8 @@ impl Engine {
                     } else {
                         self.remember_provisional_end(fleet, codex);
                     }
+                } else if first_binding && self.shared.lock().closed {
+                    self.late_interrupt = Some(codex.to_owned());
                 }
             }
             return None;
@@ -1452,9 +1457,10 @@ impl Engine {
         &mut self,
         fleet: TurnId,
         outcome: TurnOutcome,
-        may_have_started: bool,
+        refusal: Option<crate::CodexError>,
         out: &mut Vec<EventKind>,
     ) {
+        let may_have_started = refusal.is_none();
         let ours = {
             let mut st = self.shared.lock();
             let reserved = st
@@ -1470,9 +1476,11 @@ impl Engine {
                 st.plan_sent |= plan_sent;
                 st.proposal_outstanding |= outstanding;
             }
-            if restore.is_some() && !may_have_started {
+            if restore.is_some()
+                && let Some(error) = refusal
+            {
                 st.record_history_closure(fleet);
-                st.history_refused_turn = Some(fleet);
+                st.history_refused_turn = Some((fleet, error));
             }
             restore.is_some()
         };
