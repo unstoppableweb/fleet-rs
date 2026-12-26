@@ -403,6 +403,11 @@ mod platform {
         else {
             return Ok(None);
         };
+        // The kernel gives -1 as the group of a process that has already ended.
+        let fields = contents.rsplit(')').next().unwrap_or_default();
+        if fields.split_ascii_whitespace().nth(2) == Some("-1") {
+            return Ok(None);
+        }
         parse_stat(&contents)
             .map(Some)
             .ok_or_else(|| invalid_process_data(pid, "malformed /proc stat"))
