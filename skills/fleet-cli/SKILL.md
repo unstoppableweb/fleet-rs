@@ -1589,7 +1589,7 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   harness, model, effort, speed, mode, endpoint and plugin selection. It copies native
   history and the transcript. The fork uses the lower of the mode copied before
   admission and the source's mode after admission. If the source gets a lower mode
-  after that and before the fork is ready, Fleet refuses the fork; try again.
+  after that and before the fork is ready, Fleet lowers the fork, or refuses it: then try again.
   A higher mode that only the agent reported does not count. A refused
   `--fresh-history` fork stays in the list as a stopped session with the lower mode.
   If the error names a session that Fleet could not stop and lower, stop that session

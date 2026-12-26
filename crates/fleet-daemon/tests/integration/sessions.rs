@@ -14605,6 +14605,57 @@ async fn a_message_opens_a_refused_fork_in_the_lower_mode() {
 }
 
 #[tokio::test]
+async fn a_fork_keeps_a_lower_mode_that_is_set_during_its_last_check() {
+    use PermissionMode::{Ask, FullAccess, Plan};
+    use fleet_core::Change::Keep;
+
+    // A fork with the history passes this pause two times before its last check.
+    // It stays live. A fork without the history is stopped, so its row is stored.
+    for (fresh, passes) in [(false, 2), (true, 0)] {
+        let (rig, _, source, route) = fork_source_in_mode(Arc::default(), FullAccess).await;
+        route.release.add_permits(1);
+        let sessions = &rig.kernel.sessions;
+        let other = rig.create(None, None).await.id;
+        let request = fork_request(&rig, source, fresh);
+        let mut held = sessions.fork_held_pause().arm(source);
+        let ctx = fleet_daemon::test_support::local_repair_ctx();
+        let (result, fork) = tokio::time::timeout(WAIT, async {
+            tokio::join!(Box::pin(rig.kernel.handle(&ctx, request)), async {
+                for _ in 0..passes {
+                    held.0.await.unwrap();
+                    let next = sessions.fork_held_pause().arm(source);
+                    held.1.send(()).unwrap();
+                    held = next;
+                }
+                held.0.await.unwrap();
+                let rows = sessions
+                    .list(SessionFilter::default(), PageRequest::default())
+                    .await
+                    .unwrap()
+                    .items;
+                let known = [source, other];
+                let fork = rows.iter().find(|row| !known.contains(&row.id)).unwrap().id;
+                for (id, mode) in [(source, Ask), (fork, Plan), (other, Plan)] {
+                    sessions
+                        .update_settings(id, Keep, Keep, Some(mode), None)
+                        .await
+                        .unwrap();
+                }
+                held.1.send(()).unwrap();
+                fork
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.is_err(), fresh, "{result:?}");
+        let row = sessions.get(fork).await.unwrap();
+        assert_eq!(row.permission_mode, Plan, "fresh={fresh}");
+        assert_eq!(row.state == SessionState::Stopped, fresh);
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn a_refused_fork_that_cannot_be_stopped_is_named() {
     let probe = Arc::new(Probe {
         acp: true,

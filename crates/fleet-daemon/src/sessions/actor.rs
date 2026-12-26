@@ -3109,6 +3109,7 @@ impl Actor {
         patch: &RowPatch,
         mode_edit: Option<super::index::ModeEditPending>,
     ) -> Result<Session, CallError> {
+        let patch = &patch.clone().for_row(&self.live.row.lock());
         {
             let row = self.live.row.lock();
             patch.check_settings(&row, self.live.background_truncated.load(Ordering::Acquire))?;

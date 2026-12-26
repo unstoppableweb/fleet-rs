@@ -11,7 +11,7 @@ use fleet_core::model::{
     HarnessKind, HarnessRef, NativeRef, PermissionMode, Session, SessionState,
 };
 use fleet_core::session_credential::display_text;
-use fleet_core::{Change, OperationId, ProjectId, SessionId, Timestamp, TurnId, WorktreeId};
+use fleet_core::{OperationId, ProjectId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::{HarnessDriver, LaunchCancellation, ResumeMode};
 use fleet_protocol::ProtoError;
 use fleet_protocol::request::CreateSession;
@@ -1504,8 +1504,12 @@ impl Env {
                 let lower = async || {
                     let mode = self.source_mode(source).await?;
                     let mode = std::cmp::min_by_key(mode, permission_mode, |mode| mode.rank());
-                    let keep = Change::Keep;
-                    Box::pin(self.update_settings(id, keep, Change::Keep, Some(mode), None)).await
+                    let patch = super::tabs::RowPatch {
+                        permission_mode: Some(mode),
+                        lower_only: true,
+                        ..super::tabs::RowPatch::default()
+                    };
+                    Box::pin(self.edit_row(id, &patch)).await
                 };
                 if lower().await.is_err() || attempt.is_none() {
                     // An agent can refuse a mode. After the stop, only the row is written.

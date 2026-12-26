@@ -79,6 +79,8 @@ pub(super) struct RowPatch {
     /// Checked by `settings::update_settings`; a live actor also tells its
     /// harness.
     pub(super) permission_mode: Option<PermissionMode>,
+    /// `permission_mode` never raises the row (`RowPatch::for_row`).
+    pub(super) lower_only: bool,
     pub(super) speed: Option<fleet_core::SessionSpeed>,
     pub(super) validated_settings: Option<ValidatedSettings>,
     pub(super) expected_pair: Option<super::SettingsCapture>,
@@ -143,6 +145,14 @@ impl ValidatedSettings {
 }
 
 impl RowPatch {
+    /// Taken where no other edit can change `row` before this one is applied.
+    pub(super) fn for_row(mut self, row: &Session) -> Self {
+        let raises = |mode: PermissionMode| !mode.within(row.reopen_mode());
+        self.permission_mode
+            .take_if(|mode| self.lower_only && raises(*mode));
+        self
+    }
+
     fn restore(&self) -> Option<&Restore> {
         self.validated_settings.as_ref()?.restore.as_deref()
     }
@@ -656,6 +666,7 @@ impl Env {
     ) -> ServiceResult<Session> {
         patch.refuse_at_shutdown(self.is_closing())?;
         let mut row = self.load(id).await?;
+        let patch = &patch.clone().for_row(&row);
         patch.check_settings(&row, false)?;
         // After the load's await, until no floor was lowered while the check
         // ran, and with none before the write.
@@ -787,6 +798,29 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_lower_only_mode_never_raises_the_row() {
+        use PermissionMode::{Ask, FullAccess, Plan};
+
+        for (lower_only, mode, expected) in [
+            (true, FullAccess, Ask),
+            (true, Ask, Ask),
+            (true, Plan, Plan),
+            (false, FullAccess, FullAccess),
+        ] {
+            let mut row = row();
+            row.set_permission_mode(Ask);
+            let patch = RowPatch {
+                permission_mode: Some(mode),
+                lower_only,
+                ..RowPatch::default()
+            };
+            let changed = patch.for_row(&row).apply(&mut row);
+            assert_eq!(row.permission_mode, expected, "{lower_only} {mode:?}");
+            assert_eq!(changed, expected != Ask, "{lower_only} {mode:?}");
+        }
+    }
+
+    #[test]
     fn patch_reports_whether_it_changed_anything() {
         let mut row = row();
         let before = row.clone();
@@ -805,6 +839,7 @@ pub(super) mod tests {
                 model: Change::of(row.model.clone()),
                 reasoning_effort: Change::of(row.reasoning_effort.clone()),
                 permission_mode: Some(row.permission_mode),
+                lower_only: false,
                 by_person: true,
                 handoff: None,
             }
