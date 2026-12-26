@@ -110,7 +110,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Keep the returned ID. If Fleet says the job may have started, do not retry.
   Inspect the worktree. A missing result does not mean the command did not run.
   Fleet holds the checkout until it confirms exit. Idle parking does not stop the job. `fleet watch`
-  reports completion and Fleet tries to wake the session with a system turn.
+  reports confirmed completion and Fleet tries to wake the session with a system turn.
+  If Fleet cannot confirm exit, it sends neither the event nor the turn.
   If busy, check `fleet bg <ses> --get <id>` (`--json` for status). Only a
   finished job returns output. If Fleet cannot confirm exit, it reports
   `end not known` (`reap_unconfirmed` in JSON) without output. Exit 0 means
@@ -293,8 +294,9 @@ For session callers: This works only in Claude sessions now. Support for Codex a
 The session needs a matching credential and process tree. It still needs full access when the answer starts.
 Each delegate uses its own mode. Lowering the parent mode does not lower the mode of a running delegate.
 Windows sessions are refused. A local person can still read on Windows.
-Fleet refuses reads from session trees with an external root mark, including Slack sessions and their forks.
+Fleet refuses reads from session trees with an external root mark, including Slack sessions, chats with web input, and their forks.
 If Fleet cannot read a stored origin map, forks keep an external mark even after repair. Start a new local session to avoid the mark.
+Fleet checks the mark again before the first reply byte, even if the read started before the chat received a web message.
 Do not supply GitHub credentials.
 
 One read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.
@@ -672,14 +674,14 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Steer a running turn | `fleet session steer <ses> "text"` (`-` reads stdin; `--attach PATH`, `--json`) |
 | Conditional delivery | `fleet session send <ses> - --if-state idle,parked` |
 | Start or steer atomically | `fleet session send <ses> - --steer --if-state idle,parked,running` |
-| Start now or hold behind a busy turn | `fleet session send <ses> - --next-turn` |
+| Start now or hold behind a busy turn (not for Claude) | `fleet session send <ses> - --next-turn` |
 | Follow-up message | `fleet session send <ses> "text" --wait` (`-` reads stdin) |
 | Attach files to it | `fleet session send <ses> "text" --attach shot.png --attach log.txt` |
 | Name the sending program | `fleet session send <ses> - --source "fleet board"` (or `FLEET_SEND_SOURCE`): fleet records the name as the message's source label, and a desktop app that shows sources shows "Sent from fleet board" above it. Display text only, at most 40 characters. Fleet keeps the label only for a person's send: an agent's label is dropped, and its source names the agent's session. |
 | Send it later | `fleet session schedule <ses> --in 2h "text"` or `--at 09:00` (local) / `--at 2026-11-10T09:00:00-05:00` |
 | Pending scheduled sends | `fleet scheduled list [--session S] [--all]`, `fleet scheduled show <sch>` |
 | Move, edit or cancel one | `fleet scheduled update <sch> --in 30m --text -`, `fleet scheduled cancel <sch>` |
-| Who is doing what | `fleet session list [--state running] [--worktree W]` |
+| Who is doing what | `fleet session list [--state running] [--worktree W] [--limit N [--cursor C]]` |
 | Sessions interrupted by a shutdown, a crash or a usage limit | `fleet session interrupted [list] [--cause CAUSE]`, then `resume (<ses>... | --all)` or `dismiss (<ses>... | --all)` |
 | Read what happened | `fleet session transcript <ses> [--all]`, `fleet session attach <ses>` (a live viewer that does not end by itself; add `--until-settled` to exit when the session parks, stops or fails; a focused response, the agent's reply for Focus Mode, shows as an assistant line that starts with `**Focused Response**`) |
 | Answer a permission prompt | `fleet session approve <ses> <req>`, `fleet session deny <ses> <req>` |
@@ -839,6 +841,8 @@ Fleet waits until the running turn ends, with no limit. Fleet retries a send wit
 `--steer` if the harness refuses it as busy. With `--steer`, the send joins the running
 turn if the harness supports it, or waits to start a new turn. Fleet checks `--if-state`
 at delivery. The send fails `conflict` if the session is still starting.
+A stop of the session ends a due send that waits for it as `failed`; a repeating send keeps
+its next date.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
 When a send that an agent made ends `failed`, Fleet posts one `scheduled_send_failed` notice with the send ID and
@@ -1032,14 +1036,23 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   clear the mark with `git update-index` and commit it. Then try again.
   An open merge, rebase, `am`, cherry-pick, revert or bisect also refuses removal, recycling and reuse.
   The message names the command that ends it. End only your own operation, never one of somebody else.
-  `--force` can discard uncommitted work. Confirm with the user first.
-  After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
-  is missing. Every other case is `failed` with the path in its reason. Move files that you want to
+  A file that Git ignores directly in the main folder (a note, a state file, `.env`) refuses all three,
+  too. The message names up to five. Move them out. A path in `fleet project set <p> --reuse-keep` does
+  not refuse: a reuse keeps it, a removal deletes it. The flag replaces the list, so repeat the old paths.
+  **Ignored files in folders are deleted without a question, also without `--force`:** build output,
+  logs, notes. Before you remove a worktree that you did not make, look with
+  `git status --porcelain --ignored` in it, and save what somebody needs.
+  If a session has a peer message waiting, open it and start a turn to receive the message.
+  `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
+  After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
+  is missing. Every other case is `failed` with the path in its reason. After a crash, first make
+  sure that no Git still works in that folder, and look into it. Move files that you want to
   keep out of the path first; `--force` deletes them. Then run `fleet wt rm <wt>` again.
   A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
-  `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh;
+  `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh.
+  Name only the worktrees that you need: Fleet scans all of them at once;
   concurrent refresh requests are coalesced, and a branch looked up in the last 30 seconds
   is skipped. The PR refresh is a best-effort hint: the command does not wait for GitHub,
   and a full poller queue drops the hint. Normal polling continues.
@@ -1177,7 +1190,8 @@ fleet wt new app --reuse app/fix-y --base origin/main --branch fix-z   # exactly
 fleet wt recycle app/fix-x --undo                            # take the mark back
 ```
 
-- `recycle` without `--force` is refused while sessions are live or changes are uncommitted.
+- `recycle` without `--force` is refused while sessions are live, changes are uncommitted or a file
+  that Git ignores lies directly in the main folder. `--reuse` makes the same check.
   `recycle` and `--reuse` count commits of a detached `HEAD` that are on no branch as changes.
   `--force` stops the sessions and marks it anyway. Recycling itself discards nothing.
 - Bare `--reuse` takes the most recently recycled checkout of the project that is still clean;
@@ -1275,9 +1289,9 @@ fleet session new --harness claude --worktree app/fix-x \
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
 refused with the reason).
-Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported` (exit 5). For them, wait for the ACP turn to end or interrupt it, then send the message. A raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
+Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. An ACP agent that advertises steering support at initialization takes one steer per running turn. When too many steers wait (Claude: eight), the next one is refused as "not sent" (exit 1): send it again later. Other ACP agents, and the Antigravity preset, return `Unsupported` (exit 5). For them, wait for the ACP turn to end or interrupt it, then send the message. A raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
 
-Use `fleet session send <ses> "text" --next-turn` for Claude, Codex or ACP.
+Use `fleet session send <ses> "text" --next-turn` for Codex or ACP.
 It starts normally when idle. A busy top-level session holds the text for
 its next turn without steering. This works for agent callers too. Do not
 combine it with `--steer`, `--attach` or `--idempotency-key`. If supplied,
@@ -1289,7 +1303,9 @@ The daemon holds at most 64 messages and 1 MiB of encoded input in total.
 Within that total, non-person callers together may hold 32 messages and 512 KiB.
 An interrupted or failed predecessor, stop or shutdown cancels the hold.
 Fleet sends a held message when its turn can start. If the turn cannot start,
-Fleet posts a notice.
+Fleet posts a notice in this session and in the session that sent the message.
+Do not use `--next-turn` with a Claude session: if it still has a late steer at the end
+of a turn, the held text can be lost or get the answer of the steer. Use the message tool.
 Empty text cannot be held. If a sender loses permission, Fleet skips only
 that message. A refused start cancels later holds with a notice for each.
 
@@ -1545,6 +1561,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
 - `stop` ends the agent (`--tree` also stops every descendant). Stopping only the
   parent ends pending retries for its delegates. Other delegate work continues.
   A stopped session is resumed by the next `send` (if it can resume).
+  `Stopping` means the command is waiting for the result. A second Stop
+  joins the active stop. Wait for the result before you resume the session.
   A Codex thread unload that is not confirmed is handled as for `park`: the
   session stops, its siblings keep running, and a resume or fork waits for the
   old process (retryable `unavailable` after 60 s). If the session's running
@@ -1925,8 +1943,12 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   still arrive as several lines. In JSON the body is
   `{"type":"catalog_changed","data":{"kind":"plugins"}}` (plus `"project"` for
   `project_plugins`); an unknown `kind` is a newer daemon's, ignore it.
-- `fleet session list --json` is the cheap way to poll state. Do not poll in a tight loop;
-  prefer `--wait` or `fleet watch`.
+- `fleet --json session list` returns the full array. Add `--limit 50` for one page in ID order (limit 1 to 500).
+  Use `items` for the rows. Pass `next` unchanged as `--cursor` with `--limit`.
+  Each page starts after the cursor ID. Repeat the filters to keep the same selection.
+  Stop when `next` is absent. A state filter can leave an empty page with a cursor.
+  Tab moves do not change ID order. Each page uses the current data, not a snapshot.
+  Text output gives the next command. Prefer `--wait` or `fleet watch` to frequent checks.
 - Session JSON includes `labels`. The map is `{}` when the session has no labels.
 
 ## Delegation (agents starting agents)

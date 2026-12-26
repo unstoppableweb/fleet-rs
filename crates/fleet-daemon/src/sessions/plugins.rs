@@ -77,6 +77,24 @@ pub(super) struct PluginState {
 }
 
 impl super::SessionManager {
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn extension_scope(
+        &self,
+        id: SessionId,
+        generation: u64,
+        approval: &fleet_core::plugins::ExtensionConsent,
+        activation: Option<u64>,
+    ) -> Option<Arc<crate::ext_scope::Scope>> {
+        let live = self.env.index.live(id)?;
+        let _claim = live.job_claim();
+        if live.credential_generation != Some(generation)
+            || live.phase() == super::index::Phase::Closing
+        {
+            return None;
+        }
+        live.scopes.bind(approval, activation)
+    }
+
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn close_started_gate(&self) -> &crate::test_gate::Gate {
         &self.env.close_started_gate
@@ -96,6 +114,16 @@ impl super::SessionManager {
         }
     }
 
+    pub(crate) fn selection_changing(&self, id: SessionId, selection: &PluginSelection) {
+        self.invalidate_mcp_list(id);
+        #[cfg(not(all(feature = "ext-host", any(target_os = "linux", target_os = "macos"))))]
+        let _ = selection;
+        #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+        if let Some(live) = self.env.index.live(id) {
+            live.scopes.retain(selection);
+        }
+    }
+
     pub(crate) fn with_mcp_caller<T>(
         &self,
         retry: &mut ToolRetry,
@@ -104,7 +132,14 @@ impl super::SessionManager {
         epoch: u64,
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
     ) -> Result<Option<T>, ToolBusy> {
-        self.with_full_access_caller(retry, caller, generation, epoch, true, use_caller)
+        self.with_full_access_caller(
+            retry,
+            caller,
+            generation,
+            epoch,
+            true,
+            |current, opened, _| use_caller(current, opened),
+        )
     }
 
     pub(crate) fn with_full_access_caller<T>(
@@ -114,7 +149,7 @@ impl super::SessionManager {
         generation: Option<u64>,
         epoch: u64,
         managed_mcp: bool,
-        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
+        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)], bool) -> T,
     ) -> Result<Option<T>, ToolBusy> {
         use crate::ctx::{Caller, Evidence, SessionCaller};
         use fleet_core::model::PermissionMode::FullAccess;
@@ -159,9 +194,10 @@ impl super::SessionManager {
                         if live.phase() == super::index::Phase::Closing {
                             return None;
                         }
+                        let opened = &live.plugins.managed_at_open;
                         Some(match selection {
-                            Some(epoch) => use_caller(*epoch, &live.plugins.managed_at_open),
-                            None => use_caller(0, &[]),
+                            Some(epoch) => use_caller(*epoch, opened, live.tool_grant),
+                            None => use_caller(0, &[], live.tool_grant),
                         })
                     })
                 })
@@ -628,15 +664,20 @@ impl Env {
 
     /// After a harness is up: a change that landed while it was opening is
     /// not lost (the opener read the selection before the actor existed).
-    pub(super) async fn sync_plugin_generation(&self, id: SessionId) {
+    pub(super) async fn sync_plugin_generation(&self, id: SessionId) -> bool {
         let Some(live) = self.index.live(id) else {
-            return;
+            return false;
         };
-        if let Ok(Some(record)) = self.deps.plugins.session_selection(id).await {
+        let Ok(selection) = self.deps.plugins.session_selection(id).await else {
+            return true;
+        };
+        selection.is_some_and(|record| {
             live.plugins
                 .desired
                 .fetch_max(record.generation, Ordering::AcqRel);
-        }
+            let copies = record.selection.extensions;
+            copies.iter().any(|copy| copy.stamp.pending_from.is_some())
+        })
     }
 }
 

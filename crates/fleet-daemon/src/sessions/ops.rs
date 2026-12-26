@@ -68,6 +68,7 @@ pub(super) struct FirstTurnSpec {
     pub(super) guard: Option<SendGuard>,
     pub(super) commit_check: Option<crate::reach::CommitCheck>,
     pub(super) dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
+    pub(super) followups: Arc<[uuid::Uuid]>,
     pub(super) launch_cancel: Option<fleet_harness::LaunchCancellation>,
     pub(super) choice_authority: Option<fleet_harness::AuthorityEpoch>,
     pub(super) usage_stop: Option<UsageStopGuard>,
@@ -103,6 +104,7 @@ impl From<FirstTurn> for FirstTurnSpec {
             guard: turn.guard,
             commit_check: turn.commit_check,
             dispatch_fence: turn.dispatch_fence,
+            followups: turn.followups,
             launch_cancel: turn.launch_cancel,
             choice_authority: turn.choice_authority,
             usage_stop: turn.usage_stop,
@@ -471,6 +473,7 @@ impl Env {
         let mut turn = plan.turn.unwrap_or_default();
         let mut attempts = 0;
         let mut restart_park = None;
+        let place = self.line_up(id, false);
         while attempts < MAX_ATTEMPTS {
             if plan.scheduled && request.caller.is_cancelled() {
                 return Err(self.send_cancelled());
@@ -642,7 +645,7 @@ impl Env {
                                         Command::HandoffPark(Box::new(HandoffParkCmd {
                                             pending,
                                             attachments: !input.attachments.is_empty(),
-                                            guard: plan.guard.clone(),
+                                            guard: plan.restart_guard(),
                                             reply,
                                         }))
                                     })
@@ -673,10 +676,7 @@ impl Env {
                             };
                             match parked {
                                 Ok(()) => {}
-                                Err(e)
-                                    if continuation
-                                        && e.unsent_cause == Some(UnsentCause::Superseded) =>
-                                {
+                                Err(e) if e.unsent_cause == Some(UnsentCause::Superseded) => {
                                     return Err(e);
                                 }
                                 Err(e) if e.code == fleet_protocol::error::ErrorCode::Conflict => {
@@ -741,7 +741,9 @@ impl Env {
                             "interrupted session closed before continuation",
                         ));
                     }
-                    if let Ok(claim) = self.claim(id) {
+                    if let Ok(claim) = self.claim(id)
+                        && place.may_open()?
+                    {
                         plan.restarted_idle = restart_park
                             .as_ref()
                             .is_some_and(|parked| self.index.was_last_live(id, parked));
@@ -1161,6 +1163,7 @@ impl Env {
             guard: plan.guard,
             commit_check: plan.commit_check,
             dispatch_fence: plan.dispatch_fence,
+            followups: Arc::default(),
             launch_cancel: None,
             choice_authority: None,
             usage_stop: plan.usage_stop,
@@ -1783,6 +1786,7 @@ impl Env {
                 guard: f.guard,
                 commit_check: f.commit_check,
                 dispatch_fence: f.dispatch_fence,
+                followups: f.followups,
                 launch_cancel: f.launch_cancel,
                 choice_authority: f.choice_authority,
                 usage_stop: f.usage_stop,
@@ -2279,6 +2283,7 @@ impl Env {
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
         if lowering.is_some() {
+            self.jobs.revoke(id);
             self.jobs.stop(id).await;
         }
         self.store()
@@ -2441,6 +2446,7 @@ impl Env {
         // In progress until the write is done, as for any cold mode change.
         let lowering = self.cold_lowering(before, row.permission_mode)?;
         if lowering.is_some() {
+            self.jobs.revoke(id);
             self.jobs.stop(id).await;
         }
         self.store()

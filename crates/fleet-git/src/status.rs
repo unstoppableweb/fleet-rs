@@ -19,9 +19,11 @@ use crate::diffstat::{
     CommittedCache, DiffBase, DiffCache, DiffInputs, UncommittedCache, parse_shortstat,
 };
 use crate::error::GitError;
-use crate::parse::{TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, status_paths};
+use crate::parse::{
+    TRACKING_FORMAT, Tracking, parse_status_v2, parse_tracking, path_from_bytes, status_paths,
+};
 use crate::reuse::{Reset, is_inside_kept_root};
-use crate::runner::{GitCall, GitRunner, Priority};
+use crate::runner::{GitCall, GitRunner, Priority, STDERR_CAP};
 use crate::untracked::{MAX_UNTRACKED_LISTING_BYTES, count_untracked, fingerprint};
 
 /// Per-key lookup used by diff-aware [`StatusScheduler`] instances.
@@ -70,6 +72,78 @@ pub async fn status_for_removal(
     Ok((status, paths))
 }
 
+/// Refuses when a file that Git ignores lies directly in the checkout: a note or
+/// a record, for example. No status before a deletion names it. Folders, links,
+/// `.DS_Store` and the `keep` paths do not count.
+pub async fn refuse_ignored_files(
+    git: &GitRunner,
+    path: &Path,
+    keep: &[CompactString],
+) -> Result<(), GitError> {
+    let failed = |why: String| {
+        GitError::RemovalRefused(format!("could not look for files that Git ignores: {why}"))
+    };
+    let root = path.to_owned();
+    let files = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_file() && name != ".git" && name != ".DS_Store" {
+                // Git reads a name that starts with `:` as a pattern.
+                files.extend_from_slice(b"./");
+                files.extend_from_slice(name.as_encoded_bytes());
+                files.push(0);
+            }
+        }
+        std::io::Result::Ok(files)
+    });
+    let files = files.await.map_err(|e| failed(e.to_string()))?;
+    let files = files.map_err(|e| failed(e.to_string()))?;
+    // The look at the index would read each name as a pattern, so a tracked
+    // `a1` would hide an ignored `a[1]`. The next call asks for the tracked ones.
+    let args = ["check-ignore", "--no-index", "-z", "--stdin"];
+    let call = worktree_call(path, Priority::Interactive, args);
+    let out = git.run(call.stdin(files).check(false)).await;
+    let out = out.map_err(|e| failed(e.to_string()))?;
+    // 0: some are ignored. 1: none is.
+    if !matches!(out.code, 0 | 1) {
+        return Err(failed(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
+    let names = out.stdout.split(|byte| *byte == 0);
+    let names = names.filter_map(|name| name.strip_prefix(b"./"));
+    let mut names: Vec<_> = names
+        .filter(|name| !is_inside_kept_root(name, keep))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let args = ["ls-files", "-z", "--"].map(std::ffi::OsString::from);
+    let paths = names
+        .iter()
+        .map(|name| path_from_bytes(name).into_os_string());
+    let call = worktree_call(path, Priority::Interactive, args.into_iter().chain(paths));
+    let tracked = git.run(call.env("GIT_LITERAL_PATHSPECS", "1")).await;
+    let tracked = tracked.map_err(|e| failed(e.to_string()))?.stdout;
+    names.retain(|name| !tracked.split(|byte| *byte == 0).any(|other| other == *name));
+    let names: Vec<_> = names
+        .into_iter()
+        .map(String::from_utf8_lossy)
+        .take(5)
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(GitError::RemovalRefused(format!(
+        "it has files that Git ignores: {names:?}. Move them out. Or list \
+         them in the paths that a reuse keeps (`fleet project set <project> --reuse-keep`), \
+         together with the paths that are in that list now: the flag replaces it. A removal \
+         deletes the listed files"
+    )))
+}
+
 /// Refuses a reset that would delete more than `reset` allows.
 pub async fn check_reset(
     git: &GitRunner,
@@ -109,6 +183,9 @@ pub async fn check_reset(
     }
     if status.branch.is_none() {
         refuse_unnamed_commits(git, path).await?;
+    }
+    if reset == Reset::Recycled {
+        refuse_ignored_files(git, path, keep).await?;
     }
     Ok(())
 }
@@ -412,8 +489,14 @@ async fn status_snapshot(
             Some(("warning", why)) => why.starts_with("could not open directory"),
             found => found.is_some_and(|(path, _)| path != "hint"),
         };
-        if let Some(line) = String::from_utf8_lossy(&out.stderr).lines().find(unread) {
-            let why = format!("Git cannot read a folder or a file in it: {line}");
+        let errors = String::from_utf8_lossy(&out.stderr);
+        let line = errors.lines().find(unread);
+        let line = line.map(|line| format!("Git cannot read a folder or a file in it: {line}"));
+        // The rest of a text that was cut can name one.
+        let cut = (out.stderr.len() >= STDERR_CAP).then(|| {
+            "Git reported more than 1 MiB of errors, too many to check each folder".into()
+        });
+        if let Some(why) = line.or(cut) {
             return Err(GitError::RemovalRefused(why));
         }
         let root = worktree.to_owned();
@@ -758,10 +841,12 @@ pub struct SchedulerStats {
     pub coalesced_total: u64,
 }
 
+const SWEEP: usize = Priority::ALL.len();
+
 #[derive(Debug)]
 struct Entry {
     path: PathBuf,
-    priority: Priority,
+    priority: usize,
     /// Ticket of this request's slot in `queues`; a queue slot with another
     /// ticket belongs to a superseded request of the same key.
     ticket: u64,
@@ -775,7 +860,8 @@ struct State<K> {
     /// that slot unmistakably stale, so it can neither run the key early nor
     /// be mistaken for a later request of the same key, and it is dropped
     /// when popped. At most one live slot per pending key.
-    queues: [VecDeque<(K, u64)>; 3],
+    queues: [VecDeque<(K, u64)>; SWEEP + 1],
+    sweeping: usize,
     /// Running keys; `Some` means marked dirty again while running.
     running: HashMap<K, Option<Entry>>,
     workers: usize,
@@ -789,9 +875,9 @@ impl<K: Eq + Hash + Clone> State<K> {
     }
 
     /// Queues a request that carries no ticket yet.
-    fn enqueue(&mut self, key: K, path: PathBuf, priority: Priority) {
+    fn enqueue(&mut self, key: K, path: PathBuf, priority: usize) {
         let ticket = self.ticket();
-        self.queues[priority.index()].push_back((key.clone(), ticket));
+        self.queues[priority].push_back((key.clone(), ticket));
         self.pending.insert(
             key,
             Entry {
@@ -804,12 +890,18 @@ impl<K: Eq + Hash + Clone> State<K> {
 
     /// Best pending job; stale queue slots (upgraded, forgotten or taken) are
     /// skipped.
-    fn pop(&mut self) -> Option<(K, Entry)> {
-        for class in 0..3 {
+    fn pop(&mut self, sweep_limit: usize) -> Option<(K, Entry)> {
+        for class in 0..=SWEEP {
+            if class == SWEEP && self.sweeping >= sweep_limit {
+                break;
+            }
             while let Some((key, ticket)) = self.queues[class].pop_front() {
                 if self.pending.get(&key).is_some_and(|e| e.ticket == ticket)
                     && let Some(entry) = self.pending.remove(&key)
                 {
+                    if class == SWEEP {
+                        self.sweeping += 1;
+                    }
                     return Some((key, entry));
                 }
             }
@@ -822,6 +914,7 @@ impl<K: Eq + Hash + Clone> State<K> {
 struct Inner<K> {
     runner: GitRunner,
     concurrency: usize,
+    sweep_limit: usize,
     results: mpsc::Sender<StatusUpdate<K>>,
     diff_inputs: Option<DiffInputsLookup<K>>,
     state: Mutex<State<K>>,
@@ -895,6 +988,10 @@ impl<K: Eq + Hash + Clone + Send + 'static> StatusScheduler<K> {
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
+                sweep_limit: concurrency
+                    .min(runner.config().max_concurrency)
+                    .saturating_sub(1)
+                    .clamp(1, 2),
                 runner,
                 concurrency: concurrency.max(1),
                 results,
@@ -902,6 +999,7 @@ impl<K: Eq + Hash + Clone + Send + 'static> StatusScheduler<K> {
                 state: Mutex::new(State {
                     pending: HashMap::new(),
                     queues: Default::default(),
+                    sweeping: 0,
                     running: HashMap::new(),
                     workers: 0,
                     next_ticket: 0,
@@ -913,8 +1011,16 @@ impl<K: Eq + Hash + Clone + Send + 'static> StatusScheduler<K> {
         }
     }
 
+    pub fn mark_sweep(&self, key: K, path: PathBuf) {
+        self.mark(key, path, SWEEP);
+    }
+
     /// Marks `key` (whose checkout is at `path`) as needing a refresh.
     pub fn mark_dirty(&self, key: K, path: PathBuf, priority: Priority) {
+        self.mark(key, path, priority.index());
+    }
+
+    fn mark(&self, key: K, path: PathBuf, priority: usize) {
         let inner = &self.inner;
         let spawn_worker = {
             let mut st = inner.state.lock();
@@ -938,15 +1044,18 @@ impl<K: Eq + Hash + Clone + Send + 'static> StatusScheduler<K> {
             if let Some(existing) = pending.get_mut(&key) {
                 existing.path = path;
                 inner.coalesced.fetch_add(1, Ordering::Relaxed);
-                if priority < existing.priority {
-                    existing.priority = priority;
-                    existing.ticket = ticket;
-                    queues[priority.index()].push_back((key, ticket));
+                if priority >= existing.priority {
+                    return;
                 }
-                return;
+                existing.priority = priority;
+                existing.ticket = ticket;
+                queues[priority].push_back((key, ticket));
+            } else {
+                st.enqueue(key, path, priority);
             }
-            st.enqueue(key, path, priority);
-            if st.workers < inner.concurrency {
+            if st.workers < inner.concurrency
+                && (priority != SWEEP || st.sweeping < inner.sweep_limit)
+            {
                 st.workers += 1;
                 true
             } else {
@@ -1001,7 +1110,7 @@ async fn worker<K: Eq + Hash + Clone + Send + 'static>(inner: Arc<Inner<K>>) {
     loop {
         let job = {
             let mut st = inner.state.lock();
-            if let Some((key, entry)) = st.pop() {
+            if let Some((key, entry)) = st.pop(inner.sweep_limit) {
                 st.running.insert(key.clone(), None);
                 Some((key, entry))
             } else {
@@ -1010,11 +1119,15 @@ async fn worker<K: Eq + Hash + Clone + Send + 'static>(inner: Arc<Inner<K>>) {
             }
         };
         let Some((key, entry)) = job else { return };
+        let priority = Priority::ALL
+            .get(entry.priority)
+            .copied()
+            .unwrap_or(Priority::Background);
 
         let (result, diff_cache, diff_failed) = match &inner.diff_inputs {
             Some(lookup) => match (lookup.0)(&key) {
                 Some(inputs) => {
-                    match scan_with_diff(&inner.runner, &entry.path, entry.priority, inputs).await {
+                    match scan_with_diff(&inner.runner, &entry.path, priority, inputs).await {
                         Ok((status, cache, outcome)) => (
                             Ok(status),
                             (!matches!(outcome, DiffScan::CommittedFailed)).then_some(cache),
@@ -1024,13 +1137,13 @@ async fn worker<K: Eq + Hash + Clone + Send + 'static>(inner: Arc<Inner<K>>) {
                     }
                 }
                 None => (
-                    status(&inner.runner, &entry.path, entry.priority).await,
+                    status(&inner.runner, &entry.path, priority).await,
                     None,
                     false,
                 ),
             },
             None => (
-                status(&inner.runner, &entry.path, entry.priority).await,
+                status(&inner.runner, &entry.path, priority).await,
                 None,
                 false,
             ),
@@ -1050,6 +1163,9 @@ async fn worker<K: Eq + Hash + Clone + Send + 'static>(inner: Arc<Inner<K>>) {
 
         let idle = {
             let mut st = inner.state.lock();
+            if entry.priority == SWEEP {
+                st.sweeping -= 1;
+            }
             if let Some(Some(again)) = st.running.remove(&key)
                 && delivered
             {

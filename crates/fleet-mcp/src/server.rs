@@ -128,6 +128,13 @@ fn reply(result: Result<String, ToolError>) -> CallToolResult {
     match result {
         Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
         Err(ToolError::Client(fleet_client::ClientError::Daemon(error)))
+            if error.code == fleet_protocol::ErrorCode::Timeout && error.stop_accepted =>
+        {
+            CallToolResult::success(vec![ContentBlock::text(
+                r#"{"state":"Stopping","status":"in_progress"}"#,
+            )])
+        }
+        Err(ToolError::Client(fleet_client::ClientError::Daemon(error)))
             if error.code == fleet_protocol::ErrorCode::StateMismatch
                 || error.code == fleet_protocol::ErrorCode::Conflict && error.holder.is_some() =>
         {
@@ -632,7 +639,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_recycle",
-        description = "Mark a fleet-owned worktree as recyclable, or clear the mark with undo=true. This keeps the checkout in place for later reuse. Without force, it is refused while sessions are live or uncommitted changes exist. DESTRUCTIVE with force=true: it stops live sessions and permits uncommitted work to be discarded as part of recycling/reuse. Requires the daemon's worktree.reuse feature.",
+        description = "Mark a fleet-owned worktree as recyclable, or clear the mark with undo=true. This keeps the checkout in place for later reuse. Without force, it is refused while sessions are live, or while uncommitted changes or a file that Git ignores directly in the main folder (not a path in Project.reuse.keep) exist. DESTRUCTIVE with force=true: it stops live sessions and permits uncommitted work to be discarded as part of recycling/reuse. Requires the daemon's worktree.reuse feature.",
         annotations(
             title = "Recycle worktree",
             read_only_hint = false,
@@ -650,7 +657,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_reuse",
-        description = "DESTRUCTIVE: take a fleet-owned checkout for a new task, keeping its path and slug. A named checkout that was not recycled must be clean and idle unless force=true stops its sessions and permits discarding uncommitted changes. Recycled checkouts are reset as finished tasks. Every reuse discards tracked changes and deletes untracked and ignored files, preserving target/ and paths in Project.reuse.keep. If worktree is absent, the most recently recycled checkout is selected; create_if_none defaults true only in that case and creates a fresh worktree when none is recyclable. Returns the worktree Ready directly, with a note identifying the retired worktree id or fresh-worktree fallback. Requires the daemon's worktree.reuse feature.",
+        description = "DESTRUCTIVE: take a fleet-owned checkout for a new task, keeping its path and slug. Without force=true a named checkout must be recycled, idle and unchanged since, with no file that Git ignores directly in the main folder; force=true stops its sessions and permits discarding uncommitted changes. Recycled checkouts are reset as finished tasks. Every reuse discards tracked changes and deletes untracked and ignored files, preserving target/ and paths in Project.reuse.keep. If worktree is absent, the most recently recycled checkout is selected; create_if_none defaults true only in that case and creates a fresh worktree when none is recyclable. Returns the worktree Ready directly, with a note identifying the retired worktree id or fresh-worktree fallback. Requires the daemon's worktree.reuse feature.",
         annotations(
             title = "Reuse worktree",
             read_only_hint = false,
@@ -806,7 +813,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_remove",
-        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes or live sessions; with force=true uncommitted work is permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
+        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes, live sessions, waiting peer messages or a file that Git ignores directly in the main folder; ignored files in folders, and paths in Project.reuse.keep, are deleted without a refusal. With force=true waiting peer messages and uncommitted work are permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
         annotations(
             title = "Remove worktree",
             read_only_hint = false,
@@ -879,7 +886,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_send",
-        description = "Send a message, starting a turn when idle; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. Running and awaiting_approval in if_state require steer=true. Use next_turn=true to hold plain text on a busy top-level Claude, Codex or ACP session instead of steering. Omit steer, attachments and idempotency_key. A held send returns status held and its turn immediately even with wait=true; do not resend. Otherwise a busy plain send returns Conflict. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. Reuse idempotency_key for the same start or queued send. A steer stores no key and can add the message again. The turn ID alone does not distinguish a start from a steer. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later. A repeated start with a known end returns its original outcome immediately; end_unknown: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.",
+        description = "Send a message, starting a turn when idle; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. Running and awaiting_approval in if_state require steer=true. Use next_turn=true to hold plain text on a busy top-level Codex or ACP session instead of steering; for a Claude session use fleet_send_message. Omit steer, attachments and idempotency_key. A held send returns status held and its turn immediately even with wait=true; do not resend. Otherwise a busy plain send returns Conflict. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. Reuse idempotency_key for the same start or queued send. A steer stores no key and can add the message again. The turn ID alone does not distinguish a start from a steer. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later. A repeated start with a known end returns its original outcome immediately; end_unknown: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.",
         annotations(
             title = "Send message to session",
             read_only_hint = false,
@@ -963,7 +970,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_stop",
-        description = "DESTRUCTIVE: end a session's agent for good unless someone reopens it with fleet_session_resume (use fleet_session_park to keep it resumable). Its transcript is kept. scope=tree also stops every delegated descendant.",
+        description = "DESTRUCTIVE: end a session's agent for good unless someone reopens it with fleet_session_resume (use fleet_session_park to keep it resumable). Its transcript is kept. scope=tree also stops every delegated descendant. Stopping means the daemon accepted Stop but has not returned the result. Check the session before resuming.",
         annotations(
             title = "Stop session",
             read_only_hint = false,
@@ -2181,7 +2188,8 @@ impl FleetMcp {
 
     async fn session_stop(&self, args: SessionScopedArgs) -> Result<String, ToolError> {
         let id = parse_id::<SessionId>("session", "ses", &args.session)?;
-        let meta = meta(args.idempotency_key)?;
+        let mut meta = meta(args.idempotency_key)?;
+        meta.deadline_ms = Some(25_000);
         let client = self.client().await?;
         let body = RequestBody::StopSession {
             id,

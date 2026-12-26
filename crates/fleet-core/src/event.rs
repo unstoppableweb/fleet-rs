@@ -266,6 +266,14 @@ pub struct Item {
     /// an item it already holds keeps the source it had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<crate::source::SentSource>,
+    /// Remote client message ID for the opening user item of a hosted send,
+    /// filled in by the daemon on transcript reads. Carries an opaque message
+    /// identity only: never an account, email, token, sender name, or message
+    /// text. `None` for non-hosted turns, later items of a turn, and records
+    /// from before this field. Never persisted inside the item body; internal
+    /// Fleet IDs stay in [`Self::id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_message_id: Option<String>,
 }
 
 impl Item {
@@ -282,6 +290,7 @@ impl Item {
             order: Some(1),
             created_at: None,
             source: None,
+            hosted_message_id: None,
         }
     }
 
@@ -300,6 +309,7 @@ impl Item {
             order: Some(2),
             created_at: None,
             source: None,
+            hosted_message_id: None,
         })
     }
 
@@ -1377,6 +1387,7 @@ mod tests {
             order: Some(3),
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         let older = item.downgraded().expect("a notice downgrades");
         assert_eq!(
@@ -1429,6 +1440,7 @@ mod tests {
                     order: None,
                     created_at: None,
                     source: None,
+                    hosted_message_id: None,
                 },
             },
         };

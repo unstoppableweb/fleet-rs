@@ -284,7 +284,7 @@ async fn recover(
                 let outcome = commit_broker_settlement(
                     store,
                     Uuid::now_v7(),
-                    interrupted_record(record, now, None),
+                    interrupted_record(record, now, None, false),
                     true,
                 )
                 .await;
@@ -525,7 +525,8 @@ pub fn process_recovery_write(
                 .filter(|entry| entry.state == GenerationState::Active)
                 .ok_or_else(|| refused("reservation_stale"))?;
             let unresolved = steer::unresolved_for_run(conn, id, Some(turn.turn))?;
-            let mut record = interrupted_record(entry.record, now, unresolved);
+            let again = continuation_cut(conn, session, Some(turn.turn))?;
+            let mut record = interrupted_record(entry.record, now, unresolved, again);
             if expiry {
                 record.status = DelegationStatus::Failed;
                 record.reason = Some("background_wait_timeout".into());
@@ -684,13 +685,18 @@ async fn interrupt(
     }) {
         let session = record.child;
         if reserved.turn.is_none() && reserved.wait.is_none() {
+            let Ok(again) = read(store, move |conn| continuation_cut(conn, session, None)).await
+            else {
+                return false;
+            };
             return retry(
                 store,
                 Write::SettleUnused {
                     operation: Uuid::now_v7(),
-                    record: interrupted_record(record, now, None),
+                    record: interrupted_record(record, now, None, again),
                     owner: reserved.key,
                     report: true,
+                    restart: true,
                 },
                 SETTLEMENT_STEP_BUDGET,
                 "recover unused charged reservation",
@@ -760,7 +766,12 @@ async fn interrupt(
     }
     let id = GenerationId::from(&record);
     let turn = owner.and_then(|owner| owner.turn).map(|turn| turn.turn);
-    let Ok(unresolved) = read(store, move |conn| steer::unresolved_for_run(conn, id, turn)).await
+    let sent = turn.filter(|_| !matches!(cessation, Some(EndEvidence::DefinitelyUnsent(_))));
+    let Ok((unresolved, again)) = read(store, move |conn| {
+        let unresolved = steer::unresolved_for_run(conn, id, turn)?;
+        Ok((unresolved, continuation_cut(conn, id.child, sent)?))
+    })
+    .await
     else {
         return false;
     };
@@ -777,7 +788,7 @@ async fn interrupt(
                 turn,
                 evidence,
                 disposition: EndDisposition::Settle {
-                    record: Box::new(interrupted_record(record, now, unresolved)),
+                    record: Box::new(interrupted_record(record, now, unresolved, again)),
                     report: true,
                 },
             })),
@@ -796,7 +807,7 @@ async fn interrupt(
         // The broker reserves UUID version 8 for retry wait IDs.
         let retry_wait = wait.get_version() == Some(uuid::Version::Custom);
         let open_wait = !expired && !retry_wait && unresolved.is_none();
-        let mut record = interrupted_record(record, now, unresolved);
+        let mut record = interrupted_record(record, now, unresolved, false);
         let mut report = true;
         if expired || retry_wait {
             record.status = DelegationStatus::Failed;
@@ -812,7 +823,7 @@ async fn interrupt(
                 return false;
             };
             report = heard;
-            if !own_turn {
+            if again || !own_turn {
                 record.reason = Some("daemon_restarted_waiting".into());
             }
         }
@@ -842,7 +853,7 @@ async fn interrupt(
         commit_settlement(
             store,
             Uuid::now_v7(),
-            interrupted_record(record, now, unresolved),
+            interrupted_record(record, now, unresolved, again),
             true
         )
         .await,
@@ -877,10 +888,27 @@ fn open_wait_end(
     Ok((in_use && began >= since.as_millis(), own_turn))
 }
 
+/// Whether the cut turn was itself a restart continuation: automatic recovery
+/// does not continue it again. A stop marks the session. After a crash its
+/// stored continuation is still the turn.
+fn continuation_cut(conn: &Connection, child: SessionId, turn: Option<TurnId>) -> Result<bool> {
+    let marked: Option<bool> = conn
+        .prepare_cached(
+            "SELECT IFNULL(json_extract(data, '$.interrupted.mid_turn') = 1
+                 AND json_extract(data, '$.interrupted.continued') = 1, 0)
+             FROM sessions WHERE id = ?1",
+        )?
+        .query_row([child.as_bytes().as_slice()], |row| row.get(0))
+        .optional()?;
+    Ok(marked == Some(true)
+        || (turn.is_some() && crate::sessions::restart_turn(conn, child)? == turn))
+}
+
 fn interrupted_record(
     mut record: Delegation,
     now: Timestamp,
     unresolved: Option<String>,
+    again: bool,
 ) -> Delegation {
     let id = GenerationId::from(&record);
     record.status = if unresolved.is_some() {
@@ -892,6 +920,8 @@ fn interrupted_record(
     record.reason = Some(
         if unresolved.is_some() {
             "resume_failed"
+        } else if again {
+            "daemon_restarted_again"
         } else {
             "daemon_restarted"
         }
@@ -901,6 +931,7 @@ fn interrupted_record(
     record.notified = false;
     record.updated_at = now;
     record.push_result(DelegationResult {
+        unconfirmed_children: Vec::new(),
         generation: id.generation,
         status: record.status,
         item: None,

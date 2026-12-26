@@ -195,10 +195,12 @@ pub async fn reset_locked(
         }
     }
 
-    // Without force Git itself refuses to overwrite a change that is new now.
+    // Without force Git itself refuses to overwrite a change that is new now. A
+    // retry deletes nothing, so an ignored file that is new now stays, too.
     let switch: &[&str] = match reset {
         Reset::Force => &["switch", "--discard-changes", "--", branch],
-        _ => &["switch", "--", branch],
+        Reset::Recycled => &["switch", "--", branch],
+        Reset::Again => &["switch", "--no-overwrite-ignore", "--", branch],
     };
     guard
         .run(

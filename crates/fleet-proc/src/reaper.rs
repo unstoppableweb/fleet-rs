@@ -529,6 +529,7 @@ mod exit_watch {
 #[derive(Debug)]
 pub struct Started {
     pub pid: u32,
+    pub start: Option<crate::StartTime>,
     pub reaped: oneshot::Receiver<ExitStatus>,
 }
 
@@ -544,7 +545,8 @@ impl RawChild {
         let proof = notify.map(|notify| {
             let (proof, reaped) = oneshot::channel();
             let pid = process.id();
-            let _ = notify.send(Started { pid, reaped });
+            let start = crate::process_start_time(pid);
+            let _ = notify.send(Started { pid, start, reaped });
             proof
         });
         Self { process, proof }

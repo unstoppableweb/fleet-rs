@@ -58,6 +58,126 @@ type SlackTurns = std::collections::VecDeque<(String, SessionId, TurnId, String)
 type Wire = fleet_relay::codec::Value;
 type ReadAccess = Arc<dyn Fn() -> bool + Send + Sync>;
 
+#[derive(Debug)]
+pub struct HostedSend {
+    pub project: fleet_core::ProjectId,
+    pub worktree: fleet_core::WorktreeId,
+    pub chat: SessionId,
+    pub command: String,
+    pub message: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostedStart {
+    Started(TurnId),
+    Replay(TurnId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum HostedError {
+    #[error("This computer has not allowed that device.")]
+    Unauthorized,
+    #[error("This chat is not available.")]
+    Missing,
+    #[error("This chat is busy. No message was sent.")]
+    Busy,
+    #[error("This chat is not running. Waiting will not help. No message was sent.")]
+    NotRunning,
+    #[error("This key was used for a different message.")]
+    Mismatch,
+    #[error("This message was already sent in this chat.")]
+    MessageIdInUse,
+    #[error("Fleet refused this message.")]
+    Refused,
+    #[error("Fleet does not know yet if this was sent. Look at the chat first.")]
+    Unconfirmed,
+    #[error("Fleet gave this to the agent, but does not know if it ran. Look at the chat first.")]
+    EndUnknown,
+}
+
+impl crate::Kernel {
+    pub async fn send_hosted(
+        &self,
+        (run, lease): (u64, &str),
+        request: &HostedSend,
+        active: impl Fn(&mut dyn FnMut()) -> bool + Send + Sync + 'static,
+    ) -> Result<HostedStart, HostedError> {
+        use HostedError::{Missing, Refused, Unauthorized, Unconfirmed};
+        let remote = self.remote_control();
+        if !remote.import_slack_roots().await.map_err(|_| Refused)? {
+            return Err(Refused);
+        }
+        let source = (run, lease.to_owned());
+        let id = request.chat;
+        let admitted = move |inner: &Inner| {
+            let session = inner.sessions.get(&source.1);
+            RemoteService::slack_owner(inner, Some(&source))
+                && session.is_some_and(|live| live.display.kind == RemoteKind::Hosted)
+        };
+        let sender = {
+            let inner = remote.inner.lock();
+            if !admitted(&inner) || !active(&mut || {}) {
+                return Err(Unauthorized);
+            }
+            let mut chats = inner.slack.threads.values().flat_map(HashMap::values);
+            if chats.any(|chat| *chat == id) {
+                return Err(Missing);
+            }
+            let account = &inner.auth.as_ref().ok_or(Unauthorized)?.account;
+            let (identity, _) = inner.identity.as_ref().ok_or(Unauthorized)?;
+            (account.clone(), identity.install_id.clone())
+        };
+        let authorize: crate::reach::CommitCheck = Arc::new(move |action| {
+            let inner = remote.inner.lock();
+            admitted(&inner) && active(action)
+        });
+        let (tree, project) = (request.worktree, request.project);
+        let index = self.worktrees.clone();
+        let verified = index.verify_checkout(tree).await.ok_or(Missing)?;
+        let check = authorize.clone();
+        let closed = self.sessions.tab_closed(id);
+        let commit: crate::reach::CommitCheck = Arc::new(move |action| {
+            let mut allowed = false;
+            index.with_verified_checkout(tree, &verified, &mut || {
+                allowed = !closed.load(Ordering::Acquire) && check(action);
+            });
+            allowed
+        });
+        let sessions = self.sessions.clone();
+        let current = commit.clone();
+        let guard: crate::reach::SendGuard = Arc::new(move || {
+            let sessions = sessions.clone();
+            let current = current.clone();
+            Box::pin(async move {
+                let row = sessions.get(id).await?;
+                let ceiling = sessions.autonomy(id, row.permission_mode).ceiling;
+                if row.hidden
+                    || row.parent.is_some()
+                    || row.root != id
+                    || row.project_id != Some(project)
+                    || row.worktree_id != Some(tree)
+                    || !ceiling.within(crate::reach::REMOTE_FLOOR)
+                    || sessions.worktrees().verify_checkout(tree).await.is_none()
+                    || !current(&mut || {})
+                {
+                    return Err(ServiceError::not_found("chat").not_sent());
+                }
+                Ok(())
+            })
+        });
+        let send = self.broker.hosted_send(request, sender, guard, commit);
+        let answer = tokio::time::timeout(Duration::from_secs(10), send).await;
+        #[cfg(feature = "test-support")]
+        self.remote_control().hosted_reply.pause(id).await;
+        match answer.unwrap_or(Err(Unconfirmed)) {
+            result if authorize(&mut || {}) => result,
+            Ok(HostedStart::Started(_)) | Err(Unconfirmed) => Err(Unconfirmed),
+            _ => Err(Unauthorized),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum SlackIndex {
@@ -336,6 +456,8 @@ struct Inner {
 
 /// Owns durable settings, identity and pins, and the atomic authorization fence.
 pub struct RemoteService {
+    #[cfg(feature = "test-support")]
+    pub hosted_reply: crate::sessions::TestPause,
     pub(crate) sessions: OnceLock<Weak<crate::sessions::SessionManager>>,
     origin: Origin,
     store: Store,
@@ -344,6 +466,7 @@ pub struct RemoteService {
     canopy: OnceLock<Weak<CanopyService>>,
     commit: tokio::sync::Mutex<()>,
     slack_imported: tokio::sync::Mutex<bool>,
+    roots: crate::worktrees::ledger::KeyedLocks,
     tasks: TaskTracker,
     inner: Mutex<Inner>,
     run: watch::Sender<Option<RemoteRun>>,
@@ -395,6 +518,8 @@ impl RemoteService {
             })
             .unwrap_or_default();
         let service = Arc::new(Self {
+            #[cfg(feature = "test-support")]
+            hosted_reply: crate::sessions::TestPause::default(),
             sessions: OnceLock::new(),
             origin,
             store,
@@ -403,6 +528,7 @@ impl RemoteService {
             canopy: OnceLock::new(),
             commit: tokio::sync::Mutex::new(()),
             slack_imported: tokio::sync::Mutex::new(false),
+            roots: crate::worktrees::ledger::KeyedLocks::default(),
             tasks: TaskTracker::new(),
             run: watch::channel(None).0,
             name: watch::channel(settings.name.clone()).0,
@@ -520,8 +646,12 @@ impl RemoteService {
         Ok(true)
     }
 
+    pub(crate) async fn root_lock(&self, id: SessionId) -> crate::worktrees::ledger::KeyGuard {
+        self.roots.lock(id.to_string()).await
+    }
+
     pub(crate) async fn mark_external_root(&self, id: SessionId) -> fleet_store::Result<()> {
-        let key = format!("remote.external-root/{id}");
+        let key = fleet_store::kv::external_root_key(id);
         let write = WriteCmd::PutKv { key, value: vec![] };
         self.store.write(write).await.map(|_| ())
     }
@@ -538,7 +668,7 @@ impl RemoteService {
     }
 
     async fn has_external_mark(&self, id: SessionId) -> fleet_store::Result<bool> {
-        let key = format!("remote.external-root/{id}");
+        let key = fleet_store::kv::external_root_key(id);
         let row = self
             .store
             .read(move |db| fleet_store::kv::get(db, &key))
@@ -1012,7 +1142,7 @@ impl RemoteService {
                 let _ = wait.await;
             }
         }
-        let send = sessions.send_checked(&ctx, id, input, guard, current);
+        let send = sessions.send_checked(&ctx, id, input, guard, current, None);
         let sent = send.await;
         if let Err(error) = sent {
             if created && (error.not_sent || !allowed()) {

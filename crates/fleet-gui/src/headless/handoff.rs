@@ -92,6 +92,7 @@ pub(super) fn transition(at: Timestamp, failed: bool) -> Item {
                 TransitionOutcome::Applied
             },
         })),
+        hosted_message_id: None,
     }
 }
 

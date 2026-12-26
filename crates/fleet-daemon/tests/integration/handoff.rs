@@ -422,6 +422,10 @@ async fn open_acp_lifecycle_kernel(
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
             case "$line" in
                 *'"initialize"'*)
+                    if [ -f "$2/block-initialize" ]; then
+                        : > "$2/initialize-held"
+                        while [ ! -f "$2/release-initialize" ]; do /bin/sleep 0.01; done
+                    fi
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s,"authMethods":[{"id":"fixture-login","name":"Fixture login"}]}}\n' "$id" "$1" ;;
                 *'"session/new"'*)
                     while [ -f "$2/block-new" ] && [ ! -f "$2/release-new" ]; do /bin/sleep 0.01; done
@@ -454,7 +458,7 @@ async fn open_acp_lifecycle_kernel(
                     fi ;;
                 *'"session/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessions":[]}}\n' "$id" ;;
                 *'"session/fork"'*)
-                    : > "$2/fork-was-sent"
+                    printf 'fork\n' >> "$2/fork-was-sent"
                     if [ -f "$2/distinct-fork-child" ]; then child=synthetic-discarded; else child=synthetic-parked; fi
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$child" ;;
                 *'"session/close"'*)
@@ -728,6 +732,7 @@ async fn queue_acp_report(
         status: DelegationStatus::Completed,
         phase: DelegationPhase::Idle,
         results: vec![DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: 1,
             status: DelegationStatus::Completed,
             item: None,
@@ -1848,6 +1853,81 @@ async fn acp_fork_cannot_attach_a_parked_owners_native_id() {
     rig.turn(source.id, "synthetic source remains live")
         .await
         .unwrap();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_fork_checks_the_caller_before_the_agent_gets_the_request() {
+    for case in ["caller", "other session", "person", "unchanged"] {
+        Box::pin(acp_fork_while_the_agent_starts(case)).await;
+    }
+}
+
+/// `case` names whose authority is lowered after Fleet admits the fork and
+/// before the new agent process answers `initialize`.
+async fn acp_fork_while_the_agent_starts(case: &str) {
+    let rig = acp_lifecycle_rig(ResumeWithFork).await;
+    let sessions = &rig.kernel.sessions;
+    let mut ctx = RequestCtx::internal();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    request.permission_mode = Some(PermissionMode::Ask);
+    let id = sessions.create(&ctx, request).await.unwrap().id;
+    let (settled, release) = sessions.turn_idle_pause().arm(id);
+    rig.turn(id, "synthetic fork boundary").await.unwrap();
+    tokio::time::timeout(WAIT, settled).await.unwrap().unwrap();
+    release.send(()).unwrap();
+
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let identity = fleet_daemon::ctx::ProcessIdentity { pid, start_time };
+    let credentials = &rig.kernel.deps.credentials;
+    let _binding = credentials.bind_process(pid, start_time, id, PermissionMode::Ask);
+    if case != "person" {
+        ctx.caller = Caller::Session(SessionCaller {
+            session: Some(id),
+            harness: Some(identity),
+            evidence: Evidence::Tree,
+        });
+    }
+    let file = |name: &str| rig.cwd.path().join(name);
+    let forks_sent =
+        || std::fs::read_to_string(file("fork-was-sent")).map_or(0, |log| log.lines().count());
+    let fork = || {
+        let body = fleet_protocol::RequestBody::ForkSession { id };
+        rig.kernel.handle(&ctx, body)
+    };
+    std::fs::write(file("block-initialize"), b"").unwrap();
+    let (result, ()) = tokio::join!(fork(), async {
+        tokio::time::timeout(WAIT, async {
+            while !file("initialize-held").is_file() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the fork starts its own agent process");
+        match case {
+            "caller" => credentials.lower_floor(identity, PermissionMode::Plan),
+            "unchanged" => {}
+            _ => sessions.lower_an_authority_floor(),
+        }
+        std::fs::write(file("release-initialize"), b"").unwrap();
+    });
+    if matches!(case, "person" | "unchanged") {
+        assert!(result.is_ok(), "{case}: {result:?}");
+        assert_eq!(forks_sent(), 1, "{case}");
+    } else {
+        let error = result.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Unauthorized);
+        assert_eq!(forks_sent(), 0, "{case}: the agent got a refused fork");
+        let store = &rig.kernel.deps.store;
+        let left = store.read(fleet_store::forks::reservations).await.unwrap();
+        assert_eq!(left.len(), 0, "{case}: {left:?}");
+        // Only the caller that still has its authority can fork again.
+        let again = fork().await;
+        assert_eq!(again.is_ok(), case == "other session", "{again:?}");
+        assert_eq!(forks_sent(), usize::from(again.is_ok()), "{case}");
+    }
     rig.kernel.shutdown().await;
 }
 

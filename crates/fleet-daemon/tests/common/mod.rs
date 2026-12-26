@@ -29,6 +29,9 @@ pub const EVENT_WAIT: Duration = Duration::from_secs(120);
 pub struct GitLog {
     pub log: PathBuf,
     pub wrapper: PathBuf,
+    /// While this file exists, each `git status` waits after it is logged, one
+    /// minute at most: a test that is killed leaves no process.
+    pub hold: PathBuf,
 }
 
 /// Runs a freshly written script once, so its first exec is not inside a timed
@@ -62,18 +65,20 @@ impl GitLog {
             .ok_or("no git on PATH")?;
         let log = dir.join("git-calls.log");
         std::fs::write(&log, "")?;
+        let hold = dir.join("git-status.hold");
         let wrapper = dir.join("git-logged");
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >> '{}'\ncase \" $* \" in *\" status \"*) i=0; while [ -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done;; esac\nexec '{}' \"$@\"\n",
                 log.display(),
+                hold.display(),
                 real.display()
             ),
         )?;
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))?;
         warm_up(&wrapper);
-        Ok(Self { log, wrapper })
+        Ok(Self { log, wrapper, hold })
     }
 
     /// `(working directory, subcommand)` of every call so far. `worktree

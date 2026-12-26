@@ -428,10 +428,150 @@ mod legacy_session_detail {
         Some(detail)
     }
 
+    /// `SessionDetail` right before `last_turn_hosted_message_id` and
+    /// `running_turn_hosted_message_id`.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct PreHostedDetail {
+        session: Session,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_approvals: Vec<ApprovalRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<Capabilities>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugins: Option<SessionPluginsInfo>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stale_legacy_owner: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fork_commit_unconfirmed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_blocked: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_unconfirmed: Option<TurnId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_repair: Option<DispatchRepairResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_turn_user_item: Option<fleet_core::ItemId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running_turn_user_item: Option<fleet_core::ItemId>,
+    }
+
+    /// `Item` right before `hosted_message_id`.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct PreHostedItem {
+        id: fleet_core::ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnId>,
+        body: fleet_core::event::ItemBody,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<fleet_core::ItemId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<fleet_core::Timestamp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<fleet_core::source::SentSource>,
+    }
+
     fn without_user_items(mut detail: SessionDetail) -> SessionDetail {
         detail.last_turn_user_item = None;
+        detail.last_turn_hosted_message_id = None;
         detail.running_turn_user_item = None;
+        detail.running_turn_hosted_message_id = None;
         detail
+    }
+
+    /// Direction 1: an older peer that does not know the hosted message ID
+    /// fields decodes both `SessionDetail` and `Item` in JSON and `MessagePack`
+    /// and preserves every field it knows.
+    #[test]
+    fn older_peer_reads_hosted_message_ids_as_before() {
+        let mut detail = detail().expect("session detail sample");
+        detail.last_turn_hosted_message_id = Some("hosted-last-1".into());
+        detail.running_turn_hosted_message_id = Some("hosted-run-2".into());
+        round_trip(&detail);
+        let mut expected_detail = detail.clone();
+        expected_detail.last_turn_hosted_message_id = None;
+        expected_detail.running_turn_hosted_message_id = None;
+
+        let mut item = super::item();
+        item.order = Some(4);
+        item.created_at = Some(fleet_core::Timestamp(1_700_000_000_000));
+        item.source = Some(fleet_core::source::SentSource::of(
+            fleet_core::source::MessageSource::Remote,
+        ));
+        item.hosted_message_id = Some("hosted-item-1".into());
+        round_trip(&item);
+        let mut expected_item = item.clone();
+        expected_item.hosted_message_id = None;
+
+        for codec in CODECS {
+            let old_detail: PreHostedDetail = Frame::encode_message(codec, &detail)
+                .unwrap()
+                .decode_message()
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            let back_detail: SessionDetail = Frame::encode_message(codec, &old_detail)
+                .unwrap()
+                .decode_message()
+                .unwrap();
+            assert_eq!(back_detail, expected_detail, "{codec:?}");
+
+            let old_item: PreHostedItem = Frame::encode_message(codec, &item)
+                .unwrap()
+                .decode_message()
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            let back_item: fleet_core::event::Item = Frame::encode_message(codec, &old_item)
+                .unwrap()
+                .decode_message()
+                .unwrap();
+            assert_eq!(back_item, expected_item, "{codec:?}");
+        }
+    }
+
+    /// Direction 2: a newer peer accepts `SessionDetail` and `Item` payloads
+    /// from an older peer where the hosted message ID fields are missing, in
+    /// both JSON and `MessagePack`.
+    #[test]
+    fn newer_peer_accepts_missing_hosted_message_ids() {
+        let expected_detail = detail().expect("session detail sample");
+        assert_eq!(expected_detail.last_turn_hosted_message_id, None);
+        assert_eq!(expected_detail.running_turn_hosted_message_id, None);
+        let mut expected_item = super::item();
+        expected_item.order = Some(5);
+        expected_item.created_at = Some(fleet_core::Timestamp(1_700_000_000_000));
+        assert_eq!(expected_item.hosted_message_id, None);
+
+        for codec in CODECS {
+            let old_detail: PreHostedDetail = Frame::encode_message(codec, &expected_detail)
+                .unwrap()
+                .decode_message()
+                .unwrap();
+            let decoded_detail: SessionDetail = Frame::encode_message(codec, &old_detail)
+                .unwrap()
+                .decode_message()
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            assert_eq!(
+                decoded_detail.last_turn_hosted_message_id, None,
+                "{codec:?}"
+            );
+            assert_eq!(
+                decoded_detail.running_turn_hosted_message_id, None,
+                "{codec:?}"
+            );
+            assert_eq!(decoded_detail, expected_detail, "{codec:?}");
+
+            let old_item: PreHostedItem = Frame::encode_message(codec, &expected_item)
+                .unwrap()
+                .decode_message()
+                .unwrap();
+            let decoded_item: fleet_core::event::Item = Frame::encode_message(codec, &old_item)
+                .unwrap()
+                .decode_message()
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            assert_eq!(decoded_item.hosted_message_id, None, "{codec:?}");
+            assert_eq!(decoded_item, expected_item, "{codec:?}");
+        }
     }
 
     /// An older client reads a new daemon's detail: it skips the two ids and
@@ -471,7 +611,9 @@ mod legacy_session_detail {
                 .decode_message()
                 .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
             assert_eq!(decoded.last_turn_user_item, None, "{codec:?}");
+            assert_eq!(decoded.last_turn_hosted_message_id, None, "{codec:?}");
             assert_eq!(decoded.running_turn_user_item, None, "{codec:?}");
+            assert_eq!(decoded.running_turn_hosted_message_id, None, "{codec:?}");
             assert_eq!(decoded, expected, "{codec:?}");
         }
     }
@@ -650,6 +792,59 @@ fn session_detail_turn_user_items_are_optional_and_additive() {
     let without = serde_json::to_value(detail).unwrap();
     assert!(without.get("last_turn_user_item").is_none());
     assert!(without.get("running_turn_user_item").is_none());
+}
+
+#[test]
+fn hosted_message_ids_are_optional_and_additive() {
+    let mut detail = all_responses()
+        .into_iter()
+        .find_map(|response| match response {
+            ResponseBody::SessionDetail(detail) => Some(*detail),
+            _ => None,
+        })
+        .expect("session detail sample");
+    detail.last_turn_hosted_message_id = Some("hosted-last".into());
+    detail.running_turn_hosted_message_id = Some("hosted-running".into());
+    round_trip(&ResponseBody::SessionDetail(Box::new(detail.clone())));
+
+    let mut older_detail = serde_json::to_value(&detail).unwrap();
+    for field in [
+        "last_turn_hosted_message_id",
+        "running_turn_hosted_message_id",
+    ] {
+        assert!(older_detail.get(field).is_some(), "{field}");
+        older_detail.as_object_mut().unwrap().remove(field);
+    }
+    let decoded_detail: response::SessionDetail = serde_json::from_value(older_detail).unwrap();
+    assert_eq!(decoded_detail.last_turn_hosted_message_id, None);
+    assert_eq!(decoded_detail.running_turn_hosted_message_id, None);
+
+    detail.last_turn_hosted_message_id = None;
+    detail.running_turn_hosted_message_id = None;
+    let without_detail = serde_json::to_value(&detail).unwrap();
+    assert!(without_detail.get("last_turn_hosted_message_id").is_none());
+    assert!(
+        without_detail
+            .get("running_turn_hosted_message_id")
+            .is_none()
+    );
+
+    let mut item = item();
+    item.hosted_message_id = Some("hosted-item-1".into());
+    round_trip(&ResponseBody::Transcript(Page::last(vec![item.clone()])));
+
+    let mut older_item = serde_json::to_value(&item).unwrap();
+    assert_eq!(older_item["hosted_message_id"], "hosted-item-1");
+    older_item
+        .as_object_mut()
+        .unwrap()
+        .remove("hosted_message_id");
+    let decoded_item: Item = serde_json::from_value(older_item).unwrap();
+    assert_eq!(decoded_item.hosted_message_id, None);
+
+    item.hosted_message_id = None;
+    let without_item = serde_json::to_value(&item).unwrap();
+    assert!(without_item.get("hosted_message_id").is_none());
 }
 
 #[test]
@@ -3503,6 +3698,7 @@ fn turn_attachments_are_additive() {
         order: Some(7),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     round_trip(&EventBody::Session {
         project: None,
@@ -3545,6 +3741,7 @@ fn focus_mode_and_message_sources_are_additive() {
             },
             label: Some("fleet board".into()),
         }),
+        hosted_message_id: None,
     };
     round_trip(&EventBody::Session {
         project: None,
@@ -4025,6 +4222,7 @@ fn proposed_plans_are_a_new_shape_with_a_downgrade_for_older_clients() {
                 order: Some(9),
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         }),
     };
@@ -4275,6 +4473,7 @@ fn turn_outcomes_are_additive_and_downgrade_for_old_clients() {
         order: Some(8),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     let notice = Item {
         body: ItemBody::Notice(Notice {
@@ -4947,6 +5146,7 @@ fn lifecycle_items_preserve_timestamps_in_both_codecs_and_downgrade_for_old_clie
             body,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         round_trip(&item);
         assert_eq!(
@@ -5010,6 +5210,7 @@ fn account_transitions_preserve_identity_time_and_full_ids_in_both_codecs() {
         }),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     let mut coalesced = item.clone();
     if let ItemBody::AccountTransition(change) = &mut coalesced.body {
@@ -5329,6 +5530,7 @@ fn harness_handoff_records_are_additive_in_both_codecs() {
             rebuilt: false,
             outcome: TransitionOutcome::Applied,
         })),
+        hosted_message_id: None,
     };
     let mut failed = applied.clone();
     if let ItemBody::HarnessTransition(t) = &mut failed.body {
@@ -5544,6 +5746,7 @@ fn remote_question_counts_and_item_times_are_additive() {
         order: Some(3),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     let timeless = serde_json::to_value(&item).unwrap();
     assert!(timeless.get("created_at").is_none(), "{timeless}");

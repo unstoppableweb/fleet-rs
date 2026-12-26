@@ -67,6 +67,10 @@ cannot grant consent or change an extension mode.
    their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
+   `daemon_restarted_again` means that two restarts cut its work: send it a message to
+   continue it. When a restarted delegate's session has ended (for example, an agent that
+   cannot resume), the notice says so and you cannot continue it with
+   `fleet_delegate_message`.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:
@@ -166,6 +170,8 @@ If `answer.truncated` is true, call again with `offset` = `next_offset`. Each ge
 its own result. A failed or stopped run includes `reason` and any partial answer.
 Retired queued work is shown as `stopped` in both the list and the output.
 If it never ran, there is no result and no completion notice to wait for.
+When a queued delegate cannot start, the output shows `failed` and the `reason`, and your
+transcript gets a notice. That notice does not start a turn.
 
 `fleet_delegates`: `under` (list a descendant's delegates), `status` (`all`, `active`, or `delivery`),
 `limit` (1-50, default 20), `cursor` (the previous `next_cursor`). To inspect outcomes,
@@ -177,6 +183,12 @@ report is stored on a turn, not necessarily read by the agent. Use the row's `ch
 `generation` with `fleet_delegate_output` to read that result.
 A storage error means no settlement report committed for that generation. An unresolved
 delivery is not retried. Inspection does not accept a report or change its wake.
+A final completed turn keeps `completed` and its answer. If Fleet could not confirm
+a child report, the notice and `unconfirmed_children` in the output name the child,
+unless the delegate read that result with `fleet_delegate_output`. They name at most
+eight children; `fleet_delegates` with `status: delivery` lists all. A failed reopen, a wait that ends without a
+completed turn, or a session that Fleet ends during a report wait gives `failed (resume_failed)`.
+Its transcript can hold an answer: look there before you start the work again.
 
 Rows in the other views carry `status`
 (`queued`, `running`, `completed`, `failed`, `stopped`), `phase` (`queued`, `starting`,
@@ -283,6 +295,13 @@ does not start, and that run ends `failed`; a delegate still queued for its firs
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered.
 
+When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
+a forced worktree removal, your transcript gets one notice with its first words.
+`held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
+it, so do not repeat it blindly. The notice starts no turn. Not every loss has a notice: a
+restart of Fleet loses held mail, and a stored turn that the agent refuses can lose it too. No
+notice is no proof of a delivery.
+
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level
 is lowered after that point, the open ends, the delegate's session is
@@ -293,14 +312,18 @@ still applies.
 `tree`: it and everything below). Stopping is idempotent and, for
 you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
-stays readable. A stop also ends a reopen that waits for the end of the last run or for
+stays readable. A stop also ends every reopen that waits for the end of the last run or for
 a live session: the reopen gets `conflict`, and a pending harness switch stays. A message
-that waits behind the run is not sent: `unsent_followups` lists each `followup_id`, and
-the sender's transcript gets a notice.
+that waits behind the run, for a slot or for a live session, or with a new delegate before
+its first input is committed, is not sent: `unsent_followups` lists each `followup_id` for
+`delegate`, and the sender's transcript gets a notice. A message that was added to the first
+task of a new delegate counts as delivered with the first input of the agent. When a start
+fails without a stop, Fleet writes the notice at once. When the session itself ends as failed
+before the follow-up is committed, or when Fleet shuts down, the next start writes the notice.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
-`true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering
-and queue behind a busy recipient on any harness (`delivery: "queued"`).
+`true`), `next_turn` (default `false`). Except for a Claude session, set `next_turn: true` to skip steering
+and queue behind a busy recipient (`delivery: "queued"`).
 This uses the same bounded peer mail and sender checks, not a delegate slot
 or a dedicated turn. Idle recipients start immediately; `wake` still governs
 parked recipients. For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,
@@ -345,7 +368,7 @@ and slug, so its `target/` build output is warm, on a fresh branch from `base_re
 project's default branch). Only recycled checkouts with no live session are candidates, so your
 own checkout is never picked. The reset discards whatever the previous task left there, except
 `target/` and the project's kept paths. A delegate never forces a reuse, so a checkout that was
-not recycled is never taken. With no recyclable checkout you get a new worktree, as with `new`.
+not recycled is never taken, and one with a file that Git ignores directly in its main folder is skipped. With no recyclable checkout you get a new worktree, as with `new`.
 Permissions are the same as for `new`: the mode you give cannot exceed your own. The creation
 record says `via: delegate` and names your session and worktree.
 
@@ -404,7 +427,8 @@ delegate is stopped or failed; start a new one), `capability_unavailable`,
 `lifetime_limit_reached`, `depth_limit_reached`, `parent_unavailable` (not your
 descendant), `launch_failed`, `runtime_error`. `retryable` says whether trying again can
 help. A settled delegation carries a `reason` such as `stopped_by_parent`,
-`ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_waiting` or
+`ancestor_stopped`, `interrupted`, `daemon_restarted`, `daemon_restarted_again`,
+`daemon_restarted_waiting` or
 `launch_failed: ...`.
 
 ## Patterns

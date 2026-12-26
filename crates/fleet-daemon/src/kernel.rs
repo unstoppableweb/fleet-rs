@@ -551,6 +551,7 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
 #[derive(Debug)]
 pub(crate) struct LocalReadGuard {
     github: bool,
+    origin: Option<(Arc<crate::canopy::remote::RemoteService>, SessionId)>,
     call: Option<Arc<crate::reach::Reach>>,
     #[cfg(unix)]
     peer: Option<crate::server::ListPeer>,
@@ -702,11 +703,31 @@ impl LocalReadGuard {
         generation: Option<u64>,
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> ServiceResult<T> {
+        let origin = self.origin.clone();
+        let mut pending = None;
         self.retry_guarded(caller, |guard, cx, retry| {
-            ready!(guard.release(cx, retry, sessions, caller, generation, &mut write))?.map(Ok)
+            let mut _lock = None;
+            if let Some((remote, root)) = &origin {
+                let check = pending.get_or_insert_with(|| {
+                    Box::pin(async {
+                        let lock = remote.root_lock(*root).await;
+                        (lock, remote.is_external_root(*root).await)
+                    })
+                });
+                let (lock, marked) = ready!(check.as_mut().poll(cx));
+                pending = None;
+                if marked.map_err(|_| Self::github_refused())? {
+                    let message = fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL;
+                    let error = ServiceError::new(fleet_protocol::ErrorCode::Unauthorized, message);
+                    return Poll::Ready(Ok(Err(error)));
+                }
+                _lock = Some(lock);
+            }
+            let released = guard.release(cx, retry, sessions, caller, generation, &mut write);
+            ready!(released)?.map(|value| Ok(Ok(value)))
         })
         .await
-        .map_err(|error| self.request_error(error))
+        .map_err(|error| self.request_error(error))?
     }
 
     pub(crate) async fn spawn(
@@ -794,7 +815,7 @@ impl LocalReadGuard {
                 generation,
                 authority,
                 !self.github,
-                |current, _| {
+                |current, _, _| {
                     self.check_release(recheck(), selection == current)?;
                     Ok(write(cx))
                 },
@@ -818,6 +839,7 @@ impl Kernel {
         };
         Some(LocalReadGuard {
             github: matches!(body, RequestBody::GithubPrView { .. }),
+            origin: None,
             call: matches!(
                 body,
                 RequestBody::CallSessionMcpTool(_) | RequestBody::GithubPrView { .. }
@@ -834,7 +856,7 @@ impl Kernel {
         })
     }
 
-    async fn full_access_authority(
+    pub(crate) async fn full_access_authority(
         reach: &crate::reach::Reach,
         caller: &Caller,
     ) -> ServiceResult<u64> {
@@ -947,17 +969,7 @@ impl Kernel {
                 error = guard.stopped() => return Err(error),
                 row = self.sessions.get(id) => row.map_err(|_| LocalReadGuard::github_refused())?,
             };
-            let remote = self.remote_control();
-            let marked = tokio::select! {
-                error = guard.stopped() => return Err(error),
-                marked = remote.is_external_root(session.root) => marked,
-            };
-            if marked.is_err() {
-                tracing::warn!("Could not verify session origin");
-            }
-            if marked.unwrap_or(true) {
-                return Err(LocalReadGuard::github_refused());
-            }
+            guard.origin = Some((self.remote_control(), session.root));
             guard.epochs = Some((epoch, 0));
         }
         self.recheck_local_read(ctx, guard).await?;
@@ -969,7 +981,24 @@ impl Kernel {
         Ok(ResponseBody::GithubRead(result))
     }
 
-    async fn recheck_local_read(
+    #[cfg(all(unix, feature = "test-support"))]
+    pub(crate) async fn fixture_read(
+        &self,
+        ctx: &RequestCtx,
+        body: RequestBody,
+        change: impl Future,
+    ) -> ServiceResult<ResponseBody> {
+        let mut guard = self.local_read_guard(ctx, &body, &self.deps.shutdown);
+        let read = self.handle_with_create_id(ctx, body, None, None, guard.as_mut());
+        let result = read.await;
+        if let Some(mut guard) = guard.filter(LocalReadGuard::github_admitted) {
+            change.await;
+            self.recheck_local_read(ctx, &mut guard).await?;
+        }
+        result
+    }
+
+    pub(crate) async fn recheck_local_read(
         &self,
         ctx: &RequestCtx,
         guard: &mut LocalReadGuard,
@@ -1372,6 +1401,10 @@ impl Kernel {
         })
         .await
         .map_err(|error| ServiceError::internal(format!("store open task failed: {error}")))??;
+        let warnings = store.read(|conn| fleet_store::kv::job_warnings(conn, "agent-job:*"));
+        for message in warnings.await? {
+            tracing::warn!("{message}");
+        }
         let delivery = recover_broker_delivery(&store, restart_children_gone).await?;
         let started_at = Timestamp::now();
         let epoch = Epoch(u64::try_from(started_at.as_millis()).unwrap_or(0));
@@ -1634,6 +1667,7 @@ impl Kernel {
             reservation_issuer,
             delivery,
         );
+        worktrees.register_broker(&broker);
         let scheduled = async {
             for driver in drivers.iter() {
                 driver
@@ -2462,7 +2496,9 @@ impl Kernel {
                     dispatch_unconfirmed: detail.dispatch_unconfirmed,
                     dispatch_repair: detail.dispatch_repair,
                     last_turn_user_item: detail.last_turn_user_item,
+                    last_turn_hosted_message_id: detail.last_turn_hosted_message_id,
                     running_turn_user_item: detail.running_turn_user_item,
+                    running_turn_hosted_message_id: detail.running_turn_hosted_message_id,
                 }))
             }),
             R::ListHarnesses => Ok(S::Harnesses(self.harnesses().await)),
@@ -2563,8 +2599,10 @@ impl Kernel {
                         ))
                         .await;
                         if let (Some((binding, _owner)), Err(error)) = (send, &result) {
-                            let stored =
-                                self.broker.stored_send(session, binding, Some(error)).await;
+                            let stored = self
+                                .broker
+                                .stored_send(session, &binding, Some(error))
+                                .await;
                             let reply = match stored {
                                 Ok(Some(turn)) => replay(turn).await,
                                 Ok(None) => Err(error.clone()),
@@ -2689,10 +2727,17 @@ impl Kernel {
                 .await
                 .map(|()| S::Ok),
             R::StopSession { id, scope } => {
-                Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
-                // Uploads it never sent will not be sent now.
-                self.attachments.discard_staged(id).await;
-                Ok(S::Ok)
+                let stop = self.broker.stop_session_request(ctx, id, scope, admission);
+                let stopped = Box::pin(stop).await;
+                // Uploads it never sent will not be sent now, also when the
+                // accepted stop goes on after the deadline.
+                if stopped
+                    .as_ref()
+                    .map_or_else(|error| error.stop_accepted, |()| true)
+                {
+                    self.attachments.discard_staged(id).await;
+                }
+                stopped.map(|()| S::Ok)
             }
             R::ResumeSession { id, scope } => {
                 let auth = self.reach.authority(&ctx.caller).await;
@@ -3542,6 +3587,7 @@ impl Kernel {
         }
         let result = async {
             if force {
+                self.broker.settle_worktree_mail(id, true).await?;
                 self.sessions.stop_in_worktree(id).await?;
             }
             self.worktrees.remove(id, force).await
@@ -3866,6 +3912,7 @@ async fn mcp_list_guard_stop_order() {
     ] {
         let guard = LocalReadGuard {
             github: false,
+            origin: None,
             call: None,
             #[cfg(unix)]
             peer: None,

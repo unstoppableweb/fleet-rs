@@ -48,7 +48,10 @@ use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
-use super::settle::{DAEMON_RESTARTED, DAEMON_RESTARTED_WAITING, Outcome};
+use super::settle::{
+    DAEMON_RESTARTED, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING,
+    Outcome,
+};
 use super::state::{
     Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
 };
@@ -104,23 +107,37 @@ pub(super) enum Delivery {
 }
 
 /// Whether the delegate was cut off by the daemon going down (it did not
-/// finish, fail or get stopped by anyone: it can simply be continued).
-fn restarted(e: &NoticeEntry) -> bool {
-    e.status == DelegationStatus::Stopped
-        && matches!(&e.reason, Some((reason, _)) if reason == DAEMON_RESTARTED || waited(e))
+/// finish, fail or get stopped by anyone).
+pub(super) fn restarted(e: &NoticeEntry) -> bool {
+    e.status == DelegationStatus::Stopped && (left_by_restart(e) || because(e, DAEMON_RESTARTED))
 }
 
-/// Whether it waited then, with no turn of its own.
-pub(super) fn waited(e: &NoticeEntry) -> bool {
-    matches!(&e.reason, Some((reason, _)) if reason == DAEMON_RESTARTED_WAITING)
+fn because(e: &NoticeEntry, word: &str) -> bool {
+    matches!(&e.reason, Some((reason, _)) if reason == word)
+}
+
+/// Whether recovery does not continue it: it waited, with no turn of its own,
+/// this restart cut the turn that the last one had continued, or its session
+/// has ended.
+pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
+    e.status == DelegationStatus::Stopped
+        && (because(e, DAEMON_RESTARTED_WAITING)
+            || because(e, DAEMON_RESTARTED_AGAIN)
+            || because(e, DAEMON_RESTARTED_ENDED))
 }
 
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
-    let mut s = if waited(e) {
+    let mut s = if because(e, DAEMON_RESTARTED_WAITING) {
         format!(
             "delegate {} ({}) was waiting for its own delegates or background tasks \
              when the daemon restarted",
+            e.title, e.child
+        )
+    } else if because(e, DAEMON_RESTARTED_AGAIN) {
+        format!(
+            "delegate {} ({}) stopped: the daemon restarted two times while it worked, \
+             so Fleet does not continue it by itself",
             e.title, e.child
         )
     } else if restarted(e) {
@@ -146,16 +163,37 @@ fn line(e: &NoticeEntry) -> String {
     if e.generation > 1 {
         let _ = write!(s, ", run {}", e.generation);
     }
-    if restarted(e) {
+    if e.status == DelegationStatus::Stopped && because(e, DAEMON_RESTARTED_ENDED) {
+        s.push_str(
+            "; its session has ended, so it cannot be continued; \
+             call fleet_delegate_output to see how far it got",
+        );
+    } else if restarted(e) {
         s.push_str(
             "; its session is kept: call fleet_delegate_message to continue it, \
              or fleet_delegate_output to see how far it got",
         );
-        if waited(e) {
+        if because(e, DAEMON_RESTARTED_WAITING) {
             s.push_str(". Stored reports of its delegates come first in its next turn");
         }
     } else {
         s.push_str("; call fleet_delegate_output for details");
+    }
+    if because(e, "resume_failed") {
+        s.push_str(". Look for an answer in its transcript before you start the work again");
+    }
+    for (index, child) in e.unconfirmed_children.iter().enumerate() {
+        let start = if index == 0 {
+            "\nIt may not have read the reports of "
+        } else {
+            ", "
+        };
+        let _ = write!(s, "{start}{child}");
+    }
+    match e.unconfirmed_children.len() {
+        0 => {}
+        fleet_core::model::MAX_UNCONFIRMED_CHILDREN => s.push_str(" and maybe others."),
+        _ => s.push('.'),
     }
     s
 }
@@ -359,6 +397,7 @@ impl Inner {
                 senders: vec![child],
                 followups: Vec::new(),
             }),
+            may_have: false,
         };
         let Some(auth) = &mail.authority else { return };
         let limit = self.reach.queued_sender_floor(child, auth).await;
@@ -373,6 +412,10 @@ impl Inner {
         let gone = st.away.get(&parent) == Some(&Away::Stopped) || st.ends.contains_key(&parent);
         if self.closing() || gone || st.runs.contains_key(&child) || !modes.ceiling.within(limit) {
             skip("shutdown, session or authority changed");
+            return;
+        }
+        if self.worktrees.check_mail_target(&target).is_err() {
+            skip("parent worktree unavailable");
             return;
         }
         if let Err(error) = st.push_mail(parent, mail, super::state::Caps::of(&self.limits())) {
@@ -1187,11 +1230,20 @@ impl Inner {
             _ if method == steer::Method::CodexTransport && self.closing() => Delivery::InFlight,
             ReportSteerOutcome::Resolved(steer::Resolution::Unresolved) => {
                 let mut st = self.state.lock();
-                if method == steer::Method::NativeWait
-                    && let Some(stamp) = owner
+                let read = st
+                    .notices_in(parent, life)
+                    .map(|batch| batch.read_of(&entries));
+                if let Some(stamp) = owner
                     && let Some(run) = st.runs.get_mut(&parent)
                 {
-                    self.record_unresolved_steer(run, stamp, entries.iter().map(NoticeEntry::key));
+                    let ids = entries.iter().map(NoticeEntry::key);
+                    if method == steer::Method::NativeWait {
+                        self.record_unresolved_steer(run, stamp, ids);
+                    } else if run.rec.generation == stamp.generation {
+                        // Fleet can repeat this turn, so nothing ends the run here.
+                        run.unresolved_delivery.extend(ids);
+                    }
+                    run.read_reports.extend(read.into_iter().flatten());
                 }
                 Self::retire_claimed_reports(&mut st, parent, life, &entries);
                 Delivery::Fenced
@@ -1500,6 +1552,7 @@ impl Inner {
             return PreparedTurn::unchanged(input);
         }
         let takes_notices = !matches!(from, TurnFrom::Agent { top_level: true });
+        let mut outside = Vec::new();
         let (entries, life, mail, mail_life, kids) = {
             let mut st = self.state.lock();
             let limits = self.limits();
@@ -1543,6 +1596,7 @@ impl Inner {
                     return true;
                 }
                 tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %session, ?floor, ?ceiling, "dropped queued mail outside sender reach");
+                outside.push((mail.clone(), Arc::new(AtomicBool::new(true))));
                 false
             });
             let kids = Self::kids_after_reports(&st, session, &entries);
@@ -1592,9 +1646,8 @@ impl Inner {
                             let consumed = Arc::clone(&consumed);
                             Box::pin(async move {
                                 let result = check().await;
-                                if result.is_err() {
-                                    consumed.store(true, Ordering::Relaxed);
-                                }
+                                // The last check counts: Fleet can repeat them all.
+                                consumed.store(result.is_err(), Ordering::Relaxed);
                                 result
                             })
                         }),
@@ -1602,6 +1655,7 @@ impl Inner {
                 }
                 (mail, refused)
             })
+            .chain(outside)
             .collect();
         let own = match from {
             TurnFrom::Person | TurnFrom::HeldPerson => InputOrigin::Person,
@@ -1817,7 +1871,9 @@ impl Inner {
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
-        if let Some(idle) = worker.finish(retry, sent_by)
+        let failed = sent.as_ref().err();
+        let lost = failed.map(|e| !e.not_sent && e.code != ErrorCode::Unauthorized);
+        if let Some(idle) = worker.finish(retry, lost, sent_by)
             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
             self.spawn_mail(session, idle);
@@ -1848,21 +1904,15 @@ pub struct MailAttempt {
     actor: crate::sessions::MailActor,
     id: uuid::Uuid,
     writer: Arc<OnceLock<uuid::Uuid>>,
-    provider_receipt: bool,
 }
 
 impl MailClaimHandle {
-    pub(crate) fn bind(
-        self,
-        actor: crate::sessions::MailActor,
-        provider_receipt: bool,
-    ) -> MailAttempt {
+    pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> MailAttempt {
         let attempt = MailAttempt {
             claim: self,
             actor,
             id: uuid::Uuid::now_v7(),
             writer: Arc::new(OnceLock::new()),
-            provider_receipt,
         };
         attempt.observe(super::MailEvidence::Bind);
         attempt
@@ -1921,11 +1971,17 @@ struct MailWorker {
 }
 
 impl MailWorker {
-    fn finish(&mut self, keep: bool, sent_by: Option<ActorLife>) -> Option<bool> {
+    /// `lost`: the send had no success; `true` when the agent may have the mail.
+    fn finish(&mut self, keep: bool, lost: Option<bool>, by: Option<ActorLife>) -> Option<bool> {
         let token = self.token.take()?;
         let mut st = self.inner.state.lock();
+        let was_sent = st.claim_was_sent(self.session, token)?;
+        let head = st.mail.get_mut(&self.session)?.front_mut()?;
+        head.may_have |= was_sent || lost == Some(true);
+        let lost = lost.filter(|_| !keep).map(|may| (head.clone(), may));
         let idle = st.finish_mail(self.session, token, keep)?;
-        if let Some(actor) = sent_by {
+        self.inner.tell_senders(self.session, Vec::from_iter(lost));
+        if let Some(actor) = by {
             self.inner.arm_mail_wait(&mut st, self.session, actor);
         }
         self.inner.interest_changed(&st, self.session);
@@ -1936,7 +1992,7 @@ impl MailWorker {
 impl TurnClaim for MailWorker {
     fn commit(mut self: Box<Self>) {
         let actor = self.receipt_actor.take();
-        if let Some(idle) = self.finish(false, actor) {
+        if let Some(idle) = self.finish(false, None, actor) {
             self.inner.spawn_mail(self.session, idle);
         }
     }
@@ -1957,7 +2013,7 @@ impl TurnClaim for MailWorker {
 
     fn retire_unknown_mail(mut self: Box<Self>, wake_tail: bool) {
         let actor = self.receipt_actor.take().filter(|_| wake_tail);
-        let _ = self.finish(false, actor);
+        let _ = self.finish(false, Some(true), actor);
     }
 
     fn restore_after_unknown_dispatch(self: Box<Self>) {
@@ -1967,7 +2023,7 @@ impl TurnClaim for MailWorker {
 
 impl Drop for MailWorker {
     fn drop(&mut self) {
-        if let Some(idle) = self.finish(!self.may_send, None) {
+        if let Some(idle) = self.finish(!self.may_send, Some(true), None) {
             if self.may_send {
                 tracing::warn!(session = %self.session, "queued mail delivery is unknown");
             }
@@ -2058,21 +2114,15 @@ impl Claim {
             ClaimDisposition::Consumed | ClaimDisposition::Committed
         );
         let entries = std::mem::take(&mut self.entries);
-        let preserve_mail = matches!(disposition, ClaimDisposition::Committed)
-            && self
-                .mail_attempt
-                .as_ref()
-                .is_some_and(|mail| mail.provider_receipt);
-        let (mail_life, riders) = if preserve_mail {
+        // The store has the input, the agent does not: the mail stays claimed
+        // until the verdict of the dispatch.
+        let (mail_life, riders) = if matches!(disposition, ClaimDisposition::Committed) {
             (None, Vec::new())
         } else {
             (self.mail_life.take(), std::mem::take(&mut self.mail))
         };
-        // A refused rider is consumed even if the surrounding turn fails.
-        let mail: Vec<Mail> = riders
-            .into_iter()
-            .filter_map(|(mail, refused)| (!refused.load(Ordering::Relaxed)).then_some(mail))
-            .collect();
+        let unknown = matches!(disposition, ClaimDisposition::RetireUnknownMail { .. })
+            || (self.accepting && matches!(disposition, ClaimDisposition::Consumed));
         if entries.is_empty() && mail_life.is_none() {
             return;
         }
@@ -2131,7 +2181,21 @@ impl Claim {
                     inner.arm_notice_locked(&mut st, self.session);
                 }
             }
+            // True also when a panic ends the actor in the submission.
+            let was_sent = mail_life.and_then(|token| st.claim_was_sent(self.session, token));
             let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
+            let mut mail = Vec::new();
+            for (mut rider, refused) in riders {
+                // A refused rider is consumed even if the surrounding turn fails.
+                let refused = refused.load(Ordering::Relaxed);
+                let restored = matches!(disposition, ClaimDisposition::RestoreWithoutWake);
+                rider.may_have |= (restored || was_sent == Some(true)) && !refused;
+                if !refused && !unknown {
+                    mail.push(rider);
+                } else if mail_idle.is_some() {
+                    inner.tell_senders(self.session, vec![(rider, !refused)]);
+                }
+            }
             if let ClaimDisposition::RetireUnknownMail { wake_tail } = disposition {
                 if wake_tail
                     && mail_idle.is_some()
@@ -2154,9 +2218,7 @@ impl Claim {
         if mail_idle == Some(true)
             && matches!(
                 disposition,
-                ClaimDisposition::Restore
-                    | ClaimDisposition::Consumed
-                    | ClaimDisposition::Committed
+                ClaimDisposition::Restore | ClaimDisposition::Consumed
             )
         {
             inner.spawn_mail(self.session, true);
@@ -2345,6 +2407,7 @@ mod tests {
 
     fn entry(title: &str, status: DelegationStatus, generation: u32) -> NoticeEntry {
         NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation,
             status,
@@ -2400,6 +2463,19 @@ mod tests {
             text.starts_with("2 delegates reported (1 interrupted because the daemon restarted):"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn failed_turn_with_restart_reason_does_not_wake_or_use_ended_text() {
+        let mut e = entry("job", DelegationStatus::Failed, 1);
+        e.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
+        assert!(!left_by_restart(&e));
+        let text = notice_text(std::slice::from_ref(&e));
+        assert!(
+            text.contains("finished: failed (daemon_restarted_ended)"),
+            "{text}"
+        );
+        assert!(!text.contains("its session has ended"), "{text}");
     }
 
     #[test]

@@ -659,6 +659,33 @@ impl Env {
         .map_err(|error| ServiceError::internal(format!("fork task failed: {error}")))?
     }
 
+    async fn inherit_external_root_mark(
+        &self,
+        root: SessionId,
+        id: SessionId,
+        notices: &mut Vec<fleet_core::event::Notice>,
+    ) -> ServiceResult<bool> {
+        let remote = self.deps.canopy.remote_control();
+        let origin = {
+            let _lock = remote.root_lock(root).await;
+            remote.root_mark(root).await?
+        };
+        let marked = origin.unwrap_or(true);
+        if marked {
+            remote.mark_external_root(id).await?;
+        }
+        if origin.is_none() {
+            notices.push(super::plugins::notice(
+                fleet_core::event::Severity::Warning,
+                "fork_origin_unknown",
+                "Fleet cannot read a stored record. This fork keeps its external mark even after repair. \
+                 Its sessions cannot read live GitHub pull requests through Fleet. \
+                 To avoid the mark, start a new local session instead of a fork.",
+            ));
+        }
+        Ok(marked)
+    }
+
     async fn create_inner(
         self: &Arc<Self>,
         ctx: &RequestCtx,
@@ -669,31 +696,16 @@ impl Env {
         options: CreateOptions<'_>,
     ) -> ServiceResult<CreatedSession> {
         let mut notices = Vec::new();
+        let mut external_marked = false;
         if let ChoiceSource::Stored(root, deadline) = choice_source {
-            let remote = self.deps.canopy.remote_control();
-            let mark = async {
-                let origin = remote.root_mark(root).await?;
-                if origin.unwrap_or(true) {
-                    remote.mark_external_root(id).await?;
-                }
-                if origin.is_none() {
-                    notices.push(super::plugins::notice(
-                        fleet_core::event::Severity::Warning,
-                        "fork_origin_unknown",
-                        "Fleet cannot read a stored record. This fork keeps its external mark even after repair. \
-                         Its sessions cannot read live GitHub pull requests through Fleet. \
-                         To avoid the mark, start a new local session instead of a fork.",
-                    ));
-                }
-                Ok::<_, ServiceError>(())
-            };
+            let mark = self.inherit_external_root_mark(root, id, &mut notices);
             // An unused mark is harmless if the fork stops before saving a session.
-            tokio::select! {
+            external_marked = tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => return Err(ServiceError::unavailable("fork request cancelled")),
                 () = tokio::time::sleep_until(deadline) => return Err(ServiceError::unavailable("fork admission timed out")),
                 result = mark => result?,
-            }
+            };
         }
         let CreateOptions {
             fork: fork_request,
@@ -1036,6 +1048,18 @@ impl Env {
                     self.check_compaction_markers(source.id).await?;
                 }
                 let current = self.settled_fork_source(source.id).await?;
+                if !external_marked {
+                    let mark = self.inherit_external_root_mark(current.root, id, &mut notices);
+                    tokio::select! {
+                        biased;
+                        () = ctx.cancel.cancelled() => return Err(ServiceError::unavailable(
+                            "the requesting client disconnected; session start abandoned",
+                        )),
+                        result = mark => {
+                            result?;
+                        }
+                    }
+                }
                 if current.harness != source.harness {
                     return Err(ServiceError::conflict(
                         "the source changed harnesses; retry the fork",
@@ -1285,6 +1309,9 @@ impl Env {
                     guard,
                     commit_check: None,
                     dispatch_fence: None,
+                    followups: lineage
+                        .and_then(|lineage| lineage.admission.as_ref())
+                        .map_or_else(Arc::default, |admission| Arc::clone(&admission.followups)),
                     launch_cancel: lineage.and_then(|lineage| lineage.launch_cancel.clone()),
                     choice_authority: None,
                     usage_stop: None,

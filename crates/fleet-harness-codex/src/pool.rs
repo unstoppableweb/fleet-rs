@@ -528,6 +528,7 @@ impl Quarantine {
             warn!(
                 slot = self.slot,
                 thread = %self.thread_id,
+                other_active_turns = self.process.connection().other_active_turns(&self.thread_id),
                 affected_sessions,
                 cause,
                 "retiring shared codex app-server"

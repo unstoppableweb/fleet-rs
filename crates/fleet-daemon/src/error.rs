@@ -53,7 +53,8 @@ pub struct ServiceError {
     /// Unavailable option or capability on an unsupported error.
     pub unsupported_feature: Option<Box<str>>,
     /// What only a project's mirror has, when that refused its removal.
-    pub local_work: Vec<fleet_core::model::LocalWork>,
+    /// Boxed: this type stays below the size that Clippy permits for an error.
+    pub local_work: Box<[fleet_core::model::LocalWork]>,
     /// Nothing was handed to a session or harness before this error, so a
     /// retry cannot deliver twice (a scheduled send cut off by shutdown this
     /// way stays pending). Never on the wire.
@@ -67,6 +68,7 @@ pub struct ServiceError {
     pub(crate) resume_reply: Option<&'static &'static str>,
     pub(crate) acp_admission_deferred: bool,
     pub(crate) stale_settings: bool,
+    pub(crate) stop_accepted: bool,
     /// This error for the person, when `message` is only for others.
     pub(crate) for_person: Option<Box<Self>>,
 }
@@ -89,13 +91,14 @@ impl ServiceError {
             holder: None,
             actual_state: None,
             unsupported_feature: None,
-            local_work: Vec::new(),
+            local_work: Box::default(),
             not_sent: false,
             unsent_cause: None,
             harness_open: false,
             resume_reply: None,
             acp_admission_deferred: false,
             stale_settings: false,
+            stop_accepted: false,
             for_person: None,
         }
     }
@@ -199,7 +202,8 @@ impl From<ServiceError> for ProtoError {
             holder: e.holder,
             actual_state: e.actual_state,
             unsupported_feature: e.unsupported_feature.map(Into::into),
-            local_work: e.local_work,
+            local_work: e.local_work.into(),
+            stop_accepted: e.stop_accepted,
         }
     }
 }
