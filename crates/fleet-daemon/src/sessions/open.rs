@@ -764,9 +764,7 @@ async fn open_session_inner(
     let credentials = Arc::clone(&env.deps.credentials);
     let mut rechecks = 0;
     let authorized = async {
-        if fork_history.is_none()
-            && let Some(guard) = launch_guard.as_ref()
-        {
+        if let Some(guard) = launch_guard.as_ref() {
             let generation = credentials
                 .settled_check_within(|| guard(), &mut rechecks)
                 .await?;

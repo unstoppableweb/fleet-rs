@@ -1169,20 +1169,28 @@ impl NewGuard {
     }
 
     pub(crate) fn confirm_ingress(&self) -> Result<(), fleet_harness::HarnessError> {
-        if Instant::now() >= self.deadline {
+        Self::check(&self.router, self.deadline)
+    }
+
+    pub(crate) fn ingress_check(&self) -> fleet_harness::spi::OpenCheck {
+        let router = Arc::clone(&self.router);
+        let deadline = self.deadline;
+        Arc::new(move || Self::check(&router, deadline))
+    }
+
+    fn check(router: &Router, deadline: Instant) -> Result<(), fleet_harness::HarnessError> {
+        if Instant::now() >= deadline {
             return Err(fleet_harness::HarnessError::Timeout(
                 "ACP provisional ingress",
             ));
         }
-        if self
-            .router
+        if router
             .inner
             .lock()
             .staged
             .as_ref()
             .is_some_and(|staged| !staged.faulted)
-            && !self
-                .router
+            && !router
                 .claims
                 .as_ref()
                 .is_some_and(|claims| claims.provisional_faulted())

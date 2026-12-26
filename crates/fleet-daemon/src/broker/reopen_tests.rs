@@ -21556,9 +21556,8 @@ async fn cutover_parent_completion_keeps_its_answer_with_an_unresolved_steer() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn a_notice_refused_during_a_fork_stays_pending() {
-    let rig = Rig::new().await;
+/// A root whose one turn has settled, so that it can be forked.
+async fn fork_source(rig: &Rig) -> SessionId {
     let root = rig.root().await;
     // `turn_ended` sees the row before the actor releases its dispatch hold.
     let (settled, release_settled) = rig.kernel.sessions.turn_idle_pause().arm(root);
@@ -21577,6 +21576,45 @@ async fn a_notice_refused_during_a_fork_stays_pending() {
         (!history_pending).then_some(())
     })
     .await;
+    root
+}
+
+#[tokio::test]
+async fn a_guarded_fork_is_repeated_only_before_its_native_request() {
+    use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+
+    for requested in [false, true] {
+        let rig = Box::pin(Rig::new()).await;
+        let root = fork_source(&rig).await;
+        let pid = std::process::id();
+        let start_time = fleet_proc::process_start_time(pid).unwrap();
+        let credentials = &rig.kernel.deps.credentials;
+        let _binding = credentials.bind_process(pid, start_time, root, PermissionMode::Ask);
+        let ctx = RequestCtx {
+            caller: Caller::Session(SessionCaller {
+                evidence: Evidence::Tree,
+                session: Some(root),
+                harness: Some(ProcessIdentity { pid, start_time }),
+            }),
+            ..RequestCtx::internal()
+        };
+        *rig.probe.open_floor_change.lock() = Some((credentials.clone(), requested));
+        let body = RequestBody::ForkSession { id: root };
+        let fork = rig.kernel.handle(&ctx, body).await;
+        assert_eq!(fork.is_err(), requested, "{fork:?}");
+        let opened = rig.probe.sinks.lock().len() - 1;
+        assert_eq!(opened, usize::from(!requested), "requested={requested}");
+        let store = &rig.kernel.deps.store;
+        let left = store.read(fleet_store::forks::reservations).await.unwrap();
+        assert_eq!(left.len(), 0, "requested={requested}: {left:?}");
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_notice_refused_during_a_fork_stays_pending() {
+    let rig = Rig::new().await;
+    let root = fork_source(&rig).await;
     let kernel = &rig.kernel;
     let ctx = RequestCtx::internal();
     let (captured, resume) = kernel.sessions.fork_copy_pause().arm(root);
