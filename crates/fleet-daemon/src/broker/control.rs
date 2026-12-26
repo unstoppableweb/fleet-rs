@@ -85,9 +85,10 @@ impl Inner {
         caller: SessionId,
         args: MessageArgs,
     ) -> Result<Value, ToolError> {
-        // A new run would make recovery refuse the continuation.
-        let child = parse_id(&args.delegate, "delegate")?;
-        if !self.state.lock().runs.contains_key(&child) {
+        // A new run would make recovery refuse the continuation. `message` refuses a wrong ID.
+        let child = parse_id(&args.delegate, "delegate").ok();
+        let child = child.filter(|child| !self.state.lock().runs.contains_key(child));
+        if let Some(child) = child {
             self.sessions.wait_restart_turn(child).await?;
         }
         self.message(caller, args, None).await
