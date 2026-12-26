@@ -1189,6 +1189,9 @@ impl Inner {
         // or the parent's stop cancels it, and the session manager refuses to
         // create a child under a parent that was stopped while it waited.
         let reply: SharedReply = Arc::new(parking_lot::Mutex::new(reply));
+        let followups = authority.as_ref().map_or_else(Arc::default, |authority| {
+            Arc::from(authority.followups.as_slice())
+        });
         // Checked again at launch: a spawn can wait in its tree's queue while
         // its parent is narrowed. A refusal fails the launch, like any other.
         let refused = match &authority {
@@ -1202,9 +1205,6 @@ impl Inner {
         let launched = if let Some(error) = refused {
             Err(error)
         } else {
-            let followups = authority.as_ref().map_or_else(Arc::default, |authority| {
-                Arc::from(authority.followups.as_slice())
-            });
             let launch_guard: Option<SendGuard> = authority.clone().map(|authority| {
                 let inner = Arc::clone(self);
                 let mode = plan.permission_mode;
@@ -1235,7 +1235,7 @@ impl Inner {
                                 record: run.rec.clone(),
                                 reservation,
                                 lineage,
-                                followups,
+                                followups: Arc::clone(&followups),
                             })
                         })
                         .ok_or_else(|| {
@@ -1289,6 +1289,8 @@ impl Inner {
             {
                 if cancelled.is_some() {
                     self.tell_held(child);
+                } else {
+                    self.fail_unsent(child, &followups);
                 }
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(error.clone()));
@@ -1369,6 +1371,7 @@ impl Inner {
                     )
                     .silent(waiting),
                 );
+                self.fail_unsent(child, &followups);
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(error));
                 }
@@ -1883,6 +1886,9 @@ impl Inner {
                 if !st.runs.get(&child).is_some_and(|run| attempt.can_send(run)) {
                     return;
                 }
+                if let Some(authority) = &authority {
+                    self.fail_unsent(child, &authority.followups);
+                }
                 let error = launch_error(&e);
                 self.settle_locked(
                     st,
@@ -1944,6 +1950,9 @@ impl Inner {
                 .get(&child)
                 .is_some_and(|run| attempt.can_send(run) && run.pending_end.is_none())
             {
+                if let Some((_, authority)) = &st.runs[&child].retry_sender {
+                    self.fail_unsent(child, &authority.followups);
+                }
                 self.settle_locked(
                     st,
                     child,

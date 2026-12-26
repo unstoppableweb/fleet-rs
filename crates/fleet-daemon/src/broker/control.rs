@@ -604,23 +604,36 @@ impl Inner {
         tokio::spawn(fail_held(self.deps.store.clone(), followups.to_vec()));
     }
 
+    /// Tells the senders of `followups` that a failed start did not take them,
+    /// and names the still-held ones in any running `fleet_delegate_stop` answer.
+    pub(super) fn fail_unsent(self: &Arc<Self>, child: SessionId, followups: &[Uuid]) {
+        if let Some(&until) = followups.iter().max()
+            && !self.closing()
+        {
+            tokio::spawn(Arc::clone(self).report_held(child, until, Some(followups.to_vec())));
+        }
+    }
+
     /// The same for the messages that came until now and are on their way to
     /// the harness: neither the run nor the queue has them.
     pub(super) fn tell_held(self: &Arc<Self>, child: SessionId) {
-        tokio::spawn(Arc::clone(self).report_held(child, Uuid::now_v7()));
+        tokio::spawn(Arc::clone(self).report_held(child, Uuid::now_v7(), None));
     }
 
-    async fn report_held(self: Arc<Self>, child: SessionId, until: Uuid) {
+    async fn report_held(self: Arc<Self>, child: SessionId, until: Uuid, only: Option<Vec<Uuid>>) {
         // At a shutdown the next start tells the senders.
         if self.closing() {
             return;
         }
         let store = self.deps.store.clone();
         let held = store.read(move |conn| held_followups(conn, child, until));
-        let held = held.await.unwrap_or_else(|error| {
+        let mut held = held.await.unwrap_or_else(|error| {
             tracing::warn!(%child, %error, "Could not read the unsent follow-ups.");
             Vec::new()
         });
+        if let Some(only) = &only {
+            held.retain(|id| only.contains(id));
+        }
         if held.is_empty() {
             return;
         }
@@ -987,7 +1000,7 @@ impl Inner {
             (taken, starting)
         };
         let unsent = async || {
-            Arc::clone(self).report_held(child, asked).await;
+            Arc::clone(self).report_held(child, asked, None).await;
             let mut ids = unsent.lock().clone();
             ids.sort_unstable();
             ids.dedup();
