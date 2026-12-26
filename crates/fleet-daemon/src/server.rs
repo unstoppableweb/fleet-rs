@@ -69,6 +69,14 @@ mod idle;
 mod peer;
 #[cfg(unix)]
 pub(crate) use peer::ListPeer;
+#[cfg(all(
+    test,
+    feature = "ext-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) fn test_peer(root: crate::ctx::ProcessIdentity) -> ListPeer {
+    ListPeer(root, u32::MAX - 1)
+}
 #[cfg(any(unix, windows))]
 mod sub;
 #[cfg(windows)]

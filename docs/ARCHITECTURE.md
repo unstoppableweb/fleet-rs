@@ -11377,6 +11377,19 @@ The Cargo feature `ext-host` of `fleetd` is off by default. It adds the module
 `fleet_daemon::ext_worker`, which starts and supervises workers. Nothing calls
 the module yet.
 
+**Extension admission.** On Linux and macOS, the same feature adds a read-only
+check for a tool call. No request uses it yet. The daemon verifies the local
+peer, the credential and a live full-access session with a dedicated process.
+It checks the session's own selection under the selection lock. The plugin must
+be on. The approval must be current, settled and valid for tools (§10, Extension
+consent). A project default cannot substitute for a session approval.
+
+The daemon reads the complete stored root into a bounded file map. It checks
+the root digest, manifest grants and tool name against that same map and takes
+the component bytes from it. Arguments must be a JSON object. Admission does
+not start a worker or authorize a later write. Dispatch must check the caller
+and selection again before it sends the first byte. There is no panel caller.
+
 The worker takes one argument: the pid of its parent. It exits with status 1
 if the argument is missing, if the pid is not its parent, or if it cannot start
 the check. It compares the pid every 20 ms, also during a compile or a call, and
