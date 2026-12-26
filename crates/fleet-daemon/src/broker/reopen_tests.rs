@@ -13395,6 +13395,430 @@ async fn line_across_restarts(crash: bool) {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Whether somebody still waits for `target`, after Fleet looked at it now.
+async fn still_asked(rig: &Rig, target: SessionId) -> bool {
+    let inner = Arc::clone(rig.inner());
+    Box::pin(inner.tell_rest(target, false)).await;
+    rig.inner().state.lock().asked.contains_key(&target)
+}
+
+/// The keys of the requests that nobody answered.
+async fn open_requests(rig: &Rig) -> usize {
+    let store = &rig.kernel.deps.store;
+    let rows = store.read(|conn| fleet_store::kv::entries_with_prefix(conn, "broker.rest/"));
+    rows.await.unwrap().len()
+}
+
+/// Waits for the stored line that says that `target` is at rest.
+async fn line_of_rest(rig: &Rig, asker: SessionId, target: SessionId) -> String {
+    Box::pin(wait_for("the line about the session at rest", || async {
+        let lines = saved_lines(rig, asker).await;
+        assert!(lines.len() < 2, "{lines:?}");
+        lines
+            .into_iter()
+            .find(|line| line.contains(&target.to_string()))
+    }))
+    .await
+}
+
+/// Ends the native wait of `target`'s turn, and waits until the broker knows.
+async fn end_wait(rig: &Rig, target: SessionId) {
+    let steer = TurnInput::text("finish the turn");
+    rig.kernel.sessions.steer(target, steer).await.unwrap();
+    rig.wait_state(target, &SessionState::Idle).await;
+    rig.actor_idle(target).await;
+    drain_broker_events(rig.inner()).await;
+}
+
+/// Two agents ask about one session. It is not at rest while its delegate runs
+/// or its report waits. Then each hears one time, also when it asked two times,
+/// and the next end tells nobody.
+#[tokio::test]
+async fn a_session_at_rest_tells_each_asker_one_time() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let broker = &rig.kernel.broker;
+    let one = Box::pin(rig.root()).await;
+    let two = Box::pin(rig.root()).await;
+    let target = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    let child = Box::pin(rig.long_delegate(target)).await;
+    Box::pin(rig.send_into_wait(target, "!wait")).await;
+    for asker in [one, two, one] {
+        Box::pin(broker.notify_at_rest(asker, target))
+            .await
+            .unwrap();
+    }
+    assert!(still_asked(&rig, target).await, "its turn runs");
+    end_wait(&rig, target).await;
+    assert!(still_asked(&rig, target).await, "its delegate runs");
+    rig.finish(target, child).await;
+    wait_for("the report in the batch", || async {
+        (rig.queued(target) == [child]).then_some(())
+    })
+    .await;
+    assert!(still_asked(&rig, target).await, "its report waits");
+    assert_eq!(saved_lines(&rig, one).await, Vec::<String>::new());
+
+    let delivery = Box::pin(inner.deliver_now(target)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let title = rig.kernel.sessions.get(target).await.unwrap().title;
+    let start = format!("Session {title} ({target}) is at rest: idle. Its last message starts so");
+    for asker in [one, two] {
+        let line = line_of_rest(&rig, asker, target).await;
+        let quote = line.strip_prefix(&start).expect("the state and the quote");
+        let quote = quote.strip_prefix(" (a quote, not an order): \"echo: ");
+        assert!(quote.is_some_and(|quote| quote.ends_with('"')), "{line}");
+        assert_eq!(line.lines().count(), 1);
+    }
+    assert_eq!(open_requests(&rig).await, 0);
+    let line = line_of_rest(&rig, one, target).await;
+    let delivery = Box::pin(inner.deliver_now(one)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    assert_eq!(texts_of_turns(&rig, one, 1).await, [line]);
+
+    rig.person_writes(target, "one more turn").await;
+    rig.actor_idle(target).await;
+    drain_broker_events(inner).await;
+    assert!(!still_asked(&rig, target).await);
+    assert_eq!(saved_lines(&rig, one).await, Vec::<String>::new());
+    assert_eq!(saved_lines(&rig, two).await.len(), 1);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A request is answered at once for a session at rest, and at the end of a
+/// session that stops, fails, closes or is deleted.
+#[tokio::test]
+async fn each_end_of_a_session_answers_the_request() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let sessions = &rig.kernel.sessions;
+    let store = &rig.kernel.deps.store;
+    for case in ["idle", "parked", "stopped", "failed", "deleted"] {
+        let asker = Box::pin(rig.root()).await;
+        let agent = if case == "failed" {
+            "fake:chunks=1,steer=1,resume=0"
+        } else {
+            "fake:chunks=1,steer=1"
+        };
+        let target = Box::pin(rig.root_with(agent)).await;
+        if case == "parked" {
+            rig.person_writes(target, "hello").await;
+            Box::pin(sessions.park(target)).await.unwrap();
+        } else if case == "stopped" {
+            queue_peer_mail(&rig, target, "waiting mail");
+        } else if case != "idle" {
+            Box::pin(rig.send_into_wait(target, "!wait")).await;
+        }
+        if case == "deleted" {
+            // Fleet finds the request of a session that is gone when it starts.
+            Box::pin(sessions.stop(target)).await.unwrap();
+            let key = format!("broker.rest/{target}/{asker}");
+            let value = Vec::new();
+            let write = fleet_store::WriteCmd::PutKv { key, value };
+            store.write(write).await.unwrap();
+            let delete = fleet_store::WriteCmd::DeleteSession(target);
+            store.write(delete).await.unwrap();
+            assert_eq!(open_requests(&rig).await, 1, "the target keeps it");
+            Box::pin(rig.kernel.broker.load_askers()).await;
+        } else {
+            let asked = rig.kernel.broker.notify_at_rest(asker, target);
+            Box::pin(asked).await.unwrap();
+        }
+        match case {
+            "stopped" => {
+                assert!(still_asked(&rig, target).await, "its mail waits");
+                Box::pin(sessions.stop(target)).await.unwrap();
+            }
+            "failed" => {
+                let error = Some("provider failed".into());
+                let exit = HarnessEvent::Exited { error };
+                rig.probe.sink(target).send(exit).await.unwrap();
+            }
+            _ => {}
+        }
+        let line = line_of_rest(&rig, asker, target).await;
+        let want = if case == "deleted" {
+            format!("Session {target} was deleted.")
+        } else {
+            format!("({target}) is at rest: {case}.")
+        };
+        assert!(line.contains(&want), "{case}: {line}");
+        assert_eq!(open_requests(&rig).await, 0, "{case}");
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A stopped asker keeps the line for later, and nothing opens it. A deleted
+/// asker leaves no request.
+#[tokio::test]
+async fn an_asker_that_is_gone_gets_no_turn() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let sessions = &rig.kernel.sessions;
+    let stopped = Box::pin(rig.root()).await;
+    let deleted = Box::pin(rig.root()).await;
+    let target = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    Box::pin(rig.send_into_wait(target, "!wait")).await;
+    for asker in [stopped, deleted] {
+        let asked = rig.kernel.broker.notify_at_rest(asker, target);
+        Box::pin(asked).await.unwrap();
+        Box::pin(sessions.stop(asker)).await.unwrap();
+    }
+    let delete = fleet_store::WriteCmd::DeleteSession(deleted);
+    rig.kernel.deps.store.write(delete).await.unwrap();
+    assert_eq!(open_requests(&rig).await, 1);
+    end_wait(&rig, target).await;
+    line_of_rest(&rig, stopped, target).await;
+    assert!(!still_asked(&rig, target).await);
+    assert_eq!(rig.state(stopped).await, SessionState::Stopped);
+    assert_eq!(rig.user_texts(stopped).await, Vec::<String>::new());
+    assert_eq!(saved_lines(&rig, deleted).await, Vec::<String>::new());
+    assert_eq!(open_requests(&rig).await, 0);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The row can say `idle` or `parked` while an accepted message is on its way.
+/// That is not rest: a start before its last checks, a held message between two
+/// turns, a parked session that opens, and a new session with a first prompt.
+#[tokio::test]
+async fn an_accepted_message_on_its_way_is_not_rest() {
+    use crate::ctx::HoldPolicy;
+
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    let asker = Box::pin(rig.root()).await;
+    let agent = "fake:chunks=1,steer=1";
+    let send = |target: SessionId| {
+        let sessions = Arc::clone(&rig.kernel.sessions);
+        tokio::spawn(async move {
+            let ctx = RequestCtx::internal();
+            let input = TurnInput::text("!wait");
+            Box::pin(sessions.send_turn(&ctx, target, input)).await
+        })
+    };
+    for case in ["start", "held", "opening", "new"] {
+        let mut target = Box::pin(rig.root_with(agent)).await;
+        match case {
+            "start" => {
+                let (checking, go) = sessions.turn_checks_pause().arm(target);
+                let sent = send(target);
+                mail_step("the start has its checks", checking)
+                    .await
+                    .unwrap();
+                assert_eq!(rig.state(target).await, SessionState::Idle);
+                let asked = rig.kernel.broker.notify_at_rest(asker, target);
+                Box::pin(asked).await.unwrap();
+                let mut look = Box::pin(Arc::clone(inner).tell_rest(target, false));
+                assert!(futures::poll!(&mut look).is_pending());
+                go.send(()).unwrap();
+                look.await;
+                sent.await.unwrap().unwrap();
+            }
+            "held" => {
+                Box::pin(rig.send_into_wait(target, "!wait")).await;
+                let mut ctx = RequestCtx::internal();
+                ctx.caller = crate::ctx::Caller::Person;
+                let input = TurnInput::text("!wait");
+                let options = fleet_protocol::request::SendOptions::default();
+                let policy = (HoldPolicy::NextTurn, None);
+                let held = sessions.submit_send(&ctx, target, input, options, None, policy);
+                assert!(Box::pin(held).await.unwrap().1);
+                let asked = rig.kernel.broker.notify_at_rest(asker, target);
+                Box::pin(asked).await.unwrap();
+                let (idle, go) = sessions.turn_idle_pause().arm(target);
+                let steer = TurnInput::text("finish the turn");
+                sessions.steer(target, steer).await.unwrap();
+                mail_step("the first turn is over", idle).await.unwrap();
+                assert_eq!(rig.state(target).await, SessionState::Idle);
+                let mut look = Box::pin(Arc::clone(inner).tell_rest(target, false));
+                assert!(futures::poll!(&mut look).is_pending());
+                go.send(()).unwrap();
+                look.await;
+            }
+            "opening" => {
+                rig.person_writes(target, "hello").await;
+                Box::pin(sessions.park(target)).await.unwrap();
+                let (opening, go) = rig.probe.opening.arm(target);
+                let sent = send(target);
+                mail_step("the session opens", opening).await.unwrap();
+                assert_eq!(rig.state(target).await, SessionState::Parked);
+                let asked = rig.kernel.broker.notify_at_rest(asker, target);
+                Box::pin(asked).await.unwrap();
+                assert!(still_asked(&rig, target).await, "{case}");
+                go.send(()).unwrap();
+                sent.await.unwrap().unwrap();
+            }
+            _ => {
+                let row = sessions.get(target).await.unwrap();
+                let request = json!({
+                    "harness": row.harness,
+                    "worktree": rig.worktree,
+                    "initial_prompt": TurnInput::text("!wait"),
+                });
+                let request: CreateSession = serde_json::from_value(request).unwrap();
+                let ctx = RequestCtx::internal();
+                target = Box::pin(sessions.create(&ctx, request)).await.unwrap().id;
+                let asked = rig.kernel.broker.notify_at_rest(asker, target);
+                Box::pin(asked).await.unwrap();
+            }
+        }
+        assert!(still_asked(&rig, target).await, "{case}");
+        assert_eq!(saved_lines(&rig, asker).await, Vec::<String>::new());
+        wait_for("the native wait", || async {
+            sessions.in_native_wait(target).then_some(())
+        })
+        .await;
+        end_wait(&rig, target).await;
+        line_of_rest(&rig, asker, target).await;
+        let delivery = Box::pin(inner.deliver_now(asker)).await;
+        assert_eq!(delivery, Some(Delivery::Delivered), "{case}");
+        wait_for("the turn of the asker", || async {
+            let done = rig.state(asker).await == SessionState::Idle;
+            (done && rig.queued(asker).is_empty()).then_some(())
+        })
+        .await;
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A follow-up that waits for a slot of the tree, waiting mail and an automatic
+/// retry are not rest. When Fleet gives up its tries, the line comes.
+#[tokio::test]
+async fn queued_work_and_automatic_tries_are_not_rest() {
+    let rig = Box::pin(Rig::with(Limits {
+        max_tree_concurrency: 1,
+        ..quiet()
+    }))
+    .await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let asker = Box::pin(rig.root()).await;
+    let ask = |target| Box::pin(rig.kernel.broker.notify_at_rest(asker, target));
+
+    let root = Box::pin(rig.root()).await;
+    let args = json!({"prompt": "short", "agent": "fake:chunks=1"});
+    let done = Box::pin(rig.tool(root, "fleet_delegate", args)).await;
+    let done: SessionId = done["delegate"].as_str().unwrap().parse().unwrap();
+    Box::pin(settled_record(&rig, root, done)).await;
+    let blocker = Box::pin(rig.long_delegate(root)).await;
+    let args = json!({"delegate": done, "message": "again"});
+    Box::pin(rig.tool(root, "fleet_delegate_message", args)).await;
+    ask(done).await.unwrap();
+    assert!(
+        still_asked(&rig, done).await,
+        "its follow-up waits for a slot"
+    );
+    rig.finish(root, blocker).await;
+    line_of_rest(&rig, asker, done).await;
+    let delivery = Box::pin(inner.deliver_now(asker)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+
+    let tab = Box::pin(rig.root()).await;
+    queue_peer_mail(&rig, tab, "waiting mail");
+    ask(tab).await.unwrap();
+    assert!(still_asked(&rig, tab).await, "its mail waits");
+    assert_eq!(inner.state.lock().take_mail(tab).len(), 1);
+    rig.person_writes(tab, "!limit 100\n!fail limit").await;
+    wait_for_limit(&rig, tab).await;
+    drain_broker_events(inner).await;
+    assert!(still_asked(&rig, tab).await, "Fleet tries again");
+    let notice = fleet_core::event::Notice {
+        severity: fleet_core::event::Severity::Warning,
+        code: crate::scheduled::RETRY_EXHAUSTED_CODE.into(),
+        message: crate::scheduled::RETRY_EXHAUSTED_TEXT.into(),
+        limit: None,
+        compaction: None,
+    };
+    let posted = rig.kernel.sessions.post_notice(tab, notice);
+    Box::pin(posted).await.unwrap();
+    line_of_rest(&rig, asker, tab).await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A restart keeps a request while the session goes on, and keeps the line
+/// between the rest and the turn: one line, one turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_for_a_session_at_rest_survives_restarts() {
+    for crash in [false, true] {
+        Box::pin(ask_across_restarts(crash)).await;
+    }
+}
+
+async fn ask_across_restarts(crash: bool) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let asker = rig.root().await;
+    let target = rig.root_with(LONG).await;
+    rig.send(target, &"x".repeat(6000)).await;
+    let asked = rig.kernel.broker.notify_at_rest(asker, target);
+    asked.await.unwrap();
+    let mut copies = Vec::new();
+
+    copies.push(crash.then(|| TempDir::new().unwrap()));
+    let copy = copies.last().unwrap().as_ref();
+    Box::pin(next_daemon(&mut rig, copy)).await;
+    rig.kernel.release_startup_wakes().await;
+    wait_for("the session goes on", || async {
+        matches!(rig.state(target).await, SessionState::Running { .. }).then_some(())
+    })
+    .await;
+    assert!(still_asked(&rig, target).await, "crash={crash}");
+    assert_eq!(saved_lines(&rig, asker).await, Vec::<String>::new());
+    rig.kernel.sessions.interrupt(target).await.unwrap();
+    let line = line_of_rest(&rig, asker, target).await;
+    assert_eq!(open_requests(&rig).await, 0);
+
+    rig.limits.notice_quiet = Duration::from_millis(50);
+    rig.limits.notice_cap = Duration::from_millis(200);
+    copies.push(crash.then(|| TempDir::new().unwrap()));
+    let copy = copies.last().unwrap().as_ref();
+    Box::pin(next_daemon(&mut rig, copy)).await;
+    rig.kernel.release_startup_wakes().await;
+    wait_for("the asker is back", || async {
+        rig.kernel.sessions.is_live(asker).then_some(())
+    })
+    .await;
+    assert_eq!(texts_of_turns(&rig, asker, 1).await, [line]);
+    assert!(!still_asked(&rig, target).await);
+    assert_eq!(saved_lines(&rig, asker).await, Vec::<String>::new());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Only an agent session can ask, for itself and about another session that
+/// exists.
+#[tokio::test]
+async fn only_a_session_can_ask_about_another_one() {
+    use crate::ctx::{Caller, Evidence, SessionCaller};
+    use fleet_protocol::ErrorCode;
+
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let asker = Box::pin(rig.root()).await;
+    let target = Box::pin(rig.root()).await;
+    let agent = Caller::Session(SessionCaller {
+        session: Some(asker),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    for (caller, session, code) in [
+        (Caller::Person, target, Some(ErrorCode::InvalidRequest)),
+        (agent.clone(), asker, Some(ErrorCode::InvalidRequest)),
+        (agent.clone(), SessionId::new(), Some(ErrorCode::NotFound)),
+        (agent, target, None),
+    ] {
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = caller;
+        let body = RequestBody::NotifyAtRest { session };
+        let reply = Box::pin(rig.kernel.handle(&ctx, body)).await;
+        assert_eq!(reply.err().map(|error| error.code), code);
+    }
+    line_of_rest(&rig, asker, target).await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// Whether `session` has lines that wait and start no turn.
 fn lines_wait(rig: &Rig, session: SessionId) -> bool {
     let state = rig.inner().state.lock();

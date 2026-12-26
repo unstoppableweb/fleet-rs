@@ -305,6 +305,7 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::CreateSessionWithTurn(..)
         | R::CreateSessionWithTurnAndSubscribe(..)
         | R::SendTurn { .. }
+        | R::NotifyAtRest { .. }
         | R::Steer { .. }
         | R::Interrupt { .. }
         | R::RespondApproval { .. }

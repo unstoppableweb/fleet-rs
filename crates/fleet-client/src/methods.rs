@@ -1801,6 +1801,12 @@ impl Client {
             .await
     }
 
+    /// Tells the calling agent session one time when `session` is at rest.
+    pub async fn notify_at_rest(&self, session: SessionId) -> Result<()> {
+        self.acknowledged(RequestBody::NotifyAtRest { session })
+            .await
+    }
+
     /// Start a daemon-owned job or read its private result.
     pub async fn background_job(
         &self,

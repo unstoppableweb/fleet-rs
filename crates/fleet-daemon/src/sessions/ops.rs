@@ -1348,6 +1348,10 @@ impl Env {
             && let Some(hooks) = self.hooks()
         {
             hooks.told(id, notice.message.clone()).await;
+        } else if notice.code == crate::scheduled::RETRY_EXHAUSTED_CODE
+            && let Some(hooks) = self.hooks()
+        {
+            hooks.gave_up(id);
         }
         loop {
             let changed = self.index.slot_changed();

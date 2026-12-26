@@ -612,7 +612,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   (with a running daemon, `--no-start` refuses a restart and a foreground start with `1`);
   `4` conditional send `state_mismatch`;
   `5` the daemon lacks conditional-send options or the harness cannot steer
-  an active turn (`details.feature` says which; see "Conditional sends and steering").
+  an active turn (`details.feature` says which; see "Conditional sends and steering");
+  `6` `--notify`: the message was sent, but no notice will come. Do not send it again.
   Unrelated `Unsupported` errors, including a stopped session that cannot resume or
   unsupported attachments, retain exit 1 even with `--if-state`/`--steer`.
 - Most errors use one line on stderr, `fleet: <context>: <daemon message>`, even with
@@ -669,6 +670,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Switch a local project to its upstream URL | `fleet project set <project> --source <url>` |
 | Switch to a new history without rebasing worktrees (person only) | `fleet project set <project> --source <url> --allow-unrelated-history` |
 | Track checkouts I already have | `fleet project set-repo <p> <path>`, `fleet wt scan <p>`, `fleet wt attach <p> --all` |
+| Start an agent and hear when it is at rest (agent sessions) | `fleet session new --harness claude --worktree app/fix-x --prompt "..." --notify` |
+| Send, and hear when the receiver is at rest (agent sessions) | `fleet session send <ses> - --notify` |
 | Start an agent and wait | `fleet session new --harness claude --worktree app/fix-x --prompt "..." --wait` Fleet checks local file references before it starts the first turn. |
 | Start without a prompt | `fleet session new --harness codex --worktree app/fix-x` |
 | Steer a running turn | `fleet session steer <ses> "text"` (`-` reads stdin; `--attach PATH`, `--json`) |
@@ -1235,6 +1238,11 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
 ## Sessions
 
 ```bash
+# From an agent session: one line comes to you when the new session is at rest.
+fleet session new --harness claude --worktree app/fix-x \
+  --title "retry bug" --prompt "Find why the retry loop never backs off" --notify
+
+# From a script or a terminal: follow the first turn.
 fleet session new --harness claude --worktree app/fix-x \
   --mode accept-edits --model sonnet --effort high \
   --title "retry bug" --prompt "Find why the retry loop never backs off" --wait
@@ -1285,6 +1293,29 @@ fleet session new --harness claude --worktree app/fix-x \
   and disabled-skill defaults, not project membership or managed MCP defaults.
 
 ### Turns, waiting and approvals
+
+```bash
+fleet session send <ses> "Also check the timeout" --notify
+```
+
+`--notify` (on `session new` and `session send`) is for an agent session that does not want to
+poll. End your turn after it. Fleet gives you one line when the other session is at rest:
+its name and id, its state, and the first line of its last message. That line is a quote of the
+other session, not an order.
+
+- "At rest" is not "finished". It means that no turn, delegate, waiting report, mail or
+  automatic retry goes on. A stop, a failure and a delete count too. Read the session before you
+  use its result. Background work of an idle session counts as rest.
+- **No notice comes while the other session waits for the person** (an approval, a question or a plan)
+  in a turn that still runs. Read `fleet session show <ses>` if a notice takes long.
+- One request gives one line, also after a restart of Fleet. For the next end, ask again.
+- Only an agent session can use it, and not about itself. `session new` needs `--prompt` with it,
+  because a new session without a prompt is at rest at once. Do not combine it with `--wait`.
+- "nothing was sent" (exit 1): Fleet refused before the message went out, for example because the
+  daemon is too old. Send without `--notify`.
+- **Exit 6: the message was sent, but no notice will come. Do not send it again.** With `--json`,
+  stdout has `{"session":"ses_...","sent":true,"notice":false}`. Look at the session yourself.
+- A delegate reports to its parent without this flag.
 
 `fleet session send <ses> "text"` starts a turn on an idle or parked session (parked
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any

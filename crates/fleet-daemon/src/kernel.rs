@@ -2688,6 +2688,15 @@ impl Kernel {
                 .interrupt_from_request(session, scope, admission)
                 .await
                 .map(|()| S::Ok),
+            R::NotifyAtRest { session } => {
+                let Some(&asker) = ctx.caller.session() else {
+                    return Err(ServiceError::invalid("only an agent session can ask"));
+                };
+                let auth = self.reach.authority(&ctx.caller).await;
+                self.reach.check_reach(&auth, session).await?;
+                let asked = self.broker.notify_at_rest(asker, session).await;
+                asked.map(|()| S::Ok)
+            }
             R::DismissPlan { session, request } => {
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_approval(&auth, session).await?;
@@ -3697,6 +3706,7 @@ impl Kernel {
                 let _ = tokio::time::timeout(RECOVERY_WAKE_LIMIT, self.recovered.cancelled()).await;
             }
             self.broker.release_startup_wakes();
+            self.broker.load_askers().await;
         }
     }
 

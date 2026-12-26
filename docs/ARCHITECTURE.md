@@ -10507,6 +10507,34 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     what waited for the person (`SessionHooks::limit_retried`). The end of the
     retry then delivers it, or keeps it when the retry fails at the limit
     again. A turn of the person carries reports at each time.
+  - *A session at rest.* `notify_at_rest {session}` is a request of an agent
+    session for itself: Fleet tells it one time when `session` is at rest. The
+    line joins the batch as one of Fleet's own lines: its name and id, its
+    state, and the first line of its last message (at most 200 bytes) as a
+    quote. A caller without a session, a request about itself and a session
+    out of reach are refused. `fleet session new|send --notify` sends the
+    message first and then this request. An old daemon does not serve the
+    method, so the command refuses before it sends. It is a request and not a
+    field of the send, because an old daemon ignores a field without a word.
+    - *At rest* means that nothing goes on without a person. `stopped`,
+      `failed` and a deleted session are at rest. `idle` and `parked` are at
+      rest when no accepted message is on its way, no delegate and no run of its
+      own is open, and no automatic retry is due after a usage limit. For an
+      idle session, no report, line or mail may wait. `Inner::tell_rest` alone
+      decides this. It reads the row after an answer of the actor, which starts
+      its accepted and held messages first.
+    - It is not "finished": background work of an idle session counts as rest.
+      A turn that waits for an approval, an answer or a plan decision still
+      runs, so no line comes until it ends.
+    - Fleet looks when the request comes, and at each end of a turn, a session,
+      a delegate, a delivery and the automatic tries. An in-memory map gates
+      this, so a session that nobody asked about costs one lookup.
+    - *One request, one line.* The request is the `kv` key
+      `broker.rest/<target>/<asker>`: the same request two times is one. The
+      write that stores the line deletes the key. A start of Fleet loads the
+      keys after the interrupted sessions go on. The delete of the asker
+      deletes its keys. The key of a deleted target stays, and the next look
+      says "was deleted".
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked

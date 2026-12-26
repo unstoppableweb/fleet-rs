@@ -346,9 +346,13 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             idempotency_key,
             if_busy,
             wait,
+            notify,
             source,
         } => {
             let id = session_id(&session)?;
+            if notify {
+                check_notify(&client, Some(id)).await?;
+            }
             let source_label = source.map(Into::into);
             let input = TurnInput::text(prompt_text(text)?).with_attachments(
                 attach
@@ -383,6 +387,9 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 .submit_turn(id, input, options, if_busy, meta, source_label)
                 .await
                 .context("send turn")?;
+            if notify && let Some(code) = ask_notify(ctx, &client, id).await? {
+                return Ok(code);
+            }
             let turn = match submission {
                 TurnSubmission::Started(turn) => turn,
                 TurnSubmission::Replayed(turn, state) => {
@@ -1040,7 +1047,35 @@ async fn create_with_route_notice<T>(
     dispatch(request).await
 }
 
+/// Refuses `--notify` before the message goes out.
+async fn check_notify(client: &Client, target: Option<SessionId>) -> Result<()> {
+    if !client.manifest().serves_method("notify_at_rest") {
+        bail!("this fleetd is too old for --notify; nothing was sent");
+    }
+    let caller = client.daemon_status().await?.caller;
+    let caller = caller.and_then(|caller| caller.session);
+    if caller.is_none() || caller == target {
+        bail!("--notify tells an agent session of Fleet about another one; nothing was sent");
+    }
+    Ok(())
+}
+
+/// Asks after the message went out. Exit code 6: do not send it again.
+async fn ask_notify(ctx: &Ctx, client: &Client, target: SessionId) -> Result<Option<ExitCode>> {
+    let Err(error) = client.notify_at_rest(target).await else {
+        return Ok(None);
+    };
+    if ctx.json {
+        json(&serde_json::json!({"session": target, "sent": true, "notice": false}))?;
+    }
+    note(&format!("sent, but no notice will come: {error}"));
+    Ok(Some(ExitCode::from(6)))
+}
+
 async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
+    if args.notify {
+        check_notify(client, None).await?;
+    }
     let worktree = match &args.worktree {
         Some(text) => Some(resolve::worktree(client, text).await?),
         None => None,
@@ -1145,6 +1180,11 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
     })
     .await
     .context("create session")?;
+    if args.notify
+        && let Some(code) = ask_notify(ctx, client, session.id).await?
+    {
+        return Ok(code);
+    }
 
     let Some(input) = followed else {
         if ctx.json {

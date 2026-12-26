@@ -127,6 +127,7 @@ pub(crate) use person_send::PersonSendResponse;
 mod read;
 #[cfg(test)]
 mod reopen_tests;
+mod rest;
 mod routes;
 mod settle;
 mod spawn;
@@ -456,7 +457,9 @@ impl Inner {
     pub(crate) fn interest_changed(&self, st: &State, session: SessionId) {
         self.interest.set(
             session,
-            st.notices.contains_key(&session) || st.mail.contains_key(&session),
+            st.notices.contains_key(&session)
+                || st.mail.contains_key(&session)
+                || st.asked.contains_key(&session),
         );
     }
 
@@ -498,9 +501,15 @@ impl SessionHooks for Hooks {
     fn told(&self, session: SessionId, text: String) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             if let Some(inner) = self.0.upgrade() {
-                inner.told(session, text, true).await;
+                inner.told(session, text, true, None).await;
             }
         })
+    }
+
+    fn gave_up(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.check_rest(session, true);
+        }
     }
 
     fn limit_retried(&self, session: SessionId) {

@@ -624,6 +624,18 @@ Parameter lists, defaults and limits: [references/tools.md](references/tools.md)
 
 ## Standard flow
 
+If you are an agent session with the `fleet` command, let Fleet tell you when another session
+is at rest, and do not poll. The MCP tools do not have this option:
+
+```bash
+fleet session new --harness claude --worktree app/fix-x --prompt "..." --notify
+fleet session send <ses> "..." --notify
+```
+
+You get one line in a later turn. "At rest" is not "finished", and exit code 6 means "sent, but
+no notice will come": do not send again. The `fleet-cli` skill has the rules. A delegate from
+`fleet_delegate` reports without it. In all other cases:
+
 1. `fleet_projects` (or `fleet_project_add` with `path`/`url`) to get a `prj_` id.
 2. `fleet_worktree_create {project}` to get a `wt_` id (isolated branch; `fleet_worktree_reuse {project}` takes a recycled checkout instead). To use a
    checkout the user already has: `fleet_worktree_scan`, then `fleet_worktree_attach`.

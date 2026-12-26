@@ -684,6 +684,7 @@ impl Inner {
         if redo {
             self.spawn_delivery(parent);
         }
+        self.check_rest(parent, false);
         outcome
     }
 

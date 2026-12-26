@@ -797,6 +797,11 @@ pub enum RequestBody {
         /// The exact proposal to withdraw.
         request: RequestId,
     },
+    /// Tells the calling agent session one time when `session` is at rest. `Ok`.
+    NotifyAtRest {
+        /// The session to wait for.
+        session: SessionId,
+    },
     /// Releases the harness process, keeping the session resumable. `Ok`.
     ParkSession {
         /// Session to park.
@@ -2058,6 +2063,7 @@ impl RequestBody {
         "dismiss_plan",
         "list_extension_approvals",
         "edit_extension_approval",
+        "notify_at_rest",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2106,6 +2112,7 @@ impl RequestBody {
             Self::Interrupt { .. } => "interrupt",
             Self::RespondApproval { .. } => "respond_approval",
             Self::DismissPlan { .. } => "dismiss_plan",
+            Self::NotifyAtRest { .. } => "notify_at_rest",
             Self::ParkSession { .. } => "park_session",
             Self::StopSession { .. } => "stop_session",
             Self::GetTranscript { .. } => "get_transcript",

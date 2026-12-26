@@ -103,7 +103,9 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
             HookEvent::Turn(t, stamp) => {
                 #[cfg(test)]
                 inner.gates.turn.pause(t.session).await;
+                let session = t.session;
                 inner.on_turn_end(t, stamp).await;
+                inner.check_rest(session, false);
             }
             HookEvent::UnchargedReleased {
                 session,
@@ -125,6 +127,7 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
                 #[cfg(test)]
                 inner.gates.end.pause(event.session).await;
                 inner.on_session_end(&event, scope, shutting_down);
+                inner.check_rest(event.session, false);
                 #[cfg(test)]
                 inner.gates.ended.pause(event.session).await;
             }
@@ -906,7 +909,13 @@ impl Inner {
 
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
     /// Its key is stored first: the input that carries the line deletes it, a reopen loads it.
-    pub(super) async fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+    pub(super) async fn told(
+        self: &Arc<Self>,
+        to: SessionId,
+        text: String,
+        lost: bool,
+        done: Option<String>,
+    ) {
         let there = matches!(self.sessions.get_optional(to).await, Ok(Some(_)));
         if !there || self.delivery.get().is_none() {
             return;
@@ -922,6 +931,7 @@ impl Inner {
             value: text.clone().into_bytes(),
         }];
         write.extend(old.iter().map(|(key, _)| WriteCmd::DeleteKv(key.clone())));
+        write.extend(done.map(WriteCmd::DeleteKv));
         if let Err(error) = store.write(WriteCmd::Batch(write)).await {
             tracing::warn!(session = %to, %error, "could not save a line for an agent");
         }
@@ -1930,7 +1940,7 @@ impl Inner {
                 .then(|| (record.status, record.reason.clone().unwrap_or_default()));
             if let Some((status, reason)) = &not_started {
                 let line = not_started_line(child, *status == DelegationStatus::Failed, reason);
-                Box::pin(inner.told(generation.parent, line, false)).await;
+                Box::pin(inner.told(generation.parent, line, false, None)).await;
             }
             let finish = |st: &mut State, state| {
                 let run = st.runs.get_mut(&child).filter(|run| same_run(run))?;
@@ -1957,6 +1967,7 @@ impl Inner {
                 return;
             };
             inner.follow(settled);
+            inner.check_rest(child, false);
             for waiter in waiters {
                 let _ = waiter.send(confirmed);
             }
@@ -2367,6 +2378,7 @@ impl Inner {
         } = settled;
         self.repin(repin);
         self.launch(launched);
+        self.check_rest(repin, false);
         if let Some(parent) = notify {
             if let Some(ack) = legacy_ack {
                 let inner = Arc::clone(self);
@@ -3310,6 +3322,7 @@ impl Inner {
             news || waiting
         };
         self.repin(parent);
+        self.check_rest(parent, false);
         if wake {
             self.arm_notice(parent);
         }

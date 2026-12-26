@@ -1410,7 +1410,7 @@ impl Inner {
                     // Before the child leaves the count: its parent then goes on.
                     if let Some(parent) = tell {
                         let line = super::settle::not_started_line(child, failed, reason);
-                        Box::pin(self.told(parent, line, false)).await;
+                        Box::pin(self.told(parent, line, false, None)).await;
                     }
                     self.finish_rowless_launch(child, reservation);
                     return true;

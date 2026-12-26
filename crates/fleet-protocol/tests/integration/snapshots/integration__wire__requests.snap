@@ -151,3 +151,4 @@ expression: "lines.join(\"\\n\")"
 {"type":"request","data":{"id":147,"body":{"method":"dismiss_plan","params":{"session":"ses_0000000000000000000000030c","request":"req_0000000000000000000000060o"}}}}
 {"type":"request","data":{"id":148,"body":{"method":"list_extension_approvals","params":{"after":null}}}}
 {"type":"request","data":{"id":149,"body":{"method":"edit_extension_approval","params":{"key":{"scope":{"project":"prj_00000000000000000000000104"},"id":"notes","generation":1},"action":"seen"}}}}
+{"type":"request","data":{"id":150,"body":{"method":"notify_at_rest","params":{"session":"ses_0000000000000000000000030c"}}}}

@@ -329,6 +329,9 @@ pub trait SessionHooks: Send + Sync + 'static {
         Box::pin(std::future::ready(()))
     }
 
+    /// Fleet has no more automatic tries for `session`.
+    fn gave_up(&self, _session: SessionId) {}
+
     /// The retry after a usage limit started: at its end the agent gets what waits.
     fn limit_retried(&self, _session: SessionId) {}
 

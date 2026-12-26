@@ -3572,6 +3572,112 @@ async fn session_send_held_json_and_wait() {
     }
 }
 
+/// `--notify` refuses before the message goes out. When only the request for
+/// the notice fails, exit code 6 says that the message is out.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_send_notify_never_looks_like_a_failed_send() {
+    use fleet_core::{SessionId, Timestamp, TurnId};
+    use fleet_protocol::{
+        ClientMessage, Epoch, Manifest, ProtoError, RequestBody, Response, ResponseBody,
+        ServerMessage,
+    };
+    use futures::{SinkExt as _, StreamExt as _};
+    use serde_json::json;
+
+    let session = SessionId::new();
+    let session_arg = session.to_string();
+    let refused = "nothing was sent";
+    for (case, caller, code, error) in [
+        ("old daemon", Some(SessionId::new()), 1, refused),
+        ("person", None, 1, refused),
+        ("itself", Some(session), 1, refused),
+        (
+            "no notice",
+            Some(SessionId::new()),
+            6,
+            "sent, but no notice will come",
+        ),
+        ("asked", Some(SessionId::new()), 0, ""),
+    ] {
+        let mut manifest = Manifest::current();
+        if case == "old daemon" {
+            manifest.methods.retain(|method| method != "notify_at_rest");
+        }
+        let args = ["--json", "session", "send", &session_arg, "hi", "--notify"];
+        let run = async |mut command: tokio::process::Command| command.output().await.unwrap();
+        let output = run_with_scripted_daemon(&args, manifest, run, async move |mut peer, _| {
+            let mut methods = Vec::new();
+            while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
+                methods.push(request.body.method());
+                let reply = match request.body {
+                    RequestBody::DaemonStatus => {
+                        let kind = if caller.is_some() {
+                            "session"
+                        } else {
+                            "person"
+                        };
+                        let status = json!({
+                            "daemon": {"pid": 2, "version": "fake", "started_at": Timestamp(0)},
+                            "epoch": Epoch(1),
+                            "uptime_ms": 0,
+                            "counters": fleet_protocol::DaemonCounters::default(),
+                            "caller": {"kind": kind, "session": caller},
+                        });
+                        let status = serde_json::from_value(status).unwrap();
+                        Response::ok(request.id, ResponseBody::DaemonStatus(status))
+                    }
+                    RequestBody::SendTurn { session: id, .. } => {
+                        assert_eq!(id, session);
+                        let turn = TurnId::new();
+                        Response::ok(request.id, ResponseBody::TurnStarted { turn })
+                    }
+                    RequestBody::NotifyAtRest { session: id } => {
+                        assert_eq!(id, session);
+                        if case == "asked" {
+                            Response::ok(request.id, ResponseBody::Ok)
+                        } else {
+                            Response::err(request.id, ProtoError::conflict("the store is busy"))
+                        }
+                    }
+                    other => panic!("{case}: {}", other.method()),
+                };
+                peer.send(ServerMessage::Response(reply)).await.unwrap();
+            }
+            let want: &[&str] = match case {
+                "old daemon" => &[],
+                "person" | "itself" => &["daemon_status"],
+                _ => &["daemon_status", "send_turn", "notify_at_rest"],
+            };
+            assert_eq!(methods, want, "{case}");
+        })
+        .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{case}: {stderr}");
+        assert!(stderr.contains(error), "{case}: {stderr}");
+        if code == 6 {
+            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let want = json!({"session": session, "sent": true, "notice": false});
+            assert_eq!(reply, want);
+        }
+    }
+}
+
+/// A new session without a prompt is at rest at once, so `--notify` needs one.
+#[test]
+fn session_new_notify_needs_a_prompt() {
+    let home = fleet_test_tempdir::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_fleet"))
+        .args(["--no-start", "session", "new", "--harness", "fake"])
+        .args(["--cwd", ".", "--notify"])
+        .env("FLEET_HOME", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--prompt"), "{stderr}");
+}
+
 #[tokio::test]
 async fn session_send_replayed_turn() {
     use fleet_protocol::{ClientMessage, Manifest, RequestBody, encode_message_into};

@@ -93,6 +93,7 @@ expression: "serde_json::to_string_pretty(&welcome).unwrap()"
         "move_session",
         "move_worktree",
         "move_worktree_group",
+        "notify_at_rest",
         "open_canopy_web",
         "open_remote_pairing",
         "open_session",
