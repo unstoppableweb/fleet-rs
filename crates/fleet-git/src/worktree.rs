@@ -353,6 +353,17 @@ async fn has_deliberate_lock(mirror: &Path, path: &Path) -> Result<bool, GitErro
     }
 }
 
+/// Whether Git never ended the add of this registration: its own lock is there,
+/// and no index, which Git writes when the folder is full.
+pub async fn add_unfinished(mirror: &Path, admin: &str) -> io::Result<bool> {
+    let dir = admin_dir(mirror, admin);
+    match tokio::fs::read_to_string(dir.join("locked")).await {
+        Ok(reason) => Ok(reason.trim() == "initializing" && is_missing(&dir.join("index"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Deletes what a failed `worktree add` left at `path`, and its registration.
 /// Git refuses a path that is already registered, and it links the folder it
 /// makes to a new registration before it fills it. So that link proves that the

@@ -5242,7 +5242,8 @@ updates instead:
   create the branch (`git branch <branch> <base>`) →
   `git --git-dir=<mirror> worktree add <path> <branch>` → `Ready`.
   A restart or replay adopts a folder that Git linked to its registration
-  (Git writes that link before it fills the folder). It never deletes a
+  (Git writes that link before it fills the folder), but not while Git's own
+  lock says that the add never ended (`initializing`, and no index). It never deletes a
   folder: without the link nothing proves that Fleet made it. The row becomes
   `Failed` and its reason names the path; `fleet wt rm --force` clears both.
   A lookup error fails the row, too.
