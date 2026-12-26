@@ -43,8 +43,8 @@
 //! (`KERN_PROC_PID`) to read a process's start time and parent, and
 //! `libc::proc_listpids` to list a process group's members (see
 //! [`identity`]), libproc's process listing and path queries for checkout
-//! holders (see [`holders`]), and the single `rustix` `kevent` call of the
-//! kqueue reaper. Linux reads `/proc` and uses `unsafe` to register a leader's
+//! holders (see [`holders`]), `libc::proc_pid_rusage` to read a running child's
+//! memory use, and the single `rustix` `kevent` call of the kqueue reaper. Linux reads `/proc` and uses `unsafe` to register a leader's
 //! `pidfd` with tokio (`AsyncFd::register`). Every block has a local safety
 //! comment.
 

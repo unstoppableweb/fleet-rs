@@ -205,6 +205,35 @@ async fn guarded_start_distinguishes_pipe_setup_from_refusal() {
     assert!(matches!(kind, ExitKind::Code(7) | ExitKind::Signal(9)));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn peak_memory_is_read_only_while_the_child_runs() {
+    let supervisor = Supervisor::new();
+    let mut child = supervisor.spawn(sh("read -r line")).unwrap();
+    let bytes = child.peak_memory().unwrap().unwrap();
+    assert!((64 * 1024..64 * 1024 * 1024).contains(&bytes), "{bytes}");
+    drop(child.take_stdin());
+    child.wait().await.unwrap();
+    assert!(child.peak_memory().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn address_space_limit_applies_to_the_running_child() {
+    let supervisor = Supervisor::new();
+    let mut child = supervisor
+        .spawn(sh("read -r line; ulimit -S -v; ulimit -H -v"))
+        .unwrap();
+    child.limit_address_space(1 << 30).unwrap().unwrap();
+    drop(child.take_stdin());
+    let mut out = String::new();
+    let mut stdout = child.take_stdout().unwrap();
+    stdout.read_to_string(&mut out).await.unwrap();
+    assert_eq!(out, "1048576\n1048576\n");
+    child.wait().await.unwrap();
+    assert!(child.limit_address_space(1 << 30).is_none());
+}
+
 thread_local! {
     pub(crate) static UNKNOWN_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

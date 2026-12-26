@@ -1,5 +1,4 @@
 mod engine;
-mod limits;
 mod preflight;
 
 use std::io::{self, Read, Write};
@@ -12,8 +11,8 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use data_encoding::{BASE64, HEXLOWER};
 use engine::{Operation, Response, Runtime, Scope};
+use fleet_protocol::extension::{MAX_COMPONENT, MAX_FRAME, PARENT_CHECK_MS};
 use fleet_protocol::{Codec, Frame, FrameCodec};
-use limits::{MAX_COMPONENT, MAX_FRAME, PARENT_CHECK_MS};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::codec::{Decoder, Encoder};

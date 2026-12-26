@@ -4074,6 +4074,10 @@ that harness is gone or at its usage limit and costs no model call.
   - The supervisor samples and records a child's identity while its gate
     is open. Deregistration removes the record that matches its token.
     A child that is already reaped gets no record.
+  - `Child::peak_memory` (Linux, macOS) and `Child::limit_address_space`
+    (Linux) use the pid only under the same gate lock, and only while the
+    child is seen running. They send no signal.
+    A memory value that cannot be read is an error, never zero.
   - The restart's orphan sweep (`children.json`) signals nothing. It reads
     each record (identity: pid and start time) and finds it a survivor (the
     leader, or a member of its group that started no earlier, read with the
@@ -11393,6 +11397,9 @@ paths, precompiled code or plugin consent decisions. Its inputs are:
    or the string `event`. A trap removes only the affected store. A closed
    scope loses its state. End of input releases all stores and compiled code.
 
+The module `fleet_protocol::extension` holds all limits of the worker. A record
+of an earlier extension worker does not delay the start of an ACP adapter.
+
 One process has at most four stores. Each has one linear memory of at most
 64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
 The 256 MiB total bounds linear memory, not process RSS. Instantiation and
@@ -11403,13 +11410,14 @@ declared sizes and not the upload. Memories and tables get their data at `open`.
 Epochs cannot stop compilation, and the worker does not limit its own process
 memory. The process that starts it must bound the time and the memory. The
 planned limit is 1 GiB. On macOS that process can only check the memory in
-short intervals, so this is not a hard limit. 50 ms is the planned interval,
-not a bound. The highest value within 50 ms after 1 GiB was 1,148 MiB, with one
-or two runs for each input. The largest growth within 50 ms was 724 MiB, so the
-estimated worst case is 1,748 MiB for the measured inputs. The measurement ran
-on a loaded machine, so an idle machine can show faster growth. Production use
-needs independent process supervision, compile limits, admission checks and
-panel validation. To reproduce the components, run
+short intervals, so this is not a hard limit. The planned interval is 20 ms
+(`WATCH_INTERVAL`), and it must not be longer than 50 ms. Neither value is a
+bound: a check can be late. The highest value within 50 ms after 1 GiB was
+1,148 MiB, with one or two runs for each input. The largest growth within 50 ms
+was 724 MiB, so the estimated worst case is 1,748 MiB for the measured inputs.
+The measurement ran on a loaded machine, so an idle machine can show faster
+growth. Production use needs independent process supervision, compile limits,
+admission checks and panel validation. To reproduce the components, run
 `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
 
 The catalog uses the existing Claude, Codex or source layout when a plugin

@@ -643,6 +643,7 @@ impl Pool {
                             Some(adapter) => adapter.is_empty() || adapter == key.agent.as_str(),
                             None => {
                                 record.label != "codex app-server"
+                                    && record.label != "fleet-ext-host"
                                     && record
                                         .label
                                         .strip_prefix("claude:")
@@ -1791,6 +1792,7 @@ mod tests {
         let agent = Arc::new(agent());
         for (label, blocked) in [
             ("codex app-server", false),
+            ("fleet-ext-host", false),
             ("acp:other", false),
             ("unknown", true),
         ] {
