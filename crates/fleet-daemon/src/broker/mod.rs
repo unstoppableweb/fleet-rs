@@ -249,7 +249,6 @@ pub(crate) struct Inner {
     /// skip the broker for the (vast majority of) turn ends and turn starts
     /// that concern nobody.
     interest: Interest,
-    told_woke: Interest,
     /// Pause points for tests (see [`Gates`]).
     #[cfg(test)]
     pub(crate) gates: Gates,
@@ -1146,7 +1145,6 @@ impl Broker {
             routes: Arc::new(ToolRoutes::default()),
             events,
             interest: Interest::default(),
-            told_woke: Interest::default(),
             #[cfg(test)]
             gates: Gates::default(),
             #[cfg(feature = "test-support")]

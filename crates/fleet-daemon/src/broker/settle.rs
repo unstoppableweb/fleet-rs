@@ -886,12 +886,14 @@ impl Inner {
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
     pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
         let mut st = self.state.lock();
-        let woke = lost && self.told_woke.contains(to);
-        // In a run, a line that waits would keep the run open.
-        let skip = st.away.get(&to) == Some(&Away::Stopped) || (woke && st.runs.contains_key(&to));
-        if skip || self.delivery.get().is_none() {
+        // In a run, a line that waits would keep the run open: so one turn for each run.
+        let run = st.runs.get(&to).map(|run| run.rec.generation);
+        let again = run.is_some() && st.told_turns.get(&to).is_some_and(|told| told.1 == run);
+        let stopped = st.away.get(&to) == Some(&Away::Stopped);
+        if stopped || (lost && again) || self.delivery.get().is_none() {
             return;
         }
+        let news = if lost { Hold::Lost } else { Hold::No };
         st.told += 1;
         let entry = NoticeEntry {
             unconfirmed_children: Vec::new(),
@@ -901,9 +903,9 @@ impl Inner {
             status: DelegationStatus::Failed,
             title: CompactString::default(),
             reason: None,
-            timing: ReportTiming::Queued(self.deps.clock.now()),
+            timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
             busy_steer_at: None,
-            hold: [Hold::No, Hold::ForPerson][usize::from(woke || st.away.contains_key(&to))],
+            hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
             told: Some(text),
         };
         let now = tokio::time::Instant::now().into_std();
