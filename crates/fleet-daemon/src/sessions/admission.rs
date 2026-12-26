@@ -65,7 +65,7 @@ use fleet_harness::CloseMode;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
-use super::actor::{CallError, ClosePolicy, Command};
+use super::actor::{CallError, CloseCmd, ClosePolicy, Command};
 use super::env::{Admitted, Env, Hold};
 use super::index::EvictionClaim;
 use super::pool::{Lane, LivePermit, LivePool};
@@ -645,14 +645,16 @@ fn make_room(
 async fn evict(claim: &EvictionClaim, policy: ClosePolicy) -> Result<(), CallError> {
     claim
         .live()
-        .call(|reply| Command::Close {
-            mode: CloseMode::Park,
-            policy,
-            reply,
-            ancestor: false,
-            tree_stop: None,
-            accepted: None,
-            guard: None,
+        .call(|reply| {
+            Command::Close(Box::new(CloseCmd {
+                mode: CloseMode::Park,
+                policy,
+                reply,
+                ancestor: false,
+                tree_stop: None,
+                accepted: None,
+                guard: None,
+            }))
         })
         .await
 }
