@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -465,7 +465,7 @@ impl Env {
+         // the scheduler holds a send before it reserves it.
+         if restart_continuation.is_none()
+             && !plan.scheduled
+-            && matches!(provenance, Provenance::Agent { .. } | Provenance::System)
++            && matches!(provenance, Provenance::Agent { .. } | Provenance::System | Provenance::Human)
+             && self.restart_turns.owed(id) != Some(false)
+         {
+             let limit = Instant::now() + RESTART_SEND_WAIT;

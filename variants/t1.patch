@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/scheduled.rs b/crates/fleet-daemon/src/scheduled.rs
+--- a/crates/fleet-daemon/src/scheduled.rs
++++ b/crates/fleet-daemon/src/scheduled.rs
+@@ -2144,7 +2144,7 @@ impl ScheduledSendService {
+         // steers) running a turn: wait here, in line, without a slot.
+         let wait = if open.sending.contains(&session) {
+             Some(false)
+-        } else if self.sessions.restart_turns().owed(session) != Some(false) {
++        } else if self.sessions.restart_turns().owed(session) == Some(true) {
+             // Before the reservation, and without the limit of a settling session.
+             Some(true)
+         } else {

@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -463,7 +463,7 @@ impl Env {
+         self.check_open().map_err(ServiceError::not_sent)?;
+         // Only the person goes before the continuation. Reports have their own hold, and
+         // the scheduler holds a send before it reserves it.
+-        if restart_continuation.is_none()
++        if false && restart_continuation.is_none()
+             && !plan.scheduled
+             && matches!(provenance, Provenance::Agent { .. } | Provenance::System)
+             && self.restart_turns.owed(id) != Some(false)

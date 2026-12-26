@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/interrupted.rs b/crates/fleet-daemon/src/sessions/interrupted.rs
+--- a/crates/fleet-daemon/src/sessions/interrupted.rs
++++ b/crates/fleet-daemon/src/sessions/interrupted.rs
+@@ -1134,7 +1134,7 @@ impl SessionManager {
+                                 .await
+                                 .map(|_| ());
+                         }
+-                        if automatic && let Some(ids) = env.restart_turns.0.lock().as_mut() {
++                        if false && let Some(ids) = env.restart_turns.0.lock().as_mut() {
+                             ids.remove(&id);
+                         }
+                         Ok::<_, ServiceError>((id, result))

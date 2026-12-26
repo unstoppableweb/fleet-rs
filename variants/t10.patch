@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/kernel.rs b/crates/fleet-daemon/src/kernel.rs
+--- a/crates/fleet-daemon/src/kernel.rs
++++ b/crates/fleet-daemon/src/kernel.rs
+@@ -3660,7 +3660,8 @@ impl Kernel {
+         *self.sessions.restart_turns().0.lock() = None;
+         let (sessions, ended) = (Arc::clone(&self.sessions), self.recovered.clone());
+         tokio::spawn(async move {
+-            let _ = tokio::time::timeout(RECOVERY_TURN_LIMIT, ended.cancelled()).await;
++            let _ = RECOVERY_TURN_LIMIT;
++            ended.cancelled().await;
+             *sessions.restart_turns().0.lock() = Some(HashSet::new());
+         });
+         let kernel = Arc::clone(self);

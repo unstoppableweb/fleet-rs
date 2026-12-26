@@ -1,0 +1,11 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -162,7 +162,6 @@ impl Inner {
+         let owed = self.sessions.restart_turns().owed(child) != Some(false);
+         if owed && restart.is_none() && !self.state.lock().runs.contains_key(&child) {
+             self.check_message_reach(caller, &processes, child).await?;
+-            self.sessions.wait_restart_turn(child).await?;
+             self.caller(caller).await?;
+         }
+         let op = args.operation.unwrap_or_default();

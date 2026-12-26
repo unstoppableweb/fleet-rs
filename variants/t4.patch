@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -813,10 +813,10 @@ impl Env {
+         };
+         tokio::select! {
+             biased;
++            ended = owed => return ended,
+             () = caller.cancelled() => return Err(self.send_cancelled()),
+             () = self.deps.shutdown.cancelled() => return Err(ServiceError::shutting_down()),
+             () = super::actor::sleep_until_opt(until) => {}
+-            ended = owed => ended.map_err(ServiceError::not_sent)?,
+         }
+         if until.is_some_and(|until| Instant::now() >= until) {
+             let error = "Fleet continues this session after a restart; send again in a minute";

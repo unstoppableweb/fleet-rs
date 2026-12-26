@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -804,7 +804,7 @@ impl Env {
+                             check_state(id, (&row.state).into(), options)?;
+                         }
+                     }
+-                    Ok(_) => break,
++                    Ok(_) => {}
+                     Err(_) => {} // Not a cleared record: read again.
+                 }
+                 tokio::time::sleep(BUSY_POLL).await;

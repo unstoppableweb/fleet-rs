@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -800,7 +800,7 @@ impl Env {
+                 match self.get_optional_session(id).await {
+                     Ok(Some(row)) if owes_restart_turn(&row) => {
+                         // `Starting`: recovery opens it now.
+-                        if row.state != SessionState::Starting {
++                        if row.state != SessionState::Parked || true {
+                             check_state(id, (&row.state).into(), options)?;
+                         }
+                     }

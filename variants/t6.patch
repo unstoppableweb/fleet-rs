@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -467,6 +467,8 @@ impl Env {
+             && !plan.scheduled
+             && matches!(provenance, Provenance::Agent { .. } | Provenance::System)
+             && self.restart_turns.owed(id) != Some(false)
++            && (self.index.live(id).is_some()
++                || check_state(id, SessionStateKind::Parked, options).is_ok())
+         {
+             let limit = Instant::now() + RESTART_SEND_WAIT;
+             let limit = limit.min(request.wait.response_deadline().unwrap_or(limit));

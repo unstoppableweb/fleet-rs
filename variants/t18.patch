@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -470,7 +470,7 @@ impl Env {
+         {
+             let limit = Instant::now() + RESTART_SEND_WAIT;
+             let limit = limit.min(request.wait.response_deadline().unwrap_or(limit));
+-            let until = plan.mail.is_none().then_some(limit);
++            let until = (limit < Instant::now()).then_some(limit);
+             Box::pin(self.wait_restart_turn(id, options, request.caller, until)).await?;
+         }
+         let files = Some(input.attachments.clone());

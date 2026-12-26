@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/scheduled.rs b/crates/fleet-daemon/src/scheduled.rs
+--- a/crates/fleet-daemon/src/scheduled.rs
++++ b/crates/fleet-daemon/src/scheduled.rs
+@@ -2146,7 +2146,7 @@ impl ScheduledSendService {
+             Some(false)
+         } else if self.sessions.restart_turns().owed(session) != Some(false) {
+             // Before the reservation, and without the limit of a settling session.
+-            Some(true)
++            Some(false)
+         } else {
+             match self.sessions.activity(session) {
+                 Activity::Settling => Some(false),

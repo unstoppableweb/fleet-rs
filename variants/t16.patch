@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/interrupted.rs b/crates/fleet-daemon/src/sessions/interrupted.rs
+--- a/crates/fleet-daemon/src/sessions/interrupted.rs
++++ b/crates/fleet-daemon/src/sessions/interrupted.rs
+@@ -46,7 +46,7 @@ impl RestartTurns {
+ 
+ pub(super) fn owes_restart_turn(row: &Session) -> bool {
+     row.interrupted.as_deref().is_some_and(|record| {
+-        record.mid_turn && !record.continued && record.cause != InterruptionCause::UsageLimit
++        record.mid_turn && record.cause != InterruptionCause::UsageLimit
+     })
+ }
+ 
