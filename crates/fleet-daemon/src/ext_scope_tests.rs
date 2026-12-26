@@ -721,6 +721,17 @@ impl Calls {
         assert_eq!(reply["output"]["tool"]["Ok"], expected, "{reply}");
     }
 
+    async fn leave_at(&self, rig: &Fixture, gate: &Gate) {
+        let (reached, release) = gate.arm(rig.id);
+        let mut call = Box::pin(self.invoke(rig));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut call => panic!("call ended before the pause: {result:?}"),
+        }
+        drop(call);
+        let _ = release.send(());
+    }
+
     async fn replace(&self, rig: &Fixture, edit: impl AsyncFnOnce()) {
         let first = rig.scope().await;
         let (reached, release) = AFTER_REPLY.arm(rig.id);
@@ -855,6 +866,36 @@ async fn a_large_argument_starts_nothing() {
     assert_eq!(result, denied(false));
     assert!(calls.dispatch.0.lock().await.is_none());
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_departure_before_invoke_preserves_the_worker_without_running_the_tool() {
+    for gate in [&DURING_START, &AFTER_WRITE] {
+        let rig = approved().await;
+        let mut calls = Calls::new();
+        calls.workers.pause_start = Some(rig.id);
+        calls.leave_at(&rig, gate).await;
+        calls.workers.pause_start = None;
+        calls.count(&rig, "1").await;
+        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_caller_preserves_both_stores_and_never_replays_an_invoke() {
+    let rig = approved().await;
+    let other = approved().await;
+    let calls = Calls::new();
+    calls.count(&other, "1").await;
+    calls.leave_at(&rig, &BEFORE_WRITE).await;
+    calls.count(&rig, "1").await;
+    calls.leave_at(&rig, &AFTER_WRITE).await;
+    calls.count(&other, "2").await;
+    calls.count(&rig, "3").await;
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+    rig.kernel.shutdown().await;
+    other.kernel.shutdown().await;
 }
 
 #[tokio::test]
