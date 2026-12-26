@@ -35,6 +35,18 @@ pub fn valid_slack_id(id: &str) -> bool {
     (1..=1024).contains(&id.len())
 }
 
+/// Maximum UTF-8 byte length of a hosted client message ID (`userMessageId`).
+pub const MAX_HOSTED_MESSAGE_ID_BYTES: usize = 256;
+
+/// Checks that a hosted client message ID is non-empty, not blank, within
+/// [`MAX_HOSTED_MESSAGE_ID_BYTES`], and free of control characters.
+#[must_use]
+pub fn valid_hosted_message_id(id: &str) -> bool {
+    !id.trim().is_empty()
+        && id.len() <= MAX_HOSTED_MESSAGE_ID_BYTES
+        && !id.chars().any(char::is_control)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessagingMode {

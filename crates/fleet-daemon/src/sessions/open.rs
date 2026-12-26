@@ -34,8 +34,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::actor::{
-    Actor, ActorParts, COMMAND_CAPACITY, CallError, ClosePolicy, Command, Emitter, FirstTurn,
-    FirstTurnFailed, Startup, initial_prompt_failed,
+    Actor, ActorParts, COMMAND_CAPACITY, CallError, CloseCmd, ClosePolicy, Command, Emitter,
+    FirstTurn, FirstTurnFailed, Startup, initial_prompt_failed,
 };
 use super::admission::Wait;
 use super::endpoint;
@@ -764,9 +764,7 @@ async fn open_session_inner(
     let credentials = Arc::clone(&env.deps.credentials);
     let mut rechecks = 0;
     let authorized = async {
-        if fork_history.is_none()
-            && let Some(guard) = launch_guard.as_ref()
-        {
+        if let Some(guard) = launch_guard.as_ref() {
             let generation = credentials
                 .settled_check_within(|| guard(), &mut rechecks)
                 .await?;
@@ -1479,15 +1477,14 @@ async fn open_session_inner(
     let actor_env = Arc::clone(&env);
     let task = tokio::spawn(async move {
         // A selection change that landed while the harness was opening.
-        if is_fork {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                actor_env.sync_plugin_generation(live_id),
-            )
-            .await;
+        let sync = actor_env.sync_plugin_generation(live_id);
+        actor.pending_copies = if is_fork {
+            tokio::time::timeout(Duration::from_secs(5), sync)
+                .await
+                .unwrap_or(true)
         } else {
-            actor_env.sync_plugin_generation(live_id).await;
-        }
+            sync.await
+        };
         actor.run().await;
     });
     #[cfg(any(test, feature = "test-support"))]
@@ -1568,13 +1565,16 @@ async fn open_session_inner(
                 },
             )
         };
-        let close = live.call(|reply| Command::Close {
-            mode,
-            policy,
-            reply,
-            ancestor: false,
-            tree_stop: None,
-            guard: None,
+        let close = live.call(|reply| {
+            Command::Close(Box::new(CloseCmd {
+                mode,
+                policy,
+                reply,
+                ancestor: false,
+                tree_stop: None,
+                accepted: None,
+                guard: None,
+            }))
         });
         if is_fork {
             let _ = tokio::time::timeout(Duration::from_secs(30), close).await;

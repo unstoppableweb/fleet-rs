@@ -457,8 +457,9 @@ impl Inner {
         };
         let rec = self.check_descendant(&me, rec).await?;
 
+        let unstarted = rec.status.is_terminal() && rec.results.is_empty();
         let result = match args.generation {
-            Some(g) => {
+            Some(g) if !(unstarted && g == rec.generation) => {
                 let mut result = rec.result_of(g).cloned();
                 if result.is_none() && self.delivery.get().is_some() {
                     let id = fleet_store::broker_delivery::GenerationId {
@@ -481,7 +482,7 @@ impl Inner {
                     rec.results.len()
                 )))?)
             }
-            None => rec.latest_result().cloned(),
+            _ => rec.latest_result().cloned(),
         };
         let current_generation = rec.generation;
         let mut out = json!({
@@ -512,6 +513,8 @@ impl Inner {
                 }
                 out["note"] =
                     json!("no run has finished yet; a completion notice will arrive when it does");
+            } else if let Some(reason) = &rec.reason {
+                out["reason"] = json!(reason);
             }
             return Ok(out);
         };
@@ -520,6 +523,9 @@ impl Inner {
         out["result_status"] = json!(result.status.as_str());
         if let Some(reason) = &result.reason {
             out["reason"] = json!(reason);
+        }
+        if !result.unconfirmed_children.is_empty() {
+            out["unconfirmed_children"] = json!(result.unconfirmed_children);
         }
         let text = match result.item {
             Some(item) => self.answer_text(child, item).await?.unwrap_or_default(),
@@ -531,11 +537,17 @@ impl Inner {
             .unwrap_or(MAX_OUTPUT_PAGE)
             .clamp(MIN_OUTPUT_PAGE, MAX_OUTPUT_PAGE);
         fit_answer(&mut out, &text, offset, limit)?;
-        if rec.parent == caller
-            && self.delivery.get().is_some()
-            && let Some(batch) = self.state.lock().notices.get_mut(&caller)
-        {
-            batch.output_read((child, result.generation));
+        if rec.parent == caller && self.delivery.get().is_some() {
+            let mut state = self.state.lock();
+            let key = (child, result.generation);
+            if let Some(batch) = state.notices.get_mut(&caller) {
+                batch.output_read(key);
+            }
+            if let Some(run) = state.runs.get_mut(&caller)
+                && run.unresolved_delivery.contains(&key)
+            {
+                run.read_reports.insert(key);
+            }
         }
         Ok(out)
     }

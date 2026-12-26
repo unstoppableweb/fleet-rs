@@ -838,6 +838,9 @@ impl Inner {
         // that starts meanwhile is refused instead of landing in a checkout
         // that is about to be trashed.
         let (_busy, _draining, row) = self.claim(id, force)?;
+        if !force && let Some(broker) = self.broker.get().and_then(std::sync::Weak::upgrade) {
+            broker.settle_worktree_mail(id, false).await?;
+        }
         let project = self.project(row.project_id).await?;
         let path_done = self
             .state
@@ -888,7 +891,14 @@ impl Inner {
     /// Fresh `git status` (the cache may be stale): uncommitted work is
     /// never discarded without `force`.
     pub(super) async fn refuse_if_dirty(&self, row: &Worktree) -> ServiceResult<()> {
-        match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
+        let mut checked = fleet_git::status::status_for_removal(&self.deps.git, &row.path).await;
+        if checked.as_ref().is_ok_and(|(st, _)| !st.is_dirty()) {
+            let keep = super::reuse::kept_roots(&self.project(row.project_id).await?);
+            let ignored =
+                fleet_git::status::refuse_ignored_files(&self.deps.git, &row.path, &keep).await;
+            checked = ignored.and(checked);
+        }
+        match checked {
             Ok((st, _)) => refuse_dirty(row, &st),
             Err(GitError::RemovalRefused(why)) => Err(ServiceError::conflict(format!(
                 "worktree {} was not recycled: {why}. Use --force to recycle it anyway",
@@ -939,13 +949,24 @@ impl Inner {
                             {
                                 return Err(refuse("it has or may have local submodule data"));
                             }
+                            let keep = super::reuse::kept_roots(project);
+                            match fleet_git::status::refuse_ignored_files(
+                                &self.deps.git,
+                                &row.path,
+                                &keep,
+                            )
+                            .await
+                            {
+                                Err(GitError::RemovalRefused(why)) => return Err(refuse(&why)),
+                                checked => checked.map_err(map_git)?,
+                            }
                             if !fleet_git::reaper::DirectoryPin::open(&row.path)
                                 .await
                                 .is_ok_and(|current| current == pin)
                             {
                                 return Err(refuse("checkout directory changed"));
                             }
-                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin)));
+                            return Ok(Teardown::Checkout(pin.require_unlocked(&admin, keep)));
                         }
                         return Err(refuse(
                             "it is not the checkout that fleet made for this worktree",
@@ -1266,6 +1287,15 @@ impl Inner {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => admin.map(|_| None),
                     Err(e) => Err(format!("cannot check .git during create recovery: {e}")),
                 };
+                let checkout = match checkout {
+                    Ok(Some(admin)) => {
+                        match worktree::add_unfinished(&project.mirror_path, &admin).await {
+                            Ok(unfinished) => Ok((!unfinished).then_some(admin)),
+                            Err(e) => Err(format!("cannot check the lock of an add: {e}")),
+                        }
+                    }
+                    other => other,
+                };
                 if let Err(reason) = checkout {
                     self.mark_failed_with_group_leave(&row, reason, true).await;
                 } else if let Ok(Some(admin)) = checkout {
@@ -1300,14 +1330,20 @@ impl Inner {
                         .publish(EventBody::WorktreeUpserted(published));
                 } else {
                     // Git links its folder to the mirror before it fills it.
-                    // Without that link nothing proves who made this folder.
+                    // Without that link nothing proves who made this folder,
+                    // and an add that never ended left files out.
                     let reason = match tokio::fs::symlink_metadata(&row.path).await {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => registered
                             .map_or_else(
                                 || "interrupted".to_owned(),
                                 |kept| format!("create interrupted; registration kept for {kept}"),
                             ),
-                        _ => format!("create interrupted; files kept at {}", row.path.display()),
+                        _ => format!(
+                            "create interrupted; look into the folder first; files kept at {}. If no Git \
+                             still works there and nothing in it is needed: `fleet wt rm {} --force`",
+                            row.path.display(),
+                            row.id
+                        ),
                     };
                     self.mark_failed_with_group_leave(&row, reason, true).await;
                     tracing::warn!(worktree = %row.id, "recovered interrupted create: marked failed");

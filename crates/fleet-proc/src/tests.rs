@@ -205,6 +205,70 @@ async fn guarded_start_distinguishes_pipe_setup_from_refusal() {
     assert!(matches!(kind, ExitKind::Code(7) | ExitKind::Signal(9)));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn peak_memory_is_read_only_while_the_child_runs() {
+    let supervisor = Supervisor::new();
+    let mut child = supervisor.spawn(sh("echo ready; read -r line")).unwrap();
+    // Right after the start, the shell can still have only a few pages.
+    let mut line = String::new();
+    let mut stdout = BufReader::new(child.take_stdout().unwrap());
+    stdout.read_line(&mut line).await.unwrap();
+    assert_eq!(line, "ready\n");
+    let bytes = child.peak_memory().unwrap().unwrap();
+    assert!((64 * 1024..64 * 1024 * 1024).contains(&bytes), "{bytes}");
+    drop(child.take_stdin());
+    child.wait().await.unwrap();
+    assert!(child.peak_memory().is_none());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn try_kill_tree_kills_and_never_waits_for_the_gate() {
+    let supervisor = Supervisor::new();
+    let child = supervisor.spawn(sh("read -r line")).unwrap();
+    let gate = std::sync::Arc::clone(&child.shared.gate);
+    let (held, wait) = mpsc::channel();
+    let (release, hold) = mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        gate.while_open(|| {
+            held.send(()).unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(10));
+        });
+    });
+    wait.recv().unwrap();
+    let start = Instant::now();
+    child.try_kill_tree();
+    assert!(start.elapsed() < Duration::from_secs(2), "it waited");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(child.peak_memory().is_some(), "nothing was sent");
+    child.try_kill_tree();
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    // If the kill above did nothing, this one ends the child before the test fails.
+    child.kill_tree().unwrap();
+    let status = exit.expect("the direct kill had no effect").unwrap();
+    assert_eq!(ExitKind::from(status), ExitKind::Signal(9));
+    child.try_kill_tree();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn address_space_limit_applies_to_the_running_child() {
+    let supervisor = Supervisor::new();
+    let mut child = supervisor
+        .spawn(sh("read -r line; ulimit -S -v; ulimit -H -v"))
+        .unwrap();
+    child.limit_address_space(1 << 30).unwrap().unwrap();
+    drop(child.take_stdin());
+    let mut out = String::new();
+    let mut stdout = child.take_stdout().unwrap();
+    stdout.read_to_string(&mut out).await.unwrap();
+    assert_eq!(out, "1048576\n1048576\n");
+    child.wait().await.unwrap();
+    assert!(child.limit_address_space(1 << 30).is_none());
+}
+
 thread_local! {
     pub(crate) static UNKNOWN_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

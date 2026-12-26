@@ -14,8 +14,9 @@ const REFUSED: &[u8] = include_bytes!("../fixtures/refused.wasm");
 fn exchange(requests: &[Value]) -> Vec<Value> {
     let mut codec = FrameCodec::with_max_frame_len(1024 * 1024);
     let mut input = BytesMut::new();
-    for request in requests {
-        let frame = Frame::new(Codec::Json, serde_json::to_vec(request).unwrap().into());
+    for (id, request) in requests.iter().enumerate() {
+        let request = json!({"id": id, "request": request});
+        let frame = Frame::new(Codec::Json, serde_json::to_vec(&request).unwrap().into());
         codec.encode(frame, &mut input).unwrap();
     }
     let mut output = Vec::new();
@@ -24,7 +25,10 @@ fn exchange(requests: &[Value]) -> Vec<Value> {
     let mut replies = Vec::new();
     while let Some(frame) = codec.decode_eof(&mut bytes).unwrap() {
         assert_eq!(frame.codec, Codec::Json);
-        replies.push(serde_json::from_slice(&frame.payload).unwrap());
+        let mut answer: Value = serde_json::from_slice(&frame.payload).unwrap();
+        let expected = json!({"id": replies.len(), "reply": answer["reply"]});
+        assert_eq!(answer, expected);
+        replies.push(answer["reply"].take());
     }
     assert_eq!(replies.len(), requests.len());
     replies
@@ -179,10 +183,29 @@ fn enforces_the_one_mib_frame_limit_including_the_tag() {
 
     let mut input = 1_048_576_u32.to_be_bytes().to_vec();
     input.push(Codec::TAG_JSON);
-    input.extend_from_slice(&serde_json::to_vec(&upload(GUEST)[0]).unwrap());
+    let request = json!({"id": 7, "request": upload(GUEST)[0]});
+    input.extend_from_slice(&serde_json::to_vec(&request).unwrap());
     input.resize(4 + 1_048_576, b' ');
     serve(&input[..], &mut output).unwrap();
-    assert_eq!(&output[5..], br#"{"ok":true}"#);
+    assert_eq!(&output[5..], br#"{"id":7,"reply":{"ok":true}}"#);
+}
+
+#[test]
+fn a_request_without_an_id_ends_the_stream() {
+    for payload in [
+        "{}",
+        r#"{"op":"compile"}"#,
+        r#"{"id":1}"#,
+        r#"[1,{"op":"compile"}]"#,
+        r#"{"id":1,"request":{},"x":1}"#,
+    ] {
+        let mut input = BytesMut::new();
+        let frame = Frame::new(Codec::Json, payload.as_bytes().to_vec().into());
+        FrameCodec::new().encode(frame, &mut input).unwrap();
+        let mut output = Vec::new();
+        assert!(serve(&input[..], &mut output).is_err(), "{payload}");
+        assert_eq!(output.as_slice(), b"");
+    }
 }
 
 #[test]

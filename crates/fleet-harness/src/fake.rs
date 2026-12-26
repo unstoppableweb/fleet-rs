@@ -1338,6 +1338,7 @@ async fn play_turn(
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         },
     })
     .await;
@@ -1554,6 +1555,7 @@ async fn play_turn(
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         })
         .await;
@@ -1881,6 +1883,7 @@ async fn native_wait(shared: &Shared, sink: &EventSink, turn: TurnId, echo: bool
                     order: None,
                     created_at: None,
                     source: None,
+                    hosted_message_id: None,
                 },
             })
             .await;
@@ -1974,6 +1977,7 @@ fn tool_item(id: ItemId, turn: TurnId, call: &ToolCall) -> EventKind {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         },
     }
 }
@@ -1992,6 +1996,7 @@ fn message_item(id: ItemId, turn: TurnId, text: String) -> EventKind {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         },
     }
 }

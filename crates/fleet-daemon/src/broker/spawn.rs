@@ -325,7 +325,7 @@ impl Inner {
             notified: true,
             waiting_on: None,
         };
-        let (reply, launched_rx) = oneshot::channel();
+        let (reply, mut launched_rx) = oneshot::channel();
         let cancel = LaunchCancellation::new(self.deps.shutdown.child_token());
         let (launched, position, running, run_cap) = {
             let mut st = self.state.lock();
@@ -401,11 +401,16 @@ impl Inner {
             }
             self.publish_waits(&mut st);
             let position = st.queue_position(parent.root, child);
+            if position.is_some() {
+                launched_rx.close(); // The answer is `queued`: a notice tells a failure.
+            }
             let running = st.trees.get(&parent.root).map_or(0, |t| t.running);
             (launched, position, running, run_cap)
         };
         self.repin(parent.id);
         self.launch(launched);
+        #[cfg(test)]
+        self.gates.delegation_answer.pause(parent.id).await;
         // After the launch: a caller cancelled at this await must not drop admitted jobs.
         self.sessions.note_delegation(parent.id, cx.turn).await;
 
@@ -1149,6 +1154,7 @@ impl Inner {
             child,
             Outcome::new(DelegationStatus::Stopped, Some(reason)).silent(silent),
         );
+        self.tell_held(child);
         if let Some(reply) = reply {
             let _ = reply.send(Err(ToolError::conflict(message)));
         }
@@ -1188,6 +1194,9 @@ impl Inner {
         // or the parent's stop cancels it, and the session manager refuses to
         // create a child under a parent that was stopped while it waited.
         let reply: SharedReply = Arc::new(parking_lot::Mutex::new(reply));
+        let followups = authority.as_ref().map_or_else(Arc::default, |authority| {
+            Arc::from(authority.followups.as_slice())
+        });
         // Checked again at launch: a spawn can wait in its tree's queue while
         // its parent is narrowed. A refusal fails the launch, like any other.
         let refused = match &authority {
@@ -1201,9 +1210,6 @@ impl Inner {
         let launched = if let Some(error) = refused {
             Err(error)
         } else {
-            let followups = authority.as_ref().map_or_else(Arc::default, |authority| {
-                Arc::from(authority.followups.as_slice())
-            });
             let launch_guard: Option<SendGuard> = authority.clone().map(|authority| {
                 let inner = Arc::clone(self);
                 let mode = plan.permission_mode;
@@ -1234,7 +1240,7 @@ impl Inner {
                                 record: run.rec.clone(),
                                 reservation,
                                 lineage,
-                                followups,
+                                followups: Arc::clone(&followups),
                             })
                         })
                         .ok_or_else(|| {
@@ -1286,8 +1292,19 @@ impl Inner {
                 )
                 .await
             {
-                if let Some(reply) = reply {
-                    let _ = reply.send(Err(error.clone()));
+                if cancelled.is_some() {
+                    self.tell_held(child);
+                } else {
+                    self.fail_unsent(child, &followups);
+                }
+                let told = reply.is_some_and(|reply| reply.send(Err(error.clone())).is_ok());
+                if !told && cancelled.as_ref().is_none_or(|(_, silent, _)| !silent) {
+                    let status = if cancelled.is_some() {
+                        DelegationStatus::Stopped
+                    } else {
+                        DelegationStatus::Failed
+                    };
+                    Box::pin(self.tell_not_started(parent, child, status, &reason)).await;
                 }
                 return false;
             }
@@ -1365,6 +1382,7 @@ impl Inner {
                     )
                     .silent(waiting),
                 );
+                self.fail_unsent(child, &followups);
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(error));
                 }
@@ -1879,6 +1897,9 @@ impl Inner {
                 if !st.runs.get(&child).is_some_and(|run| attempt.can_send(run)) {
                     return;
                 }
+                if let Some(authority) = &authority {
+                    self.fail_unsent(child, &authority.followups);
+                }
                 let error = launch_error(&e);
                 self.settle_locked(
                     st,
@@ -1903,18 +1924,7 @@ impl Inner {
             .is_some_and(|run| attempt.can_send(run))
     }
 
-    pub(super) fn check_resume(
-        self: &Arc<Self>,
-        attempt: ResumeAttempt,
-        deadline: Option<tokio::time::Instant>,
-    ) -> ServiceResult<()> {
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            return Err(ServiceError::conflict("the follow-up retry deadline expired").not_sent());
-        }
-        self.check_resume_owner(attempt)
-    }
-
-    fn check_resume_owner(&self, attempt: ResumeAttempt) -> ServiceResult<()> {
+    pub(super) fn check_resume_owner(&self, attempt: ResumeAttempt) -> ServiceResult<()> {
         if self.can_send_resume(attempt) {
             Ok(())
         } else {
@@ -1940,6 +1950,9 @@ impl Inner {
                 .get(&child)
                 .is_some_and(|run| attempt.can_send(run) && run.pending_end.is_none())
             {
+                if let Some((_, authority)) = &st.runs[&child].retry_sender {
+                    self.fail_unsent(child, &authority.followups);
+                }
                 self.settle_locked(
                     st,
                     child,
