@@ -1534,6 +1534,8 @@ pub(super) struct Actor {
     /// First snapshot taken before shutdown drains turn and approval events,
     /// including a shared-process exit before this actor's close is scheduled.
     shutdown_interruption: Option<Box<ShutdownInterruption>>,
+    /// The receipt of the Stop that `close` runs for, until the harness has it.
+    stop_accepted: Option<Arc<std::sync::atomic::AtomicBool>>,
     interruption_binding: Change<TurnId>,
     /// The wanted settings a "waits for a restart" notice was already
     /// published for, so a change that cannot be applied is said once, not
@@ -1817,6 +1819,7 @@ impl Actor {
             restart_turn: None,
             restart_marker: Change::Keep,
             shutdown_interruption: None,
+            stop_accepted: None,
             interruption_binding: Change::Keep,
             settings_deferred: None,
             model_check_pending: false,
@@ -2780,11 +2783,10 @@ impl Actor {
                         "an ancestor session was stopped",
                     );
                 }
+                self.stop_accepted = accepted;
                 self.close(mode, policy, reply, tree_stop.as_deref(), guard.as_ref())
                     .await;
-                if let Some(flag) = accepted.filter(|_| self.close_reply.is_some()) {
-                    flag.store(true, Ordering::Release);
-                }
+                self.stop_accepted = None;
                 if ancestor && !self.finished && self.closing.is_none() {
                     self.closing_ancestor = false;
                 }
@@ -7822,6 +7824,24 @@ impl Actor {
             }, close_budget)
                 .await
         };
+        if matches!(result, Ok(_) | Err(HarnessError::Closed)) {
+            // Before the store writes below: a caller's deadline can end in them.
+            let joined = self
+                .live
+                .acp_close
+                .lock()
+                .as_mut()
+                .and_then(|close| close.joined.take());
+            for flag in joined
+                .into_iter()
+                .flatten()
+                .chain(self.stop_accepted.take())
+            {
+                flag.store(true, Ordering::Release);
+            }
+            #[cfg(feature = "test-support")]
+            self.env.close_pauses.close_accepted.pause(self.id).await;
+        }
         match result {
             Ok(native) => {
                 Box::pin(self.finish_held_input(true, None)).await;
@@ -7851,11 +7871,6 @@ impl Actor {
                 }
                 let _ = reply.send(Err(error.into()));
                 return;
-            }
-        }
-        if let Some(close) = self.live.acp_close.lock().as_mut() {
-            for flag in close.joined.take().into_iter().flatten() {
-                flag.store(true, Ordering::Release);
             }
         }
         // Answered by `end()`, once the session is fully gone: the index

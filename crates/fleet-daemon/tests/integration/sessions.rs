@@ -19253,7 +19253,8 @@ async fn stop_deadline_reports_only_this_requests_acceptance() {
 }
 
 /// A Stop that joins while the session still ends its jobs is not accepted
-/// before the agent has the close. An accepted one also drops staged uploads.
+/// before the agent has the close. Then both are, also when the time runs out
+/// before Fleet has stored the end. An accepted one also drops staged uploads.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_joined_stop_is_accepted_only_with_the_close() {
@@ -19282,7 +19283,7 @@ async fn a_joined_stop_is_accepted_only_with_the_close() {
             let body = RequestBody::StopSession { id, scope };
             tokio::spawn(async move { client.request_with(meta, body).await })
         };
-        let (ending_jobs, go_on) = sessions.close_pauses().job_closing.arm(id);
+        let (ending_jobs, mut go_on) = sessions.close_pauses().job_closing.arm(id);
         let first = stop();
         ending_jobs.await.unwrap();
         let joined = stop();
@@ -19290,11 +19291,11 @@ async fn a_joined_stop_is_accepted_only_with_the_close() {
             assert!(!joined.is_finished());
             tokio::task::yield_now().await;
         }
-        let mut go_on = Some(go_on);
         if accepted {
-            go_on.take().unwrap().send(()).unwrap();
-            gate.wait().await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (has_close, store) = sessions.close_pauses().close_accepted.arm(id);
+            go_on.send(()).unwrap();
+            has_close.await.unwrap();
+            go_on = store;
         }
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(24)).await;
@@ -19306,10 +19307,14 @@ async fn a_joined_stop_is_accepted_only_with_the_close() {
             };
             assert_eq!(error.stop_accepted, accepted);
         }
-        assert_eq!(staged.exists(), !accepted);
-        if let Some(go_on) = go_on {
-            go_on.send(()).unwrap();
+        if accepted {
+            wait_for("the upload to go", || async {
+                (!staged.exists()).then_some(())
+            })
+            .await;
         }
+        assert_eq!(staged.exists(), !accepted);
+        go_on.send(()).unwrap();
         gate.release.add_permits(1);
         // A stop that still joins the given-up close gets its error.
         wait_for("a stop that counts", || async {
