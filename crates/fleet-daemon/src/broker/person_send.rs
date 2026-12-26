@@ -6,7 +6,9 @@ use fleet_core::{SessionId, TurnId};
 use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
 use fleet_store::broker_delivery::SendBinding;
-use fleet_store::broker_delivery::{GenerationId, PersonVerdict, PersonWake, person_verdict};
+use fleet_store::broker_delivery::{
+    GenerationId, PersonVerdict, PersonWake, person_verdict, person_wake_session,
+};
 use fleet_store::slot_reservation::SlotReservationProof;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -84,6 +86,52 @@ impl PersonSend {
 }
 
 impl Broker {
+    pub(crate) async fn claim_slack_send(
+        &self,
+        (origin, account, command): (&str, &str, &str),
+        (worktree, thread, message): (fleet_core::WorktreeId, &str, &str),
+    ) -> ServiceResult<(Option<crate::sessions::OwnedSend>, Option<SessionId>)> {
+        let inner = &self.inner;
+        if !inner.deps.config.delegation || inner.delivery.get().is_none() {
+            return Ok((None, None));
+        }
+        let sender = serde_json::to_vec(&("slack", origin, account, command))
+            .map_err(|_| ServiceError::invalid("invalid Slack command"))?;
+        let key = Sha256::new()
+            .chain_update([0xfd])
+            .chain_update(sender)
+            .finalize()
+            .into();
+        let target = serde_json::to_vec(&(worktree, thread, message))
+            .map_err(|_| ServiceError::invalid("invalid Slack target"))?;
+        let binding = SendBinding {
+            hosted: false,
+            hosted_message: None,
+            key,
+            request: Sha256::digest(target).into(),
+        };
+        let owner = Arc::new(inner.send_keys.lock(format!("slack:{key:?}")).await);
+        let request = binding.request;
+        let stored = inner
+            .deps
+            .store
+            .read(move |db| {
+                let Some(chat) = person_wake_session(db, key)? else {
+                    return Ok(None);
+                };
+                Ok(Some((chat, person_verdict(db, chat, key, request)?)))
+            })
+            .await?;
+        let replay = match stored {
+            Some((chat, verdict)) => {
+                Self::claimed_turn(verdict.as_ref())?;
+                Some(chat)
+            }
+            None => None,
+        };
+        Ok((Some((binding, owner)), replay))
+    }
+
     pub(crate) async fn hosted_send(
         &self,
         request: &crate::canopy::remote::HostedSend,
