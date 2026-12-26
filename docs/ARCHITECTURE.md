@@ -444,7 +444,7 @@ daemon restart without a persisted counter or deleted-child records.
     idle session; the row keeps the native id; the next message resumes it.
     Idle-timeout parks increment `idle_parks` per actor before publishing
     `Parked`; the counter does not wait for the rest of the reaper's batch.
-    Codex waits at most 2 s for `thread/archive`. If it fails or times out
+    Codex first waits up to 2 s for `thread/archive`. If an idle thread fails to unload
     while the connection is open, the adapter does not stop the shared
     app-server and does not fail the session (a slow cleanup of
     one idle thread interrupted every running turn on its process). Instead it
@@ -510,7 +510,8 @@ daemon restart without a persisted counter or deleted-child records.
     The app and CLI show `Stopping` while waiting. At the MCP deadline the daemon
     sets `stop_accepted` on `Timeout` only for a request that started or joined
     a Stop. MCP reports `Stopping` (`in_progress`) only with that receipt.
-    A tree Stop never sets it: when its time runs out, nobody stops the rest.
+    A tree Stop never sets it: when its time runs out below an ACP session,
+    the rest of the tree can run on.
   - *Shutdown* (client `shutdown`, the first SIGTERM/SIGINT/SIGHUP, idle-exit)
     **never ends resumable work.** Every live session whose harness reports
     `resume` and that has a native id ends `Parked`, whatever it is doing,
@@ -5385,7 +5386,10 @@ updates instead:
   sessions all count); `remove` marks the worktree *draining* (no new leases)
   atomically with checking the lease count. While the start loads the index,
   a lease or forced drain of a worktree that is not loaded gets a retryable
-  `unavailable`; a delegate follow-up waits. Without force it checks fresh
+  `unavailable`; a delegate follow-up waits. Draining also fences new broker
+  mail. Without force, held mail refuses removal. With force, the kernel
+  discards held mail and releases its queue charge before stopping sessions.
+  Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
   When `HEAD` is detached, one more Git call asks for commits that no branch,
@@ -6663,6 +6667,7 @@ When the harness of the session itself lowers the mode, jobs follow from the mom
 | --- | --- | --- |
 | Stop | Fleet starts supervised shutdown. | Refused. |
 | Person park or harness restart | Continues. A new open sees the same job and retained results. | Refused for the old open. |
+| Harness exits on its own | Fleet starts supervised shutdown even if the session becomes parked. | Refused. |
 | Idle park, eviction or agent park | A running job blocks park until the cutoff below. | Refused if park wins. |
 | Close | Fleet starts supervised shutdown. | Refused. |
 | Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
@@ -6698,7 +6703,7 @@ The guard does not cover the running job. A local person can still read
 legacy jobs after park. Only legacy jobs use the existing completion event
 and system turn. Running jobs return status only. If Fleet cannot confirm
 exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
-output. After a confirmed exit, the owner can read up to 4 KiB per stream.
+output or notices. On exit proof, the owner can read up to 4 KiB per stream.
 Treat output as untrusted data.
 The runner does not clean output or write a log file. The agent-facing CLI
 requires shared output cleaning. This change adds no socket method or CLI
@@ -6725,7 +6730,7 @@ an exit. End writes retry independently for at most five seconds, not during
 daemon shutdown. Restart warns about possible survivors without taking a lease.
 Keep 100 records per session, removing the oldest finished jobs first. Never
 trim unresolved jobs. Session deletion removes its records atomically and
-requires exit proof or a different system boot ID. Missing IDs, including
+requires exit proof or a different system boot ID for each job. Missing IDs, including
 old eight-byte timestamps, cannot prove a reboot. This adds no notices and
 does not change delegate waits or park for legacy `fleet bg` jobs.
 
@@ -10187,9 +10192,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   its way to the harness (the store has it as `held`), so nothing starts a run with
   it later, and writes a notice to the sender's transcript. A tree stop does the
   same. A message that was added to the first task of a new delegate counts as
-  delivered with the first input of the agent. If a start fails without a stop,
-  or fleetd shuts down, the next start of fleetd writes the notice. A stop also ends
-  a scheduled send that was due
+  delivered with the first input of the agent. When a start fails without a stop,
+  fleetd writes the notice at once. When the session itself ends as failed before
+  the follow-up is committed, or when fleetd shuts down, the next start writes
+  the notice. A stop also ends a scheduled send that was due
   and that Fleet already holds back for the session, as failed; a repeating one keeps
   its next date. A pending handoff stays.
   The same `scope` applies to interrupt. Completion
@@ -11377,6 +11383,12 @@ WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
 M2b plan: the daemon will launch the separate worker only behind a Cargo feature that is off by default.
 
+The worker takes one argument: the pid of its parent. It exits with status 1
+if the argument is missing, if the pid is not its parent, or if it cannot start
+the check. It compares the pid every 20 ms, also during a compile or a call, and
+exits when its parent is gone. End of input alone does not stop that work. The
+worker does not start on a platform without this check.
+
 Private stdio uses `FrameCodec` with the JSON tag. The 1 MiB limit includes
 the tag, not the four-byte length. Both directions enforce it. A bad frame
 ends the stream. Each request has one reply in order. The worker takes no
@@ -11399,10 +11411,20 @@ One process has at most four stores. Each has one linear memory of at most
 64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
 The 256 MiB total bounds linear memory, not process RSS. Instantiation and
 each invocation get 10 million fuel units and a two-second epoch deadline.
-Guest transfers have a separate 256 KiB lifting budget. Epochs cannot stop
-compilation. Production use needs independent process supervision, compile
-limits, admission checks and panel validation. To reproduce the components,
-run `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
+Guest transfers have a separate 256 KiB lifting budget. The worker compiles
+without memory images and precomputed tables, because their size follows the
+declared sizes and not the upload. Memories and tables get their data at `open`.
+Epochs cannot stop compilation, and the worker does not limit its own process
+memory. The process that starts it must bound the time and the memory. The
+planned limit is 1 GiB. On macOS that process can only check the memory in
+short intervals, so this is not a hard limit. 50 ms is the planned interval,
+not a bound. The highest value within 50 ms after 1 GiB was 1,148 MiB, with one
+or two runs for each input. The largest growth within 50 ms was 724 MiB, so the
+estimated worst case is 1,748 MiB for the measured inputs. The measurement ran
+on a loaded machine, so an idle machine can show faster growth. Production use
+needs independent process supervision, compile limits, admission checks and
+panel validation. To reproduce the components, run
+`sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
 
 The catalog uses the existing Claude, Codex or source layout when a plugin
 also has an Antigravity manifest. Native-only Antigravity plugins list skills

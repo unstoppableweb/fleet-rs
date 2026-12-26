@@ -110,7 +110,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Keep the returned ID. If Fleet says the job may have started, do not retry.
   Inspect the worktree. A missing result does not mean the command did not run.
   Fleet holds the checkout until it confirms exit. Idle parking does not stop the job. `fleet watch`
-  reports completion and Fleet tries to wake the session with a system turn.
+  reports confirmed completion and Fleet tries to wake the session with a system turn.
+  If Fleet cannot confirm exit, it sends neither the event nor the turn.
   If busy, check `fleet bg <ses> --get <id>` (`--json` for status). Only a
   finished job returns output. If Fleet cannot confirm exit, it reports
   `end not known` (`reap_unconfirmed` in JSON) without output. Exit 0 means
@@ -1041,7 +1042,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   **Ignored files in folders are deleted without a question, also without `--force`:** build output,
   logs, notes. Before you remove a worktree that you did not make, look with
   `git status --porcelain --ignored` in it, and save what somebody needs.
-  `--force` can discard uncommitted work. Confirm with the user first.
+  If a session has a peer message waiting, open it and start a turn to receive the message.
+  `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
   After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. Move files that you want to
   keep out of the path first; `--force` deletes them. Then run `fleet wt rm <wt>` again.

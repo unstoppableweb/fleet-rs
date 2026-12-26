@@ -595,7 +595,9 @@ Destructive (confirm with the user first):
   notice, and stay resumable after confirmed termination. If fleet cannot
   confirm termination, resume and fork refuse them because the old process
   can still use the conversations.
-- `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
+- `fleet_worktree_remove` - delete a worktree and its checkout. If a session has a peer message
+  waiting, open it and start a turn to receive the message before removing. `force` discards
+  waiting peer messages and uncommitted work.
   Without `force`, a file that Git ignores directly in the main folder refuses. Ignored files in
   folders, and the project's kept paths, are deleted without a question.
   A Git worktree lock stops ordinary removal. Check the reason before retrying.
