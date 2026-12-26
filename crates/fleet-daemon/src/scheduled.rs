@@ -2148,6 +2148,9 @@ impl ScheduledSendService {
         // steers) running a turn: wait here, in line, without a slot.
         let wait = if open.sending.contains(&session) {
             Some(false)
+        } else if self.sessions.restart_turns().owed(session) != Some(false) {
+            // Before the reservation, and without the limit of a settling session.
+            Some(true)
         } else {
             match self.sessions.activity(session) {
                 Activity::Settling => Some(false),

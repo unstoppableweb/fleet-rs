@@ -33,6 +33,11 @@ were given.
 Restart continuations wait up to 30 seconds through a definite native Busy refusal;
 failures retain `resume_error`. Per-session `restart_resumed`, `restart_continued`, and
 `restart_resume_failed` notices and daemon logs report the outcome and failure reason.
+An agent's message to a session whose cut turn Fleet must still continue waits up to 20 s for
+the continuation. Then a direct send is refused with `conflict` ("send again in a minute") and sent
+nothing; `fleet_send_message` can keep its message for a later turn instead (see `delivery`).
+Scheduled sends stay `pending` until recovery is done with the session, at most about 5 minutes.
+If Fleet did not continue the turn by then, the send starts its own turn.
 
 A usage or rate limit can also stop a turn. Its interruption has `cause: usage_limit` and
 `limit: {kind, resets_at?}`. `kind` is `account`, `rate` or `unknown`. `resets_at` is Unix

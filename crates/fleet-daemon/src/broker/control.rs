@@ -158,6 +158,13 @@ impl Inner {
         let text = prompt_text(&args.message, "message", caps.prompt)?;
         let child: SessionId = parse_id(&args.delegate, "delegate")?;
         let rec = self.descendant(&me, child).await?;
+        // A new run would make recovery refuse the continuation. The reach is checked again below.
+        let owed = self.sessions.restart_turns().owed(child) != Some(false);
+        if owed && restart.is_none() && !self.state.lock().runs.contains_key(&child) {
+            self.check_message_reach(caller, &processes, child).await?;
+            self.sessions.wait_restart_turn(child).await?;
+            self.caller(caller).await?;
+        }
         let op = args.operation.unwrap_or_default();
         let if_busy = args.if_busy.unwrap_or_default();
 

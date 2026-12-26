@@ -101,6 +101,7 @@ pub(super) struct Env {
     /// Sessions whose reopen waits for the store or for a live session: a
     /// stop of the session cancels the wait instead of finding it "starting".
     pub(super) queued_opens: Mutex<HashMap<SessionId, CancellationToken>>,
+    pub(super) restart_turns: super::interrupted::RestartTurns,
     /// The reopens and stops of each session that did not end yet.
     pub(super) reopen_lines: Mutex<HashMap<SessionId, super::admission::ReopenLine>>,
     tab_reads: Mutex<HashMap<SessionId, Weak<AtomicBool>>>,
@@ -640,6 +641,7 @@ impl Env {
             },
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
+            restart_turns: super::interrupted::RestartTurns(Mutex::new(Some(HashSet::new()))),
             reopen_lines: Mutex::default(),
             tab_reads: Mutex::default(),
             index: Index::with_jobs(jobs.clone()),

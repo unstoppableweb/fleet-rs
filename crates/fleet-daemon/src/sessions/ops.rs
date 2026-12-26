@@ -37,6 +37,7 @@ use super::admission::Wait;
 use super::endpoint;
 use super::env::{Claim, Env};
 use super::index::{Live, Slot};
+use super::interrupted::owes_restart_turn;
 use super::open::{OnFailure, OpenParams, OpenRequest, Opened, spawn_open_guarded};
 use super::source_use::SourceHold;
 use super::tabs::hidden_conflict;
@@ -54,6 +55,8 @@ const RETRY_PAUSE: Duration = Duration::from_millis(20);
 const MAX_ATTEMPTS: u32 = 50;
 /// How often a scheduled send asks a busy actor again.
 const BUSY_POLL: Duration = Duration::from_millis(250);
+/// Below the 30 s after which an MCP client gives up and can send again.
+pub(super) const RESTART_SEND_WAIT: Duration = Duration::from_secs(20);
 
 /// The turn an opening session starts as its first act.
 pub(super) struct FirstTurnSpec {
@@ -458,6 +461,18 @@ impl Env {
         let restart_continuation = plan.restart_continuation;
         let continuation = options.is_some() && plan.dispatch_fence.is_some();
         self.check_open().map_err(ServiceError::not_sent)?;
+        // Only the person goes before the continuation. Reports have their own hold, and
+        // the scheduler holds a send before it reserves it.
+        if restart_continuation.is_none()
+            && !plan.scheduled
+            && matches!(provenance, Provenance::Agent { .. } | Provenance::System)
+            && self.restart_turns.owed(id) != Some(false)
+        {
+            let limit = Instant::now() + RESTART_SEND_WAIT;
+            let limit = limit.min(request.wait.response_deadline().unwrap_or(limit));
+            let until = plan.mail.is_none().then_some(limit);
+            Box::pin(self.wait_restart_turn(id, options, request.caller, until)).await?;
+        }
         let files = Some(input.attachments.clone());
         let staged = self.attachments.staged_uploads(id, files).await;
         let _staged = staged.map_err(ServiceError::not_sent)?;
@@ -766,6 +781,45 @@ impl Env {
             tokio::time::sleep(RETRY_PAUSE).await;
         }
         Err(ServiceError::unavailable(format!("session {id} is closing; retry")).not_sent())
+    }
+
+    /// Waits while recovery owes `id` a turn. The caller, the shutdown and `until`
+    /// (queued mail has none) end a slow read, too, and win when the wait ends.
+    pub(super) async fn wait_restart_turn(
+        &self,
+        id: SessionId,
+        options: Option<&SendOptions>,
+        caller: &CancellationToken,
+        until: Option<Instant>,
+    ) -> ServiceResult<()> {
+        let owed = async {
+            while self.restart_turns.owed(id) != Some(false) {
+                match self.get_optional_session(id).await {
+                    Ok(Some(row)) if owes_restart_turn(&row) => {
+                        // `Starting`: recovery opens it now.
+                        if row.state != SessionState::Starting {
+                            check_state(id, (&row.state).into(), options)?;
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(_) => {} // Not a cleared record: read again.
+                }
+                tokio::time::sleep(BUSY_POLL).await;
+            }
+            Ok::<(), ServiceError>(())
+        };
+        tokio::select! {
+            biased;
+            () = caller.cancelled() => return Err(self.send_cancelled()),
+            () = self.deps.shutdown.cancelled() => return Err(ServiceError::shutting_down()),
+            () = super::actor::sleep_until_opt(until) => {}
+            ended = owed => ended.map_err(ServiceError::not_sent)?,
+        }
+        if until.is_some_and(|until| Instant::now() >= until) {
+            let error = "Fleet continues this session after a restart; send again in a minute";
+            return Err(ServiceError::conflict(error).not_sent());
+        }
+        Ok(())
     }
 
     fn send_cancelled(&self) -> ServiceError {
