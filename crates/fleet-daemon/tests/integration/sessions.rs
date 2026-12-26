@@ -16307,6 +16307,23 @@ mod leases {
             .transcript(chat, PageRequest::first(50))
             .await
             .unwrap();
+        let user_messages: Vec<_> = page
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.body,
+                    ItemBody::Message {
+                        role: Role::User,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert!(
+            user_messages.len() >= 2,
+            "expected opening and steered user messages in transcript"
+        );
         let hosted_items: Vec<_> = page
             .items
             .iter()
@@ -16329,7 +16346,16 @@ mod leases {
     #[tokio::test]
     async fn hosted_message_id_persists_across_reads_retry_restart_and_stays_off_forks_and_items_data()
      {
-        let mut web = Web::open(slack_read_drivers()).await;
+        let steering_drivers = || {
+            slack_drivers().with(Arc::new(ReadClaude {
+                driver: FakeDriver::new(FakeConfig {
+                    steer: true,
+                    ..FakeConfig::default()
+                }),
+                pids: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            }))
+        };
+        let mut web = Web::open(steering_drivers()).await;
         web.request.message = "hosted-msg-42".into();
         web.request.text = "hello from web\n!wait".into();
         let chat = web.request.chat;
@@ -16385,7 +16411,7 @@ mod leases {
         drop(db);
 
         // Restart fleetd and read again.
-        web.rig.kernel = reopen_slack(&web.rig.kernel, slack_read_drivers()).await;
+        web.rig.kernel = reopen_slack(&web.rig.kernel, steering_drivers()).await;
         web.source = Web::connect(&web.rig.kernel).await;
         check_reads(&web.rig.kernel, chat, prompt_id).await;
         assert_eq!(web.send().await, Ok(Replay(turn)));
@@ -16407,6 +16433,7 @@ mod leases {
             .transcript(forked.id, PageRequest::first(50))
             .await
             .unwrap();
+        assert_ne!(fork_page.items.len(), 0);
         let fork_hosted: Vec<_> = fork_page
             .items
             .iter()

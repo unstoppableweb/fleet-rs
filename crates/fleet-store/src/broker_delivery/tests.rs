@@ -8829,6 +8829,39 @@ async fn non_hosted_send_binding_keeps_fingerprint_bytes_and_hosted_persists_in_
     )
     .await;
     assert_eq!(committed, cutover::InputCommit::Committed);
+    let stamp = store
+        .read_blocking(move |conn| {
+            assert_eq!(
+                crate::kv::hosted_message(conn, session, turn)?,
+                Some("web-msg-99".into())
+            );
+            Ok(owner_snapshot(conn, session)?.unwrap().turn.unwrap())
+        })
+        .unwrap();
+
+    let dispatch = DispatchOwner {
+        operation: Uuid::now_v7(),
+        session,
+        owner,
+        turn: stamp,
+        attempt: DispatchAttempt::First,
+        update: DispatchUpdate::Submit,
+    };
+    write(&store, Write::DispatchOwner(Box::new(dispatch)))
+        .await
+        .unwrap();
+    write_cmd(&store, WriteCmd::ConfirmPersonStart(session, turn))
+        .await
+        .unwrap();
+    let end = EndOwner {
+        operation: Uuid::now_v7(),
+        session,
+        owner,
+        turn: stamp,
+        evidence: EndEvidence::Confirmed(DispatchAttempt::First),
+        disposition: EndDisposition::Idle,
+    };
+    write(&store, Write::EndOwner(Box::new(end))).await.unwrap();
     store
         .read_blocking(move |conn| {
             assert_eq!(
