@@ -16517,15 +16517,14 @@ mod leases {
         assert_eq!(web.send().await, Ok(Replay(turn1)));
 
         // Reusing the same message ID under a different command ID is refused with a
-        // clear "already used" error (not Unconfirmed) and leaves no second turn behind.
+        // clear error (not Unconfirmed) and leaves no second turn behind.
         web.request.command = "cmd-2".into();
         web.request.text = "second turn".into();
         let err = web.send().await.unwrap_err();
         assert_eq!(err, HostedError::MessageIdInUse);
-        let text = err.to_string();
-        assert!(
-            text.contains("message ID") && text.contains("already used"),
-            "unexpected client error text: {text}"
+        assert_eq!(
+            err.to_string(),
+            "This message was already sent in this chat."
         );
 
         {
