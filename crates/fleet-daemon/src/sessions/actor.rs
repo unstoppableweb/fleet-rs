@@ -12362,6 +12362,8 @@ impl Actor {
                         copy.stamp.inherited_from = Some(project);
                     }
                 }
+                #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+                self.live.scopes.retain(&record.selection);
                 let settle = WriteCmd::UpdatePluginSelection {
                     scope: fleet_store::SelectionScope::Session(self.id),
                     record,

@@ -1,10 +1,13 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use fleet_core::plugins::ExtensionOperation;
+use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
+use parking_lot::Mutex;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::credentials::ToolRetry;
 use crate::ctx::RequestCtx;
@@ -13,9 +16,76 @@ use crate::{Kernel, ServiceError, ServiceResult};
 struct Admission {
     session: u64,
     activation: u64,
+    scope: Arc<Scope>,
     component: Bytes,
     tool: String,
     arguments: String,
+}
+
+pub(crate) struct Scope {
+    activation: u64,
+    approval: ExtensionConsent,
+    retired: CancellationToken,
+}
+
+impl Scope {
+    fn matches(&self, next: &ExtensionConsent) -> bool {
+        !next.stale
+            && next.stamp.pending_from.is_none()
+            && next.is_supported()
+            && self.approval.digest == next.digest
+            && self.approval.grants == next.grants
+            && self.approval.mode.as_str() == next.mode.as_str()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Scopes(Mutex<Vec<Arc<Scope>>>);
+
+impl Scopes {
+    pub(crate) fn bind(
+        &self,
+        approval: &ExtensionConsent,
+        activation: Option<u64>,
+    ) -> Option<Arc<Scope>> {
+        let mut scopes = self.0.lock();
+        if let Some(scope) = scopes.iter().find(|scope| scope.approval.id == approval.id) {
+            return scope.matches(approval).then(|| Arc::clone(scope));
+        }
+        let scope = Arc::new(Scope {
+            activation: activation?,
+            approval: approval.clone(),
+            retired: CancellationToken::new(),
+        });
+        scopes.push(Arc::clone(&scope));
+        Some(scope)
+    }
+
+    pub(crate) fn retain(&self, selection: &PluginSelection) {
+        self.0.lock().retain(|scope| {
+            let id = &scope.approval.id;
+            let keep = selection.is_enabled(id)
+                && selection
+                    .consent(id)
+                    .is_some_and(|next| scope.matches(next));
+            if !keep {
+                scope.retired.cancel();
+            }
+            keep
+        });
+    }
+
+    pub(crate) fn close(&self) {
+        for scope in self.0.lock().drain(..) {
+            scope.retired.cancel();
+        }
+    }
+}
+
+impl Drop for Scopes {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 fn refused() -> ServiceError {
@@ -28,10 +98,13 @@ impl Kernel {
         ctx: &RequestCtx,
         extension: &str,
         mut epoch: u64,
-    ) -> ServiceResult<(PluginRef, Vec<String>)> {
+        activation: Option<u64>,
+    ) -> ServiceResult<(PluginRef, Arc<Scope>)> {
         let mut refreshes = 0;
         loop {
-            let result = self.extension_at_epoch(ctx, extension, epoch).await;
+            let result = self
+                .extension_at_epoch(ctx, extension, epoch, activation)
+                .await;
             #[cfg(test)]
             if result.is_err()
                 && let Some(&id) = ctx.caller.session()
@@ -58,7 +131,8 @@ impl Kernel {
         ctx: &RequestCtx,
         extension: &str,
         epoch: u64,
-    ) -> ServiceResult<Option<(PluginRef, Vec<String>)>> {
+        activation: Option<u64>,
+    ) -> ServiceResult<Option<(PluginRef, Arc<Scope>)>> {
         let id = *ctx.caller.session().ok_or_else(refused)?;
         let plugins = &self.deps.plugins;
         let _guard = plugins.selection_lock().lock_owned().await;
@@ -105,7 +179,12 @@ impl Kernel {
             ));
         }
         let plugin = crate::plugins::plugin_ref(&entry)?;
-        Ok(Some((plugin, approval.grants.clone())))
+        let generation = ctx.tool_credential_generation.ok_or_else(refused)?;
+        let scope = self
+            .sessions
+            .extension_scope(id, generation, approval, activation)
+            .ok_or_else(refused)?;
+        Ok(Some((plugin, scope)))
     }
 
     async fn admit_extension(
@@ -121,13 +200,21 @@ impl Kernel {
             return Err(refused());
         }
         let epoch = self.deps.credentials.authority_generation();
-        let approved = self.approved_extension(ctx, extension, epoch).await?;
+        let activation = NEXT_ACTIVATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| refused())?;
+        let approved = self
+            .approved_extension(ctx, extension, epoch, Some(activation))
+            .await?;
         let store = self.deps.plugins.store().clone();
         let name = extension.to_owned();
         let requested = tool.to_owned();
         let (component, tool, approved) = tokio::task::spawn_blocking(move || {
-            let (plugin, grants) = &approved;
-            let component = store.extension_tool(plugin, &name, grants, &requested)?;
+            let (plugin, scope) = &approved;
+            let component =
+                store.extension_tool(plugin, &name, &scope.approval.grants, &requested)?;
             Some((component, requested, approved))
         })
         .await
@@ -137,17 +224,14 @@ impl Kernel {
         if let Some(&id) = ctx.caller.session() {
             tests::BEFORE_RECHECK.pause(id).await;
         }
-        if self.approved_extension(ctx, extension, epoch).await? != approved {
+        let (plugin, scope) = self.approved_extension(ctx, extension, epoch, None).await?;
+        if plugin != approved.0 || !Arc::ptr_eq(&scope, &approved.1) {
             return Err(refused());
         }
-        let activation = NEXT_ACTIVATION
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
-            .map_err(|_| refused())?;
         Ok(Admission {
             session,
             activation,
+            scope,
             component,
             tool,
             arguments: arguments.to_string(),
