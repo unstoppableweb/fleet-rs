@@ -1581,7 +1581,7 @@ impl Inner {
                 let block = content.len();
                 content.push(ContentBlock::Text { text });
                 origins.push(InputOrigin::Mail);
-                let refused = Arc::new(AtomicBool::new(false));
+                let refused = Arc::new(parking_lot::Mutex::new(None));
                 if let Some(authority) = &mail.authority {
                     let check = self.queued_guard(mail.from, session, authority.clone());
                     let consumed = Arc::clone(&refused);
@@ -1592,9 +1592,7 @@ impl Inner {
                             let consumed = Arc::clone(&consumed);
                             Box::pin(async move {
                                 let result = check().await;
-                                if result.is_err() {
-                                    consumed.store(true, Ordering::Relaxed);
-                                }
+                                *consumed.lock() = result.as_ref().err().cloned();
                                 result
                             })
                         }),
@@ -1818,14 +1816,18 @@ impl Inner {
             .await;
         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
         if let Some(idle) = worker.finish(retry, sent_by) {
-            if let Err(e) = &sent
-                && matches!(
-                    e.unsent_cause,
-                    Some(UnsentCause::SlackLevelEnded | UnsentCause::SlackLevelUnreadable)
-                )
-                && mail.from != session
-            {
-                let message = format!("Message to session {session} was not sent: {}", e.message);
+            self.mail_refused(session, &mail, sent.as_ref().err());
+            if !retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)) {
+                self.spawn_mail(session, idle);
+            }
+        }
+    }
+    fn mail_refused(&self, session: SessionId, mail: &Mail, failure: Option<&ServiceError>) {
+        use UnsentCause::{SenderLevel, SlackLevelEnded, SlackLevelUnreadable};
+        let Some(err) = failure else { return };
+        match err.unsent_cause {
+            Some(SenderLevel | SlackLevelEnded | SlackLevelUnreadable) if mail.from != session => {
+                let message = format!("Message to session {session} was not sent: {}", err.message);
                 let notice = Notice {
                     severity: Severity::Warning,
                     code: "queued_mail_refused".into(),
@@ -1838,9 +1840,7 @@ impl Inner {
                     let _ = sessions.post_notice(sender, notice).await;
                 });
             }
-            if !retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)) {
-                self.spawn_mail(session, idle);
-            }
+            _ => {}
         }
     }
 }
@@ -2054,7 +2054,7 @@ struct Claim {
     /// The batch's life the entries were taken in (`None`: no entries).
     life: Option<Life>,
     reservation: Option<ResumeAttempt>,
-    mail: Vec<(Mail, Arc<AtomicBool>)>,
+    mail: Vec<(Mail, Arc<parking_lot::Mutex<Option<ServiceError>>>)>,
     mail_life: Option<Life>,
     mail_attempt: Option<MailAttempt>,
     accepting: bool,
@@ -2091,7 +2091,11 @@ impl Claim {
         // A refused rider is consumed even if the surrounding turn fails.
         let mail: Vec<Mail> = riders
             .into_iter()
-            .filter_map(|(mail, refused)| (!refused.load(Ordering::Relaxed)).then_some(mail))
+            .filter_map(|(mail, refused)| {
+                let error = refused.lock().take();
+                self.inner.mail_refused(self.session, &mail, error.as_ref());
+                error.is_none().then_some(mail)
+            })
             .collect();
         if entries.is_empty() && mail_life.is_none() {
             return;

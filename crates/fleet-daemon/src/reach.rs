@@ -331,6 +331,7 @@ impl Reach {
         let row = self.sessions.get(target).await?;
         let ceiling = self.sessions.autonomy(target, row.permission_mode).ceiling;
         Self::check_target_mode(auth, target, ceiling)
+            .map_err(|error| error.unsent(crate::error::UnsentCause::SenderLevel))
     }
 
     pub(crate) fn verified_sender(&self, caller: &Caller, auth: &CallerAuthority) -> bool {

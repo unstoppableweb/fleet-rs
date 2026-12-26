@@ -1511,8 +1511,8 @@ impl SessionManager {
         &self.env.fork_held_pause
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_hold_fork_source(&self, id: SessionId) -> ServiceResult<impl Send + use<>> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_hold_fork_source(&self, id: SessionId) -> ServiceResult<impl Send + use<>> {
         self.env.source_uses.fork(id)
     }
 

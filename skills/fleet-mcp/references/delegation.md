@@ -282,6 +282,7 @@ was merged with yours) were narrowed by then, a follow-up held behind the delega
 does not start, and that run ends `failed`; a delegate still queued for its first slot is
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered. When the Slack permission limit refuses a queued message at delivery, Fleet drops it and posts one `queued_mail_refused` notice to the sender.
+If Slack is set up and Fleet cannot identify the calling agent's session, the new chat runs at Ask. Fleet retains a `slack_caller_unknown` warning in that chat.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level

@@ -745,7 +745,8 @@ impl Inner {
                     format!(
                         "queued message to {to} exceeds sender authority ({floor:?} < {ceiling:?})"
                     ),
-                ))
+                )
+                .unsent(UnsentCause::SenderLevel))
             })
         })
     }

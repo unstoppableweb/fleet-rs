@@ -1419,11 +1419,14 @@ impl RemoteService {
             mode: inner.active_slack_mode(),
             storage_unavailable: inner.auth_storage_unavailable,
         };
-        let prev = std::mem::replace(&mut *self.slack_level.lock(), next.clone());
+        let mut level = self.slack_level.lock(); // Lock order: inner -> slack_level -> fork_claim.
+        let prev = std::mem::replace(&mut *level, next.clone());
         let dropped = (!prev.storage_unavailable && next.storage_unavailable)
             || (prev.account.is_some() && prev.account != next.account)
             || !prev.mode.session_mode().within(next.mode.session_mode());
         if dropped && let Some(sessions) = self.sessions.get().and_then(Weak::upgrade) {
+            #[cfg(feature = "test-support")]
+            assert!(self.slack_level.try_lock().is_none());
             sessions.note_authority_lowered();
         }
     }

@@ -4726,6 +4726,7 @@ impl Actor {
                                 Some(
                                     UnsentCause::SlackLevelEnded
                                         | UnsentCause::SlackLevelUnreadable
+                                        | UnsentCause::SenderLevel
                                 )
                             )
                         {
@@ -7617,7 +7618,7 @@ impl Actor {
             turn,
             prepared.input,
             Provenance::Human,
-            (None, (local_person, local_person), false),
+            (None, (false, local_person), false),
             None,
             TurnAdditions {
                 send: None,

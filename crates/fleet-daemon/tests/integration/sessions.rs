@@ -16360,6 +16360,46 @@ mod leases {
     }
 
     #[tokio::test]
+    async fn slack_sender_drop_before_dispatch_refuses_the_checked_send() {
+        let (rig, _provider, sender) = raised_slack("ready").await;
+        let kernel = &rig.kernel;
+        let mut request = rig.create_in_worktree(None);
+        request.harness = HarnessRef::new(HarnessKind::Codex);
+        request.permission_mode = Some(PermissionMode::FullAccess);
+        let target = kernel
+            .sessions
+            .create(&RequestCtx::internal(), request)
+            .await
+            .unwrap()
+            .id;
+        let (checked, release) = kernel.sessions.dispatch_pause().arm(target);
+        let host = kernel.broker.tool_host(sender);
+        let send = host.call(
+            fleet_harness::ToolCallCtx::default(),
+            "fleet_send_message",
+            serde_json::json!({"to": target, "message": "checked at full access"}),
+        );
+        let lower = async {
+            tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+            set_slack_mode(kernel, "ask").await;
+            release.send(()).unwrap();
+        };
+        let (reply, ()) = tokio::join!(send, lower);
+        assert!(reply.is_error, "{}", reply.text);
+        assert!(reply.text.contains("more autonomy"), "{}", reply.text);
+        assert!(
+            kernel
+                .sessions
+                .get(target)
+                .await
+                .unwrap()
+                .last_turn
+                .is_none()
+        );
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn slack_sender_root_limits_scheduled_and_queued_messages() {
         use fleet_core::{Timestamp, scheduled::ScheduledState};
         use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
@@ -16412,12 +16452,52 @@ mod leases {
         };
         Box::pin(kernel.handle(&person, finish)).await.unwrap();
         wait::turn_ended(kernel, local.id, wait_turn).await;
+        let refusals = async |expected| {
+            wait_for("sender refusal", || async {
+                let page = kernel
+                    .sessions
+                    .transcript(id, PageRequest::default())
+                    .await
+                    .ok()?;
+                let count = page
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        matches!(
+                            &item.body,
+                            ItemBody::Notice(notice) if notice.code == "queued_mail_refused"
+                                && notice.message.contains(&local.id.to_string())
+                        )
+                    })
+                    .count();
+                (count >= expected).then_some(count)
+            })
+            .await
+        };
+        assert_eq!(refusals(1).await, 1);
+        set_slack_mode(kernel, "full_access").await;
+        kernel.sessions.park(local.id).await.unwrap();
+        let args = serde_json::json!({
+            "to": local.id, "message": "from raised chat as rider", "wake": false,
+        });
+        let held = kernel
+            .broker
+            .tool_host(id)
+            .call(
+                fleet_harness::ToolCallCtx::default(),
+                "fleet_send_message",
+                args,
+            )
+            .await;
+        assert!(held.text.contains("held_until_next_turn"), "{}", held.text);
+        set_slack_mode(kernel, "ask").await;
         let flush = kernel
             .sessions
             .send_turn(&person, local.id, TurnInput::text("after"))
             .await
             .unwrap();
         wait::turn_ended(kernel, local.id, flush).await;
+        assert_eq!(refusals(2).await, 2);
         let page = kernel
             .sessions
             .transcript(local.id, PageRequest::default())
@@ -16460,12 +16540,26 @@ mod leases {
         };
 
         set_slack_mode(kernel, "ask").await;
+        let mut events = kernel
+            .bus()
+            .subscribe(SubscriptionFilter::default(), None)
+            .unwrap();
         kernel.start_scheduled_sends();
         let occurrence = wait_for("scheduled occurrence", || async {
             kernel.scheduled.get(send.id).await.ok()?.last_occurrence
         })
         .await;
         assert_eq!(occurrence.state, ScheduledState::Failed);
+        loop {
+            if let EventBody::Session { event, .. } = next_body(&mut events).await
+                && event.session == id
+                && let EventKind::Notice { notice } = event.kind
+                && notice.code == "scheduled_send_failed"
+            {
+                assert!(notice.message.contains(&send.id.to_string()));
+                break;
+            }
+        }
         let page = kernel
             .sessions
             .transcript(local.id, PageRequest::default())
@@ -20950,6 +21044,42 @@ async fn implementing_restarts_an_agent_that_cannot_leave_plan_mode_in_place() {
     assert_eq!(row.pending_plan, None);
     let detail = rig.kernel.sessions.detail(session.id).await.unwrap();
     assert_eq!(detail.pending_approvals, vec![]);
+}
+
+#[tokio::test]
+async fn local_plan_implementation_does_not_claim_priority_over_fork_validation() {
+    for sticky_mode in [false, true] {
+        let rig = rig(
+            limits(8, 4),
+            FakeConfig {
+                sticky_mode,
+                ..FakeConfig::default()
+            },
+        )
+        .await;
+        let (session, request) = planned(&rig).await;
+        let mut person = hold_person();
+        person.client.kind = fleet_protocol::handshake::ClientKind::Cli;
+        let validation = rig
+            .kernel
+            .sessions
+            .test_hold_fork_source(session.id)
+            .unwrap();
+        let mut events = rig.subscribe();
+        let respond = RequestBody::RespondApproval {
+            session: session.id,
+            request: request.id,
+            decision: pick(fleet_core::plan::IMPLEMENT, DecisionEffect::AllowOnce, None),
+        };
+        Box::pin(rig.kernel.handle(&person, respond)).await.unwrap();
+        collect_until(&mut events, |label| label.starts_with("turn_ended")).await;
+        assert_eq!(
+            last_user_text(&rig, session.id).await,
+            fleet_core::plan::IMPLEMENT_PROMPT
+        );
+        drop(validation);
+        rig.kernel.shutdown().await;
+    }
 }
 
 /// A parked plan of an agent that cannot leave plan mode in
