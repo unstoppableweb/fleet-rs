@@ -104,7 +104,14 @@ impl super::SessionManager {
         epoch: u64,
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
     ) -> Result<Option<T>, ToolBusy> {
-        self.with_full_access_caller(retry, caller, generation, epoch, true, use_caller)
+        self.with_full_access_caller(
+            retry,
+            caller,
+            generation,
+            epoch,
+            true,
+            |current, opened, _| use_caller(current, opened),
+        )
     }
 
     pub(crate) fn with_full_access_caller<T>(
@@ -114,7 +121,7 @@ impl super::SessionManager {
         generation: Option<u64>,
         epoch: u64,
         managed_mcp: bool,
-        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
+        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)], bool) -> T,
     ) -> Result<Option<T>, ToolBusy> {
         use crate::ctx::{Caller, Evidence, SessionCaller};
         use fleet_core::model::PermissionMode::FullAccess;
@@ -159,9 +166,10 @@ impl super::SessionManager {
                         if live.phase() == super::index::Phase::Closing {
                             return None;
                         }
+                        let opened = &live.plugins.managed_at_open;
                         Some(match selection {
-                            Some(epoch) => use_caller(*epoch, &live.plugins.managed_at_open),
-                            None => use_caller(0, &[]),
+                            Some(epoch) => use_caller(*epoch, opened, live.tool_grant),
+                            None => use_caller(0, &[], live.tool_grant),
                         })
                     })
                 })

@@ -815,7 +815,7 @@ impl LocalReadGuard {
                 generation,
                 authority,
                 !self.github,
-                |current, _| {
+                |current, _, _| {
                     self.check_release(recheck(), selection == current)?;
                     Ok(write(cx))
                 },
@@ -856,7 +856,7 @@ impl Kernel {
         })
     }
 
-    async fn full_access_authority(
+    pub(crate) async fn full_access_authority(
         reach: &crate::reach::Reach,
         caller: &Caller,
     ) -> ServiceResult<u64> {
