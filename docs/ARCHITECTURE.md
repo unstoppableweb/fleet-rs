@@ -11401,8 +11401,10 @@ One process has at most four stores. Each has one linear memory of at most
 64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
 The 256 MiB total bounds linear memory, not process RSS. Instantiation and
 each invocation get 10 million fuel units and a two-second epoch deadline.
-Guest transfers have a separate 256 KiB lifting budget. Epochs cannot stop
-compilation. Production use needs independent process supervision, compile
+Guest transfers have a separate 256 KiB lifting budget. The worker compiles
+without memory images and precomputed tables, because their size follows the
+declared sizes and not the upload. Memories and tables get their data at `open`.
+Epochs cannot stop compilation. Production use needs independent process supervision, compile
 limits, admission checks and panel validation. To reproduce the components,
 run `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
 
