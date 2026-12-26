@@ -831,6 +831,12 @@ impl Inner {
                 Delivery::Undeliverable
             };
         }
+        // At a usage limit the turn fails, and what it carries is used up. It stays news.
+        let limit = fleet_core::model::InterruptionCause::UsageLimit;
+        let stop = row.interrupted.as_ref().map(|stop| stop.cause);
+        if stop == Some(limit) && !self.waits_for_notices(parent) {
+            return Delivery::Held;
+        }
         let parked = row.state == SessionState::Parked;
         let now = tokio::time::Instant::now().into_std();
         let fallback = if self.delivery.get().is_some() {
@@ -2327,6 +2333,7 @@ impl TurnClaim for Claim {
             #[cfg(test)]
             inner.gates.report_acceptance_writing.pause(parent).await;
             let mail = self.mail_attempt.clone();
+            let notice = self.sender_releases && !inner.waits_for_notices(parent);
             let lost = self.lost;
             let verdict = cutover::commit_owned_input_with_fence(
                 &self.inner.deps.store,
@@ -2335,10 +2342,14 @@ impl TurnClaim for Claim {
                 owner,
                 conditions,
                 move |fence| {
-                    // The last look: the person can have changed the tab since the first one.
+                    // The last looks: since the first ones the tab can have come to its limit,
+                    // and the person can have changed it.
+                    let limit = fleet_core::model::InterruptionCause::UsageLimit;
+                    let free = |row: Session| row.interrupted.is_none_or(|r| r.cause != limit);
                     let may_wake = |row: Session| inner.state.lock().line_may_wake(&row);
                     !cancel.is_cancelled()
                         && !inner.closing()
+                        && (!notice || inner.sessions.live_row(parent).is_none_or(free))
                         && (!lost || inner.sessions.live_row(parent).is_some_and(may_wake))
                         && match &mail {
                             Some(mail) => mail.writer_admitted(operation, fence),

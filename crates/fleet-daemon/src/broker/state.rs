@@ -1478,6 +1478,7 @@ pub(crate) struct State {
     /// The last turn that Fleet started with a line of its own, and the generation of its run.
     pub(super) told_turns: HashMap<SessionId, (TurnId, Option<u32>)>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
+    pub(super) late_results: HashSet<SessionId>,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
