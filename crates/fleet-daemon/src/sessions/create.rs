@@ -1504,12 +1504,12 @@ impl Env {
                 let lower = async || {
                     let mode = self.source_mode(source).await?;
                     let mode = std::cmp::min_by_key(mode, permission_mode, |mode| mode.rank());
-                    self.update_settings(id, Change::Keep, Change::Keep, Some(mode), None)
-                        .await
+                    let keep = Change::Keep;
+                    Box::pin(self.update_settings(id, keep, Change::Keep, Some(mode), None)).await
                 };
                 if lower().await.is_err() || attempt.is_none() {
                     // An agent can refuse a mode. After the stop, only the row is written.
-                    if let Err(why) = self.stop(id).await.and(lower().await) {
+                    if let Err(why) = Box::pin(self.stop(id)).await.and(lower().await) {
                         error.message = format!(
                             "{}; session {id} could not be stopped and lowered: {}",
                             error.message, why.message
