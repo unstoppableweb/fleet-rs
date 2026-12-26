@@ -11404,9 +11404,14 @@ each invocation get 10 million fuel units and a two-second epoch deadline.
 Guest transfers have a separate 256 KiB lifting budget. The worker compiles
 without memory images and precomputed tables, because their size follows the
 declared sizes and not the upload. Memories and tables get their data at `open`.
-Epochs cannot stop compilation. Production use needs independent process supervision, compile
-limits, admission checks and panel validation. To reproduce the components,
-run `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
+Epochs cannot stop compilation, and the worker does not limit its own process
+memory. The process that starts it must bound the time and the memory. The
+planned limit is 1 GiB. On macOS that process can only check the memory in
+short intervals, so it can find the limit up to 50 ms late. This is not a hard
+limit: the highest measured value was 1,148 MiB, and the estimated worst case
+is 1,651 MiB. Production use needs independent process supervision, compile
+limits, admission checks and panel validation. To reproduce the components, run
+`sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
 
 The catalog uses the existing Claude, Codex or source layout when a plugin
 also has an Antigravity manifest. Native-only Antigravity plugins list skills
