@@ -1344,6 +1344,11 @@ impl Env {
         id: SessionId,
         notice: Notice,
     ) -> ServiceResult<()> {
+        if let "held_turn_not_sent" | "delivery_unknown" | "scheduled_send_failed" = &*notice.code
+            && let Some(hooks) = self.hooks()
+        {
+            hooks.told(id, notice.message.clone());
+        }
         loop {
             let changed = self.index.slot_changed();
             tokio::pin!(changed);

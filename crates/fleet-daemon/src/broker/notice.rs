@@ -128,6 +128,9 @@ pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
 
 /// One notice as a line of text.
 fn line(e: &NoticeEntry) -> String {
+    if let Some(told) = &e.told {
+        return told.clone();
+    }
     let mut s = if because(e, DAEMON_RESTARTED_WAITING) {
         format!(
             "delegate {} ({}) was waiting for its own delegates or background tasks \
@@ -223,6 +226,8 @@ pub(super) fn notice_text(entries: &[NoticeEntry]) -> String {
                     "{} delegates reported ({interrupted} interrupted because the daemon restarted):",
                     many.len()
                 )
+            } else if many.iter().any(|e| e.told.is_some()) {
+                format!("{} updates from Fleet:", many.len())
             } else {
                 format!("{} delegates finished:", many.len())
             };
@@ -920,9 +925,21 @@ impl Inner {
             let mut st = self.state.lock();
             let waiting = st.runs.contains_key(&parent);
             let limits = self.limits();
+            // Fleet's own lines wait here, and in a steer: that one names stored reports.
+            let quiet = !waiting
+                && (row.parent.is_some()
+                    || row.interrupted.is_some()
+                    || row.permission_mode == fleet_core::model::PermissionMode::Plan
+                    || row.pending_plan.is_some()
+                    || row.open_questions > 0);
+            let own = st.notices_in(parent, life);
+            let own = own.filter(|_| quiet || steer.is_some());
+            let own = own.map_or_else(Vec::new, |n| n.take_told(quiet));
             let entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.has_news() => {
                     let mut entries = n.take_for_delivery(limits.notice_quiet);
+                    let any = entries.iter().any(|e| e.told.is_some());
+                    self.told_woke.set(parent, any);
                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
                     if self.delivery.get().is_some() && steer.is_some() && entries.len() > limit {
                         n.restore(entries.split_off(limit));
@@ -932,6 +949,9 @@ impl Inner {
                 }
                 _ => Vec::new(),
             };
+            if let Some(n) = st.notices_in(parent, life) {
+                n.restore(own);
+            }
             let kids = Self::kids_after_reports(&st, parent, &entries);
             (entries, kids)
         };
@@ -1547,6 +1567,7 @@ impl Inner {
         from: TurnFrom,
         ceiling: fleet_core::model::PermissionMode,
     ) -> PreparedTurn {
+        self.told_woke.set(session, false);
         if !self.interest.contains(session) {
             return PreparedTurn::unchanged(input);
         }
@@ -1555,7 +1576,9 @@ impl Inner {
         let (entries, life, mail, mail_life, kids) = {
             let mut st = self.state.lock();
             let limits = self.limits();
-            let wait = matches!(from, TurnFrom::HeldPerson) && st.startup_wake_held(session);
+            let reports = st.notices.get(&session).is_some_and(Notices::has_reports);
+            let wait =
+                matches!(from, TurnFrom::HeldPerson) && (!reports || st.startup_wake_held(session));
             let (entries, life) = match st.notices.get_mut(&session) {
                 Some(n) if takes_notices && !wait && !n.is_empty() && !n.delivering => {
                     if matches!(from, TurnFrom::HeldPerson) && self.delivery.get().is_some() {
@@ -1689,6 +1712,9 @@ impl Inner {
     }
 
     fn report_batch(&self, entries: &[NoticeEntry], kids: u32) -> String {
+        if kids == 0 && entries.iter().all(|entry| entry.told.is_some()) {
+            return notice_text(entries);
+        }
         let mut text = format!("{}\n{}", notice_text(entries), remaining(kids));
         if entries.iter().any(|entry| entry.retried) {
             text.insert_str(0, "This result may have reached you before. If you have acted on it already, do not do the work again; give your last answer again.\n");
@@ -2366,6 +2392,9 @@ impl TurnClaim for Claim {
 /// Who a batch of reports comes from: its delegate, or none for a batch from
 /// several delegates.
 fn report_source(entries: &[NoticeEntry]) -> SentSource {
+    if entries.iter().all(|e| e.told.is_some()) {
+        return SentSource::of(MessageSource::Fleet);
+    }
     let first = entries.first().map(|e| e.child);
     SentSource::of(MessageSource::Delegate {
         child: first.filter(|f| entries.iter().all(|e| e.child == *f)),
@@ -2375,6 +2404,7 @@ fn report_source(entries: &[NoticeEntry]) -> SentSource {
 fn report_ids(parent: SessionId, entries: &[NoticeEntry]) -> Vec<GenerationId> {
     entries
         .iter()
+        .filter(|entry| entry.told.is_none())
         .map(|entry| GenerationId {
             parent,
             child: entry.child,
@@ -2410,6 +2440,7 @@ mod tests {
             timing: ReportTiming::Queued(fleet_core::Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
+            told: None,
         }
     }
 

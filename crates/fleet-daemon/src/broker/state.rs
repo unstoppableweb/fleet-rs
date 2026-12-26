@@ -828,6 +828,8 @@ pub(crate) struct NoticeEntry {
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).
     pub(crate) hold: Hold,
+    /// A line of Fleet's own, not a report: the store does not have it.
+    pub(super) told: Option<String>,
 }
 
 /// Read-only timing for a report, independent of delivery ownership.
@@ -1071,6 +1073,20 @@ impl Notices {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub(super) fn has_reports(&self) -> bool {
+        self.entries.iter().any(|e| e.told.is_none())
+    }
+
+    /// Takes Fleet's own lines; `held` ones wait for the person's next turn.
+    pub(super) fn take_told(&mut self, held: bool) -> Vec<NoticeEntry> {
+        let (mut own, rest): (Vec<_>, _) = self.take().into_iter().partition(|e| e.told.is_some());
+        self.restore(rest);
+        for entry in own.iter_mut().filter(|_| held) {
+            entry.hold = Hold::ForPerson;
+        }
+        own
     }
 
     /// Takes every queued report (for a delivery or a turn).
@@ -1454,6 +1470,7 @@ pub(crate) struct State {
     pub(super) released_waits: VecDeque<(SessionId, SessionId, u32)>,
     pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
+    pub(super) told: u32,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
@@ -2975,6 +2992,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
+            told: None,
         };
         st.notices_of(d, now).add(entry(Hold::No), now);
         assert_eq!(st.pin_of(d), 0, "its notice resumes it instead");
@@ -3147,6 +3165,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
+            told: None,
         };
         st.notices_of(tab, Instant::now())
             .steer_out(TurnId::new(), "x".into(), vec![entry]);
@@ -3178,6 +3197,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
+            told: None,
         };
         let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
         let (t1, t2) = (TurnId::new(), TurnId::new());
@@ -3212,6 +3232,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
+            told: None,
         };
         n.add(entry(1), t0);
         let quiet = Duration::from_millis(750);
@@ -3248,6 +3269,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
+            told: None,
         };
         let mut st = State::default();
         let parent = SessionId::new();
@@ -3267,6 +3289,7 @@ mod tests {
         // kept once, held if either copy is.
         let taken = vec![NoticeEntry {
             hold: Hold::No,
+            told: None,
             ..fresh.clone()
         }];
         n.restore(taken);
@@ -3314,6 +3337,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::ForPerson,
+            told: None,
         };
         let mut st = State::default();
         let parent = SessionId::new();

@@ -1502,7 +1502,8 @@ daemon restart without a persisted counter or deleted-child records.
     the turn ends. Unsupported steers wait in the same queue and check `if_state`
     at delivery. Editing a pending occurrence preserves its wait for idle.
     A failed send an agent made posts one `scheduled_send_failed` notice with the
-    reason to the session that made it
+    target, the first words and the reason to the session that made it, and its
+    agent reads the text too (see "Fleet's own lines")
     (`ScheduledCreator::Session.notify`, the caller's attributed session,
     never an authority; none when fleet does not know it; best effort, so a
     stop right after the failure can lose it). Consecutive recurring failures share
@@ -1738,8 +1739,9 @@ daemon restart without a persisted counter or deleted-child records.
     Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
     If the send cannot start, Fleet posts a notice in this session. The session that sent
-    the message gets it too, one time, with its first words, in its transcript: best effort,
-    without a new turn there; it may not arrive at a shutdown or a crash. If pending delegate reports
+    the message gets it too, one time, with its first words, in its transcript, and its agent
+    reads it (see "Fleet's own lines"): best effort; it may not arrive at a shutdown or a crash.
+    If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
     A sender guard refusal skips only that message. An attempted start that is
@@ -9945,8 +9947,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   still applies. A delegate that ends before it has a session row has no
   report. When its `fleet_delegate` call has its answer already, the parent
   gets one `delegate_not_started` notice in its transcript with the status and
-  the reason. The notice starts no turn. `fleet_delegate_output` also gives
-  the reason.
+  the reason, and its agent reads the same text (see "Fleet's own lines").
+  Fleet queues this line before the delegate leaves the parent's count, so a
+  parent that waits for its last delegate goes on and does not end with its
+  old answer. `fleet_delegate_output` also gives the reason.
   Mail merged into another turn first passes a cheap synchronous filter
   (recorded process floors only, with no OS probe under the broker lock),
   then travels as separate text blocks with independent queued guards. The
@@ -10040,8 +10044,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
   it may have it. This holds for a refusal, an unknown dispatch, a stop or
   failure of the recipient, a report wait that ends without a confirmation,
-  and a forced worktree removal. The notice starts no turn. A shutdown sends
-  none: queued mail is in memory only.
+  and a forced worktree removal. The agent of the sender reads the same text
+  (see "Fleet's own lines"). A shutdown sends none: queued mail is in memory
+  only.
   Dropped mail logs at `warn` on `fleet::audit`, without message text:
   mail outside its sender's reach logs sender, target and the floor and
   ceiling modes; mail refused at delivery logs sender, target and the
@@ -10461,6 +10466,27 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     undeliverable, the record stays `notified: false` until the session is
     resumed (see "Missed delegate reports"). Held notices survive a restart (`delegations.notified`;
     recovery pages through all of them).
+  - *Fleet's own lines.* Four notices also join the report batch of their
+    session as one line each, so that the agent reads them:
+    `held_turn_not_sent`, `delivery_unknown` and `scheduled_send_failed` for
+    the agent that sent the message, and `delegate_not_started` for the
+    parent. The line names the message (at most its first 80 bytes) or the
+    delegate, says why, and says what the agent can do. A message of the
+    person makes only the notice in the chat. The batch window and the
+    delivery are those of reports, with these differences:
+    - Lines alone start a turn in an idle tab. While the latest turn of a tab
+      had such a line and nobody else started one since, more lines about lost
+      messages wait. A delegate whose run is open gets no more of them in that
+      time, because a line that waits would keep its run open.
+    - Lines start no turn in a tab in plan mode, with an open plan or question,
+      or with an open interruption such as a usage limit, and none for a
+      delegate that has finished. They wait for the next turn that takes
+      reports. A report that starts a turn there leaves them in the batch.
+    - Nothing opens a stopped, parked, closed or deleted session for a line.
+      A stop drops the lines; the notices stay in the transcript.
+    - A steer carries no line, because it names stored reports.
+    - A person's held message is not refused for a line.
+    - Lines are in memory only. A restart loses the ones that no turn took.
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked

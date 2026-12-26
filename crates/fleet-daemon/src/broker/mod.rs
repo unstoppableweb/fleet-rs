@@ -249,6 +249,7 @@ pub(crate) struct Inner {
     /// skip the broker for the (vast majority of) turn ends and turn starts
     /// that concern nobody.
     interest: Interest,
+    told_woke: Interest,
     /// Pause points for tests (see [`Gates`]).
     #[cfg(test)]
     pub(crate) gates: Gates,
@@ -494,6 +495,12 @@ impl Inner {
 struct Hooks(Weak<Inner>);
 
 impl SessionHooks for Hooks {
+    fn told(&self, session: SessionId, text: String) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.told(session, text, true);
+        }
+    }
+
     fn has_recovered_charge(&self, session: SessionId) -> bool {
         self.0
             .upgrade()
@@ -1138,6 +1145,7 @@ impl Broker {
             routes: Arc::new(ToolRoutes::default()),
             events,
             interest: Interest::default(),
+            told_woke: Interest::default(),
             #[cfg(test)]
             gates: Gates::default(),
             #[cfg(feature = "test-support")]

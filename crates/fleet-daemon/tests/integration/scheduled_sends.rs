@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use fleet_core::endpoint::{
     EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia,
 };
-use fleet_core::event::{EventKind, TurnInput};
+use fleet_core::event::{EventKind, ItemBody, Role, TurnInput};
 use fleet_core::model::{
     HarnessKind, HarnessRef, Interruption, InterruptionCause, PermissionMode, SendOptions,
     SessionStateKind, UsageLimitKind, UsageLimitStop,
@@ -2422,9 +2422,28 @@ async fn a_creator_narrowed_while_its_send_waits_for_admission_opens_no_harness(
         notices,
         [(
             creator_session,
-            format!("scheduled send {} failed: {reason}", send.id)
+            format!(
+                "Scheduled message {} to {b} (from an agent) was not sent: {reason}. \
+                 You can send it again.",
+                send.id
+            )
         )]
     );
+    // Its agent reads the same text in a turn of its own.
+    let read = wait_for("the turn of the creator", || async {
+        let page = fleet_protocol::PageRequest::default();
+        let page = kernel.sessions.transcript(creator_session, page);
+        let mut items = page.await.unwrap().items.into_iter();
+        items.find_map(|item| match item.body {
+            ItemBody::Message {
+                role: Role::User,
+                content,
+            } => Some(content),
+            _ => None,
+        })
+    })
+    .await;
+    assert_eq!(read, TurnInput::text(notices[0].1.clone()).content);
     kernel.shutdown().await;
 }
 
@@ -7213,7 +7232,10 @@ async fn recurring_failure_notices_reset_on_success_and_report_deletion() {
             let message = error.unwrap().message;
             assert!(message.contains(reason), "{message}");
             if index != 1 {
-                let text = format!("scheduled send {} failed: {message}", send.id);
+                let what = format!("{} to {target} (from one of two sessions)", send.id);
+                let text = format!(
+                    "Scheduled message {what} was not sent: {message}. You can send it again."
+                );
                 expected.push((creator_session, text));
             }
         } else {

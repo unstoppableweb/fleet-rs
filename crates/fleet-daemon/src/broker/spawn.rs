@@ -1277,12 +1277,14 @@ impl Inner {
                 || super::settle::reason_text(&format!("{}: {}", error.code, error.message)),
                 |(reason, _, _)| reason.clone(),
             );
+            let tell = reply.as_ref().is_none_or(oneshot::Sender::is_closed)
+                && cancelled.as_ref().is_none_or(|(_, silent, _)| !silent);
             if self
                 .reconcile_rowless_launch(
                     operation,
                     child,
                     reservation,
-                    cancelled.is_none(),
+                    (cancelled.is_none(), tell.then_some(parent)),
                     &reason,
                 )
                 .await
@@ -1391,7 +1393,7 @@ impl Inner {
         operation: Uuid,
         child: SessionId,
         reservation: ReservationId,
-        failed: bool,
+        (failed, tell): (bool, Option<SessionId>),
         reason: &str,
     ) -> bool {
         while !self.closing() {
@@ -1405,6 +1407,11 @@ impl Inner {
             )));
             match tokio::time::timeout(START_STORE_BUDGET, write).await {
                 Ok(Ok(_)) => {
+                    // Before the child leaves the count: its parent then goes on.
+                    if let Some(parent) = tell {
+                        let line = super::settle::not_started_line(child, failed, reason);
+                        self.told(parent, line, false);
+                    }
                     self.finish_rowless_launch(child, reservation);
                     return true;
                 }
