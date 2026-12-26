@@ -17,6 +17,7 @@
 use crate::test_tempdir as tempfile;
 
 use std::collections::HashSet;
+use std::io::Write as _;
 #[path = "../../../tests/support/daemon.rs"]
 mod daemon_guard;
 
@@ -29,10 +30,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use fleet_client::{AddProject, Client, ConnectOptions, Paths, ResumeOptions, SubscriptionItem};
+use fleet_client::{
+    AddProject, Client, ConnectOptions, CreateWorktree, Paths, ResumeOptions, SubscriptionItem,
+};
 use fleet_core::SessionId;
 use fleet_core::event::TurnOutcome;
 use fleet_core::model::{DelegationStatus, HarnessKind, HarnessRef, SessionState, WorktreeOrigin};
+use fleet_daemon::server::InstanceLock;
 use fleet_proc::{OrphanRecord, OrphanRegistry, StartTime, process_exists, process_start_time};
 use fleet_protocol::{
     ClientKind, CreateSession, EventBody, SessionFilter, SnapshotReason, SubscriptionFilter,
@@ -900,6 +904,91 @@ async fn sigterm_with_500_live_sessions_and_processes_finishes_within_its_budget
         parked, SESSIONS,
         "all sessions were parked and listed as interrupted, none failed"
     );
+}
+
+/// The lock of the data root is free only when no work of the old daemon lives.
+/// A create hangs in its checkout, so only the last step of the stop ends its
+/// git. An unfinished MCP request keeps the step before that at its limit of
+/// 2 s: a lock that goes too early is free for that long next to a live git.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lock_is_free_only_after_the_last_git_has_ended() {
+    let home = short_home();
+    write_config(
+        home.path(),
+        "[daemon.mcp_http]\nenabled = true\naddr = \"127.0.0.1:0\"",
+    );
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README"), "hello\n").unwrap();
+    std::fs::write(repo.join(".gitattributes"), "README filter=hang\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "initial"]);
+
+    let mut daemon = Daemon::start(home.path()).await;
+    let client = daemon.client().await;
+    let project = client.add_project(AddProject::local(&repo)).await.unwrap();
+    // Fleet runs no hooks, but it runs filters. This one writes down itself,
+    // the git that waits for it and the leader of their process group.
+    let pid_file = fixture.path().join("pids");
+    let file = pid_file.display();
+    let hang = format!(
+        "echo $$ $PPID $(ps -o pgid= -p $$) > '{file}.new' && mv '{file}.new' '{file}' \
+         && exec sleep 120"
+    );
+    git(
+        &project.mirror_path,
+        &["config", "filter.hang.smudge", &hang],
+    );
+
+    let url = client.daemon_status().await.unwrap().mcp_http.unwrap().url;
+    let addr = url.trim_start_matches("http://").trim_end_matches("/mcp");
+    let token = std::fs::read_to_string(&daemon.paths.mcp_token).unwrap();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+         Content-Length: 1\r\n\r\n"
+    );
+    let mut unfinished = std::net::TcpStream::connect(addr).unwrap();
+    unfinished.write_all(head.as_bytes()).unwrap();
+
+    let create = tokio::spawn(async move {
+        client
+            .create_worktree(CreateWorktree::new(project.id))
+            .await
+    });
+    let text = eventually("the git filter", WAIT, async || {
+        std::fs::read_to_string(&pid_file).ok()
+    })
+    .await;
+    let pids: Vec<u32> = text
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    let mut reaper = ReapOnDrop::new(&pids);
+    assert_eq!(pids.len(), 3);
+
+    let paths = fleet_daemon::Paths::new(home.path());
+    let next_daemon = async {
+        let lock = eventually("the lock", WAIT, async || {
+            InstanceLock::acquire(&paths).await.ok()
+        })
+        .await;
+        // They were killed before the lock went; the system needs a moment to
+        // remove them. Less than the 2 s above.
+        eventually(
+            "the end of the old git",
+            Duration::from_secs(1),
+            async || pids.iter().all(|p| !alive(*p)).then_some(()),
+        )
+        .await;
+        drop(lock);
+    };
+    let ((_, exit), ()) = tokio::join!(daemon.terminate(WAIT), next_daemon);
+    reaper.disarm();
+    assert!(exit.success(), "exit status {exit}");
+    assert!(create.await.unwrap().is_err(), "the stop ended the create");
 }
 
 // ---- drill 3: a client that stops reading its socket --------------------------------------
