@@ -12732,6 +12732,7 @@ The key identifies the origin, account and command ID.
 Fleet finds the record by command ID in any chat on this computer; deleting that chat removes the record.
 The binding checks the worktree, thread and message ID. As in the cache, changed text does not
 replace the first command. A confirmed receipt replays only for the current live or parked chat.
+Fleet does not cache a replayed reply, so each retry gets this check again.
 Fleet refuses a retry for a replaced chat without returning the old chat ID or sending to the replacement.
 A mismatch or uncertain receipt also refuses the send. The binding expires seven days after
 the turn ends. Replies carry

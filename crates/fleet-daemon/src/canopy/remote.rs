@@ -901,9 +901,11 @@ impl RemoteService {
                     let recorded = sent.map(|start| {
                         let (SlackStart::Applied(session) | SlackStart::Replay(session)) = start;
                         reply["entityId"] = session.to_string().into();
-                        let entry = (pending.account.clone(), reply.clone());
-                        state.recent.push_front(entry);
-                        state.recent.truncate(256);
+                        if !replay {
+                            let entry = (pending.account.clone(), reply.clone());
+                            state.recent.push_front(entry);
+                            state.recent.truncate(256);
+                        }
                         reply
                     });
                     let cancelled = pending.cancel.is_cancelled();
@@ -1094,6 +1096,7 @@ impl RemoteService {
         let manager = Arc::clone(&sessions);
         let check = authorize.clone();
         let expected = Arc::new(verified.clone());
+        let is_replay = replay.is_some();
         let guard: crate::reach::SendGuard = Arc::new(move || {
             let manager = Arc::clone(&manager);
             let allowed = Arc::clone(&check);
@@ -1106,6 +1109,7 @@ impl RemoteService {
                     || row.hidden
                     || row.worktree_id != Some(worktree)
                     || !ceiling.within(Ask)
+                    || (is_replay && !row.state.is_live() && row.state != Parked)
                 {
                     return Err(ServiceError::unavailable(REFUSED).not_sent());
                 }
@@ -1127,7 +1131,7 @@ impl RemoteService {
                 let _ = wait.await;
             }
         }
-        let sent = if replay.is_some() {
+        let sent = if is_replay {
             if guard().await.is_ok() && current(&mut || {}) {
                 return Ok(SlackStart::Replay(id));
             }

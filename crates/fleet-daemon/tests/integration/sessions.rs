@@ -16518,6 +16518,55 @@ mod leases {
     }
 
     #[tokio::test]
+    async fn slack_replay_rechecks_permission_after_a_previous_replay() {
+        use fleet_core::Change::Keep;
+        let (rig, _provider) = Box::pin(slack_rig()).await;
+        let id = Box::pin(slack_thread(&rig.kernel, rig.worktree)).await;
+        let kernel = Box::pin(reopen_slack(&rig.kernel, slack_drivers())).await;
+        let remote = kernel.remote_control();
+        let retry = || remote.deliver_slack("one", "thread", "msg", "hi", || true);
+        assert_eq!(retry().await.unwrap()["outcome"], "already_applied");
+        let change = kernel.sessions.update_settings(
+            id,
+            Keep,
+            Keep,
+            Some(PermissionMode::AcceptEdits),
+            None,
+        );
+        Box::pin(change).await.unwrap();
+        assert_eq!(retry().await, Err("Slack message could not be delivered."));
+        let turns = kernel
+            .deps
+            .store
+            .read(move |db| fleet_store::turns::list(db, id, &fleet_store::Page::default()))
+            .await
+            .unwrap();
+        assert_eq!(turns.rows.len(), 1);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_replay_refuses_a_chat_stopped_before_the_final_check() {
+        let (rig, _provider) = Box::pin(slack_rig()).await;
+        let id = Box::pin(slack_thread(&rig.kernel, rig.worktree)).await;
+        let kernel = Box::pin(reopen_slack(&rig.kernel, slack_drivers())).await;
+        let remote = kernel.remote_control();
+        let (ready, resume) = remote.pause_slack();
+        let retry = remote.deliver_slack("one", "thread", "msg", "hi", || true);
+        let stop = async {
+            assert_eq!(
+                tokio::time::timeout(WAIT, ready).await.unwrap().unwrap(),
+                id
+            );
+            kernel.sessions.stop(id).await.unwrap();
+            resume.send(()).unwrap();
+        };
+        let (reply, ()) = tokio::join!(retry, stop);
+        assert_eq!(reply, Err("Slack message could not be delivered."));
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn slack_restart_does_not_route_a_retry_to_a_replacement_chat() {
         let (rig, provider) = Box::pin(slack_rig()).await;
         let kernel = &rig.kernel;
