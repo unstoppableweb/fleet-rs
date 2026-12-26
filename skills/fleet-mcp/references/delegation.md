@@ -305,6 +305,7 @@ Lines that come close together make one turn. If you are idle, they start that t
 send again in it and lose the message again, no new turn starts: the line comes with your next
 turn from the person or with the next report. In plan mode, with an open plan or question, or
 at a usage limit, the line also waits. A stopped or parked session is not opened for it.
+A restart of Fleet does not lose a line and does not repeat it.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level

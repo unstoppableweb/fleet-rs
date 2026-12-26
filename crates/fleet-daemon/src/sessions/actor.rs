@@ -4743,6 +4743,7 @@ impl Actor {
                 } else {
                     Arc::clone(&followups)
                 },
+                told: Arc::default(),
             };
             let mut origin_lock = None;
             if conditions.send.is_some_and(|binding| binding.hosted) {

@@ -26,7 +26,7 @@ use fleet_store::broker_delivery::{
     EndDisposition, EndEvidence, EndOwner, Generation, GenerationId, OwnerPhase, Write,
     owner_snapshot, settlement_receipt, steer, unread, unread_generation, unread_wake_parents,
 };
-use fleet_store::delegations;
+use fleet_store::{delegations, kv};
 use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -46,6 +46,8 @@ use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd
 
 /// Longest failure reason kept in a record, in characters.
 const MAX_REASON_CHARS: usize = 300;
+/// Most untold lines of Fleet's own for one session. The oldest goes first.
+const MAX_TOLD: usize = 32;
 /// The reason of a delegation interrupted by the daemon going down.
 pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
 /// The same for one that waited, with no turn of its own to continue.
@@ -882,31 +884,61 @@ impl Inner {
         }
     }
 
-    /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
-    pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
-        let mut st = self.state.lock();
-        let woke = lost && self.told_woke.contains(to);
-        // In a run, a line that waits would keep the run open.
-        let skip = st.away.get(&to) == Some(&Away::Stopped) || (woke && st.runs.contains_key(&to));
-        if skip || self.delivery.get().is_none() {
-            return;
-        }
-        st.told += 1;
-        let entry = NoticeEntry {
+    /// The entry for a line of Fleet's own. After one day it starts no turn.
+    fn told_entry(key: &str, text: &[u8], hold: Hold) -> Option<NoticeEntry> {
+        let id = Uuid::parse_str(key.rsplit('/').next()?).ok()?;
+        let at = Timestamp(i64::try_from(id.get_timestamp()?.to_unix().0).ok()? * 1000);
+        let old = Timestamp::now().since(at) > Duration::from_hours(24);
+        Some(NoticeEntry {
             unconfirmed_children: Vec::new(),
             retried: false,
-            child: to,
-            generation: st.told,
+            child: SessionId::from_uuid(id),
+            generation: 0,
             status: DelegationStatus::Failed,
             title: CompactString::default(),
             reason: None,
-            timing: ReportTiming::Queued(self.deps.clock.now()),
+            timing: ReportTiming::Recovered(at),
             busy_steer_at: None,
-            hold: [Hold::No, Hold::ForPerson][usize::from(woke || st.away.contains_key(&to))],
-            told: Some(text),
-        };
+            hold: if old { Hold::ForPerson } else { hold },
+            told: Some(String::from_utf8_lossy(text).into_owned()),
+        })
+    }
+
+    /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
+    /// Its key is stored first: the input that carries the line deletes it, a reopen loads it.
+    pub(super) async fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+        let there = matches!(self.sessions.get_optional(to).await, Ok(Some(_)));
+        if !there || self.delivery.get().is_none() {
+            return;
+        }
+        let store = &self.deps.store;
+        let prefix = kv::told_prefix(to);
+        let key = format!("{prefix}{}", Uuid::now_v7());
+        let saved = store.read(move |conn| kv::entries_with_prefix(conn, &prefix));
+        let mut old = saved.await.unwrap_or_default();
+        old.truncate((old.len() + 1).saturating_sub(MAX_TOLD));
+        let mut write = vec![WriteCmd::PutKv {
+            key: key.clone(),
+            value: text.clone().into_bytes(),
+        }];
+        write.extend(old.iter().map(|(key, _)| WriteCmd::DeleteKv(key.clone())));
+        if let Err(error) = store.write(WriteCmd::Batch(write)).await {
+            tracing::warn!(session = %to, %error, "could not save a line for an agent");
+        }
+        let mut st = self.state.lock();
+        let woke = lost && self.told_woke.contains(to);
+        // In a run, a line that waits would keep the run open.
+        if st.away.get(&to) == Some(&Away::Stopped) || (woke && st.runs.contains_key(&to)) {
+            return;
+        }
+        let hold = [Hold::No, Hold::ForPerson][usize::from(woke || st.away.contains_key(&to))];
         let now = tokio::time::Instant::now().into_std();
-        st.notices_of(to, now).add(entry, now);
+        let batch = st.notices_of(to, now);
+        let entries = |(key, text): &(String, Vec<u8>)| Self::told_entry(key, text, hold);
+        batch.forget(&old.iter().filter_map(entries).collect::<Vec<_>>());
+        if let Some(entry) = Self::told_entry(&key, text.as_bytes(), hold) {
+            batch.add(entry, now);
+        }
         self.interest_changed(&st, to);
         self.arm_notice_locked(&mut st, to);
     }
@@ -1898,7 +1930,7 @@ impl Inner {
                 .then(|| (record.status, record.reason.clone().unwrap_or_default()));
             if let Some((status, reason)) = &not_started {
                 let line = not_started_line(child, *status == DelegationStatus::Failed, reason);
-                inner.told(generation.parent, line, false);
+                Box::pin(inner.told(generation.parent, line, false)).await;
             }
             let finish = |st: &mut State, state| {
                 let run = st.runs.get_mut(&child).filter(|run| same_run(run))?;
@@ -3184,13 +3216,14 @@ impl Inner {
                         ended.insert(entry.child);
                     }
                 }
-                Ok((page, ended))
+                let lines = kv::entries_with_prefix(conn, &kv::told_prefix(parent))?;
+                Ok((page, ended, lines))
             });
             let page = tokio::select! {
                 () = self.deps.shutdown.cancelled() => return,
                 page = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, read) => page,
             };
-            let Ok(Ok((page, ended))) = page else {
+            let Ok(Ok((page, ended, lines))) = page else {
                 if delay == REPORT_READ_RETRY_MIN {
                     tracing::warn!(%parent, "retrying an unread delegation report page");
                 }
@@ -3218,6 +3251,13 @@ impl Inner {
                     Hold::ForPerson
                 };
                 st.notices_of(parent, now).add_late(entry, now);
+            }
+            let hold = [Hold::ForPerson, Hold::UntilOpen][usize::from(wakes)];
+            for (key, text) in &lines {
+                if let Some(entry) = Self::told_entry(key, text, hold) {
+                    st.hold_startup_wake(parent);
+                    st.notices_of(parent, now).add_late(entry, now);
+                }
             }
             self.interest_changed(&st, parent);
             if st.runs.contains_key(&parent) {

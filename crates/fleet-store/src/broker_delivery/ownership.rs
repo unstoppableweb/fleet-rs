@@ -220,6 +220,9 @@ pub(super) fn accept(
         )?;
     }
     super::accept(conn, operation, acceptance, data, false)?;
+    for key in conditions.told.iter() {
+        conn.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+    }
     let send = conditions.send.as_ref();
     if let Some(binding) = send {
         wake::prune_person_wakes(conn, Some((acceptance.parent, &binding.key)))?;
