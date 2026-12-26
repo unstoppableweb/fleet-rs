@@ -40,6 +40,14 @@ struct Gui {
     session: SessionId,
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn approval_window(cx: &mut TestAppContext) -> WindowHandle<Workspace> {
+    let mut gui = Gui::boot(cx);
+    let turn = fleet_core::TurnId::new();
+    gui.set_state(cx, SessionState::AwaitingApproval { turn });
+    gui.window
+}
+
 impl Gui {
     fn boot(cx: &mut TestAppContext) -> Self {
         cx.update(|cx| {
@@ -664,7 +672,7 @@ fn a_daemon_without_fork_shows_no_fork_row(cx: &mut TestAppContext) {
 fn dismiss_plan_targets_only_the_stopped_offer(cx: &mut TestAppContext) {
     use fleet_core::{RequestId, TurnId, plan::PendingPlan};
 
-    const DISMISS_PLAN: &str = "approval-choice-3";
+    const DISMISS_PLAN: &str = "dismiss-plan-3";
 
     let mut gui = Gui::boot(cx);
     let id = gui.session;

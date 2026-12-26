@@ -454,15 +454,30 @@ pub fn codex_command_approval(item: Option<ItemId>) -> ApprovalRequest {
 /// A pending approval to run `command`, with the usual four choices.
 #[must_use]
 pub fn approval_for(command: &str) -> ApprovalRequest {
+    approval_with(serde_json::json!({ "command": command, "description": "Run the build" }))
+}
+
+#[cfg(any(test, feature = "headless"))]
+pub(crate) fn changes(count: usize) -> serde_json::Value {
+    let files: Vec<_> = (0..count).map(|index| serde_json::json!({
+        "kind": "edit", "path": format!("src/file{index}.rs"), "diff": "+    build();\n".repeat(90)
+    })).collect();
+    serde_json::json!({"changes": files})
+}
+
+pub(crate) fn approval_with(input: serde_json::Value) -> ApprovalRequest {
+    use ToolKind::{Edit, Execute};
+    let command = input["command"].as_str().unwrap_or("Run the build");
+    let files = input["changes"].is_array() || input["file_path"].is_string();
     ApprovalRequest {
         id: RequestId::new(),
         turn: TurnId::new(),
         item: None,
         subject: ApprovalSubject::Tool {
-            name: "Bash".into(),
-            tool_kind: ToolKind::Execute,
+            name: if files { "Edit" } else { "Bash" }.into(),
+            tool_kind: if files { Edit } else { Execute },
             title: command.into(),
-            input: serde_json::json!({ "command": command, "description": "Run the build" }),
+            input,
         },
         options: vec![
             ApprovalOption {
