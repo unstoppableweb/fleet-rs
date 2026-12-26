@@ -717,7 +717,8 @@ async fn an_ignored_file_in_the_main_folder_refuses() -> Result<()> {
         assert!(error.to_string().contains(name), "{error}");
         std::fs::remove_file(path.join(name))?;
     }
-    let body = r#"case "$*" in *check-ignore*) echo broken >&2; exit 128;; esac
+    // It reads its input first: an early end can also show as a broken pipe.
+    let body = r#"case "$*" in *check-ignore*) cat >/dev/null; echo broken >&2; exit 128;; esac
 exec git "$@""#;
     let bin = fake_git(fx.tmp.path(), body)?;
     let broken = test_runner_with(|c| c.git_bin = bin.clone());

@@ -2215,6 +2215,66 @@ async fn next_turn_rechecks_the_senders_guard_before_dispatch() {
     }
 }
 
+/// The store loses the answer to the submission of a held message, so Fleet
+/// ends its turn before it posts the notice. The sender is still told, and the
+/// first words hold no part of a credential that goes over their end.
+#[tokio::test]
+async fn a_held_message_that_is_refused_after_its_commit_is_told_to_its_sender() {
+    use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
+    use fleet_core::session_credential::SessionCredential;
+
+    let rig = Box::pin(Rig::new()).await;
+    enable_cutover(&rig).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let root = rig.root_with("fake:chunks=1,steer=1,dispatch_gate=1").await;
+    let from = rig.root().await;
+    let mut sender = RequestCtx::internal();
+    sender.caller = Caller::Session(SessionCaller {
+        session: Some(from),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let sessions = &rig.kernel.sessions;
+    let (turn, ()) = tokio::join!(rig.send(root, "!wait"), async {
+        let start = retry_dispatch(&mut attempts).await;
+        start.reply.send(Ok(())).unwrap();
+    });
+    rig.wait_state(root, &SessionState::Running { turn }).await;
+    let secret = SessionCredential::generate(SessionId::new()).to_env_value();
+    let (lost, held) = sessions
+        .submit_send(
+            &sender,
+            root,
+            TurnInput::text(format!("first words of the message {secret}")),
+            fleet_protocol::request::SendOptions::default(),
+            None,
+            (HoldPolicy::NextTurn, None),
+        )
+        .await
+        .unwrap();
+    assert!(held);
+    sessions.lose_next_submission_ack();
+    let finish = TurnInput::text("finish");
+    sessions.steer(root, finish).await.unwrap();
+    let told = wait_for("the notice of the sender", || async {
+        let page = sessions.transcript(from, PageRequest::first(500));
+        let items = page.await.unwrap().items.into_iter();
+        let notices = items.filter_map(|item| match item.body {
+            ItemBody::Notice(notice) if notice.code == "held_turn_not_sent" => Some(notice.message),
+            _ => None,
+        });
+        let notices = notices.collect::<Vec<_>>();
+        (!notices.is_empty()).then_some(notices)
+    })
+    .await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&lost.to_string()) && told[0].contains("first words of the message"));
+    assert!(!told[0].contains(&secret[..40]), "{told:?}");
+    assert!(attempts.try_recv().is_err(), "nothing went to the agent");
+    rig.kernel.shutdown().await;
+}
+
 async fn recheck_held_sender(writer: bool) {
     use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
     use fleet_core::event::EventKind;
@@ -27972,16 +28032,48 @@ async fn second_restart_leaves_a_delegate(crash: bool) {
     enable_cutover(&rig).await;
     let root = rig.root().await;
     let delegate = rig.delegate(root, LONG, &"x".repeat(6000)).await;
+    let stopped_tab = rig.root().await;
+    let stopped_child = rig.delegate(stopped_tab, LONG, &"x".repeat(6000)).await;
 
     Box::pin(next_daemon(&mut rig, None)).await;
     rig.kernel.release_startup_wakes().await;
-    wait_for("the delegate goes on", || async {
-        let on = matches!(rig.state(delegate).await, SessionState::Running { .. });
-        (on && record(&rig, root, delegate).await.generation == 2).then_some(())
+    wait_for("the delegates go on", || async {
+        let first = matches!(rig.state(delegate).await, SessionState::Running { .. })
+            && record(&rig, root, delegate).await.generation == 2;
+        let second = matches!(rig.state(stopped_child).await, SessionState::Running { .. })
+            && record(&rig, stopped_tab, stopped_child).await.generation == 2;
+        (first && second).then_some(())
     })
     .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(rig.user_texts(root).await, Vec::<String>::new());
+    assert_eq!(rig.user_texts(stopped_tab).await, Vec::<String>::new());
+
+    Box::pin(rig.kernel.sessions.park(stopped_tab))
+        .await
+        .unwrap();
+    Box::pin(rig.kernel.sessions.stop(stopped_child))
+        .await
+        .unwrap();
+    wait_for("the person-stopped delegate settles", || async {
+        (rig.state(stopped_child).await == SessionState::Stopped
+            && rig.delegation_settled(stopped_tab, stopped_child).await)
+            .then_some(())
+    })
+    .await;
+    let stopped_row = rig.kernel.sessions.get(stopped_child).await.unwrap();
+    assert!(stopped_row.interrupted.is_none());
+    Box::pin(rig.resume(stopped_tab)).await;
+    assert_eq!(rig.user_texts(stopped_tab).await, Vec::<String>::new());
+
+    let other = rig.root().await;
+    let ended_child = rig
+        .delegate(
+            other,
+            "fake:chunks=9000,interval_ms=100,resume=0",
+            &"x".repeat(6000),
+        )
+        .await;
 
     let copy = crash.then(|| TempDir::new().unwrap());
     Box::pin(next_daemon(&mut rig, copy.as_ref())).await;
@@ -27998,10 +28090,66 @@ async fn second_restart_leaves_a_delegate(crash: bool) {
     let ended = record(&rig, root, delegate).await;
     assert_eq!(ended.reason.as_deref(), Some("daemon_restarted_again"));
 
+    wait_for("the unresumable delegate's idle tab turn ends", || async {
+        let row = rig.kernel.sessions.get(other).await.unwrap();
+        (row.last_turn.is_some() && row.state == SessionState::Idle).then_some(())
+    })
+    .await;
+    let other_texts = rig.user_texts(other).await;
+    assert_eq!(other_texts.len(), 1, "crash={crash}: {other_texts:?}");
+    {
+        let ended_line = format!(
+            "({ended_child}) was interrupted before it finished: the daemon restarted; \
+             its session has ended, so it cannot be continued; \
+             call fleet_delegate_output to see how far it got"
+        );
+        assert_eq!(
+            other_texts[0].matches(&ended_line).count(),
+            1,
+            "crash={crash}: {other_texts:?}"
+        );
+        assert!(
+            !other_texts[0].contains("fleet_delegate_message"),
+            "crash={crash}: {other_texts:?}"
+        );
+        let ended_rec = record(&rig, other, ended_child).await;
+        assert_eq!(ended_rec.generation, 1);
+        assert_eq!(ended_rec.reason.as_deref(), Some("daemon_restarted"));
+        let child_state = rig.state(ended_child).await;
+        if crash {
+            assert!(
+                matches!(child_state, SessionState::Failed { .. }),
+                "{child_state:?}"
+            );
+        } else {
+            assert_eq!(child_state, SessionState::Stopped);
+        }
+    }
+
+    wait_for("the stopped delegate's tab is back", || async {
+        let sessions = &rig.kernel.sessions;
+        (sessions.is_live(stopped_tab) && rig.state(stopped_tab).await == SessionState::Idle)
+            .then_some(())
+    })
+    .await;
+    assert_eq!(
+        rig.user_texts(stopped_tab).await,
+        Vec::<String>::new(),
+        "crash={crash}"
+    );
+
     Box::pin(next_daemon(&mut rig, None)).await;
     rig.kernel.release_startup_wakes().await;
+    wait_for("all tabs are back", || async {
+        let sessions = &rig.kernel.sessions;
+        (sessions.is_live(root) && sessions.is_live(other) && sessions.is_live(stopped_tab))
+            .then_some(())
+    })
+    .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(rig.user_texts(root).await, texts);
+    assert_eq!(rig.user_texts(other).await, other_texts);
+    assert_eq!(rig.user_texts(stopped_tab).await, Vec::<String>::new());
     let args = json!({"delegate": delegate, "message": "go on"});
     let sent = rig.tool(root, "fleet_delegate_message", args).await;
     assert_eq!(sent["generation"], 3, "{sent}");

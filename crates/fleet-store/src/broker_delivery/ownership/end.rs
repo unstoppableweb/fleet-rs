@@ -70,12 +70,12 @@ pub(in crate::broker_delivery) fn settle_unused(
     operation: Uuid,
     record: &Delegation,
     owner: InputOwner,
-    report: bool,
+    (report, restart): (bool, bool),
     data: &str,
     delivery: &mut DeliveryTransaction<'_>,
 ) -> Result<u64> {
     let kind = "settle_unused";
-    let fingerprint = super::fingerprint((record, owner, report))?;
+    let fingerprint = super::fingerprint((record, owner, report, restart))?;
     if let Some(matches) = super::operation_matches(conn, operation, kind, &fingerprint)? {
         return if matches {
             Ok(0)
@@ -125,6 +125,10 @@ pub(in crate::broker_delivery) fn settle_unused(
         })?;
     if changed != 1 {
         return Err(refused(super::mismatch(conn, session, owner)?));
+    }
+    if restart {
+        conn.prepare_cached("DELETE FROM session_restart_turns WHERE session_id = ?1")?
+            .execute([session.as_bytes().as_slice()])?;
     }
     let same_parent = owner_snapshot(conn, record.parent)?
         .is_some_and(|parent| Some(parent.key.incarnation) == owner.parent_incarnation);

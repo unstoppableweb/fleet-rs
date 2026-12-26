@@ -48,7 +48,10 @@ use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot, steer};
 use fleet_store::slot_reservation::SlotReservationProof;
 
-use super::settle::{DAEMON_RESTARTED, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_WAITING, Outcome};
+use super::settle::{
+    DAEMON_RESTARTED, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING,
+    Outcome,
+};
 use super::state::{
     Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
 };
@@ -104,8 +107,8 @@ pub(super) enum Delivery {
 }
 
 /// Whether the delegate was cut off by the daemon going down (it did not
-/// finish, fail or get stopped by anyone: it can simply be continued).
-fn restarted(e: &NoticeEntry) -> bool {
+/// finish, fail or get stopped by anyone).
+pub(super) fn restarted(e: &NoticeEntry) -> bool {
     e.status == DelegationStatus::Stopped && (left_by_restart(e) || because(e, DAEMON_RESTARTED))
 }
 
@@ -114,9 +117,13 @@ fn because(e: &NoticeEntry, word: &str) -> bool {
 }
 
 /// Whether recovery does not continue it: it waited, with no turn of its own,
-/// or this restart cut the turn that the last one had continued.
+/// this restart cut the turn that the last one had continued, or its session
+/// has ended.
 pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
-    because(e, DAEMON_RESTARTED_WAITING) || because(e, DAEMON_RESTARTED_AGAIN)
+    e.status == DelegationStatus::Stopped
+        && (because(e, DAEMON_RESTARTED_WAITING)
+            || because(e, DAEMON_RESTARTED_AGAIN)
+            || because(e, DAEMON_RESTARTED_ENDED))
 }
 
 /// One notice as a line of text.
@@ -156,7 +163,12 @@ fn line(e: &NoticeEntry) -> String {
     if e.generation > 1 {
         let _ = write!(s, ", run {}", e.generation);
     }
-    if restarted(e) {
+    if e.status == DelegationStatus::Stopped && because(e, DAEMON_RESTARTED_ENDED) {
+        s.push_str(
+            "; its session has ended, so it cannot be continued; \
+             call fleet_delegate_output to see how far it got",
+        );
+    } else if restarted(e) {
         s.push_str(
             "; its session is kept: call fleet_delegate_message to continue it, \
              or fleet_delegate_output to see how far it got",
@@ -2440,6 +2452,19 @@ mod tests {
             text.starts_with("2 delegates reported (1 interrupted because the daemon restarted):"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn failed_turn_with_restart_reason_does_not_wake_or_use_ended_text() {
+        let mut e = entry("job", DelegationStatus::Failed, 1);
+        e.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
+        assert!(!left_by_restart(&e));
+        let text = notice_text(std::slice::from_ref(&e));
+        assert!(
+            text.contains("finished: failed (daemon_restarted_ended)"),
+            "{text}"
+        );
+        assert!(!text.contains("its session has ended"), "{text}");
     }
 
     #[test]

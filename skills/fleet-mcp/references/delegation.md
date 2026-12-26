@@ -68,7 +68,9 @@ cannot grant consent or change an extension mode.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
-   continue it.
+   continue it. When a restarted delegate's session has ended (for example, an agent that
+   cannot resume), the notice says so and you cannot continue it with
+   `fleet_delegate_message`.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:
@@ -311,8 +313,8 @@ fails without a stop, Fleet writes the notice at once. When the session itself e
 before the follow-up is committed, or when Fleet shuts down, the next start writes the notice.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
-`true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering
-and queue behind a busy recipient on any harness (`delivery: "queued"`).
+`true`), `next_turn` (default `false`). Except for a Claude session, set `next_turn: true` to skip steering
+and queue behind a busy recipient (`delivery: "queued"`).
 This uses the same bounded peer mail and sender checks, not a delegate slot
 or a dedicated turn. Idle recipients start immediately; `wake` still governs
 parked recipients. For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,

@@ -4292,6 +4292,41 @@ fn session_in_a_worktree_by_slug() {
     assert_eq!(by_wt.as_array().unwrap().len(), 1);
     let by_project = fleet.json(&["session", "list", "--project", "demo"]);
     assert_eq!(by_project.as_array().unwrap().len(), 1);
+
+    let other = tempfile::tempdir().unwrap();
+    let cwd = other.path().to_str().unwrap();
+    fleet.ok(&["session", "new", "--harness", "fake", "--cwd", cwd]);
+    let second = fleet.json(&[
+        "session",
+        "new",
+        "--harness",
+        "fake",
+        "--worktree",
+        "demo/w1",
+    ]);
+    let mut args = vec!["session", "list", "--worktree", "demo/w1"];
+    let all = fleet.json(&args);
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert!(!fleet.ok(&args).contains("--cursor"));
+    args.extend(["--limit", "1"]);
+    let first = fleet.json(&args);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    let cursor = first["next"].as_str().unwrap();
+    let more = format!("More sessions: run the same command with --cursor {cursor}");
+    assert_eq!(fleet.ok(&args).lines().last(), Some(more.as_str()));
+    args.extend(["--cursor", cursor]);
+    let last = fleet.json(&args);
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert!(last.get("next").is_none());
+    let ids = [&first["items"][0]["id"], &last["items"][0]["id"]];
+    assert!(ids.contains(&&session["id"]));
+    assert!(ids.contains(&&second["id"]));
+    let tail = fleet.ok(&args);
+    assert!(tail.contains(last["items"][0]["id"].as_str().unwrap()));
+    assert!(!tail.contains("--cursor"));
+    args.pop();
+    args.push("bad");
+    assert!(fleet.fail(&args).contains("invalid pagination cursor"));
 }
 
 #[test]

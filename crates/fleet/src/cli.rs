@@ -2102,6 +2102,17 @@ pub(crate) struct SessionNew {
     pub(crate) disable_skill: Vec<SkillRef>,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct SessionPage {
+    /// Return one page in ID order (1 to 500 sessions). JSON has items and an optional next cursor.
+    /// Tab moves do not change ID order. Changes to filter matches can add or remove sessions ahead of the cursor.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+    pub(crate) limit: Option<u32>,
+    /// Continue after the ID in the previous page's next cursor. Each page uses the filters you specify.
+    #[arg(long, requires = "limit")]
+    pub(crate) cursor: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum SessionCommand {
     /// Create a session, optionally running a first prompt.
@@ -2121,6 +2132,8 @@ pub(crate) enum SessionCommand {
         /// Also list closed (hidden) sessions.
         #[arg(long)]
         hidden: bool,
+        #[command(flatten)]
+        page: SessionPage,
     },
     /// List, resume or dismiss sessions interrupted by a daemon shutdown or crash, or a usage limit.
     #[command(args_conflicts_with_subcommands = true)]
@@ -2288,6 +2301,7 @@ pub(crate) enum SessionCommand {
         steer: bool,
         /// Start now if idle; on a busy top-level session hold nonempty text for
         /// the next turn instead of steering. A held receipt returns even with --wait.
+        /// A Claude session that still has a late steer can lose the held text.
         #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
         next_turn: bool,
         /// Retry a start or queued send, not a steer. A key prevents holding.
