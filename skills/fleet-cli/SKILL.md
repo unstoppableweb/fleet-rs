@@ -681,7 +681,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Send it later | `fleet session schedule <ses> --in 2h "text"` or `--at 09:00` (local) / `--at 2026-11-10T09:00:00-05:00` |
 | Pending scheduled sends | `fleet scheduled list [--session S] [--all]`, `fleet scheduled show <sch>` |
 | Move, edit or cancel one | `fleet scheduled update <sch> --in 30m --text -`, `fleet scheduled cancel <sch>` |
-| Who is doing what | `fleet session list [--state running] [--worktree W]` |
+| Who is doing what | `fleet session list [--state running] [--worktree W] [--limit N [--cursor C]]` |
 | Sessions interrupted by a shutdown, a crash or a usage limit | `fleet session interrupted [list] [--cause CAUSE]`, then `resume (<ses>... | --all)` or `dismiss (<ses>... | --all)` |
 | Read what happened | `fleet session transcript <ses> [--all]`, `fleet session attach <ses>` (a live viewer that does not end by itself; add `--until-settled` to exit when the session parks, stops or fails; a focused response, the agent's reply for Focus Mode, shows as an assistant line that starts with `**Focused Response**`) |
 | Answer a permission prompt | `fleet session approve <ses> <req>`, `fleet session deny <ses> <req>` |
@@ -1941,8 +1941,12 @@ fleet harnesses set claude --setting-sources default         # forget the choice
   still arrive as several lines. In JSON the body is
   `{"type":"catalog_changed","data":{"kind":"plugins"}}` (plus `"project"` for
   `project_plugins`); an unknown `kind` is a newer daemon's, ignore it.
-- `fleet session list --json` is the cheap way to poll state. Do not poll in a tight loop;
-  prefer `--wait` or `fleet watch`.
+- `fleet --json session list` returns the full array. Add `--limit 50` for one page in ID order (limit 1 to 500).
+  Use `items` for the rows. Pass `next` unchanged as `--cursor` with `--limit`.
+  Each page starts after the cursor ID. Repeat the filters to keep the same selection.
+  Stop when `next` is absent. A state filter can leave an empty page with a cursor.
+  Tab moves do not change ID order. Each page uses the current data, not a snapshot.
+  Text output gives the next command. Prefer `--wait` or `fleet watch` to frequent checks.
 - Session JSON includes `labels`. The map is `{}` when the session has no labels.
 
 ## Delegation (agents starting agents)
