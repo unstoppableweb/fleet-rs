@@ -1056,6 +1056,7 @@ mod tests {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         }
     }
@@ -1103,6 +1104,7 @@ mod tests {
                 output_blob: None,
             }),
             order: None,
+            hosted_message_id: None,
         }
     }
 
@@ -1212,6 +1214,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         sink.emit(EventKind::ItemUpserted { item }).await.unwrap();
         let Some(HarnessEvent::Event(EventKind::ItemUpserted { item })) = stream.recv().await

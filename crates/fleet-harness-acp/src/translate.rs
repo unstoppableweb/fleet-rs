@@ -676,6 +676,7 @@ impl Normalizer {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         }
     }
@@ -986,6 +987,7 @@ impl Normalizer {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         });
     }
@@ -1204,6 +1206,7 @@ fn tool_item(entry: &ToolEntry, turn: Option<TurnId>) -> Item {
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 

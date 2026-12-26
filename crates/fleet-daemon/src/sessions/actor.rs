@@ -737,6 +737,7 @@ impl Emitter {
             },
             created_at: None,
             source: None,
+            hosted_message_id: None,
         }
     }
 
@@ -774,6 +775,7 @@ impl Emitter {
             order: Some(self.seq + 2),
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         store
             .write(WriteCmd::UpsertItem {
@@ -2705,6 +2707,7 @@ impl Actor {
                     order: None,
                     created_at: None,
                     source: None,
+                    hosted_message_id: None,
                 };
                 scrub::item(&mut item);
                 let id = item.id;
@@ -4730,7 +4733,7 @@ impl Actor {
                 }
             }
             let conditions = broker_delivery::InputConditions {
-                send: send.as_ref().map(|owned| owned.0),
+                send: send.as_ref().map(|owned| owned.0.clone()),
                 compaction: matches!(dispatch, Dispatch::Compact { .. }),
                 deadline: deadline.map(Instant::into_std),
                 handoff,
@@ -4745,7 +4748,11 @@ impl Actor {
                 },
             };
             let mut origin_lock = None;
-            if conditions.send.is_some_and(|binding| binding.hosted) {
+            if conditions
+                .send
+                .as_ref()
+                .is_some_and(|binding| binding.hosted)
+            {
                 let remote = self.env.deps.canopy.remote_control();
                 origin_lock = Some(remote.root_lock(self.id).await);
                 let current = commit_check.as_ref().is_some_and(|check| check(&mut || {}));
@@ -8806,6 +8813,7 @@ impl Actor {
             body: ItemBody::AccountTransition(change),
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         let committed = self.commit_account_item(item.clone()).await;
         if turn.is_some() {
@@ -8970,6 +8978,7 @@ impl Actor {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             }))
             .await;
             // After `on_item`, which forgets the last error for any item.
@@ -9004,6 +9013,7 @@ impl Actor {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         })
         .await;
     }
@@ -13279,6 +13289,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         }
     }
 

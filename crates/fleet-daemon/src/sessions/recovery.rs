@@ -372,6 +372,7 @@ impl Env {
                             order: None,
                             created_at: None,
                             source: None,
+                            hosted_message_id: None,
                         },
                     });
                     cmds.push(WriteCmd::UpsertTurn(TurnRecord {
