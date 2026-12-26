@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/read.rs b/crates/fleet-daemon/src/broker/read.rs
+index cd29979ea..2d1f9e8e3 100644
+--- a/crates/fleet-daemon/src/broker/read.rs
++++ b/crates/fleet-daemon/src/broker/read.rs
+@@ -459,7 +459,7 @@ impl Inner {
+ 
+         let unstarted = rec.status.is_terminal() && rec.results.is_empty();
+         let result = match args.generation {
+-            Some(g) if !(unstarted && g == rec.generation) => {
++            Some(g) if !(unstarted && g != rec.generation) => {
+                 let mut result = rec.result_of(g).cloned();
+                 if result.is_none() && self.delivery.get().is_some() {
+                     let id = fleet_store::broker_delivery::GenerationId {

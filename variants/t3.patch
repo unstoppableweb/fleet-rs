@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index 29c55941b..fe5d655ff 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -401,7 +401,7 @@ impl Inner {
+             }
+             self.publish_waits(&mut st);
+             let position = st.queue_position(parent.root, child);
+-            if position.is_some() {
++            if position.is_none() {
+                 launched_rx.close(); // The answer is `queued`: a notice tells a failure.
+             }
+             let running = st.trees.get(&parent.root).map_or(0, |t| t.running);

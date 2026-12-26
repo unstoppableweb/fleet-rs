@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index be51412e4..e1c257829 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1647,7 +1647,7 @@ impl Inner {
+                             Box::pin(async move {
+                                 let result = check().await;
+                                 // The last check counts: Fleet can repeat them all.
+-                                consumed.store(result.is_err(), Ordering::Relaxed);
++                                consumed.fetch_or(result.is_err(), Ordering::Relaxed);
+                                 result
+                             })
+                         }),

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index be51412e4..57bf287ae 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1983,7 +1983,7 @@ impl MailWorker {
+         let mut st = self.inner.state.lock();
+         let was_sent = st.claim_was_sent(self.session, token)?;
+         let head = st.mail.get_mut(&self.session)?.front_mut()?;
+-        head.may_have |= was_sent || lost == Some(true);
++        head.may_have |= was_sent && lost.is_none();
+         let lost = lost.filter(|_| !keep).map(|may| (head.clone(), may));
+         let idle = st.finish_mail(self.session, token, keep)?;
+         self.inner.tell_senders(self.session, Vec::from_iter(lost));
