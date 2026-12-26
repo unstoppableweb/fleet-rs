@@ -827,7 +827,10 @@ async fn a_failed_start_returns_its_reason_once_per_call() {
             .dispatch
             .invoke(&calls.workers, &rig.kernel, &ctx, call)
             .await;
-        assert_eq!(result, Err(WorkerError::Refused(json!({"error":"compile"}))));
+        assert_eq!(
+            result,
+            Err(WorkerError::Refused(json!({"error":"compile"})))
+        );
         crate::ext_worker::tests::all_slots_return(&calls.workers).await;
         assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), attempts);
     }
