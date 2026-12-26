@@ -13336,6 +13336,95 @@ async fn lost_messages_start_one_turn_until_somebody_else_starts_one() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Ends a turn of `tab` at the usage limit, and waits until the stop is open.
+async fn wait_for_limit(rig: &Rig, tab: SessionId) -> Timestamp {
+    Box::pin(wait_for("the usage-limit stop", || async {
+        let row = rig.kernel.sessions.get(tab).await.unwrap();
+        let idle = row.state == SessionState::Idle;
+        row.interrupted.filter(|_| idle).map(|stop| stop.at)
+    }))
+    .await
+}
+
+/// Sends the automatic retry of the usage-limit stop, as the scheduler does.
+async fn retry_after_limit(rig: &Rig, tab: SessionId, text: &str) {
+    let row = rig.kernel.sessions.get(tab).await.unwrap();
+    let guard = crate::sessions::UsageStopGuard {
+        schedule: fleet_core::ScheduledSendId::new(),
+        stop_at: row.interrupted.expect("an open stop").at,
+    };
+    let turn = TurnId::new();
+    let ctx = RequestCtx::internal();
+    let options = fleet_protocol::request::SendOptions::default();
+    let sent = rig.kernel.sessions.send_turn_scheduled_guarded(
+        &ctx,
+        tab,
+        TurnInput::text(text),
+        &options,
+        fleet_core::event::Provenance::System,
+        turn,
+        (None, Some(guard)),
+        false,
+    );
+    assert_eq!(Box::pin(sent).await.unwrap(), turn);
+    rig.turn_ended(tab, turn).await;
+}
+
+/// THE PRESENT DEFECT: a report starts a turn at an open usage limit. The turn
+/// fails, and the report still counts as told, so nobody gives it again.
+#[tokio::test]
+async fn present_a_report_turn_that_fails_at_the_limit_uses_the_report_up() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let tab = Box::pin(rig.root()).await;
+    let child = Box::pin(rig.root()).await;
+    rig.person_writes(tab, "!limit 100\n!fail limit").await;
+    let first = wait_for_limit(&rig, tab).await;
+    // The fake agent obeys these lines in the text of the report.
+    let mut record = settled_delegate(tab, child);
+    record.description = "job\n!limit 100\n!fail limit\n".into();
+    let report = Box::pin(commit_test_settlement(inner, record)).await;
+    Box::pin(inner.seed_cutover_parent(tab)).await.unwrap();
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let texts = texts_of_turns(&rig, tab, 2).await;
+    assert!(texts[1].contains(&child.to_string()), "{texts:?}");
+    let second = wait_for_limit(&rig, tab).await;
+    assert!(second > first, "this turn failed, too");
+    let store = &inner.deps.store;
+    assert!(accepted_test_report(store, report).await.is_some());
+    assert_eq!(rig.queued(tab).len(), 0);
+    rig.person_writes(tab, "go on").await;
+    let texts = rig.user_texts(tab).await;
+    assert_eq!(texts.last().unwrap(), "go on", "the report is gone");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// THE PRESENT DEFECT, second way: the automatic retry carries the reports that
+/// wait, and uses them up when it fails at the limit again.
+#[tokio::test]
+async fn present_an_automatic_retry_that_fails_uses_the_report_up() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let tab = Box::pin(rig.root()).await;
+    let child = Box::pin(rig.root()).await;
+    rig.person_writes(tab, "!limit 100\n!fail limit").await;
+    let first = wait_for_limit(&rig, tab).await;
+    let report = Box::pin(commit_test_report(inner, tab, child)).await;
+    rig.report(tab, child);
+    inner.interest_changed(&inner.state.lock(), tab);
+    retry_after_limit(&rig, tab, "!limit 100\n!fail again").await;
+    assert!(wait_for_limit(&rig, tab).await > first);
+    let texts = texts_of_turns(&rig, tab, 2).await;
+    assert!(texts[1].contains(&child.to_string()), "{texts:?}");
+    let store = &inner.deps.store;
+    assert!(accepted_test_report(store, report).await.is_some());
+    assert_eq!(rig.queued(tab).len(), 0);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// A tab in which the person is to act, or that a usage limit stopped, gets no
 /// turn. A report can start one there, and it does not use the line up.
 #[tokio::test]
