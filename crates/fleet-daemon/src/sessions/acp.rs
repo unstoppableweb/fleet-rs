@@ -721,7 +721,7 @@ impl AcpJournal for Journal {
                 .as_ref()
                 .and_then(Weak::upgrade)
                 .ok_or(HarnessError::Closed)?;
-            fork.pin_acp(self.recovery.pin(attempt));
+            fork.pin_acp(attempt, self.recovery.pin(attempt));
             WriteCmd::Batch(vec![
                 change,
                 WriteCmd::ReserveAcpForkOpen {
@@ -752,6 +752,9 @@ impl AcpJournal for Journal {
             .proof
             .lock()
             .insert(attempt, (key.clone(), NativeProof::Unsent));
+        if let Some(fork) = self.fork.as_ref().and_then(Weak::upgrade) {
+            fork.unpin_acp(attempt);
+        }
     }
 
     async fn finish_open(

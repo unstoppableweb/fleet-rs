@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use fleet_core::commands::SessionCommands;
-use fleet_core::event::{ApprovalRequest, Item};
+use fleet_core::event::{ApprovalRequest, Item, ItemBody, Role};
 use fleet_core::model::{Session, SessionState};
 use fleet_core::{Capabilities, SessionId, TurnId};
 use fleet_protocol::page::{Page, PageRequest};
@@ -86,8 +86,12 @@ pub struct SessionDetail {
     pub dispatch_repair: Option<fleet_protocol::response::DispatchRepairResult>,
     /// The user item that started the row's last turn (`turns.user_item`).
     pub last_turn_user_item: Option<fleet_core::ItemId>,
+    /// The remote client's message ID for the row's last turn, when hosted.
+    pub last_turn_hosted_message_id: Option<String>,
     /// The user item that started the row's running turn (`turns.user_item`).
     pub running_turn_user_item: Option<fleet_core::ItemId>,
+    /// The remote client's message ID for the running turn, when hosted.
+    pub running_turn_hosted_message_id: Option<String>,
 }
 
 impl Env {
@@ -271,16 +275,39 @@ impl Env {
                 if sessions::get(conn, id)?.is_none() {
                     return Ok(None);
                 }
-                if let Some(cursor) = before {
+                let mut paged = if let Some(cursor) = before {
                     // An empty cursor starts at the newest item.
                     let cursor = (!cursor.is_empty()).then(|| Cursor::from_token(cursor));
-                    return items::page_before(conn, id, cursor.as_ref(), limit).map(Some);
-                }
-                let spage = fleet_store::Page {
-                    after: page.after.as_deref().map(Cursor::from_token),
-                    limit,
+                    items::page_before(conn, id, cursor.as_ref(), limit)?
+                } else {
+                    let spage = fleet_store::Page {
+                        after: page.after.as_deref().map(Cursor::from_token),
+                        limit,
+                    };
+                    items::page(conn, id, &spage)?
                 };
-                items::page(conn, id, &spage).map(Some)
+                let candidates: Vec<_> = paged
+                    .rows
+                    .iter()
+                    .filter_map(|r| {
+                        let user = matches!(
+                            r.item.body,
+                            ItemBody::Message {
+                                role: Role::User,
+                                ..
+                            }
+                        );
+                        (r.item.parent.is_none() && user).then_some((r.item.turn?, r.item.id))
+                    })
+                    .collect();
+                let mut hosted: std::collections::HashMap<_, _> =
+                    fleet_store::kv::hosted_messages_for_page(conn, id, &candidates)?
+                        .into_iter()
+                        .collect();
+                for row in &mut paged.rows {
+                    row.item.hosted_message_id = hosted.remove(&row.item.id);
+                }
+                Ok(Some(paged))
             })
             .await?
             .ok_or_else(|| ServiceError::not_found(id))?;
@@ -380,8 +407,10 @@ impl Env {
             let plugins = self.plugins_info(id).await.ok();
             let (dispatch_blocked, dispatch_unconfirmed, dispatch_repair) =
                 Box::pin(self.dispatch_detail(id, session.state.is_live())).await?;
-            let last_turn_user_item = self.last_turn_user_item(&session).await?;
-            let running_turn_user_item = self.running_turn_user_item(&session).await?;
+            let (last_turn_user_item, last_turn_hosted_message_id) =
+                self.last_turn_user_item(&session).await?;
+            let (running_turn_user_item, running_turn_hosted_message_id) =
+                self.running_turn_user_item(&session).await?;
             return Ok(SessionDetail {
                 session,
                 pending_approvals: live.approvals.lock().clone(),
@@ -393,7 +422,9 @@ impl Env {
                 dispatch_unconfirmed,
                 dispatch_repair,
                 last_turn_user_item,
+                last_turn_hosted_message_id,
                 running_turn_user_item,
+                running_turn_hosted_message_id,
             });
         }
         let session = self.get_session(id).await?;
@@ -407,8 +438,10 @@ impl Env {
         let pending_approvals = self.kept_plan(&session).await;
         let (dispatch_blocked, dispatch_unconfirmed, dispatch_repair) =
             Box::pin(self.dispatch_detail(id, false)).await?;
-        let last_turn_user_item = self.last_turn_user_item(&session).await?;
-        let running_turn_user_item = self.running_turn_user_item(&session).await?;
+        let (last_turn_user_item, last_turn_hosted_message_id) =
+            self.last_turn_user_item(&session).await?;
+        let (running_turn_user_item, running_turn_hosted_message_id) =
+            self.running_turn_user_item(&session).await?;
         Ok(SessionDetail {
             session,
             pending_approvals,
@@ -420,28 +453,31 @@ impl Env {
             dispatch_unconfirmed,
             dispatch_repair,
             last_turn_user_item,
+            last_turn_hosted_message_id,
             running_turn_user_item,
+            running_turn_hosted_message_id,
         })
     }
 
     /// The user item that started `session`'s last turn, from the store
-    /// (`turns.user_item`, the one source): `None` when no turn ended, the
-    /// turn is not named, or the stored id is malformed.
+    /// (`turns.user_item`, the one source) and its hosted message ID, if any:
+    /// `None` when no turn ended, the turn is not named, or the stored id is
+    /// malformed.
     async fn last_turn_user_item(
         &self,
         session: &Session,
-    ) -> ServiceResult<Option<fleet_core::ItemId>> {
+    ) -> ServiceResult<(Option<fleet_core::ItemId>, Option<String>)> {
         let turn = session.last_turn.as_ref().map(|last| last.turn);
         self.turn_user_item(session.id, turn).await
     }
 
     /// The user item that started the turn `session`'s state names as
-    /// running, from the store: `None` when no turn runs or its prompt is
-    /// not stored yet.
+    /// running, from the store, and its hosted message ID, if any: `None`
+    /// when no turn runs or its prompt is not stored yet.
     async fn running_turn_user_item(
         &self,
         session: &Session,
-    ) -> ServiceResult<Option<fleet_core::ItemId>> {
+    ) -> ServiceResult<(Option<fleet_core::ItemId>, Option<String>)> {
         let turn = match session.state {
             SessionState::Running { turn } | SessionState::AwaitingApproval { turn } => Some(turn),
             _ => None,
@@ -453,16 +489,22 @@ impl Env {
         &self,
         session: SessionId,
         turn: Option<TurnId>,
-    ) -> ServiceResult<Option<fleet_core::ItemId>> {
+    ) -> ServiceResult<(Option<fleet_core::ItemId>, Option<String>)> {
         let Some(turn) = turn else {
-            return Ok(None);
+            return Ok((None, None));
         };
         match self
             .store()
-            .read(move |conn| fleet_store::turns::user_item(conn, session, turn))
+            .read(move |conn| {
+                let Some(item) = fleet_store::turns::user_item(conn, session, turn)? else {
+                    return Ok((None, None));
+                };
+                let hosted = fleet_store::kv::hosted_message(conn, session, turn)?;
+                Ok((Some(item), hosted))
+            })
             .await
         {
-            Ok(item) => Ok(item),
+            Ok(pair) => Ok(pair),
             // A malformed stored id costs only this optional field, never
             // the whole detail. The log names the turn, never the value.
             Err(fleet_store::StoreError::Corrupt(_)) => {
@@ -471,7 +513,7 @@ impl Env {
                     %turn,
                     "a stored turn user item is malformed; the session detail omits it"
                 );
-                Ok(None)
+                Ok((None, None))
             }
             Err(error) => Err(error.into()),
         }

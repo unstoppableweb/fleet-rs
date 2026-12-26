@@ -26,6 +26,7 @@ fn state(at: i64, previous: Option<SessionState>, state: SessionState) -> Item {
         },
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 
@@ -48,6 +49,7 @@ fn account(at: i64, from: &str, to: &str, label: Option<&str>) -> Item {
         }),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 
@@ -172,6 +174,7 @@ fn render_theme(dir: &Path, theme: &str, mode: ThemeMode) -> Result<Vec<PathBuf>
         body: ItemBody::SessionCreated { at: Timestamp(at) },
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     let tool = sample::tool(
         ToolKind::Read,

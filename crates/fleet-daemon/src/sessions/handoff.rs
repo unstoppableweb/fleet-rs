@@ -864,6 +864,7 @@ impl Env {
                     outcome: fleet_core::handoff::TransitionOutcome::Applied,
                 },
             )),
+            hosted_message_id: None,
         };
         Ok((
             target,
@@ -948,6 +949,7 @@ impl Env {
                     },
                 },
             )),
+            hosted_message_id: None,
         });
         let mut target = row.clone();
         target.native = fleet_core::model::NativeRef::default();
@@ -1079,6 +1081,7 @@ impl Env {
                         outcome: fleet_core::handoff::TransitionOutcome::Failed { code },
                     },
                 )),
+                hosted_message_id: None,
             };
             // Rule B: the failed-open row and its marker in one write.
             let mut cmds = Vec::new();

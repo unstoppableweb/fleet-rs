@@ -648,6 +648,7 @@ mod walk_plan_tests {
             native_id: None,
             parent: None,
             order: None,
+            hosted_message_id: None,
         };
         let echo = ItemId::new();
         let input = SentInput::of(

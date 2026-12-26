@@ -2112,6 +2112,7 @@ fn map_rpc_error(
         return HarnessError::Closed;
     }
     let code = error.code.into();
+    let text = crate::connection::agent_message(&error.message);
     if caps.routed {
         let message = crate::connection::routed_rpc_error(method, code);
         if error.code == ErrorCode::AUTH_REQUIRED {
@@ -2137,12 +2138,12 @@ fn map_rpc_error(
             .unwrap_or_default();
         HarnessError::Auth(format!(
             "the agent requires authentication ({}); available methods: {methods}{hint}",
-            fleet_core::private_paths::hide(&error.message)
+            fleet_core::private_paths::hide(text)
         ))
     } else {
         HarnessError::Protocol(format!(
             "{method}: {} (code {code})",
-            fleet_core::private_paths::hide(&error.message)
+            fleet_core::private_paths::hide(text)
         ))
     }
 }
@@ -2412,6 +2413,7 @@ struct Launch {
     owner: fleet_core::SessionId,
     build_check: Option<OpenCheck>,
     open_check: Option<OpenCheck>,
+    authority: Option<AuthorityEpoch>,
     conn: Arc<Connection>,
     cx: Cx,
     caps: AgentCaps,
@@ -2633,6 +2635,10 @@ fn stall_action(shared: &Arc<Shared>, stalled: watch::Sender<bool>) -> StallActi
     let shared = Arc::downgrade(shared);
     Arc::new(move |token| {
         if let Some(shared) = shared.upgrade() {
+            tracing::warn!(
+                session = %shared.owner,
+                "session input backlog exceeded its bounds; dropping its route"
+            );
             drop(shared.start_stalled_close(token));
         }
         stalled.send_replace(true);
@@ -2728,6 +2734,7 @@ pub(crate) async fn open(
         owner: spec.session,
         build_check: spec.check_open.clone(),
         open_check: spec.launch_check(),
+        authority: spec.open_authority.as_ref().map(|(epoch, _)| epoch.clone()),
         cx: up.cx.clone(),
         caps: up.caps.clone(),
         agent: Arc::clone(&conn.agent),
@@ -3223,6 +3230,15 @@ pub(crate) async fn open(
     if !selects_known {
         advertised.selects = None;
     }
+    // Only the shown names: a choice sends the agent's own id.
+    let models = advertised.models.iter_mut().map(|model| &mut model.name);
+    let selects = advertised.selects.iter_mut().flatten().flat_map(|select| {
+        let values = select.values.iter_mut().map(|value| &mut value.name);
+        std::iter::once(&mut select.name).chain(values)
+    });
+    for name in models.chain(selects) {
+        *name = session.shared.clean(std::mem::take(name));
+    }
     let _ = session.shared.opened.set(advertised);
     let native = session.native_ref();
     events.insert(0, HarnessEvent::NativeRef(native));
@@ -3523,7 +3539,6 @@ async fn fork_session(
     } = dispatch;
     let additional = sent_dirs_blocking(dirs).await?;
     guard.confirm_ingress()?;
-    check_admission(launch.open_check.as_ref())?;
     let request = ForkSessionRequest::new(source.to_owned(), cwd.to_path_buf())
         .additional_directories(additional)
         .mcp_servers(mcp_servers)
@@ -3536,14 +3551,41 @@ async fn fork_session(
     let open_timeout = launch.tuning.new_session_timeout;
     let close_timeout = launch.tuning.close_timeout;
     let sink = launch.sink.clone();
+    let ingress = guard.ingress_check();
+    let admission = launch.open_check.clone();
+    let authority = launch.authority.clone();
+    let dirs = dirs.to_vec();
+    let deadline = guard.deadline();
+    let (refuse, mut refusal) = oneshot::channel();
     let (deliver, received) = oneshot::channel();
     tokio::spawn(async move {
+        let ready = tokio::time::timeout_at(deadline, async {
+            sent_dirs_blocking(&dirs).await?;
+            if let Some(admit) = admission {
+                tokio::task::spawn_blocking(move || check_admission(Some(&admit)))
+                    .await
+                    .map_err(|e| HarnessError::Unavailable(format!("open check: {e}")))??;
+            }
+            Ok::<_, HarnessError>(())
+        })
+        .await
+        .unwrap_or(Err(HarnessError::Timeout("ACP provisional ingress")));
+        if let Err(error) = ready {
+            let _ = deliver.send(Err(error));
+            return;
+        }
         let _handoff = if let Some(bridge) = &bridge {
-            let Some(ticket) = bridge.track_fork(request.raw_id(), proof) else {
+            let check = (ingress, authority, refuse);
+            let Some(ticket) = bridge.track_fork(request.raw_id(), proof, check) else {
                 let _ = deliver.send(Err(HarnessError::Closed));
                 return;
             };
             Some(ticket)
+        } else if let Err(error) =
+            ingress().and_then(|()| AuthorityEpoch::check(authority.as_ref()))
+        {
+            let _ = deliver.send(Err(error));
+            return;
         } else if proof.start() {
             None
         } else {
@@ -3589,8 +3631,19 @@ async fn fork_session(
             .await;
         }
     });
-    let (response, slot) = tokio::time::timeout(open_timeout, received)
-        .await
+    // A refused request was never sent, so its RPC result adds nothing.
+    let reply = async {
+        tokio::select! {
+            biased;
+            Ok(error) = &mut refusal => Ok(Err(error)),
+            reply = received => reply,
+        }
+    };
+    let result = tokio::time::timeout(open_timeout, reply).await;
+    if let Ok(error) = refusal.try_recv() {
+        return Err(error);
+    }
+    let (response, slot) = result
         .map_err(|_| HarnessError::Timeout("session/fork"))?
         .map_err(|_| HarnessError::Closed)??;
     Ok((
@@ -7374,7 +7427,11 @@ impl Actor {
                 .iter()
                 .any(|command| matches!(command.name.trim(), "compact" | "/compact"));
         }
-        self.pending_commands = Some(commands_report(update));
+        let (report, left_out) = commands_report(update, |text| self.shared.clean(text.to_owned()));
+        self.pending_commands = Some(report);
+        if left_out > 0 {
+            tracing::warn!(left_out, "commands left out: the name holds a secret");
+        }
     }
 
     async fn on_inbound(&mut self, msg: Inbound, progress: &mut bool) -> Flow {
@@ -7439,6 +7496,7 @@ impl Actor {
                 native_id: None,
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         });
     }
@@ -7922,6 +7980,7 @@ impl Actor {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         });
     }
@@ -8701,7 +8760,8 @@ impl Actor {
                         None => "the agent requires authentication".to_owned(),
                     }
                 } else {
-                    format!("session/prompt failed: {}", error.message)
+                    let text = crate::connection::agent_message(&error.message);
+                    format!("session/prompt failed: {text}")
                 };
                 // The final text reaches the `TurnEnded` event: the agent's
                 // message and the login hint (built from the executable's
@@ -8780,7 +8840,7 @@ impl Actor {
         };
         tracing::warn!(
             agent = %self.shared.agent.id,
-            session = %self.shared.acp_id.0,
+            session = %self.shared.owner,
             "agent did not end the turn after session/cancel; ending it as interrupted"
         );
         self.end_turn(turn, TurnOutcome::Interrupted, None).await
@@ -8967,7 +9027,7 @@ impl Actor {
             }
             // Logged, never queued: the sink may be the thing that is stuck.
             tracing::warn!(
-                session = %self.shared.acp_id.0,
+                session = %self.shared.owner,
                 timed_out = drained.is_err(),
                 "session teardown did not finish its queue; requests still queued were cancelled"
             );
@@ -10373,6 +10433,13 @@ mod tests {
     /// absolute path into session events.
     #[test]
     fn agent_errors_hide_private_paths() {
+        for text in ["/mock home/試/private", "mock-credential-試-value"] {
+            let prefix = text.split_once('試').unwrap().0;
+            let message = format!("{}{text}", " ".repeat(4095 - prefix.len()));
+            let error = agent_client_protocol::Error::new(-32000, message);
+            let mapped = map_rpc_error(&error, "session/prompt", &AgentCaps::default()).to_string();
+            assert!(mapped.contains("message too long") && !mapped.contains(prefix));
+        }
         let Some(home) = std::env::var("HOME").ok().filter(|h| h.len() > 1) else {
             return;
         };
