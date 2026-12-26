@@ -1454,6 +1454,8 @@ pub(super) struct Actor {
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
     accepted_start: Option<(TurnId, bool)>,
+    last_end: Option<Instant>,
+    waiting_starts: std::collections::VecDeque<Box<StartTurnCmd>>,
     prior_last_turn: Option<LastTurn>,
     dispatch_hold: Option<(TurnId, super::source_use::SourceHold)>,
     history_checkpoint: Option<TurnId>,
@@ -1767,6 +1769,8 @@ impl Actor {
             held_input: None,
             held_start: None,
             accepted_start: None,
+            last_end: None,
+            waiting_starts: std::collections::VecDeque::new(),
             prior_last_turn: None,
             installed_reservation: actor_owner
                 .filter(|owner| owner.reservation.is_some())
@@ -1912,13 +1916,20 @@ impl Actor {
                 Box::pin(self.start_queued_compact()).await;
                 continue;
             }
+            if !self.starts_wait()
+                && let Some(start) = self.waiting_starts.pop_front()
+            {
+                Box::pin(self.on_command(Command::StartTurn(start))).await;
+                continue;
+            }
             let exit_deadline = self.closing.as_ref().and_then(|c| c.deadline);
             let flush_deadline = self.pending.deadline();
             let name_retry = self.name_retry.map(|(at, _)| at);
             let grace_at = self.background_grace.as_ref().map(|grace| grace.at);
             // Held messages wait here for steers that the agent still has. It
             // can drop those without an event.
-            let held_check = (self.held_input_end()).map(|_| Instant::now() + HELD_CHECK_EVERY);
+            let waits = self.held_input_end().is_some() || !self.waiting_starts.is_empty();
+            let held_check = waits.then(|| Instant::now() + HELD_CHECK_EVERY);
             tokio::select! {
                 biased;
                 () = sleep_until_opt(grace_at), if self.live.phase() == Phase::Idle => {
@@ -2502,11 +2513,15 @@ impl Actor {
             }
             return;
         }
+        if matches!(cmd, Command::Interrupt { .. } | Command::Close { .. }) {
+            self.refuse_waiting_starts();
+        }
         match cmd {
             #[cfg(test)]
             Command::ReadActiveTurn(reply) => {
                 let _ = reply.send(self.turn.as_ref().map(|turn| turn.id));
             }
+            Command::StartTurn(c) if self.starts_wait() => self.waiting_starts.push_back(c),
             Command::StartTurn(c) => {
                 let StartTurnCmd {
                     send,

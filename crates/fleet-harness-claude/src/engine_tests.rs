@@ -3591,36 +3591,6 @@ async fn a_steering_message_folded_into_the_turn_joins_it_and_adds_no_turn() {
 }
 
 #[tokio::test]
-async fn a_steering_message_that_runs_late_does_not_end_the_next_message() {
-    let mut r = rig(RigOptions::default());
-    r.start("write the numbers 1 to 10").await;
-    let uuid = steer(&mut r, "now reply with just the word pong").await;
-    let lines = steer_fixture("steer_next_turn", &uuid);
-    r.cli.send_all(&lines[..4]).await;
-    r.events.until_turn_end().await;
-
-    // The new message goes in before the CLI starts the earlier one.
-    let next = TurnId::new();
-    let mut input = TurnInput::text("next");
-    let echo = fleet_core::ItemId::new();
-    input.meta.set_echo(echo);
-    r.session.start_turn(next, input).await.unwrap();
-    assert_eq!(r.cli.recv().await["message"]["content"], "next");
-    r.cli.send_all(&lines[4..8]).await;
-    let answer = lines[5].replace("pong", "the second answer");
-    let result = lines[6].replace("pong", "the second answer");
-    let result = result.replace(&uuid, &echo.as_uuid().to_string());
-    let result = result.replace(r#""result_index":1"#, r#""result_index":2"#);
-    r.cli.send_all(&[answer, result]).await;
-    let evs = r.events.until_turn_end().await;
-    assert!(format!("{evs:?}").contains("the second answer"), "{evs:?}");
-    assert!(matches!(
-        kinds(&evs).last(),
-        Some(EventKind::TurnEnded { turn, .. }) if *turn == next
-    ));
-}
-
-#[tokio::test]
 async fn a_steering_message_the_cli_runs_as_the_next_turn_moves_into_that_turn() {
     let mut r = rig(RigOptions::default());
     let (first, _) = r.start("write the numbers 1 to 10").await;

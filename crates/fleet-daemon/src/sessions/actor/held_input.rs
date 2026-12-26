@@ -102,11 +102,10 @@ struct Entry {
 pub(super) struct Queue {
     predecessor: TurnId,
     completed: Option<bool>,
-    ended: Instant,
     entries: VecDeque<Entry>,
 }
 
-/// How long the queue waits for an agent that does not run its last steers.
+/// How long a new turn waits for an agent that does not run its last steers.
 const STEERS_WAIT: Duration = Duration::from_secs(10);
 
 impl Queue {
@@ -149,7 +148,6 @@ impl Actor {
                 Box::new(Queue {
                     predecessor,
                     completed: None,
-                    ended: Instant::now(),
                     entries: VecDeque::new(),
                 })
             })
@@ -167,11 +165,11 @@ impl Actor {
     }
 
     pub(super) fn note_held_input_end(&mut self, turn: TurnId, completed: bool) {
+        self.last_end = Some(Instant::now());
         if let Some(queue) = &mut self.held_input
             && queue.waits_for(turn)
         {
             queue.completed.get_or_insert(completed);
-            queue.ended = Instant::now();
         }
     }
 
@@ -188,9 +186,27 @@ impl Actor {
 
     /// The turn is over, but the agent still has steers and runs them next.
     pub(super) fn held_input_waits(&self) -> bool {
-        let waits =
-            |queue: &Queue| queue.completed == Some(true) && queue.ended.elapsed() < STEERS_WAIT;
-        self.held_input.as_deref().is_some_and(waits) && self.live.handle.has_waiting_steers()
+        self.held_input_end() == Some(true) && self.has_last_steers()
+    }
+
+    fn has_last_steers(&self) -> bool {
+        self.last_end.is_some_and(|end| end.elapsed() < STEERS_WAIT)
+            && self.live.handle.has_waiting_steers()
+    }
+
+    /// The agent runs its last steers first, as a turn of its own. The end of
+    /// that turn would end a turn started now, so a new start waits.
+    pub(super) fn starts_wait(&self) -> bool {
+        let open = !self.finished && self.closing.is_none() && !self.env.is_closing();
+        self.has_last_steers() && self.held_input.is_none() && !self.is_busy() && open
+    }
+
+    /// A stop or an interrupt does not wait behind these starts.
+    pub(super) fn refuse_waiting_starts(&mut self) {
+        for start in std::mem::take(&mut self.waiting_starts) {
+            let error = self.busy_send().unsent(UnsentCause::Busy);
+            let _ = start.reply.send(Err(error.into()));
+        }
     }
 
     pub(super) fn held_input_end(&self) -> Option<bool> {

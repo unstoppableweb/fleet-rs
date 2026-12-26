@@ -6043,6 +6043,140 @@ async fn a_held_message_waits_for_the_steers_that_the_agent_still_has() {
     }
 }
 
+/// The same without a held message: a new message waits until the agent
+/// starts its last steers, or drops them, or does neither.
+#[tokio::test]
+async fn a_new_message_waits_for_the_steers_that_the_agent_still_has() {
+    for (left, next_turn) in [
+        ("own turn", false),
+        ("own turn", true),
+        ("own turn fails", true),
+        ("dropped", false),
+        ("nothing", false),
+    ] {
+        let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
+        probe.waiting_steers.store(true, Ordering::Release);
+        hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        wait_for("the first turn to end", || async {
+            let row = rig.kernel.sessions.get(session).await.unwrap();
+            (row.state == SessionState::Idle).then_some(())
+        })
+        .await;
+        let mut person = hold_person();
+        person.meta.next_turn = next_turn;
+        let text = TurnInput::text("new");
+        let new = hold_request(session, text.clone());
+        let send = hold_send(&rig, person, new, false);
+        let own = TurnId::new();
+        let agent = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(starts.try_recv().is_err(), "it waits for the steers");
+            match left {
+                "own turn" | "own turn fails" => hold_start_event(&probe, session, own).await,
+                "dropped" => probe.waiting_steers.store(false, Ordering::Release),
+                _ => {
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                    tokio::time::resume();
+                }
+            }
+        };
+        let (sent, ()) = tokio::join!(send, agent);
+        if left == "dropped" || left == "nothing" {
+            assert!(sent.is_ok(), "{left}: {sent:?}");
+            let next = tokio::time::timeout(WAIT, starts.recv()).await;
+            assert_eq!(next.unwrap().unwrap().1.content, text.content);
+            continue;
+        }
+        assert!(starts.try_recv().is_err(), "the agent runs its own turn");
+        if !next_turn {
+            let (error, not_sent) = sent.unwrap_err();
+            assert!(not_sent && error.code == ErrorCode::Conflict, "{error:?}");
+            continue;
+        }
+        let Ok(ResponseBody::TurnHeld { turn, .. }) = sent else {
+            panic!("the message for the next turn must wait");
+        };
+        probe.waiting_steers.store(false, Ordering::Release);
+        if left == "own turn" {
+            hold_end(&probe, session, own, TurnOutcome::Completed).await;
+            let next = tokio::time::timeout(WAIT, starts.recv()).await;
+            assert_eq!(next.unwrap().unwrap().1.content, text.content);
+            continue;
+        }
+        // The error stays with the turn of the steers, and the sender is told.
+        let mut events = rig.subscribe();
+        let failed = TurnOutcome::Failed {
+            message: "synthetic usage limit".into(),
+            retryable: false,
+        };
+        hold_end(&probe, session, own, failed.clone()).await;
+        hold_notice(&mut events, turn).await;
+        let last = rig.kernel.sessions.get(session).await.unwrap().last_turn;
+        let last = last.unwrap();
+        assert_eq!((last.turn, last.outcome), (own, failed));
+    }
+}
+
+/// A stop or an interrupt does not wait behind the new message.
+#[tokio::test]
+async fn a_stop_ends_the_wait_of_a_new_message_at_once() {
+    for stop in [false, true] {
+        let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
+        probe.waiting_steers.store(true, Ordering::Release);
+        hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        wait_for("the first turn to end", || async {
+            let row = rig.kernel.sessions.get(session).await.unwrap();
+            (row.state == SessionState::Idle).then_some(())
+        })
+        .await;
+        let new = hold_request(session, TurnInput::text("new"));
+        let send = hold_send(&rig, hold_person(), new, false);
+        let person = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if stop {
+                rig.kernel.sessions.stop(session).await.unwrap();
+            } else {
+                let idle = rig.kernel.sessions.interrupt(session).await.unwrap_err();
+                assert_eq!(idle.code, ErrorCode::Conflict);
+            }
+        };
+        let both = Box::pin(async { tokio::join!(send, person) });
+        let both = tokio::time::timeout(Duration::from_secs(5), both).await;
+        let (sent, ()) = both.unwrap();
+        let (error, not_sent) = sent.unwrap_err();
+        assert!(not_sent && error.code == ErrorCode::Conflict, "{error:?}");
+        assert!(starts.try_recv().is_err());
+    }
+}
+
+/// A report that finds the agent in its own turn comes after that turn.
+#[tokio::test]
+async fn a_report_waits_for_the_steers_and_comes_after_their_turn() {
+    use fleet_core::model::DelegationDeliveryState::ReportAccepted;
+
+    let (rig, probe, session, active) = hold_rig().await;
+    let starts = || probe.starts.load(Ordering::Relaxed);
+    let claim = rig.kernel.broker.pause_notice_claim_for_test().await;
+    queue_held_test_report(&rig, session).await;
+    probe.waiting_steers.store(true, Ordering::Release);
+    hold_end(&probe, session, active, TurnOutcome::Completed).await;
+    drop(claim);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(starts(), 1, "it waits for the steers");
+    let own = TurnId::new();
+    hold_start_event(&probe, session, own).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(starts(), 1, "the agent runs its own turn");
+    probe.waiting_steers.store(false, Ordering::Release);
+    hold_end(&probe, session, own, TurnOutcome::Completed).await;
+    wait_for("the report after that turn", || async {
+        (held_test_report_state(&rig, session).await == ReportAccepted && starts() == 2)
+            .then_some(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn steer_overflow_requires_capacity_consent_and_certain_refusal() {
     use fleet_protocol::request::SendTurnIfBusy;

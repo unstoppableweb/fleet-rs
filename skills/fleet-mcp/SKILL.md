@@ -1106,6 +1106,8 @@ At the end of a turn, Claude can still have steers and run them as one more turn
 When Fleet holds messages then, the session counts as running until that turn
 starts, at most ten seconds, although it can read `idle`. A plain send returns
 `Conflict`; a send with `next_turn: true` or an eligible steer returns `held`.
+Without held messages, a send waits for the start of that turn and then gets the
+result of a running session.
 
 An ACP steer adds input to a running turn. An acceptance receipt confirms
 that the peer accepted the input into that turn. Model processing is a

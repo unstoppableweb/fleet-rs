@@ -1320,6 +1320,8 @@ At the end of a turn, Claude can still have steers and run them as one more turn
 When Fleet holds messages then, the session counts as running until that turn
 starts, at most ten seconds, although it can read `idle`. A plain send gets a
 busy conflict; a `--next-turn` send or an eligible `--steer` send returns `held`.
+Without held messages, a send waits for the start of that turn and then gets the
+answer of a running session.
 
 Without either flag, only a person's plain send without `--wait` to a
 top-level Antigravity session can be held. A key, `--attach`, `--steer`,
