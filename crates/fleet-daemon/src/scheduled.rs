@@ -69,7 +69,7 @@ const OCCURRENCE_ERROR_RESERVE: usize = MAX_ERROR_BYTES + 32;
 /// a send that does not steer until the turn ends, with no limit.
 const DEFER_LIMIT_MS: i64 = 120_000;
 /// How long shutdown waits for sends being delivered to record their outcome.
-const DRAIN_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const DRAIN_WAIT: Duration = Duration::from_secs(10);
 /// How often a waiting send looks at its session again.
 const DEFER_STEP_MS: i64 = 1_000;
 /// How often a send held by a running turn looks again: turns run for
