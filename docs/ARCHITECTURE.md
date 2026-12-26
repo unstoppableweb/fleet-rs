@@ -10416,7 +10416,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
 
     A successful queued mail send arms one timer for the next waiting message
     on that actor life. An active timer takes priority over idle wakes, and
-    checks a store snapshot before claiming the next head. ACP keeps the mail
+    checks a store snapshot before claiming the next head. The durable write that
+    accepts the reports of a turn does not consume the mail riding that turn:
+    the mail stays claimed until the verdict of the dispatch. A sent turn
+    consumes it. A definite refusal, before or by the agent, puts it back in
+    the queue in its order. An unknown result, or a refusal after the turn
+    started, retires it, and its sender is told. ACP keeps the mail
     prefix claimed after local enqueue, including mail riding another turn.
     The matching provider receipt consumes the prefix on acceptance or releases
     it in queue order on refusal. A refusal holds the queue through automatic

@@ -4558,7 +4558,7 @@ impl Actor {
                     .as_ref()
                     .and_then(super::hooks::PendingTurnClaim::mail_claim)
             })
-            .map(|claim| claim.bind(self.live.generation.clone(), acp));
+            .map(|claim| claim.bind(self.live.generation.clone()));
         if let (Some(claim), Some(mail)) = (&delivery, &mail) {
             claim.set_mail_attempt(mail.clone());
         }
@@ -5108,10 +5108,16 @@ impl Actor {
                 };
                 mail.observe(crate::broker::MailEvidence::Adapter(submission, verdict));
             }
-            if outcome == StartOutcome::Ambiguous
+            // A turn that started before the refusal can have its mail too.
+            let started = reports_committed && !pending;
+            if (outcome == StartOutcome::Ambiguous || started)
                 && let Some(claim) = legacy_claim.take()
             {
-                claim.restore_after_unknown_dispatch();
+                if reports_committed {
+                    claim.retire_unknown_mail(true);
+                } else {
+                    claim.restore_after_unknown_dispatch();
+                }
             }
             let held_unknown = held && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)

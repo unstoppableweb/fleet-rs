@@ -1903,21 +1903,15 @@ pub struct MailAttempt {
     actor: crate::sessions::MailActor,
     id: uuid::Uuid,
     writer: Arc<OnceLock<uuid::Uuid>>,
-    provider_receipt: bool,
 }
 
 impl MailClaimHandle {
-    pub(crate) fn bind(
-        self,
-        actor: crate::sessions::MailActor,
-        provider_receipt: bool,
-    ) -> MailAttempt {
+    pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> MailAttempt {
         let attempt = MailAttempt {
             claim: self,
             actor,
             id: uuid::Uuid::now_v7(),
             writer: Arc::new(OnceLock::new()),
-            provider_receipt,
         };
         attempt.observe(super::MailEvidence::Bind);
         attempt
@@ -2117,12 +2111,9 @@ impl Claim {
             ClaimDisposition::Consumed | ClaimDisposition::Committed
         );
         let entries = std::mem::take(&mut self.entries);
-        let preserve_mail = matches!(disposition, ClaimDisposition::Committed)
-            && self
-                .mail_attempt
-                .as_ref()
-                .is_some_and(|mail| mail.provider_receipt);
-        let (mail_life, riders) = if preserve_mail {
+        // The store has the input, the agent does not: the mail stays claimed
+        // until the verdict of the dispatch.
+        let (mail_life, riders) = if matches!(disposition, ClaimDisposition::Committed) {
             (None, Vec::new())
         } else {
             (self.mail_life.take(), std::mem::take(&mut self.mail))
@@ -2220,9 +2211,7 @@ impl Claim {
         if mail_idle == Some(true)
             && matches!(
                 disposition,
-                ClaimDisposition::Restore
-                    | ClaimDisposition::Consumed
-                    | ClaimDisposition::Committed
+                ClaimDisposition::Restore | ClaimDisposition::Consumed
             )
         {
             inner.spawn_mail(self.session, true);
