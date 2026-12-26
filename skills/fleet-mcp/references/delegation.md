@@ -295,10 +295,12 @@ does not start, and that run ends `failed`; a delegate still queued for its firs
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered.
 
-When mail of `fleet_send_message` is accepted and then lost, your transcript gets one notice
-with its first words. `held_turn_not_sent`: the recipient did not get it. `delivery_unknown`:
-the recipient may have it, so do not repeat it blindly. The causes are a refusal, a stop, a
-failure, or a forced worktree removal. A restart of Fleet loses held mail without a notice.
+When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
+a forced worktree removal, your transcript gets one notice with its first words.
+`held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
+it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet loses held
+mail, and a stored turn that the agent refuses can lose it too. No notice is no proof of a
+delivery.
 
 You also read each such notice as one line: which message, to whom, why, and what you can do.
 Lines that come close together make one turn. If you are idle, they start that turn. When you

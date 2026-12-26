@@ -10044,9 +10044,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
   it may have it. This holds for a refusal, an unknown dispatch, a stop or
   failure of the recipient, a report wait that ends without a confirmation,
-  and a forced worktree removal. The agent of the sender reads the same text
-  (see "Fleet's own lines"). A shutdown sends none: queued mail is in memory
-  only.
+  and a forced worktree removal. A message whose send had an unknown result
+  keeps that mark when it goes back into the queue, so a later loss is always
+  `delivery_unknown`. The agent of the sender reads the same text (see "Fleet's
+  own lines"). The notice is posted once, without a second try. Queued mail is
+  in memory only: a crash or a restart loses it, and at a shutdown the notice
+  can be missing. A message whose turn is stored before the agent refuses it can
+  also be lost without a notice.
   Dropped mail logs at `warn` on `fleet::audit`, without message text:
   mail outside its sender's reach logs sender, target and the floor and
   ceiling modes; mail refused at delivery logs sender, target and the
@@ -10426,7 +10430,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     the mail stays claimed until the verdict of the dispatch. A sent turn
     consumes it. A definite refusal, before or by the agent, puts it back in
     the queue in its order. An unknown result, or a refusal after the turn
-    started, retires it, and its sender is told. ACP keeps the mail
+    started, retires it, and its sender is told. If a panic ends the actor during
+    the submission, the mail goes back into the queue with the mark that the
+    agent may have it. Fleet relies on one order of the adapters: a definite
+    refusal never comes together with the start of the same submission, because
+    an adapter refuses before it submits. ACP keeps the mail
     prefix claimed after local enqueue, including mail riding another turn.
     The matching provider receipt consumes the prefix on acceptance or releases
     it in queue order on refusal. A refusal holds the queue through automatic
