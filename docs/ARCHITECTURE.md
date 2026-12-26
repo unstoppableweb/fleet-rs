@@ -717,10 +717,18 @@ daemon restart without a persisted counter or deleted-child records.
     source again directly before the registration and refuses a fork whose mode is
     above it. For a fork that an agent asks for, each authority check of the open,
     the copy and the registration includes this comparison. A fork that a person
-    asks for has no epoch check, so another session never ends or repeats it. A fork
-    without the earlier history has no registration: Fleet compares after the open
-    and stops a fork that is above its source. The mode of the source is here always
-    the one that Fleet authorized, never a higher one that the agent reported.
+    asks for has no epoch check, so another session never ends or repeats it. For such
+    a fork, Fleet compares once more after the open. If the source got a lower mode
+    in the meantime, Fleet writes that mode to the row of the fork. A fork with the
+    earlier history then stays open. A fork without it has no registration that could
+    refuse it, so Fleet stops it and refuses the request; a later message opens it in
+    the lower mode. If the agent does not take the lower mode, Fleet stops the fork,
+    refuses the request and writes the mode to the stopped row. If the stop or this
+    write fails, the error has the ID of the session and the reason. The person then
+    stops that session or sets its mode. Each read of the source for these
+    comparisons has a limit of 5 seconds; a read that is late counts as a refusal.
+    The mode of the source is here always the one that Fleet authorized, never a
+    higher one that the agent reported.
     If the requester disconnects during validation, no fork is created.
     The daemon checks that the caller may use the inherited permission mode
     before copying history and again before registering the opened fork.

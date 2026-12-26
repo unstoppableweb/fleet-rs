@@ -11,7 +11,7 @@ use fleet_core::model::{
     HarnessKind, HarnessRef, NativeRef, PermissionMode, Session, SessionState,
 };
 use fleet_core::session_credential::display_text;
-use fleet_core::{OperationId, ProjectId, SessionId, Timestamp, TurnId, WorktreeId};
+use fleet_core::{Change, OperationId, ProjectId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::{HarnessDriver, LaunchCancellation, ResumeMode};
 use fleet_protocol::ProtoError;
 use fleet_protocol::request::CreateSession;
@@ -1496,13 +1496,27 @@ impl Env {
                     "the worktree was removed while the session was starting",
                 ));
             }
-            // A fork without the history has no registration that can refuse it.
+            // The source was lowered after the last check: a registered fork follows it.
             if let ChoiceSource::Stored { source, .. } = choice_source
-                && attempt.is_none()
-                && let Err(error) = self.check_fork_mode(source, permission_mode).await
+                && ctx.caller.is_person()
+                && let Err(mut error) = self.check_fork_mode(source, permission_mode).await
             {
-                let _ = self.stop(id).await;
-                return Err(error);
+                let lower = async || {
+                    let mode = self.source_mode(source).await?;
+                    let mode = std::cmp::min_by_key(mode, permission_mode, |mode| mode.rank());
+                    self.update_settings(id, Change::Keep, Change::Keep, Some(mode), None)
+                        .await
+                };
+                if lower().await.is_err() || attempt.is_none() {
+                    // An agent can refuse a mode. After the stop, only the row is written.
+                    if let Err(why) = self.stop(id).await.and(lower().await) {
+                        error.message = format!(
+                            "{}; session {id} could not be stopped and lowered: {}",
+                            error.message, why.message
+                        );
+                    }
+                    return Err(error);
+                }
             }
             // A tab a person (or a client) created: they are at it now.
             if ctx.queue.is_none()

@@ -1058,13 +1058,25 @@ impl Env {
         fork_write_result(source, written)
     }
 
+    /// The mode that the source of a fork has now.
+    pub(super) async fn source_mode(&self, source: SessionId) -> ServiceResult<PermissionMode> {
+        let read = async {
+            #[cfg(feature = "test-support")]
+            self.fork_held_pause.pause(source).await;
+            self.get_session(source).await
+        };
+        let late = |_| ServiceError::unavailable("reading the source of the fork took too long");
+        let row = timeout(WRITER_LIMIT, read).await.map_err(late)?;
+        row.map(|row| row.reopen_mode())
+    }
+
     /// Refuses a fork in `mode` that is above its source now.
     pub(super) async fn check_fork_mode(
         &self,
         source: SessionId,
         mode: PermissionMode,
     ) -> ServiceResult<()> {
-        if mode.within(self.get_session(source).await?.reopen_mode()) {
+        if mode.within(self.source_mode(source).await?) {
             return Ok(());
         }
         Err(ServiceError::conflict(
