@@ -537,10 +537,11 @@ impl Inner {
         if rec.parent == caller && self.delivery.get().is_some() {
             let mut state = self.state.lock();
             let key = (child, result.generation);
-            let batch = state.notices.get_mut(&caller);
-            let pending = batch.is_some_and(|batch| batch.output_read(key));
+            if let Some(batch) = state.notices.get_mut(&caller) {
+                batch.output_read(key);
+            }
             if let Some(run) = state.runs.get_mut(&caller)
-                && (pending || run.unresolved_delivery.contains(&key))
+                && run.unresolved_delivery.contains(&key)
             {
                 run.read_reports.insert(key);
             }
