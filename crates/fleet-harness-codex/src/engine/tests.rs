@@ -330,7 +330,7 @@ fn codex_compaction_unsolicited_start_does_not_bind_a_pending_prompt() {
         replay.digest(),
         [
             "turn_started:human",
-            "notice:Warning:codex_turn_interrupted",
+            "item_notice:codex_turn_interrupted",
             "turn_ended:interrupted",
             "turn_started:system"
         ]
@@ -1398,7 +1398,7 @@ fn interrupted_turn_settles_open_items() {
     assert_eq!(
         digest
             .iter()
-            .filter(|entry| *entry == "notice:Warning:codex_turn_interrupted")
+            .filter(|entry| *entry == "item_notice:codex_turn_interrupted")
             .count(),
         1
     );
@@ -1418,6 +1418,99 @@ fn interrupted_turn_settles_open_items() {
             .count(),
         1
     );
+}
+
+#[test]
+fn an_interruption_warns_once_unless_fleet_had_asked_when_it_arrived() {
+    let end = proof_notification("turn/completed", "native", "interrupted");
+    let interrupt: fn(&mut SharedState) = |state| state.interrupt_requested = true;
+    let close: fn(&mut SharedState) = |state| state.closed = true;
+    let tree_stop: fn(&mut SharedState) =
+        |state| state.tree_stop = Some(tokio::time::Instant::now());
+    let nothing: fn(&mut SharedState) = |_| {};
+    for buffered in [false, true] {
+        for (before, after, warnings) in [
+            (nothing, nothing, 1),
+            (nothing, interrupt, 1),
+            (interrupt, nothing, 0),
+            (close, nothing, 0),
+            (tree_stop, nothing, 0),
+        ] {
+            let mut replay = Replay::new(true, &[]);
+            let turn = replay.fleet_turn;
+            if !buffered {
+                replay.accept_turn(turn, "native");
+            }
+            before(&mut replay.shared.lock());
+            replay.feed(&end);
+            if buffered {
+                // The turn still runs for the person, who can stop it now.
+                assert_eq!(replay.events, []);
+                after(&mut replay.shared.lock());
+                replay.accept_turn(turn, "native");
+            }
+            replay.feed(&end);
+            let warned: Vec<_> = replay
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    EventKind::ItemUpserted { item } => Some(item.turn),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(warned, vec![Some(turn); warnings], "{:?}", replay.events);
+            assert_eq!(replay.digest().last().unwrap(), "turn_ended:interrupted");
+            assert!(!replay.shared.lock().interrupt_requested);
+        }
+    }
+
+    // The warning does not count as a record of the frame that bound the turn.
+    let mut replay = Replay::new(true, &[]);
+    replay.feed(&end);
+    let echo = user_echo(replay.fleet_turn, "native");
+    let params = RawValue::from_string(echo["params"].to_string()).unwrap();
+    let recorded = replay.engine.on_notification(
+        "item/started",
+        Some(&params),
+        &mut replay.events,
+        &mut replay.actions,
+    );
+    assert_eq!(
+        replay.digest(),
+        [
+            "turn_started:human",
+            "item_notice:codex_turn_interrupted",
+            "turn_ended:interrupted"
+        ]
+    );
+    assert!(!recorded);
+
+    // A turn that Fleet ended as failed has its error; its late end adds nothing.
+    for reply_first in [false, true] {
+        let mut replay = Replay::new(true, &[]);
+        let turn = replay.fleet_turn;
+        let failed = TurnOutcome::Failed {
+            message: "timed out".into(),
+            retryable: true,
+        };
+        replay
+            .engine
+            .turn_start_failed(turn, failed, None, &mut replay.events);
+        assert_eq!(
+            replay.digest(),
+            ["turn_started:human", "turn_ended:failed(true):timed out"]
+        );
+        replay.events.clear();
+        if reply_first {
+            replay.accept_turn(turn, "native");
+        }
+        replay.feed(&end);
+        if !reply_first {
+            replay.accept_turn(turn, "native");
+        }
+        assert_eq!(replay.engine.take_history_closure(), Some(turn));
+        assert_eq!(replay.events, []);
+    }
 }
 
 #[test]

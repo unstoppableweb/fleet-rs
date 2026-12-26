@@ -1570,6 +1570,7 @@ impl Engine {
 
     fn turn_completed(&mut self, mut info: TurnInfo, out: &mut Vec<EventKind>) {
         let mut st = self.shared.lock();
+        info.end_requested = st.interrupt_requested || st.closed || st.tree_stop.is_some();
         if let Some(fleet) = self.ended_prompts.iter().find_map(|(fleet, native)| {
             (native.as_deref() == Some(info.id.as_str())).then_some(*fleet)
         }) {
@@ -1773,8 +1774,8 @@ impl Engine {
         let (active, pending, next, requested, steering) = {
             let mut st = shared.lock();
             let Some(mut t) = st.turn.take() else { return };
-            let requested =
-                std::mem::take(&mut st.interrupt_requested) || st.closed || st.tree_stop.is_some();
+            let requested = interrupted.is_none_or(|(info, ..)| info.end_requested);
+            st.interrupt_requested = false;
             let steering = std::mem::take(&mut st.pending_steers) != 0;
             st.unresolved_prompt_count = self.ended_prompts.len();
             if let Some(native) = t.codex.take() {
@@ -1810,11 +1811,25 @@ impl Engine {
                 codex_error_info = code, last_item, steering, compacting,
                 "Codex interrupted the turn without a request from Fleet."
             );
-            out.push(notice(
-                Severity::Warning,
-                "codex_turn_interrupted",
-                "Codex ended the turn without a request from Fleet.".into(),
-            ));
+            // An item, not an event: the app drops notice events at the next turn.
+            out.push(EventKind::ItemUpserted {
+                item: Item {
+                    id: ItemId::new(),
+                    turn: Some(turn),
+                    body: ItemBody::Notice(Notice {
+                        severity: Severity::Warning,
+                        code: "codex_turn_interrupted".into(),
+                        message: "Codex ended the turn without a request from Fleet.".into(),
+                        limit: None,
+                        compaction: None,
+                    }),
+                    native_id: None,
+                    parent: None,
+                    order: None,
+                    created_at: None,
+                    source: None,
+                },
+            });
         }
         self.item_owners.clear();
         for request in pending {
@@ -2369,9 +2384,10 @@ fn recorded_item(method: &str, events: &[EventKind]) -> bool {
             | notification::ITEM_COMPLETED
             | notification::TURN_PLAN_UPDATED
             | notification::FILE_CHANGE_PATCH_UPDATED
-    ) && events
-        .iter()
-        .any(|event| matches!(event, EventKind::ItemUpserted { .. }))
+    ) && events.iter().any(|event| {
+        matches!(event, EventKind::ItemUpserted { item }
+            if !matches!(item.body, ItemBody::Notice(_)))
+    })
 }
 
 pub(crate) fn notice(severity: Severity, code: &str, message: String) -> EventKind {
