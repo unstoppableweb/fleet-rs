@@ -3062,7 +3062,7 @@ impl Inner {
                 let mut ended = HashSet::new();
                 for entry in page.iter().filter_map(durable_entry) {
                     if super::notice::restarted(&entry)
-                        && let Some(row) = fleet_store::sessions::get(conn, entry.child)?
+                        && let Ok(Some(row)) = fleet_store::sessions::get(conn, entry.child)
                         && sessions.ended_for_restart(&row)
                     {
                         ended.insert(entry.child);

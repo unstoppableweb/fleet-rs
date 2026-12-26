@@ -3441,6 +3441,7 @@ async fn reopen_marker_clears_when_exact_settlement_wins_before_install() {
                 record: stopped,
                 owner: begun.key,
                 report: false,
+                restart: false,
             }
         };
         write(&store, settlement).await.unwrap();
@@ -3630,6 +3631,82 @@ async fn restart_unused_reservation_clears_unsent_continuation_mark() {
         }
         close(store).await;
     }
+}
+
+#[tokio::test]
+async fn live_settle_unused_keeps_restart_mark_while_recovery_clears_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("live.db");
+    let (store, _issuer, running, reserved) = charged_reservation_fixture(&path).await;
+    let key = GenerationId::from(&running);
+    let claimed = TurnId::new();
+    write_cmd(&store, WriteCmd::ClaimRestartTurn(key.child, claimed))
+        .await
+        .unwrap();
+    let operation = Uuid::now_v7();
+    let stopped = record(
+        running.parent,
+        key.child,
+        running.generation,
+        DelegationStatus::Stopped,
+    );
+    write(
+        &store,
+        Write::SettleUnused {
+            operation,
+            record: stopped.clone(),
+            owner: reserved.key,
+            report: true,
+            restart: false,
+        },
+    )
+    .await
+    .unwrap();
+    store
+        .read_blocking(|conn| {
+            let owner = owner_snapshot(conn, key.child)?.unwrap();
+            assert_eq!(owner.phase, OwnerPhase::Idle);
+            assert!(!owner.slot_held);
+            assert_eq!(
+                crate::sessions::restart_turn(conn, key.child)?,
+                Some(claimed)
+            );
+            Ok(())
+        })
+        .unwrap();
+    refused_write(
+        &store,
+        Write::SettleUnused {
+            operation,
+            record: stopped,
+            owner: reserved.key,
+            report: true,
+            restart: true,
+        },
+    )
+    .await;
+    close(store).await;
+
+    let recovery_path = directory.path().join("recovery.db");
+    let (store, _issuer, running, _reserved) = charged_reservation_fixture(&recovery_path).await;
+    let key = GenerationId::from(&running);
+    write_cmd(&store, WriteCmd::ClaimRestartTurn(key.child, TurnId::new()))
+        .await
+        .unwrap();
+    close(store).await;
+    let store = open(&recovery_path);
+    let import = cutover::activate_store(&store).await.unwrap();
+    let errors = cutover::recover_generations_after_restart(&store, import, Timestamp(20), [])
+        .await
+        .unwrap();
+    assert_eq!(errors, []);
+    store
+        .read_blocking(|conn| {
+            assert_eq!(crate::sessions::restart_turn(conn, key.child)?, None);
+            Ok(())
+        })
+        .unwrap();
+    close(store).await;
 }
 
 /// A delegate whose turn ended while it waits (`wait`) for its own delegates.

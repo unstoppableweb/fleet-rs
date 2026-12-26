@@ -696,6 +696,7 @@ async fn interrupt(
                     record: interrupted_record(record, now, None, again),
                     owner: reserved.key,
                     report: true,
+                    restart: true,
                 },
                 SETTLEMENT_STEP_BUDGET,
                 "recover unused charged reservation",

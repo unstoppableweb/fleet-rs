@@ -120,9 +120,10 @@ fn because(e: &NoticeEntry, word: &str) -> bool {
 /// this restart cut the turn that the last one had continued, or its session
 /// has ended.
 pub(super) fn left_by_restart(e: &NoticeEntry) -> bool {
-    because(e, DAEMON_RESTARTED_WAITING)
-        || because(e, DAEMON_RESTARTED_AGAIN)
-        || because(e, DAEMON_RESTARTED_ENDED)
+    e.status == DelegationStatus::Stopped
+        && (because(e, DAEMON_RESTARTED_WAITING)
+            || because(e, DAEMON_RESTARTED_AGAIN)
+            || because(e, DAEMON_RESTARTED_ENDED))
 }
 
 /// One notice as a line of text.
@@ -162,7 +163,7 @@ fn line(e: &NoticeEntry) -> String {
     if e.generation > 1 {
         let _ = write!(s, ", run {}", e.generation);
     }
-    if because(e, DAEMON_RESTARTED_ENDED) {
+    if e.status == DelegationStatus::Stopped && because(e, DAEMON_RESTARTED_ENDED) {
         s.push_str(
             "; its session has ended, so it cannot be continued; \
              call fleet_delegate_output to see how far it got",
@@ -2421,6 +2422,19 @@ mod tests {
             text.starts_with("2 delegates reported (1 interrupted because the daemon restarted):"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn failed_turn_with_restart_reason_does_not_wake_or_use_ended_text() {
+        let mut e = entry("job", DelegationStatus::Failed, 1);
+        e.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
+        assert!(!left_by_restart(&e));
+        let text = notice_text(std::slice::from_ref(&e));
+        assert!(
+            text.contains("finished: failed (daemon_restarted_ended)"),
+            "{text}"
+        );
+        assert!(!text.contains("its session has ended"), "{text}");
     }
 
     #[test]

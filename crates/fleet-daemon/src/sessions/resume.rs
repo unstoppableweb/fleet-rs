@@ -937,6 +937,7 @@ impl Env {
                     || (d.uses_acp_journal() && row.native.id.is_none())
             });
         row.state == SessionState::Stopped
+            && row.interrupted.is_some()
             && (!continues || (!due && !acp && self.resume_blocker(row).is_some()))
     }
 
