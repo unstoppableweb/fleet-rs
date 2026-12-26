@@ -327,6 +327,12 @@ impl Child {
         gate.while_running(crate::sys::child_state, crate::sys::peak_memory)
     }
 
+    /// Holds the signal gate while `action` runs, as a stalled call would.
+    #[cfg(feature = "test-support")]
+    pub fn hold_gate(&self, action: impl FnOnce()) {
+        self.shared.gate.while_open(action);
+    }
+
     /// Sets the address space limit of the running child and confirms it.
     /// `None` once it exited.
     #[cfg(target_os = "linux")]

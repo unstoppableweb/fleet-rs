@@ -101,7 +101,7 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 | `fleet-harness-acp` | lib | ACP v1 client on the official `agent-client-protocol` crate; one active session per adapter process. |
 | `fleet-mcp` | lib | MCP servers (rmcp): fleet tool surface for external clients (stdio + streamable HTTP) and per-session injected tools. |
 | `fleet-plugins` | lib | Plugin projection (Claude layout ↔ Codex layout), content-addressed immutable plugin roots, per-harness injection plans. |
-| `fleet-ext-host` | bin | Standalone component worker for synthetic extension requests. Only this binary depends on Wasmtime. No product starts or packages it. |
+| `fleet-ext-host` | bin | Standalone component worker for synthetic extension requests. Only this binary depends on Wasmtime. The daemon can start it only with the Cargo feature `ext-host`, which is off by default. No product build enables the feature or packages the worker. |
 | `fleet-import` | lib | Readers for other tools' data (Canopy first): a tool's data roots, read into source-neutral import items with an intent each (register this repository, ingest this plugin, wrap these skills). Synchronous, read-only, runs no git, never depends on the daemon; credential values are discarded inside the reader; managed MCP imports carry unfilled slots. |
 | `fleet-gateway` | lib | Loopback HTTP broker for endpoint routing (base-URL swap, secret injection, attribution headers). |
 | `fleet-oauth` | lib | Headless OAuth building blocks shared with Canopy-cloud: PKCE, one-shot loopback callbacks, protected-resource and authorization-server discovery, registration, code exchange, refresh and revocation. No dependency on `fleet-daemon`. |
@@ -11368,10 +11368,12 @@ the component. `wit/fleet-extension.wit` defines the guest interface.
 
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
 It does not start with Fleet. It accepts synthetic input only in this phase.
-No daemon, CLI, build script or installer depends on it. The worker has no
+No CLI, build script or installer depends on it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
-M2b plan: the daemon will launch the separate worker only behind a Cargo feature that is off by default.
+The Cargo feature `ext-host` of `fleetd` is off by default. It adds the module
+`fleet_daemon::ext_worker`, which starts and supervises workers. Nothing calls
+the module yet.
 
 The worker takes one argument: the pid of its parent. It exits with status 1
 if the argument is missing, if the pid is not its parent, or if it cannot start
@@ -11400,6 +11402,37 @@ paths, precompiled code or plugin consent decisions. Its inputs are:
 The module `fleet_protocol::extension` holds all limits of the worker. A record
 of an earlier extension worker does not delay the start of an ACP adapter.
 
+**Supervision of the extension worker** (`fleet_daemon::ext_worker`, Linux and
+macOS). The program is the regular file `fleet-ext-host` beside the daemon
+binary. There is no `PATH` search. The worker gets its parent's pid as the only
+argument, an empty environment, `/` as its directory and no stderr.
+
+- **Slots.** At most two workers and one compile. A start without a free slot is
+  refused. A worker slot comes back only on the confirmed exit of the process,
+  or when no process was started. A compile slot also comes back after a
+  successful compile. A lost exit status keeps the slot until the daemon stops.
+- **Watchdog.** One thread per worker checks the limits every 20 ms. The worker
+  gets no input before the first good check. If no check was possible for two
+  seconds during an exchange, the worker ends, and a later good check does not
+  change that.
+- **Memory.** The limit is 1 GiB. On Linux the kernel also limits the address
+  space. On macOS only the watchdog enforces the limit.
+- **Time.** A start has 10 seconds, with the upload and the compile. Each `open`,
+  `invoke` and `close` has 3 seconds. The two-second limit of the worker must
+  stay smaller than these 3 seconds, so that a guest loop ends one store and not
+  the worker.
+- **End.** The first cause stays. The daemon answers without a wait for the
+  signal gate, then kills the process group through the gate until the process
+  is gone. A dropped exchange also ends the worker, because replies have no
+  request id. A daemon stop ends each worker at once.
+- **Result.** If no byte of an `invoke` was written, the call did not run. If a
+  byte was written and no complete reply came, the call may have run. Fleet never
+  sends such a call again. A complete reply is kept. An error reply is a reply:
+  it has `error`, and for a reply that is too large also `message` and
+  `invalidated`.
+- **Earlier run.** A start is refused while a recorded worker of an earlier
+  daemon run is not proven gone.
+
 One process has at most four stores. Each has one linear memory of at most
 64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
 The 256 MiB total bounds linear memory, not process RSS. Instantiation and
@@ -11409,15 +11442,15 @@ without memory images and precomputed tables, because their size follows the
 declared sizes and not the upload. Memories and tables get their data at `open`.
 Epochs cannot stop compilation, and the worker does not limit its own process
 memory. The process that starts it must bound the time and the memory. The
-planned limit is 1 GiB. On macOS that process can only check the memory in
-short intervals, so this is not a hard limit. The planned interval is 20 ms
+limit is 1 GiB. On macOS that process can only check the memory in short
+intervals, so this is not a hard limit. The interval is 20 ms
 (`WATCH_INTERVAL`), and it must not be longer than 50 ms. Neither value is a
 bound: a check can be late. The highest value within 50 ms after 1 GiB was
 1,148 MiB, with one or two runs for each input. The largest growth within 50 ms
 was 724 MiB, so the estimated worst case is 1,748 MiB for the measured inputs.
 The measurement ran on a loaded machine, so an idle machine can show faster
-growth. Production use needs independent process supervision, compile limits,
-admission checks and panel validation. To reproduce the components, run
+growth. Production use still needs admission checks and panel validation. To
+reproduce the components, run
 `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
 
 The catalog uses the existing Claude, Codex or source layout when a plugin
