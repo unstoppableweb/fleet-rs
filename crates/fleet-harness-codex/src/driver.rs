@@ -143,6 +143,7 @@ pub struct CodexConfig {
     /// (each enabled server would otherwise start per thread; at hundreds of
     /// threads that is hundreds of extra processes).
     pub disable_ambient_mcp: bool,
+    pub disable_native_subagents: bool,
     /// Extra thread-scoped config for every thread (dotted key → JSON value).
     pub extra_thread_config: Vec<(String, Value)>,
     /// How long to wait for `turn/completed` after `turn/interrupt` before
@@ -177,6 +178,7 @@ impl Default for CodexConfig {
             endpoint_scope: EndpointScope::default(),
             tool_injection: ToolInjection::default(),
             disable_ambient_mcp: true,
+            disable_native_subagents: true,
             extra_thread_config: Vec::new(),
             interrupt_grace: Duration::from_secs(15),
             tool_call_timeout: Duration::from_secs(600),
@@ -464,7 +466,7 @@ impl HarnessDriver for CodexDriver {
                 .acquire_checked(
                     &plan.profile,
                     plan.kind.loads_thread(),
-                    plan.build_check.as_ref(),
+                    plan.pool_check.as_ref(),
                 )
                 .await
             {
@@ -486,6 +488,14 @@ impl HarnessDriver for CodexDriver {
         conn.on_account_updated(Arc::new(move || catalog.invalidate()));
 
         let mut config = plan.config.clone();
+        let version = conn.server_info().and_then(|info| {
+            let mut parts = info.user_agent.split_once('/')?.1.split('.');
+            let major = parts.next()?.parse::<u32>().ok()?;
+            Some((major, parts.next()?.parse::<u32>().ok()?))
+        });
+        if version.is_none_or(|version| version < (0, 145)) {
+            config.0.remove("agents.enabled");
+        }
         // Codex persists the provider separately from thread config. Omitting
         // it on a native resume can restore a previous Fleet proxy provider.
         let native_provider = spec.endpoint.is_none()
@@ -606,7 +616,7 @@ impl CodexDriver {
         if !(self.cfg.disable_ambient_mcp || native_provider || plan.inherited_shell_path) {
             return Ok(());
         }
-        check_admission(plan.build_check.as_ref())?;
+        check_admission(plan.pool_check.as_ref())?;
         let params = ConfigReadParams {
             cwd: Some(plan.cwd.clone()),
         };
@@ -616,7 +626,7 @@ impl CodexDriver {
         let response = match conn.reserve_for(method, timeout).await {
             Ok(slot) => {
                 // The build guard can change while the writer queue is full.
-                check_admission(plan.build_check.as_ref())?;
+                check_admission(plan.pool_check.as_ref())?;
                 match conn.submit(slot, method, &params) {
                     Ok(request) => {
                         request
@@ -1068,6 +1078,8 @@ pub(crate) struct OpenPlan {
     /// resolves the configured name and search path again.
     #[cfg(unix)]
     configured: SpawnProfile,
+    /// Before the thread request, whose `build_check` ends the repeats.
+    pool_check: Option<OpenCheck>,
     build_check: Option<OpenCheck>,
     pub kind: OpenKind,
     pub model: Option<String>,
@@ -1111,6 +1123,11 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     }
     for (key, value) in &cfg.extra_thread_config {
         config.set(key.clone(), value.clone());
+    }
+    if spec.native_subagents.disabled(cfg.disable_native_subagents) {
+        config.set("features.multi_agent", false);
+        config.set("features.multi_agent_v2", false);
+        config.set("agents.enabled", false);
     }
 
     let mut model = spec.model.as_ref().map(ToString::to_string);
@@ -1444,10 +1461,12 @@ pub(crate) fn plan_open(cfg: &CodexConfig, spec: &SessionSpec) -> Result<OpenPla
     };
     #[cfg(not(unix))]
     let inherited_shell_path = false;
+    let repeatable = spec.clone();
     Ok(OpenPlan {
         profile,
         #[cfg(unix)]
         configured,
+        pool_check: Some(Arc::new(move || repeatable.ensure_can_open())),
         build_check: spec.launch_check(),
         kind,
         model,

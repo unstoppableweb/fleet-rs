@@ -34,6 +34,7 @@ use fleet_core::event::{
     ContentBlock, Delta, EventKind, Item, ItemBody, Notice, PlanEntry, PlanStatus, Role, Severity,
     ToolCall, ToolKind, ToolStatus, Usage, UsageScope,
 };
+use fleet_core::session_credential::{cut_end, cut_start};
 use fleet_core::{ItemId, TurnId};
 use fleet_harness::attachments::split_preamble;
 use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
@@ -1067,9 +1068,7 @@ fn notice(severity: Severity, code: &str, message: &str) -> EventKind {
 }
 
 fn push_capped(acc: &mut String, text: &str) {
-    if acc.len() < MAX_TEXT_BYTES {
-        acc.push_str(text);
-    }
+    fleet_core::session_credential::push_capped(acc, text, MAX_TEXT_BYTES);
 }
 
 fn map_status(status: ItemStatus) -> ToolStatus {
@@ -1186,7 +1185,7 @@ fn usage_from(b: &TokenBreakdown, scope: UsageScope, context: Option<u64>) -> Us
 fn first_line(s: &str, max: usize) -> String {
     let line = s.lines().next().unwrap_or("");
     match line.char_indices().nth(max) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
+        Some((cut, _)) => format!("{}…", &line[..cut_end(line, cut)]),
         None => line.to_owned(),
     }
 }
@@ -1198,22 +1197,16 @@ pub(crate) fn preview(s: &str) -> Cow<'_, str> {
     if s.len() <= OUTPUT_PREVIEW_BYTES {
         return Cow::Borrowed(s);
     }
-    let omitted_estimate = s.len() - OUTPUT_PREVIEW_BYTES;
-    let marker = format!("\n… [{omitted_estimate} bytes truncated] …\n");
-    let budget = OUTPUT_PREVIEW_BYTES.saturating_sub(marker.len());
+    let marker = |omitted: usize| format!("\n… [{omitted} bytes truncated] …\n");
+    // Room for the longest count there can be.
+    let budget = OUTPUT_PREVIEW_BYTES.saturating_sub(marker(s.len()).len());
     let head_len = budget / 2;
     let tail_len = budget - head_len;
-    let mut head_end = head_len;
-    while !s.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = s.len() - tail_len;
-    while !s.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
+    let head_end = cut_end(s, head_len);
+    let tail_start = cut_start(s, s.len() - tail_len);
     let mut out = String::with_capacity(OUTPUT_PREVIEW_BYTES);
     out.push_str(&s[..head_end]);
-    out.push_str(&marker);
+    out.push_str(&marker(tail_start - head_end));
     out.push_str(&s[tail_start..]);
     Cow::Owned(out)
 }

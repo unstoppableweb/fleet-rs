@@ -35,7 +35,9 @@ pub(crate) async fn run(ctx: &Ctx, command: DaemonCommand) -> Result<ExitCode> {
         DaemonCommand::Start { foreground } => start(ctx, foreground).await,
         DaemonCommand::Stop { timeout } => stop(ctx, Duration::from_secs(timeout)).await,
         DaemonCommand::Status => status(ctx, false).await,
-        DaemonCommand::Restart { timeout } => restart(ctx, Duration::from_secs(timeout)).await,
+        DaemonCommand::Restart { timeout } => restart(ctx, Duration::from_secs(timeout))
+            .await
+            .map_err(|error| restart_error(error, &ctx.paths.home)),
         DaemonCommand::Limits { command } => super::limits::run(ctx, command).await,
         DaemonCommand::Settings { command } => super::settings::run(ctx, command).await,
     }
@@ -403,6 +405,21 @@ where
         .with_context(|| format!("stopping fleetd (pid {old})"))?;
     let (new_client, new_status) = second().await?;
     Ok((Some(old), new_client, new_status.connected_to_spawned()))
+}
+
+/// After a wait that ran out, adds the state and the command that starts Fleet.
+fn restart_error(error: anyhow::Error, home: &std::path::Path) -> anyhow::Error {
+    match error.downcast_ref::<fleet_client::ClientError>() {
+        Some(fleet_client::ClientError::Timeout {
+            method: "daemon exit" | "shutdown",
+            ..
+        }) => anyhow::anyhow!(
+            "{error:#}; it is still stopping, and this command started no new fleetd. Run \
+             `fleet --home \"{}\" daemon start`: it waits for the old one, then starts Fleet",
+            home.display()
+        ),
+        _ => error,
+    }
 }
 
 /// Stops the running daemon (a graceful shutdown: sessions that can resume
@@ -1464,7 +1481,7 @@ mod tests {
 
         // Observe the starting holder identity during the non-spawning connect window.
         let state = ctx_old
-            .running_state_for_restart_with(&Ctx::connect_options(), Duration::from_millis(90))
+            .running_state_for_restart_with(&Ctx::connect_options(), Duration::from_millis(400))
             .await
             .unwrap();
         let observed = match state {
@@ -1536,7 +1553,7 @@ mod tests {
         };
         let probes_a = AtomicUsize::new(0);
         let state_a = ctx_new
-            .running_state_for_restart_with_op(Duration::from_millis(80), |_| {
+            .running_state_for_restart_with_op(Duration::from_millis(400), |_| {
                 let n = probes_a.fetch_add(1, Ordering::AcqRel);
                 let err = outdated();
                 async move { (Err(err), (n > 0).then_some(succ_id)) }

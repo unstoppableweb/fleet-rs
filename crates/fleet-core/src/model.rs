@@ -241,6 +241,32 @@ pub enum WorktreeState {
     },
 }
 
+/// Something in a project's mirror that no known remote branch has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalWork {
+    pub kind: LocalWorkKind,
+    /// A branch, tag or stash ref, a commit id, or a staged path.
+    pub name: String,
+    /// Its commits that no known remote branch has; 0 for a staged file.
+    pub commits: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalWorkKind {
+    Branch,
+    /// Also a tag that came from the remote.
+    Tag,
+    /// The newest stash. Older ones are not listed.
+    Stash,
+    /// The detached `HEAD` of a registered worktree.
+    DetachedCommit,
+    /// Staged in a registered worktree, and in no commit.
+    StagedFile,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Who owns a worktree's checkout directory.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -863,17 +889,16 @@ impl ModelHold {
     /// The longest reason kept.
     pub const REASON_MAX: usize = 300;
 
-    /// A hold with `reason` (clipped on a character boundary).
+    /// A hold with `reason` (no session credential, clipped on a character
+    /// boundary): it can quote the agent.
     #[must_use]
     pub fn new(
         reason: &str,
         running_model: Option<CompactString>,
         running_effort: Option<CompactString>,
     ) -> Self {
-        let mut end = reason.len().min(Self::REASON_MAX);
-        while !reason.is_char_boundary(end) {
-            end -= 1;
-        }
+        let reason = crate::session_credential::display_text(reason);
+        let end = reason.floor_char_boundary(Self::REASON_MAX);
         Self {
             reason: reason[..end].to_owned(),
             running_model,
@@ -964,8 +989,12 @@ pub struct Session {
     /// `high`); `None` = the model's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<CompactString>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub select: Option<Box<crate::capabilities::SelectChoice>>,
+    /// Stored ACP select choice or native subagent override; absent inherits the harness default.
+    #[serde(
+        flatten,
+        deserialize_with = "crate::capabilities::HarnessSelection::deserialize_flat"
+    )]
+    pub select: Option<Box<crate::capabilities::HarnessSelection>>,
     /// Requested inference speed; absent in older rows means normal.
     #[serde(default)]
     pub speed: crate::SessionSpeed,
@@ -1454,6 +1483,9 @@ impl DelegationWait {
 
 /// Longest [`DelegationResult::excerpt`], in bytes.
 pub const MAX_RESULT_EXCERPT: usize = 512;
+
+/// Children that a [`DelegationResult`] names in `unconfirmed_children`.
+pub const MAX_UNCONFIRMED_CHILDREN: usize = 8;
 /// Result generations a [`Delegation`] retains.
 pub const MAX_RESULT_HISTORY: usize = 16;
 
@@ -1472,6 +1504,10 @@ pub struct DelegationResult {
     /// Start of that message (at most [`MAX_RESULT_EXCERPT`] bytes).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub excerpt: String,
+    /// Children whose reports the completed run may not have read (at most
+    /// [`MAX_UNCONFIRMED_CHILDREN`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed_children: Vec<SessionId>,
     /// Why the generation did not complete (`stopped_by_parent`,
     /// `ancestor_stopped`, a failure message, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -447,6 +447,8 @@ pub enum WriteCmd {
     },
     /// Insert or update a turn.
     UpsertTurn(TurnRecord),
+    ConfirmPersonStart(SessionId, TurnId),
+    RefusePersonStart(SessionId, TurnId),
     /// Insert an accepted turn before its first event. No-op if already recorded.
     RecordAcceptedTurn(SessionId, TurnId),
     /// Insert or update a transcript item; an update keeps the item's `seq`.
@@ -548,6 +550,7 @@ pub enum WriteCmd {
         /// Records that changed at or after this are kept.
         before: Timestamp,
     },
+    DiscardPendingCopies,
     /// Set the plugin selection of a session or project.
     PutPluginSelection {
         /// Whose selection.
@@ -566,6 +569,7 @@ pub enum WriteCmd {
     },
     /// Delete the plugin selection of a session or project.
     DeletePluginSelection(SelectionScope),
+    AgentJob(SessionId, String, serde_json::Value),
     /// Set a key-value entry.
     PutKv {
         /// Key.
@@ -716,6 +720,7 @@ pub enum WriteCmd {
     },
     /// Several commands applied atomically: all or none, with one ack.
     Batch(Vec<WriteCmd>),
+    BatchOneRowEach(Vec<WriteCmd>),
 }
 
 /// Result of a successfully applied command.
@@ -964,6 +969,7 @@ pub(crate) enum Op {
         native_end: Option<String>,
     },
     RecordAcceptedTurn(IdBytes, IdBytes, i64),
+    PersonStart(IdBytes, IdBytes, bool),
     RecordInput {
         session: IdBytes,
         after_seq: i64,
@@ -1043,6 +1049,7 @@ pub(crate) enum Op {
         data: String,
     },
     PruneScheduledSends(i64),
+    DiscardPendingCopies,
     PutPluginSelection {
         scope: &'static str,
         id: IdBytes,
@@ -1064,6 +1071,7 @@ pub(crate) enum Op {
         scope: &'static str,
         id: IdBytes,
     },
+    AgentJob(SessionId, String, String, bool),
     PutKv {
         key: String,
         value: Vec<u8>,
@@ -1088,6 +1096,7 @@ pub(crate) enum Op {
     },
     Watch(crate::watches::WatchOp),
     Batch(Vec<Op>),
+    BatchOneRowEach(Vec<Op>),
 }
 
 /// Names `turn` by `item` as its user message, unless it already has one
@@ -1158,6 +1167,7 @@ impl WriteCmd {
 
     /// Encodes the command for the writer. Nested batches are flattened.
     pub(crate) fn prepare(self, now: Timestamp) -> Result<Op> {
+        let check_each = matches!(self, Self::BatchOneRowEach(_));
         Ok(match self {
             Self::UpsertProject(p) => Op::UpsertProject {
                 id: *p.id.as_bytes(),
@@ -1648,6 +1658,12 @@ impl WriteCmd {
                     .map(serde_json::to_string)
                     .transpose()?,
             },
+            Self::ConfirmPersonStart(session, turn) => {
+                Op::PersonStart(*session.as_bytes(), *turn.as_bytes(), true)
+            }
+            Self::RefusePersonStart(session, turn) => {
+                Op::PersonStart(*session.as_bytes(), *turn.as_bytes(), false)
+            }
             Self::RecordAcceptedTurn(session, turn) => {
                 Op::RecordAcceptedTurn(*session.as_bytes(), *turn.as_bytes(), now.as_millis())
             }
@@ -1767,6 +1783,7 @@ impl WriteCmd {
                 data: serde_json::to_string(&send)?,
             },
             Self::PruneScheduledSends { before } => Op::PruneScheduledSends(before.as_millis()),
+            Self::DiscardPendingCopies => Op::DiscardPendingCopies,
             Self::PutPluginSelection { scope, record } => Op::PutPluginSelection {
                 scope: scope.tag(),
                 id: scope.id_bytes(),
@@ -1792,6 +1809,13 @@ impl WriteCmd {
                 scope: scope.tag(),
                 id: scope.id_bytes(),
             },
+            Self::AgentJob(id, job, mut data) => {
+                let insert = data["state"] == "intent";
+                if insert {
+                    data["boot"] = serde_json::json!(*crate::kv::BOOT);
+                }
+                Op::AgentJob(id, job, serde_json::to_string(&data)?, insert)
+            }
             Self::PutKv { key, value } => Op::PutKv { key, value },
             Self::DeleteKv(key) => Op::DeleteKv(key),
             Self::RequireKvValue(key, value) => Op::RequireKvValue(key, value),
@@ -1870,7 +1894,7 @@ impl WriteCmd {
                 Op::Watch(crate::watches::prepare_fail_sending(at))
             }
             Self::PruneWatches { now } => Op::Watch(crate::watches::prepare_prune(now)),
-            Self::Batch(cmds) => {
+            Self::Batch(cmds) | Self::BatchOneRowEach(cmds) => {
                 let mut ops = Vec::with_capacity(cmds.len());
                 for cmd in cmds {
                     match cmd.prepare(now)? {
@@ -1878,7 +1902,11 @@ impl WriteCmd {
                         op => ops.push(op),
                     }
                 }
-                Op::Batch(ops)
+                if check_each {
+                    Op::BatchOneRowEach(ops)
+                } else {
+                    Op::Batch(ops)
+                }
             }
         })
     }
@@ -2041,6 +2069,12 @@ pub(crate) fn delete_session_rows(
     seqs: &mut ItemSeqs,
     id: &IdBytes,
 ) -> Result<u64> {
+    let session = SessionId::from_uuid(Uuid::from_bytes(*id));
+    let pattern = format!("agent-job:{session}:*");
+    if let Some(message) = crate::kv::job_warnings(conn, &pattern)?.pop() {
+        return Err(StoreError::Constraint(message));
+    }
+    conn.execute("DELETE FROM kv WHERE key GLOB ?1", [pattern])?;
     conn.prepare_cached("DELETE FROM kv WHERE key = ?1")?
         .execute([crate::items::account_state_key(SessionId::from_uuid(
             Uuid::from_bytes(*id),
@@ -2922,6 +2956,14 @@ impl Op {
                 }
                 1
             }
+            Self::PersonStart(session, turn, confirmed) => conn.prepare_cached(if *confirmed {
+                "UPDATE broker_delivery_owner_operations SET person_verdict = 'sent'
+                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
+            } else {
+                "UPDATE broker_delivery_owner_operations SET person_key = NULL, person_request = NULL,
+                 person_turn = NULL, person_verdict = NULL, person_ended_at = NULL
+                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
+            })?.execute(params![session, turn])?,
             Self::RecordAcceptedTurn(session, turn, accepted_at) => {
                 if crate::dispatch_repair::retired(conn, session, turn)? {
                     return Err(StoreError::GuardRefused);
@@ -3083,6 +3125,16 @@ impl Op {
             Self::PruneScheduledSends(before) => conn
                 .prepare_cached(include_str!("queries/prune_scheduled_sends.sql"))?
                 .execute(params![before])?,
+            Self::DiscardPendingCopies => conn.execute(
+                "UPDATE plugin_selections SET data=json_set(data,
+                    '$.generation', (data->>'generation')+1,
+                    '$.selection.extensions', json((
+                        SELECT json_group_array(json(item.value) ORDER BY item.key)
+                        FROM json_each(plugin_selections.data,'$.selection.extensions') item
+                        WHERE item.value->>'pending_from' IS NULL)))
+                 WHERE scope='session' AND instr(data,'pending_from') AND EXISTS (
+                    SELECT 1 FROM json_each(data,'$.selection.extensions') item
+                    WHERE item.value->>'pending_from' IS NOT NULL)", [])?,
             Self::PutPluginSelection { scope, id, data, updated_at } => conn
                 .prepare_cached(
                     "INSERT INTO plugin_selections (scope, scope_id, data, updated_at) \
@@ -3104,18 +3156,50 @@ impl Op {
                 rows
             }
             Self::UpdatePluginSelection { scope, data, updated_at, required } => {
+                if let SelectionScope::Project(project) = scope {
+                    crate::plugins::revoke_pending(conn, *project, data)?;
+                }
                 let rows = conn.prepare_cached(
                     "UPDATE plugin_selections SET data = ?3, updated_at = ?4 \
                      WHERE scope = ?1 AND scope_id = ?2",
                 )?.execute(params![scope.tag(), scope.id_bytes(), data, updated_at])?;
-                if rows == 0 && (*required || crate::plugins::selection(conn, *scope)?.is_some()) {
-                    return Err(StoreError::Constraint("plugin selection update failed".into()));
+                if rows == 0 {
+                    if crate::plugins::selection(conn, *scope)?.is_some() {
+                        return Err(StoreError::Constraint("plugin selection update failed".into()));
+                    }
+                    if *required {
+                        return Err(StoreError::SelectionMissing);
+                    }
                 }
                 rows
             }
             Self::DeletePluginSelection { scope, id } => conn
                 .prepare_cached("DELETE FROM plugin_selections WHERE scope = ?1 AND scope_id = ?2")?
                 .execute(params![scope, id])?,
+            Self::AgentJob(id, job, data, insert) => {
+                let key = format!("agent-job:{id}:{job}");
+                let rows = if *insert {
+                    let count = conn.prepare_cached(
+                        "INSERT INTO kv(key,value) SELECT ?1, CAST(?2 AS BLOB) FROM sessions WHERE id=?3"
+                    )?.execute(params![key, data, id.as_bytes()])?;
+                    if count == 0 {
+                        return Err(StoreError::NotFound(format!("session {id}")));
+                    }
+                    count
+                } else {
+                    conn.prepare_cached(
+                        "UPDATE kv SET value=CAST(json_patch(CAST(value AS TEXT),?2) AS BLOB)
+                         WHERE key=?1 AND json_extract(CAST(value AS TEXT),'$.state')!='finished'"
+                    )?.execute(params![key, data])?
+                };
+                conn.prepare_cached(
+                    "DELETE FROM kv WHERE rowid IN (
+                       SELECT rowid FROM kv WHERE key GLOB ?1 AND
+                       CASE WHEN length(value)<>8 THEN json_extract(CAST(value AS TEXT),'$.state') END='finished'
+                       ORDER BY rowid LIMIT (SELECT max(count(*)-100,0) FROM kv WHERE key GLOB ?1))"
+                )?.execute([format!("agent-job:{id}:*")])?;
+                rows
+            }
             Self::PutKv { key, value } => conn
                 .prepare_cached(
                     "INSERT INTO kv (key, value) VALUES (?1, ?2) \
@@ -3195,10 +3279,15 @@ impl Op {
                 }
                 return guarded.op.apply(conn, seqs, close_deadline, delivery);
             }
-            Self::Batch(ops) => {
+            Self::Batch(ops) | Self::BatchOneRowEach(ops) => {
+                let require_one = matches!(self, Self::BatchOneRowEach(_));
                 let mut total = 0;
                 for op in ops {
-                    total += op.apply(conn, seqs, close_deadline, delivery)?;
+                    let count = op.apply(conn, seqs, close_deadline, delivery)?;
+                    if require_one && count != 1 {
+                        return Err(StoreError::Constraint("expected one row per batch command".into()));
+                    }
+                    total += count;
                 }
                 return Ok(total);
             }
@@ -3213,7 +3302,9 @@ impl Op {
             Self::BrokerDelivery(command) => command.needs_own_transaction(),
             Self::Guarded(guarded) => guarded.op.needs_commit_check(),
             Self::GuardHistory(_, op) => op.needs_commit_check(),
-            Self::Batch(ops) => ops.iter().any(Self::needs_commit_check),
+            Self::Batch(ops) | Self::BatchOneRowEach(ops) => {
+                ops.iter().any(Self::needs_commit_check)
+            }
             _ => self.may_publish_close_success(),
         }
     }
@@ -3227,7 +3318,9 @@ impl Op {
             } => outcome.is_ok(),
             Self::AcpCloseCommitBefore { .. } => true,
             Self::Guarded(guarded) => guarded.op.may_publish_close_success(),
-            Self::Batch(ops) => ops.iter().any(Self::may_publish_close_success),
+            Self::Batch(ops) | Self::BatchOneRowEach(ops) => {
+                ops.iter().any(Self::may_publish_close_success)
+            }
             _ => false,
         }
     }
@@ -3244,6 +3337,7 @@ impl Op {
         matches!(
             self,
             Self::DeleteSession(_)
+                | Self::AgentJob(..)
                 // The prompt's write and its turn's naming land together or
                 // not at all (`WriteCmd::UpsertTurnPrompt`).
                 | Self::UpsertItem {
@@ -3268,12 +3362,14 @@ impl Op {
                 | Self::PublishFork(..)
                 | Self::CopyTranscript(_)
                 | Self::DeleteProject(_)
+                | Self::UpdatePluginSelection { scope: SelectionScope::Project(_), .. }
                 | Self::SetProjectRanks(_)
                 | Self::SetWorktreeRanks(_)
                 | Self::ApplyWorktreeGroups { .. }
                 | Self::Watch(_)
                 | Self::BrokerDelivery(_)
                 | Self::Batch(_)
+                | Self::BatchOneRowEach(_)
         )
     }
 }

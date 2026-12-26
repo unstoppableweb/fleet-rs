@@ -153,10 +153,11 @@ pub enum CompactResult {
 }
 
 /// Where a send is on a connection that understands queued replies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnSubmission {
     /// The adapter accepted the turn or steer.
     Started(TurnId),
+    Replayed(TurnId, fleet_protocol::response::TurnReplay),
     Held(TurnId),
     /// The request is in the tree's slot queue and has not started a turn.
     Queued {
@@ -331,42 +332,39 @@ impl Client {
     }
 
     /// Shuts the daemon down and waits (up to `timeout`) for its process to
-    /// exit, so a following start finds the data root free.
+    /// exit, so a following start finds the data root free. On Windows,
+    /// generic-stream connections without a server process handle return
+    /// `ErrorKind::Unsupported` without sending `Shutdown`; call `shutdown()`.
     pub async fn shutdown_and_wait(&self, timeout: Duration) -> Result<()> {
-        let pid = self.daemon().pid;
         #[cfg(windows)]
         {
-            self.shutdown_and_wait_windows(pid, timeout).await
+            self.shutdown_and_wait_windows(timeout).await
         }
         #[cfg(not(windows))]
         {
+            let pid = self.daemon().pid;
             self.shutdown().await?;
-            // The daemon says Goodbye once it starts stopping; the process is
-            // gone some time after.
-            let _ = tokio::time::timeout(timeout, self.closed()).await;
             crate::process::wait_for_exit(pid, timeout).await
         }
     }
 
     #[cfg(windows)]
-    async fn shutdown_and_wait_windows(&self, pid: u32, timeout: Duration) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let fallback_handle = if self.server_process().is_some() {
-            None
-        } else {
-            crate::process::open_exit_handle(pid)
+    async fn shutdown_and_wait_windows(&self, timeout: Duration) -> Result<()> {
+        let Some(handle) = self.server_process() else {
+            return Err(ClientError::io(
+                "wait for daemon exit",
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "use shutdown(), this connection has no process handle",
+                ),
+            ));
         };
-        let handle = self.server_process().or_else(|| {
-            use std::os::windows::io::AsHandle;
-            fallback_handle.as_ref().map(AsHandle::as_handle)
-        });
+        let deadline = tokio::time::Instant::now() + timeout;
         match tokio::time::timeout_at(deadline, self.shutdown()).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => return Err(err),
             Err(_) => {
-                if let Some(handle) = handle
-                    && crate::process::is_handle_exited(handle)
-                {
+                if crate::process::is_handle_exited(handle) {
                     return Ok(());
                 }
                 return Err(ClientError::Timeout {
@@ -375,17 +373,13 @@ impl Client {
                 });
             }
         }
-        if let Some(handle) = handle {
-            tokio::select! {
-                res = crate::process::wait_for_exit_handle_until(handle, deadline, timeout) => {
-                    return res;
-                }
-                _ = self.closed() => {}
+        tokio::select! {
+            res = crate::process::wait_for_exit_handle_until(handle, deadline, timeout) => {
+                return res;
             }
-            return crate::process::wait_for_exit_handle_until(handle, deadline, timeout).await;
+            _ = self.closed() => {}
         }
-        let _ = tokio::time::timeout_at(deadline, self.closed()).await;
-        crate::process::wait_for_exit_until(pid, deadline, timeout).await
+        crate::process::wait_for_exit_handle_until(handle, deadline, timeout).await
     }
 
     // -- projects -------------------------------------------------------------
@@ -525,9 +519,11 @@ impl Client {
         expect!(self, RequestBody::UpdateProject { id, local_repo: None, source: Some(source), allow_unrelated_history, reuse }, ResponseBody::Project(project) => project)
     }
 
-    /// Removes a project.
-    pub async fn remove_project(&self, id: ProjectId) -> Result<()> {
-        self.acknowledged(RequestBody::RemoveProject { id }).await
+    /// Removes a project; `force` (the person only) also removes one whose
+    /// mirror has work that no known remote branch has.
+    pub async fn remove_project(&self, id: ProjectId, force: bool) -> Result<()> {
+        self.acknowledged(RequestBody::RemoveProject { id, force })
+            .await
     }
 
     // -- worktrees ------------------------------------------------------------
@@ -609,9 +605,17 @@ impl Client {
 
     /// Removes a worktree; `force` also removes one with uncommitted changes
     /// or live sessions.
-    pub async fn remove_worktree(&self, id: WorktreeId, force: bool) -> Result<()> {
-        self.acknowledged(RequestBody::RemoveWorktree { id, force })
-            .await
+    pub async fn remove_worktree(&self, id: WorktreeId, force: bool) -> Result<Option<String>> {
+        let meta = RequestMeta {
+            include_removal_warning: true,
+            ..RequestMeta::default()
+        };
+        let body = RequestBody::RemoveWorktree { id, force };
+        match self.request_with(meta, body).await? {
+            ResponseBody::Ok => Ok(None),
+            ResponseBody::RemovalWarning(text) => Ok(Some(text)),
+            other => Err(ClientError::unexpected("remove_worktree", &other)),
+        }
     }
 
     /// Scans the project's local repository for existing worktrees (the
@@ -1400,6 +1404,46 @@ impl Client {
 
     // -- plugins ----------------------------------------------------------------
 
+    pub const APPROVAL_COPY_NOTICE: &str = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.";
+
+    pub fn approval_copy_notice(&self) -> Option<&'static str> {
+        use fleet_protocol::handshake::feature::EXTENSION_COPIES;
+        (!self.manifest().has_feature(EXTENSION_COPIES)).then_some(Self::APPROVAL_COPY_NOTICE)
+    }
+
+    pub async fn extension_approvals(
+        &self,
+        after: Option<fleet_core::plugins::ApprovalCursor>,
+    ) -> Result<fleet_core::plugins::ApprovalPage> {
+        use fleet_protocol::handshake::feature::EXTENSION_APPROVAL_SNAPSHOT;
+        let snapshot = self.manifest().has_feature(EXTENSION_APPROVAL_SNAPSHOT);
+        if !snapshot && after.is_some() {
+            return Err(ClientError::ApprovalSnapshotUnsupported);
+        }
+        let mut page = expect!(self, RequestBody::ListExtensionApprovals { after }, ResponseBody::ExtensionApprovals(page) => page)?;
+        if !snapshot && page.next.is_some() {
+            return Err(ClientError::ApprovalSnapshotUnsupported);
+        }
+        if self.approval_copy_notice().is_some() {
+            page.session_totals = None;
+            for row in &mut page.rows {
+                row.session_copies = None;
+            }
+        }
+        Ok(page)
+    }
+
+    pub async fn edit_extension_approval(
+        &self,
+        key: fleet_core::plugins::ApprovalKey,
+        action: fleet_core::plugins::ApprovalAction,
+    ) -> Result<String> {
+        use fleet_core::plugins::{ApprovalAction::Disable, ApprovalScope::Project};
+        let removing = matches!((key.scope, action), (Project(_), Disable));
+        let notice = self.approval_copy_notice().filter(|_| removing);
+        expect!(self, RequestBody::EditExtensionApproval { key, action }, ResponseBody::ExtensionApprovalEdited(message) => notice.map_or(message, str::to_owned))
+    }
+
     /// The plugin catalog with each plugin's inventory.
     pub async fn list_plugins(&self) -> Result<Vec<PluginEntry>> {
         expect!(self, RequestBody::ListPlugins, ResponseBody::Plugins(plugins) => plugins)
@@ -1538,7 +1582,7 @@ impl Client {
 
     /// A project's default plugin selection.
     pub async fn project_plugins(&self, project: ProjectId) -> Result<PluginSelection> {
-        expect!(self, RequestBody::GetProjectPlugins { project }, ResponseBody::ProjectPlugins(selection) => selection)
+        expect!(self, RequestBody::GetProjectPlugins { project }, ResponseBody::ProjectPlugins(reply) => reply.selection)
     }
 
     /// Replaces a project's default plugin selection.
@@ -1560,7 +1604,7 @@ impl Client {
         mcp_servers: Option<Vec<CompactString>>,
     ) -> Result<PluginSelection> {
         selection.extensions.clear();
-        expect!(self, RequestBody::SetProjectPlugins { project, selection, mcp_servers }, ResponseBody::ProjectPlugins(selection) => selection)
+        expect!(self, RequestBody::SetProjectPlugins { project, selection, mcp_servers }, ResponseBody::ProjectPlugins(reply) => reply.selection)
     }
 
     /// Changes a project's default plugin selection incrementally.
@@ -1569,7 +1613,20 @@ impl Client {
         project: ProjectId,
         patch: PluginPatch,
     ) -> Result<PluginSelection> {
-        expect!(self, RequestBody::UpdateProjectPlugins { project, patch }, ResponseBody::ProjectPlugins(selection) => selection)
+        Ok(self.patch_project_plugins(project, patch).await?.selection)
+    }
+
+    pub async fn patch_project_plugins(
+        &self,
+        project: ProjectId,
+        patch: PluginPatch,
+    ) -> Result<fleet_protocol::response::ProjectPluginsReply> {
+        let removing = patch.disabled_extensions().next().is_some();
+        let mut reply = expect!(self, RequestBody::UpdateProjectPlugins { project, patch }, ResponseBody::ProjectPlugins(reply) => reply)?;
+        if removing && let Some(notice) = self.approval_copy_notice() {
+            reply.copies = notice.into();
+        }
+        Ok(reply)
     }
 
     /// Creates a session (and starts its first turn if
@@ -1626,7 +1683,7 @@ impl Client {
         source_label: Option<CompactString>,
     ) -> Result<TurnSubmission> {
         self.check_attachments(&input, "send_turn")?;
-        let hold = meta.hold_if_busy && meta.idempotency_key.is_none();
+        let hold = (meta.next_turn || meta.hold_if_busy) && meta.idempotency_key.is_none();
         if hold {
             meta.delegate_fallback_key
                 .get_or_insert_with(|| TurnId::new().to_string().into());
@@ -1643,6 +1700,7 @@ impl Client {
         };
         match self.request_with(meta, body).await? {
             ResponseBody::TurnStarted { turn } => Ok(TurnSubmission::Started(turn)),
+            ResponseBody::TurnReplayed { turn, state } => Ok(TurnSubmission::Replayed(turn, state)),
             ResponseBody::TurnHeld { turn, .. } if hold => Ok(TurnSubmission::Held(turn)),
             ResponseBody::TurnQueued {
                 turn,
@@ -1735,6 +1793,12 @@ impl Client {
             decision,
         })
         .await
+    }
+
+    /// Withdraw an unanswered plan without resuming its session.
+    pub async fn dismiss_plan(&self, session: SessionId, request: RequestId) -> Result<()> {
+        self.acknowledged(RequestBody::DismissPlan { session, request })
+            .await
     }
 
     /// Start a daemon-owned job or read its private result.

@@ -989,7 +989,7 @@ async fn recovery_of_a_turn_the_daemon_died_in_leaves_the_failure_visible() {
     // The questions died with the actor that held them.
     assert_eq!(row.open_questions, 0);
     let visible = row.last_turn.unwrap();
-    assert_eq!((visible.turn, visible.outcome), (turn, restarted));
+    assert_eq!((visible.turn, visible.outcome), (turn, restarted.clone()));
     assert_eq!(
         rig.kernel
             .deps
@@ -997,8 +997,56 @@ async fn recovery_of_a_turn_the_daemon_died_in_leaves_the_failure_visible() {
             .read(move |conn| fleet_store::turns::last_native_end(conn, id))
             .await
             .unwrap(),
-        Some(prior),
+        Some(prior.clone()),
     );
+
+    // The usage page gives each turn its stored outcome: none for an open
+    // turn, and none for a completion that only Fleet observed.
+    let (open, local, legacy) = (TurnId::new(), TurnId::new(), TurnId::new());
+    let open_record = fleet_store::TurnRecord {
+        native_end: None,
+        token_usage: None,
+        session: id,
+        turn: open,
+        started_at: Timestamp(6),
+        ended_at: None,
+        outcome: None,
+    };
+    let local_record = fleet_store::TurnRecord {
+        native_end: Some(fleet_store::NativeTurnEnd::Local),
+        turn: local,
+        ended_at: Some(Timestamp(7)),
+        outcome: Some(TurnOutcome::Completed),
+        ..open_record.clone()
+    };
+    let mut legacy_record = local_record.clone();
+    legacy_record.turn = legacy;
+    legacy_record.native_end = None;
+    for record in [open_record, local_record, legacy_record] {
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::UpsertTurn(record))
+            .await
+            .unwrap();
+    }
+    let usage = rig
+        .kernel
+        .sessions
+        .usage(id, PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(usage.turns.items.len(), 5);
+    for (turn, expected) in [
+        (prior.turn, Some(prior.outcome)),
+        (visible.turn, Some(restarted)),
+        (open, None),
+        (local, None),
+        (legacy, None),
+    ] {
+        let row = usage.turns.items.iter().find(|row| row.turn == turn);
+        assert_eq!(row.unwrap().outcome, expected, "{turn}");
+    }
 }
 
 /// The turn's end and the row's state change are separate writes: a crash

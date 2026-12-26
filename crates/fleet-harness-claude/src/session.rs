@@ -510,6 +510,13 @@ impl HarnessSession for ClaudeSession {
         self.link.shared.compaction.lock().unresolved()
     }
 
+    fn has_waiting_steers(&self) -> bool {
+        self.link
+            .shared
+            .waiting_steers
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn needs_fresh_process(&self) -> bool {
         self.link
             .shared
