@@ -770,7 +770,10 @@ async fn a_cancel_before_the_spawn_retry_starts_no_process() {
     let worker = launch(&workers, &spec, slots, stop.clone(), Instant::now() + LONG);
     drop(worker);
     all_slots_return(&workers).await;
-    assert!(stop.is_cancelled(), "the supervisor did not retry the spawn");
+    assert!(
+        stop.is_cancelled(),
+        "the supervisor did not retry the spawn"
+    );
     assert_eq!(workers.supervisor.spawned_total(), 0);
 }
 
@@ -880,8 +883,8 @@ fn the_kill_slows_down_and_logs_a_worker_once() {
         }
         assert_eq!(last, KILL_PAUSE);
         let limit = Duration::from_secs(30);
-        pace(123, &mut state, limit - Duration::from_nanos(1));
-        assert!(log().is_empty());
+        pace(123, &mut state, Duration::new(29, 999_999_999));
+        assert_eq!(log(), "");
         pace(123, &mut state, limit);
         assert!(log().contains("extension worker does not end"));
         pace(123, &mut state, limit * 2);
