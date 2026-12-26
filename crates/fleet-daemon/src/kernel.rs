@@ -2535,10 +2535,7 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let files = !input.attachments.is_empty();
-                let full = self.reach.check_files(&auth, files).await.is_ok();
-                *input.meta.stored_only() = !full;
-                let files = files && full;
+                let files = Box::pin(self.limit_files(&auth, &mut input)).await;
                 let keyed = ctx.meta.idempotency_key.is_some()
                     && (ctx.caller.is_person() || self.reach.verified_sender(&ctx.caller, &auth));
                 let guard = request_send_guard(&self.reach, &ctx.caller, session, keyed, files);
@@ -2641,10 +2638,7 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let files = !input.attachments.is_empty();
-                let full = self.reach.check_files(&auth, files).await.is_ok();
-                *input.meta.stored_only() = !full;
-                let files = files && full;
+                let files = Box::pin(self.limit_files(&auth, &mut input)).await;
                 let guard = request_send_guard(&self.reach, &ctx.caller, session, false, files);
                 let _staged = self
                     .attachments
@@ -3718,6 +3712,19 @@ impl Kernel {
         self.scheduled.drain().await;
         self.deps.endpoints.shutdown();
         close_store(&self.deps.store).await;
+    }
+
+    /// Limits the files of `input` to stored copies, unless the caller may attach by path.
+    /// Whether the check must run again before the agent gets them.
+    async fn limit_files(
+        &self,
+        auth: &crate::reach::CallerAuthority,
+        input: &mut TurnInput,
+    ) -> bool {
+        let files = !input.attachments.is_empty();
+        let full = self.reach.check_files(auth, files).await.is_ok();
+        *input.meta.stored_only() = !full;
+        files && full
     }
 
     /// Whether shutdown has begun.
