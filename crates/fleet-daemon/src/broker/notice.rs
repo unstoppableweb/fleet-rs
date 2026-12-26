@@ -41,7 +41,9 @@ use std::time::Duration;
 
 use fleet_core::event::{ContentBlock, Notice, Provenance, Severity, TurnInput};
 use fleet_core::handoff::InputOrigin;
-use fleet_core::model::{DelegationPhase, DelegationStatus, Session, SessionState};
+use fleet_core::model::{
+    DelegationPhase, DelegationStatus, InterruptionCause, Session, SessionState,
+};
 use fleet_core::source::{MessageSource, SentSource};
 use fleet_core::{ReservationId, SessionId, TurnId};
 use fleet_store::broker_delivery::cutover::InputCommit;
@@ -821,6 +823,11 @@ impl Inner {
             } else {
                 Delivery::Undeliverable
             };
+        }
+        // At a usage limit the turn fails, and what it carries is used up. It stays news.
+        let stop = row.interrupted.as_ref().map(|stop| stop.cause);
+        if stop == Some(InterruptionCause::UsageLimit) && !self.waits_for_notices(parent) {
+            return Delivery::Held;
         }
         let parked = row.state == SessionState::Parked;
         let now = tokio::time::Instant::now().into_std();
