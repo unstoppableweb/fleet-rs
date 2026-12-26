@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c8b8344..4558b55 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3215,7 +3215,6 @@ impl Inner {
+                 self.arm_notice_locked(&mut st, parent);
+             }
+             drop(st);
+-            self.repin(parent);
+             if page.len() < UNREAD_PAGE as usize {
+                 return;
+             }

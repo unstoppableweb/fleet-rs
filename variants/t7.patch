@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index c5308d2..a3192a1 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1202,7 +1202,7 @@ impl Broker {
+     pub(crate) fn release_startup_wakes(&self) {
+         let mut state = self.inner.state.lock();
+         if let Some(parents) = state.startup_wakes.take() {
+-            if std::mem::take(&mut state.late_results) {
++            if !std::mem::take(&mut state.late_results) || true {
+                 tracing::info!("loaded results from before the restart that can wake an idle tab");
+             }
+             for parent in parents {

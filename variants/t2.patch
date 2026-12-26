@@ -1,0 +1,22 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c8b8344..0f3e7e4 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3109,6 +3109,8 @@ impl Inner {
+ 
+     async fn hold_cutover_unread(self: &Arc<Self>, parent: SessionId, life: Life) {
+         let inner = Arc::clone(self);
++        #[cfg(test)]
++        self.gates.load_row.pause(parent).await;
+         // Its own task, so that its `Loading` outlives this future. The limit covers the row too.
+         let scan = tokio::spawn(async move { inner.load_cutover_unread(parent, life).await });
+         let _ = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, scan).await;
+@@ -3140,8 +3142,6 @@ impl Inner {
+         // With manual recovery, a person who only opens the tab starts no turn.
+         let automatic =
+             self.deps.on_restart.info().on_restart == fleet_core::model::OnRestart::AutoResume;
+-        #[cfg(test)]
+-        self.gates.load_row.pause(parent).await;
+         // Nothing else starts a turn of a tab that the restart found idle.
+         let wakes = automatic
+             && matches!(self.sessions.get_optional(parent).await, Ok(Some(row))

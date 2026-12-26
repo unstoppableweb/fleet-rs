@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c8b8344..cb8ab50 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3111,7 +3111,7 @@ impl Inner {
+         let inner = Arc::clone(self);
+         // Its own task, so that its `Loading` outlives this future. The limit covers the row too.
+         let scan = tokio::spawn(async move { inner.load_cutover_unread(parent, life).await });
+-        let _ = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, scan).await;
++        let _ = scan.await;
+     }
+ 
+     fn mark_released(st: &mut State, parent: SessionId, entry: &mut NoticeEntry) {

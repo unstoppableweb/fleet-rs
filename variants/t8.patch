@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c8b8344..5943f27 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3196,7 +3196,7 @@ impl Inner {
+                 let result = entry.status != DelegationStatus::Stopped
+                     && matches!(entry.timing, ReportTiming::Recovered(at)
+                         if Timestamp::now().since(at) < Duration::from_hours(24));
+-                st.late_results |= wakes && result;
++                st.late_results |= wakes && result && false;
+                 entry.hold = if wakes && (result || super::notice::left_by_restart(&entry)) {
+                     st.hold_startup_wake(parent);
+                     Hold::UntilOpen
