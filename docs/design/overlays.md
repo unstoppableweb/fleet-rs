@@ -76,6 +76,7 @@ What opens?
 | Session menu              | a session header's `…`: Edit label, Edit plugins, Park (Resume when stopped), Stop, Stop tree (with delegates); a `MenuSurface` under the button at its right edge, the row explanations beside it (see [chat](chat.md#header-actions)) |
 | Open in menu              | the worktree header split control: installed applications with native icons and a remembered-choice check; Copy path below a hairline. Keyboard, dismissal and focus follow the session menu; long application lists scroll inside the available height |
 | Remove-worktree dialog    | a worktree page's "Remove"                   |
+| Dismiss-plan dialog       | a stopped session’s plan card, or its menu if the proposal cannot load: Cancel and `Primary` Dismiss plan. A change of session, request or state cancels it. |
 | Remove-project dialog     | a failed project page's "Remove" (a `Destructive` confirmation: fleet stops tracking it, the repository is not changed) |
 | Detach-worktree dialog    | an attached worktree page's "Detach" (a `Primary` action: nothing on disk is lost; stopping live sessions needs the tick) |
 | Open-existing-worktree form | a project page's "Open existing worktree…" (a path field) |

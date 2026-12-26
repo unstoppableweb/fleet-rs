@@ -8,7 +8,7 @@ use fleet_harness::CloseMode;
 use fleet_protocol::event::EventBody;
 use fleet_store::WriteCmd;
 
-use super::super::actor::{CallError, ClosePolicy, Command, Emitter, ParkGuard};
+use super::super::actor::{CallError, CloseCmd, ClosePolicy, Command, Emitter, ParkGuard};
 use super::super::env::{Claim, Env};
 use super::super::index::{Generation, Slot};
 use super::{MAX_ATTEMPTS, RETRY_PAUSE, check_live_admission, kind_of};
@@ -30,6 +30,8 @@ impl Env {
     ) -> ServiceResult<Option<Generation>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
         let mut admitted = None;
+        // Set when this stop goes on: then it ends the reopens that wait.
+        let mut stop = None;
         for _ in 0..MAX_ATTEMPTS {
             let slot = self.index.get(id);
             #[cfg(feature = "test-support")]
@@ -47,10 +49,25 @@ impl Env {
                         check_live_admission(reach, caller, &live).await?;
                         admitted = Some(live.generation.clone());
                     }
+                    if mode == CloseMode::Stop {
+                        stop.get_or_insert_with(|| self.line_up(id, true));
+                    }
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
+                    let accepted = crate::sessions::STOP_ACCEPTED
+                        .try_with(|(_, flag)| Arc::clone(flag))
+                        .ok();
                     let in_progress = || {
-                        let close = live.acp_close.lock();
-                        let close = close.as_ref()?;
+                        if !acp && policy != ClosePolicy::Stop {
+                            return None;
+                        }
+                        let mut close = live.acp_close.lock();
+                        let close = close.as_mut()?;
+                        if let Some(flag) = accepted.as_ref().filter(|_| close.tree_stop_admitted) {
+                            match &mut close.joined {
+                                Some(joined) => joined.push(Arc::clone(flag)),
+                                None => flag.store(true, std::sync::atomic::Ordering::Release),
+                            }
+                        }
                         if close.mode == CloseMode::Stop
                             && close.tree_stop_admitted
                             && let Some(stopping) = &tree_stop
@@ -63,15 +80,18 @@ impl Env {
                         }
                         Some((close.mode, close.result.subscribe()))
                     };
-                    let mut wait_close = if acp { in_progress() } else { None };
+                    let mut wait_close = in_progress();
                     if wait_close.is_none() {
-                        let call = live.call(|reply| Command::Close {
-                            mode,
-                            policy,
-                            reply,
-                            ancestor,
-                            tree_stop: tree_stop.clone(),
-                            guard: expected.and_then(|(_, guard)| guard.cloned()),
+                        let call = live.call(|reply| {
+                            Command::Close(Box::new(CloseCmd {
+                                mode,
+                                policy,
+                                reply,
+                                ancestor,
+                                tree_stop: tree_stop.clone(),
+                                accepted: accepted.clone(),
+                                guard: expected.and_then(|(_, guard)| guard.cloned()),
+                            }))
                         });
                         let closed = if acp {
                             tokio::time::timeout_at(deadline, call).await.map_err(|_| {
@@ -89,6 +109,13 @@ impl Env {
                         }
                     }
                     if let Some((closing_mode, mut outcome)) = wait_close {
+                        if !acp {
+                            drop(live);
+                            let lost = || ServiceError::unavailable("Stop result lost");
+                            let result = outcome.wait_for(Option::is_some).await;
+                            let value = result.map_err(|_| lost())?;
+                            return value.clone().ok_or_else(lost)?.map(|()| None);
+                        }
                         let result =
                             tokio::time::timeout_at(deadline, outcome.wait_for(Option::is_some))
                                 .await
@@ -107,25 +134,37 @@ impl Env {
                             return Ok(None);
                         }
                     }
+                    // The actor is gone. A reopen may bring a new one, which gets its
+                    // own check; the reopens before this stop stay ended.
+                    stop = None;
                     #[cfg(feature = "test-support")]
                     self.close_pauses.retrying.pause(id).await;
                 }
-                // A reopen waiting in the delegates' queue for room is
+                // A reopen waiting for the store or for room is
                 // abandoned (the stop wins, and the claim is released at
                 // once). Otherwise a tree stop waits for a descendant that is
                 // still opening (its harness is being started); a plain stop
                 // refuses.
                 // (Only a stop: a park leaves the start in line and is
                 // refused like any park of a session that is starting.)
-                Some(Slot::Opening(_))
-                    if mode == CloseMode::Stop && self.cancel_queued_open(id) => {}
-                Some(Slot::Opening(_)) if !ancestor => {
-                    return Err(ServiceError::conflict(format!("session {id} is starting")));
+                Some(Slot::Opening(_)) => {
+                    if mode == CloseMode::Stop {
+                        if stop.is_none()
+                            && let Some((reach, caller)) = admission
+                        {
+                            let auth = reach.authority(caller).await;
+                            reach.check_reach(&auth, id).await?;
+                        }
+                        stop = stop.or_else(|| self.cancel_queued_open(id));
+                    }
+                    if stop.is_none() && !ancestor {
+                        return Err(ServiceError::conflict(format!("session {id} is starting")));
+                    }
                 }
-                Some(Slot::Opening(_)) => {}
                 None => {
                     if let Ok(claim) = self.claim(id) {
                         let usage = if mode == CloseMode::Stop {
+                            stop.get_or_insert_with(|| self.line_up(id, true));
                             self.usage_mark(id)
                         } else {
                             None
@@ -255,6 +294,7 @@ impl Env {
                 state: target,
                 ancestor,
                 turn_cut: false,
+                continued: false,
                 owned: None,
                 unused: None,
                 writer_life: None,

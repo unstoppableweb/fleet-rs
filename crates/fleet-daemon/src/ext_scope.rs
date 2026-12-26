@@ -1,0 +1,111 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use fleet_core::plugins::ExtensionOperation;
+use fleet_plugins::PluginRef;
+use fleet_protocol::ErrorCode;
+use serde_json::Value;
+
+use crate::credentials::ToolRetry;
+use crate::ctx::RequestCtx;
+use crate::{Kernel, ServiceError, ServiceResult};
+
+struct Admission {
+    session: u64,
+    activation: u64,
+    component: Bytes,
+    tool: String,
+    arguments: String,
+}
+
+fn refused() -> ServiceError {
+    ServiceError::new(ErrorCode::Unauthorized, "extension tool call refused")
+}
+
+impl Kernel {
+    async fn approved_extension(
+        &self,
+        ctx: &RequestCtx,
+        extension: &str,
+        epoch: u64,
+    ) -> ServiceResult<(PluginRef, Vec<String>)> {
+        let id = *ctx.caller.session().ok_or_else(refused)?;
+        let plugins = &self.deps.plugins;
+        let _guard = plugins.selection_lock().lock_owned().await;
+        let record = plugins.session_selection(id).await?.ok_or_else(refused)?;
+        let entry = plugins.get(extension).await?;
+        let approval = record
+            .selection
+            .active_extension(&entry)
+            .filter(|approval| {
+                approval.id == extension && approval.allows(ExtensionOperation::Tool)
+            })
+            .ok_or_else(refused)?;
+        let mut retry = ToolRetry::default();
+        std::future::poll_fn(|cx| {
+            retry.poll(cx, refused, |retry, _| {
+                let Some(recheck) = ctx.list_peer.and_then(|peer| peer.sample(&ctx.caller)) else {
+                    return Ok(None);
+                };
+                self.sessions
+                    .with_full_access_caller(
+                        retry,
+                        &ctx.caller,
+                        ctx.tool_credential_generation,
+                        epoch,
+                        false,
+                        |_, _| recheck(),
+                    )
+                    .map(|result| result.filter(|valid| *valid))
+            })
+        })
+        .await?;
+        Ok((crate::plugins::plugin_ref(&entry)?, approval.grants.clone()))
+    }
+
+    async fn admit_extension(
+        &self,
+        ctx: &RequestCtx,
+        extension: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> ServiceResult<Admission> {
+        static NEXT_ACTIVATION: AtomicU64 = AtomicU64::new(1);
+        let session = ctx.tool_credential_generation.ok_or_else(refused)?;
+        if !arguments.is_object() {
+            return Err(refused());
+        }
+        let epoch = self.deps.credentials.authority_generation();
+        let approved = self.approved_extension(ctx, extension, epoch).await?;
+        let store = self.deps.plugins.store().clone();
+        let name = extension.to_owned();
+        let requested = tool.to_owned();
+        let (component, tool, approved) = tokio::task::spawn_blocking(move || {
+            let (plugin, grants) = &approved;
+            let component = store.extension_tool(plugin, &name, grants, &requested)?;
+            Some((component, requested, approved))
+        })
+        .await
+        .map_err(|_| ServiceError::unavailable("extension read failed"))?
+        .ok_or_else(refused)?;
+        if self.approved_extension(ctx, extension, epoch).await? != approved {
+            return Err(refused());
+        }
+        let activation = NEXT_ACTIVATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| refused())?;
+        Ok(Admission {
+            session,
+            activation,
+            component,
+            tool,
+            arguments: arguments.to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "ext_scope_tests.rs"]
+mod tests;

@@ -4,7 +4,10 @@
 //! callers wait on the semaphore (cheap) instead of parking blocking-pool
 //! threads, and a permit always implies a connection is available.
 
+use std::panic::Location;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rusqlite::Connection;
@@ -12,15 +15,25 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{Result, StoreError};
 
+/// A pool that is full for longer than this is logged.
+const LIMIT: Duration = Duration::from_secs(2);
+
+/// When a read was asked for, and by which code.
+pub(crate) type Ask = (Instant, &'static Location<'static>);
+/// A connection, and the microseconds from the permit to the closure's start.
+type Conn = (Connection, Arc<AtomicU64>);
+/// A read in progress: the time of its permit, and the start as in [`Conn`].
+type Read = (Ask, Instant, Arc<AtomicU64>);
+
 pub(crate) struct ReadPool {
     permits: Arc<Semaphore>,
-    conns: Mutex<Vec<Connection>>,
+    conns: Mutex<(Vec<Conn>, Vec<Read>)>,
 }
 
 impl std::fmt::Debug for ReadPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadPool")
-            .field("idle", &self.conns.lock().len())
+            .field("idle", &self.conns.lock().0.len())
             .field("permits", &self.permits.available_permits())
             .finish()
     }
@@ -29,44 +42,93 @@ impl std::fmt::Debug for ReadPool {
 /// A checked-out connection; returned to the pool on drop (also on unwind).
 pub(crate) struct Lease {
     pool: Arc<ReadPool>,
-    conn: Option<Connection>,
+    conn: Option<Conn>,
+    got: Instant,
     _permit: OwnedSemaphorePermit,
 }
 
 impl ReadPool {
     pub(crate) fn new(conns: Vec<Connection>) -> Arc<Self> {
+        let conns: Vec<_> = conns.into_iter().map(|c| (c, Arc::default())).collect();
         Arc::new(Self {
             permits: Arc::new(Semaphore::new(conns.len())),
-            conns: Mutex::new(conns),
+            conns: Mutex::new((conns, Vec::new())),
         })
     }
 
     /// Waits for a free connection without blocking a runtime thread.
-    pub(crate) async fn acquire(self: &Arc<Self>) -> Result<Lease> {
+    pub(crate) async fn acquire(self: &Arc<Self>, ask: Ask) -> Result<Lease> {
         let permit = Arc::clone(&self.permits)
             .acquire_owned()
             .await
             .map_err(|_| StoreError::Closed)?;
-        self.lease(permit)
+        self.lease(permit, ask)
     }
 
     /// Blocks the calling thread until a connection is free. Not for use on
     /// async worker threads.
-    pub(crate) fn acquire_blocking(self: &Arc<Self>) -> Result<Lease> {
-        let permit = futures::executor::block_on(Arc::clone(&self.permits).acquire_owned())
-            .map_err(|_| StoreError::Closed)?;
-        self.lease(permit)
+    pub(crate) fn acquire_blocking(self: &Arc<Self>, ask: Ask) -> Result<Lease> {
+        futures::executor::block_on(self.acquire(ask))
     }
 
-    fn lease(self: &Arc<Self>, permit: OwnedSemaphorePermit) -> Result<Lease> {
-        let conn = self
-            .conns
-            .lock()
+    /// Logs from an OS thread, because the async runtime can be what stands.
+    /// The store works without it, so a refused thread is only logged.
+    pub(crate) fn watch(self: Arc<Self>) -> Arc<Self> {
+        let pool = Arc::downgrade(&self);
+        let watch = std::thread::Builder::new().name("fleet-store-watch".into());
+        let look = move || {
+            let mut logged = None;
+            while let Some(line) = pool.upgrade().map(|pool| pool.look(LIMIT, &mut logged)) {
+                if let Some(line) = line {
+                    tracing::warn!("{line}");
+                }
+                std::thread::sleep(LIMIT / 8);
+            }
+        };
+        if let Err(error) = watch.spawn(look) {
+            tracing::warn!(%error, "the read pool is not watched");
+        }
+        self
+    }
+
+    /// One line when all connections are in use, a caller waits and a read is
+    /// older than `limit`, and one line when that ends. Waits for no lock.
+    pub(crate) fn look(&self, limit: Duration, logged: &mut Option<Instant>) -> Option<String> {
+        let conns = self.conns.try_lock()?;
+        // The pool, each permit and each waiter hold the semaphore.
+        let waiting = Arc::strong_count(&self.permits).saturating_sub(1 + conns.1.len());
+        let full = waiting > 0 && self.permits.available_permits() == 0;
+        let oldest = conns.1.iter().map(|((asked, _), ..)| *asked).min();
+        let oldest = oldest.filter(|asked| full && asked.elapsed() >= limit);
+        if oldest.is_some() == logged.is_some() {
+            return None;
+        }
+        if let Some(since) = std::mem::replace(logged, oldest) {
+            return Some(format!("read pool was full for {:.1?}", since.elapsed()));
+        }
+        let times = |((asked, at), got, start): &Read| {
+            let (permit, held) = (got.duration_since(*asked), got.elapsed());
+            let start = held.min(Duration::from_micros(start.load(Ordering::Relaxed)));
+            (permit, start, held.saturating_sub(start), at.to_string())
+        };
+        let reads: Vec<_> = conns.1.iter().map(times).collect();
+        let line = format!("read pool full: {waiting} wait; (permit, start, run, at) {reads:.1?}");
+        Some(line)
+    }
+
+    fn lease(self: &Arc<Self>, permit: OwnedSemaphorePermit, ask: Ask) -> Result<Lease> {
+        let mut conns = self.conns.lock();
+        let conn = conns
+            .0
             .pop()
             .ok_or_else(|| StoreError::Corrupt("read pool permit without connection".into()))?;
+        let got = Instant::now();
+        conn.1.store(u64::MAX, Ordering::Relaxed);
+        conns.1.push((ask, got, Arc::clone(&conn.1)));
         Ok(Lease {
             pool: Arc::clone(self),
             conn: Some(conn),
+            got,
             _permit: permit,
         })
     }
@@ -74,14 +136,19 @@ impl ReadPool {
 
 impl Lease {
     pub(crate) fn conn(&self) -> Result<&Connection> {
-        self.conn.as_ref().ok_or(StoreError::Closed)
+        let (conn, start) = self.conn.as_ref().ok_or(StoreError::Closed)?;
+        let micros = u64::try_from(self.got.elapsed().as_micros()).unwrap_or(u64::MAX);
+        start.store(micros, Ordering::Relaxed);
+        Ok(conn)
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            self.pool.conns.lock().push(conn);
+            let mut conns = self.pool.conns.lock();
+            conns.1.retain(|read| !Arc::ptr_eq(&read.2, &conn.1));
+            conns.0.push(conn);
         }
         // `_permit` is released after this body, once the connection is back.
     }
@@ -96,6 +163,26 @@ mod tests {
     use fleet_core::SessionId;
     use std::time::Duration;
     use tokio::time::{Instant, timeout};
+
+    fn ask() -> Ask {
+        (std::time::Instant::now(), Location::caller())
+    }
+
+    #[tokio::test]
+    async fn a_lease_without_a_blocking_thread_shows_as_not_started() {
+        let limit = Duration::from_millis(20);
+        let conns = [(); 2].map(|()| Connection::open_in_memory().unwrap());
+        let (pool, mut logged) = (ReadPool::new(conns.into()), None);
+        let _queued = pool.acquire(ask()).await.unwrap();
+        let running = pool.acquire(ask()).await.unwrap();
+        running.conn().unwrap();
+        let mut waiter = Box::pin(pool.acquire(ask()));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        std::thread::sleep(limit);
+        let line = pool.look(limit, &mut logged).unwrap();
+        assert_eq!(line.matches("readpool.rs:").count(), 2, "{line}");
+        assert_eq!(line.matches(", 0.0ns, \"").count(), 1, "{line}");
+    }
 
     #[tokio::test]
     async fn cancelled_transcript_scan_releases_the_read_connection() {
@@ -133,7 +220,7 @@ mod tests {
         .unwrap();
         let pool = ReadPool::new(vec![conn]);
         let fence = Arc::new(CommitFence::new(Instant::now() + wait));
-        let lease = pool.acquire().await.unwrap();
+        let lease = pool.acquire(ask()).await.unwrap();
         let scan_fence = Arc::clone(&fence);
         let scan = tokio::task::spawn_blocking(move || {
             crate::ops::prepare_transcript_copy(
@@ -149,7 +236,7 @@ mod tests {
         assert!(fence.abort());
         resume.send(()).unwrap();
         let result = timeout(wait, scan).await.unwrap().unwrap();
-        let lease = timeout(wait, pool.acquire()).await.unwrap().unwrap();
+        let lease = timeout(wait, pool.acquire(ask())).await.unwrap().unwrap();
         assert!(lease.conn().unwrap().is_autocommit());
         assert!(
             matches!(result, Err(StoreError::Refused(ref reason)) if reason == "fork copy was cancelled"),

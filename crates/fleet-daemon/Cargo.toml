@@ -14,6 +14,8 @@ perf = []
 # Test seams (a channel in place of the OS file watcher): for the daemon's own
 # integration tests, never enabled in a release build.
 test-support = ["fleet-store/test-support"]
+# The extension worker. Off by default, and no product build enables it.
+ext-host = []
 
 [dependencies]
 fleet-core.workspace = true
@@ -54,7 +56,7 @@ ring.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["event"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework.workspace = true
@@ -78,7 +80,9 @@ windows-sys = { workspace = true, features = [
 [dev-dependencies]
 # The daemon's own integration tests use its test seams.
 fleet-daemon = { workspace = true, features = ["test-support"] }
+fleet-proc = { workspace = true, features = ["test-support"] }
 fleet-client.workspace = true
+wat.workspace = true
 fleet-mcp = { workspace = true, features = ["test-support"] }
 hyper.workspace = true
 hyper-util.workspace = true

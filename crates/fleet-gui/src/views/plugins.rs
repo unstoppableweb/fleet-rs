@@ -640,6 +640,11 @@ impl Render for PluginsPanel {
                     .body("The agent loads your selection right before your next message."),
             );
         }
+        let selection = self.state.read(cx).plugins.selection();
+        if selection.is_some_and(|selection| !selection.extensions.is_empty()) {
+            dialog = dialog.body(Notice::new(NoticeIntent::Neutral, "Switching off keeps the approval.")
+                .body("An agent can switch an approved extension on again. The notice reports a change. It does not prove who made it."));
+        }
         let list = self.list(&snap, &t, window, cx);
         dialog = dialog
             .body(list)

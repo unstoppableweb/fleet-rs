@@ -26,12 +26,15 @@ pub use ownership::dispatch::{
     TransportProcess, dispatch_receipt_matches,
 };
 pub use ownership::end::{EndDisposition, EndEvidence, EndOwner};
+pub use ownership::followup::held as held_followups;
 pub use ownership::launch::{LaunchGrant, LaunchLineage, lineage as launch_lineage};
 pub use ownership::legacy_recovery::{
     LegacyHarnessSession, LegacyReleaseEvidence, RecoveredCharge, ReleaseLegacyOwner, legacy_owner,
     recovery_charges,
 };
 pub use ownership::start_owner;
+pub(crate) use ownership::wake::prune_person_wakes;
+pub use ownership::wake::{PersonVerdict, PersonWake, person_verdict};
 
 #[derive(Debug)]
 pub enum WaitExpiryState {
@@ -218,8 +221,17 @@ struct OwnedAcceptanceData<'a> {
     handoff_input: HandoffInput,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SendBinding {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hosted: bool,
+    pub key: [u8; 32],
+    pub request: [u8; 32],
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InputConditions {
+    pub send: Option<SendBinding>,
     pub compaction: bool,
     pub waiting: Option<WaitingTurn>,
     pub superseding: Option<TurnStamp>,
@@ -283,6 +295,7 @@ pub enum Write {
     ClaimWake {
         wake: WakeReservation,
         proof: SlotReservationProof,
+        person: Option<PersonWake>,
     },
     UndoWake {
         operation: Uuid,
@@ -342,11 +355,13 @@ pub enum Write {
     },
     DispatchOwner(Box<DispatchOwner>),
     EndOwner(Box<EndOwner>),
+    RestartEnd(Box<EndOwner>, cutover::RestartFence),
     SettleUnused {
         operation: Uuid,
         record: Delegation,
         owner: InputOwner,
         report: bool,
+        restart: bool,
     },
     ReleaseLegacyOwner(Box<ReleaseLegacyOwner>),
     Steer(steer::Write),
@@ -826,6 +841,7 @@ impl Prepared {
                     | Write::AcceptOwned { .. }
                     | Write::DispatchOwner(_)
                     | Write::EndOwner(_)
+                    | Write::RestartEnd(..)
                     | Write::SettleUnused { .. }
                     | Write::RecordOwnedSettlementError { .. }
                     | Write::ReleaseLegacyOwner(_)
@@ -898,7 +914,6 @@ impl Prepared {
                     record.child,
                     incarnation,
                 )?;
-                ownership::followup::admit(conn, record.child, &admission.followups)?;
                 delivery.reservations.push(reservation);
                 return Ok(1);
             }
@@ -1048,9 +1063,14 @@ impl Prepared {
                     delivery.reservations.push(grant);
                 }
             }
-            Write::ClaimWake { wake, proof } => {
+            Write::ClaimWake {
+                wake,
+                proof,
+                person,
+            } => {
                 require_active(conn)?;
-                if let Some(grant) = ownership::wake::claim(conn, *wake, proof, delivery.authority)?
+                if let Some(grant) =
+                    ownership::wake::claim(conn, *wake, proof, delivery.authority, *person)?
                 {
                     delivery.reservations.push(grant);
                 }
@@ -1188,17 +1208,28 @@ impl Prepared {
             }
             Write::EndOwner(end) => {
                 require_active(conn)?;
-                return ownership::end::apply(conn, end, data, delivery);
+                return ownership::end::apply(conn, end, data, delivery, None);
+            }
+            Write::RestartEnd(end, fence) => {
+                require_active(conn)?;
+                return ownership::end::apply(conn, end, data, delivery, Some(fence));
             }
             Write::SettleUnused {
                 operation,
                 record,
                 owner,
                 report,
+                restart,
             } => {
                 require_active(conn)?;
                 return ownership::end::settle_unused(
-                    conn, *operation, record, *owner, *report, data, delivery,
+                    conn,
+                    *operation,
+                    record,
+                    *owner,
+                    (*report, *restart),
+                    data,
+                    delivery,
                 );
             }
             Write::ReleaseLegacyOwner(release) => {

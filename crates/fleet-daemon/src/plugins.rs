@@ -29,7 +29,7 @@
 
 mod builtin;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -39,11 +39,13 @@ use data_encoding::HEXLOWER;
 use fleet_core::mcp_servers::{McpServerName, McpServerUsage};
 use fleet_core::model::{HarnessKind, HarnessRef};
 use fleet_core::plugins::{
-    CatalogEffect, EXTENSION_WARNING_PREFIX, ExtensionChange, MAX_ENABLED_PLUGINS,
+    ApprovalAction, ApprovalKey, ApprovalScope, ApprovalStamp, CatalogEffect,
+    EXTENSION_WARNING_PREFIX, ExtensionChange, ExtensionConsent, MAX_ENABLED_PLUGINS,
     MAX_MARKETPLACE_PLUGINS, MAX_USAGE_SESSIONS, MarketplacePreview, PluginEntry, PluginExtension,
     PluginInventory, PluginLayoutKind, PluginMcpServer, PluginMember, PluginPatch, PluginPreview,
     PluginSelection, PluginSource, PluginUpdate, PluginUsage, SelectionRecord, SkippedPlugin,
 };
+use fleet_core::plugins::{ApprovalCursor, ApprovalPage};
 use fleet_core::{ProjectId, SessionId, Timestamp};
 use fleet_git::{GitCall, GitRunner, Priority};
 use fleet_harness::{McpServerSpec, McpTransport as SpecTransport, PluginSet};
@@ -54,6 +56,7 @@ use fleet_plugins::{
     read_catalog_dir, strip_extension_files, stub_root, validate_extension,
 };
 use fleet_protocol::event::Catalog;
+use fleet_store::plugins::{session_approval_counts, summary};
 use fleet_store::{SelectionScope, Store, WriteCmd};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -64,6 +67,51 @@ use crate::catalog_events::CatalogEvents;
 use crate::catalog_events::batched;
 use crate::config::{Paths, PluginsConfig};
 use crate::error::{ServiceError, ServiceResult};
+
+tokio::task_local! {
+    static SOURCE: (&'static str, Option<SessionId>, &'static str);
+}
+
+pub(crate) fn attributed<F: Future>(
+    ctx: &crate::ctx::RequestCtx,
+    parent: Option<SessionId>,
+    origin: &'static str,
+    work: F,
+) -> impl Future<Output = F::Output> {
+    let session = parent.or_else(|| ctx.caller.session().copied());
+    let caller = if parent.is_some() {
+        "session"
+    } else {
+        ctx.caller.kind()
+    };
+    let source = (caller, session, origin);
+    SOURCE.scope(source, work)
+}
+
+fn stamp(approval: &mut ExtensionConsent, previous: Option<&ExtensionConsent>, activated: bool) {
+    if let Some(old) = previous {
+        approval.stamp.clone_from(&old.stamp);
+        if old.stamp.changed_at.is_some() {
+            approval.mode.mark_stamped();
+        }
+        if !activated && approval == old {
+            return;
+        }
+    }
+    let (caller, session, origin) = SOURCE
+        .try_with(|source| *source)
+        .unwrap_or(("internal", None, "catalog"));
+    approval.mode.mark_stamped();
+    approval.stamp = ApprovalStamp {
+        pending_from: approval.stamp.pending_from,
+        inherited_from: None,
+        changed_at: Some(Timestamp::now()),
+        changed_by: Some(caller.into()),
+        session,
+        origin: Some(origin.into()),
+        seen: false,
+    };
+}
 
 /// Longest accepted plugin name.
 const MAX_PLUGIN_NAME: usize = 128;
@@ -96,7 +144,7 @@ impl Target {
             },
             HarnessKind::Claude | HarnessKind::Fake => Self {
                 layout: Layout::Claude,
-                links: true,
+                links: !cfg!(windows),
             },
             HarnessKind::Acp => Self {
                 layout: Layout::Claude,
@@ -221,8 +269,32 @@ enum CatalogNotice {
     Announce,
 }
 
+struct ApprovalList {
+    conn: u64,
+    next: ApprovalCursor,
+    last_read: tokio::time::Instant,
+    pages: VecDeque<Box<[u8]>>,
+}
+
+impl ApprovalList {
+    fn reserve(open: &mut Vec<Self>, conn: u64) -> ServiceResult<()> {
+        open.retain(|list| list.conn != conn);
+        if open.len() == 2 {
+            if open[0].last_read.elapsed() <= Duration::from_secs(60) {
+                return Err(ServiceError::exhausted(
+                    "Both approval lists are busy. Try again later.",
+                    1000,
+                ));
+            }
+            open.remove(0);
+        }
+        Ok(())
+    }
+}
+
 /// The catalog and the machinery that turns selections into plugin sets.
 pub struct PluginService {
+    home: PathBuf,
     db: Store,
     store: PluginStore,
     git: GitRunner,
@@ -230,9 +302,10 @@ pub struct PluginService {
     build_id: Arc<str>,
     memo: Mutex<HashMap<String, Arc<EffectivePlugin>>>,
     /// Serializes catalog changes (held across clones: take it first).
-    catalog_lock: AsyncMutex<()>,
+    catalog_lock: Arc<AsyncMutex<()>>,
     /// Serializes read-modify-write of stored selections.
     selection_lock: Arc<AsyncMutex<()>>,
+    approval_lists: Mutex<Vec<ApprovalList>>,
     sessions: OnceLock<Weak<crate::sessions::SessionManager>>,
     /// Where catalog and project-default changes are announced.
     catalogs: CatalogEvents,
@@ -268,17 +341,20 @@ impl PluginService {
         .map_err(|e| ServiceError::internal(format!("plugin store task failed: {e}")))?
         .map_err(|e| ServiceError::internal(format!("opening the plugin store: {e}")))?;
         let service = Self {
+            home: paths.home.clone(),
             db,
             store,
             git,
             cfg,
             build_id: build_id.into(),
             memo: Mutex::new(HashMap::new()),
-            catalog_lock: AsyncMutex::new(()),
+            catalog_lock: Arc::new(AsyncMutex::new(())),
             selection_lock: Arc::new(AsyncMutex::new(())),
+            approval_lists: Mutex::default(),
             sessions: OnceLock::new(),
             catalogs,
         };
+        service.db.write(WriteCmd::DiscardPendingCopies).await?;
         // Refresh before restoring sessions; record bumps enabled selections
         // when the embedded content changed across builds.
         let embedded = service.ingest_builtin().await?;
@@ -333,8 +409,8 @@ impl PluginService {
     /// Catalog lock for the atomic importer migration. Catalog mutations take
     /// this before the shared selection lock, so a migration holds the same
     /// order while it rechecks ownership and commits the replacement.
-    pub(crate) async fn lock_for_mcp_migration(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.catalog_lock.lock().await
+    pub(crate) async fn lock_for_import(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.catalog_lock.clone().lock_owned().await
     }
 
     /// Finishes the non-transactional side effects after a migration batch
@@ -435,13 +511,29 @@ impl PluginService {
     /// replacing an entry of the same name.
     pub async fn add(
         self: &Arc<Self>,
-        mut source: PluginSource,
+        source: PluginSource,
     ) -> ServiceResult<(PluginEntry, CatalogChange)> {
         let _guard = self.catalog_lock.lock().await;
+        self.add_locked(source, None).await
+    }
+
+    pub(crate) async fn add_locked(
+        &self,
+        mut source: PluginSource,
+        expected: Option<(&str, &Path)>,
+    ) -> ServiceResult<(PluginEntry, CatalogChange)> {
         if let PluginSource::Path { path, root } = &mut source {
             root.get_or_insert_with(|| path.clone());
         }
         let entry = self.ingest_source(source, false).await?;
+        if let Some((name, tree)) = expected
+            && (entry.name.as_str() != name
+                || !matches!(&entry.source, PluginSource::Path { path, .. } if path == tree))
+        {
+            return Err(ServiceError::invalid(
+                "the staged plugin changed during import",
+            ));
+        }
         self.ensure_catalog_names_available(std::slice::from_ref(&entry))
             .await?;
         let change = self.record(&entry).await?;
@@ -580,7 +672,15 @@ impl PluginService {
 
     /// Removes a plugin from the catalog and scrubs it from every stored
     /// selection.
-    pub async fn remove(&self, name: &str) -> ServiceResult<CatalogChange> {
+    pub async fn remove(self: &Arc<Self>, name: &str) -> ServiceResult<CatalogChange> {
+        let service = self.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move { service.remove_inner(&name).await })
+            .await
+            .map_err(|error| ServiceError::internal(format!("plugin removal task: {error}")))?
+    }
+
+    async fn remove_inner(&self, name: &str) -> ServiceResult<CatalogChange> {
         let _guard = self.catalog_lock.lock().await;
         let entry = self.get(name).await?;
         if entry.builtin {
@@ -588,7 +688,27 @@ impl PluginService {
                 "built-in fleet-tools ships with fleetd; disable it in the session or project selection instead",
             ));
         }
-        let change = self.publish_catalog_change(name, None, true).await?;
+        let home = self.home.clone();
+        let key = name.to_owned();
+        let (entry, retired) = tokio::task::spawn_blocking(move || {
+            let retired = crate::import::retire(&home, &key, &entry)
+                .map_err(|error| ServiceError::conflict(format!("retiring wrapper: {error}")))?;
+            Ok::<_, ServiceError>((entry, retired))
+        })
+        .await
+        .map_err(|error| ServiceError::internal(format!("wrapper task: {error}")))??;
+        let change = match self.publish_catalog_change(name, None, true).await {
+            Ok(change) => change,
+            Err(mut error) => {
+                if let Some(retired) = retired
+                    && let Err(reason) = retired.restore(name).await
+                {
+                    error.message.push_str("; ");
+                    error.message.push_str(&reason);
+                }
+                return Err(error);
+            }
+        };
         if let Ok(root) = plugin_ref(&entry) {
             let store = self.store.clone();
             let owner = catalog_owner(name);
@@ -676,6 +796,7 @@ impl PluginService {
                 for approval in &mut selection.extensions {
                     if approval.id == name && !approval.stale && !approval.matches(entry) {
                         approval.stale = true;
+                        stamp(approval, None, false);
                         changed = true;
                     }
                 }
@@ -797,13 +918,17 @@ impl PluginService {
                     .base()
                     .join("tmp")
                     .join(format!("clone-{}", uuid::Uuid::now_v7()));
+                let git_url = fleet_git::git_clone_source_arg(url.as_str())
+                    .map_err(|e| ServiceError::invalid(e.to_string()))?;
+                let git_clone = fleet_git::git_path_arg(&clone)
+                    .map_err(|e| ServiceError::invalid(e.to_string()))?;
                 let mut call = GitCall::new(["clone", "--quiet", "--depth=1"])
                     .priority(Priority::Interactive)
                     .timeout(CLONE_TIMEOUT);
                 if let Some(rev) = rev {
                     call = call.arg("--branch").arg(rev.as_str());
                 }
-                let call = call.arg("--").arg(url.as_str()).arg(&clone);
+                let call = call.arg("--").arg(&git_url).arg(&git_clone);
                 if let Err(e) = self.git.run(call).await {
                     discard_dir(clone).await;
                     tracing::debug!(error = %e, "plugin clone failed");
@@ -1274,6 +1399,7 @@ impl PluginService {
                 let selection = &mut record.selection;
                 for approval in std::mem::take(&mut selection.extensions) {
                     if approval.stale
+                        || approval.stamp.pending_from.is_some()
                         || (matches!(scope, SelectionScope::Session(_))
                             && !selection.is_enabled(&approval.id))
                     {
@@ -1310,21 +1436,6 @@ impl PluginService {
         Ok(())
     }
 
-    /// Stores ordinary choices without replacing a person's approvals.
-    pub async fn put_session_selection(
-        &self,
-        session: SessionId,
-        mut record: SelectionRecord,
-    ) -> ServiceResult<()> {
-        let _guard = self.selection_lock.lock().await;
-        let current = self.session_selection(session).await?;
-        let exists = current.is_some();
-        record.selection.extensions = current.unwrap_or_default().selection.extensions;
-        self.validate(&record.selection).await?;
-        self.save_selection(SelectionScope::Session(session), record, exists)
-            .await
-    }
-
     /// Snapshot the current project approvals after admission, in the same critical
     /// section as the first selection write. Empty ordinary choices still inherit.
     pub(crate) async fn put_session_selection_for_target(
@@ -1354,6 +1465,10 @@ impl PluginService {
             }
             None => Vec::new(),
         };
+        for approval in &mut record.selection.extensions {
+            stamp(approval, None, false);
+            approval.stamp.pending_from = project;
+        }
         if record.selection == PluginSelection::none() {
             return Ok(());
         }
@@ -1417,7 +1532,13 @@ impl PluginService {
                     .await?;
             }
         }
-        let next = change.apply(current);
+        let mut approved = HashSet::new();
+        if let SelectionChange::Patch(patch) = &change {
+            let enabled = patch.extensions.iter();
+            let enabled = enabled.filter(|change| matches!(change, ExtensionChange::Enable(_)));
+            approved.extend(enabled.map(|change| CompactString::from(change.id())));
+        }
+        let mut next = change.apply(current);
         if next.enabled == current.enabled
             && next.disabled_skills == current.disabled_skills
             && next.mcp_servers == current.mcp_servers
@@ -1428,7 +1549,161 @@ impl PluginService {
         } else {
             self.validate(&next).await?;
         }
+        for approval in &mut next.extensions {
+            let old = current.consent(&approval.id);
+            let activated = target.is_some()
+                && !current.is_enabled(&approval.id)
+                && next.enabled.contains(&approval.id)
+                && !approval.stale
+                && approval.matches(&self.get(&approval.id).await?);
+            // The person's own approval is not a copy, also when the values are equal.
+            let replaces_copy = approved.contains(&approval.id)
+                && old.is_some_and(|old| old.stamp.pending_from.is_some());
+            stamp(approval, old, activated || replaces_copy);
+            if replaces_copy {
+                approval.stamp.pending_from = None;
+            }
+        }
         Ok(next)
+    }
+
+    pub(crate) fn close_approvals(&self, conn: u64) {
+        self.approval_lists.lock().retain(|list| list.conn != conn);
+    }
+
+    pub(crate) async fn approvals(
+        &self,
+        ctx: &crate::ctx::RequestCtx,
+        after: Option<ApprovalCursor>,
+    ) -> ServiceResult<ApprovalPage> {
+        let closed = || ServiceError::conflict("The list is no longer open, load it again.");
+        let mut built = None;
+        if after.is_none() {
+            let guard = self.selection_lock().lock_owned().await;
+            if ctx.cancel.is_cancelled() {
+                return Err(closed());
+            }
+            ApprovalList::reserve(&mut self.approval_lists.lock(), ctx.conn)?;
+            let cancel = ctx.cancel.clone();
+            let check = move || {
+                if cancel.is_cancelled() {
+                    return Err(fleet_store::StoreError::ReadTask("cancelled".into()));
+                }
+                Ok(())
+            };
+            built = Some(
+                self.db
+                    .read(move |conn| Ok((guard, fleet_store::plugins::approvals(conn, check)?)))
+                    .await
+                    .map_err(|error| match error {
+                        fleet_store::StoreError::Exhausted(message) => {
+                            ServiceError::new(fleet_protocol::ErrorCode::ResourceExhausted, message)
+                        }
+                        other => other.into(),
+                    })?,
+            );
+        }
+        let mut lists = self.approval_lists.lock();
+        if ctx.cancel.is_cancelled() {
+            return Err(closed());
+        }
+        let mut pages = if let Some((_guard, pages)) = built {
+            pages
+        } else {
+            let index = lists
+                .iter()
+                .position(|list| list.conn == ctx.conn && Some(&list.next) == after.as_ref())
+                .ok_or_else(closed)?;
+            lists.remove(index).pages
+        };
+        let data = pages.pop_front().ok_or_else(closed)?;
+        let page: ApprovalPage = serde_json::from_slice(&data)
+            .map_err(|error| ServiceError::internal(error.to_string()))?;
+        if let Some(next) = page.next.clone() {
+            lists.push(ApprovalList {
+                conn: ctx.conn,
+                next,
+                last_read: tokio::time::Instant::now(),
+                pages,
+            });
+        }
+        Ok(page)
+    }
+
+    pub(crate) async fn edit_approval(
+        &self,
+        key: ApprovalKey,
+        action: ApprovalAction,
+    ) -> ServiceResult<String> {
+        let guard = self.selection_lock.lock().await;
+        let scope = match key.scope {
+            ApprovalScope::Project(id) => SelectionScope::Project(id),
+            ApprovalScope::Session(id) => SelectionScope::Session(id),
+        };
+        let conflict = || ServiceError::conflict("The approval changed. Refresh the list.");
+        let mut record = self
+            .db
+            .read(move |conn| fleet_store::plugins::selection(conn, scope))
+            .await?
+            .filter(|row| row.generation == key.generation)
+            .ok_or_else(conflict)?;
+        let selection = &mut record.selection;
+        let index = selection
+            .extensions
+            .iter()
+            .position(|item| item.id == key.id)
+            .ok_or_else(conflict)?;
+        if !selection.extensions[index].matches(&self.get(&key.id).await?) {
+            return Err(conflict());
+        }
+        match action {
+            ApprovalAction::Seen => selection.extensions[index].stamp.seen = true,
+            ApprovalAction::Disable => {
+                selection.extensions.remove(index);
+                record.generation = record.generation.checked_add(1).ok_or_else(conflict)?;
+            }
+        }
+        if action == ApprovalAction::Seen {
+            let write = WriteCmd::UpdatePluginSelection {
+                scope,
+                record,
+                required: true,
+            };
+            self.db.write(write).await?;
+        } else {
+            self.save_selection(scope, record, true).await?;
+        }
+        let message = match (action, scope) {
+            (ApprovalAction::Seen, _) => "Marked as seen".to_owned(),
+            (_, SelectionScope::Session(_)) => "Session approval disabled".to_owned(),
+            (_, SelectionScope::Project(project)) => self.copy_report(project, vec![key.id]).await,
+        };
+        drop(guard);
+        match scope {
+            SelectionScope::Project(project) => {
+                self.catalogs.announce(Catalog::ProjectPlugins { project });
+            }
+            SelectionScope::Session(session) => {
+                if let Some(sessions) = self.sessions.get().and_then(Weak::upgrade) {
+                    sessions.plugins_catalog_changed(vec![session]).await;
+                }
+            }
+        }
+        Ok(message)
+    }
+
+    pub(crate) async fn copy_report(&self, project: ProjectId, ids: Vec<CompactString>) -> String {
+        if ids.is_empty() {
+            return String::new();
+        }
+        let counts = self.db.read(session_approval_counts).await;
+        ids.into_iter().map(|id| {
+            let copies = counts.as_ref().map_or_else(
+                |_| "count unavailable".to_owned(),
+                |map| summary(map, project, &id),
+            );
+            format!("{id}: session approvals: {copies}. List: fleet plugin approvals. Remove each: fleet session plugins <session> --disable-extension {id}")
+        }).collect::<Vec<_>>().join("\n")
     }
 
     async fn check_extension_changes(
@@ -1510,6 +1785,14 @@ impl PluginService {
         change: SelectionChange,
     ) -> ServiceResult<SelectionRecord> {
         let _guard = self.selection_lock.lock().await;
+        self.change_project_locked(project, change).await
+    }
+
+    pub(crate) async fn change_project_locked(
+        &self,
+        project: ProjectId,
+        change: SelectionChange,
+    ) -> ServiceResult<SelectionRecord> {
         let current = self.project_record(project).await?;
         let exists = current.is_some();
         let current = current.unwrap_or_default();
@@ -1836,7 +2119,8 @@ impl PluginService {
                 change.links.insert(name.to_string(), direct);
                 roots.push(link);
             } else {
-                roots.push(direct.clone());
+                change.links.insert(name.to_string(), direct.clone());
+                roots.push(direct);
             }
             for server in &effective.mcp_servers {
                 mcp_servers.push(mcp_spec(name, server, authored, &mut warnings));
@@ -1991,11 +2275,10 @@ impl LeaseChange {
         }
         let mut roots = Vec::with_capacity(self.links.len());
         for (name, target) in &self.links {
-            let link = state.farm.as_ref()?.path_of(name);
-            roots.push(if launch_links.contains(&link) {
-                link
-            } else {
-                target.clone()
+            let link = state.farm.as_ref().map(|farm| farm.path_of(name));
+            roots.push(match link {
+                Some(link) if launch_links.contains(&link) => link,
+                _ => target.clone(),
             });
         }
         Some(roots)
@@ -2015,7 +2298,9 @@ impl LeaseChange {
 
     fn publish(mut self) -> ServiceResult<()> {
         let mut state = self.lease.state.lock();
-        if let Err(error) = state.publish_links(&self.links) {
+        if state.farm.is_some()
+            && let Err(error) = state.publish_links(&self.links)
+        {
             state.retain_both_pins(&mut self.pins);
             return Err(error);
         }
@@ -2041,13 +2326,14 @@ impl PluginLease {
     pub(crate) fn new(service: &PluginService, session: SessionId) -> Arc<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
         // Unique per lease: a session that is parked and resumed gets a new
-        // lease while the old one may still be dropping, and the two must not
-        // release each other's pins.
+        // lease while the old one may still be dropping, also in a fleetd that
+        // is ending, and the two must not release each other's pins.
         static LEASES: AtomicU64 = AtomicU64::new(0);
         Arc::new(Self {
             store: service.store.clone(),
             owner: format!(
-                "session:{session}:{}",
+                "session:{session}:{}:{}",
+                std::process::id(),
                 LEASES.fetch_add(1, Ordering::Relaxed)
             ),
             state: Mutex::new(LeaseState::default()),
@@ -2075,8 +2361,29 @@ impl std::fmt::Debug for PluginLease {
 
 impl Drop for PluginLease {
     fn drop(&mut self) {
-        let state = self.state.get_mut();
-        for plugin in state.pinned.drain(..) {
+        let ended = EndedLease {
+            store: self.store.clone(),
+            owner: std::mem::take(&mut self.owner),
+            state: std::mem::take(self.state.get_mut()),
+        };
+        // A slow disk must not hold an async worker. A runtime that stops
+        // drops the task instead of running it: that cleans up as well.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || drop(ended));
+        }
+    }
+}
+
+/// What a dropped lease still holds on disk; its drop removes it (blocking).
+struct EndedLease {
+    store: PluginStore,
+    owner: String,
+    state: LeaseState,
+}
+
+impl Drop for EndedLease {
+    fn drop(&mut self) {
+        for plugin in self.state.pinned.drain(..) {
             if let Err(e) = self.store.unpin(&plugin, &self.owner) {
                 tracing::debug!(error = %e, "releasing a plugin pin failed");
             }
@@ -2815,6 +3122,31 @@ fn read_marketplace_json(file: std::fs::File) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn reclaim_only_the_oldest_idle_approval_list() {
+        let scope = ApprovalScope::Session(SessionId::new());
+        let list = |conn| ApprovalList {
+            conn,
+            next: (None, scope, "notes".into()),
+            last_read: tokio::time::Instant::now(),
+            pages: VecDeque::new(),
+        };
+        let mut open = vec![list(1)];
+        tokio::time::advance(Duration::from_secs(1)).await;
+        open.push(list(2));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(ApprovalList::reserve(&mut open, 3).is_err());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        ApprovalList::reserve(&mut open, 3).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].conn, 2);
+    }
+
+    const LINKED_CLAUDE: Target = Target {
+        layout: Layout::Claude,
+        links: true,
+    };
+
     #[tokio::test]
     async fn empty_open_does_not_wait_for_selection_writes() {
         use fleet_core::plugins::{ExtensionConsent, ExtensionMode};
@@ -2839,6 +3171,7 @@ mod tests {
             grants: vec![],
             mode: ExtensionMode::Declared,
             stale: false,
+            stamp: ApprovalStamp::default(),
             extra: serde_json::Map::new(),
         });
         service
@@ -2924,6 +3257,247 @@ mod tests {
             }
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn session_copies_at_first_readiness() {
+            use crate::ctx::RequestCtx;
+            use fleet_protocol::request::CreateSession;
+            use serde_json::{from_value, json};
+
+            let (tmp, dir, _store) = fixture();
+            let open = || {
+                let driver = Arc::new(fleet_harness::fake::FakeDriver::default());
+                crate::test_support::open(
+                    Paths::new(tmp.path().join("home")),
+                    crate::DaemonConfig::default(),
+                    crate::DriverRegistry::new().with(driver),
+                    fleet_proc::Supervisor::new(),
+                )
+            };
+            let kernel = open().await.unwrap();
+            let service = &kernel.deps.plugins;
+            let sessions = &kernel.sessions;
+            let ctx = RequestCtx::internal();
+            manifest(&dir, "api='0.1'\ngrants=['tools']");
+            std::fs::write(dir.join("extension.wasm"), COMPONENT).unwrap();
+            let entry = service.add(source(&dir)).await.unwrap().0;
+            let path = tmp.path().join("checkout");
+            std::fs::create_dir(&path).unwrap();
+            let git = |args: &[&str]| {
+                let mut cmd = std::process::Command::new("git");
+                cmd.current_dir(&path).env("GIT_CONFIG_GLOBAL", "/dev/null");
+                cmd.args(["-c", "user.name=test", "-c", "user.email=test"]);
+                assert!(cmd.args(args).output().unwrap().status.success());
+            };
+            git(&["init", "-qb", "main"]);
+            git(&["commit", "--allow-empty", "-qm", "initial"]);
+            let source = fleet_core::model::ProjectSource::Local { path };
+            let add = kernel.projects.add(&ctx, None, source, None);
+            let project = add.await.unwrap().id;
+            let create = kernel.worktrees.create(&ctx, project, None, None, None);
+            let id = create.await.unwrap().worktree.id;
+            let req: CreateSession = from_value(json!({
+                "harness":{"kind":"fake"}, "worktree":id
+            }))
+            .unwrap();
+            let patch = from_value(json!({"enable":["checklist"], "extensions":[{
+                "op":"enable", "id":"checklist", "mode":"declared", "digest":entry.root,"grants":["tools"]
+            }]})).unwrap();
+            let grant = SelectionChange::Patch(patch);
+            let approve = || service.change_project_selection(project, grant.clone());
+            approve().await.unwrap();
+            let parent = sessions.create(&ctx, req.clone()).await.unwrap().id;
+            let ready = service.selection_for_open(parent).await.unwrap().unwrap();
+            assert!(ready.selection.active_extension(&entry).is_some());
+            let (settled, release) = sessions.turn_idle_pause().arm(parent);
+            let input = fleet_core::event::TurnInput::text("start");
+            sessions.send_turn(&ctx, parent, input).await.unwrap();
+            let wait = Duration::from_secs(20);
+            tokio::time::timeout(wait, settled).await.unwrap().unwrap();
+            release.send(()).unwrap();
+            let mut known = vec![parent];
+            let mut interrupted = None;
+            let openings = ["create", "child"].map(|kind| (kind, false));
+            let late = ["create", "child", "fork"].map(|kind| (kind, true));
+            for (kind, late) in openings.into_iter().chain(late) {
+                for project_scope in [true, false] {
+                    approve().await.unwrap();
+                    let gate = sessions.starting_gate();
+                    let (starting, resume) = gate.arm_any();
+                    let create = async {
+                        match kind {
+                            "fork" => sessions.fork(&ctx, parent).await,
+                            "child" => sessions.create_child(&ctx, parent, req.clone()).await,
+                            _ => sessions.create(&ctx, req.clone()).await,
+                        }
+                        .unwrap()
+                    };
+                    let withdraw = async {
+                        starting.await.unwrap();
+                        let resume = if late {
+                            let (ready, publish) = gate.arm_any();
+                            resume.send(()).unwrap();
+                            ready.await.unwrap();
+                            publish
+                        } else {
+                            resume
+                        };
+                        let rows = service.approvals(&ctx, None).await.unwrap().rows;
+                        let pending = rows.iter().find_map(|row| match row.key.scope {
+                            ApprovalScope::Session(id) if !known.contains(&id) => Some(id),
+                            _ => None,
+                        });
+                        let id = pending.unwrap();
+                        let saved = service.session_selection(id).await.unwrap().unwrap();
+                        let early = service.selection_for_open(id).await.unwrap().unwrap();
+                        assert_eq!(early.selection.extensions.len(), 0);
+                        assert!(saved.selection.active_extension(&entry).is_none());
+                        let scope = if project_scope {
+                            ApprovalScope::Project(project)
+                        } else {
+                            ApprovalScope::Session(id)
+                        };
+                        let mut keys = rows.into_iter().map(|row| row.key);
+                        let key = keys.find(|key| key.scope == scope).unwrap();
+                        let edit = service.edit_approval(key, ApprovalAction::Disable);
+                        edit.await.unwrap();
+                        resume.send(()).unwrap();
+                        (id, saved)
+                    };
+                    let both = async { tokio::join!(Box::pin(create), Box::pin(withdraw)) };
+                    let (row, (id, saved)) =
+                        Box::pin(tokio::time::timeout(wait, both)).await.unwrap();
+                    assert_eq!(row.id, id);
+                    known.push(id);
+                    let current = service.session_selection(id).await.unwrap().unwrap();
+                    assert_eq!(current.selection.extensions.len(), 0);
+                    assert!(current.generation > saved.generation);
+                    interrupted = Some((id, saved));
+                    approve().await.unwrap();
+                    sessions.park(id).await.unwrap();
+                    let resume = sessions.resume(&ctx, id, fleet_protocol::StopScope::Session);
+                    resume.await.unwrap();
+                    let resumed = service.selection_for_open(id).await.unwrap().unwrap();
+                    assert_eq!(resumed.selection.extensions.len(), 0);
+                }
+            }
+            // The person's own approval replaces a copy while the session opens.
+            let mut own = Vec::new();
+            for mode in ["tools_only", "declared"] {
+                approve().await.unwrap();
+                let (starting, resume) = sessions.starting_gate().arm_any();
+                let create = async { sessions.create(&ctx, req.clone()).await.unwrap().id };
+                let replace = async {
+                    starting.await.unwrap();
+                    let rows = service.approvals(&ctx, None).await.unwrap().rows;
+                    let mut ids = rows.iter().filter_map(|row| match row.key.scope {
+                        ApprovalScope::Session(id) => Some(id),
+                        ApprovalScope::Project(_) => None,
+                    });
+                    let id = ids.find(|id| *id != parent && !own.contains(id)).unwrap();
+                    let change = async |patch| {
+                        let patch = SelectionChange::Patch(from_value(patch).unwrap());
+                        let target = Target::for_kind(HarnessKind::Fake);
+                        let change = service.change_session_selection(id, target, patch);
+                        change.await.unwrap().0
+                    };
+                    let review = |op, mode| {
+                        json!({"extensions":[{"op":op, "id":"checklist", "mode":mode,
+                            "digest":entry.root, "grants":["tools"]}]})
+                    };
+                    for patch in [
+                        json!({"disable":["checklist"]}),
+                        json!({"enable":["checklist"]}),
+                        review("set_mode", "tools_only"),
+                    ] {
+                        let copy = change(patch).await.selection.extensions.remove(0);
+                        assert_eq!(copy.stamp.pending_from, Some(project));
+                    }
+                    let record = change(review("enable", mode)).await;
+                    assert_eq!(record.selection.extensions[0].stamp.pending_from, None);
+                    let withdraw = json!({"extensions":[{"op":"disable", "id":"checklist"}]});
+                    let withdraw = SelectionChange::Patch(from_value(withdraw).unwrap());
+                    let withdraw = service.change_project_selection(project, withdraw);
+                    withdraw.await.unwrap();
+                    let saved = service.session_selection(id).await.unwrap().unwrap();
+                    assert_eq!(saved, record);
+                    resume.send(()).unwrap();
+                    record
+                };
+                let both = async { tokio::join!(Box::pin(create), Box::pin(replace)) };
+                let (id, record) = Box::pin(tokio::time::timeout(wait, both)).await.unwrap();
+                let scope = SelectionScope::Session(id);
+                let restore = WriteCmd::PutPluginSelection { scope, record };
+                service.db.write(restore).await.unwrap();
+                own.push(id);
+            }
+
+            // A store failure at the first Idle leaves the copy for the next Idle.
+            let raw = rusqlite::Connection::open(Paths::new(tmp.path().join("home")).db).unwrap();
+            for (fail, heal) in [
+                (
+                    "CREATE TABLE saved AS SELECT * FROM plugin_selections;
+                     UPDATE plugin_selections SET data='{' WHERE scope='session';",
+                    "UPDATE plugin_selections SET data=(SELECT data FROM saved WHERE
+                        saved.scope=plugin_selections.scope
+                        AND saved.scope_id=plugin_selections.scope_id);
+                     DROP TABLE saved;",
+                ),
+                (
+                    "CREATE TRIGGER refuse_settle BEFORE UPDATE ON plugin_selections
+                     WHEN instr(OLD.data,'pending_from') AND NOT instr(NEW.data,'pending_from')
+                     BEGIN SELECT RAISE(ABORT,'refused'); END;",
+                    "DROP TRIGGER refuse_settle;",
+                ),
+            ] {
+                approve().await.unwrap();
+                let gate = sessions.starting_gate();
+                let (starting, resume) = gate.arm_any();
+                let create = async { sessions.create(&ctx, req.clone()).await.unwrap().id };
+                let refuse = async {
+                    starting.await.unwrap();
+                    let (ready, publish) = gate.arm_any();
+                    resume.send(()).unwrap();
+                    ready.await.unwrap();
+                    raw.execute_batch(fail).unwrap();
+                    publish.send(()).unwrap();
+                };
+                let both = async { tokio::join!(Box::pin(create), Box::pin(refuse)) };
+                let (id, ()) = Box::pin(tokio::time::timeout(wait, both)).await.unwrap();
+                service.db.flush().await.unwrap();
+                raw.execute_batch(heal).unwrap();
+                let saved = service.session_selection(id).await.unwrap().unwrap();
+                let copy = &saved.selection.extensions[0];
+                assert_eq!(copy.stamp.pending_from, Some(project));
+                let (settled, release) = sessions.turn_idle_pause().arm(id);
+                let input = fleet_core::event::TurnInput::text("retry");
+                sessions.send_turn(&ctx, id, input).await.unwrap();
+                tokio::time::timeout(wait, settled).await.unwrap().unwrap();
+                release.send(()).unwrap();
+                let saved = service.session_selection(id).await.unwrap().unwrap();
+                let copy = saved.selection.active_extension(&entry).unwrap();
+                assert_eq!(copy.stamp.inherited_from, Some(project));
+                own.push(id);
+            }
+            drop(raw);
+
+            let (id, record) = interrupted.unwrap();
+            let scope = SelectionScope::Session(id);
+            let restore = WriteCmd::PutPluginSelection { scope, record };
+            service.db.write(restore).await.unwrap();
+            kernel.shutdown().await;
+            let restarted = open().await.unwrap();
+            let service = &restarted.deps.plugins;
+            for id in known {
+                let saved = service.session_selection(id).await.unwrap().unwrap();
+                assert_eq!(saved.selection.extensions.is_empty(), id != parent);
+            }
+            for id in own {
+                let saved = service.session_selection(id).await.unwrap().unwrap();
+                assert!(saved.selection.active_extension(&entry).is_some());
+            }
+            restarted.shutdown().await;
+        }
+
         #[tokio::test]
         async fn consent_binding() {
             use serde_json::{json, to_value};
@@ -2977,9 +3551,15 @@ mod tests {
             assert_eq!(service.project_selection(project).await.unwrap(), approved);
             manifest(&dir, "api='0.1'\ngrants=[]");
             service.update("checklist").await.unwrap();
+            let updated = service.get("checklist").await.unwrap();
+            assert!(!approved.selection.extensions[0].matches(&updated));
             manifest(&dir, "api='0.1'\ngrants=['tools']");
             service.update("checklist").await.unwrap();
             let stale = service.project_selection(project).await.unwrap();
+            let restored = service.get("checklist").await.unwrap();
+            let previous = &stale.selection.extensions[0];
+            assert!(!previous.matches(&restored));
+            assert_eq!(previous.stamp.origin.as_deref(), Some("catalog"));
             assert_eq!(
                 to_value(stale.selection).unwrap()["extensions"][0]["stale"],
                 true
@@ -2989,7 +3569,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert_eq!(valid().await.unwrap().selection, approved.selection);
+            assert!(valid().await.unwrap().selection.extensions[0].matches(&restored));
             let mut extended = to_value(&approved).unwrap();
             extended["selection"]["extensions"][0]["restriction"] = json!(true);
             service
@@ -3005,7 +3585,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            assert_eq!(valid().await.unwrap().selection, approved.selection);
+            assert!(valid().await.unwrap().selection.extensions[0].matches(&restored));
             kernel.shutdown().await;
         }
 
@@ -3798,7 +4378,7 @@ mod tests {
             selection: PluginSelection::of(["loaded"]),
             generation: 0,
         };
-        let target = Target::for_kind(HarnessKind::Claude);
+        let target = LINKED_CLAUDE;
         let codex_target = Target::for_kind(HarnessKind::Codex);
         service
             .put_session_selection_for_target(sid, None, target, initial.clone())
@@ -3943,7 +4523,7 @@ mod tests {
 
         let pair = PluginSelection::of(["aux", colliding.as_str()]);
         let codex = Target::for_kind(HarnessKind::Codex);
-        let claude = Target::for_kind(HarnessKind::Claude);
+        let claude = LINKED_CLAUDE;
 
         let codex_sid = SessionId::new();
         service
@@ -4065,7 +4645,7 @@ mod tests {
                 .unwrap();
         }
 
-        let claude = Target::for_kind(HarnessKind::Claude);
+        let claude = LINKED_CLAUDE;
         let mixed = PluginSelection::of(["aux", aux_hash.as_str()]);
         let sid = SessionId::new();
         service

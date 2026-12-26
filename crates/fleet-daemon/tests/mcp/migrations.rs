@@ -607,15 +607,24 @@ async fn migration_rolls_back_a_late_sql_failure_and_retry_commits_everything() 
         "DROP TRIGGER fail_mcp_migration;",
     );
     for step in [
-        "INSERT ON mcp_servers",
-        "UPDATE ON plugin_selections WHEN OLD.scope = 'session'",
-        "DELETE ON plugins",
+        "AFTER INSERT ON mcp_servers BEGIN DELETE FROM plugin_selections WHERE scope = 'session'; END",
+        "BEFORE INSERT ON mcp_servers BEGIN SELECT RAISE(IGNORE); END",
+        "BEFORE UPDATE ON plugin_selections WHEN OLD.scope = 'session' BEGIN SELECT RAISE(IGNORE); END",
+        "BEFORE DELETE ON plugins BEGIN SELECT RAISE(IGNORE); END",
     ] {
         sqlite(
             &rig.kernel.deps.paths.db,
-            &format!("CREATE TRIGGER omit_step BEFORE {step} BEGIN SELECT RAISE(IGNORE); END;"),
+            &format!("CREATE TRIGGER omit_step {step};"),
         );
         let incomplete = rig.apply(MIGRATION_ID, ImportOptions::default()).await;
+        if step.starts_with("AFTER") {
+            assert_eq!(
+                incomplete.results[0].message.as_deref(),
+                Some(
+                    "a project or session changed during the migration; nothing was changed, try again"
+                )
+            );
+        }
         assert_eq!(
             incomplete.results[0].outcome,
             ImportOutcome::Failed,

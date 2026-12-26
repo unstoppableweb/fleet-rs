@@ -40,10 +40,13 @@ pub(crate) async fn run(ctx: &Ctx, args: WatchArgs) -> Result<ExitCode> {
     let mut events = client.subscribe_resumable(filter, None, options).await?;
     drop(client);
 
+    // One listener for the whole loop: it also keeps a Ctrl-C that arrives
+    // while an event is printed.
+    let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
         let item = tokio::select! {
             item = events.next() => item,
-            _ = tokio::signal::ctrl_c() => return Ok(ExitCode::SUCCESS),
+            _ = &mut interrupt => return Ok(ExitCode::SUCCESS),
         };
         let Some(item) = item else {
             let why = events

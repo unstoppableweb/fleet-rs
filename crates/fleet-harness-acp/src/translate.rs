@@ -32,6 +32,7 @@ use fleet_core::event::{
     ContentBlock, Delta, EventKind, Item, ItemBody, Notice, PlanEntry, PlanStatus, Role, Severity,
     ToolCall, ToolKind, ToolStatus, TurnOutcome, Usage, UsageScope,
 };
+use fleet_core::session_credential::cut_end;
 use fleet_core::{ItemId, TurnId};
 use fleet_harness::sink::{ApprovalDisplayUpdate, ApprovalItemOrder, HarnessEvent};
 use serde_json::Value;
@@ -449,10 +450,10 @@ impl Normalizer {
             // State, not transcript: the session reports it as
             // `HarnessEvent::Commands` (see `commands_report`).
             SessionUpdate::AvailableCommandsUpdate(_) => {}
-            SessionUpdate::CurrentModeUpdate(u) => debug_notice(
+            SessionUpdate::CurrentModeUpdate(_) => debug_notice(
                 out,
                 "acp_mode_changed",
-                format!("mode is now `{}`", u.current_mode_id),
+                "the agent changed its mode".to_owned(),
             ),
             SessionUpdate::ConfigOptionUpdate(u) => debug_notice(
                 out,
@@ -574,10 +575,14 @@ impl Normalizer {
     }
 
     fn append_text(open: &mut OpenText, text: &str, out: &mut Output) {
+        if open.truncated {
+            return; // A later chunk can hold the rest of a credential.
+        }
         if open.text.len() + text.len() <= MAX_ITEM_TEXT {
             open.text.push_str(text);
-        } else if !open.truncated {
+        } else {
             open.truncated = true;
+            open.text.truncate(cut_end(&open.text, open.text.len()));
             out.push(EventKind::Notice {
                 notice: Notice {
                     severity: Severity::Warning,
@@ -1334,11 +1339,7 @@ fn truncate_with(mut s: String, max: usize, mark: &str) -> String {
     if s.len() <= max {
         return s;
     }
-    let mut cut = max;
-    while !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    s.truncate(cut);
+    s.truncate(cut_end(&s, max));
     s.push_str(mark);
     s
 }
@@ -1455,6 +1456,7 @@ mod tests {
         ContentChunk, Plan, PlanEntry as AcpPlanEntry, PlanEntryPriority, ToolCall as AcpToolCall,
         ToolKind as AcpToolKind,
     };
+    use fleet_core::session_credential::SessionCredential;
     use serde_json::json;
 
     use super::*;
@@ -1679,6 +1681,7 @@ mod tests {
     #[test]
     fn tool_call_updates_share_one_item_and_track_status() {
         let mut n = Normalizer::default();
+        let foreign = fleet_core::SessionId::new();
         n.begin_turn(TurnId::new(), String::new());
         let first = run(
             &mut n,
@@ -1694,7 +1697,7 @@ mod tests {
                 "t1",
                 ToolCallUpdateFields::new()
                     .status(ToolCallStatus::Completed)
-                    .raw_output(json!("a.txt\nb.txt")),
+                    .raw_output(json!(format!("a.txt\n{foreign}.{}", "f".repeat(64)))),
             )),
         );
         let (EventKind::ItemUpserted { item: a }, EventKind::ItemUpserted { item: b }) =
@@ -1703,14 +1706,17 @@ mod tests {
             panic!("expected upserts");
         };
         assert_eq!(a.id, b.id);
-        let ItemBody::ToolCall(call) = &b.body else {
+        let mut shown = b.clone();
+        fleet_core::session_credential::item(&mut shown);
+        let ItemBody::ToolCall(call) = &shown.body else {
             panic!("expected tool call");
         };
         assert_eq!(call.status, ToolStatus::Completed);
         assert_eq!(call.kind, ToolKind::Execute);
         assert_eq!(call.title, "Run ls");
         assert_eq!(call.input, json!({"command": "ls"}));
-        assert_eq!(call.output.as_deref(), Some("a.txt\nb.txt"));
+        let expected = format!("a.txt\n{foreign}.[redacted]");
+        assert_eq!(call.output.as_deref(), Some(expected.as_str()));
     }
 
     #[test]
@@ -1719,6 +1725,35 @@ mod tests {
         let out = truncate_preview(big);
         assert!(out.len() <= OUTPUT_PREVIEW_BYTES + TRUNCATION_MARK.len());
         assert!(out.ends_with("[truncated]"));
+    }
+
+    #[test]
+    fn a_cut_text_holds_no_part_of_a_credential() {
+        let id = fleet_core::SessionId::new();
+        let value = SessionCredential::new(id, [0xab; 32]).to_env_value();
+        let pad = " ".repeat(OUTPUT_PREVIEW_BYTES - 50);
+        let mut n = Normalizer::default();
+        let call = AcpToolCall::new("t1", "ls").raw_output(json!(format!("{pad}{value}")));
+        let events = run(&mut n, SessionUpdate::ToolCall(call));
+        let EventKind::ItemUpserted { item } = &events[0] else {
+            panic!("expected upsert");
+        };
+        let ItemBody::ToolCall(call) = &item.body else {
+            panic!("expected tool call");
+        };
+        let whole = call.output == Some(pad + TRUNCATION_MARK);
+        assert!(whole);
+
+        // The chunk with the rest does not fit; a later short one would.
+        let pad = " ".repeat(MAX_ITEM_TEXT - 50);
+        let mut out = Output::default();
+        let first = format!("{pad}{}", &value[..50]);
+        for text in [first.as_str(), &value[50..], "ab"] {
+            n.update(SessionUpdate::AgentMessageChunk(text_chunk(text)), &mut out);
+        }
+        n.flush_text(&mut out);
+        let whole = upserted_text(&out).last() == Some(&pad);
+        assert!(whole);
     }
 
     #[test]
