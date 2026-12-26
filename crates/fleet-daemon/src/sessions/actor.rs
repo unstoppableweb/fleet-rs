@@ -3594,7 +3594,7 @@ impl Actor {
             // can obscure a local refusal or cause a deferred restart.
             let prepared = if capacity_retry {
                 super::PreparedTurn::unchanged(input)
-            } else if held_first {
+            } else if held_first && usage_stop.is_none() {
                 self.env
                     .prepare_restart_turn(self.id, input, self.live.autonomy().ceiling)
             } else {

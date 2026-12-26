@@ -823,6 +823,12 @@ impl Inner {
                 Delivery::Undeliverable
             };
         }
+        // At a usage limit the turn fails, and what it carries is used up. It stays news.
+        let limit = fleet_core::model::InterruptionCause::UsageLimit;
+        let stop = row.interrupted.as_ref().map(|stop| stop.cause);
+        if stop == Some(limit) && !self.waits_for_notices(parent) {
+            return Delivery::Held;
+        }
         let parked = row.state == SessionState::Parked;
         let now = tokio::time::Instant::now().into_std();
         let fallback = if self.delivery.get().is_some() {

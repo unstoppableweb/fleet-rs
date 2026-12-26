@@ -1314,7 +1314,12 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, ..)| turn)
+            .map(|(turn, ..)| {
+                if let Some(hooks) = self.env.hooks().filter(|_| usage_stop.is_some()) {
+                    hooks.limit_retried(id);
+                }
+                turn
+            })
     }
 
     /// Pauses a session's next turn start right before its last checks (the
