@@ -114,6 +114,16 @@ impl super::SessionManager {
         }
     }
 
+    pub(crate) fn selection_changing(&self, id: SessionId, selection: &PluginSelection) {
+        self.invalidate_mcp_list(id);
+        #[cfg(not(all(feature = "ext-host", any(target_os = "linux", target_os = "macos"))))]
+        let _ = selection;
+        #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+        if let Some(live) = self.env.index.live(id) {
+            live.scopes.retain(selection);
+        }
+    }
+
     pub(crate) fn with_mcp_caller<T>(
         &self,
         retry: &mut ToolRetry,

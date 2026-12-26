@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use fleet_core::plugins::{ExtensionConsent, ExtensionOperation};
+use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
 use parking_lot::Mutex;
@@ -28,6 +28,17 @@ pub(crate) struct Scope {
     retired: CancellationToken,
 }
 
+impl Scope {
+    fn matches(&self, next: &ExtensionConsent) -> bool {
+        !next.stale
+            && next.stamp.pending_from.is_none()
+            && next.is_supported()
+            && self.approval.digest == next.digest
+            && self.approval.grants == next.grants
+            && self.approval.mode.as_str() == next.mode.as_str()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Scopes(Mutex<Vec<Arc<Scope>>>);
 
@@ -39,7 +50,7 @@ impl Scopes {
     ) -> Option<Arc<Scope>> {
         let mut scopes = self.0.lock();
         if let Some(scope) = scopes.iter().find(|scope| scope.approval.id == approval.id) {
-            return Some(Arc::clone(scope));
+            return scope.matches(approval).then(|| Arc::clone(scope));
         }
         let scope = Arc::new(Scope {
             activation: activation?,
@@ -48,6 +59,32 @@ impl Scopes {
         });
         scopes.push(Arc::clone(&scope));
         Some(scope)
+    }
+
+    pub(crate) fn retain(&self, selection: &PluginSelection) {
+        self.0.lock().retain(|scope| {
+            let id = &scope.approval.id;
+            let keep = selection.is_enabled(id)
+                && selection
+                    .consent(id)
+                    .is_some_and(|next| scope.matches(next));
+            if !keep {
+                scope.retired.cancel();
+            }
+            keep
+        });
+    }
+
+    pub(crate) fn close(&self) {
+        for scope in self.0.lock().drain(..) {
+            scope.retired.cancel();
+        }
+    }
+}
+
+impl Drop for Scopes {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

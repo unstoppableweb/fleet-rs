@@ -620,6 +620,14 @@ impl Live {
 
     pub(super) fn set_phase(&self, phase: Phase) {
         let _claim = (phase == Phase::Closing).then(|| self.job_claim());
+        self.store_phase(phase);
+    }
+
+    fn store_phase(&self, phase: Phase) {
+        #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+        if phase == Phase::Closing {
+            self.scopes.close();
+        }
         self.phase.store(phase as u8, Ordering::Release);
     }
 
@@ -781,7 +789,7 @@ impl Index {
                 live.id
             )));
         }
-        live.phase.store(Phase::Closing as u8, Ordering::Release);
+        live.store_phase(Phase::Closing);
         Ok(())
     }
 
