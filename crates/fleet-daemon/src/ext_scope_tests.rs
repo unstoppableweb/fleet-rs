@@ -26,6 +26,7 @@ static COMPONENT: LazyLock<Vec<u8>> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+pub(crate) static DURING_START: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static BEFORE_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(crate) static AFTER_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static AFTER_REPLY: LazyLock<Gate> = LazyLock::new(Gate::default);
@@ -799,6 +800,24 @@ async fn a_large_argument_starts_nothing() {
 }
 
 #[tokio::test]
+async fn a_withdrawal_during_worker_start_prevents_open() {
+    let rig = approved().await;
+    let mut calls = Calls::new();
+    calls.workers.pause_start = Some(rig.id);
+    let (mut sent, release) = AFTER_WRITE.arm(rig.id);
+    release.send(()).unwrap();
+    let result = calls
+        .paused(&rig, &DURING_START, async || rig.withdraw().await)
+        .await;
+    assert_eq!(result, denied(false));
+    assert!(sent.try_recv().is_err(), "the worker got an open");
+    let slot = calls.dispatch.0.lock().await;
+    assert!(slot.as_ref().unwrap().stores.is_empty());
+    drop(slot);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_withdrawal_before_the_first_byte_wins() {
     let rig = approved().await;
     let calls = Calls::new();
@@ -930,6 +949,23 @@ async fn a_reopened_session_never_gets_the_old_reply() {
 
 #[tokio::test]
 async fn an_idle_withdrawal_closes_its_store() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let watcher = {
+        let mut slot = calls.dispatch.0.lock().await;
+        slot.as_mut().unwrap().stores[0].watcher.take().unwrap()
+    };
+    rig.withdraw().await;
+    watcher.await.expect("the retirement watcher did not run");
+    let slot = calls.dispatch.0.lock().await;
+    assert!(slot.as_ref().unwrap().stores.is_empty());
+    drop(slot);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn repeated_approvals_do_not_exhaust_store_capacity() {
     let rig = approved().await;
     let calls = Calls::new();
     for _ in 0..=fleet_protocol::extension::MAX_STORES {

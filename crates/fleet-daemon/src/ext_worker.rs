@@ -271,6 +271,8 @@ fn watch(shared: Arc<Shared>, sample: Sample, ready: &mpsc::Sender<()>) {
 /// Starts workers. One per daemon, because it owns the slots.
 #[derive(Debug, Clone)]
 pub struct ExtWorkers {
+    #[cfg(test)]
+    pub(crate) pause_start: Option<fleet_core::SessionId>,
     supervisor: Supervisor,
     program: PathBuf,
     slots: Slots,
@@ -292,6 +294,8 @@ impl ExtWorkers {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(Self {
+            #[cfg(test)]
+            pause_start: None,
             supervisor,
             program,
             slots: Slots {
@@ -345,6 +349,11 @@ impl ExtWorkers {
         let worker = launched.ok().and_then(Result::ok).flatten();
         let mut worker = worker.ok_or(failure)?;
         worker.upload(component).await?;
+        #[cfg(test)]
+        if let Some(id) = self.pause_start {
+            crate::ext_scope::tests::DURING_START.pause(id).await;
+            worker.pause = Some(id);
+        }
         slots.compile_ended();
         cancel.disarm();
         Ok(worker)
@@ -595,7 +604,7 @@ impl Worker {
             output.advance(count);
         }
         #[cfg(test)]
-        if caller.is_some()
+        if request["request"]["op"] != "close"
             && let Some(id) = self.pause.take()
         {
             crate::ext_scope::tests::AFTER_WRITE.pause(id).await;

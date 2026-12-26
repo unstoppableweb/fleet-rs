@@ -307,6 +307,8 @@ struct Running {
 }
 
 struct Store {
+    #[cfg(test)]
+    watcher: Option<tokio::sync::oneshot::Receiver<()>>,
     key: Value,
     retired: CancellationToken,
     _end: tokio_util::sync::DropGuard,
@@ -338,6 +340,8 @@ impl Dispatch {
         let slot = Arc::downgrade(&self.0);
         let retired = scope.retired.child_token();
         let wait = retired.clone();
+        #[cfg(test)]
+        let (done, watcher) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             wait.cancelled().await;
             if let Some(slot) = slot.upgrade()
@@ -345,8 +349,12 @@ impl Dispatch {
             {
                 let _ = running.close_retired().await;
             }
+            #[cfg(test)]
+            let _ = done.send(());
         });
         Store {
+            #[cfg(test)]
+            watcher: Some(watcher),
             key,
             _end: retired.clone().drop_guard(),
             retired,
@@ -393,10 +401,8 @@ impl Dispatch {
         };
         running.close_retired().await?;
         if !running.stores.iter().any(|store| store.key == key) {
-            let reply = running
-                .worker
-                .exchange(&json!({"op": "open", "scope": key}))
-                .await?;
+            let open = json!({"op": "open", "scope": key});
+            let reply = running.worker.guarded(&open, Some(&caller)).await?;
             if reply["ok"] != true {
                 return Err(WorkerError::Refused(reply));
             }

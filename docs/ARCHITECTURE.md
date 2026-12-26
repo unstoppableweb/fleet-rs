@@ -11411,8 +11411,9 @@ If the write fails, the old approval stays in the store but the scope can end.
 The next admission then gets a new scope and an empty worker store. A new
 approval after withdrawal also gets a new, empty store.
 The daemon checks the caller and the scope when it writes the first byte of
-`invoke` and again when it accepts the reply. A lower permission mode blocks
-the reply but does not close the store. The daemon never repeats a sent call.
+`open` or `invoke` and again when it accepts the tool reply. A lower permission
+mode blocks the reply but does not close the store. The daemon never repeats
+a sent call.
 
 Withdrawal, close and park retire the scope without waiting for the worker.
 If the first byte has not gone out, the call does not run. Otherwise, the
