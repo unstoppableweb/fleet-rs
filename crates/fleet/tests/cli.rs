@@ -4312,13 +4312,8 @@ fn session_in_a_worktree_by_slug() {
     let first = fleet.json(&args);
     assert_eq!(first["items"].as_array().unwrap().len(), 1);
     let cursor = first["next"].as_str().unwrap();
-    let text = fleet.ok(&args);
-    let command = text
-        .lines()
-        .last()
-        .unwrap()
-        .strip_prefix("More sessions: fleet ")
-        .unwrap();
+    let more = format!("More sessions: run the same command with --cursor {cursor}");
+    assert_eq!(fleet.ok(&args).lines().last(), Some(more.as_str()));
     args.extend(["--cursor", cursor]);
     let last = fleet.json(&args);
     assert_eq!(last["items"].as_array().unwrap().len(), 1);
@@ -4326,7 +4321,7 @@ fn session_in_a_worktree_by_slug() {
     let ids = [&first["items"][0]["id"], &last["items"][0]["id"]];
     assert!(ids.contains(&&session["id"]));
     assert!(ids.contains(&&second["id"]));
-    let tail = fleet.ok(&command.split_whitespace().collect::<Vec<_>>());
+    let tail = fleet.ok(&args);
     assert!(tail.contains(last["items"][0]["id"].as_str().unwrap()));
     assert!(!tail.contains("--cursor"));
     args.pop();

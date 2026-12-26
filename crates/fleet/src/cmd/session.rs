@@ -1351,7 +1351,7 @@ async fn list(
             Some(text) => Some(resolve::worktree(client, &text).await?),
             None => None,
         },
-        states: states.iter().copied().map(Into::into).collect(),
+        states: states.into_iter().map(Into::into).collect(),
         include_hidden: hidden,
         ..SessionFilter::default()
     };
@@ -1370,26 +1370,8 @@ async fn list(
             print_sessions(&result.items)?;
         }
         if let Some(next) = result.next {
-            use std::fmt::Write as _;
-
-            use clap::ValueEnum as _;
-
-            let mut flags = String::new();
-            if let Some(id) = project_scope {
-                write!(flags, " --project {id}")?;
-            }
-            if let Some(id) = worktree_scope {
-                write!(flags, " --worktree {id}")?;
-            }
-            for state in states {
-                let value = state.to_possible_value().context("invalid session state")?;
-                write!(flags, " --state {}", value.get_name())?;
-            }
-            if hidden {
-                flags.push_str(" --hidden");
-            }
             line(&format!(
-                "More sessions: fleet session list{flags} --limit {limit} --cursor {next}"
+                "More sessions: run the same command with --cursor {next}"
             ))?;
         }
         return Ok(());
