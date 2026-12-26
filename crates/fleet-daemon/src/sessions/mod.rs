@@ -2735,5 +2735,7 @@ impl SessionManager {
 }
 
 /// The single turn sent after a daemon restart interrupts work.
-pub(crate) const RESTART_CONTINUATION: &str =
-    "The fleet daemon restarted and interrupted your last turn. Continue where you left off.";
+pub(crate) const RESTART_CONTINUATION: &str = "The fleet daemon restarted and interrupted your last turn. \
+    Continue where you left off. If all of that work was already complete, do not do it again: \
+    give its result once more. If you are not sure, check the state first \
+    (files, branch, tasks) and then go on.";

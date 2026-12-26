@@ -1463,7 +1463,10 @@ async fn shutdown_retirement_keeps_siblings_beyond_the_close_batch_interrupted()
     assert_remembers(
         &rig,
         id,
-        "hang turn | The fleet daemon restarted and interrupted your last turn. Continue where you left off. | after restart",
+        "hang turn | The fleet daemon restarted and interrupted your last turn. \
+         Continue where you left off. If all of that work was already complete, do not do it again: \
+         give its result once more. If you are not sure, check the state first \
+         (files, branch, tasks) and then go on. | after restart",
     )
     .await;
     rig.kernel.shutdown().await;

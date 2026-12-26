@@ -642,7 +642,14 @@ daemon restart without a persisted counter or deleted-child records.
 
     A shutdown or crash record resumed with continuation gets one System turn:
     "The fleet daemon restarted and interrupted your last turn. Continue
-    where you left off." Held delegate reports lead this turn just as they
+    where you left off. If all of that work was already complete, do not do it
+    again: give its result once more. If you are not sure, check the state
+    first (files, branch, tasks) and then go on." The record keeps `mid_turn`
+    also when the turn completed during the shutdown, and the text covers this
+    case: the outcome does not decide, because without this turn a waiting
+    delegate could stay stopped, an unread report would not wake its parent,
+    and a routed 429 that reads as `Completed` would not be continued.
+    Held delegate reports lead this turn just as they
     lead a person's message, with the same claim rollback if rejected. Its
     record stays until the actor accepts the turn. A continuation
     waits up to 30 s when the actor or resumed native harness refuses it as
