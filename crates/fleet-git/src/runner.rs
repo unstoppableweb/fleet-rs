@@ -543,6 +543,7 @@ impl GitRunner {
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
         }
         if cfg.isolate_config {
+            // Git for Windows recognizes only lowercase "nul" for GIT_CONFIG_GLOBAL (compat/mingw.c).
             #[cfg(windows)]
             let null_cfg = "nul";
             #[cfg(not(windows))]
