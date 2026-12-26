@@ -228,9 +228,12 @@ impl ForkAttempt {
                 drop(route_permit);
                 match opened {
                     Ok(result) => {
-                        if result.is_err() {
+                        if let Err(error) = &result {
                             let mut state = attempt.state.lock();
-                            if state.native_launch == NativeLaunch::Opening {
+                            if matches!(error, HarnessError::AuthorityChanged) {
+                                // The adapter refused before it sent the fork request.
+                                state.native_launch = NativeLaunch::NotInvoked;
+                            } else if state.native_launch == NativeLaunch::Opening {
                                 state.native_launch = NativeLaunch::RefusedBeforeStart;
                             }
                         }

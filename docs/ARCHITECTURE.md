@@ -9940,7 +9940,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   with managed stdio servers or after its caller left. The open and its first turn
   each have their own limit; the complete check runs again before each dispatch. A
   permission lowering after ACP initialization, or after a reservation,
-  ends the attempt. For a delegate with a session row, Fleet records
+  ends the attempt. A fork that an agent asks for follows the same rule: a
+  refusal here proves that the agent did not get the fork request, so Fleet
+  deletes the reservation. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check
   still applies.
   Mail merged into another turn first passes a cheap synchronous filter
