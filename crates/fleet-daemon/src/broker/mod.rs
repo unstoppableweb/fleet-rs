@@ -156,7 +156,7 @@ use crate::worktrees::WorktreeService;
 use persist::Persister;
 pub use routes::ToolRoutes;
 pub use state::ResumeAttempt;
-use state::{GrantedJob, Job, Notices, State};
+use state::{GrantedJob, Job, State};
 
 pub(crate) struct FollowupDispatch {
     pub(crate) capacity: Option<Arc<state::CapacitySettings>>,
@@ -1202,11 +1202,8 @@ impl Broker {
     pub(crate) fn release_startup_wakes(&self) {
         let mut state = self.inner.state.lock();
         if let Some(parents) = state.startup_wakes.take() {
-            let late = std::mem::take(&mut state.late_results);
-            let news = |tab: &&SessionId| state.notices.get(*tab).is_some_and(Notices::has_news);
-            let tabs = late.iter().filter(news).count();
-            if tabs > 0 {
-                tracing::info!(tabs, "tabs with a waiting result when the start hold ended");
+            if std::mem::take(&mut state.late_results) {
+                tracing::info!("loaded results from before the restart that can wake an idle tab");
             }
             for parent in parents {
                 self.inner.arm_notice_locked(&mut state, parent);
