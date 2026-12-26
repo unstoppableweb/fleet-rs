@@ -2341,6 +2341,7 @@ impl ScheduledSendService {
                 let process = (*process).map(process_identity);
                 let target = send.session;
                 let reach = Arc::clone(&self.reach);
+                let files = !send.input.attachments.is_empty();
                 let guard: crate::reach::SendGuard = Arc::new(move || {
                     let tree = Arc::clone(&tree);
                     let reach = Arc::clone(&reach);
@@ -2350,13 +2351,17 @@ impl ScheduledSendService {
                         // closure avoids copying it for every retry.
                         let authority = crate::reach::CallerAuthority {
                             floor: Some(floor),
-                            tree: Vec::new(),
+                            tree: if files { tree.to_vec() } else { Vec::new() },
                             process,
                             own: crate::reach::OwnSessions::default(),
                         };
-                        reach.check_reach(&authority, target).await
+                        reach.check_reach(&authority, target).await?;
+                        reach.check_files(&authority, files).await
                     })
                 });
+                if files {
+                    guard().await.map_err(ServiceError::not_sent)?;
+                }
                 Some(guard)
             }
             Some(ScheduledCreator::Unknown) => {
@@ -2736,6 +2741,8 @@ impl ScheduledSendService {
         check_input(&input)?;
         let authority = self.reach.authority(&ctx.caller).await;
         self.reach.check_reach(&authority, session).await?;
+        let files = !input.attachments.is_empty();
+        self.reach.check_files(&authority, files).await?;
         self.check_attachments(&input).await?;
         let row = self.sessions.get(session).await?;
         if row.hidden {

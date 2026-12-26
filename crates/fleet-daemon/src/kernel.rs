@@ -2535,9 +2535,13 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
+                let files = !input.attachments.is_empty();
+                let full = self.reach.check_files(&auth, files).await.is_ok();
+                *input.meta.stored_only() = !full;
+                let files = files && full;
                 let keyed = ctx.meta.idempotency_key.is_some()
                     && (ctx.caller.is_person() || self.reach.verified_sender(&ctx.caller, &auth));
-                let guard = request_send_guard(&self.reach, &ctx.caller, session, keyed);
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, keyed, files);
                 let before = self.scheduled.usage_mark(session);
                 let mut send = None;
                 let continuation = if keyed || ctx.caller.is_person() {
@@ -2637,7 +2641,11 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session, false);
+                let files = !input.attachments.is_empty();
+                let full = self.reach.check_files(&auth, files).await.is_ok();
+                *input.meta.stored_only() = !full;
+                let files = files && full;
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, false, files);
                 let _staged = self
                     .attachments
                     .staged_uploads(session, Some(input.attachments.clone()))
@@ -2790,7 +2798,7 @@ impl Kernel {
                     instructions,
                     confirm,
                     provenance: ctx.caller.provenance(),
-                    guard: request_send_guard(&self.reach, &ctx.caller, id, false),
+                    guard: request_send_guard(&self.reach, &ctx.caller, id, false, false),
                 };
                 let own = ctx.caller.session() == Some(&id);
                 self.sessions
@@ -3724,6 +3732,7 @@ fn request_send_guard(
     caller: &Caller,
     target: SessionId,
     keyed: bool,
+    files: bool,
 ) -> Option<SendGuard> {
     if caller.is_person() {
         return None;
@@ -3736,6 +3745,7 @@ fn request_send_guard(
         Box::pin(async move {
             let auth = reach.authority(&caller).await;
             reach.check_reach(&auth, target).await?;
+            reach.check_files(&auth, files).await?;
             if keyed && !reach.verified_sender(&caller, &auth) {
                 return Err(ServiceError::conflict("sender no longer verified").not_sent());
             }
@@ -3779,7 +3789,7 @@ impl Kernel {
                 model,
                 reasoning_effort,
                 // Reach again where the row changes, after any wait.
-                request_send_guard(&self.reach, &ctx.caller, id, false),
+                request_send_guard(&self.reach, &ctx.caller, id, false, false),
             )
             .await
             .map(ResponseBody::Session)

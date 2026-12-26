@@ -854,6 +854,89 @@ async fn final_record(kernel: &Kernel, id: ScheduledSendId) -> ScheduledSend {
     .await
 }
 
+// An agent needs full access when it schedules a file and again when the send
+// is due. The refusal is the same when the file is gone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheduled_file_needs_full_access_at_creation_and_at_delivery() {
+    const REFUSED: &str = "This caller cannot attach a file by path.";
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let target = session(&kernel, cwd.path()).await;
+    let creator = session_with_mode(&kernel, cwd.path(), PermissionMode::FullAccess).await;
+    let process = current_process();
+    let _binding = kernel.deps.credentials.bind_process(
+        process.pid,
+        process.start_time,
+        creator,
+        PermissionMode::FullAccess,
+    );
+    let note = cwd.path().canonicalize().unwrap().join("note.txt");
+    std::fs::write(&note, b"note").unwrap();
+    let ctx = session_ctx(creator, process);
+    let schedule = async |path: &Path, due: i64| {
+        let input = TurnInput::text("see note")
+            .with_attachments([fleet_core::attachment::AttachmentRequest::new(path)]);
+        let (options, due) = (SendOptions::default(), Timestamp(T0.0 + due));
+        kernel
+            .scheduled
+            .schedule(&ctx, target, input, options, due, None)
+            .await
+    };
+    let allowed = schedule(&note, 60_000).await.unwrap();
+    let narrowed = schedule(&note, 120_000).await.unwrap();
+    clock.advance(MINUTE);
+    let sent = final_record(&kernel, allowed.id).await;
+    assert_eq!(sent.state, ScheduledState::Sent, "{sent:?}");
+    wait_for("the first turn to end", || async {
+        let row = kernel.sessions.get(target).await.unwrap();
+        let ended = row.last_turn.as_ref().map(|last| last.turn) == sent.turn;
+        (ended && row.state == fleet_core::model::SessionState::Idle).then_some(())
+    })
+    .await;
+    kernel.sessions.park(target).await.unwrap();
+
+    kernel
+        .sessions
+        .update_settings(
+            creator,
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+            Some(PermissionMode::Ask),
+            None,
+        )
+        .await
+        .unwrap();
+    for path in [note.clone(), cwd.path().join("missing.txt")] {
+        let refused = schedule(&path, 180_000).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidRequest);
+        assert!(refused.message.starts_with(REFUSED), "{refused}");
+    }
+    std::fs::remove_file(&note).unwrap();
+    let mut sub = subscribe(&kernel);
+    clock.advance(MINUTE);
+    let failed = final_record(&kernel, narrowed.id).await;
+    assert_eq!(failed.state, ScheduledState::Failed, "{failed:?}");
+    let error = failed.error.unwrap();
+    assert_eq!(error.code, "invalid_request");
+    assert!(error.message.starts_with(REFUSED), "{}", error.message);
+    assert_eq!(turns_started(&kernel, target).await.len(), 1);
+    // The agent that made the send is told why.
+    let notice = event_value(&mut sub, |body| match body {
+        EventBody::Session { event, .. } if event.session == creator => match &event.kind {
+            EventKind::Notice { notice } if notice.code == "scheduled_send_failed" => {
+                Some(notice.message.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+    .await;
+    assert!(notice.contains(REFUSED), "{notice}");
+    kernel.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scheduled_send_with_a_disk_file_runs_during_discard() {

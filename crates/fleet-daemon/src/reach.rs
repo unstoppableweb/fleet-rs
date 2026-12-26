@@ -20,6 +20,8 @@ use crate::sessions::SessionManager;
 /// local sessions or process tree.
 pub const REMOTE_FLOOR: PermissionMode = PermissionMode::FullAccess;
 
+pub(crate) const FILES_REFUSED: &str = "This caller cannot attach a file by path. Write the path into the text, or the person can attach the file in the app or with the CLI.";
+
 /// The authority of one request; credentials never raise a process's floor.
 #[derive(Debug, Clone)]
 pub struct CallerAuthority {
@@ -390,6 +392,21 @@ impl Reach {
             "answer an approval without a full_access caller floor for session"
         };
         Err(refusal(&format!("{reason} {target}"), ceiling, floor, auth))
+    }
+
+    /// Refuses files by path unless the caller and the root of its work have full access.
+    pub(crate) async fn check_files(&self, auth: &CallerAuthority, any: bool) -> ServiceResult<()> {
+        let (Some(floor), true) = (auth.floor, any) else {
+            return Ok(());
+        };
+        let mut all = auth.tree.clone();
+        for &id in &auth.tree {
+            all.extend(self.sessions.get(id).await.map(|row| row.root));
+        }
+        if self.creator_floor(&all, floor, auth.process).await == PermissionMode::FullAccess {
+            return Ok(());
+        }
+        Err(ServiceError::invalid(FILES_REFUSED).not_sent())
     }
 
     pub(crate) fn replacement_floor(

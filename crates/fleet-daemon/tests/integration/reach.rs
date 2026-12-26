@@ -851,6 +851,260 @@ async fn a_direct_steer_rechecks_after_the_caller_is_narrowed() {
     rig.kernel.shutdown().await;
 }
 
+type Answer = Result<fleet_protocol::response::ResponseBody, fleet_daemon::ServiceError>;
+
+/// A message that attaches the file at `path`.
+fn with_file(path: &std::path::Path) -> TurnInput {
+    TurnInput::text("note").with_attachments([fleet_core::attachment::AttachmentRequest::new(path)])
+}
+
+/// Sends the file at `path` to `target` as `who`.
+async fn send_file(
+    kernel: &Kernel,
+    who: &Caller,
+    target: SessionId,
+    path: &std::path::Path,
+) -> Answer {
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = who.clone();
+    let body = fleet_protocol::request::RequestBody::SendTurn {
+        session: target,
+        input: with_file(path),
+        options: fleet_protocol::request::SendOptions::default(),
+        if_busy: fleet_protocol::request::SendTurnIfBusy::default(),
+        source_label: None,
+    };
+    kernel.handle(&ctx, body).await
+}
+
+/// Waits until the turn that `answer` names has ended.
+async fn turn_ended(kernel: &Kernel, id: SessionId, answer: Answer) {
+    let answer = answer.expect("the file is sent");
+    let fleet_protocol::response::ResponseBody::TurnStarted { turn } = answer else {
+        panic!("unexpected answer: {answer:?}");
+    };
+    crate::wait::wait_for("the turn ends", || async {
+        let row = kernel.sessions.get(id).await.expect("session");
+        let ended = row.last_turn.as_ref().is_some_and(|last| last.turn == turn);
+        (ended && row.state == fleet_core::model::SessionState::Idle).then_some(())
+    })
+    .await;
+}
+
+/// The names of the files that Fleet stored for a session.
+fn stored_files(folder: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+// Without full access, the only file an agent can attach is a copy that Fleet
+// stored for the receiver. Every other path gets one answer, also when no file
+// is there.
+#[tokio::test]
+async fn only_full_access_attaches_a_file_by_path() {
+    use fleet_protocol::request::RequestBody;
+
+    let rig = Rig::with_config(FakeConfig {
+        plan: true,
+        ..FakeConfig::default()
+    })
+    .await;
+    let kernel = &rig.kernel;
+    let files = tempfile::tempdir().expect("files");
+    let root = files.path().canonicalize().expect("canonical files");
+    let (own, other) = (root.join("own"), root.join("other"));
+    for folder in [&own, &other] {
+        std::fs::create_dir(folder).expect("folder");
+        std::fs::write(folder.join("note.txt"), b"note").expect("file");
+    }
+    let link = |to: &str, name: &str| {
+        std::os::unix::fs::symlink(other.join(to), own.join(name)).expect("link");
+    };
+    link("note.txt", "link.txt");
+    link("missing.txt", "dangling.txt");
+    let request = |mode| {
+        let mut request = rig.request(mode);
+        request.cwd = Some(own.clone());
+        request
+    };
+    let mut rows = Vec::new();
+    for mode in [
+        PermissionMode::Plan,
+        PermissionMode::Plan,
+        PermissionMode::Plan,
+        PermissionMode::FullAccess,
+        PermissionMode::Ask,
+    ] {
+        let row = kernel
+            .sessions
+            .create(&RequestCtx::internal(), request(mode))
+            .await;
+        rows.push(row.expect("session").id);
+    }
+    let [target, stranger, planner, full, low_root] = rows[..] else {
+        panic!("five sessions");
+    };
+    // The root of this full-access session has less than full access.
+    let below = rig.child(low_root, PermissionMode::FullAccess).await.id;
+
+    let data = rig.home.path().canonicalize().expect("canonical home");
+    let folder = |id: SessionId| data.join("attachments").join(id.to_string());
+    for id in [target, stranger] {
+        let sent = send_file(kernel, &Caller::Person, id, &other.join("note.txt")).await;
+        turn_ended(kernel, id, sent).await;
+        assert_eq!(stored_files(&folder(id)), ["note.txt"]);
+    }
+    let upload = kernel.attachments.stage(target, "up.txt".into(), vec![1]);
+    let staged = upload.await.expect("upload").path;
+    let staged = staged.parent().expect("upload folder");
+
+    let mut children = Vec::new();
+    let mut guards = Vec::new();
+    let mut agent = |id, mode| {
+        let (process, identity) = child();
+        let credentials = &kernel.deps.credentials;
+        guards.push(credentials.bind_process(identity.pid, identity.start_time, id, mode));
+        children.push(process);
+        caller(identity, Some(id))
+    };
+    let planner = agent(planner, PermissionMode::Plan);
+    let below = agent(below, PermissionMode::FullAccess);
+    let full = agent(full, PermissionMode::FullAccess);
+    let unplaced = Caller::Unverified {
+        conflicting_session_evidence: false,
+    };
+
+    // From the upload folder up to `/` and down again.
+    let climb = staged.join("../".repeat(staged.components().count() - 1));
+    let climb = |name: &str| climb.join(other.strip_prefix("/").expect("absolute").join(name));
+    let paths = [
+        own.join("note.txt"),
+        own.join("missing.txt"),
+        own.join("link.txt"),
+        own.join("dangling.txt"),
+        other.join("note.txt"),
+        other.join("missing.txt"),
+        folder(stranger).join("note.txt"),
+        folder(stranger).join("missing.txt"),
+        climb("note.txt"),
+        climb("missing.txt"),
+    ];
+    assert!(paths[8].is_file(), "{:?}", paths[8]);
+    let mut answers = Vec::new();
+    for who in [&planner, &below, &unplaced] {
+        for path in &paths {
+            answers.push(send_file(kernel, who, target, path).await);
+        }
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = who.clone();
+        for path in &paths[..2] {
+            let steer = RequestBody::Steer {
+                session: target,
+                input: with_file(path),
+                source_label: None,
+            };
+            answers.push(kernel.handle(&ctx, steer).await);
+            let mut create = request(PermissionMode::Plan);
+            create.initial_prompt = Some(with_file(path));
+            let create = RequestBody::CreateSession(create);
+            answers.push(kernel.handle(&ctx, create).await);
+        }
+    }
+    for (index, answer) in answers.into_iter().enumerate() {
+        let error = answer.expect_err("a file by path is refused");
+        assert_eq!(error.code, ErrorCode::InvalidRequest, "{index}: {error}");
+        assert_eq!(
+            error.message,
+            "This caller cannot attach a file by path. Write the path into the text, or the person can attach the file in the app or with the CLI.",
+            "{index}"
+        );
+    }
+    assert_eq!(stored_files(&folder(target)), ["note.txt"]);
+
+    let copy = folder(target).join("note.txt");
+    let sent = send_file(kernel, &planner, target, &copy).await;
+    turn_ended(kernel, target, sent).await;
+    assert_eq!(stored_files(&folder(target)), ["note.txt"]);
+    let sent = send_file(kernel, &full, target, &other.join("note.txt")).await;
+    turn_ended(kernel, target, sent).await;
+    assert_eq!(stored_files(&folder(target)), ["note-2.txt", "note.txt"]);
+
+    for process in &mut children {
+        process.kill().await.expect("kill child");
+    }
+    kernel.shutdown().await;
+}
+
+// The file is copied while the sender has full access. The sender loses it
+// before the harness gets the message: the message is refused and the copy goes.
+#[tokio::test]
+async fn a_file_is_refused_when_its_sender_loses_full_access_after_the_copy() {
+    let config = FakeConfig {
+        chunks: 1,
+        interval: Duration::from_secs(60),
+        steer: true,
+        ..FakeConfig::default()
+    };
+    let driver = RecordingDriver::new(config, None);
+    let harness = Arc::clone(&driver) as Arc<dyn HarnessDriver>;
+    let rig = Rig::with_driver(DaemonConfig::default(), harness).await;
+    let target = rig.session(PermissionMode::Ask).await.id;
+    let sender = rig.session(PermissionMode::FullAccess).await.id;
+    let ctx = RequestCtx::internal();
+    let held = TurnInput::text("held running turn");
+    let running = rig.kernel.sessions.send_turn(&ctx, target, held).await;
+    running.expect("start a running turn");
+    wait_for_running(&rig.kernel, target).await;
+    let files = tempfile::tempdir().expect("files");
+    let note = files.path().join("note.txt");
+    std::fs::write(&note, b"note").expect("file");
+    let folder = rig.home.path().join("attachments").join(target.to_string());
+
+    let (mut process, identity) = child();
+    let credentials = &rig.kernel.deps.credentials;
+    let mode = PermissionMode::FullAccess;
+    let _binding = credentials.bind_process(identity.pid, identity.start_time, sender, mode);
+    rig.kernel.test_gate_next_steer();
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = caller(identity, Some(sender));
+    let kernel = Arc::clone(&rig.kernel);
+    let steer = fleet_protocol::request::RequestBody::Steer {
+        session: target,
+        input: with_file(&note),
+        source_label: None,
+    };
+    let steering = tokio::spawn(async move { kernel.handle(&ctx, steer).await });
+    let copied = rig.kernel.test_wait_steer_authorized();
+    tokio::time::timeout(Duration::from_secs(10), copied)
+        .await
+        .expect("the file is copied");
+    assert_eq!(stored_files(&folder), ["note.txt"]);
+    credentials.lower_floor(identity, PermissionMode::Ask);
+    rig.kernel.test_release_steer_authorized();
+
+    let answer = tokio::time::timeout(Duration::from_secs(10), steering)
+        .await
+        .expect("the steer settles")
+        .expect("the steer task");
+    let error = answer.expect_err("the narrowed sender is refused");
+    assert!(
+        error.message.contains("cannot attach a file by path"),
+        "{error}"
+    );
+    assert_eq!(driver.steer_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stored_files(&folder), Vec::<String>::new());
+
+    process.kill().await.expect("kill child");
+    rig.kernel.shutdown().await;
+}
+
 // A socket steer takes its provenance from the caller's class:
 // an agent caller's steer leaves the target's open question for the person;
 // the person's own steer settles it as answered in chat.
