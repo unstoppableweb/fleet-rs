@@ -28468,8 +28468,8 @@ async fn close_tab(rig: &Rig, tab: SessionId) {
 }
 
 /// A result from just before a restart gives no turn to a tab that is stopped,
-/// closed or at a usage limit, and it stays unread. The start logs one time how
-/// many tabs it wakes for such results, and nothing when there are none.
+/// closed or at a usage limit, and it stays unread. The start logs one time in how
+/// many tabs such a result waits, and nothing when there are none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_result_before_a_restart_wakes_no_stopped_closed_or_limited_tab() {
     for crash in [false, true] {
@@ -28531,7 +28531,7 @@ async fn tabs_that_stay_quiet(crash: bool) {
         let log = std::fs::read_to_string(&output).unwrap();
         let lines: Vec<_> = log
             .lines()
-            .filter(|line| line.contains("wake idle tabs for results"))
+            .filter(|line| line.contains("tabs with a waiting result"))
             .collect();
         assert_eq!(lines.len(), 2 - round, "crash={crash}: {log}");
         assert!(lines.iter().all(|line| line.contains("tabs=2")), "{log}");
@@ -28558,6 +28558,117 @@ async fn tabs_that_stay_quiet(crash: bool) {
     rig.resume(limited).await;
     assert!(only_waits(&rig, limited));
     assert_eq!(rig.user_texts(limited).await.len(), 1);
+    rig.kernel.shutdown().await;
+}
+
+/// A message of `from` starts a turn of `tab`, and the turn ends at the usage limit.
+async fn agent_turn_hits_limit(rig: &Rig, from: SessionId, tab: SessionId) {
+    let ctx = RequestCtx::internal();
+    let text = TurnInput::text("!limit 100\n!fail limit");
+    let from = fleet_core::event::Provenance::Agent { from };
+    let sent = rig.kernel.sessions.send_turn_as(&ctx, tab, text, from);
+    Box::pin(sent).await.unwrap();
+    limit_stop(rig, tab).await;
+}
+
+/// A tab comes to its usage limit when its report is on the way: after the
+/// restart opened the tab, or after the delivery took the report. The tab gets no
+/// turn for it, and the next turn of the person has it one time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_does_not_go_out_at_a_limit_that_came_after_the_first_look() {
+    for taken in [false, true] {
+        Box::pin(limit_before_delivery(taken)).await;
+    }
+}
+
+async fn limit_before_delivery(taken: bool) {
+    use fleet_store::broker_delivery::GenerationId;
+
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let other = rig.root().await;
+    let child = finished_delegate(&rig, tab).await;
+    if taken {
+        let inner = rig.inner();
+        let (sending, release) = inner.gates.send.arm(tab);
+        let broker = Arc::clone(inner);
+        let delivery = tokio::spawn(async move { broker.deliver_now(tab).await });
+        sending.await.unwrap();
+        agent_turn_hits_limit(&rig, other, tab).await;
+        release.send(()).unwrap();
+        assert_ne!(delivery.await.unwrap(), Some(Delivery::Delivered));
+    } else {
+        Box::pin(next_daemon(&mut rig, None)).await;
+        wait_for("the tab is back and has its report", || async {
+            let back = rig.kernel.sessions.is_live(tab) && rig.away(tab).is_none();
+            (back && rig.queued(tab) == [child]).then_some(())
+        })
+        .await;
+        agent_turn_hits_limit(&rig, other, tab).await;
+        turn_texts(&rig, tab, 1).await;
+        rig.kernel.release_startup_wakes().await;
+        let delivery = rig.inner().deliver_now(tab).await;
+        assert_eq!(delivery, Some(Delivery::Held));
+    }
+    wait_for("the report waits again", || async {
+        (rig.queued(tab) == [child]).then_some(())
+    })
+    .await;
+    assert_eq!(turn_texts(&rig, tab, 1).await.len(), 1, "taken={taken}");
+    let report = GenerationId {
+        parent: tab,
+        child,
+        generation: 1,
+    };
+    let store = &rig.kernel.deps.store;
+    assert!(accepted_test_report(store, report).await.is_none());
+
+    rig.person_writes(tab, "go on").await;
+    let texts = rig.user_texts(tab).await;
+    assert_eq!(texts.len(), 2, "taken={taken}: {texts:?}");
+    let result = format!("({child}) finished: completed");
+    assert_eq!(texts[1].matches(&result).count(), 1, "{texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// The load of the reports is slow. When it hangs at the reports, the tab opens
+/// without them, and they start a turn when they come. When it hangs at the row of
+/// the tab, the reopen waits: its end would change the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_load_of_the_reports_does_not_lose_the_wake() {
+    tokio::join!(Box::pin(slow_load(false)), Box::pin(slow_load(true)));
+}
+
+async fn slow_load(at_the_row: bool) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let child = finished_delegate(&rig, tab).await;
+    short_notices(&mut rig);
+    rig.restart().await;
+    let (opening, open) = rig.probe.opening.arm(tab);
+    open.send(()).unwrap();
+    let gates = &rig.inner().gates;
+    let gate = [&gates.load_read, &gates.load_row][usize::from(at_the_row)];
+    let (reached, go) = gate.arm(tab);
+    rig.kernel.start_restart_recovery();
+    reached.await.unwrap();
+    if at_the_row {
+        // Longer than the wait for the reports. A slow machine can only hide a fault here.
+        let early = tokio::time::timeout(Duration::from_secs(7), opening).await;
+        assert!(early.is_err(), "the reopen went on without the row");
+    } else {
+        // The reopen gives up its wait, and recovery ends.
+        rig.kernel.release_startup_wakes().await;
+        assert!(rig.kernel.sessions.is_live(tab) && rig.away(tab).is_none());
+        assert_eq!(rig.queued(tab), Vec::<SessionId>::new());
+    }
+    go.send(()).unwrap();
+    rig.kernel.release_startup_wakes().await;
+    let texts = turn_texts(&rig, tab, 1).await;
+    let result = format!("({child}) finished: completed");
+    assert_eq!(texts[0].matches(&result).count(), 1, "{texts:?}");
     rig.kernel.shutdown().await;
 }
 
