@@ -963,6 +963,12 @@ async fn acp_steer_stores_input_after_link_loss() {
 
 #[tokio::test(start_paused = true)]
 async fn acp_send_resumes_after_cancel_grace() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,fleet_harness_acp=warn")
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
     let (session, mut events, _peer, ..) = steer_fixture(STEER_CAP, false).await;
     session.interrupt().await.unwrap();
     while !matches!(
@@ -972,6 +978,13 @@ async fn acp_send_resumes_after_cancel_grace() {
     let input = TurnInput::text("next");
     let next = session.start_turn(TurnId::new(), input).await;
     assert!(next.is_ok(), "ordinary send: {next:?}");
+
+    // The log does not hold the agent's session id.
+    let shared = &session.shared;
+    let (stalled, _) = watch::channel(false);
+    stall_action(shared, stalled)(shared.route_token.load(Ordering::Acquire));
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    assert!(!log.contains("synthetic-session"), "{log}");
 }
 
 #[tokio::test(start_paused = true)]

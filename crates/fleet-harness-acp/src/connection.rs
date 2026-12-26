@@ -178,7 +178,7 @@ pub struct AgentCaps {
     pub login_hint: Option<String>,
     /// The `_meta` key under which the agent takes a system-prompt append
     /// (`_meta.<key>.systemPrompt.append` advertised as `true`; `agy` uses
-    /// `antigravity`).
+    /// `antigravity`). Fleet sends it back, so it is kept as it came.
     pub system_prompt_meta: Option<String>,
 }
 
@@ -1065,7 +1065,7 @@ impl Task {
                         if caps.steer && !agent.require_model {
                             conn.prompts.enable_reattach();
                         }
-                        tracing::debug!(agent = %agent_id, caps = ?(!conn.key.routed).then_some(&caps), "ACP agent initialized");
+                        tracing::debug!(agent = %agent_id, caps = %shown_caps(&conn, &caps), "ACP agent initialized");
                         let _ = state.send(ConnState::Ready(Arc::new(Up {
                             cx: cx.clone(),
                             caps,
@@ -1204,6 +1204,14 @@ fn record_process_exit(prompts: &ProcessPrompts, exit: Option<ExitKind>) {
     }
 }
 
+fn shown_caps(conn: &Connection, caps: &AgentCaps) -> String {
+    let mut shown = format!("{:?}", (!conn.key.routed).then_some(caps));
+    if let Some(publications) = &conn.publications {
+        publications.redact(&mut shown);
+    }
+    shown
+}
+
 fn crash_message(
     conn: &Connection,
     exit: Option<ExitKind>,
@@ -1338,7 +1346,6 @@ async fn initialize(
             .agent_name
             .iter_mut()
             .chain(&mut advertised.agent_version)
-            .chain(&mut advertised.system_prompt_meta)
         {
             publications.redact(text);
         }
@@ -1502,6 +1509,24 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadBuf};
     use tokio::sync::{mpsc, oneshot};
+
+    #[test]
+    fn shown_capabilities_hold_no_credential() {
+        let key = "synthetic-key";
+        let mut conn = Connection::in_memory(Duration::from_secs(1));
+        let fixture = Arc::get_mut(&mut conn).unwrap();
+        let credential = Some(Secret::new(key));
+        fixture.publications = Some(Arc::new(Publications::with_credential(credential)));
+        let mut caps = AgentCaps {
+            system_prompt_meta: Some(key.into()),
+            ..AgentCaps::default()
+        };
+        let shown = shown_caps(&conn, &caps);
+        caps.system_prompt_meta = Some("[redacted]".into());
+        assert_eq!(shown, format!("{:?}", Some(&caps)));
+        Arc::get_mut(&mut conn).unwrap().key.routed = true;
+        assert_eq!(shown_caps(&conn, &caps), "None");
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum AgentEnd {

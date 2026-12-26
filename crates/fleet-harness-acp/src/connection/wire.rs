@@ -789,6 +789,21 @@ mod tests {
             Publications::with_credential(Some(Secret::new(secret))).redact(&mut text);
             assert_eq!(text, safe, "a short value was matched");
         }
+        // A secret with the text of a field Fleet reads: the field stays.
+        for field in [
+            "steerRefused",
+            "quotaResetTimeStamp",
+            "quotaResetDelay",
+            "reset_seconds",
+            "reset_time",
+            "retryDelay",
+        ] {
+            let bridge = Publications::with_credential(Some(Secret::new(field)));
+            let mut data = json!({"_meta":{(field):true}, (format!("{field}!")):field});
+            bridge.redact_data(&mut data);
+            let expected = json!({"_meta":{(field):true}, "[redacted]!":"[redacted]"});
+            assert_eq!(data, expected, "{field}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
