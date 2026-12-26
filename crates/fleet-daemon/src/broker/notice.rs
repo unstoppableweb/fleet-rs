@@ -168,13 +168,14 @@ fn line(e: &NoticeEntry) -> String {
             "; its session has ended, so it cannot be continued; \
              call fleet_delegate_output to see how far it got",
         );
-    } else if because(e, CUT[1]) {
+    } else if restarted(e) && because(e, CUT[1]) {
         s.push_str(
-            "; Fleet tries to continue it by itself, so send it no message now. If fleet_delegates \
-             still shows it as stopped when you have no other work, call fleet_delegate_message",
+            "; Fleet may continue it by itself, so send it no message now. When you have no other \
+             work, look at fleet_delegates before you end your turn: if it still shows it as \
+             stopped, call fleet_delegate_message",
         );
-    } else if because(e, CUT[2]) {
-        s.push_str("; a later run continued it, so send it no message for that");
+    } else if restarted(e) && because(e, CUT[2]) {
+        s.push_str("; a later run of it exists: check it in fleet_delegates before you message it");
     } else if restarted(e) {
         s.push_str(
             "; its session is kept: call fleet_delegate_message to continue it, \
@@ -2466,15 +2467,14 @@ mod tests {
 
     #[test]
     fn failed_turn_with_restart_reason_does_not_wake_or_use_ended_text() {
-        let mut e = entry("job", DelegationStatus::Failed, 1);
-        e.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
-        assert!(!left_by_restart(&e));
-        let text = notice_text(std::slice::from_ref(&e));
-        assert!(
-            text.contains("finished: failed (daemon_restarted_ended)"),
-            "{text}"
-        );
-        assert!(!text.contains("its session has ended"), "{text}");
+        for word in [DAEMON_RESTARTED_ENDED, CUT[1], CUT[2]] {
+            let mut e = entry("job", DelegationStatus::Failed, 1);
+            e.reason = Some((word.into(), false));
+            assert!(!left_by_restart(&e));
+            let text = notice_text(std::slice::from_ref(&e));
+            let end = format!("finished: failed ({word}); call fleet_delegate_output for details");
+            assert!(text.ends_with(&end), "{text}");
+        }
     }
 
     #[test]

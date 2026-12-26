@@ -28159,12 +28159,20 @@ async fn second_restart_leaves_a_delegate(crash: bool) {
     rig.kernel.shutdown().await;
 }
 
-/// Three delegates that a restart cut. A tab in a turn reads that Fleet tries to
-/// continue them, and an idle tab reads later that a run continued them. The
-/// agent is told to do it only when nobody else does.
+/// Three delegates that a restart cut. A tab in a turn reads that Fleet may
+/// continue them. Later a tab reads that a run of them exists, also when that run
+/// never reached the agent or does other work. Else the agent is to continue them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_report_says_who_continues_a_cut_delegate() {
-    for case in ["in a turn", "idle", "refused", "manual"] {
+    for case in [
+        "in a turn",
+        "in a turn, refused",
+        "idle",
+        "idle, the run fails",
+        "refused",
+        "manual",
+        "manual, a message",
+    ] {
         Box::pin(who_continues(case)).await;
     }
 }
@@ -28172,6 +28180,15 @@ async fn a_restart_report_says_who_continues_a_cut_delegate() {
 async fn who_continues(case: &str) {
     // Its turn goes on until something cuts it.
     const STILL: &str = "fake:chunks=9000,interval_ms=600000";
+    const MAY: &str = "Fleet may continue it by itself, so send it no message now. When you have \
+        no other work, look at fleet_delegates before you end your turn: if it still shows it as \
+        stopped, call fleet_delegate_message";
+    const LATER: &str =
+        "a later run of it exists: check it in fleet_delegates before you message it";
+    const KEPT: &str = "its session is kept: call fleet_delegate_message to continue it, \
+        or fleet_delegate_output to see how far it got";
+    let in_turn = case.starts_with("in a turn");
+    let idle = case.starts_with("idle");
     let mut rig = Rig::new().await;
     enable_cutover(&rig).await;
     let tab = rig.root_with("fake:chunks=1,steer=1").await;
@@ -28179,53 +28196,56 @@ async fn who_continues(case: &str) {
     for _ in 0..3 {
         cut.push(rig.delegate(tab, STILL, "work").await);
     }
-    match case {
-        "in a turn" => {
-            rig.send(tab, "!wait").await;
-            wait_for("the tab waits in its turn", || async {
-                rig.kernel.sessions.in_native_wait(tab).then_some(())
-            })
-            .await;
-        }
+    if in_turn {
+        rig.send(tab, "!wait").await;
+        wait_for("the tab waits in its turn", || async {
+            rig.kernel.sessions.in_native_wait(tab).then_some(())
+        })
+        .await;
+    }
+    if case.ends_with("refused") {
         // Recovery cannot start a run in this tree.
-        "refused" => rig.limits.max_tree_queue = 0,
-        "manual" => {
-            let manual = Some(fleet_core::model::OnRestart::Manual);
-            rig.kernel.deps.on_restart.set(manual).await.unwrap();
-        }
-        _ => {}
+        rig.limits.max_tree_queue = 0;
+    }
+    if case.starts_with("manual") {
+        let manual = Some(fleet_core::model::OnRestart::Manual);
+        rig.kernel.deps.on_restart.set(manual).await.unwrap();
+    }
+    if case == "idle, the run fails" {
+        // The run exists, and then its agent does not open.
+        *rig.probe.fail_open.lock() = Some(cut[0]);
     }
 
     Box::pin(next_daemon(&mut rig, None)).await;
-    let (turns, advice) = match case {
-        "in a turn" => (2, "Fleet tries to continue it by itself, so send it no"),
-        "idle" => (
-            1,
-            "a later run continued it, so send it no message for that",
-        ),
-        _ => (
-            1,
-            "its session is kept: call fleet_delegate_message to continue it",
-        ),
+    // The advice and the number of runs of the first delegate and of the others.
+    let (advice, runs) = match case {
+        "in a turn" => ([MAY, MAY], [2, 2]),
+        "in a turn, refused" => ([MAY, MAY], [1, 1]),
+        "manual, a message" => ([LATER, KEPT], [2, 1]),
+        _ if idle => ([LATER, LATER], [2, 2]),
+        _ => ([KEPT, KEPT], [1, 1]),
     };
     // The first turn can be built before recovery is over, so without the release.
-    if case == "manual" {
+    if case.starts_with("manual") {
         rig.kernel.worktrees.wait_ready().await.unwrap();
-        rig.person_writes(tab, "what happened?").await;
     }
-    if case != "in a turn" {
+    if case == "manual, a message" {
+        rig.resume(tab).await;
+        let args = json!({"delegate": cut[0], "message": "do something else"});
+        rig.tool(tab, "fleet_delegate_message", args).await;
+    }
+    if case == "refused" || idle {
         rig.kernel.release_startup_wakes().await;
     }
-    if case == "refused" {
-        rig.person_writes(tab, "what happened?").await;
-    }
-    if case == "idle" {
+    if idle {
         assert_eq!(rig.user_texts(tab).await, Vec::<String>::new());
-        wait_for("the first delegate works again", || async {
-            matches!(rig.state(cut[0]).await, SessionState::Running { .. }).then_some(())
-        })
-        .await;
-        rig.kernel.sessions.interrupt(cut[0]).await.unwrap();
+        if case == "idle" {
+            wait_for("the first delegate works again", || async {
+                matches!(rig.state(cut[0]).await, SessionState::Running { .. }).then_some(())
+            })
+            .await;
+            rig.kernel.sessions.interrupt(cut[0]).await.unwrap();
+        }
         wait_for("its second run is over", || async {
             let over = !rig.inner().state.lock().runs.contains_key(&cut[0]);
             (over && rig.queued(tab).len() == 4).then_some(())
@@ -28233,7 +28253,10 @@ async fn who_continues(case: &str) {
         .await;
         let delivery = rig.inner().deliver_now(tab).await;
         assert_eq!(delivery, Some(Delivery::Delivered));
+    } else if !in_turn {
+        rig.person_writes(tab, "what happened?").await;
     }
+    let turns = if in_turn { 2 } else { 1 };
     let texts = wait_for("the tab has its report", || async {
         let texts = rig.user_texts(tab).await;
         (texts.len() == turns).then_some(texts)
@@ -28241,18 +28264,22 @@ async fn who_continues(case: &str) {
     .await;
     let text = texts.last().unwrap();
     let start = "was interrupted before it finished: the daemon restarted;";
-    for delegate in &cut {
-        let line = format!("({delegate}) {start} {advice}");
+    for (index, delegate) in cut.iter().enumerate() {
+        let line = format!("({delegate}) {start} {}\n", advice[index.min(1)]);
         assert_eq!(text.matches(&line).count(), 1, "{case}: {text}");
     }
     assert_eq!(text.matches(start).count(), 3, "{case}: {text}");
+    let failed = text.matches(") finished: failed").count();
+    assert_eq!(
+        failed,
+        usize::from(case.ends_with("fails")),
+        "{case}: {text}"
+    );
 
-    // One more run each, or none.
     rig.kernel.release_startup_wakes().await;
-    let run = if turns == 2 || case == "idle" { 2 } else { 1 };
-    for delegate in cut {
+    for (index, delegate) in cut.into_iter().enumerate() {
         let generation = record(&rig, tab, delegate).await.generation;
-        assert_eq!(generation, run, "{case}");
+        assert_eq!(generation, runs[index.min(1)], "{case}");
     }
     rig.kernel.shutdown().await;
 }

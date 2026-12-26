@@ -10526,10 +10526,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     finished", or "N delegates reported (K interrupted because the daemon
     restarted)" when mixed). For each delegate that the restart cut, the text says
     what Fleet knows when the turn is built (`Inner::mark_cut`). A delegate with
-    a later run: that run continued it, so the parent sends no message. While
-    automatic recovery is not over (`State::startup_wakes`): Fleet tries to
-    continue it, and `fleet_delegates` shows whether it did. This is no promise,
-    because the turn of a parent is built before recovery reaches its delegates.
+    a later run: such a run exists, and the parent looks at it before it sends a
+    message. The run can be refused before it reaches the agent, or come from
+    another message, so the text does not say that it continued the work. While
+    automatic recovery is not over (`State::startup_wakes`): Fleet may continue
+    it. The hold is for the whole start and says nothing about one delegate, so
+    the parent looks at `fleet_delegates` before it ends its turn.
     In all other cases, also with manual recovery: its session is kept, and a
     `fleet_delegate_message` starts its next generation on the same
     conversation. A delegate that had to be stopped at shutdown (it could not
