@@ -2301,6 +2301,7 @@ pub(crate) enum SessionCommand {
         steer: bool,
         /// Start now if idle; on a busy top-level session hold nonempty text for
         /// the next turn instead of steering. A held receipt returns even with --wait.
+        /// A Claude session that still has a late steer can lose the held text.
         #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
         next_turn: bool,
         /// Retry a start or queued send, not a steer. A key prevents holding.

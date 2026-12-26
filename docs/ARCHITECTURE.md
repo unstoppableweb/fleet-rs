@@ -644,7 +644,14 @@ daemon restart without a persisted counter or deleted-child records.
 
     A shutdown or crash record resumed with continuation gets one System turn:
     "The fleet daemon restarted and interrupted your last turn. Continue
-    where you left off." Held delegate reports lead this turn just as they
+    where you left off. If all of that work was already complete, do not do it
+    again: give its result once more. If you are not sure, check the state
+    first (files, branch, tasks) and then go on." The record keeps `mid_turn`
+    also when the turn completed during the shutdown, and the text covers this
+    case: the outcome does not decide, because without this turn a waiting
+    delegate could stay stopped, an unread report would not wake its parent,
+    and a routed 429 that reads as `Completed` would not be continued.
+    Held delegate reports lead this turn just as they
     lead a person's message, with the same claim rollback if rejected. Its
     record stays until the actor accepts the turn. A continuation
     waits up to 30 s when the actor or resumed native harness refuses it as
@@ -1730,7 +1737,9 @@ daemon restart without a persisted counter or deleted-child records.
     before enqueueing. Overflow refuses the send without changing the queue.
     Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
-    If the send cannot start, Fleet posts a notice. If pending delegate reports
+    If the send cannot start, Fleet posts a notice in this session. The session that sent
+    the message gets it too, one time, with its first words, in its transcript: best effort,
+    without a new turn there; it may not arrive at a shutdown or a crash. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
     A sender guard refusal skips only that message. An attempted start that is

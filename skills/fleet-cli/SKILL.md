@@ -674,7 +674,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Steer a running turn | `fleet session steer <ses> "text"` (`-` reads stdin; `--attach PATH`, `--json`) |
 | Conditional delivery | `fleet session send <ses> - --if-state idle,parked` |
 | Start or steer atomically | `fleet session send <ses> - --steer --if-state idle,parked,running` |
-| Start now or hold behind a busy turn | `fleet session send <ses> - --next-turn` |
+| Start now or hold behind a busy turn (not for Claude) | `fleet session send <ses> - --next-turn` |
 | Follow-up message | `fleet session send <ses> "text" --wait` (`-` reads stdin) |
 | Attach files to it | `fleet session send <ses> "text" --attach shot.png --attach log.txt` |
 | Name the sending program | `fleet session send <ses> - --source "fleet board"` (or `FLEET_SEND_SOURCE`): fleet records the name as the message's source label, and a desktop app that shows sources shows "Sent from fleet board" above it. Display text only, at most 40 characters. Fleet keeps the label only for a person's send: an agent's label is dropped, and its source names the agent's session. |
@@ -1291,7 +1291,7 @@ delegate reports it missed in front, marked `[delegate update]`; one that cannot
 refused with the reason).
 Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. An ACP agent that advertises steering support at initialization takes one steer per running turn. When too many steers wait (Claude: eight), the next one is refused as "not sent" (exit 1): send it again later. Other ACP agents, and the Antigravity preset, return `Unsupported` (exit 5). For them, wait for the ACP turn to end or interrupt it, then send the message. A raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
 
-Use `fleet session send <ses> "text" --next-turn` for Claude, Codex or ACP.
+Use `fleet session send <ses> "text" --next-turn` for Codex or ACP.
 It starts normally when idle. A busy top-level session holds the text for
 its next turn without steering. This works for agent callers too. Do not
 combine it with `--steer`, `--attach` or `--idempotency-key`. If supplied,
@@ -1303,7 +1303,9 @@ The daemon holds at most 64 messages and 1 MiB of encoded input in total.
 Within that total, non-person callers together may hold 32 messages and 512 KiB.
 An interrupted or failed predecessor, stop or shutdown cancels the hold.
 Fleet sends a held message when its turn can start. If the turn cannot start,
-Fleet posts a notice.
+Fleet posts a notice in this session and in the session that sent the message.
+Do not use `--next-turn` with a Claude session: if it still has a late steer at the end
+of a turn, the held text can be lost or get the answer of the steer. Use the message tool.
 Empty text cannot be held. If a sender loses permission, Fleet skips only
 that message. A refused start cancels later holds with a notice for each.
 

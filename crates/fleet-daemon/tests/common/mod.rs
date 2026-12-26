@@ -29,7 +29,8 @@ pub const EVENT_WAIT: Duration = Duration::from_secs(120);
 pub struct GitLog {
     pub log: PathBuf,
     pub wrapper: PathBuf,
-    /// While this file exists, each `git status` waits after it is logged.
+    /// While this file exists, each `git status` waits after it is logged, one
+    /// minute at most: a test that is killed leaves no process.
     pub hold: PathBuf,
 }
 
@@ -69,7 +70,7 @@ impl GitLog {
         std::fs::write(
             &wrapper,
             format!(
-                "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >> '{}'\ncase \" $* \" in *\" status \"*) while [ -e '{}' ]; do sleep 0.05; done;; esac\nexec '{}' \"$@\"\n",
+                "#!/bin/sh\n[ \"$1\" = __warm_up__ ] && exit 0\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >> '{}'\ncase \" $* \" in *\" status \"*) i=0; while [ -e '{}' ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done;; esac\nexec '{}' \"$@\"\n",
                 log.display(),
                 hold.display(),
                 real.display()
