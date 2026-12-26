@@ -217,8 +217,18 @@ async fn messaging_requires_the_person() {
             }),
         })
     };
+    let change = crate::remote_state::slack_mode("full_access");
+    let internal = RequestCtx::internal();
+    let error = daemon
+        .kernel
+        .handle(&internal, change.clone())
+        .await
+        .expect_err("internal change");
+    assert_eq!(error.code, ErrorCode::Unauthorized);
     for caller in [
         remote(RemoteKind::Browser, false),
+        Caller::Remote(RemoteCaller { controller: None }),
+        remote(RemoteKind::Hosted, false),
         Caller::Session(SessionCaller {
             session: Some(SessionId::new()),
             harness: None,
@@ -231,6 +241,7 @@ async fn messaging_requires_the_person() {
         for body in [
             RequestBody::GetRemoteMessaging,
             RequestBody::SetRemoteMessaging(MessagingChange::Master { enabled: false }),
+            change.clone(),
         ] {
             let method = body.method();
             let error = daemon.kernel.handle(&ctx, body).await.expect_err(method);

@@ -2435,9 +2435,23 @@ Turning it ON again resumes channels whose own switch is ON and that have a work
 Supply at least one option. Omitted options keep their values. Use the worktree ID from `fleet wt list`.
 `--clear-worktree` removes the worktree. `--clear-model` removes the model choice. Do not set and clear the same field together.
 Each channel starts off and needs both switches on and a worktree. The model is optional.
+Only the local person can run `fleet remote messaging channel slack --permission-mode ask|accept_edits|full_access`.
+Use `--permission-mode` alone. It sets the mode for new Slack chats and the limit for each send.
+Sign in to Canopy before you raise the mode. Other accounts and signed-out users see `ask`.
+Sign in with the same account to use the raise again. A new raise replaces it. Set `ask` to clear it, even after sign-out.
+`ask` is the default. A Slack message can read files. Edits and untrusted commands need approval.
+`accept_edits` permits edits and commands in the workspace without approval.
+With `full_access`, a Slack message that reaches this computer can run any command with your account without approval.
+Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
+A chat that was raised keeps its level after the raise ends; until a later version, Fleet can continue interrupted work there at that level.
+With `--json`, a successful change to `accept_edits` or `full_access` prints this warning on stderr only.
+Stdout contains one settings object.
+Fleet checks the hosted Slack client, not the Slack author.
+Fleet refuses a send above the limit. It does not change an existing chat's mode.
+A lower limit or either switch in the off position cancels pending sends. A running turn continues.
 Each command shows the master switch and the three supported channels. Use `--json` for the full record.
-The help lists starting limits only: text 4,000 characters, 3 sessions per channel, 1 message per 2 seconds per channel.
-Fleet does not store or enforce these limits. It does not deliver messages yet.
+Only Slack has a permission mode. The table shows `-` for the other services.
+Only Slack delivers messages. Slack limits are 4,000 characters, 3 sessions and 1 attempt per 2 seconds.
 
 The person runs `fleet remote pair` in their own terminal.
 Pair opens a ten-minute pairing window and prints the link and its expiry on stdout.

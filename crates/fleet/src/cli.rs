@@ -12,7 +12,7 @@ use fleet_core::capabilities::SelectChoice;
 use fleet_core::limits::{LimitKey, LimitSetting};
 use fleet_core::model::{HarnessKind, InterruptionCause, OnRestart, PermissionMode};
 use fleet_core::plugins::{ExtensionConsent, ExtensionMode, SkillRef};
-use fleet_core::remote::MessagingChannel;
+use fleet_core::remote::{MessagingChannel, MessagingMode};
 use fleet_core::setting_sources::SettingSources;
 use fleet_protocol::SessionStateKind;
 
@@ -602,7 +602,8 @@ pub(crate) enum McpServerCommand {
 pub(crate) const MESSAGING_NOTE: &str = "\
 Master kill switch: ON by default, enables nothing by itself, stops every channel at once when OFF.\n\
 Turning it ON again resumes channels whose own switch is ON and that have a worktree.\n\
-Fleet does not deliver messages yet.";
+Only Slack can deliver messages. The permission mode applies to new chats and limits each send.\n\
+Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
 
 /// `fleet remote`.
 #[derive(Debug, Subcommand)]
@@ -611,8 +612,7 @@ pub(crate) enum RemoteCommand {
     Status,
     /// Show or change messaging settings. Only the person can run this command.
     ///
-    /// Starting limits: text 4,000 characters, 3 sessions per channel, 1 message per 2 seconds per channel.
-    /// Fleet does not store or enforce these limits.
+    /// Starting limits for Slack: 4,000 characters, 3 sessions, 1 attempt per 2 seconds.
     #[command(after_help = MESSAGING_NOTE)]
     Messaging {
         #[command(subcommand)]
@@ -659,11 +659,25 @@ pub(crate) enum MessagingCommand {
     },
     /// Change one channel. Omitted options keep their values.
     #[command(group(ArgGroup::new("change").required(true).multiple(true).args([
-        "enabled", "worktree", "clear_worktree", "model", "clear_model"
+        "enabled", "worktree", "clear_worktree", "model", "clear_model", "permission_mode"
     ])))]
     Channel {
         #[arg(value_parser = messaging_channel, value_name = "slack|telegram|discord")]
         channel: MessagingChannel,
+        /// Set the mode for new Slack chats and the limit for each send. Use this option alone.
+        /// Sign in to Canopy before you raise the mode. The raise applies only to that account.
+        /// With --json, a successful raise prints the warning on stderr and the settings on stdout.
+        ///
+        /// ask: A Slack message can read files. Edits and untrusted commands need approval.
+        ///
+        /// accept_edits: A Slack message can edit files and run commands in the workspace without approval.
+        /// Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
+        ///
+        /// full_access: A Slack message that reaches this computer can run any command with your account without approval.
+        /// Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
+        #[arg(long, value_parser = messaging_mode, value_name = "ask|accept_edits|full_access",
+            conflicts_with_all = ["enabled", "worktree", "clear_worktree", "model", "clear_model"])]
+        permission_mode: Option<MessagingMode>,
         #[arg(long, value_enum)]
         enabled: Option<MessagingSwitch>,
         #[arg(long, value_name = "ID")]
@@ -683,6 +697,10 @@ pub(crate) enum MessagingCommand {
 pub(crate) enum MessagingSwitch {
     On,
     Off,
+}
+
+fn messaging_mode(name: &str) -> Result<MessagingMode, &'static str> {
+    serde_json::from_value(name.into()).map_err(|_| "Choose ask, accept_edits or full_access.")
 }
 
 fn messaging_channel(name: &str) -> Result<MessagingChannel, &'static str> {

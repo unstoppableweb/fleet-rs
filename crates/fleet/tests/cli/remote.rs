@@ -23,27 +23,37 @@ fn status_defaults_to_off_and_devices_are_an_array() {
 
 #[test]
 fn messaging_shows_and_updates_one_channel_at_a_time() {
-    let fleet = Fleet::new_as_person();
+    let (fleet, _stub) = signed_in_person();
     let help = fleet.ok(&["remote", "messaging", "--help"]);
     assert!(help.contains("Starting limits"));
     let initial = fleet.json(&["remote", "messaging"]);
     assert_eq!(initial["master"], true);
+    assert_eq!(
+        initial["channels"]["slack"]["permission_mode"], "ask",
+        "Initial Slack mode"
+    );
     assert_eq!(initial, fleet.json(&["remote", "messaging", "show"]));
     let tree = fleet_core::WorktreeId::new().to_string();
     let slack = ["remote", "messaging", "channel", "slack"];
+    let help_mode = fleet.ok(&[&slack[..], &["--help"]].concat());
+    let words = help_mode.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("run any command with your account"));
     for options in [
         &[][..],
         &["--worktree", tree.as_str(), "--clear-worktree"],
         &["--clear-model", "--model", "chat"],
+        &["--permission-mode", "plan"],
+        &["--permission-mode", "full_access", "--enabled", "on"],
     ] {
         let invalid = fleet.output(&[&slack[..], options].concat());
         assert_eq!(invalid.status.code(), Some(2));
     }
     fleet.json(&[&slack[..], &["--enabled", "on", "--worktree", &tree]].concat());
+    fleet.json(&[&slack[..], &["--permission-mode", "accept_edits"]].concat());
     let updated = fleet.json(&[&slack[..], &["--model", "chat\nmodel"]].concat());
     assert_eq!(
         updated["channels"]["slack"],
-        json!({"enabled": true, "worktree": tree, "model": "chat\nmodel"})
+        json!({"enabled": true, "worktree": tree, "model": "chat\nmodel", "permission_mode":"accept_edits"})
     );
     let off = fleet.json(&["remote", "messaging", "master", "off"]);
     assert_eq!(off["master"], false);
@@ -59,8 +69,15 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
     }
     assert!(text.lines().any(|line| {
         line.split_whitespace()
-            .eq(["slack", "on", &tree, "chat?model"])
+            .eq(["slack", "on", &tree, "chat?model", "accept_edits"])
     }));
+    for service in ["telegram", "discord"] {
+        let row = text.lines().find(|line| line.starts_with(service)).unwrap();
+        assert!(
+            row.split_whitespace().eq([service, "off", "-", "-", "-"]),
+            "Non-Slack mode"
+        );
+    }
     assert_eq!(
         fleet.json(&["remote", "messaging", "master", "on"]),
         updated
@@ -68,14 +85,58 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
     let no_model = fleet.json(&[&slack[..], &["--clear-model"]].concat());
     assert_eq!(
         no_model["channels"]["slack"],
-        json!({"enabled": true, "worktree": tree, "model": null})
+        json!({"enabled": true, "worktree": tree, "model": null, "permission_mode":"accept_edits"})
     );
     let no_tree = fleet.json(&[&slack[..], &["--clear-worktree"]].concat());
     assert_eq!(
         no_tree["channels"]["slack"],
-        json!({"enabled": true, "worktree": null, "model": null})
+        json!({"enabled": true, "worktree": null, "model": null, "permission_mode":"accept_edits"})
     );
     assert_eq!(fleet.json(&["remote", "messaging", "show"]), no_tree);
+}
+
+#[test]
+fn messaging_raise_names_who_gets_the_level() {
+    let (fleet, _stub) = signed_in_person();
+    let slack = ["remote", "messaging", "channel", "slack"];
+    let warning = "Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
+    let mut expected = fleet.json(&["remote", "messaging"]);
+    let line = format!("{warning}\n");
+    for mode in ["accept_edits", "full_access", "ask"] {
+        let args = [&slack[..], &["--permission-mode", mode, "--json"]].concat();
+        let result = fleet.output(&args);
+        assert!(result.status.success());
+        expected["channels"]["slack"]["permission_mode"] = mode.into();
+        let settings: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(settings, expected);
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        let message = if mode == "ask" { "" } else { line.as_str() };
+        assert_eq!(stderr, message, "JSON warning: {mode}");
+    }
+    let output = fleet.ok(&[&slack[..], &["--permission-mode", "full_access"]].concat());
+    assert!(output.contains(warning), "Slack raise warning");
+    let edit = fleet.output(&[&slack[..], &["--model", "small", "--json"]].concat());
+    assert!(edit.status.success() && edit.stderr.is_empty());
+    let help = fleet.ok(&[&slack[..], &["--help"]].concat());
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(words.matches(warning).count(), 2);
+}
+
+#[test]
+fn messaging_refuses_a_raise_without_sign_in() {
+    let fleet = Fleet::new_as_person();
+    let slack = ["remote", "messaging", "channel", "slack"];
+    let change = |mode| [&slack[..], &["--permission-mode", mode]].concat();
+    let result = fleet.output(&change("full_access"));
+    assert_eq!(result.status.code(), Some(1), "Signed-out raise");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Sign in to Canopy"));
+    let mut args = change("full_access");
+    args.push("--json");
+    let refused = fleet.output(&args);
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&refused.stderr), "");
+    let settings = fleet.json(&change("ask"));
+    assert_eq!(settings["channels"]["slack"]["permission_mode"], "ask");
 }
 
 #[test]
@@ -129,18 +190,18 @@ fn pair_requires_a_terminal_unless_json_and_a_live_host() {
     );
 }
 
-#[test]
-fn pair_json_prints_link_first_and_eof_or_ctrl_c_closes_window() {
-    let fleet = Fleet::new();
+fn signed_in_person() -> (Fleet, CanopyStub) {
+    let home = Fleet::temp_home();
     let stub = CanopyStub::new();
     std::fs::write(
-        fleet.home.path().join("config.toml"),
+        home.path().join("config.toml"),
         format!(
             "[canopy]\norigin = {}\n",
             serde_json::to_string(&stub.origin).unwrap()
         ),
     )
     .unwrap();
+    let fleet = Fleet::person_in(home);
     let mut login = fleet
         .cmd(&["canopy", "login", "--no-browser", "--json"])
         .stdin(Stdio::piped())
@@ -163,6 +224,12 @@ fn pair_json_prints_link_first_and_eof_or_ctrl_c_closes_window() {
     stdin.flush().unwrap();
     let (status, _, _) = collect_login(login, stdout, stdin);
     assert!(status.success());
+    (fleet, stub)
+}
+
+#[test]
+fn pair_json_prints_link_first_and_eof_or_ctrl_c_closes_window() {
+    let (fleet, _stub) = signed_in_person();
     assert_eq!(fleet.json(&["remote", "enable"])["enabled"], true);
 
     for ctrl_c in [false, true] {

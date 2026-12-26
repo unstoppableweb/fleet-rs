@@ -12702,6 +12702,11 @@ It sends a device update when the name changes.
   The default name is `<hostname> (fleet)`.
 - `remote.messaging/<origin key>` stores a master switch (on by default) and
   Slack, Telegram and Discord settings (off, no worktree or model by default).
+  A missing or unknown Slack `permission_mode` means `ask`. The daemon keeps other channels' values unchanged.
+  A raise to `accept_edits` or `full_access` requires sign-in. The record binds one raise to that Canopy account.
+  A permission change takes effect at its account check. A sign-out during its write acts like a sign-out after it: the raise is stored for that account and is not active.
+  Other accounts and signed-out users get `ask`. The original account keeps the raise until the person replaces or clears it.
+  Messaging responses show the effective Slack mode, not the account ID.
   A channel needs the master switch, its own switch and a worktree.
   Missing channels default to off. The daemon settings store keeps distinct
   unknown channel keys and unknown fields on each channel. Unknown channels
@@ -12751,14 +12756,19 @@ Desktop and mobile controllers are refused.
 The signed v2 delegation binds `firstPartyClient` to the session. After hello,
 Telegram, Discord, webhook and disabled Slack reject `chat:command` with a constant reason.
 Only signed Slack sessions can send text to `slack-conversations`. `fleetd` calls the daemon
-directly, outside the remote method list. It checks the worktree in the store, starts Codex at
-`Ask` with the owner's model and checks live host authority and the `Ask` ceiling again at send.
+directly, outside the remote method list. The signature identifies the hosted Slack client, not the Slack author.
+The daemon checks the worktree in the store. New Codex chats use the owner's Slack model and permission mode.
+Each send checks live host authority and the highest mode of the session row, applied settings and running turn.
+The daemon refuses a session above the Slack limit. It never changes the session mode to fit the limit.
+A higher limit does not give a pending send more access. A lower limit cancels pending sends.
+If the owner disables Slack or the master switch, the daemon cancels pending sends and refuses new sends.
+These changes take effect only after a successful save. They do not stop a running turn.
 Text has remote source and system provenance. `remote.slack/<origin key>` maps each signed-in
 account's worktree and thread pairs to sessions across starts. Parked chats count toward the cap
 only while their worktree has a Ready row. Admission and the send check verify the checkout on a
 worker. Both require a registered Git admin directory. Enqueue holds the matching checkout index,
 daemon authority and both input locks through the queue write. A later external move is visible only after
-an index update. Plan and Ask permit messages. Higher modes do not. A refusal stops a new chat
+an index update. A refusal stops a new chat
 only if it is still unused. Accepted commands still count as sent if the reply is cancelled.
 `remote.external-root/<session id>` marks a root created from outside input. Fleet writes the mark
 before it saves a Slack-created session or a fork that inherits the mark. A fork checks and writes
@@ -12822,6 +12832,8 @@ settings. A change applies to the master switch or one channel. Omitted fields
 keep their values. A null worktree or model clears that field. The daemon trims
 the model and accepts 1 to 256 UTF-8 bytes. Unchanged settings cause no write
 or catalog event. Only the person can call these two methods.
+Only `Caller::Person` can set `scope: permission_mode` with `channel: slack` and `permission_mode`.
+The daemon refuses internal calls, including calls from the delegation broker. Older daemons reject the new scope.
 `set_remote_control`, `open_remote_pairing`, `close_remote_pairing`,
 `decide_remote_pairing`, `remove_remote_device` and `disconnect_remote_session`
 are person-only methods.
@@ -13173,10 +13185,16 @@ controller code over the stub relay.
   `fleet remote messaging master on|off` changes the master switch without changing channel settings.
   `fleet remote messaging channel <slack|telegram|discord>` sets one or more options for one channel:
   `--enabled on|off`, `--worktree ID` or `--clear-worktree`, and `--model MODEL` or `--clear-model`.
+  `fleet remote messaging channel slack --permission-mode ask|accept_edits|full_access` changes only the Slack mode.
+  With `full_access`, a Slack message that reaches this computer can run any command with the user's account without approval.
+  Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
+  A chat that was raised keeps its level after the raise ends; until a later version, Fleet can continue interrupted work there at that level.
   Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.
   `fleet remote status` and Remote Control changes return the full `RemoteControl` object.
   All `fleet remote messaging` commands return the full `RemoteMessaging` object.
+  With `--json`, a successful change to `accept_edits` or `full_access` prints the Slack warning on stderr only.
+  Stdout contains one settings object.
   Devices returns an array.
   Pair first returns `{link, expires_at}` as one JSON line.
   It then returns one JSON line per decision: `{request, approved, result: ok | expired}`.
