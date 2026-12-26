@@ -161,6 +161,22 @@ impl Gate {
         guard.as_ref().map(|_| action())
     }
 
+    /// Runs an operation on the pid under the gate lock, only while the child is
+    /// seen running. `None` once it exited or the gate is closed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn while_running<T>(
+        &self,
+        action: impl FnOnce(u32) -> std::io::Result<T>,
+    ) -> Option<std::io::Result<T>> {
+        let leader = self.leader.lock();
+        let pid = (*leader)?;
+        match sys::child_state(pid) {
+            ChildState::Running => Some(action(pid)),
+            ChildState::Exited | ChildState::NotOurs => None,
+            ChildState::Unknown => Some(Err(std::io::ErrorKind::Other.into())),
+        }
+    }
+
     /// Whether signals may still pass (the leader is unreaped).
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {

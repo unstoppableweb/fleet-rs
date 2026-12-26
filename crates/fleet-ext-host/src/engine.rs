@@ -2,14 +2,14 @@ use std::collections::HashMap;
 use std::thread;
 use std::time::Duration;
 
+use fleet_protocol::extension::{
+    DEADLINE_MS, FUEL, MAX_CORE_INSTANCES, MAX_LIFT, MAX_MEMORIES, MAX_MEMORY, MAX_STORES,
+    MAX_TABLE_ELEMENTS, MAX_TABLES, TICK_MS,
+};
 use serde::{Deserialize, Serialize};
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
 
-use crate::limits::{
-    DEADLINE_MS, FUEL, MAX_CORE_INSTANCES, MAX_LIFT, MAX_MEMORIES, MAX_MEMORY, MAX_STORES,
-    MAX_TABLE_ELEMENTS, MAX_TABLES, TICK_MS,
-};
 use crate::{Failure, Reply, preflight};
 
 wasmtime::component::bindgen!({

@@ -4089,6 +4089,9 @@ that harness is gone or at its usage limit and costs no model call.
   - The supervisor samples and records a child's identity while its gate
     is open. Deregistration removes the record that matches its token.
     A child that is already reaped gets no record.
+  - `Child::peak_memory` (Linux, macOS) and `Child::limit_address_space`
+    (Linux) use the pid only under the same gate lock, and only while the
+    child is seen running. They send no signal.
   - The restart's orphan sweep (`children.json`) signals nothing. It reads
     each record (identity: pid and start time) and finds it a survivor (the
     leader, or a member of its group that started no earlier, read with the
@@ -11396,6 +11399,9 @@ paths, precompiled code or plugin consent decisions. Its inputs are:
    `error` code. Output contains `tool` (`Ok` or `Err`), `panel` (nodes),
    or the string `event`. A trap removes only the affected store. A closed
    scope loses its state. End of input releases all stores and compiled code.
+
+The module `fleet_protocol::extension` holds all limits of the worker. A record
+of an earlier extension worker does not delay the start of an ACP adapter.
 
 One process has at most four stores. Each has one linear memory of at most
 64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.

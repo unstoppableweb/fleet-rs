@@ -318,6 +318,22 @@ impl Child {
         self.shared.kill_tree()
     }
 
+    /// The highest memory use of the child since its start, in bytes. `None` once
+    /// it exited or its gate is closed: then no signal can have an effect.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn peak_memory(&self) -> Option<io::Result<u64>> {
+        self.shared.gate.while_running(crate::sys::peak_memory)
+    }
+
+    /// Sets the address space limit of the running child and confirms it.
+    /// `None` once it exited.
+    #[cfg(target_os = "linux")]
+    pub fn limit_address_space(&self, bytes: u64) -> Option<io::Result<()>> {
+        self.shared
+            .gate
+            .while_running(|pid| crate::sys::limit_address_space(pid, bytes))
+    }
+
     /// Graceful stop: close stdin → wait `grace_stdin` → SIGTERM the group →
     /// wait `grace_term` → SIGKILL the group → reap. Stragglers in the group
     /// are killed (SIGKILL) when the leader exits, before it is reaped.
