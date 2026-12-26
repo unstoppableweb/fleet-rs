@@ -31,10 +31,14 @@ fn built() -> ExtWorkers {
 
 static KILLS: Mutex<Vec<(u32, thread::ThreadId)>> = Mutex::new(Vec::new());
 static PANICS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// Runs in the kill thread of the worker `pid` before its first attempt.
 pub(super) fn before_kill(pid: u32) {
     KILLS.lock().push((pid, thread::current().id()));
+    while BLOCKS.lock().contains(&pid) {
+        thread::sleep(Duration::from_millis(5));
+    }
     let mut panics = PANICS.lock();
     if let Some(index) = panics.iter().position(|&one| one == pid) {
         panics.remove(index);
@@ -93,12 +97,22 @@ impl Script {
         self.dir.path().join("worker")
     }
 
+    /// Blocks until the script has run [`READY`].
+    fn wait_until_ready(&self) {
+        let start = Instant::now();
+        while !self.program().with_extension("ready").exists() {
+            assert!(start.elapsed() < LONG, "the script is not ready");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn input(&self) -> usize {
         std::fs::read(self.program().with_extension("in")).map_or(0, |bytes| bytes.len())
     }
 }
 
 const SILENT: &str = "exec /bin/sleep 60";
+const READY: &str = ": > \"$0.ready\"\n";
 
 fn invoke() -> Value {
     json!({"op": "invoke", "scope": {"session": 1, "activation": 1},
@@ -308,7 +322,7 @@ fn a_long_gap_is_judged_before_the_new_check_is_stored() {
     assert_eq!(state.check(late), Some(End::Unsupervised));
 }
 
-static STALLED_CHECKS: AtomicUsize = AtomicUsize::new(0);
+static STALL: AtomicBool = AtomicBool::new(false);
 
 /// The answer does not wait for the signal gate, and a later good check does not
 /// clear the failure. The kill follows when the gate is free.
@@ -317,13 +331,14 @@ async fn a_watchdog_that_holds_the_gate_does_not_hold_the_answer() {
     let script = Script::new(SILENT);
     let mut workers = workers(&script.program());
     workers.sample = |child| {
-        if STALLED_CHECKS.fetch_add(1, Ordering::Relaxed) == 20 {
+        if STALL.swap(false, Ordering::Relaxed) {
             child.hold_gate(|| thread::sleep(Duration::from_secs(5)));
         }
         child.peak_memory()
     };
     let mut worker = workers.start(b"x").await.unwrap();
-    while STALLED_CHECKS.load(Ordering::Relaxed) < 20 {
+    STALL.store(true, Ordering::Relaxed);
+    while STALL.load(Ordering::Relaxed) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let begin = Instant::now();
@@ -341,7 +356,8 @@ static ENDING_CHECKS: AtomicUsize = AtomicUsize::new(0);
 /// The read fails while the child ends, and the exit is confirmed after that.
 #[tokio::test]
 async fn a_failed_check_of_an_ending_worker_is_not_the_cause() {
-    let script = Script::new("exit 0");
+    let wait = "while [ ! -e \"$0.go\" ]; do /bin/sleep 0.01; done; exit 0";
+    let script = Script::new(wait);
     let mut workers = workers(&script.program());
     workers.sample = |child| {
         if ENDING_CHECKS.fetch_add(1, Ordering::Relaxed) != 1 {
@@ -353,6 +369,7 @@ async fn a_failed_check_of_an_ending_worker_is_not_the_cause() {
         Some(Err(io::ErrorKind::Other.into()))
     };
     let mut worker = workers.start(b"x").await.unwrap();
+    std::fs::write(script.program().with_extension("go"), "").unwrap();
     all_slots_return(&workers).await;
     // Give the watchdog time to record its cause first.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -376,12 +393,12 @@ async fn a_dropped_exchange_ends_the_worker() {
 
 #[tokio::test]
 async fn unrequested_output_never_becomes_a_reply() {
-    let script = Script::new(&format!("/bin/sleep 0.2; printf x\n{SILENT}"));
+    let script = Script::new(&format!("/bin/sleep 0.2; printf x\n{READY}{SILENT}"));
     let workers = workers(&script.program());
     // The byte can also come together with the last reply of the start.
     let error = match workers.start(b"x").await {
         Ok(mut worker) => {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            script.wait_until_ready();
             worker.exchange(&invoke()).await.unwrap_err()
         }
         Err(error) => error,
@@ -402,7 +419,10 @@ async fn a_bad_reply_or_a_closed_pipe_ends_a_living_worker() {
             format!("/usr/bin/head -c 1 >/dev/null; {SILENT} >&-"),
             End::WorkerEnded,
         ),
-        ("exit 0".into(), End::WorkerEnded),
+        (
+            "/usr/bin/head -c 1 >/dev/null; exit 0".into(),
+            End::WorkerEnded,
+        ),
     ] {
         let script = Script::new(&then);
         let workers = workers(&script.program());
@@ -475,7 +495,12 @@ fn an_end_that_is_due_wins_over_a_ready_reply() {
         checked: now,
         stop: CancellationToken::new(),
     };
-    assert_eq!(good().take(|| Ok("reply")), Ok("reply"));
+    let mut state = good();
+    assert_eq!(state.take(|| Ok("reply")), Ok("reply"));
+    assert_eq!(state.ended, None, "a taken reply ends nothing");
+    state.stop.cancel();
+    let next = state.take(|| -> Result<(), End> { panic!("the reply was looked at") });
+    assert_eq!(next, Err(End::Stopped));
     assert_eq!(
         good().take(|| Err::<(), _>(End::Protocol)),
         Err(End::Protocol)
@@ -513,30 +538,37 @@ fn an_end_that_is_due_wins_over_a_ready_reply() {
     }
 }
 
-/// Polls the exchange once, blocks the runtime for `block`, then lets it go on. The
-/// reply and everything else that is due then wait together.
-async fn exchange_after(worker: &mut Worker, block: Duration) -> Result<Value, WorkerError> {
+/// Polls the exchange once, blocks the runtime until the script is ready and for
+/// `block`, then lets it go on. Everything that is due then waits together.
+async fn exchange_after(
+    worker: &mut Worker,
+    script: &Script,
+    block: Duration,
+) -> Result<Value, WorkerError> {
     let request = invoke();
-    let blocked = async { thread::sleep(block) };
+    let blocked = async {
+        script.wait_until_ready();
+        thread::sleep(block);
+    };
     tokio::join!(biased; worker.exchange(&request), blocked).0
 }
 
 #[tokio::test]
 async fn a_reply_that_waits_past_the_limit_is_not_taken() {
-    let script = Script::new(&(answer(TAKEN, "") + SILENT));
+    let script = Script::new(&(answer(TAKEN, "") + READY + SILENT));
     let workers = workers(&script.program());
     let mut worker = workers.start(b"x").await.unwrap();
-    let error = exchange_after(&mut worker, EXCHANGE_LIMIT + WATCH_INTERVAL).await;
+    let error = exchange_after(&mut worker, &script, EXCHANGE_LIMIT + WATCH_INTERVAL).await;
     assert_eq!(error.unwrap_err(), ended(End::TimeLimit, true));
     all_slots_return(&workers).await;
 }
 
 #[tokio::test]
 async fn a_reply_taken_before_the_end_stays_valid() {
-    let script = Script::new(&(answer(TAKEN, "") + SILENT));
+    let script = Script::new(&(answer(TAKEN, "") + READY + SILENT));
     let workers = workers(&script.program());
     let mut worker = workers.start(b"x").await.unwrap();
-    let reply = exchange_after(&mut worker, Duration::from_millis(500)).await;
+    let reply = exchange_after(&mut worker, &script, Duration::ZERO).await;
     workers.stop.cancel();
     assert_eq!(reply.unwrap(), taken());
     let error = worker.exchange(&invoke()).await.unwrap_err();
@@ -547,13 +579,16 @@ async fn a_reply_taken_before_the_end_stays_valid() {
 #[tokio::test]
 async fn output_after_a_reply_is_a_failure() {
     for (then, cause) in [
-        (answer(TAKEN, "x") + SILENT, End::Protocol),
-        (answer(TAKEN, "") + SILENT + " >&-", End::WorkerEnded),
+        (answer(TAKEN, "x") + READY + SILENT, End::Protocol),
+        (
+            answer(TAKEN, "") + "exec >&-\n" + READY + SILENT,
+            End::WorkerEnded,
+        ),
     ] {
         let script = Script::new(&then);
         let workers = workers(&script.program());
         let mut worker = workers.start(b"x").await.unwrap();
-        let error = exchange_after(&mut worker, Duration::from_millis(500)).await;
+        let error = exchange_after(&mut worker, &script, Duration::ZERO).await;
         assert_eq!(error.unwrap_err(), ended(cause, true), "{then}");
         all_slots_return(&workers).await;
     }
@@ -599,9 +634,17 @@ fn only_the_expected_shapes_count() {
 
 #[tokio::test]
 async fn a_reply_needs_the_id_of_its_request() {
-    let id = |id: u32| TAKEN.replacen('4', &id.to_string(), 1);
-    for (body, good) in [(id(4), true), (id(3), false), (id(5), false)] {
-        let script = Script::new(&(answer(&body, "") + SILENT));
+    let id = |id: u32| answer(&TAKEN.replacen('4', &id.to_string(), 1), "");
+    let array = r#"[4,{"output":{"tool":{"Ok":"0"}},"invalidated":false}]"#;
+    let other_codec = id(4).replacen("\\001%s", "\\002%s", 1);
+    for (then, good) in [
+        (id(4), true),
+        (id(3), false),
+        (id(5), false),
+        (answer(array, ""), false),
+        (other_codec, false),
+    ] {
+        let script = Script::new(&(then.clone() + SILENT));
         let workers = workers(&script.program());
         let mut worker = workers.start(b"x").await.unwrap();
         let result = worker.exchange(&invoke()).await;
@@ -610,7 +653,7 @@ async fn a_reply_needs_the_id_of_its_request() {
         } else {
             Err(ended(End::Protocol, true))
         };
-        assert_eq!(result, expected, "{body}");
+        assert_eq!(result, expected, "{then}");
         drop(worker);
         all_slots_return(&workers).await;
     }
@@ -638,10 +681,17 @@ async fn a_cancelled_launch_is_killed_at_once() {
         thread::sleep(Duration::from_secs(4));
         child.peak_memory()
     };
+    let started = async {
+        while workers.supervisor.spawned_total() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        _ = workers.start(b"x") => panic!("the start ended before the cancel"),
+        () = started => {}
+    }
     // Without the cancel, only the rule for a missing check ends it, after 2 seconds.
     let begin = Instant::now();
-    let start = tokio::time::timeout(Duration::from_millis(200), workers.start(b"x")).await;
-    assert!(start.is_err());
     all_slots_return(&workers).await;
     assert!(
         begin.elapsed() < CHECK_LIMIT * 3 / 4,
@@ -654,6 +704,44 @@ async fn a_cancelled_launch_is_killed_at_once() {
         "the process had started"
     );
     assert_eq!(script.input(), 0);
+}
+
+/// Row 2 in the state before the process: nothing is spawned, the slots come back.
+#[tokio::test]
+async fn a_launch_that_is_cancelled_or_late_spawns_nothing() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    for late in [false, true] {
+        let (spec, stop) = (SpawnSpec::new(&workers.program), CancellationToken::new());
+        let deadline = Instant::now() + if late { Duration::ZERO } else { LONG };
+        if !late {
+            stop.cancel();
+        }
+        let slots = workers.slots.take().unwrap();
+        assert!(launch(&workers, &spec, slots, stop, deadline).is_none());
+        assert_eq!(workers.supervisor.spawned_total(), 0, "late: {late}");
+        assert_eq!(free(&workers), (MAX_WORKERS, MAX_COMPILES));
+    }
+}
+
+/// The kill thread is held, so only the direct kill of the panic path can end it.
+#[tokio::test]
+async fn an_end_in_a_panic_kills_without_the_kill_thread() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let pid = worker.shared.child.pid();
+    BLOCKS.lock().push(pid);
+    let shared = Arc::clone(&worker.shared);
+    let panicked = thread::spawn(move || {
+        let _guard = EndOnDrop(shared, Some(End::Stopped));
+        panic!("the owner panics");
+    });
+    assert!(panicked.join().is_err());
+    let exit = tokio::time::timeout(LONG, worker.shared.child.wait()).await;
+    BLOCKS.lock().retain(|one| *one != pid);
+    assert!(exit.is_ok(), "the panic path did not kill");
+    all_slots_return(&workers).await;
 }
 
 #[tokio::test]

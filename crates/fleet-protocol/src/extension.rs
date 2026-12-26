@@ -28,7 +28,7 @@ pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 pub const WATCH_INTERVAL: Duration = Duration::from_millis(20);
 /// The longest pause between two attempts to kill a worker.
 pub const KILL_PAUSE: Duration = Duration::from_secs(1);
-/// A worker that lives this long after the first attempt is logged once.
+/// A worker is logged once when the pauses between the attempts add up to this.
 pub const KILL_REPORT: Duration = Duration::from_secs(30);
 /// Each `error` code of a reply.
 pub const ERRORS: &str = "protocol size digest engine compile import contract instantiate capacity \

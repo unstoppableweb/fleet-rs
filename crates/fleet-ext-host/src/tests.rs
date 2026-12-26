@@ -196,6 +196,7 @@ fn a_request_without_an_id_ends_the_stream() {
         "{}",
         r#"{"op":"compile"}"#,
         r#"{"id":1}"#,
+        r#"[1,{"op":"compile"}]"#,
         r#"{"id":1,"request":{},"x":1}"#,
     ] {
         let mut input = BytesMut::new();

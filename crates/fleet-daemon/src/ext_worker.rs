@@ -545,6 +545,10 @@ impl Worker {
         }
         loop {
             if let Some(frame) = codec.decode(&mut self.input).map_err(|_| End::Protocol)? {
+                // An array could also fill the two fields of the answer.
+                if frame.codec != Codec::Json || !frame.payload.starts_with(b"{") {
+                    return Err(End::Protocol);
+                }
                 return serde_json::from_slice(&frame.payload).map_err(|_| End::Protocol);
             }
             let count = self.stdout.read_buf(&mut self.input).await;

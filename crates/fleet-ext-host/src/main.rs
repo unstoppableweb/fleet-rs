@@ -192,7 +192,8 @@ fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
             pending.extend_from_slice(&block[..count]);
             continue;
         };
-        if frame.codec != Codec::Json {
+        // An array could also fill the two fields of the envelope.
+        if frame.codec != Codec::Json || !frame.payload.starts_with(b"{") {
             return Err(io::ErrorKind::InvalidData.into());
         }
         // Without an id there is no reply, so a bad envelope ends the stream.

@@ -244,10 +244,11 @@ async fn try_kill_tree_kills_and_never_waits_for_the_gate() {
     holder.join().unwrap();
     assert!(child.peak_memory().is_some(), "nothing was sent");
     child.try_kill_tree();
-    assert_eq!(
-        ExitKind::from(child.wait().await.unwrap()),
-        ExitKind::Signal(9)
-    );
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    // If the kill above did nothing, this one ends the child before the test fails.
+    child.kill_tree().unwrap();
+    let status = exit.expect("the direct kill had no effect").unwrap();
+    assert_eq!(ExitKind::from(status), ExitKind::Signal(9));
     child.try_kill_tree();
 }
 
