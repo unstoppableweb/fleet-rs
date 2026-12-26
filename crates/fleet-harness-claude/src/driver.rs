@@ -1265,6 +1265,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_level_lowered_during_the_build_check_starts_no_process() {
+        let cwd = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        let cfg = ClaudeConfig::with_binary("/usr/bin/false");
+        let driver = ClaudeDriver::new(cfg, supervisor.clone());
+        let id = fleet_core::SessionId::new();
+        let mut spec = SessionSpec::new(id, HarnessKind::Claude, cwd.path().to_path_buf());
+        let floor = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let epoch = fleet_harness::AuthorityEpoch::now(Arc::clone(&floor));
+        spec.open_authority = Some((epoch, Arc::default()));
+        spec.check_open = Some(Arc::new(move || {
+            floor.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        let (sink, _events) = fleet_harness::sink::channel(8);
+        let opened = driver.open(spec, sink).await;
+        assert!(matches!(opened, Err(HarnessError::AuthorityChanged)));
+        assert_eq!(supervisor.spawned_total(), 0);
+    }
+
+    #[tokio::test]
     async fn fork_startup_failure_confirms_the_dedicated_child_reap() {
         let cwd = tempfile::tempdir().unwrap();
         #[cfg(windows)]
