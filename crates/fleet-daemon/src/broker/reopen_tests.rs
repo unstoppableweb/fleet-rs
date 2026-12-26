@@ -1816,7 +1816,7 @@ async fn mail_beside_a_saved_report_follows_the_dispatch_verdict() {
         assert!(accepted.is_some(), "{case}: the report keeps its way");
         if unknown {
             let text = format!(
-                "Message to {root} ({case}): The agent may have it. Fleet will not send it again."
+                "Message to {root} ({case}): The agent may have it. No answer came. Look at its chat first."
             );
             want.push((UNKNOWN.to_owned(), text));
         } else if case != "sent" {
