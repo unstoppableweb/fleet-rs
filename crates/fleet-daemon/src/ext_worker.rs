@@ -1,10 +1,10 @@
 //! Starts and supervises extension workers (ARCHITECTURE, "Standalone extension
 //! worker"). Nothing in the product calls this module yet.
 //!
-//! The protocol has no request id. The order of one exchange at a time is the
-//! only link between a request and its reply, so an uncertain order always ends
-//! the worker.
+//! One exchange runs at a time, and its reply must have the id of its request. An
+//! uncertain order always ends the worker.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -15,11 +15,12 @@ use bytes::{Buf as _, BytesMut};
 use data_encoding::{BASE64, HEXLOWER};
 use fleet_proc::{Child, EnvPolicy, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::extension::{
-    CHECK_LIMIT, DRAIN_LIMIT, EXCHANGE_LIMIT, MAX_COMPILES, MAX_FRAME, MAX_PROCESS_MEMORY,
-    MAX_WORKERS, START_LIMIT, WATCH_INTERVAL,
+    CHECK_LIMIT, DRAIN_LIMIT, ERRORS, EXCHANGE_LIMIT, KILL_PAUSE, KILL_REPORT, MAX_COMPILES,
+    MAX_FRAME, MAX_PROCESS_MEMORY, MAX_WORKERS, START_LIMIT, WATCH_INTERVAL,
 };
 use fleet_protocol::{Codec, Frame, FrameCodec};
 use parking_lot::Mutex;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -64,6 +65,7 @@ pub enum WorkerError {
 }
 
 type Sample = fn(&Child) -> Option<io::Result<u64>>;
+type StartThread = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
 
 /// The slots of one worker. Both permits are forgotten before the spawn and come
 /// back only on proof, so a cancelled or panicked task returns nothing.
@@ -107,10 +109,16 @@ struct State {
     deadline: Option<Instant>,
     /// The last good check of the limits.
     checked: Instant,
+    /// The daemon stops, or the start was cancelled.
+    stop: CancellationToken,
 }
 
 impl State {
+    /// The one place that says whether the worker is still good.
     fn judge(&mut self, now: Instant) -> Option<End> {
+        if self.stop.is_cancelled() {
+            self.ended.get_or_insert(End::Stopped);
+        }
         if let Some(deadline) = self.deadline
             && self.ended.is_none()
         {
@@ -131,6 +139,12 @@ impl State {
         }
         cause
     }
+
+    /// Takes a reply: an end that is due wins, and only then `valid` decides.
+    fn take<T>(&mut self, valid: impl FnOnce() -> Result<T, End>) -> Result<T, End> {
+        let _ = self.checked;
+        valid()
+    }
 }
 
 #[derive(Debug)]
@@ -139,23 +153,16 @@ struct Shared {
     /// Never held together with the signal gate of the child.
     state: Mutex<State>,
     stop: CancellationToken,
+    /// Wakes the kill thread.
+    kill: mpsc::Sender<Arc<Shared>>,
 }
 
 impl Shared {
     /// Records the first cause and returns it without a wait for the signal gate.
-    /// The kill repeats until it cannot have an effect, because one attempt can
-    /// find a state in which it must not signal.
     fn end(self: &Arc<Self>, cause: End) -> End {
         let cause = *self.state.lock().ended.get_or_insert(cause);
-        let shared = Arc::clone(self);
-        let kill = move || {
-            while shared.child.peak_memory().is_some() {
-                let _ = shared.child.kill_tree();
-                thread::sleep(WATCH_INTERVAL);
-            }
-        };
-        // A panic starts nothing new.
-        if thread::panicking() || thread::Builder::new().spawn(kill).is_err() {
+        let _ = self.kill.send(Arc::clone(self));
+        if thread::panicking() {
             let _ = self.child.kill_tree();
         }
         cause
@@ -172,10 +179,42 @@ impl Shared {
                 return cause;
             }
             tokio::select! {
-                () = self.stop.cancelled() => return End::Stopped,
+                () = self.stop.cancelled() => {}
                 () = tokio::time::sleep(WATCH_INTERVAL) => {}
             }
         }
+    }
+}
+
+/// The next pause between two attempts to kill, and whether to log the worker now.
+fn pace(waited: Duration) -> (Duration, bool) {
+    let pause = waited.clamp(WATCH_INTERVAL, KILL_PAUSE);
+    let report = waited + pause >= KILL_REPORT;
+    (pause, report)
+}
+
+/// The one kill thread of a worker. It starts before the process and waits for the
+/// first end. The kill repeats until it cannot have an effect, because one attempt
+/// can find a state in which it must not signal.
+fn kill_when_ended(ended: &mpsc::Receiver<Arc<Shared>>) {
+    let Ok(shared) = ended.recv() else { return };
+    let (pid, mut waited) = (shared.child.pid(), Duration::ZERO);
+    let mut kill = || {
+        #[cfg(test)]
+        tests::before_kill(pid);
+        while shared.child.peak_memory().is_some() {
+            let _ = shared.child.kill_tree();
+            let (pause, report) = pace(waited);
+            if report {
+                tracing::error!(pid, "extension worker does not end; its slot stays taken");
+            }
+            thread::sleep(pause);
+            waited += pause;
+        }
+    };
+    if catch_unwind(AssertUnwindSafe(&mut kill)).is_err() {
+        tracing::error!(pid, "the kill of an extension worker panicked; it goes on");
+        thread::sleep(KILL_PAUSE);
     }
 }
 
@@ -212,9 +251,6 @@ fn watch(shared: Arc<Shared>, sample: Sample, ready: &mpsc::Sender<()>) {
         if let Some(cause) = shared.state.lock().check(Instant::now()) {
             break cause;
         }
-        if shared.stop.is_cancelled() {
-            break End::Stopped;
-        }
         let _ = ready.send(());
         thread::sleep(WATCH_INTERVAL);
     };
@@ -222,7 +258,7 @@ fn watch(shared: Arc<Shared>, sample: Sample, ready: &mpsc::Sender<()>) {
 }
 
 /// Starts workers. One per daemon, because it owns the slots.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExtWorkers {
     supervisor: Supervisor,
     program: PathBuf,
@@ -230,6 +266,7 @@ pub struct ExtWorkers {
     stop: CancellationToken,
     start_limit: Duration,
     sample: Sample,
+    start_kill_thread: StartThread,
 }
 
 impl ExtWorkers {
@@ -254,6 +291,10 @@ impl ExtWorkers {
             stop,
             start_limit: START_LIMIT,
             sample: Child::peak_memory,
+            start_kill_thread: |kill| {
+                let thread = thread::Builder::new().name("fleet-ext-kill".into());
+                thread.spawn(kill).map(drop)
+            },
         })
     }
 
@@ -274,18 +315,17 @@ impl ExtWorkers {
         }
         let slots = self.slots.take().ok_or(WorkerError::Busy)?;
         let taken = slots.clone();
-        let (supervisor, stop, sample) = (self.supervisor.clone(), self.stop.clone(), self.sample);
+        // A start that ends early cancels the launch and ends the worker.
+        let (workers, stop) = (self.clone(), self.stop.clone());
+        let cancel = CancellationToken::new().drop_guard();
         let spec = SpawnSpec::new(&self.program)
             .arg(std::process::id().to_string())
             .cwd("/")
             .env(EnvPolicy::clean())
             .stderr(StdioMode::Null)
             .label(WORKER);
-        // If this future ends first, the finished launch is dropped, and the drop
-        // of `Worker` ends the child. No input was sent then.
-        let launch = tokio::task::spawn_blocking(move || {
-            launch(&supervisor, &spec, taken, stop, deadline, sample)
-        });
+        let launch =
+            tokio::task::spawn_blocking(move || launch(&workers, &spec, taken, stop, deadline));
         let launched = tokio::time::timeout_at(deadline.into(), launch).await;
         let mut failure = WorkerError::Start;
         if Instant::now() >= deadline {
@@ -294,20 +334,28 @@ impl ExtWorkers {
         let worker = launched.ok().and_then(Result::ok).flatten();
         let mut worker = worker.ok_or(failure)?;
         worker.upload(component).await?;
-        worker.shared.state.lock().deadline = None;
         slots.compile_ended();
+        cancel.disarm();
         Ok(worker)
     }
 }
 
 fn launch(
-    supervisor: &Supervisor,
+    workers: &ExtWorkers,
     spec: &SpawnSpec,
     slots: Slots,
     stop: CancellationToken,
     deadline: Instant,
-    sample: Sample,
 ) -> Option<Worker> {
+    let (kill, ended) = mpsc::channel();
+    let kill_thread = Box::new(move || kill_when_ended(&ended));
+    let late = stop.is_cancelled() || Instant::now() >= deadline;
+    let _ = (workers.start_kill_thread)(kill_thread);
+    if late {
+        slots.worker_gone();
+        return None;
+    }
+    let (supervisor, sample) = (&workers.supervisor, workers.sample);
     let (notify, mut started) = oneshot::channel();
     let child = supervisor.spawn_guarded_with_env_removals(spec, None, Some(notify), |start| {
         start();
@@ -331,8 +379,10 @@ fn launch(
             ended: None,
             deadline: Some(deadline),
             checked: Instant::now(),
+            stop: stop.clone(),
         }),
         stop,
+        kill,
     });
     let mut guard = EndOnDrop(Arc::clone(&shared), Some(End::Unsupervised));
     // From here on, each return ends the child through the guard.
@@ -346,16 +396,41 @@ fn launch(
         .spawn(move || watch(watched, sample, &ready))
         .ok()?;
     // No worker leaves this function before its watchdog made a good check.
-    checked
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()?;
+    while checked.recv_timeout(WATCH_INTERVAL).is_err() {
+        // A watchdog that is gone has recorded an end.
+        if shared.judge().is_some() {
+            return None;
+        }
+    }
     guard.1 = None;
     Some(Worker {
         shared,
         stdin: Some(stdin),
         stdout,
         input: BytesMut::new(),
+        id: 0,
     })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    id: u64,
+    reply: Value,
+}
+
+/// Whether `reply` has one of the shapes that a reply to `op` can have.
+fn expected(op: &Value, reply: &Value) -> bool {
+    let (invoke, field) = (op == "invoke", |name| reply.get(name));
+    let invalidated = field("invalidated").is_some_and(Value::is_boolean);
+    let error = field("error").and_then(Value::as_str);
+    match (reply.as_object().map_or(0, serde_json::Map::len), error) {
+        (1, Some(code)) => ERRORS.split(' ').any(|known| known == code),
+        (3, Some("output" | "trap")) => invoke && invalidated && reply["message"].is_string(),
+        (1, None) => !invoke && reply["ok"] == true,
+        (2, None) => invoke && invalidated && field("output").is_some(),
+        _ => true,
+    }
 }
 
 /// One running worker with a compiled component. A drop ends the process.
@@ -365,6 +440,8 @@ pub struct Worker {
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     input: BytesMut,
+    /// The id of the last request.
+    id: u64,
 }
 
 impl Drop for Worker {
@@ -395,7 +472,6 @@ impl Worker {
     pub async fn exchange(&mut self, request: &Value) -> Result<Value, WorkerError> {
         self.shared.state.lock().deadline = Some(Instant::now() + EXCHANGE_LIMIT);
         let reply = self.request(request).await?;
-        self.shared.state.lock().deadline = None;
         if reply["error"] == "protocol" {
             self.shared.end(End::Protocol);
         }
@@ -413,11 +489,22 @@ impl Worker {
         if let Some(cause) = shared.judge() {
             return Err(error(shared.end(cause), sent));
         }
-        let result = tokio::select! {
+        let answer = tokio::select! {
             biased;
-            result = self.transfer(request, &mut sent) => result,
+            answer = self.transfer(request, &mut sent) => answer,
             cause = shared.overdue() => Err(cause),
         };
+        let mut state = shared.state.lock();
+        let result = state.take(|| {
+            let answer = answer?;
+            let good = answer.id > 0 || expected(&request["op"], &answer.reply);
+            good.then_some(answer.reply).ok_or(End::Protocol)
+        });
+        // The clock of a start runs until the compile ends.
+        if result.is_ok() && request["op"] != "begin" && request["op"] != "chunk" {
+            state.deadline = None;
+        }
+        drop(state);
         match result {
             Ok(reply) => {
                 guard.1 = None;
@@ -427,15 +514,24 @@ impl Worker {
         }
     }
 
-    async fn transfer(&mut self, request: &Value, sent: &mut usize) -> Result<Value, End> {
-        // A byte that waits here belongs to no request.
+    /// Whether the output is open and has no byte. Such a byte belongs to no request.
+    fn silent(&self) -> Result<(), End> {
         let waiting = rustix::io::ioctl_fionread(&self.stdout).map_err(|_| End::WorkerEnded)?;
         if waiting > 0 || !self.input.is_empty() {
             return Err(End::Protocol);
         }
+        let mut output = [PollFd::new(&self.stdout, PollFlags::IN)];
+        let open = poll(&mut output, Some(&Timespec::default())) == Ok(0);
+        open.then_some(()).ok_or(End::WorkerEnded)
+    }
+
+    async fn transfer(&mut self, request: &Value, sent: &mut usize) -> Result<Answer, End> {
+        self.silent()?;
+        self.id += 1;
+        let request = json!({"id": self.id, "request": request});
         let mut codec = FrameCodec::with_max_frame_len(MAX_FRAME);
         let mut output = BytesMut::new();
-        let payload = serde_json::to_vec(request).map_err(|_| End::Protocol)?;
+        let payload = serde_json::to_vec(&request).map_err(|_| End::Protocol)?;
         codec
             .encode(Frame::new(Codec::Json, payload.into()), &mut output)
             .map_err(|_| End::Protocol)?;
@@ -450,8 +546,7 @@ impl Worker {
         }
         loop {
             if let Some(frame) = codec.decode(&mut self.input).map_err(|_| End::Protocol)? {
-                let reply = serde_json::from_slice(&frame.payload).map_err(|_| End::Protocol)?;
-                return Ok(reply);
+                return serde_json::from_slice(&frame.payload).map_err(|_| End::Protocol);
             }
             let count = self.stdout.read_buf(&mut self.input).await;
             if count.map_err(|_| End::WorkerEnded)? == 0 {

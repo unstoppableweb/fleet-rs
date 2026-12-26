@@ -217,6 +217,35 @@ async fn peak_memory_is_read_only_while_the_child_runs() {
     assert!(child.peak_memory().is_none());
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn try_kill_tree_kills_and_never_waits_for_the_gate() {
+    let supervisor = Supervisor::new();
+    let child = supervisor.spawn(sh("read -r line")).unwrap();
+    let gate = std::sync::Arc::clone(&child.shared.gate);
+    let (held, wait) = mpsc::channel();
+    let (release, hold) = mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        gate.while_open(|| {
+            held.send(()).unwrap();
+            let _ = hold.recv_timeout(Duration::from_secs(10));
+        });
+    });
+    wait.recv().unwrap();
+    let start = Instant::now();
+    child.try_kill_tree();
+    assert!(start.elapsed() < Duration::from_secs(2), "it waited");
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(child.peak_memory().is_some(), "nothing was sent");
+    child.try_kill_tree();
+    assert_eq!(
+        ExitKind::from(child.wait().await.unwrap()),
+        ExitKind::Signal(9)
+    );
+    child.try_kill_tree();
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn address_space_limit_applies_to_the_running_child() {

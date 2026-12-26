@@ -182,6 +182,16 @@ impl Gate {
         }
     }
 
+    /// [`Self::signal`] with `Kill`, but only if no other call holds the gate.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn try_kill(&self) {
+        if let Some(mut leader) = self.leader.try_lock()
+            && self.exited.get().is_none()
+        {
+            let _ = send(&mut leader, Sig::Kill);
+        }
+    }
+
     /// Whether signals may still pass (the leader is unreaped).
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {

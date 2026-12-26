@@ -22,10 +22,12 @@ fn ends_when_its_parent_is_gone_while_its_input_stays_open() {
         .stdout(OwnedFd::from(worker))
         .spawn()
         .unwrap();
-    socket.write_all(b"\0\0\0\x03\x01{}").unwrap();
-    let mut reply = [0; 25];
+    let request = br#"{"id":1,"request":{}}"#;
+    socket.write_all(b"\0\0\0\x16\x01").unwrap();
+    socket.write_all(request).unwrap();
+    let mut reply = [0; 42];
     socket.read_exact(&mut reply).unwrap();
-    assert_eq!(&reply[5..], br#"{"error":"protocol"}"#);
+    assert_eq!(&reply[5..], br#"{"id":1,"reply":{"error":"protocol"}}"#);
 
     drop(shell.stdin.take());
     shell.wait().unwrap();
