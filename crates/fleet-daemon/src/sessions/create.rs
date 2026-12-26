@@ -301,17 +301,17 @@ impl Env {
                     Reach::check_mode(authority, mode, "create a session")?;
                 }
                 CreateAuthority::Current(reach) if !ctx.caller.is_person() => {
+                    let prompt = req.initial_prompt.as_ref();
+                    let files = prompt.is_some_and(|input| !input.attachments.is_empty());
                     let reach = Arc::clone(reach);
                     let caller = ctx.caller.clone();
                     guard = Some(Arc::new(move || {
                         let reach = Arc::clone(&reach);
                         let caller = caller.clone();
                         Box::pin(async move {
-                            Reach::check_mode(
-                                &reach.authority(&caller).await,
-                                mode,
-                                "create a session",
-                            )
+                            let auth = reach.authority(&caller).await;
+                            Reach::check_mode(&auth, mode, "create a session")?;
+                            reach.check_files(&auth, files).await
                         })
                     }));
                     self.check_reopen_guard(guard.as_ref()).await?;

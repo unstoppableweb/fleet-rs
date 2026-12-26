@@ -1505,6 +1505,11 @@ async fn interrupted_cause_filter_and_bulk_actions_only_touch_the_requested_caus
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cause_filtered_resume_preserves_interrupted_prerequisite_ancestors() {
+    // The body is large, and the test thread has a small stack.
+    Box::pin(filtered_resume_keeps_the_ancestors()).await;
+}
+
+async fn filtered_resume_keeps_the_ancestors() {
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
     let kernel = open(home.path(), drivers()).await;
