@@ -28324,6 +28324,16 @@ async fn agent_message_waits(tool: bool) {
     let texts = texts_with(&rig, cut, "from an agent").await;
     assert!(continues(&texts[1]), "tool={tool}: {texts:?}");
     assert!(waits, "tool={tool}: {texts:?}");
+    assert_eq!(texts.len(), 3, "tool={tool}: {texts:?}");
+    let turns = wait_for("each turn ends", || async {
+        let page = fleet_store::Page::default();
+        let store = &rig.kernel.deps.store;
+        let read = store.read(move |conn| fleet_store::turns::list(conn, cut, &page));
+        let turns = read.await.unwrap().rows;
+        (turns.len() > 2 && turns.iter().all(|turn| turn.ended_at.is_some())).then_some(turns.len())
+    })
+    .await;
+    assert_eq!(turns, 3, "the cut turn, the continuation and the message");
     rig.kernel.shutdown().await;
 }
 
@@ -28359,7 +28369,7 @@ async fn person_ends_the_wait(dismiss: bool) {
 
     drop(gates);
     wait_for("recovery ends", || async {
-        let turns = rig.kernel.sessions.restart_turns().lock();
+        let turns = rig.kernel.sessions.restart_turns().0.lock();
         let done = turns
             .as_ref()
             .is_some_and(std::collections::HashSet::is_empty);
@@ -28505,57 +28515,101 @@ async fn queued_mail_waits_behind_the_restart_continuation_without_a_limit() {
     rig.kernel.shutdown().await;
 }
 
-/// An overdue scheduled send stays in line, also across one more restart, and
-/// goes out one time behind the continuation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_overdue_scheduled_send_waits_in_line_behind_the_restart_continuation() {
-    use fleet_core::scheduled::ScheduledState;
-
-    let clock = ManualClock::new(Timestamp(1_800_000_000_000));
-    let (mut rig, _, first, cut) =
-        roots_before_a_cut_one("fake:chunks=1", Some(Arc::clone(&clock))).await;
-    let send = rig
-        .kernel
-        .scheduled
-        .schedule(
-            &RequestCtx::internal(),
-            cut,
-            TurnInput::text("from the schedule"),
-            fleet_protocol::request::SendOptions::default(),
-            Timestamp(1_800_000_060_000),
-            None,
-        )
-        .await
-        .unwrap()
-        .id;
-    clock.advance(Duration::from_mins(2));
-    rig.restart_on_clock(Some(Arc::clone(&clock))).await;
-    for again in [true, false] {
-        let gates = hold_recovery(&rig, &first).await;
-        rig.kernel.start_scheduled_sends();
-        // The clock stands still: the send looks one time and stays in line.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+/// The scheduler looks at `send` thirty times in more than its two minutes for a
+/// settling session, and never reserves it.
+async fn stays_in_line(rig: &Rig, clock: &ManualClock, send: fleet_core::ScheduledSendId) {
+    let looks = rig.kernel.scheduled.timer_iterations() + 30;
+    wait_for("the scheduler looks thirty times", || async {
         let state = rig.kernel.scheduled.get(send).await.unwrap().state;
-        assert_eq!(state, ScheduledState::Pending);
-        if again {
-            let kernel = Arc::clone(&rig.kernel);
-            let release = async move {
-                wait_for("the shutdown", || async {
-                    kernel.is_shutting_down().then_some(())
-                })
-                .await;
-                drop(gates);
-            };
-            tokio::join!(rig.restart_on_clock(Some(Arc::clone(&clock))), release);
-        }
-    }
-    texts_with(&rig, cut, crate::sessions::RESTART_CONTINUATION).await;
+        assert_eq!(state, fleet_core::scheduled::ScheduledState::Pending);
+        clock.advance(Duration::from_secs(5));
+        (rig.kernel.scheduled.timer_iterations() >= looks).then_some(())
+    })
+    .await;
+}
+
+/// Schedules `text` for `to`, and lets it become overdue.
+async fn overdue_send(
+    rig: &Rig,
+    clock: &ManualClock,
+    to: SessionId,
+    text: &str,
+) -> fleet_core::ScheduledSendId {
+    use crate::scheduled::Clock as _;
+
+    let options = fleet_protocol::request::SendOptions::default();
+    let due = Timestamp(clock.now().as_millis() + 60_000);
+    let (ctx, input) = (RequestCtx::internal(), TurnInput::text(text));
+    let scheduled = &rig.kernel.scheduled;
+    let send = scheduled.schedule(&ctx, to, input, options, due, None);
+    let send = send.await.unwrap().id;
+    clock.advance(Duration::from_mins(2));
+    send
+}
+
+async fn scheduled_send_goes_out(
+    rig: &Rig,
+    clock: &ManualClock,
+    send: fleet_core::ScheduledSendId,
+) {
     wait_for("the scheduled send goes out", || async {
         clock.advance(Duration::from_secs(1));
         let state = rig.kernel.scheduled.get(send).await.unwrap().state;
-        (state == ScheduledState::Sent).then_some(())
+        (state == fleet_core::scheduled::ScheduledState::Sent).then_some(())
     })
     .await;
+}
+
+/// Recovery started and did not find the cut turns yet. A scheduled send is not
+/// reserved in that time: a crash then would make its outcome unknown.
+#[tokio::test]
+async fn an_overdue_scheduled_send_waits_in_line_until_recovery_knows_the_cut_turns() {
+    let clock = ManualClock::new(Timestamp(1_800_000_000_000));
+    let rig = Box::pin(Rig::with_clock(quiet(), Some(Arc::clone(&clock)))).await;
+    let root = rig.root().await;
+    let send = overdue_send(&rig, &clock, root, "from the schedule").await;
+    let turns = rig.kernel.sessions.restart_turns();
+    *turns.0.lock() = None;
+    rig.kernel.start_scheduled_sends();
+    stays_in_line(&rig, &clock, send).await;
+
+    // The test has one thread: recovery did not run yet.
+    rig.kernel.start_restart_recovery();
+    assert_eq!(turns.owed(root), None);
+    scheduled_send_goes_out(&rig, &clock, send).await;
+    assert_eq!(turns.owed(root), Some(false));
+    let texts = texts_with(&rig, root, "from the schedule").await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// An overdue scheduled send stays in line, also across one more restart and
+/// while recovery opens the session. It goes out one time behind the continuation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overdue_scheduled_send_waits_in_line_behind_the_restart_continuation() {
+    let clock = ManualClock::new(Timestamp(1_800_000_000_000));
+    let (mut rig, _, first, cut) =
+        roots_before_a_cut_one("fake:chunks=1", Some(Arc::clone(&clock))).await;
+    let send = overdue_send(&rig, &clock, cut, "from the schedule").await;
+    rig.restart_on_clock(Some(Arc::clone(&clock))).await;
+    let gates = hold_recovery(&rig, &first).await;
+    rig.kernel.start_scheduled_sends();
+    stays_in_line(&rig, &clock, send).await;
+
+    let kernel = Arc::clone(&rig.kernel);
+    let release = async move {
+        wait_for("the shutdown", || async {
+            kernel.is_shutting_down().then_some(())
+        })
+        .await;
+        drop(gates);
+    };
+    tokio::join!(rig.restart_on_clock(Some(Arc::clone(&clock))), release);
+    let gates = hold_recovery(&rig, &[cut]).await;
+    rig.kernel.start_scheduled_sends();
+    stays_in_line(&rig, &clock, send).await;
+    drop(gates);
+    scheduled_send_goes_out(&rig, &clock, send).await;
     let texts = texts_with(&rig, cut, "from the schedule").await;
     assert_eq!(texts.len(), 3, "{texts:?}");
     assert!(continues(&texts[1]), "{texts:?}");
@@ -28569,6 +28623,7 @@ async fn a_follow_up_waits_behind_the_restart_continuation_of_a_delegate() {
     let mut rig = Rig::new().await;
     enable_cutover(&rig).await;
     let root = rig.root().await;
+    let stranger = rig.root().await;
     let other = rig.root().await;
     let delegate = rig.long_delegate(root).await;
     let (opening, open) = rig.probe.opening.arm(other);
@@ -28576,7 +28631,18 @@ async fn a_follow_up_waits_behind_the_restart_continuation_of_a_delegate() {
     tokio::time::timeout(WAIT, opening).await.unwrap().unwrap();
     rig.wait_state(root, &SessionState::Idle).await;
 
+    // A session that does not own the delegate gets its usual refusal, and no
+    // word about the recovery.
+    rig.wait_state(stranger, &SessionState::Idle).await;
     let args = json!({"delegate": delegate, "message": "also this"});
+    let host = rig.kernel.broker.tool_host(stranger);
+    let ctx = ToolCallCtx::default();
+    let refused = host.call(ctx, "fleet_delegate_message", args.clone());
+    let refused = tokio::time::timeout(WAIT, refused).await.unwrap();
+    assert!(refused.is_error, "{}", refused.text);
+    let text = &refused.text;
+    assert!(text.contains("not one of your descendants"), "{text}");
+
     let mut call = Box::pin(rig.tool(root, "fleet_delegate_message", args));
     assert!(still_waits(&mut call).await);
     open.send(()).unwrap();
@@ -28585,5 +28651,284 @@ async fn a_follow_up_waits_behind_the_restart_continuation_of_a_delegate() {
     let texts = texts_with(&rig, delegate, crate::sessions::RESTART_CONTINUATION).await;
     assert_eq!(texts.len(), 2, "{texts:?}");
     assert_eq!(record(&rig, root, delegate).await.generation, 2);
+    rig.kernel.shutdown().await;
+}
+
+fn cut_record() -> fleet_core::model::Interruption {
+    fleet_core::model::Interruption {
+        at: Timestamp(1),
+        cause: fleet_core::model::InterruptionCause::Shutdown,
+        mid_turn: true,
+        cancelled_approvals: 0,
+        continued: false,
+        resume_error: None,
+        limit: None,
+    }
+}
+
+/// A parked root with a cut turn that recovery must still continue.
+async fn parked_cut_root(rig: &Rig) -> SessionId {
+    let root = rig.root().await;
+    rig.kernel.sessions.park(root).await.unwrap();
+    let mut row = rig.kernel.sessions.get(root).await.unwrap();
+    row.interrupted = Some(Box::new(cut_record()));
+    let write = fleet_store::WriteCmd::UpsertSession(row);
+    rig.kernel.deps.store.write(write).await.unwrap();
+    owe_turn(rig, root);
+    root
+}
+
+fn owe_turn(rig: &Rig, id: SessionId) {
+    *rig.kernel.sessions.restart_turns().0.lock() = Some([id].into());
+}
+
+fn owe_no_turn(rig: &Rig) {
+    *rig.kernel.sessions.restart_turns().0.lock() = Some(std::collections::HashSet::new());
+}
+
+/// The wait of a send ends at the moment at which its caller leaves or its time
+/// is over. The send is refused.
+#[tokio::test]
+async fn the_limits_of_a_send_win_when_the_restart_wait_ends() {
+    let rig = Box::pin(Rig::new()).await;
+    for (case, seconds) in [("caller", 1), ("deadline", 5), ("limit", 20)] {
+        // Live and idle: the time between the reopen and the continuation.
+        let root = rig.root().await;
+        let mut row = rig.kernel.sessions.get(root).await.unwrap();
+        row.interrupted = Some(Box::new(cut_record()));
+        rig.kernel
+            .sessions
+            .show_replay_row(root, Some(Box::new(row)));
+        owe_turn(&rig, root);
+        let mut ctx = RequestCtx::internal();
+        ctx.meta.deadline_ms = (case == "deadline").then_some(5_000);
+        let mut send = Box::pin(agent_send(&rig, &ctx, root, case));
+        assert!(futures::FutureExt::now_or_never(&mut send).is_none());
+
+        advance_retry_time(Duration::from_secs(seconds)).await;
+        if case == "caller" {
+            ctx.cancel.cancel();
+        }
+        owe_no_turn(&rig);
+        let sent = tokio::time::timeout(WAIT, send).await.unwrap();
+        let error = sent.expect_err(case);
+        assert!(error.not_sent, "{case}: {error:?}");
+        rig.kernel.sessions.show_replay_row(root, None);
+        assert_eq!(rig.user_texts(root).await, Vec::<String>::new());
+    }
+    rig.kernel.shutdown().await;
+}
+
+type HeldReader = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+);
+
+/// Keeps each reader of the store busy: a read waits until they are released.
+async fn hold_readers(rig: &Rig) -> Vec<HeldReader> {
+    let mut readers = Vec::new();
+    for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
+        let (leased, ready) = tokio::sync::oneshot::channel();
+        let (release, hold) = tokio::sync::oneshot::channel::<()>();
+        let store = rig.kernel.deps.store.clone();
+        let reader = tokio::spawn(async move {
+            let read = store.read(move |_| {
+                let _ = leased.send(());
+                let _ = hold.blocking_recv();
+                Ok(())
+            });
+            read.await.unwrap();
+        });
+        readers.push((release, reader));
+        ready.await.unwrap();
+    }
+    readers
+}
+
+async fn release_readers(readers: Vec<HeldReader>) {
+    for (release, reader) in readers {
+        release.send(()).unwrap();
+        reader.await.unwrap();
+    }
+}
+
+/// The person does not wait for recovery, also not before it knows the cut turns.
+#[tokio::test]
+async fn a_person_does_not_wait_until_recovery_knows_the_cut_turns() {
+    let rig = Box::pin(Rig::new()).await;
+    let root = parked_cut_root(&rig).await;
+    let turns = rig.kernel.sessions.restart_turns();
+    *turns.0.lock() = None;
+    let ctx = RequestCtx::internal();
+    let mut send = Box::pin(agent_send(&rig, &ctx, root, "from an agent"));
+    assert!(futures::FutureExt::now_or_never(&mut send).is_none());
+
+    rig.person_writes(root, "from the person").await;
+    assert_eq!(turns.owed(root), None);
+    let texts = rig.user_texts(root).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("from the person"), "{texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// Recovery hangs: it cannot read the cut turns. After five minutes queued mail
+/// and a scheduled send go out, one time each.
+#[tokio::test]
+async fn the_restart_wait_ends_after_five_minutes_when_recovery_hangs() {
+    let clock = ManualClock::new(Timestamp(1_800_000_000_000));
+    let limits = Limits {
+        idle_park_after: Duration::from_hours(1),
+        ..quiet()
+    };
+    let rig = Box::pin(Rig::with_clock(limits, Some(Arc::clone(&clock)))).await;
+    let (planned, mailed) = (rig.root().await, rig.root().await);
+    let send = overdue_send(&rig, &clock, planned, "from the schedule").await;
+    let sessions = &rig.kernel.sessions;
+    let mut row = sessions.get(mailed).await.unwrap();
+    row.interrupted = Some(Box::new(cut_record()));
+    sessions.show_replay_row(mailed, Some(Box::new(row)));
+
+    let readers = hold_readers(&rig).await;
+    rig.kernel.start_restart_recovery();
+    rig.kernel.start_scheduled_sends();
+    let inner = rig.inner();
+    let (taken, go) = inner.gates.mail_taken.arm(mailed);
+    queue_peer_mail(&rig, mailed, "queued mail");
+    inner.spawn_mail(mailed, true);
+    tokio::time::timeout(WAIT, taken).await.unwrap().unwrap();
+    go.send(()).unwrap();
+    let turns = sessions.restart_turns();
+    advance_retry_time(Duration::from_mins(4)).await;
+    assert_eq!(turns.owed(mailed), None);
+    advance_retry_time(Duration::from_mins(1)).await;
+    wait_for("the hold ends", || async {
+        (turns.owed(mailed) == Some(false)).then_some(())
+    })
+    .await;
+
+    release_readers(readers).await;
+    scheduled_send_goes_out(&rig, &clock, send).await;
+    let texts = texts_with(&rig, planned, "from the schedule").await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    let texts = texts_with(&rig, mailed, "queued mail").await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// Each reader of the store is busy. The limits of a send still hold.
+#[tokio::test]
+async fn a_slow_read_does_not_outlast_the_limits_of_a_restart_wait() {
+    let rig = Box::pin(Rig::new()).await;
+    let root = parked_cut_root(&rig).await;
+    let readers = hold_readers(&rig).await;
+    let left = RequestCtx::internal();
+    let mut send = Box::pin(agent_send(&rig, &left, root, "the caller left"));
+    assert!(futures::FutureExt::now_or_never(&mut send).is_none());
+    left.cancel.cancel();
+    let sent = tokio::time::timeout(WAIT, send).await.unwrap();
+    assert!(sent.unwrap_err().message.contains("cancelled"));
+
+    let ctx = RequestCtx::internal();
+    let mut send = Box::pin(agent_send(&rig, &ctx, root, "too early"));
+    assert!(futures::FutureExt::now_or_never(&mut send).is_none());
+    advance_retry_time(Duration::from_secs(20)).await;
+    let sent = tokio::time::timeout(WAIT, send).await.unwrap();
+    assert!(sent.unwrap_err().message.contains("send again"));
+
+    release_readers(readers).await;
+    assert_eq!(rig.user_texts(root).await, Vec::<String>::new());
+    rig.kernel.shutdown().await;
+}
+
+/// Fleet cannot read the row of the session. That is not a cleared record: the
+/// send waits, and is then refused.
+#[tokio::test]
+async fn a_failed_read_does_not_end_a_restart_wait() {
+    let rig = Box::pin(Rig::new()).await;
+    let root = parked_cut_root(&rig).await;
+    corrupt_session_read(&rig, root);
+    let ctx = RequestCtx::internal();
+    let mut send = Box::pin(agent_send(&rig, &ctx, root, "too early"));
+    assert!(still_waits(&mut send).await);
+    advance_retry_time(Duration::from_secs(20)).await;
+    let sent = tokio::time::timeout(WAIT, send).await.unwrap();
+    let error = sent.unwrap_err();
+    assert!(error.not_sent, "{error:?}");
+    assert!(error.message.contains("send again"), "{error:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// A send that wants an idle session is refused for a parked one at the wait,
+/// before recovery can make the session live. The upload of the send is gone:
+/// a send that passes the wait gets that error.
+#[tokio::test]
+async fn a_send_for_an_idle_session_is_refused_at_the_restart_wait() {
+    use fleet_protocol::request::{SendOptions, SessionStateKind};
+
+    let rig = Box::pin(Rig::new()).await;
+    let root = parked_cut_root(&rig).await;
+    let uploads = rig.kernel.sessions.attachment_store();
+    let file = uploads.stage(root, "note.txt".into(), vec![1]).await;
+    let path = file.unwrap().path;
+    std::fs::remove_file(&path).unwrap();
+    let mut input = TurnInput::text("only when idle");
+    let upload = fleet_core::attachment::AttachmentRequest::new(&path);
+    input.attachments.push(upload);
+    let options = SendOptions {
+        if_state: Some(vec![SessionStateKind::Idle]),
+        steer: false,
+    };
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Session(crate::ctx::SessionCaller {
+        session: Some(SessionId::new()),
+        harness: None,
+        evidence: crate::ctx::Evidence::Tree,
+    });
+    let sessions = &rig.kernel.sessions;
+    let send = sessions.send_turn_with_options(&ctx, root, input, options, None);
+    let sent = tokio::time::timeout(WAIT, Box::pin(send)).await.unwrap();
+    let error = sent.unwrap_err();
+    assert_eq!(error.actual_state, Some(SessionStateKind::Parked));
+    assert!(error.not_sent, "{error:?}");
+
+    // `starting` is the state of a session that recovery opens: the send waits.
+    let live = rig.root().await;
+    let mut row = sessions.get(live).await.unwrap();
+    row.interrupted = Some(Box::new(cut_record()));
+    row.state = SessionState::Starting;
+    sessions.show_replay_row(live, Some(Box::new(row)));
+    owe_turn(&rig, live);
+    let options = SendOptions {
+        if_state: Some(vec![SessionStateKind::Idle, SessionStateKind::Parked]),
+        steer: false,
+    };
+    let input = TurnInput::text("idle or parked");
+    let send = sessions.send_turn_with_options(&ctx, live, input, options, None);
+    assert!(futures::FutureExt::now_or_never(Box::pin(send)).is_none());
+    rig.kernel.shutdown().await;
+}
+
+/// A manual recovery of the session fails before the automatic one comes to it.
+/// The automatic one still owes the turn, and a message still waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_manual_recovery_does_not_end_the_restart_wait() {
+    let (mut rig, _, first, cut) = roots_before_a_cut_one("fake:chunks=1", None).await;
+    rig.restart().await;
+    let gates = hold_recovery(&rig, &first).await;
+    *rig.probe.fail_open.lock() = Some(cut);
+    let (ctx, sessions) = (RequestCtx::internal(), &rig.kernel.sessions);
+    let broker = &rig.kernel.broker;
+    let manual = sessions.resume_interrupted(&ctx, broker, vec![cut], false, true, false);
+    let out = Box::pin(manual).await.unwrap();
+    assert_eq!(out.failed.len(), 1, "{out:?}");
+    assert_eq!(sessions.restart_turns().owed(cut), Some(true));
+
+    let mut send = Box::pin(agent_sends(&rig, cut, "from an agent"));
+    assert!(still_waits(&mut send).await);
+    drop(gates);
+    send.await;
+    let texts = texts_with(&rig, cut, "from an agent").await;
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(continues(&texts[1]), "{texts:?}");
     rig.kernel.shutdown().await;
 }

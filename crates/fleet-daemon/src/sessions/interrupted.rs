@@ -34,7 +34,16 @@ use crate::{
 /// Limits outstanding reopens as well as tasks waiting on admission.
 const CONCURRENCY: usize = 8;
 
-pub(crate) type RestartTurns = parking_lot::Mutex<Option<HashSet<SessionId>>>;
+/// The cut turns that automatic recovery must still continue. `None`: it did not read them yet.
+pub(crate) struct RestartTurns(pub(crate) parking_lot::Mutex<Option<HashSet<SessionId>>>);
+
+impl RestartTurns {
+    /// Whether recovery owes `id` a turn (`None`: not known yet). A "no" is final.
+    pub(crate) fn owed(&self, id: SessionId) -> Option<bool> {
+        Some(self.0.lock().as_ref()?.contains(&id))
+    }
+}
+
 pub(super) fn owes_restart_turn(row: &Session) -> bool {
     row.interrupted.as_deref().is_some_and(|record| {
         record.mid_turn && !record.continued && record.cause != InterruptionCause::UsageLimit
@@ -656,7 +665,7 @@ impl SessionManager {
         }
         if automatic {
             let owed = rows.values().filter(|row| owes_restart_turn(row));
-            let mut turns = self.env.restart_turns.lock();
+            let mut turns = self.env.restart_turns.0.lock();
             turns.get_or_insert_with(|| owed.map(|row| row.id).collect());
         }
 
@@ -1125,7 +1134,9 @@ impl SessionManager {
                                 .await
                                 .map(|_| ());
                         }
-                        let _ = env.restart_turns.lock().as_mut().map(|ids| ids.remove(&id));
+                        if automatic && let Some(ids) = env.restart_turns.0.lock().as_mut() {
+                            ids.remove(&id);
+                        }
                         Ok::<_, ServiceError>((id, result))
                     }
                 })
