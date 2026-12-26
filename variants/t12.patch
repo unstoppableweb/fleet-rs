@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -57,7 +57,6 @@
+         st.asked.entry(target).or_default().insert(asker);
+         self.interest_changed(&st, target);
+         drop(st);
+-        self.check_rest(target, false);
+     }
+ 
+     /// Tells who asked if `target` is at rest. `gave_up`: no automatic try is left.

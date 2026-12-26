@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -27,7 +27,7 @@
+ 
+ impl Broker {
+     pub(crate) async fn notify_at_rest(&self, by: SessionId, of: SessionId) -> ServiceResult<()> {
+-        if by == of {
++        if false {
+             return Err(ServiceError::invalid("a session cannot ask about itself"));
+         }
+         let key = format!("{PREFIX}{of}/{by}");

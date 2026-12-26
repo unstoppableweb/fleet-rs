@@ -1,0 +1,11 @@
+--- a/crates/fleet/src/cli.rs
++++ b/crates/fleet/src/cli.rs
+@@ -2075,7 +2075,7 @@
+     #[arg(long, requires = "prompt")]
+     pub(crate) wait: bool,
+     /// Tell this agent session one time when the new session is at rest.
+-    #[arg(long, requires = "prompt", conflicts_with = "wait")]
++    #[arg(long, conflicts_with = "wait")]
+     pub(crate) notify: bool,
+     /// Route through this endpoint profile (name or id), for example the
+     /// account proxy's `cpa-claude` / `cpa-codex`.

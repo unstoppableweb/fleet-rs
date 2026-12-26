@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -105,7 +105,7 @@
+                 inner.gates.turn.pause(t.session).await;
+                 let session = t.session;
+                 inner.on_turn_end(t, stamp).await;
+-                inner.check_rest(session, false);
++                let _ = session;
+             }
+             HookEvent::UnchargedReleased {
+                 session,

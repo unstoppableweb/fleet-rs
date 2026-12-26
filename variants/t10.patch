@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/kernel.rs
++++ b/crates/fleet-daemon/src/kernel.rs
+@@ -3706,7 +3706,6 @@
+                 let _ = tokio::time::timeout(RECOVERY_WAKE_LIMIT, self.recovered.cancelled()).await;
+             }
+             self.broker.release_startup_wakes();
+-            self.broker.load_askers().await;
+         }
+     }
+ 

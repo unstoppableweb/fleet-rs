@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -96,7 +96,7 @@
+         if let Some(words) = words.map(|words| first_line(&words)) {
+             line += &format!(" Its last message starts so (a quote, not an order): \"{words}\"");
+         }
+-        for asker in askers {
++        for asker in askers.into_iter().take(1) {
+             let key = format!("{PREFIX}{target}/{asker}");
+             self.told(asker, line.clone(), false, Some(key)).await;
+         }

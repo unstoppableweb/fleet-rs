@@ -1,0 +1,45 @@
+name: variants
+on:
+  push:
+    branches: [check-rest-notice]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_OPT_LEVEL: 0
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+          components: clippy
+      - run: cargo clippy --locked -p fleet-daemon -p fleet -p fleet-protocol -p fleet-client -p fleet-store -p fleet-mcp --all-targets -- -D warnings
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15, t16, t17, t18, t19]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+      - name: Apply the variant
+        run: if [ "${{ matrix.variant }}" != t0 ]; then git apply --whitespace=nowarn variants/${{ matrix.variant }}.patch; fi
+      - name: Run
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            echo "RUN $i"
+            cargo test --locked -p fleet-daemon --lib -- a_session_at_rest_tells each_end_of_a_session_answers an_asker_that_is_gone an_accepted_message_on_its_way queued_work_and_automatic_tries a_request_for_a_session_at_rest only_a_session_can_ask a_line_reaches_its_agent policy 2>&1 || true
+            cargo test --locked -p fleet-protocol 2>&1 || true
+            cargo test --locked -p fleet --test cli -- notify skill_drift 2>&1 || true
+            cargo test --locked -p fleet-mcp --test integration -- skill_drift 2>&1 || true
+          done

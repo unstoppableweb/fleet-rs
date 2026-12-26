@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -72,7 +72,8 @@
+         // The actor starts each message that it accepted before it answers this read.
+         let (sessions, page) = (&self.sessions, PageRequest::first(50));
+         let page = sessions.transcript_paged(target, page, Some(String::new()));
+-        let items = page.await.map(|page| page.items).unwrap_or_default();
++        drop(page);
++        let items: Vec<fleet_core::event::Item> = Vec::new();
+         let words = items.iter().rev().find_map(message_text);
+         let Ok(row) = sessions.get_optional(target).await else {
+             return;

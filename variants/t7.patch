@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -115,7 +115,7 @@
+         self.sessions.activity(row.id) != Activity::Free
+             || st.runs.contains_key(&row.id)
+             || st.kids_of(row.id) > 0
+-            || (limit && self.deps.usage_resume.enabled())
++            || (limit && false)
+             || (state == SessionStateKind::Idle && (news || st.mail.contains_key(&row.id)))
+     }
+ }

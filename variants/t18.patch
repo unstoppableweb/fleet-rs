@@ -1,0 +1,11 @@
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -1069,7 +1069,7 @@
+         json(&serde_json::json!({"session": target, "sent": true, "notice": false}))?;
+     }
+     note(&format!("sent, but no notice will come: {error}"));
+-    Ok(Some(ExitCode::from(6)))
++    Ok(Some(ExitCode::from(1)))
+ }
+ 
+ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {

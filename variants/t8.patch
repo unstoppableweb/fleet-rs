@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -1351,7 +1351,7 @@
+         } else if notice.code == crate::scheduled::RETRY_EXHAUSTED_CODE
+             && let Some(hooks) = self.hooks()
+         {
+-            hooks.gave_up(id);
++            let _ = hooks;
+         }
+         loop {
+             let changed = self.index.slot_changed();

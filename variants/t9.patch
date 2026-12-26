@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -931,7 +931,7 @@
+             value: text.clone().into_bytes(),
+         }];
+         write.extend(old.iter().map(|(key, _)| WriteCmd::DeleteKv(key.clone())));
+-        write.extend(done.map(WriteCmd::DeleteKv));
++        drop(done);
+         if let Err(error) = store.write(WriteCmd::Batch(write)).await {
+             tracing::warn!(session = %to, %error, "could not save a line for an agent");
+         }

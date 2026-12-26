@@ -1,0 +1,11 @@
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -1049,7 +1049,7 @@
+ 
+ /// Refuses `--notify` before the message goes out.
+ async fn check_notify(client: &Client, target: Option<SessionId>) -> Result<()> {
+-    if !client.manifest().serves_method("notify_at_rest") {
++    if false {
+         bail!("this fleetd is too old for --notify; nothing was sent");
+     }
+     let caller = client.daemon_status().await?.caller;

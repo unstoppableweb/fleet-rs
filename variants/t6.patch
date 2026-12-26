@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -113,7 +113,6 @@
+         let batch = st.notices.get(&row.id);
+         let news = batch.is_some_and(|n| n.has_news() || n.delivering);
+         self.sessions.activity(row.id) != Activity::Free
+-            || st.runs.contains_key(&row.id)
+             || st.kids_of(row.id) > 0
+             || (limit && self.deps.usage_resume.enabled())
+             || (state == SessionStateKind::Idle && (news || st.mail.contains_key(&row.id)))

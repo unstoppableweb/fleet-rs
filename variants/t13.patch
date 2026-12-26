@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -127,7 +127,6 @@
+                 #[cfg(test)]
+                 inner.gates.end.pause(event.session).await;
+                 inner.on_session_end(&event, scope, shutting_down);
+-                inner.check_rest(event.session, false);
+                 #[cfg(test)]
+                 inner.gates.ended.pause(event.session).await;
+             }
