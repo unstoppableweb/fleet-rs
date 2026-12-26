@@ -10621,6 +10621,39 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     `daemon_restarted_again`, and for a restart report whose delegate session
     has ended (`Stopped` or `Failed`) and cannot be continued automatically. A turn cut under
     a wait whose end nobody hears is not continued automatically, but by a message.
+    The same turn carries each unread `completed` or `failed` report of the last 24
+    hours: the restart came before its own turn. When the hold of the start ends
+    (recovery is over, or 2 minutes after the worktrees are loaded), one log line
+    has the number of tabs in which such a result waits then. It is not the
+    number of turns: a tab that recovery opens later gets its turn and is not
+    counted, and a counted result can also go out with another turn. Recovery
+    does not open a stopped or closed tab, or one at an open usage limit, so its
+    results stay unread. A tab whose
+    own restart continuation was cut by a second restart is not continued again,
+    so it gets this turn too.
+  - *Slow report load.* A reopen waits until its load has read the row of the
+    session: recovery changes that row after the reopen, and the row decides
+    whether the reports wake the tab. This wait for one row has no limit of its
+    own. Only the deadline of the open ends it, where the open has one. Then the
+    reopen waits at most 5 s for the reports. A page that comes after the
+    end of the reopen is news at once (`load_cutover_unread`), and it starts a
+    turn when the hold of the start allows it.
+  - *Reports at a usage limit.* A turn at an open usage-limit stop fails, but
+    its input is accepted, so it would use up the reports that it carries. So a
+    tab with such a stop gets no turn for reports. Fleet looks at the start of a
+    delivery and again, with the live row, when the store accepts the input. The
+    reports stay in the batch as news, and the next turn that takes reports
+    carries them. That is a turn of the person or the automatic retry after the
+    limit; a retry that fails at the limit again still uses them up.
+  - *Order after a restart.* The recovery task (`resume_interrupted`) holds the
+    order of the continuations. It works by depth, so a parent is continued
+    before its delegates. The `interrupted` record of a session says that its
+    continuation is still to come, and each accepted turn clears the record. The
+    broker holds the order of reports. The continuation of a parent takes the
+    reports that wait (`prepare_restart_turn`). A report that needs a turn of its
+    own waits in `State::startup_wakes` until recovery is over. Any other input
+    that has to come after a continuation waits on recovery and the record, and
+    not on the report batch or on `startup_wakes`.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
 
