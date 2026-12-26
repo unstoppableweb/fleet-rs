@@ -162,7 +162,7 @@ impl Shared {
         let cause = *self.state.lock().ended.get_or_insert(cause);
         let _ = self.kill.send(Arc::clone(self));
         if thread::panicking() {
-            let _ = self.child.kill_tree();
+            self.child.try_kill_tree();
         }
         cause
     }
@@ -188,7 +188,7 @@ impl Shared {
 /// The next pause between two attempts to kill, and whether to log the worker now.
 fn pace(waited: Duration) -> (Duration, bool) {
     let pause = waited.clamp(WATCH_INTERVAL, KILL_PAUSE);
-    let report = waited + pause >= KILL_REPORT;
+    let report = waited < KILL_REPORT && waited + pause >= KILL_REPORT;
     (pause, report)
 }
 
@@ -211,7 +211,7 @@ fn kill_when_ended(ended: &mpsc::Receiver<Arc<Shared>>) {
             waited += pause;
         }
     };
-    if catch_unwind(AssertUnwindSafe(&mut kill)).is_err() {
+    while catch_unwind(AssertUnwindSafe(&mut kill)).is_err() {
         tracing::error!(pid, "the kill of an extension worker panicked; it goes on");
         thread::sleep(KILL_PAUSE);
     }
@@ -315,8 +315,8 @@ impl ExtWorkers {
         let slots = self.slots.take().ok_or(WorkerError::Busy)?;
         let taken = slots.clone();
         // A start that ends early cancels the launch and ends the worker.
-        let (workers, stop) = (self.clone(), self.stop.clone());
-        let cancel = CancellationToken::new().drop_guard();
+        let (workers, stop) = (self.clone(), self.stop.child_token());
+        let cancel = stop.clone().drop_guard();
         let spec = SpawnSpec::new(&self.program)
             .arg(std::process::id().to_string())
             .cwd("/")
@@ -349,8 +349,7 @@ fn launch(
     let (kill, ended) = mpsc::channel();
     let kill_thread = Box::new(move || kill_when_ended(&ended));
     let late = stop.is_cancelled() || Instant::now() >= deadline;
-    let _ = (workers.start_kill_thread)(kill_thread);
-    if late {
+    if late || (workers.start_kill_thread)(kill_thread).is_err() {
         slots.worker_gone();
         return None;
     }
