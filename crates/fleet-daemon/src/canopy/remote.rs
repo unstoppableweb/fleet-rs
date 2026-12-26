@@ -1102,9 +1102,11 @@ impl RemoteService {
             let allowed = Arc::clone(&check);
             let expected = expected.clone();
             Box::pin(async move {
+                let checkout_matches = manager.worktrees().verify_checkout(worktree).await.as_ref()
+                    == Some(&*expected);
                 let row = manager.get(id).await?;
                 let ceiling = manager.autonomy(id, row.permission_mode).ceiling;
-                if manager.worktrees().verify_checkout(worktree).await.as_ref() != Some(&*expected)
+                if !checkout_matches
                     || !allowed(&mut || {})
                     || row.hidden
                     || row.worktree_id != Some(worktree)

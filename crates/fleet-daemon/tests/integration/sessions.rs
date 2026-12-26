@@ -16546,7 +16546,7 @@ mod leases {
     }
 
     #[tokio::test]
-    async fn slack_replay_refuses_a_chat_stopped_before_the_final_check() {
+    async fn slack_replay_refuses_a_chat_stopped_during_checkout_verification() {
         let (rig, _provider) = Box::pin(slack_rig()).await;
         let id = Box::pin(slack_thread(&rig.kernel, rig.worktree)).await;
         let kernel = Box::pin(reopen_slack(&rig.kernel, slack_drivers())).await;
@@ -16558,8 +16558,14 @@ mod leases {
                 tokio::time::timeout(WAIT, ready).await.unwrap().unwrap(),
                 id
             );
-            kernel.sessions.stop(id).await.unwrap();
+            let (checking, release) = kernel.worktrees.pause_checkout();
             resume.send(()).unwrap();
+            assert_eq!(
+                tokio::time::timeout(WAIT, checking).await.unwrap().unwrap(),
+                rig.worktree
+            );
+            kernel.sessions.stop(id).await.unwrap();
+            release.send(()).unwrap();
         };
         let (reply, ()) = tokio::join!(retry, stop);
         assert_eq!(reply, Err("Slack message could not be delivered."));

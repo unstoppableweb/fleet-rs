@@ -70,6 +70,8 @@ use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::response::{WorktreeEntry, WorktreeGroupEntry};
 use fleet_store::projects;
 use parking_lot::{Mutex, RwLock};
+#[cfg(feature = "test-support")]
+use tokio::sync::oneshot;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -303,6 +305,8 @@ pub struct WorktreeService {
     inner: Arc<Inner>,
     #[cfg(feature = "test-support")]
     ready_wait_observer: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(feature = "test-support")]
+    checkout_pause: Mutex<Option<(oneshot::Sender<WorktreeId>, oneshot::Receiver<()>)>>,
 }
 
 impl WorktreeService {
@@ -364,6 +368,8 @@ impl WorktreeService {
             inner,
             #[cfg(feature = "test-support")]
             ready_wait_observer: None,
+            #[cfg(feature = "test-support")]
+            checkout_pause: Mutex::default(),
         }
     }
 
@@ -762,6 +768,14 @@ impl WorktreeService {
         self.verify_with(id, || {}).await
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn pause_checkout(&self) -> (oneshot::Receiver<WorktreeId>, oneshot::Sender<()>) {
+        let (send, ready) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        *self.checkout_pause.lock() = Some((send, wait));
+        (ready, resume)
+    }
+
     async fn verify_with(
         &self,
         id: WorktreeId,
@@ -780,6 +794,14 @@ impl WorktreeService {
             valid.then_some(snapshot)
         };
         let result = tokio::task::spawn_blocking(check).await.ok().flatten();
+        #[cfg(feature = "test-support")]
+        {
+            let pause = self.checkout_pause.lock().take();
+            if let Some((ready, wait)) = pause {
+                let _ = ready.send(id);
+                let _ = wait.await;
+            }
+        }
         result.filter(|item| self.checkout(&self.inner.state.read(), id).as_ref() == Some(item))
     }
 

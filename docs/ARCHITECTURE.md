@@ -12728,16 +12728,19 @@ three active sessions, 4,000 characters per message and one attempt per two seco
 Retries of accepted commands do not consume another attempt. With delegation off, Slack sends
 without a broker binding. Only the in-memory cache protects retries, so a restart can repeat a turn.
 With delegation on, a cache miss uses the broker's keyed send to prevent a second turn after restart.
-The key identifies the origin, account and command ID.
-Fleet finds the record by command ID in any chat on this computer; deleting that chat removes the record.
+Fleet uses the origin, account and command ID to find the record in any chat on this computer.
+The record expires seven days after the turn ends. If you delete the chat, Fleet removes the record.
+After a restart, a retry can then start a turn in a new chat.
 The binding checks the worktree, thread and message ID. As in the cache, changed text does not
-replace the first command. A confirmed receipt replays only for the current live or parked chat.
-Fleet does not cache a replayed reply, so each retry gets this check again.
-Fleet refuses a retry for a replaced chat without returning the old chat ID or sending to the replacement.
-A mismatch or uncertain receipt also refuses the send. The binding expires seven days after
-the turn ends. Replies carry
+replace the first command. Fleet refuses a retry if the binding does not match or the receipt is uncertain.
+If the reply is not in the in-memory cache, Fleet checks that the original chat is still current and live or parked.
+If the chat stopped or another chat replaced it, Fleet refuses the retry without returning the old chat ID.
+Fleet does not cache the replay reply.
+If the harness refuses a send after Fleet accepted the input, the record can stay. Fleet then refuses
+the same command ID until the record expires. A new Slack message is not affected. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
-`already_applied` omits delivery. `rejected` gives a reason instead of IDs.
+`already_applied` confirms that Fleet accepted the command. It omits `delivery` and does not return the turn.
+`rejected` gives a reason instead of IDs.
 Signed Slack sessions can call `app-advisor:slack-turn-status` or
 `app-advisor:messaging-turn-status` with `chatId` and `userMessageId`.
 Slack sends and status reads require 1 to 1,024 UTF-8 bytes in each of these IDs.
