@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use agent_client_protocol::v1::schema::{CancelNotification, SessionId};
 use agent_client_protocol::{RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, TransportFrame};
 use data_encoding::{BASE64, BASE64URL};
-use fleet_harness::endpoint::Secret;
+use fleet_harness::endpoint::{ResolvedAuth, Secret};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -21,6 +21,7 @@ const CANCEL_TICKET: &str = "fleet.cancelPublication";
 #[derive(Default)]
 pub(crate) struct Publications {
     credential: Option<Box<Redactor>>,
+    endpoint: std::sync::OnceLock<Option<Box<Redactor>>>,
     prompts: Mutex<HashMap<RawJsonRpcId, PromptPublication>>,
     cancels: Mutex<HashMap<u64, watch::Sender<bool>>>,
     controls: Mutex<ControlLedger>,
@@ -128,6 +129,8 @@ pub(crate) struct CancelTicket {
 }
 
 const FRAGMENT: usize = 16;
+/// A shorter value would match ordinary text.
+const MIN_SECRET: usize = 8;
 
 struct Redactor {
     literal: Secret,
@@ -159,10 +162,11 @@ fn diagnostic_bytes(text: &str, normalize: bool) -> impl Iterator<Item = (usize,
 impl Redactor {
     fn new(literal: Secret) -> Option<Box<Self>> {
         let full = literal.expose();
-        if full.is_empty() {
+        if full.len() < MIN_SECRET {
             return None;
         }
         let bare = full.rsplit_once('.').map_or(full, |(_, suffix)| suffix);
+        let bare = if bare.len() < MIN_SECRET { full } else { bare };
         let hex = bare.bytes().all(|byte| byte.is_ascii_hexdigit());
         let mut encoded = Vec::new();
         for value in [full, bare].into_iter().filter(|value| !value.is_empty()) {
@@ -203,6 +207,7 @@ impl Redactor {
         }
         if self.fragments.is_empty()
             && let Some((_, bare)) = full.rsplit_once('.')
+            && bare.len() >= MIN_SECRET
             && bytes
                 .get(..bare.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(bare.as_bytes()))
@@ -268,15 +273,23 @@ impl Publications {
         }
     }
 
+    /// Learns the endpoint secret, the same for every session of the process.
+    pub(crate) fn learn(&self, auth: &ResolvedAuth) {
+        if let ResolvedAuth::Bearer(secret) | ResolvedAuth::ApiKey(secret) = auth {
+            self.endpoint.get_or_init(|| Redactor::new(secret.clone()));
+        }
+    }
+
     pub(crate) fn redact(&self, text: &mut String) {
-        if let Some(redactor) = &self.credential {
+        let endpoint = self.endpoint.get().into_iter().flatten();
+        for redactor in self.credential.iter().chain(endpoint) {
             redactor.redact(text);
         }
     }
 
     pub(super) fn redact_data(&self, data: &mut serde_json::Value) {
         use serde_json::Value;
-        if self.credential.is_none() {
+        if self.credential.is_none() && self.endpoint.get().is_none() {
             return;
         }
         match data {

@@ -29,6 +29,7 @@ use tokio::time::Instant;
 
 use compact_str::CompactString;
 use fleet_core::model::{HarnessRef, PermissionMode, Session};
+use fleet_core::session_credential::display_text;
 use fleet_core::{Change, SessionId, Timestamp, WorktreeId};
 use fleet_protocol::request::MAX_REORDER_TABS;
 use fleet_store::{WriteCmd, sessions};
@@ -338,7 +339,7 @@ impl Env {
             }
         }
         let patch = RowPatch {
-            title: patch.title.map(|t| t.trim().into()),
+            title: patch.title.map(|t| display_text(t.trim()).into()),
             ..patch
         };
         let _closing = (patch.hidden == Some(true)).then(|| self.tab_closed(id, true));

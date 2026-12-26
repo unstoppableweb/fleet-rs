@@ -27,7 +27,12 @@ const SKILL_DIR: &str = "skills/fleet-cli";
 
 /// Long flags the skill may show that belong to other programs (for example
 /// `claude mcp add --transport http ...`), so they are not fleet's to check.
-const EXTERNAL_FLAGS: &[&str] = &["codex-run-as-apply-patch", "transport"];
+const EXTERNAL_FLAGS: &[&str] = &[
+    "codex-run-as-apply-patch",
+    "ignored",
+    "porcelain",
+    "transport",
+];
 
 #[derive(Debug)]
 struct Cmd {
@@ -572,6 +577,23 @@ fn mcp_login_skill_documents_recoverable_invalid_callback() {
             login.contains(required),
             "OAuth login instructions must explain retrying an invalid pasted callback: missing {required:?}"
         );
+    }
+}
+
+#[test]
+fn session_skills_document_native_subagent_defaults() {
+    for skill in ["skills/fleet-cli/SKILL.md", "skills/fleet-mcp/SKILL.md"] {
+        let text = std::fs::read_to_string(repo_root().join(skill)).expect("read skill");
+        let text = squash(&text);
+        for required in [
+            "disable_native_subagents",
+            "`Workflow`",
+            "`[codex]` defaults to `true`",
+            "`[claude]` defaults to `false`",
+            "`fleet_delegate`",
+        ] {
+            assert!(text.contains(required), "{skill} is missing {required:?}");
+        }
     }
 }
 

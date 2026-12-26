@@ -153,7 +153,6 @@ async fn cutover_idle_control_stale_park_stays_on_the_old_actor() {
         .env
         .index
         .idle_candidates(fleet_core::Timestamp::now().as_millis())
-        .into_iter()
         .find(|claim| claim.live().id == session)
         .unwrap();
     sessions.park(session).await.unwrap();
@@ -169,6 +168,7 @@ async fn cutover_idle_control_stale_park_stays_on_the_old_actor() {
             reply,
             ancestor: false,
             tree_stop: None,
+            accepted: None,
             guard: None,
         })
         .await;

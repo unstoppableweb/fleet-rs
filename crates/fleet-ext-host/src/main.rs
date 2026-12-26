@@ -1,4 +1,6 @@
 mod engine;
+mod limits;
+mod preflight;
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -7,12 +9,10 @@ use bytes::{Bytes, BytesMut};
 use data_encoding::{BASE64, HEXLOWER};
 use engine::{Operation, Response, Runtime, Scope};
 use fleet_protocol::{Codec, Frame, FrameCodec};
+use limits::{MAX_COMPONENT, MAX_FRAME};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::codec::{Decoder, Encoder};
-
-const MAX_FRAME: usize = 1024 * 1024;
-const MAX_COMPONENT: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -44,9 +44,28 @@ enum Failure {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Reply {
-    Ack { ok: bool },
+    Ack {
+        ok: bool,
+    },
     Result(Response),
-    Error { error: Failure },
+    Error {
+        error: Failure,
+    },
+    Oversized {
+        error: &'static str,
+        message: &'static str,
+        invalidated: bool,
+    },
+}
+
+impl Reply {
+    fn oversized(error: &'static str, invalidated: bool) -> Self {
+        Self::Oversized {
+            error,
+            message: "the call may have run",
+            invalidated,
+        }
+    }
 }
 
 enum Worker {
@@ -108,7 +127,7 @@ impl Worker {
             }
             (Self::Ready(runtime), Request::Open { scope }) => runtime.open(scope)?,
             (Self::Ready(runtime), Request::Invoke { scope, operation }) => {
-                return runtime.invoke(scope, operation).map(Reply::Result);
+                return runtime.invoke(scope, operation);
             }
             (Self::Ready(runtime), Request::Close { scope }) => runtime.close(scope)?,
             _ => return Err(Failure::Protocol),
@@ -117,14 +136,18 @@ impl Worker {
     }
 }
 
-fn encode(reply: &Reply, buffer: &mut [u8]) -> Bytes {
+fn encode(reply: &Reply, buffer: &mut [u8]) -> io::Result<Bytes> {
     let mut target = &mut *buffer;
-    if serde_json::to_writer(&mut target, reply).is_err() {
-        return Bytes::from_static(br#"{"error":"output"}"#);
+    if let Err(error) = serde_json::to_writer(&mut target, reply) {
+        let Reply::Result(result) = reply else {
+            return Err(error.into());
+        };
+        target = &mut *buffer;
+        serde_json::to_writer(&mut target, &Reply::oversized("output", result.invalidated))?;
     }
     let remaining = target.len();
     let len = buffer.len() - remaining;
-    Bytes::copy_from_slice(&buffer[..len])
+    Ok(Bytes::copy_from_slice(&buffer[..len]))
 }
 
 fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
@@ -157,7 +180,7 @@ fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
             .map_err(|_| Failure::Protocol)
             .and_then(|request| worker.handle(request));
         let reply = result.unwrap_or_else(|error| Reply::Error { error });
-        let payload = encode(&reply, &mut scratch);
+        let payload = encode(&reply, &mut scratch)?;
         outgoing.clear();
         codec
             .encode(Frame::new(Codec::Json, payload), &mut outgoing)

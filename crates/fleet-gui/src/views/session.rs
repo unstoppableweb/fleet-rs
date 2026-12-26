@@ -1392,6 +1392,24 @@ impl SessionView {
                 }),
             );
         }
+        if let Some(plan) = self
+            .state
+            .read(cx)
+            .plan_dismissal(session)
+            .filter(|p| p.listed && p.request == id)
+        {
+            card = card.choice(
+                ApprovalChoice {
+                    id: "dismiss-plan".into(),
+                    label: "Dismiss plan".into(),
+                    variant: ButtonVariant::Ghost,
+                },
+                cx.listener(move |this, _, _, cx| {
+                    this.state
+                        .update(cx, |state, cx| state.request_plan_dismissal(plan, cx));
+                }),
+            );
+        }
         Self::column(card)
     }
 
@@ -2897,7 +2915,11 @@ impl SessionView {
             id: slot.id(),
             title: SharedString::from(row.title.to_string()),
             glyph: GlyphState::for_session(&s.model, row),
-            state_text: s.model.state_text(row),
+            state_text: if s.stopping.contains(&slot.id()) {
+                "Stopping".into()
+            } else {
+                s.model.state_text(row)
+            },
             state: row.state.clone(),
             rows: slot.len(),
             phase: slot.phase().clone(),

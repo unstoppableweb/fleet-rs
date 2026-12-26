@@ -229,6 +229,8 @@ mod tests {
 
     use super::*;
 
+    // Live link-farm symlinks are used only on Unix.
+    #[cfg(unix)]
     #[test]
     fn points_replaces_and_cleans_up() {
         let base = tempfile::tempdir().unwrap();

@@ -2528,6 +2528,38 @@ impl ScheduledSendService {
         }
     }
 
+    /// A stop of `session` ends the sends that were due before it and wait for
+    /// the session: each fails, and a repeating one keeps its next date.
+    pub(crate) fn refuse_waiting(self: &Arc<Self>, session: SessionId, error: ServiceError) {
+        let this = Arc::clone(self);
+        self.deliveries.spawn(async move {
+            let mut waiting = Vec::new();
+            {
+                let mut open = this.open.lock().await;
+                let ids: Vec<_> = open.deferred.iter().map(|(id, at)| (*id, at.0)).collect();
+                for (id, until) in ids {
+                    if let Some(send) = open.by_id.get_mut(&id)
+                        && send.session == session
+                        && matches!(send.created_by, ScheduledBy::Client { .. })
+                    {
+                        waiting.push(send.clone());
+                        // A cancel or an edit is refused from here on.
+                        send.state = ScheduledState::Failed;
+                        open.deferred.remove(&id);
+                        open.due.remove(&(until, id));
+                    }
+                }
+            }
+            #[cfg(feature = "test-support")]
+            if !waiting.is_empty() {
+                this.delivery_gate.pause().await;
+            }
+            for send in waiting {
+                this.finish(send, Err(error.clone())).await;
+            }
+        });
+    }
+
     /// Records the outcome, retrying only the write and not delivery.
     async fn finish(&self, mut send: ScheduledSend, outcome: ServiceResult<TurnId>) {
         let reserved_turn = send.turn;

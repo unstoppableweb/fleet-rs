@@ -1062,6 +1062,9 @@ impl HarnessDriver for AcpDriver {
                 )
                 .await?;
             let conn = slot.connection();
+            if let (Some(cleaner), Some(endpoint)) = (&conn.publications, &spec.endpoint) {
+                cleaner.learn(&endpoint.auth);
+            }
             let step = OpenStep::new("initialize", spec.session);
             let ready = tokio::time::timeout_at(open_deadline, conn.wait_ready())
                 .await
