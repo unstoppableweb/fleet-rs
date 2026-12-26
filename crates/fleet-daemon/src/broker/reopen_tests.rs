@@ -1771,6 +1771,7 @@ async fn mail_beside_a_saved_report_follows_the_dispatch_verdict() {
                 from: sender,
                 text: case.into(),
                 authority: None,
+                may_have: false,
             };
             state.restore_mail(root, vec![mail]);
             inner.interest_changed(&state, root);
@@ -1845,6 +1846,54 @@ async fn mail_beside_a_saved_report_follows_the_dispatch_verdict() {
     told.sort();
     want.sort();
     assert_eq!(told, want);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The actor ends by a panic when the agent can have the input already: a later
+/// stop does not say that the agent did not get the message.
+#[tokio::test]
+async fn mail_in_a_submission_that_panics_is_not_called_unsent() {
+    use crate::sessions::SessionHooks;
+
+    let ctx = RequestCtx::internal();
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    let sender = Box::pin(rig.root()).await;
+    let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let child = Box::pin(rig.root()).await;
+    commit_test_report(inner, root, child).await;
+    rig.report(root, child);
+    guarded_mail(&rig, root, sender, "rider");
+    let life = sessions.mail_actor(root).unwrap();
+    let send = sessions.send_turn(&ctx, root, TurnInput::text("person"));
+    // The caller looks for a new actor after the panic: it never ends the test.
+    let send = async {
+        let _ = send.await;
+        std::future::pending::<()>().await;
+    };
+    let drive = async {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_eq!(attempt.input.content.len(), 3, "report, mail, person");
+        assert_eq!(mail_queue(&rig, root), ["rider"]);
+        let unwind = Err(HarnessError::Protocol(UNWIND.into()));
+        attempt.reply.send(unwind).unwrap();
+        mail_step("the actor ends", sessions.mail_actor_ended(root, &life)).await;
+    };
+    tokio::select! {
+        biased;
+        () = Box::pin(drive) => {}
+        () = Box::pin(send) => {}
+    }
+    assert_eq!(mail_queue(&rig, root), ["rider"], "the mail is not lost");
+    super::Hooks(Arc::downgrade(inner)).session_ended(stopped(root));
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    let text =
+        format!("Message to {root} (rider): The agent may have it. Fleet will not send it again.");
+    assert_eq!(
+        all_mail_notices(&rig, sender).await,
+        [("delivery_unknown".to_owned(), text)]
+    );
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -4645,6 +4694,9 @@ impl HarnessDriver for ControlledFake {
     }
 }
 
+/// The reply to a [`DispatchAttempt`] that makes the harness call panic.
+const UNWIND: &str = "unwind the actor";
+
 #[derive(Debug)]
 struct DispatchAttempt {
     session: SessionId,
@@ -4749,7 +4801,12 @@ impl HarnessSession for GatedHarness {
                     reply,
                 })
                 .map_err(|_| HarnessError::Closed)?;
-            verdict.await.map_err(|_| HarnessError::Closed)??;
+            let verdict = verdict.await.map_err(|_| HarnessError::Closed)?;
+            assert!(
+                !matches!(&verdict, Err(HarnessError::Protocol(why)) if why == UNWIND),
+                "unwind the actor in a submission"
+            );
+            verdict?;
             if self.local_ack {
                 return Ok(());
             }

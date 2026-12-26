@@ -2181,13 +2181,15 @@ impl Claim {
                     inner.arm_notice_locked(&mut st, self.session);
                 }
             }
+            // True also when a panic ends the actor in the submission.
+            let was_sent = mail_life.and_then(|token| st.claim_was_sent(self.session, token));
             let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
             let mut mail = Vec::new();
             for (mut rider, refused) in riders {
                 // A refused rider is consumed even if the surrounding turn fails.
                 let refused = refused.load(Ordering::Relaxed);
                 let restored = matches!(disposition, ClaimDisposition::RestoreWithoutWake);
-                rider.may_have |= restored && !refused;
+                rider.may_have |= (restored || was_sent == Some(true)) && !refused;
                 if !refused && !unknown {
                     mail.push(rider);
                 } else if mail_idle.is_some() {
