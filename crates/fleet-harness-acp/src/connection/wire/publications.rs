@@ -64,6 +64,7 @@ struct ControlLedger {
 
 type ForkCheck = (
     fleet_harness::spi::OpenCheck,
+    Option<fleet_harness::AuthorityEpoch>,
     tokio::sync::oneshot::Sender<fleet_harness::HarnessError>,
 );
 
@@ -599,20 +600,21 @@ impl Publications {
 
     pub(super) fn admit_open<T>(&self, id: &RawJsonRpcId, admit: impl FnOnce() -> T) -> Option<T> {
         let check = self.controls.lock().opens.get_mut(id)?.check.take();
-        if let Some((check, refuse)) = check
-            && let Err(error) = check()
-        {
-            let _ = refuse.send(error);
-            self.refuse_unwritten_open(id);
-            return None;
-        }
+        // The ingress check takes the router lock, so it runs before the ledger lock.
+        let check = check.map(|(ingress, authority, refuse)| (ingress(), authority, refuse));
         let (result, open) = {
             let mut controls = self.controls.lock();
             let within_cutoff = controls
                 .shutdown_cutoff
                 .is_none_or(|cutoff| Instant::now() < cutoff);
             let open = controls.opens.remove(id)?;
-            let result = (within_cutoff && open.proof.start()).then(|| {
+            let allowed = check.is_none_or(|(ingress, authority, refuse)| {
+                ingress
+                    .and_then(|()| fleet_harness::AuthorityEpoch::check(authority.as_ref()))
+                    .map_err(|error| refuse.send(error))
+                    .is_ok()
+            });
+            let result = (within_cutoff && allowed && open.proof.start()).then(|| {
                 if let Some(native) = &open.native {
                     native.begin_restore();
                 }
@@ -731,6 +733,57 @@ mod tests {
     use crate::pool::{Placement, Pool};
     use fleet_core::model::PermissionMode;
     use std::time::Duration;
+
+    #[test]
+    fn a_fork_checks_its_authority_while_it_holds_the_ledger() {
+        use fleet_harness::spi::OpenCheck;
+        use fleet_harness::{AuthorityEpoch, HarnessError};
+
+        let ledger = Arc::new(Publications::default());
+        let request = RawJsonRpcId::Number(1);
+        // What the writer sent, the reason for the caller, and whether the proof is unsent.
+        let fork = |ingress: OpenCheck, authority: AuthorityEpoch| {
+            let proof = Arc::new(DispatchProof::default());
+            let (refuse, mut refusal) = tokio::sync::oneshot::channel();
+            let check = (ingress, Some(authority), refuse);
+            let _ticket = ledger
+                .track_fork(&request, Arc::clone(&proof), check)
+                .unwrap();
+            let sent = ledger.admit_open(&request, || "written");
+            (sent, refusal.try_recv().ok(), proof.suppress())
+        };
+
+        // Another thread holds the ledger when the writer asks for it, and lowers
+        // the authority before it lets go.
+        let floor = Arc::new(AtomicU64::new(0));
+        let (holder, lowered) = (Arc::clone(&ledger), Arc::clone(&floor));
+        let ingress: OpenCheck = Arc::new(move || {
+            let (holder, lowered) = (Arc::clone(&holder), Arc::clone(&lowered));
+            let (busy, held) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ledger = holder.controls.lock();
+                busy.send(()).unwrap();
+                lowered.fetch_add(1, Ordering::SeqCst);
+            });
+            held.recv_timeout(Duration::from_secs(30)).unwrap();
+            Ok(())
+        });
+        let refused = fork(ingress, AuthorityEpoch::now(floor));
+        assert!(
+            matches!(refused, (None, Some(HarnessError::AuthorityChanged), true)),
+            "{refused:?}"
+        );
+
+        let watched = Arc::clone(&ledger);
+        let gate = move |go: &mut dyn FnMut()| {
+            assert!(watched.controls.is_locked(), "checked before the ledger");
+            go();
+            true
+        };
+        let current = AuthorityEpoch::now(Arc::default()).with_check(Arc::new(gate));
+        let sent = fork(Arc::new(|| Ok(())), current);
+        assert!(matches!(sent, (Some("written"), None, false)), "{sent:?}");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn refuse_unwritten_restore_releases_only_the_matching_claim() {

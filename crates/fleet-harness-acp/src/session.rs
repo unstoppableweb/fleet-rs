@@ -3544,11 +3544,6 @@ async fn fork_session(
     let dirs = dirs.to_vec();
     let deadline = guard.deadline();
     let (refuse, mut refusal) = oneshot::channel();
-    // Runs on the connection task directly before the write: no file access here.
-    let check: OpenCheck = Arc::new(move || {
-        ingress()?;
-        AuthorityEpoch::check(authority.as_ref())
-    });
     let (deliver, received) = oneshot::channel();
     tokio::spawn(async move {
         let ready = tokio::time::timeout_at(deadline, async {
@@ -3567,12 +3562,15 @@ async fn fork_session(
             return;
         }
         let _handoff = if let Some(bridge) = &bridge {
-            let Some(ticket) = bridge.track_fork(request.raw_id(), proof, (check, refuse)) else {
+            let check = (ingress, authority, refuse);
+            let Some(ticket) = bridge.track_fork(request.raw_id(), proof, check) else {
                 let _ = deliver.send(Err(HarnessError::Closed));
                 return;
             };
             Some(ticket)
-        } else if let Err(error) = check() {
+        } else if let Err(error) =
+            ingress().and_then(|()| AuthorityEpoch::check(authority.as_ref()))
+        {
             let _ = deliver.send(Err(error));
             return;
         } else if proof.start() {

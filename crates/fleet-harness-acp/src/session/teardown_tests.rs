@@ -4808,9 +4808,10 @@ async fn long_limit_error_keeps_the_limit_and_shows_a_short_text() {
     let input = TurnInput::text("mail");
     session.start_turn(TurnId::new(), input).await.unwrap();
     let prompt = peer.recv().await;
+    // The kind and the reset stand after the first 4 KiB.
     let message = format!(
-        "Error 429, Details: [quotaResetDelay:3600s reason:QUOTA_EXHAUSTED]{}",
-        " long".repeat(1000)
+        "Error 429, Details: [{} quotaResetDelay:3600s reason:QUOTA_EXHAUSTED]",
+        "long ".repeat(1000)
     );
     peer.send(json!({"jsonrpc":"2.0","id":prompt["id"],"error":{"code":-32603,"message":message}}))
         .await;

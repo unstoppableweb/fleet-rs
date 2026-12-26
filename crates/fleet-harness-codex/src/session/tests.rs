@@ -3752,6 +3752,42 @@ async fn an_open_can_be_repeated_until_it_asks_for_the_thread() {
 }
 
 #[tokio::test]
+async fn a_level_lowered_during_the_build_check_sends_no_fork() {
+    let mut rig = rig(test_config());
+    let mut spec = spec();
+    spec.resume = Some(NativeRef {
+        id: Some("th-old".to_owned()),
+        extra: Value::Null,
+    });
+    spec.resume_mode = fleet_harness::ResumeMode::Fork { at: None };
+    let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let asked = Arc::new(AtomicBool::new(false));
+    let epoch = fleet_harness::AuthorityEpoch::now(Arc::clone(&counter));
+    spec.open_authority = Some((epoch, Arc::clone(&asked)));
+    let last = Arc::new(AtomicBool::new(false));
+    let lowers = Arc::clone(&last);
+    spec.check_open = Some(Arc::new(move || {
+        if lowers.load(Ordering::SeqCst) {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }));
+    let (sink, _events) = channel(16);
+    let driver = rig.driver.clone();
+    let mut open = tokio::spawn(async move { driver.open(spec, sink).await });
+    let mut server = rig.servers.recv().await.unwrap();
+    let read = server.expect("config/read").await;
+    // Only the check directly before `thread/fork` comes after this reply.
+    last.store(true, Ordering::SeqCst);
+    server.reply(&read, json!({"config": {}})).await;
+    tokio::select! {
+        result = &mut open => assert!(matches!(result, Ok(Err(HarnessError::AuthorityChanged)))),
+        fork = server.recv() => panic!("unexpected request: {fork}"),
+    }
+    assert!(!asked.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn config_read_failure_does_not_fail_the_open() {
     let mut rig = rig(CodexConfig {
         disable_ambient_mcp: true,
