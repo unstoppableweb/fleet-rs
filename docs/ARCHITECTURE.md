@@ -10548,6 +10548,21 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     `daemon_restarted_again`, and for a restart report whose delegate session
     has ended (`Stopped` or `Failed`) and cannot be continued automatically. A turn cut under
     a wait whose end nobody hears is not continued automatically, but by a message.
+    The same turn carries each unread `completed` or `failed` report of the last 24
+    hours: the restart came before its own turn. One log line has the number of
+    tabs that such a result wakes. Recovery does not open a stopped or closed
+    tab, or one at an open usage limit, so its results stay unread. A tab whose
+    own restart continuation was cut by a second restart is not continued again,
+    so it gets this turn too.
+  - *Order after a restart.* The recovery task (`resume_interrupted`) holds the
+    order of the continuations. It works by depth, so a parent is continued
+    before its delegates. The `interrupted` record of a session says that its
+    continuation is still to come, and each accepted turn clears the record. The
+    broker holds the order of reports. The continuation of a parent takes the
+    reports that wait (`prepare_restart_turn`). A report that needs a turn of its
+    own waits in `State::startup_wakes` until recovery is over. Any other input
+    that has to come after a continuation waits on recovery and the record, and
+    not on the report batch or on `startup_wakes`.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
 

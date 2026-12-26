@@ -3101,7 +3101,7 @@ impl Inner {
         let wakes = automatic
             && matches!(self.sessions.get_optional(parent).await, Ok(Some(row))
             if row.parent.is_none()
-                && row.interrupted.as_deref().is_some_and(|record| !record.mid_turn));
+                && row.interrupted.as_deref().is_some_and(|r| !r.mid_turn || r.continued));
         let mut cursor = None;
         let mut delay = REPORT_READ_RETRY_MIN;
         loop {
@@ -3147,7 +3147,12 @@ impl Inner {
                 if super::notice::restarted(&entry) && ended.contains(&entry.child) {
                     entry.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
                 }
-                entry.hold = if wakes && super::notice::left_by_restart(&entry) {
+                // A result of the last day that came too late for a turn before the restart.
+                let result = entry.status != DelegationStatus::Stopped
+                    && matches!(entry.timing, ReportTiming::Recovered(at)
+                        if Timestamp::now().since(at) < Duration::from_hours(24));
+                st.late_results.extend((wakes && result).then_some(parent));
+                entry.hold = if wakes && (result || super::notice::left_by_restart(&entry)) {
                     st.hold_startup_wake(parent);
                     Hold::UntilOpen
                 } else {
