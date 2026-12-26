@@ -9,7 +9,7 @@ use fleet_harness::CloseMode;
 use futures::StreamExt as _;
 use tokio::time::MissedTickBehavior;
 
-use super::actor::{CallError, ClosePolicy, Command};
+use super::actor::{CallError, CloseCmd, ClosePolicy, Command};
 use super::env::Env;
 use super::index::Phase;
 use crate::error::{ServiceError, ServiceResult};
@@ -109,14 +109,16 @@ impl Env {
             futures::stream::iter(&targets)
                 .for_each_concurrent(SHUTDOWN_CONCURRENCY, |live| async move {
                     let closed = live
-                        .call(|reply| Command::Close {
-                            mode: CloseMode::Stop,
-                            policy: ClosePolicy::Force,
-                            reply,
-                            ancestor: false,
-                            tree_stop: None,
-                            accepted: None,
-                            guard: None,
+                        .call(|reply| {
+                            Command::Close(Box::new(CloseCmd {
+                                mode: CloseMode::Stop,
+                                policy: ClosePolicy::Force,
+                                reply,
+                                ancestor: false,
+                                tree_stop: None,
+                                accepted: None,
+                                guard: None,
+                            }))
                         })
                         .await;
                     if let Err(e) = closed {
@@ -204,7 +206,7 @@ impl Env {
                             .map(drop)
                             .map_err(CallError::from)
                     } else {
-                        live.call(|reply| Command::Close {
+                        live.call(|reply| Command::Close(Box::new(CloseCmd {
                             mode,
                             policy,
                             reply,
@@ -212,7 +214,7 @@ impl Env {
                             tree_stop: None,
                             accepted: None,
                             guard: None,
-                        })
+                        })))
                         .await
                     };
                     if let Some(error) = tally.record(mode, closed) {
