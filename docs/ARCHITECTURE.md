@@ -12723,9 +12723,19 @@ The last authority check at dispatch can refuse after marking.
 Handoff does not prove execution. Check the chat if unsure. Fleet never resends. No hosted send channel is open.
 
 Pairing and first-party calls take an answer slot only when the reply is ready.
-One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
+One lock protects the map, the in-memory cache of the last 256 successful account and command pairs across sign-ins and limits:
 three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.
-Retries of accepted commands do not consume another attempt. Replies carry
+Retries of accepted commands do not consume another attempt. With delegation off, Slack sends
+without a broker binding. Only the in-memory cache protects retries, so a restart can repeat a turn.
+With delegation on, a cache miss uses the broker's keyed send to prevent a second turn after restart.
+The key identifies the origin, account and command ID.
+The binding checks the worktree, thread and message ID. As in the cache, changed text does not
+replace the first command. Before creating or reopening a chat, Fleet checks the account's
+mapped sessions and the sessions in its retained status links for that message. A confirmed
+receipt replays only for the current live or parked chat. A retained link to a replaced chat lets
+Fleet refuse the retry without returning the old chat ID or sending to the replacement.
+A mismatch or uncertain receipt also refuses the send. The binding expires seven days after
+the turn ends or when the session is deleted. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
 `already_applied` omits delivery. `rejected` gives a reason instead of IDs.
 Signed Slack sessions can call `app-advisor:slack-turn-status` or
@@ -12735,7 +12745,8 @@ This limit lets status reads use IDs that earlier sends accepted.
 The reply gives `state`, `worktreeId` and, for a stopped session, `closed: true`.
 It contains no agent text. An unknown thread or message gives only `state: not_found`.
 The active account and Slack worktree scope the thread. `remote.slack-turns/<origin key>` keeps
-the last 256 accepted account, session, turn and message tuples across starts.
+the last 256 accepted account, session, turn and message tuples across starts, including replaced
+chats. Status reads still require the current thread mapping.
 If the index cannot be read or decoded, startup logs a warning and uses an empty index.
 Each change to the Slack thread map withdraws all queued Slack status replies.
 The host checks access and the checkout again after I/O. At relay admission,

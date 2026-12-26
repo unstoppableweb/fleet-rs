@@ -16459,6 +16459,91 @@ mod leases {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn slack_starts_a_turn_without_delegation() {
+        let provider = Provider::new().await;
+        let config = DaemonConfig {
+            canopy_origin: provider.origin.clone(),
+            delegation: false,
+            ..DaemonConfig::default()
+        };
+        let rig = Box::pin(wt_rig_configured(
+            config,
+            slack_drivers(),
+            Supervisor::new(),
+        ))
+        .await;
+        let id = Box::pin(slack_thread(&rig.kernel, rig.worktree)).await;
+        let sent = crate::send_records::read_sent(&rig.kernel.deps.store, id).await;
+        assert_eq!(sent.len(), 1);
+        rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_retry_after_restart_keeps_one_turn() {
+        let (rig, provider) = Box::pin(slack_rig()).await;
+        let id = Box::pin(slack_thread(&rig.kernel, rig.worktree)).await;
+        let key = format!("remote.slack-turns/{}", provider.origin.key());
+        write_fixture_kv(&rig.kernel, key, b"[]".to_vec()).await;
+        let kernel = Box::pin(reopen_slack(&rig.kernel, slack_drivers())).await;
+        let remote = kernel.remote_control();
+        let retry = remote.deliver_slack("one", "thread", "msg", "hi", || true);
+        let reply = retry.await.unwrap();
+        let turns = kernel
+            .deps
+            .store
+            .read(move |db| fleet_store::turns::list(db, id, &fleet_store::Page::default()))
+            .await
+            .unwrap();
+        assert_eq!(turns.rows.len(), 1);
+        assert_eq!(
+            kernel.sessions.get(id).await.unwrap().state,
+            SessionState::Parked
+        );
+        assert_eq!(
+            reply,
+            serde_json::json!({
+                "commandId": "one", "revision": 0, "outcome": "already_applied",
+                "entityId": id, "messageId": "msg", "worktreeId": rig.worktree
+            })
+        );
+        let next = remote.deliver_slack("two", "thread", "next", "hi", || true);
+        let accepted = next
+            .await
+            .expect("a replay must not consume the rate limit");
+        assert_eq!(accepted["outcome"], "applied");
+        assert_eq!(accepted["entityId"], reply["entityId"]);
+        slack_idle(&kernel, &accepted, Some(turns.rows[0].turn)).await;
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_restart_does_not_route_a_retry_to_a_replacement_chat() {
+        let (rig, _provider) = Box::pin(slack_rig()).await;
+        let kernel = &rig.kernel;
+        let first = Box::pin(slack_thread(kernel, rig.worktree)).await;
+        kernel.sessions.stop(first).await.unwrap();
+        let remote = kernel.remote_control();
+        remote.advance_slack_time();
+        let next = remote.deliver_slack("two", "thread", "next", "hi", || true);
+        let reply = next.await.unwrap();
+        let second: SessionId = reply["entityId"].as_str().unwrap().parse().unwrap();
+        assert_ne!(first, second);
+        let turn = slack_idle(kernel, &reply, None).await;
+        wait::turn_ended(kernel, second, turn).await;
+        let reopened = Box::pin(reopen_slack(kernel, slack_drivers())).await;
+        let restored = reopened.remote_control();
+        let status = restored.read_slack(None, "thread", "msg", || true);
+        let (reply, _) = status.await.unwrap();
+        assert_eq!(reply.to_json(), serde_json::json!({"state": "not_found"}));
+        let retry = restored.deliver_slack("one", "thread", "msg", "edited", || true);
+        assert_eq!(retry.await, Err("Slack message could not be delivered."));
+        let row = reopened.sessions.get(second).await.unwrap();
+        assert_eq!(row.state, SessionState::Parked);
+        assert_eq!(row.last_turn.unwrap().turn, turn);
+        reopened.shutdown().await;
+    }
+
     async fn check_slack_delegate_read(restart: bool) {
         let provider = Provider::new().await;
         let rig = wt_rig_at(

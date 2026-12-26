@@ -1027,10 +1027,13 @@ impl SessionManager {
         check: crate::reach::CommitCheck,
         send: Option<OwnedSend>,
     ) -> ServiceResult<TurnId> {
-        let options = send.as_ref().map(|_| fleet_protocol::request::SendOptions {
-            if_state: Some(vec![fleet_protocol::SessionStateKind::Idle]),
-            steer: false,
-        });
+        let options = send
+            .as_ref()
+            .filter(|(binding, _)| binding.hosted)
+            .map(|_| fleet_protocol::request::SendOptions {
+                if_state: Some(vec![fleet_protocol::SessionStateKind::Idle]),
+                steer: false,
+            });
         let provenance = ctx.caller.provenance();
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         let plan = ops::TurnPlan {

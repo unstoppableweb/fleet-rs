@@ -1668,6 +1668,7 @@ impl Kernel {
             delivery,
         );
         worktrees.register_broker(&broker);
+        let _ = remote.broker.set(Arc::downgrade(&broker));
         let scheduled = async {
             for driver in drivers.iter() {
                 driver
