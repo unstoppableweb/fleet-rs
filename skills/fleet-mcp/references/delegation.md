@@ -64,7 +64,11 @@ cannot grant consent or change an extension mode.
    3, ...) starts at once and ends with a new notice; if it is working the message waits
    and starts the next run when the current one ends. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
-   their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
+   their sessions are kept. The notice says what to do for each of them. When a later run
+   continued it, or Fleet still tries to continue it, send it no message for that: a second
+   message starts one more run. In the second case, look at `fleet_delegates` when you have no
+   other work. When it still shows the delegate as stopped, or when the notice tells you to,
+   `fleet_delegate_message` continues it where it stopped.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to

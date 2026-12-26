@@ -49,8 +49,7 @@ use fleet_store::broker_delivery::{GenerationId, WakeReservation, owner_snapshot
 use fleet_store::slot_reservation::SlotReservationProof;
 
 use super::settle::{
-    DAEMON_RESTARTED, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING,
-    Outcome,
+    CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING, Outcome,
 };
 use super::state::{
     Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
@@ -109,7 +108,8 @@ pub(super) enum Delivery {
 /// Whether the delegate was cut off by the daemon going down (it did not
 /// finish, fail or get stopped by anyone).
 pub(super) fn restarted(e: &NoticeEntry) -> bool {
-    e.status == DelegationStatus::Stopped && (left_by_restart(e) || because(e, DAEMON_RESTARTED))
+    e.status == DelegationStatus::Stopped
+        && (left_by_restart(e) || CUT.iter().any(|word| because(e, word)))
 }
 
 fn because(e: &NoticeEntry, word: &str) -> bool {
@@ -168,6 +168,13 @@ fn line(e: &NoticeEntry) -> String {
             "; its session has ended, so it cannot be continued; \
              call fleet_delegate_output to see how far it got",
         );
+    } else if because(e, CUT[1]) {
+        s.push_str(
+            "; Fleet tries to continue it by itself, so send it no message now. If fleet_delegates \
+             still shows it as stopped when you have no other work, call fleet_delegate_message",
+        );
+    } else if because(e, CUT[2]) {
+        s.push_str("; a later run continued it, so send it no message for that");
     } else if restarted(e) {
         s.push_str(
             "; its session is kept: call fleet_delegate_message to continue it, \
@@ -920,7 +927,7 @@ impl Inner {
             let mut st = self.state.lock();
             let waiting = st.runs.contains_key(&parent);
             let limits = self.limits();
-            let entries = match st.notices_in(parent, life) {
+            let mut entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.has_news() => {
                     let mut entries = n.take_for_delivery(limits.notice_quiet);
                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
@@ -932,6 +939,7 @@ impl Inner {
                 }
                 _ => Vec::new(),
             };
+            self.mark_cut(&st, &mut entries);
             let kids = Self::kids_after_reports(&st, parent, &entries);
             (entries, kids)
         };
@@ -1555,7 +1563,7 @@ impl Inner {
             let mut st = self.state.lock();
             let limits = self.limits();
             let wait = matches!(from, TurnFrom::HeldPerson) && st.startup_wake_held(session);
-            let (entries, life) = match st.notices.get_mut(&session) {
+            let (mut entries, life) = match st.notices.get_mut(&session) {
                 Some(n) if takes_notices && !wait && !n.is_empty() && !n.delivering => {
                     if matches!(from, TurnFrom::HeldPerson) && self.delivery.get().is_some() {
                         return PreparedTurn {
@@ -1596,6 +1604,7 @@ impl Inner {
                 tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %session, ?floor, ?ceiling, "dropped queued mail outside sender reach");
                 false
             });
+            self.mark_cut(&st, &mut entries);
             let kids = Self::kids_after_reports(&st, session, &entries);
             (entries, life, mail, mail_life, kids)
         };
@@ -2392,6 +2401,7 @@ impl Drop for Claim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::settle::DAEMON_RESTARTED;
     use crate::broker::state::{Hold, ReportTiming};
 
     fn entry(title: &str, status: DelegationStatus, generation: u32) -> NoticeEntry {
