@@ -128,6 +128,13 @@ fn reply(result: Result<String, ToolError>) -> CallToolResult {
     match result {
         Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
         Err(ToolError::Client(fleet_client::ClientError::Daemon(error)))
+            if error.code == fleet_protocol::ErrorCode::Timeout && error.stop_accepted =>
+        {
+            CallToolResult::success(vec![ContentBlock::text(
+                r#"{"state":"Stopping","status":"in_progress"}"#,
+            )])
+        }
+        Err(ToolError::Client(fleet_client::ClientError::Daemon(error)))
             if error.code == fleet_protocol::ErrorCode::StateMismatch
                 || error.code == fleet_protocol::ErrorCode::Conflict && error.holder.is_some() =>
         {
@@ -879,7 +886,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_send",
-        description = "Send a message, starting a turn when idle; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. Running and awaiting_approval in if_state require steer=true. Use next_turn=true to hold plain text on a busy top-level Claude, Codex or ACP session instead of steering. Omit steer, attachments and idempotency_key. A held send returns status held and its turn immediately even with wait=true; do not resend. Otherwise a busy plain send returns Conflict. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. Reuse idempotency_key for the same start or queued send. A steer stores no key and can add the message again. The turn ID alone does not distinguish a start from a steer. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later. A repeated start with a known end returns its original outcome immediately; end_unknown: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.",
+        description = "Send a message, starting a turn when idle; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. A full steer queue or your own earlier held message can return held for eligible text; if_busy=reject prevents this fallback. Running and awaiting_approval in if_state require steer=true. Use next_turn=true to hold plain text on a busy top-level Claude, Codex or ACP session instead of steering. Omit steer, attachments and idempotency_key. A held send returns status held and its turn immediately even with wait=true; do not resend. Otherwise a busy plain send returns Conflict. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. Reuse idempotency_key for the same start or queued send. A steer stores no key and can add the message again. The turn ID alone does not distinguish a start from a steer. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later. A repeated start with a known end returns its original outcome immediately; end_unknown: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.",
         annotations(
             title = "Send message to session",
             read_only_hint = false,
@@ -963,7 +970,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_stop",
-        description = "DESTRUCTIVE: end a session's agent for good unless someone reopens it with fleet_session_resume (use fleet_session_park to keep it resumable). Its transcript is kept. scope=tree also stops every delegated descendant.",
+        description = "DESTRUCTIVE: end a session's agent for good unless someone reopens it with fleet_session_resume (use fleet_session_park to keep it resumable). Its transcript is kept. scope=tree also stops every delegated descendant. Stopping means the daemon accepted Stop but has not returned the result. Check the session before resuming.",
         annotations(
             title = "Stop session",
             read_only_hint = false,
@@ -1943,6 +1950,7 @@ impl FleetMcp {
         };
         let mut meta = meta(args.idempotency_key)?;
         meta.next_turn = args.next_turn.unwrap_or(false);
+        meta.hold_if_busy = args.steer == Some(true) && meta.idempotency_key.is_none();
         let wait = args.wait.unwrap_or(false);
         let budget = wait_budget(args.timeout_s, self.limits());
         let (client, _lease) = self.watching(wait, budget).await?;
@@ -2181,7 +2189,8 @@ impl FleetMcp {
 
     async fn session_stop(&self, args: SessionScopedArgs) -> Result<String, ToolError> {
         let id = parse_id::<SessionId>("session", "ses", &args.session)?;
-        let meta = meta(args.idempotency_key)?;
+        let mut meta = meta(args.idempotency_key)?;
+        meta.deadline_ms = Some(25_000);
         let client = self.client().await?;
         let body = RequestBody::StopSession {
             id,

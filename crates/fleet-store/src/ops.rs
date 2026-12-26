@@ -550,6 +550,7 @@ pub enum WriteCmd {
         /// Records that changed at or after this are kept.
         before: Timestamp,
     },
+    DiscardPendingCopies,
     /// Set the plugin selection of a session or project.
     PutPluginSelection {
         /// Whose selection.
@@ -1048,6 +1049,7 @@ pub(crate) enum Op {
         data: String,
     },
     PruneScheduledSends(i64),
+    DiscardPendingCopies,
     PutPluginSelection {
         scope: &'static str,
         id: IdBytes,
@@ -1781,6 +1783,7 @@ impl WriteCmd {
                 data: serde_json::to_string(&send)?,
             },
             Self::PruneScheduledSends { before } => Op::PruneScheduledSends(before.as_millis()),
+            Self::DiscardPendingCopies => Op::DiscardPendingCopies,
             Self::PutPluginSelection { scope, record } => Op::PutPluginSelection {
                 scope: scope.tag(),
                 id: scope.id_bytes(),
@@ -3122,6 +3125,16 @@ impl Op {
             Self::PruneScheduledSends(before) => conn
                 .prepare_cached(include_str!("queries/prune_scheduled_sends.sql"))?
                 .execute(params![before])?,
+            Self::DiscardPendingCopies => conn.execute(
+                "UPDATE plugin_selections SET data=json_set(data,
+                    '$.generation', (data->>'generation')+1,
+                    '$.selection.extensions', json((
+                        SELECT json_group_array(json(item.value) ORDER BY item.key)
+                        FROM json_each(plugin_selections.data,'$.selection.extensions') item
+                        WHERE item.value->>'pending_from' IS NULL)))
+                 WHERE scope='session' AND instr(data,'pending_from') AND EXISTS (
+                    SELECT 1 FROM json_each(data,'$.selection.extensions') item
+                    WHERE item.value->>'pending_from' IS NOT NULL)", [])?,
             Self::PutPluginSelection { scope, id, data, updated_at } => conn
                 .prepare_cached(
                     "INSERT INTO plugin_selections (scope, scope_id, data, updated_at) \
@@ -3349,6 +3362,7 @@ impl Op {
                 | Self::PublishFork(..)
                 | Self::CopyTranscript(_)
                 | Self::DeleteProject(_)
+                | Self::UpdatePluginSelection { scope: SelectionScope::Project(_), .. }
                 | Self::SetProjectRanks(_)
                 | Self::SetWorktreeRanks(_)
                 | Self::ApplyWorktreeGroups { .. }

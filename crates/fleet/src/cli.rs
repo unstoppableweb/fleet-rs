@@ -2283,7 +2283,7 @@ pub(crate) enum SessionCommand {
         /// Running and awaiting-approval require --steer.
         #[arg(long, value_enum, value_delimiter = ',', num_args = 1)]
         if_state: Option<Vec<StateArg>>,
-        /// Steer an active turn; otherwise start a turn (opt-in).
+        /// Steer if active, else start. A full steer queue may return held.
         #[arg(long)]
         steer: bool,
         /// Start now if idle; on a busy top-level session hold nonempty text for

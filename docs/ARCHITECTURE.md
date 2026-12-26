@@ -506,7 +506,11 @@ daemon restart without a persisted counter or deleted-child records.
     removal) is the **user's decision** to end the agent: a running turn is
     ended as `Interrupted` and the state is `Stopped`. The row still keeps
     the native id (Claude conversation id, Codex thread id), so `Stopped` is
-    not strictly final.
+    not strictly final. Concurrent Stops share the live actor's close result.
+    The app and CLI show `Stopping` while waiting. At the MCP deadline the daemon
+    sets `stop_accepted` on `Timeout` only for a request that started or joined
+    a Stop. MCP reports `Stopping` (`in_progress`) only with that receipt.
+    A tree Stop never sets it: when its time runs out, nobody stops the rest.
   - *Shutdown* (client `shutdown`, the first SIGTERM/SIGINT/SIGHUP, idle-exit)
     **never ends resumable work.** Every live session whose harness reports
     `resume` and that has a native id ends `Parked`, whatever it is doing,
@@ -1485,7 +1489,7 @@ daemon restart without a persisted counter or deleted-child records.
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not
     steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
-    the turn ends. Unsupported steers wait in the same queue and check `if_state`
+    the turn ends. Unsupported or full-queue steers wait there and check `if_state`
     at delivery. Editing a pending occurrence preserves its wait for idle.
     A failed send an agent made posts one `scheduled_send_failed` notice with the
     reason to the session that made it
@@ -1691,7 +1695,22 @@ daemon restart without a persisted counter or deleted-child records.
     `if_busy` still controls only delegate slot admission on this path.
     No delegate can acquire a turn outside its broker generation this way.
 
-    The session actor owns one volatile FIFO for both explicit and implicit
+    *Steer overflow.* Claude tracks eight steers until the CLI folds them in
+    at a tool boundary or runs them later. Codex buffers eight while waiting
+    for the native turn ID from `turn/start`. Steers that Claude runs later get a
+    turn of their own; held messages start after its end. Until that turn starts, at
+    most ten seconds, the session counts as running for each new send. Only a definite `SteerFull`
+    refusal (including an exact ACP `full` receipt) permits fallback, never
+    a timeout, unknown outcome or generic busy error. A later steer from
+    the same sender cannot pass a held steer, even if a slot opens.
+    It may pass a message that the sender held for the next turn.
+    In either case `send_turn` may join the FIFO with `hold_if_busy`,
+    negotiated held replies and `if_busy: queue`. The same top-level, text,
+    key, deadline and idle requirements apply. Otherwise, including when
+    full, return `Conflict` marked not sent. Direct steers never acquire
+    a hold. Schedules, peer mail and reports retain their own retry paths.
+
+    The session actor owns one volatile FIFO for all
     holds, not a timer or a waiting client. Each entry retains the authenticated
     source, provenance, open origin, interactive-person status and send guard.
     Normal dispatch rechecks reach and the authority epoch; an agent cannot
@@ -1717,7 +1736,7 @@ daemon restart without a persisted counter or deleted-child records.
     after the matching normal end, before reading another mailbox command.
     A failed hold still returns the original state mismatch. No board label,
     prompt inspection, broker identity, interrupt or mid-turn steer is involved.
-    Both policies share one pool of 1 MiB of encoded input and 64 messages
+    All policies share one pool of 1 MiB of encoded input and 64 messages
     per daemon. Within that total, all callers other than the person together
     may hold at most 32 messages and 512 KiB. The actor checks both limits
     before enqueueing. Overflow refuses the send without changing the queue.
@@ -3768,7 +3787,7 @@ that harness is gone or at its usage limit and costs no model call.
   A separate park does not preserve the idle state.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
   and has no delivery side effects. `running`/`awaiting_approval` predicates require
-  `steer: true`. A steer returns the existing `TurnStarted { turn }` shape with
+  `steer: true`. A steer taken now returns `TurnStarted { turn }` with
   the active turn id; no new response variant or protocol bump. A busy plain
   send returns `Conflict` unless it qualifies for a hold. If Fleet holds it,
   the client receives `TurnHeld`.
@@ -10163,9 +10182,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   each message that waits behind the run or in the queue of the tree, or that is on
   its way to the harness (the store has it as `held`), so nothing starts a run with
   it later, and writes a notice to the sender's transcript. A tree stop does the
-  same. A message that was added to a task counts as taken when the session row of
-  the task exists. If a start fails without a stop, or fleetd shuts down, the next
-  start of fleetd writes the notice. A stop also ends a scheduled send that was due
+  same. A message that was added to the first task of a new delegate counts as
+  delivered with the first input of the agent. If a start fails without a stop,
+  or fleetd shuts down, the next start of fleetd writes the notice. A stop also ends
+  a scheduled send that was due
   and that Fleet already holds back for the session, as failed; a repeating one keeps
   its next date. A pending handoff stays.
   The same `scope` applies to interrupt. Completion
@@ -10235,6 +10255,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     session per waiting parent. A delegate holding its own background tasks
     still cannot be parked or evicted (see section 7). The timeout limits only
     the delegation wait.
+    A final completed turn keeps its status and answer even if Fleet could not
+    confirm earlier child reports. The result stores up to eight children whose
+    results the delegate did not read with `fleet_delegate_output` in
+    `unconfirmed_children`, for the parent notice and `fleet_delegate_output`.
+    This does not release the reports for another delivery. When Fleet ends the
+    session in a report wait, the run is `resume_failed`, also if its turn completes.
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
@@ -10915,7 +10941,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     | Release, replace, settle, or quarantine (i21) | CAS `K` and phase; replacement requires a proved unused claim or resolved turn. Cancel an unused reservation only with a matching reserved owner and no turn, wait or submission attempt. A held provider fence is not affected by this cancellation. Settlement or quarantine checks exact ownership and proof. Recording `storage_error` alone is not an end or release. | Free capacity only after the matching commit. Keep one terminal generation receipt. A late receipt reconciles the exact unread report, not the successor's settlement. |
     | Receiver lookup, wake scan, or persister reconciliation fails (i21) | A read error or timeout never proves absence, stopped state, an empty page or non-commit. Retry receiver lookup and scans with the same life, batch and last applied cursor, or re-read for the successor without dropping durable IDs. If an activation read prevents submission, retain the exact command and retry submission with bounded backoff, even after repeated read errors; do not poll for a receipt for a command that was never submitted. For a submitted write with unknown verdict, reconcile the exact operation and receipt; a missing receipt cannot decide an in-flight write. Keep the verdict unknown, without finalizing settlement or releasing the slot. | Keep the batch, scan, report debt and exact owner or charge. On budget exhaustion expose `storage_error` and reconcile the affected wait; retry until the exact outcome is known or ownership ends with proof. A definitive refusal stays definitive on read failure. Only a successful, matching terminal verdict permits effects. |
     | Post-commit effect replay (i23) | Commit the effect keys with the owner transition and receipt. Key release, projection, report publication, wake and follow-up admission by `(operation_id, effect_kind)` and the exact target stamp. Reconcile until acknowledged; consumers apply each key idempotently and revalidate the current owner or batch before changing live state. A settlement projection consumes its pending key in the same transaction as the exact-generation update, including after a person releases a stale owner. A normal acknowledgement can arrive late too: both normal and recovered receipts check the exact unread ID against the current batch life and read revision before publishing. | Replay may repeat reconciliation, never an effect: derive charges from committed state, upsert reports by generation, use one wake claim and consume a held request under its own admission CAS. Publish projection events from the committed projection, including its current `notified` value, not from the pre-projection receipt snapshot. A failed projection retries independently of settlement and unrelated trees; a newer generation retires the old projection without overwriting it. Preserve a held-only batch for a stopped receiver when the child continues, without arming a wake. Late or duplicate receipts do not return a successor's slot, launch work twice, or present a second report. |
-    | Held follow-up at restart (ruling 17) | Before adding a follow-up to live work, journal only its request ID, sender incarnation and target. Input acceptance consumes the exact target's pending request in the same transaction; a message merged into a pending spawn is consumed by that grant's materialization. A refusal cannot consume the request. | Before readiness, a held request with no committed admission becomes `requires_new_request`. Write one sender transcript notice keyed by its request ID, naming the ID and target, in the same transaction. If the sender incarnation is gone, record `sender_deleted` instead. Closing a session with an unadmitted queued follow-up on shutdown does not create a report. Do not persist the prompt or recover its authority. A new request is required; restart dispatches nothing from this journal. |
+    | Held follow-up at restart (ruling 17) | Before adding a follow-up to live work, journal only its request ID, sender incarnation and target. Input acceptance consumes the exact target's pending request in the same transaction, including a message merged into the first task of a new delegate. A refusal cannot consume the request. | Before readiness, a held request with no committed admission becomes `requires_new_request`. Write one sender transcript notice keyed by its request ID, naming the ID and target, in the same transaction. If the sender incarnation is gone, record `sender_deleted` instead. Closing a session with an unadmitted queued follow-up on shutdown does not create a report. Do not persist the prompt or recover its authority. A new request is required; restart dispatches nothing from this journal. |
     | Session deletion, including a parent with live children (i22, i24) | `DeleteOwnedSession` checks the exact session incarnation and `K`. The low-level `DeleteSession` names the current row by ID and takes `K` inside the same writer transaction; there is no daemon deletion request. If deletion wins before any input commitment and the charge is already resolved, later acceptance refuses. If the owner has committed input, an unresolved submission or a live provider turn, refuse or defer deletion as `dispatch_in_flight` until an independent end, confirmed cessation or non-submission resolves it. Find unmaterialized grants by the pending-only journal index on `(parent_id, parent_incarnation)` and cancel each with its exact grant CAS in the deletion transaction. A grant requires non-null `parent_id`, `parent_incarnation`, `root_id`, `root_incarnation` and `generation` in the journal; other operations can omit these fields. | Deletion cleans up only the exact incarnation and records a minimal receipt; it is not End, settlement or release proof. Exact replay never touches a recreated row. Each cancelled grant releases once through its own receipt. Existing child owners and charges remain until their own exact outcomes. Each child settles normally but writes no report if its recorded parent incarnation is gone. Do not reparent, admit new grants to the deleted incarnation or deliver its reports to a recreated parent with the same ID. |
     | Fork open, publication and retirement (ruling #21) | Before opening the adapter, the writer journals one `provisional_fork_life` for the exact private fork reservation. Migration `0028` adds the nullable `fork_reservation_id` to the operations journal, requires it for that kind, and links it to the reservation's private child ID. The journal sequence is the incarnation; revision and initial life are both one. Publication checks the exact operation and the committed copy, then registers the session, materializes that incarnation and life, publishes the copied inputs and removes the reservation in one transaction. | Before publication there is no session row, owner, send or report authority, or slot charge. A repeat publication cannot install a second life. Cancellation and restart retire the provisional life with the reservation; if native cleanup still needs the reservation, it remains private and grants no authority. |
     | Upgrade and first activation (i25) | `0028` seeds a fresh incarnation at revision zero for every existing session, without inventing a life, turn or grant. For each unambiguous legacy active generation, capture `legacy_harness_session` once: harness family and agent, endpoint ID, and native session ID. Never copy a URL, credential, or provider extra data. The snapshot is immutable. A generation-bound `recovery_only` owner must have it; a missing native ID is not proof. Treat a `session_history_pending` checkpoint that can represent submitted work as potentially executing, even if the session row is `Idle` and there is no open turn. Bind potentially executing admitted work by exact child, parent and active generation, never by an admission-history grant. Preserve its charge when one was held. Keep orphan refusals and refuse ambiguous ownership such as multiple active generations for one child. | Retire legacy work for inspection and reconcile each parent's wait. Do not replay prompts or import runnable legacy reports. An owner without a potentially executing legacy turn stays idle. Ordinary turns and compactions without a generation stay uncharged in `recovery_only` and have no generation snapshot. An ordinary `recovery_only` owner may block resume or automatic restart continuation until exact proof or a person Stop. After activation, rebuild from durable owners, not from legacy rows. |
@@ -11534,7 +11560,16 @@ transaction. Removals do not create notices.
 New sessions, forks and delegated children copy only valid project approvals
 under the selection lock after admission, before opening the harness. This also
 applies to an empty ordinary selection. A leased checkout alone does not give
-project membership. Later project changes do not affect existing sessions.
+project membership. An inherited approval is pending and inactive until the
+first Idle commit. The daemon reads the session selection again under the
+selection lock and commits only the remaining copies with Idle. If the read or
+the commit fails, the copies stay pending and the next Idle tries again. Project
+withdrawal removes pending copies and advances their session generations. An
+explicit approval of the session itself replaces a pending copy and is never
+pending, so a project withdrawal or a restart does not remove it. A plugin
+switch or a mode change keeps the copy pending.
+Ready copies are independent. Session withdrawal removes only that session's
+copy. A restart discards unfinished copies. Selection alone runs no extension.
 Resume, handoff and turn preparation check the session snapshot against the
 current catalog. They never renew consent or read a new project default.
 

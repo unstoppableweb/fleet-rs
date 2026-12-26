@@ -179,6 +179,12 @@ report is stored on a turn, not necessarily read by the agent. Use the row's `ch
 `generation` with `fleet_delegate_output` to read that result.
 A storage error means no settlement report committed for that generation. An unresolved
 delivery is not retried. Inspection does not accept a report or change its wake.
+A final completed turn keeps `completed` and its answer. If Fleet could not confirm
+a child report, the notice and `unconfirmed_children` in the output name the child,
+unless the delegate read that result with `fleet_delegate_output`. They name at most
+eight children; `fleet_delegates` with `status: delivery` lists all. A failed reopen, a wait that ends without a
+completed turn, or a session that Fleet ends during a report wait gives `failed (resume_failed)`.
+Its transcript can hold an answer: look there before you start the work again.
 
 Rows in the other views carry `status`
 (`queued`, `running`, `completed`, `failed`, `stopped`), `phase` (`queued`, `starting`,
@@ -297,11 +303,11 @@ you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
 stays readable. A stop also ends every reopen that waits for the end of the last run or for
 a live session: the reopen gets `conflict`, and a pending harness switch stays. A message
-that waits behind the run, for a slot or for a live session, or with a task that has no
-session yet, is not sent: `unsent_followups` lists each `followup_id` for `delegate`, and the
-sender's transcript gets a notice. A message that was added to a task counts as delivered
-when the session of the task exists. If a start fails without a stop, the notice comes after
-the next start of Fleet.
+that waits behind the run, for a slot or for a live session, or with a new delegate before
+its first input is committed, is not sent: `unsent_followups` lists each `followup_id` for
+`delegate`, and the sender's transcript gets a notice. A message that was added to the first
+task of a new delegate counts as delivered with the first input of the agent. If a start
+fails without a stop, the notice comes after the next start of Fleet.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
 `true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering

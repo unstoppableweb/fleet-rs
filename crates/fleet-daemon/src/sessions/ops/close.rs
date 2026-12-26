@@ -53,9 +53,18 @@ impl Env {
                         stop.get_or_insert_with(|| self.line_up(id, true));
                     }
                     let acp = live.row.lock().harness.kind == HarnessKind::Acp;
+                    let accepted = crate::sessions::STOP_ACCEPTED
+                        .try_with(|(_, flag)| Arc::clone(flag))
+                        .ok();
                     let in_progress = || {
+                        if !acp && policy != ClosePolicy::Stop {
+                            return None;
+                        }
                         let close = live.acp_close.lock();
                         let close = close.as_ref()?;
+                        if let Some(flag) = accepted.as_ref().filter(|_| close.tree_stop_admitted) {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         if close.mode == CloseMode::Stop
                             && close.tree_stop_admitted
                             && let Some(stopping) = &tree_stop
@@ -68,7 +77,7 @@ impl Env {
                         }
                         Some((close.mode, close.result.subscribe()))
                     };
-                    let mut wait_close = if acp { in_progress() } else { None };
+                    let mut wait_close = in_progress();
                     if wait_close.is_none() {
                         let call = live.call(|reply| Command::Close {
                             mode,
@@ -76,6 +85,7 @@ impl Env {
                             reply,
                             ancestor,
                             tree_stop: tree_stop.clone(),
+                            accepted: accepted.clone(),
                             guard: expected.and_then(|(_, guard)| guard.cloned()),
                         });
                         let closed = if acp {
@@ -94,6 +104,13 @@ impl Env {
                         }
                     }
                     if let Some((closing_mode, mut outcome)) = wait_close {
+                        if !acp {
+                            drop(live);
+                            let lost = || ServiceError::unavailable("Stop result lost");
+                            let result = outcome.wait_for(Option::is_some).await;
+                            let value = result.map_err(|_| lost())?;
+                            return value.clone().ok_or_else(lost)?.map(|()| None);
+                        }
                         let result =
                             tokio::time::timeout_at(deadline, outcome.wait_for(Option::is_some))
                                 .await

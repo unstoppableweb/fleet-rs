@@ -4441,6 +4441,30 @@ async fn dynamic_tool_calls_are_capped_and_carry_their_context() {
 }
 
 #[tokio::test]
+async fn ninth_steer_is_refused_before_the_turn_id_arrives() {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let opened = rig.open(&mut server, spec(), "th-1").await;
+    let session = &opened.session;
+    session
+        .start_turn(TurnId::new(), TurnInput::text("go"))
+        .await
+        .unwrap();
+    server.as_mut().unwrap().expect("turn/start").await;
+    let mut pending = Vec::new();
+    for _ in 0..8 {
+        let mut steer = session.steer(TurnInput::text("waiting"));
+        assert!(futures::poll!(&mut steer).is_pending());
+        pending.push(steer);
+    }
+    opened.shared_waits_for_steers(8).await;
+    assert!(matches!(
+        session.steer(TurnInput::text("ninth")).await,
+        Err(HarnessError::SteerFull)
+    ));
+}
+
+#[tokio::test]
 async fn steer_sent_while_turn_start_is_in_flight_waits_for_the_turn_id() {
     let mut rig = rig(test_config());
     let mut server = None;

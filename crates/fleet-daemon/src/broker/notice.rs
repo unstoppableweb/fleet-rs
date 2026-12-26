@@ -167,6 +167,22 @@ fn line(e: &NoticeEntry) -> String {
     } else {
         s.push_str("; call fleet_delegate_output for details");
     }
+    if because(e, "resume_failed") {
+        s.push_str(". Look for an answer in its transcript before you start the work again");
+    }
+    for (index, child) in e.unconfirmed_children.iter().enumerate() {
+        let start = if index == 0 {
+            "\nIt may not have read the reports of "
+        } else {
+            ", "
+        };
+        let _ = write!(s, "{start}{child}");
+    }
+    match e.unconfirmed_children.len() {
+        0 => {}
+        fleet_core::model::MAX_UNCONFIRMED_CHILDREN => s.push_str(" and maybe others."),
+        _ => s.push('.'),
+    }
     s
 }
 
@@ -2355,6 +2371,7 @@ mod tests {
 
     fn entry(title: &str, status: DelegationStatus, generation: u32) -> NoticeEntry {
         NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation,
             status,

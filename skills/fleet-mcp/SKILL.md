@@ -579,6 +579,10 @@ Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
+  `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
+  not return the result yet. A second Stop joins the active stop. Check the
+  session before you resume it. A timeout alone does not confirm acceptance.
+  With `scope: tree` a timeout is an error: descendants can still run, so stop the tree again.
   If fleet cannot confirm an ACP native close, Stop fails visibly and keeps the
   session record. Follow the refusal's instructions for retrying Stop.
   An agent cannot use this tool to release a `stale_legacy_owner`; ask the person to stop the named session.
@@ -663,6 +667,9 @@ If a legacy close returns
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 Codex and ACP keep their existing turn-end settlement behavior.
+A completed delegate keeps its answer even if Fleet cannot confirm a child report.
+The notice and `fleet_delegate_output` (`unconfirmed_children`) name each child whose
+report the delegate may not have read, at most eight.
 
 **Idle is not always successful either.** A turn that fails (a provider error, an expired
 login) or is interrupted ends with the session `idle`, so `state` alone cannot tell. When the
@@ -1081,9 +1088,15 @@ is `isError: true` with a JSON text block containing `code: "conflict"`,
 `message`, `holder: "person"`, and `retry_after_ms`. No input was sent. The
 reserved person can retry without a notice. An agent cannot claim the reservation.
 
-For one-shot start-or-steer delivery use
+For start-or-steer delivery use
 `fleet_session_send {session, text, steer: true, if_state: ["idle", "parked", "running", "awaiting_approval"]}`.
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
+If the steer queue is full or your earlier steer is held, `fleet_session_send`
+can return the same `held` receipt, even with `wait: true`. Claude can have
+eight steers waiting for a tool boundary, Codex eight waiting for the turn ID.
+Only plain text to a top-level session qualifies, without a key or attachments;
+`if_state` must permit idle if supplied. `if_busy: "reject"` prevents this
+fallback. Direct `fleet_session_steer` never holds. Retry a `not sent` conflict later.
 Without `steer` or `next_turn`, busy sends remain `Conflict` with a `fleet_session_steer` hint
 (or `fleet_session_interrupt`/`fleet_session_wait` when the harness cannot steer).
 Claude and Codex support steering.
@@ -1092,6 +1105,11 @@ For Antigravity ACP, a raw `/compact` prompt is refused with
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. Earlier errors keep their
 existing results.
+
+At the end of a turn, Claude can still have steers and run them as one more turn.
+When Fleet holds messages then, the session counts as running until that turn
+starts, at most ten seconds, although it can read `idle`. A plain send returns
+`Conflict`; a send with `next_turn: true` or an eligible steer returns `held`.
 
 An ACP steer adds input to a running turn. An acceptance receipt confirms
 that the peer accepted the input into that turn. Model processing is a

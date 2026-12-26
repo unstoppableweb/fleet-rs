@@ -1309,6 +1309,9 @@ impl Env {
                     guard,
                     commit_check: None,
                     dispatch_fence: None,
+                    followups: lineage
+                        .and_then(|lineage| lineage.admission.as_ref())
+                        .map_or_else(Arc::default, |admission| Arc::clone(&admission.followups)),
                     launch_cancel: lineage.and_then(|lineage| lineage.launch_cancel.clone()),
                     choice_authority: None,
                     usage_stop: None,

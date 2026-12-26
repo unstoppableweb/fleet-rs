@@ -578,6 +578,7 @@ pub struct AppState {
     message_outcome: Option<(SessionId, bool)>,
     /// The authentication switch currently waiting for the daemon.
     pub session_endpoint_pending: Option<SessionId>,
+    pub(crate) stopping: Vec<SessionId>,
     /// One entry per handoff edit sent and not yet answered: the session's
     /// composer holds Send until its edits settle.
     pub handoffs_settling: Vec<SessionId>,
@@ -944,6 +945,7 @@ impl AppState {
             message_outcome: None,
             session_endpoint_pending: None,
             handoffs_settling: Vec::new(),
+            stopping: Vec::new(),
             messages_in_flight: Vec::new(),
             handoff_confirm: None,
             session_details: None,
@@ -1514,6 +1516,15 @@ impl AppState {
                     } else {
                         false
                     }
+                }
+                Update::StopSettled(session, error) => {
+                    if let Some(at) = self.stopping.iter().position(|id| *id == session) {
+                        self.stopping.swap_remove(at);
+                    }
+                    if let Some(message) = error {
+                        self.fail_in_session(session, message);
+                    }
+                    true
                 }
                 Update::SessionActionFailed { session, message } => {
                     // A reopen that failed never shows the session: do not
@@ -2106,6 +2117,10 @@ impl AppState {
         }
         self.action_error = None;
         match &action {
+            Action::Stop { session, .. } => {
+                self.stopping.push(*session);
+                cx.notify();
+            }
             Action::QueueHandoff { session, .. } => {
                 self.handoffs_settling.push(*session);
                 // The chips show the wait at once.
