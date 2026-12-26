@@ -3009,7 +3009,10 @@ the commit. The park runs in the actor's order (`Command::HandoffPark`):
 the sender's reach, the same pending record (its id), the target's
 attachment support and background coverage, so a turn whose files the target
 cannot take parks nothing; only a turn that applies the handoff takes that
-park (a plugin or settings restart parks an idle harness only). A queued
+park (a plugin or settings restart parks an idle harness only). When a
+broker follow-up parks a session for a restart or a handoff, the close
+decision checks its cancellation and its deadline under the row lock. An
+outdated follow-up parks nothing. A queued
 pick of the harness the session runs by then cancels. A handoff edit the
 store refused never stays in the live row. A stopped session hands off
 without resuming its old harness. Only the agent's own answer that it does not
