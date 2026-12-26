@@ -3,7 +3,9 @@ use std::io::{Result as IoResult, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fleet_core::event::{Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::event::{
+    ContentBlock, Item, ItemBody, Notice, Provenance, Severity, TurnInput, clip_chars,
+};
 use fleet_core::{ItemId, TurnId};
 use fleet_protocol::request::SendOptions;
 use tokio_util::sync::CancellationToken;
@@ -126,6 +128,12 @@ impl Actor {
         let Some(charge) = Charge::reserve(&self.env, &input, sender.interactive_person) else {
             return false;
         };
+        if let Provenance::Agent { from } = sender.provenance
+            && from != self.id
+            && let Some(ContentBlock::Text { text }) = input.content.first()
+        {
+            self.held_sent.insert(turn, (from, clip_chars(text, 80)));
+        }
         self.held_input
             .get_or_insert_with(|| {
                 Box::new(Queue {
@@ -147,6 +155,7 @@ impl Actor {
     }
 
     pub(super) fn note_held_input_end(&mut self, turn: TurnId, completed: bool) {
+        self.held_sent.remove(&turn);
         if let Some(queue) = &mut self.held_input
             && queue.waits_for(turn)
         {
@@ -235,7 +244,14 @@ impl Actor {
         self.flush_items().await;
     }
 
+    /// Also tells the session that sent the message, one time.
     pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
+        if let Some((from, words)) = self.held_sent.remove(&turn) {
+            let told = format!("Message to {}, turn {turn} ({words}): {message}", self.id);
+            let notice = super::super::plugins::notice(Severity::Warning, code, told);
+            let env = Arc::clone(&self.env);
+            tokio::spawn(async move { env.post_notice(from, notice).await });
+        }
         self.on_item(Item {
             id: ItemId::from_uuid(turn.as_uuid()),
             turn: Some(turn),

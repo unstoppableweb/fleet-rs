@@ -1728,7 +1728,9 @@ daemon restart without a persisted counter or deleted-child records.
     before enqueueing. Overflow refuses the send without changing the queue.
     Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
-    If the send cannot start, Fleet posts a notice. If pending delegate reports
+    If the send cannot start, Fleet posts a notice in this session. The session that sent
+    the message gets it too, one time, with its first words, in its transcript: best effort,
+    without a new turn there, and not at a shutdown or a crash. If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
     A sender guard refusal skips only that message. An attempted start that is

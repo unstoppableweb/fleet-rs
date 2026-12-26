@@ -1457,6 +1457,7 @@ pub(super) struct Actor {
     pending_turn: Option<(TurnId, Provenance)>,
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
+    held_sent: std::collections::HashMap<TurnId, (SessionId, String)>,
     accepted_start: Option<(TurnId, bool)>,
     prior_last_turn: Option<LastTurn>,
     dispatch_hold: Option<(TurnId, super::source_use::SourceHold)>,
@@ -1771,6 +1772,7 @@ impl Actor {
             pending_turn: None,
             held_input: None,
             held_start: None,
+            held_sent: std::collections::HashMap::new(),
             accepted_start: None,
             prior_last_turn: None,
             installed_reservation: actor_owner
@@ -6579,8 +6581,10 @@ impl Actor {
                 self.forget_echo(echo);
             }
             let ended = turn.filter(|turn| !self.has_turn(*turn));
+            // Nothing went out, so the history of the turn stays complete.
+            let unsent = acp && refused || matches!(steered, Err(HarnessError::NotDispatched(_)));
             if !matches!(steered, Err(HarnessError::AuthorityChanged))
-                && (steered.is_err() && !(acp && refused) || !acp && ended.is_some())
+                && (steered.is_err() && !unsent || !acp && ended.is_some())
             {
                 if ended.is_some() {
                     self.history_quiet = None;

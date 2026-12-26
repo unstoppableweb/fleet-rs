@@ -4171,6 +4171,7 @@ struct Probe {
     discarded_fork_route: std::sync::Mutex<Option<String>>,
     steers: std::sync::Mutex<Vec<TurnInput>>,
     steer_gate: Option<Gate>,
+    steer_refused: std::sync::atomic::AtomicBool,
     starts: AtomicU64,
     pause_after_start: Option<bool>,
     paused: tokio::sync::Notify,
@@ -4832,6 +4833,9 @@ impl HarnessSession for ProbeSession {
         if let Some(gate) = &self.probe.steer_gate {
             gate.entered.add_permits(1);
             gate.release.acquire().await.unwrap().forget();
+        }
+        if self.probe.steer_refused.load(Ordering::Relaxed) {
+            return Err(HarnessError::Unavailable("full".into()).not_dispatched());
         }
         Ok(())
     }
@@ -11705,6 +11709,25 @@ async fn model_guard_gate_fork_refuses_a_steer_overlapping_turn_end() {
         ErrorCode::Conflict
     );
     assert_eq!(probe.opened.lock().unwrap().len(), 1);
+}
+
+/// A steer that did not go out leaves the history complete.
+#[tokio::test]
+async fn a_session_forks_after_a_steer_that_was_not_sent() {
+    let probe = Arc::new(Probe::default());
+    probe.steer_supported.store(true, Ordering::Relaxed);
+    let (rig, probe, source, route) = fork_with_probe_route_gate(probe).await;
+    let sessions = &rig.kernel.sessions;
+    let turn = start_fork_source_turn(&rig, &probe, source).await;
+    probe.steer_refused.store(true, Ordering::Relaxed);
+    let refused = sessions.steer(source, TurnInput::text("ninth")).await;
+    assert!(refused.unwrap_err().not_sent);
+    finish_fork_source_turn(&rig.kernel, &probe, source, turn).await;
+    route.release.add_permits(1);
+    let ctx = RequestCtx::internal();
+    let child = sessions.fork(&ctx, source);
+    let child = tokio::time::timeout(WAIT, child).await.unwrap().unwrap();
+    assert_ne!(child.id, source);
 }
 
 #[tokio::test]
@@ -23619,4 +23642,98 @@ async fn later_capabilities_reach_the_session_snapshots() {
     .await
     .expect("the later capabilities never reached the session detail");
     assert_eq!(plan.name, "Plan Tier");
+}
+
+/// Each session that sent a held message hears one time that it is lost, with
+/// the first words of it. A message that the agent takes gets no such notice.
+#[tokio::test]
+async fn the_sender_of_a_lost_held_message_is_told_once() {
+    use fleet_daemon::ctx::{Evidence, SessionCaller};
+
+    const LOST: &str = "held_turn_not_sent";
+    const UNKNOWN: &str = "delivery_unknown";
+    for (case, codes) in [
+        ("taken", ["", ""]),
+        ("refused", [LOST, LOST]),
+        ("unknown", [UNKNOWN, LOST]),
+        ("interrupted", [LOST, LOST]),
+        // The agent has taken the first one, so it is not lost.
+        ("interrupted after the start", ["", LOST]),
+    ] {
+        let (rig, probe, session, active, mut starts) = next_turn_rig(HarnessKind::Claude).await;
+        let mut held = Vec::new();
+        for text in ["first words of one", "first words of two"] {
+            let person = hold_person();
+            let mut request = rig.req(None, None);
+            request.harness.kind = HarnessKind::Claude;
+            let from = rig.kernel.sessions.create(&person, request);
+            let from = from.await.unwrap().id;
+            let mut sender = hold_person();
+            sender.meta.next_turn = true;
+            sender.caller = Caller::Session(SessionCaller {
+                session: Some(from),
+                harness: None,
+                evidence: Evidence::Credential,
+            });
+            let body = hold_request(session, TurnInput::text(text));
+            let sent = rig.kernel.handle(&sender, body).await.unwrap();
+            let ResponseBody::TurnHeld { turn, .. } = sent else {
+                panic!("{text} must wait");
+            };
+            held.push((from, turn, text));
+        }
+        match case {
+            "refused" => probe.definite_start_refusal.store(true, Ordering::Release),
+            "unknown" => probe.ambiguous_start.store(true, Ordering::Release),
+            "interrupted" => rig.kernel.sessions.interrupt(session).await.unwrap(),
+            _ => {}
+        }
+        if case != "interrupted" {
+            hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        }
+        if case == "taken" {
+            for (_, turn, _) in &held {
+                let next = tokio::time::timeout(WAIT, starts.recv()).await;
+                assert_eq!(next.unwrap().unwrap().0, *turn);
+                hold_start_event(&probe, session, *turn).await;
+                hold_end(&probe, session, *turn, TurnOutcome::Completed).await;
+            }
+        }
+        if case == "interrupted after the start" {
+            let next = tokio::time::timeout(WAIT, starts.recv()).await;
+            assert_eq!(next.unwrap().unwrap().0, held[0].1);
+            rig.kernel.sessions.interrupt(session).await.unwrap();
+            hold_end(&probe, session, held[0].1, TurnOutcome::Interrupted).await;
+        }
+        let told = async |from: SessionId| {
+            let page = rig.kernel.sessions.transcript(from, PageRequest::default());
+            let items = page.await.unwrap().items.into_iter();
+            let notices = items.filter_map(|item| match item.body {
+                ItemBody::Notice(notice) => Some((notice.code.to_string(), notice.message)),
+                _ => None,
+            });
+            notices.collect::<Vec<_>>()
+        };
+        for ((from, ..), code) in held.iter().zip(codes) {
+            if !code.is_empty() {
+                wait_for("the notice of the sender", || async {
+                    (!told(*from).await.is_empty()).then_some(())
+                })
+                .await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for ((from, turn, text), code) in held.into_iter().zip(codes) {
+            let notices = told(from).await;
+            assert_eq!(
+                notices.len(),
+                usize::from(!code.is_empty()),
+                "{case}: {notices:?}"
+            );
+            for (got, message) in notices {
+                assert_eq!(got, code, "{case}");
+                assert!(message.contains(text) && message.contains(&turn.to_string()));
+            }
+        }
+    }
 }
