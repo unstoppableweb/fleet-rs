@@ -825,6 +825,12 @@ impl Inner {
                 Delivery::Undeliverable
             };
         }
+        // At a usage limit the turn fails, and what it carries is used up. It stays news.
+        let limit = fleet_core::model::InterruptionCause::UsageLimit;
+        let stop = row.interrupted.as_ref().map(|stop| stop.cause);
+        if stop == Some(limit) && !self.waits_for_notices(parent) {
+            return Delivery::Held;
+        }
         let parked = row.state == SessionState::Parked;
         let now = tokio::time::Instant::now().into_std();
         let fallback = if self.delivery.get().is_some() {
@@ -2292,6 +2298,7 @@ impl TurnClaim for Claim {
             #[cfg(test)]
             inner.gates.report_acceptance_writing.pause(parent).await;
             let mail = self.mail_attempt.clone();
+            let notice = self.sender_releases && !inner.waits_for_notices(parent);
             let verdict = cutover::commit_owned_input_with_fence(
                 &self.inner.deps.store,
                 operation,
@@ -2299,8 +2306,12 @@ impl TurnClaim for Claim {
                 owner,
                 conditions,
                 move |fence| {
+                    // The last look: the tab can have come to its limit since the first one.
+                    let limit = fleet_core::model::InterruptionCause::UsageLimit;
+                    let free = |row: Session| row.interrupted.is_none_or(|r| r.cause != limit);
                     !cancel.is_cancelled()
                         && !inner.closing()
+                        && (!notice || inner.sessions.live_row(parent).is_none_or(free))
                         && match &mail {
                             Some(mail) => mail.writer_admitted(operation, fence),
                             None => fence.claim(),

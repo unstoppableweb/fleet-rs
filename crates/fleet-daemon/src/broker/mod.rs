@@ -273,6 +273,8 @@ pub(crate) struct Gates {
     pub(crate) retry_reopen_checks: std::sync::atomic::AtomicUsize,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,
+    /// The same, before it reads the row of the parent.
+    pub(crate) load_row: crate::test_gate::Gate,
     /// A reopen, after reading an unread page but before applying it.
     pub(crate) load_read: crate::test_gate::Gate,
     pub(crate) seed_tail_read: crate::test_gate::Gate,
@@ -1182,7 +1184,7 @@ impl Broker {
             let news = |tab: &&SessionId| state.notices.get(*tab).is_some_and(Notices::has_news);
             let tabs = late.iter().filter(news).count();
             if tabs > 0 {
-                tracing::info!(tabs, "wake idle tabs for results from before the restart");
+                tracing::info!(tabs, "tabs with a waiting result when the start hold ended");
             }
             for parent in parents {
                 self.inner.arm_notice_locked(&mut state, parent);

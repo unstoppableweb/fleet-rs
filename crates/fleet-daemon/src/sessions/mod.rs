@@ -2478,6 +2478,10 @@ impl SessionManager {
         }
     }
 
+    pub(crate) fn live_row(&self, id: SessionId) -> Option<Session> {
+        self.env.index.live(id).map(|live| live.shown_row())
+    }
+
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             if &live.generation != actor || !live.idle_without_input() {
