@@ -1587,7 +1587,14 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   resume can then be messaged again by its parent.
 - `fork` makes a new session from a settled one (idle, parked or stopped): same worktree,
   harness, model, effort, speed, mode, endpoint and plugin selection. It copies native
-  history and the transcript. Fleet checks the source's endpoint and native sign-in
+  history and the transcript. The fork uses the lower of the mode copied before
+  admission and the source's mode after admission. If the source gets a lower mode
+  after that and before the fork is ready, Fleet refuses the fork; try again.
+  A higher mode that only the agent reported does not count. A refused
+  `--fresh-history` fork stays in the list as a stopped session with the lower mode.
+  If the error names a session that Fleet could not stop and lower, stop that session
+  or set its mode.
+  Fleet checks the source's endpoint and native sign-in
   choice after admission. An explicit native choice takes precedence over a stored
   endpoint. Fleet does not add a default endpoint to a native source. It is titled
   `<title> (fork)`, placed right after the source, and ends `idle` with no turn sent;

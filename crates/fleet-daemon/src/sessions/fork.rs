@@ -12,7 +12,7 @@ use compact_str::CompactString;
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::capabilities::HarnessSelection::DisableNativeSubagents;
 use fleet_core::event::{Notice, Severity};
-use fleet_core::model::{HarnessKind, NativeRef, Session, SessionState};
+use fleet_core::model::{HarnessKind, NativeRef, PermissionMode, Session, SessionState};
 use fleet_core::order::Place;
 use fleet_core::{OperationId, SessionId};
 use fleet_harness::acp::{ForkCommitCheck, ForkDiscard, ForkDiscardProof};
@@ -1058,6 +1058,50 @@ impl Env {
         fork_write_result(source, written)
     }
 
+    /// The mode that the source of a fork has now.
+    pub(super) async fn source_mode(&self, source: SessionId) -> ServiceResult<PermissionMode> {
+        let read = async {
+            #[cfg(feature = "test-support")]
+            self.fork_held_pause.pause(source).await;
+            self.get_session(source).await
+        };
+        let late = |_| ServiceError::unavailable("reading the source of the fork took too long");
+        let row = timeout(WRITER_LIMIT, read).await.map_err(late)?;
+        row.map(|row| row.reopen_mode())
+    }
+
+    /// Refuses a fork in `mode` that is above its source now.
+    pub(super) async fn check_fork_mode(
+        &self,
+        source: SessionId,
+        mode: PermissionMode,
+    ) -> ServiceResult<()> {
+        if mode.within(self.source_mode(source).await?) {
+            return Ok(());
+        }
+        Err(ServiceError::conflict(
+            "the source got a lower permission mode; retry the fork",
+        ))
+    }
+
+    /// `caller`, and then [`Env::check_fork_mode`].
+    pub(super) fn fork_mode_guard(
+        self: &Arc<Self>,
+        source: SessionId,
+        mode: PermissionMode,
+        caller: SendGuard,
+    ) -> SendGuard {
+        let env = Arc::clone(self);
+        Arc::new(move || {
+            let env = Arc::clone(&env);
+            let caller = caller();
+            Box::pin(async move {
+                caller.await?;
+                env.check_fork_mode(source, mode).await
+            })
+        })
+    }
+
     pub(super) async fn fork_session(
         self: &Arc<Self>,
         ctx: &RequestCtx,
@@ -1101,14 +1145,8 @@ impl Env {
                 None
             };
             let source = self.get_session(id).await?;
-            let mode = if fresh {
-                source
-                    .authorized_mode
-                    .filter(|ceiling| ceiling.within(source.permission_mode))
-                    .unwrap_or(source.permission_mode)
-            } else {
-                source.permission_mode
-            };
+            // Not a higher mode that only the agent reported.
+            let mode = source.reopen_mode();
             let mut guard: Option<SendGuard> = None;
             if let Some((reach, authority)) = authority {
                 Reach::check_mode(authority, mode, &format!("fork session {id}"))?;
@@ -1209,7 +1247,14 @@ impl Env {
                 disabled_skills: selection.disabled_skills,
             };
             Ok::<_, ServiceError>((
-                (req, ChoiceSource::Stored(source.root, admission_deadline)),
+                (
+                    req,
+                    ChoiceSource::Stored {
+                        source: id,
+                        root: source.root,
+                        deadline: admission_deadline,
+                    },
+                ),
                 driver,
                 guard,
                 checkout_hold,

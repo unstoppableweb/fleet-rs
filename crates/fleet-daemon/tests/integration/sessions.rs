@@ -4458,6 +4458,7 @@ impl HarnessDriver for ProbeDriver {
         if let Some(gate) = &self.probe.gate {
             gate.entered.add_permits(1);
             gate.release.acquire().await.unwrap().forget();
+            spec.ensure_can_open()?;
         }
         if matches!(spec.resume_mode, fleet_harness::ResumeMode::Fork { .. }) {
             *self.probe.opened_fork_route.lock().unwrap() =
@@ -9376,6 +9377,13 @@ async fn fork_with_route_gate() -> (Rig, Arc<Probe>, SessionId, Arc<Gate>) {
 }
 
 async fn fork_with_probe_route_gate(probe: Arc<Probe>) -> (Rig, Arc<Probe>, SessionId, Arc<Gate>) {
+    fork_source_in_mode(probe, PermissionMode::Ask).await
+}
+
+async fn fork_source_in_mode(
+    probe: Arc<Probe>,
+    mode: PermissionMode,
+) -> (Rig, Arc<Probe>, SessionId, Arc<Gate>) {
     probe.fork_supported.store(true, Ordering::Relaxed);
     let rig = rig_with(limits(4, 4), probe_registry(&probe, true)).await;
     let mut req = rig.req(None, None);
@@ -9391,7 +9399,7 @@ async fn fork_with_probe_route_gate(probe: Arc<Probe>) -> (Rig, Arc<Probe>, Sess
     }
     req.model = Some("model".into());
     req.reasoning_effort = Some("low".into());
-    req.permission_mode = Some(PermissionMode::Ask);
+    req.permission_mode = Some(mode);
     let id = rig
         .kernel
         .sessions
@@ -14290,6 +14298,413 @@ async fn model_guard_store_order_fork_copies_the_admitted_pair_without_the_choic
             .chosen
     );
     assert!(sessions.get(id).await.unwrap().model_hold.unwrap().chosen);
+}
+
+#[tokio::test]
+async fn fork_uses_the_lower_permission_mode_after_admission() {
+    use PermissionMode::{Ask, FullAccess, Plan};
+    use fleet_core::Change::Keep;
+
+    for (case, stop, edit, expected) in [
+        ("lowered", false, Plan, Plan),
+        ("raised", false, FullAccess, Ask),
+        ("stopped", true, Plan, Plan),
+    ] {
+        let (rig, probe, source, route) = fork_with_route_gate().await;
+        route.release.add_permits(1);
+        let sessions = &rig.kernel.sessions;
+        let (admitted, release) = sessions.fork_admitted_pause().arm(source);
+        let ctx = RequestCtx::internal();
+        let (result, ()) = tokio::time::timeout(WAIT, async {
+            tokio::join!(Box::pin(sessions.fork(&ctx, source)), async {
+                admitted.await.unwrap();
+                if stop {
+                    sessions.stop(source).await.unwrap();
+                }
+                sessions
+                    .update_settings(source, Keep, Keep, Some(edit), None)
+                    .await
+                    .unwrap();
+                release.send(()).unwrap();
+            })
+        })
+        .await
+        .unwrap();
+        let fork = result.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert_eq!(fork.permission_mode, expected, "{case}: row");
+        assert_eq!(
+            *probe.opened_modes.lock().unwrap(),
+            [Ask, expected],
+            "{case}: harness"
+        );
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn fork_in_the_native_launch_wait_follows_its_source_only() {
+    use HarnessKind::{Acp, Claude, Codex, Fake};
+
+    for kind in [Claude, Codex, Acp] {
+        Box::pin(assert_fork_launch_check(kind, false, false, true)).await;
+    }
+    for (agent, fresh, lower_source) in [
+        (false, true, true),
+        (false, false, false),
+        (true, false, true),
+        (true, false, false),
+    ] {
+        Box::pin(assert_fork_launch_check(Fake, agent, fresh, lower_source)).await;
+    }
+}
+
+/// A fork without the earlier history needs a source with a repair fence.
+fn fork_request(rig: &Rig, id: SessionId, fresh: bool) -> RequestBody {
+    if !fresh {
+        return RequestBody::ForkSession { id };
+    }
+    let db = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
+    let sql = "INSERT INTO session_dispatch_repair_fences VALUES (?1, zeroblob(16), zeroblob(16))";
+    db.execute(sql, [id.as_uuid().as_bytes()]).unwrap();
+    RequestBody::ForkFreshHistory { id }
+}
+
+#[tokio::test]
+async fn a_fork_never_takes_a_mode_that_only_the_agent_reported() {
+    use PermissionMode::{AcceptEdits, Ask, FullAccess};
+
+    for (opened, reported, fresh) in [
+        (Ask, AcceptEdits, false),
+        (Ask, AcceptEdits, true),
+        (FullAccess, FullAccess, false),
+        (FullAccess, FullAccess, true),
+    ] {
+        Box::pin(assert_fork_in_fleet_mode(opened, reported, fresh)).await;
+    }
+}
+
+/// Fleet has the source in `Ask`; its agent then reports `reported`.
+async fn assert_fork_in_fleet_mode(opened: PermissionMode, reported: PermissionMode, fresh: bool) {
+    use PermissionMode::Ask;
+    use fleet_core::Change::Keep;
+
+    let case = format!("opened={opened:?} fresh={fresh}");
+    let (rig, probe, source, route) = fork_source_in_mode(Arc::default(), opened).await;
+    route.release.add_permits(1);
+    let sessions = &rig.kernel.sessions;
+    if opened != Ask {
+        sessions
+            .update_settings(source, Keep, Keep, Some(Ask), None)
+            .await
+            .unwrap();
+    }
+    let mut events = rig.subscribe();
+    let report = HarnessEvent::PermissionMode(reported);
+    probe.sink(source).send(report).await.unwrap();
+    collect_until(&mut events, |event| {
+        event == "notice:permission_mode_not_taken"
+    })
+    .await;
+    let row = sessions.get(source).await.unwrap();
+    assert_eq!(row.permission_mode, reported, "{case}: shown");
+    assert_eq!(row.authorized_mode, Some(Ask), "{case}: set by Fleet");
+
+    let ctx = fleet_daemon::test_support::local_repair_ctx();
+    let request = fork_request(&rig, source, fresh);
+    let result = Box::pin(rig.kernel.handle(&ctx, request)).await;
+    let ResponseBody::Session(fork) = result.unwrap() else {
+        panic!("{case}: expected a fork");
+    };
+    assert_eq!(fork.permission_mode, Ask, "{case}: row");
+    assert_eq!(fork.authorized_mode, None, "{case}");
+    assert_eq!(
+        *probe.opened_modes.lock().unwrap(),
+        [opened, Ask],
+        "{case}: harness"
+    );
+    rig.kernel.shutdown().await;
+}
+
+/// The source or another session is lowered while the adapter starts the agent.
+/// `agent` = a session that is not lowered asks for the fork, else a person does.
+async fn assert_fork_launch_check(kind: HarnessKind, agent: bool, fresh: bool, lower_source: bool) {
+    use PermissionMode::{Ask, Plan};
+    use fleet_core::Change::Keep;
+    use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+
+    let case = format!("{kind:?} agent={agent} fresh={fresh} lower_source={lower_source}");
+    let probe = Arc::new(Probe {
+        claude: kind == HarnessKind::Claude,
+        codex: kind == HarnessKind::Codex,
+        acp: kind == HarnessKind::Acp,
+        gate: Some(Gate::new()),
+        ..Probe::default()
+    });
+    let gate = probe.gate.as_ref().unwrap();
+    gate.release.add_permits(2);
+    let (rig, _, source, route) = fork_with_probe_route_gate(Arc::clone(&probe)).await;
+    route.release.add_permits(1);
+    let sessions = &rig.kernel.sessions;
+    let mut ctx = fleet_daemon::test_support::local_repair_ctx();
+    let mut request = rig.req(None, None);
+    request.harness = sessions.get(source).await.unwrap().harness;
+    let other = Box::pin(sessions.create(&RequestCtx::internal(), request))
+        .await
+        .unwrap()
+        .id;
+    gate.wait().await;
+    gate.wait().await;
+    let (target, asking) = if lower_source {
+        (source, other)
+    } else {
+        (other, source)
+    };
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let credentials = &rig.kernel.deps.credentials;
+    let _binding = credentials.bind_process(pid, start_time, asking, Ask);
+    if agent {
+        ctx = RequestCtx::internal();
+        ctx.caller = Caller::Session(SessionCaller {
+            session: Some(asking),
+            harness: Some(ProcessIdentity { pid, start_time }),
+            evidence: Evidence::Tree,
+        });
+    }
+    let request = fork_request(&rig, source, fresh);
+    let (result, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(Box::pin(rig.kernel.handle(&ctx, request)), async {
+            gate.wait().await;
+            sessions
+                .update_settings(target, Keep, Keep, Some(Plan), None)
+                .await
+                .unwrap();
+            // The second one is for a repeat of the open.
+            gate.release.add_permits(2);
+        })
+    })
+    .await
+    .unwrap();
+    let repeats = 1 - gate.release.available_permits();
+    assert_eq!(repeats, usize::from(agent && !lower_source), "{case}");
+    let opened = probe.opened_modes.lock().unwrap().clone();
+    let sent = !(agent && lower_source);
+    assert_eq!(opened.len(), 2 + usize::from(sent), "{case}: {opened:?}");
+    let rows = sessions
+        .list(SessionFilter::default(), PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    let fork = rows.iter().find(|row| ![source, other].contains(&row.id));
+    if lower_source {
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict, "{case}: {error:?}");
+        assert!(error.message.contains("lower permission mode"), "{case}");
+        // Without the history the row is there from the start.
+        assert_eq!(
+            fork.map(|row| &row.state),
+            fresh.then_some(&SessionState::Stopped),
+            "{case}"
+        );
+    } else {
+        assert!(result.is_ok(), "{case}: {result:?}");
+        assert_eq!(fork.map(|row| row.permission_mode), Some(Ask), "{case}");
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn fork_is_not_registered_above_a_source_lowered_after_the_launch() {
+    use fleet_core::Change::Keep;
+
+    let (rig, probe, source, route) = fork_with_route_gate().await;
+    route.release.add_permits(1);
+    let sessions = &rig.kernel.sessions;
+    let (copied, release) = sessions.fork_restore_pause().arm(source);
+    let ctx = RequestCtx::internal();
+    let (result, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(Box::pin(sessions.fork(&ctx, source)), async {
+            copied.await.unwrap();
+            sessions
+                .update_settings(source, Keep, Keep, Some(PermissionMode::Plan), None)
+                .await
+                .unwrap();
+            release.send(()).unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+    assert!(error.message.contains("lower permission mode"));
+    assert_eq!(probe.opened_forks.lock().unwrap().len(), 1);
+    assert_eq!(probe.closes.load(Ordering::Relaxed), 1);
+    let rows = sessions
+        .list(SessionFilter::default(), PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [source]);
+    rig.kernel.shutdown().await;
+}
+
+/// Opens a fork without the earlier history, lowers its source after the open, and
+/// returns the refusal and the row of the fork. `mode_fails` = its agent refuses the mode.
+async fn refuse_an_open_fork(probe: &Arc<Probe>, mode_fails: bool) -> (Rig, ServiceError, Session) {
+    use fleet_core::Change::Keep;
+
+    let (rig, _, source, route) = fork_with_probe_route_gate(Arc::clone(probe)).await;
+    route.release.add_permits(1);
+    let sessions = &rig.kernel.sessions;
+    let request = fork_request(&rig, source, true);
+    let (opened, release) = sessions.fork_held_pause().arm(source);
+    let ctx = fleet_daemon::test_support::local_repair_ctx();
+    let (result, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(Box::pin(rig.kernel.handle(&ctx, request)), async {
+            opened.await.unwrap();
+            sessions
+                .update_settings(source, Keep, Keep, Some(PermissionMode::Plan), None)
+                .await
+                .unwrap();
+            probe.mode_fails.store(mode_fails, Ordering::Relaxed);
+            release.send(()).unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+    assert!(error.message.contains("lower permission mode"), "{error:?}");
+    let rows = sessions
+        .list(SessionFilter::default(), PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    let fork = rows.into_iter().find(|row| row.id != source).unwrap();
+    (rig, error, fork)
+}
+
+#[tokio::test]
+async fn a_message_opens_a_refused_fork_in_the_lower_mode() {
+    use PermissionMode::{Ask, Plan};
+
+    for mode_fails in [false, true] {
+        let probe = Arc::new(Probe::default());
+        let (rig, error, fork) = Box::pin(refuse_an_open_fork(&probe, mode_fails)).await;
+        assert_eq!(fork.state, SessionState::Stopped);
+        assert_eq!(fork.permission_mode, Plan, "mode_fails={mode_fails}");
+        assert!(!error.message.contains("could not"), "{error:?}");
+        rig.send(fork.id, "go").await.unwrap();
+        assert_eq!(
+            *probe.opened_modes.lock().unwrap(),
+            [Ask, Ask, Plan],
+            "mode_fails={mode_fails}"
+        );
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_refused_fork_that_cannot_be_stopped_is_named() {
+    let probe = Arc::new(Probe {
+        acp: true,
+        close_error: Some("synthetic close refusal".into()),
+        ..Probe::default()
+    });
+    let (rig, error, fork) = Box::pin(refuse_an_open_fork(&probe, false)).await;
+    let text = format!("session {} could not be stopped and lowered", fork.id);
+    assert!(error.message.contains(&text), "{error:?}");
+    assert!(
+        error.message.contains("synthetic close refusal"),
+        "{error:?}"
+    );
+    assert_eq!(fork.permission_mode, PermissionMode::Plan);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_held_source_read_ends_the_fork_after_its_copy() {
+    let (rig, probe, source, route) = fork_with_route_gate().await;
+    route.release.add_permits(1);
+    let sessions = &rig.kernel.sessions;
+    let (copied, restore) = sessions.fork_restore_pause().arm(source);
+    let ctx = RequestCtx::internal();
+    let (result, _held) = tokio::time::timeout(WAIT, async {
+        tokio::join!(Box::pin(sessions.fork(&ctx, source)), async {
+            copied.await.unwrap();
+            sessions.park(source).await.unwrap();
+            let (reading, held) = sessions.fork_held_pause().arm(source);
+            restore.send(()).unwrap();
+            reading.await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::resume();
+            held
+        })
+    })
+    .await
+    .unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable, "{error:?}");
+    assert!(error.message.contains("source of the fork"), "{error:?}");
+    assert_eq!(probe.opened_forks.lock().unwrap().len(), 1);
+    let store = &rig.kernel.deps.store;
+    let left = store.read(fleet_store::forks::reservations).await.unwrap();
+    assert_eq!(left.len(), 0, "{left:?}");
+    let rows = sessions
+        .list(SessionFilter::default(), PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [source]);
+    // The source is parked: all four slots are free, so nothing is evicted.
+    for _ in 0..4 {
+        rig.create(None, None).await;
+    }
+    assert_eq!(sessions.counters().live, 4);
+    assert_eq!(sessions.stats().evictions, 0);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_registered_fork_follows_a_source_lowered_before_the_commit() {
+    use PermissionMode::{Ask, Plan};
+    use fleet_core::Change::Keep;
+
+    let (rig, probe, source, route) = fork_with_route_gate().await;
+    route.release.add_permits(1);
+    let sessions = &rig.kernel.sessions;
+    let (copied, restore) = sessions.fork_restore_pause().arm(source);
+    let ctx = RequestCtx::internal();
+    let (result, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(Box::pin(sessions.fork(&ctx, source)), async {
+            copied.await.unwrap();
+            let (writing, commit) =
+                sessions.pause_fork_commit(source, fleet_store::forks::CommitStage::BeforeClaim);
+            restore.send(()).unwrap();
+            writing.await.unwrap();
+            // The live row is lower at once; its own write waits behind the commit.
+            let lower = sessions.update_settings(source, Keep, Keep, Some(Plan), None);
+            let seen = async {
+                wait_for("the source to be lowered", || async {
+                    let row = sessions.get(source).await.unwrap();
+                    (row.permission_mode == Plan).then_some(())
+                })
+                .await;
+                commit.send(()).unwrap();
+            };
+            let (lowered, ()) = tokio::join!(lower, seen);
+            lowered.unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    let fork = result.unwrap();
+    assert_eq!(fork.permission_mode, Plan);
+    let row = sessions.get(fork.id).await.unwrap();
+    assert_eq!((row.permission_mode, row.state), (Plan, SessionState::Idle));
+    assert_eq!(*probe.opened_modes.lock().unwrap(), [Ask, Ask]);
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]

@@ -712,7 +712,23 @@ daemon restart without a persisted counter or deleted-child records.
     eligible for the copy. The writer skips those IDs without decoding item
     payloads. The source is checked after admission and again after route
     validation. The fork takes its last turn and `labels` map from the source
-    after validation.
+    after validation. Its permission mode is the lower of the mode copied before
+    admission and the mode that the source has after admission. Fleet reads the
+    source again directly before the registration and refuses a fork whose mode is
+    above it. For a fork that an agent asks for, each authority check of the open,
+    the copy and the registration includes this comparison. A fork that a person
+    asks for has no epoch check, so another session never ends or repeats it. For such
+    a fork, Fleet compares once more after the open. If the source got a lower mode
+    in the meantime, Fleet writes that mode to the row of the fork. A fork with the
+    earlier history then stays open. A fork without it has no registration that could
+    refuse it, so Fleet stops it and refuses the request; a later message opens it in
+    the lower mode. If the agent does not take the lower mode, Fleet stops the fork,
+    refuses the request and writes the mode to the stopped row. If the stop or this
+    write fails, the error has the ID of the session and the reason. The person then
+    stops that session or sets its mode. Each read of the source for these
+    comparisons has a limit of 5 seconds; a read that is late counts as a refusal.
+    The mode of the source is here always the one that Fleet authorized, never a
+    higher one that the agent reported.
     If the requester disconnects during validation, no fork is created.
     The daemon checks that the caller may use the inherited permission mode
     before copying history and again before registering the opened fork.
@@ -735,7 +751,7 @@ daemon restart without a persisted counter or deleted-child records.
     | --- | --- |
     | Prepare route | A fork preserves an explicit native sign-in choice. For Antigravity, take the tree route permit before selecting the source route. For other harnesses, validate before taking that permit. A source route edit during validation does not move an already prepared route, except that a new native sign-in choice refuses a prepared endpoint route. The permit follows the native open until it returns or 150 seconds after admission, even if the caller cancels. Recovery uses the route prepared for the child. |
     | Capture and open | Capture a durable native boundary after validation for Claude and ACP. Claude opens at the exact recorded point. A later unsolicited turn is outside the copy. ACP opens at latest (`at: None`) only when the source hold excludes input, no native input is queued or in flight, and the recorded copy point is still the latest native point. Each new turn reserves a position in item sequence, even when it has no items. Use that position, not end time, for the SQL cutoff and the latest-point check. Legacy itemless turns with no recorded position leave the cutoff unconfirmed; refuse instead of silently omitting them or guessing their order. If the ACP source is not quiet at the recorded point, return a retryable `Conflict` that explains why. Codex uses its existing unpinned native fork and unbounded SQL transcript copy, without a history checkpoint. |
-    | Register | Check the caller's authority after restoring the transcript. In both copy and registration, check the epoch and claim the commit fence in one writer step, serialized with epoch changes. A changed epoch refuses the transaction. |
+    | Register | Check the caller's authority and the source's mode after restoring the transcript. For a fork that an agent asks for, in both copy and registration, check the epoch and claim the commit fence in one writer step, serialized with epoch changes. A changed epoch refuses the transaction. |
     | Discard | A close request is not cleanup proof. Delete the reservation only after confirmed native discard, proof the driver was never called, confirmed reap of the dedicated Claude child, a definite Claude open failure before the process starts, or, for ACP, proof that the fork request was not dispatched. The Claude adapter reports every successful spawn before initialization. ACP cleanup uses the same gateway launch environment as normal open. Codex cleanup uses the shared app-server profile builder. An open timeout or missing handle alone is not proof. Otherwise retain the reservation for recovery. |
     | Recover history | A reap proves that the adapter is quiet, not that the transcript agrees. Keep a turnless fence if agreement remains unknown. Delete the pending row only on proven agreement. Report an unresolved conflict visibly. A synthetic end does not replace the last native turn or its capture boundary. |
 
@@ -8124,7 +8140,7 @@ two modes: `permission_mode`, which shows what the agent runs (a harness
 report corrects it, a switch the harness took back included), and
 `authorized_mode`, the mode fleet authorized when a report raised the shown
 one above it. A report lowers both, never raises the authorized one; a
-reopen runs the authorized mode (`Session::reopen_mode`); no restart is
+reopen or a fork runs the authorized mode (`Session::reopen_mode`); no restart is
 scheduled for such a report and automatic approval stays off
 (`permission_mode_not_taken`). A daemon-routed tool's announced name counts,
 read before the request's fields are merged, so a request cannot rename it

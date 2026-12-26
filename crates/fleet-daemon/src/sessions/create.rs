@@ -11,7 +11,7 @@ use fleet_core::model::{
     HarnessKind, HarnessRef, NativeRef, PermissionMode, Session, SessionState,
 };
 use fleet_core::session_credential::display_text;
-use fleet_core::{OperationId, ProjectId, SessionId, Timestamp, TurnId, WorktreeId};
+use fleet_core::{Change, OperationId, ProjectId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::{HarnessDriver, LaunchCancellation, ResumeMode};
 use fleet_protocol::ProtoError;
 use fleet_protocol::request::CreateSession;
@@ -104,7 +104,12 @@ pub(crate) struct ChildLaunch {
 
 pub(super) enum ChoiceSource {
     Requested,
-    Stored(SessionId, Instant),
+    /// The stored choices of a session that is forked.
+    Stored {
+        source: SessionId,
+        root: SessionId,
+        deadline: Instant,
+    },
 }
 
 #[derive(Default)]
@@ -697,7 +702,7 @@ impl Env {
     ) -> ServiceResult<CreatedSession> {
         let mut notices = Vec::new();
         let mut external_marked = false;
-        if let ChoiceSource::Stored(root, deadline) = choice_source {
+        if let ChoiceSource::Stored { root, deadline, .. } = choice_source {
             let mark = self.inherit_external_root_mark(root, id, &mut notices);
             // An unused mark is harmless if the fork stops before saving a session.
             external_marked = tokio::select! {
@@ -1199,6 +1204,16 @@ impl Env {
                 .unwrap_or_else(|| default_title(&harness, initial_prompt.as_ref()));
             fleet_core::session_credential::redact(&mut title);
             let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);
+            let mut permission_mode = permission_mode.unwrap_or(PermissionMode::Ask);
+            let mut open_guard = fork_guard.or_else(|| launch_guard.clone());
+            if let ChoiceSource::Stored { source, .. } = choice_source {
+                let current = self.get_session(source).await?.reopen_mode();
+                permission_mode =
+                    std::cmp::min_by_key(permission_mode, current, |mode| mode.rank());
+                // A person's fork has no guard: a change of another session never ends it.
+                open_guard =
+                    open_guard.map(|caller| self.fork_mode_guard(source, permission_mode, caller));
+            }
             let session = Session {
                 pinned: false,
                 open_questions: 0,
@@ -1229,7 +1244,7 @@ impl Env {
                 reasoning_effort,
                 select,
                 speed: speed.unwrap_or_default(),
-                permission_mode: permission_mode.unwrap_or(PermissionMode::Ask),
+                permission_mode,
                 endpoint: endpoint_id,
                 title,
                 labels,
@@ -1413,7 +1428,7 @@ impl Env {
                 self.write_fork(
                     fork.attempt.source,
                     WriteCmd::Batch(reserve),
-                    fork_guard.as_ref(),
+                    open_guard.as_ref(),
                 )
                 .await?;
             } else if !driver.uses_acp_journal() {
@@ -1461,7 +1476,6 @@ impl Env {
             if let Some(may_have_dispatched) = may_have_dispatched {
                 *may_have_dispatched = first_turn_id.is_some();
             }
-            let open_guard = fork_guard.clone().or_else(|| launch_guard.clone());
             let opened = if attempt.is_some() {
                 Box::pin(super::open::open_session(params, open_guard)).await?
             } else {
@@ -1481,6 +1495,28 @@ impl Env {
                 return Err(ServiceError::conflict(
                     "the worktree was removed while the session was starting",
                 ));
+            }
+            // The source was lowered after the last check: a registered fork follows it.
+            if let ChoiceSource::Stored { source, .. } = choice_source
+                && ctx.caller.is_person()
+                && let Err(mut error) = self.check_fork_mode(source, permission_mode).await
+            {
+                let lower = async || {
+                    let mode = self.source_mode(source).await?;
+                    let mode = std::cmp::min_by_key(mode, permission_mode, |mode| mode.rank());
+                    let keep = Change::Keep;
+                    Box::pin(self.update_settings(id, keep, Change::Keep, Some(mode), None)).await
+                };
+                if lower().await.is_err() || attempt.is_none() {
+                    // An agent can refuse a mode. After the stop, only the row is written.
+                    if let Err(why) = Box::pin(self.stop(id)).await.and(lower().await) {
+                        error.message = format!(
+                            "{}; session {id} could not be stopped and lowered: {}",
+                            error.message, why.message
+                        );
+                    }
+                    return Err(error);
+                }
             }
             // A tab a person (or a client) created: they are at it now.
             if ctx.queue.is_none()
