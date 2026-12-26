@@ -1037,10 +1037,7 @@ async fn acp_steer_requires_live_capability_and_exact_receipt() {
         let outcome = steer.await;
         match (code, marker.as_bool(), reason) {
             (0, Some(true), _) => outcome.unwrap(),
-            (-32000, Some(true), "full") => {
-                assert!(matches!(outcome, Err(HarnessError::SteerFull)));
-            }
-            (-32000, Some(true), "late" | "cancelled" | "not_started") => {
+            (-32000, Some(true), "late" | "cancelled" | "full" | "not_started") => {
                 assert!(matches!(outcome, Err(Unavailable(_))));
             }
             _ => assert!(matches!(outcome, Err(Protocol(_))), "{outcome:?}"),

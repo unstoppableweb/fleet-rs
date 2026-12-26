@@ -318,6 +318,37 @@ impl Child {
         self.shared.kill_tree()
     }
 
+    /// [`Self::kill_tree`] that never waits: if another call holds the gate, it
+    /// sends nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn try_kill_tree(&self) {
+        self.shared.gate.try_kill();
+    }
+
+    /// The highest memory use of the child since its start, in bytes. `None` once
+    /// it exited or its gate is closed. A value that cannot be read is an error, also
+    /// for a short time while the child ends.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn peak_memory(&self) -> Option<io::Result<u64>> {
+        let gate = &self.shared.gate;
+        gate.while_running(crate::sys::child_state, crate::sys::peak_memory)
+    }
+
+    /// Holds the signal gate while `action` runs, as a stalled call would.
+    #[cfg(feature = "test-support")]
+    pub fn hold_gate(&self, action: impl FnOnce()) {
+        self.shared.gate.while_open(action);
+    }
+
+    /// Sets the address space limit of the running child and confirms it.
+    /// `None` once it exited.
+    #[cfg(target_os = "linux")]
+    pub fn limit_address_space(&self, bytes: u64) -> Option<io::Result<()>> {
+        let limit = |pid| crate::sys::limit_address_space(pid, bytes);
+        let gate = &self.shared.gate;
+        gate.while_running(crate::sys::child_state, limit)
+    }
+
     /// Graceful stop: close stdin → wait `grace_stdin` → SIGTERM the group →
     /// wait `grace_term` → SIGKILL the group → reap. Stragglers in the group
     /// are killed (SIGKILL) when the leader exits, before it is reaped.

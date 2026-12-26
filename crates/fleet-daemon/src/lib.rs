@@ -27,6 +27,8 @@ pub mod credentials;
 pub mod ctx;
 pub mod endpoints;
 pub mod error;
+#[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+pub mod ext_worker;
 pub mod github;
 pub mod import;
 pub mod kernel;

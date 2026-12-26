@@ -341,6 +341,8 @@ pub(super) struct Live {
 pub(super) struct AcpClose {
     pub(super) mode: CloseMode,
     pub(super) tree_stop_admitted: bool,
+    /// Stops that joined before the harness accepted the close. `None`: it has.
+    pub(super) joined: Option<Vec<Arc<AtomicBool>>>,
     pub(super) result: watch::Sender<Option<ServiceResult<()>>>,
 }
 

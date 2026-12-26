@@ -110,7 +110,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Keep the returned ID. If Fleet says the job may have started, do not retry.
   Inspect the worktree. A missing result does not mean the command did not run.
   Fleet holds the checkout until it confirms exit. Idle parking does not stop the job. `fleet watch`
-  reports completion and Fleet tries to wake the session with a system turn.
+  reports confirmed completion and Fleet tries to wake the session with a system turn.
+  If Fleet cannot confirm exit, it sends neither the event nor the turn.
   If busy, check `fleet bg <ses> --get <id>` (`--json` for status). Only a
   finished job returns output. If Fleet cannot confirm exit, it reports
   `end not known` (`reap_unconfirmed` in JSON) without output. Exit 0 means
@@ -770,7 +771,7 @@ A send or steer that an agent runs (and a `fleet session schedule` an agent made
 the person's: it does not reopen a stopped session (a `Conflict`; use `fleet session
 resume`) and does not settle the target's open questions or plan.
 `running` and `awaiting-approval` in the predicate require `--steer`; approvals
-remain pending until answered. The result identifies the new, held or steered turn;
+remain pending until answered. The result identifies the new or steered turn;
 `--wait` follows that turn (Claude may consume guidance in its following turn).
 If the turn already awaits approval, it prints the pending requests immediately
 and keeps following until the turn ends. With `--json`, those existing requests
@@ -1041,14 +1042,17 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   **Ignored files in folders are deleted without a question, also without `--force`:** build output,
   logs, notes. Before you remove a worktree that you did not make, look with
   `git status --porcelain --ignored` in it, and save what somebody needs.
-  `--force` can discard uncommitted work. Confirm with the user first.
-  After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
-  is missing. Every other case is `failed` with the path in its reason. Move files that you want to
+  If a session has a peer message waiting, open it and start a turn to receive the message.
+  `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
+  After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
+  is missing. Every other case is `failed` with the path in its reason. After a crash, first make
+  sure that no Git still works in that folder, and look into it. Move files that you want to
   keep out of the path first; `--force` deletes them. Then run `fleet wt rm <wt>` again.
   A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
-  `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh;
+  `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh.
+  Name only the worktrees that you need: Fleet scans all of them at once;
   concurrent refresh requests are coalesced, and a branch looked up in the last 30 seconds
   is skipped. The PR refresh is a best-effort hint: the command does not wait for GitHub,
   and a full poller queue drops the hint. Normal polling continues.
@@ -1285,7 +1289,7 @@ fleet session new --harness claude --worktree app/fix-x \
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any
 delegate reports it missed in front, marked `[delegate update]`; one that cannot resume is
 refused with the reason).
-Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported` (exit 5). For them, wait for the ACP turn to end or interrupt it, then send the message. A raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
+Claude and Codex support `fleet session steer <ses> -` and `fleet session send <ses> - --steer` during a running turn. An ACP agent that advertises steering support at initialization takes one steer per running turn. When too many steers wait (Claude: eight), the next one is refused as "not sent" (exit 1): send it again later. Other ACP agents, and the Antigravity preset, return `Unsupported` (exit 5). For them, wait for the ACP turn to end or interrupt it, then send the message. A raw `/compact` steer to an Antigravity ACP session is refused first and returns exit 1. Separately, the broker can queue eligible peer messages for delivery after the turn ends.
 
 Use `fleet session send <ses> "text" --next-turn` for Claude, Codex or ACP.
 It starts normally when idle. A busy top-level session holds the text for
@@ -1309,19 +1313,7 @@ A held receipt confirms only that Fleet accepted the message for a later send,
 and `fleet session transcript <ses>` shows a `delivery_unknown` notice if Fleet
 later records that outcome.
 
-`send --steer` can return the same `held` receipt when the steer queue
-is full or the sender already has a held steer. Claude can have eight
-waiting for a tool boundary, Codex eight waiting for the turn ID. This
-fallback requires plain text, a top-level target and a predicate allowing
-idle if supplied. `--wait`, `--if-busy reject`, a key or `--attach` prevents
-it. Direct `session steer` never holds. On a `not sent` conflict, retry later.
-
-At the end of a turn, Claude can still have steers and run them as one more turn.
-When Fleet holds messages then, the session counts as running until that turn
-starts, at most ten seconds, although it can read `idle`. A plain send gets a
-busy conflict; a `--next-turn` send or an eligible `--steer` send returns `held`.
-
-Without either flag, only a person's plain send without `--wait` to a
+Without `--next-turn`, only a person's plain send without `--wait` to a
 top-level Antigravity session can be held. A key, `--attach`, `--steer`,
 `--if-busy reject`, non-text input, a deadline, an agent caller, or MCP
 prevents this implicit hold. So does any `--if-state` other than

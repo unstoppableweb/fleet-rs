@@ -60,10 +60,13 @@ impl Env {
                         if !acp && policy != ClosePolicy::Stop {
                             return None;
                         }
-                        let close = live.acp_close.lock();
-                        let close = close.as_ref()?;
+                        let mut close = live.acp_close.lock();
+                        let close = close.as_mut()?;
                         if let Some(flag) = accepted.as_ref().filter(|_| close.tree_stop_admitted) {
-                            flag.store(true, std::sync::atomic::Ordering::Release);
+                            match &mut close.joined {
+                                Some(joined) => joined.push(Arc::clone(flag)),
+                                None => flag.store(true, std::sync::atomic::Ordering::Release),
+                            }
                         }
                         if close.mode == CloseMode::Stop
                             && close.tree_stop_admitted

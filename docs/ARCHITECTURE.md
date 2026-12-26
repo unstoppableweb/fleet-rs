@@ -101,7 +101,7 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 | `fleet-harness-acp` | lib | ACP v1 client on the official `agent-client-protocol` crate; one active session per adapter process. |
 | `fleet-mcp` | lib | MCP servers (rmcp): fleet tool surface for external clients (stdio + streamable HTTP) and per-session injected tools. |
 | `fleet-plugins` | lib | Plugin projection (Claude layout ↔ Codex layout), content-addressed immutable plugin roots, per-harness injection plans. |
-| `fleet-ext-host` | bin | Standalone component worker for synthetic extension requests. Only this binary depends on Wasmtime. No product starts or packages it. |
+| `fleet-ext-host` | bin | Standalone component worker for synthetic extension requests. Only this binary depends on Wasmtime. The daemon can start it only with the Cargo feature `ext-host`, which is off by default. No product build enables the feature or packages the worker. |
 | `fleet-import` | lib | Readers for other tools' data (Canopy first): a tool's data roots, read into source-neutral import items with an intent each (register this repository, ingest this plugin, wrap these skills). Synchronous, read-only, runs no git, never depends on the daemon; credential values are discarded inside the reader; managed MCP imports carry unfilled slots. |
 | `fleet-gateway` | lib | Loopback HTTP broker for endpoint routing (base-URL swap, secret injection, attribution headers). |
 | `fleet-oauth` | lib | Headless OAuth building blocks shared with Canopy-cloud: PKCE, one-shot loopback callbacks, protected-resource and authorization-server discovery, registration, code exchange, refresh and revocation. No dependency on `fleet-daemon`. |
@@ -444,7 +444,7 @@ daemon restart without a persisted counter or deleted-child records.
     idle session; the row keeps the native id; the next message resumes it.
     Idle-timeout parks increment `idle_parks` per actor before publishing
     `Parked`; the counter does not wait for the rest of the reaper's batch.
-    Codex waits at most 2 s for `thread/archive`. If it fails or times out
+    Codex first waits up to 2 s for `thread/archive`. If an idle thread fails to unload
     while the connection is open, the adapter does not stop the shared
     app-server and does not fail the session (a slow cleanup of
     one idle thread interrupted every running turn on its process). Instead it
@@ -509,8 +509,11 @@ daemon restart without a persisted counter or deleted-child records.
     not strictly final. Concurrent Stops share the live actor's close result.
     The app and CLI show `Stopping` while waiting. At the MCP deadline the daemon
     sets `stop_accepted` on `Timeout` only for a request that started or joined
-    a Stop. MCP reports `Stopping` (`in_progress`) only with that receipt.
-    A tree Stop never sets it: when its time runs out, nobody stops the rest.
+    a Stop, and only when the harness has accepted the close or has already ended.
+    Then uploads that were not sent are dropped, as at the end of a Stop. MCP
+    reports `Stopping` (`in_progress`) only with that receipt.
+    A tree Stop never sets it: when its time runs out below an ACP session,
+    the rest of the tree can run on.
   - *Shutdown* (client `shutdown`, the first SIGTERM/SIGINT/SIGHUP, idle-exit)
     **never ends resumable work.** Every live session whose harness reports
     `resume` and that has a native id ends `Parked`, whatever it is doing,
@@ -1489,7 +1492,7 @@ daemon restart without a persisted counter or deleted-child records.
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not
     steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
-    the turn ends. Unsupported or full-queue steers wait there and check `if_state`
+    the turn ends. Unsupported steers wait in the same queue and check `if_state`
     at delivery. Editing a pending occurrence preserves its wait for idle.
     A failed send an agent made posts one `scheduled_send_failed` notice with the
     reason to the session that made it
@@ -1695,22 +1698,7 @@ daemon restart without a persisted counter or deleted-child records.
     `if_busy` still controls only delegate slot admission on this path.
     No delegate can acquire a turn outside its broker generation this way.
 
-    *Steer overflow.* Claude tracks eight steers until the CLI folds them in
-    at a tool boundary or runs them later. Codex buffers eight while waiting
-    for the native turn ID from `turn/start`. Steers that Claude runs later get a
-    turn of their own; held messages start after its end. Until that turn starts, at
-    most ten seconds, the session counts as running for each new send. Only a definite `SteerFull`
-    refusal (including an exact ACP `full` receipt) permits fallback, never
-    a timeout, unknown outcome or generic busy error. A later steer from
-    the same sender cannot pass a held steer, even if a slot opens.
-    It may pass a message that the sender held for the next turn.
-    In either case `send_turn` may join the FIFO with `hold_if_busy`,
-    negotiated held replies and `if_busy: queue`. The same top-level, text,
-    key, deadline and idle requirements apply. Otherwise, including when
-    full, return `Conflict` marked not sent. Direct steers never acquire
-    a hold. Schedules, peer mail and reports retain their own retry paths.
-
-    The session actor owns one volatile FIFO for all
+    The session actor owns one volatile FIFO for both explicit and implicit
     holds, not a timer or a waiting client. Each entry retains the authenticated
     source, provenance, open origin, interactive-person status and send guard.
     Normal dispatch rechecks reach and the authority epoch; an agent cannot
@@ -1736,7 +1724,7 @@ daemon restart without a persisted counter or deleted-child records.
     after the matching normal end, before reading another mailbox command.
     A failed hold still returns the original state mismatch. No board label,
     prompt inspection, broker identity, interrupt or mid-turn steer is involved.
-    All policies share one pool of 1 MiB of encoded input and 64 messages
+    Both policies share one pool of 1 MiB of encoded input and 64 messages
     per daemon. Within that total, all callers other than the person together
     may hold at most 32 messages and 512 KiB. The actor checks both limits
     before enqueueing. Overflow refuses the send without changing the queue.
@@ -3787,7 +3775,7 @@ that harness is gone or at its usage limit and costs no model call.
   A separate park does not preserve the idle state.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
   and has no delivery side effects. `running`/`awaiting_approval` predicates require
-  `steer: true`. A steer taken now returns `TurnStarted { turn }` with
+  `steer: true`. A steer returns the existing `TurnStarted { turn }` shape with
   the active turn id; no new response variant or protocol bump. A busy plain
   send returns `Conflict` unless it qualifies for a hold. If Fleet holds it,
   the client receives `TurnHeld`.
@@ -4088,6 +4076,10 @@ that harness is gone or at its usage limit and costs no model call.
   - The supervisor samples and records a child's identity while its gate
     is open. Deregistration removes the record that matches its token.
     A child that is already reaped gets no record.
+  - `Child::peak_memory` (Linux, macOS) and `Child::limit_address_space`
+    (Linux) use the pid only under the same gate lock, and only while the
+    child is seen running. They send no signal.
+    A memory value that cannot be read is an error, never zero.
   - The restart's orphan sweep (`children.json`) signals nothing. It reads
     each record (identity: pid and start time) and finds it a survivor (the
     leader, or a member of its group that started no earlier, read with the
@@ -5250,7 +5242,8 @@ updates instead:
   create the branch (`git branch <branch> <base>`) →
   `git --git-dir=<mirror> worktree add <path> <branch>` → `Ready`.
   A restart or replay adopts a folder that Git linked to its registration
-  (Git writes that link before it fills the folder). It never deletes a
+  (Git writes that link before it fills the folder), but not while Git's own
+  lock says that the add never ended (`initializing`, and no index). It never deletes a
   folder: without the link nothing proves that Fleet made it. The row becomes
   `Failed` and its reason names the path; `fleet wt rm --force` clears both.
   A lookup error fails the row, too.
@@ -5385,7 +5378,10 @@ updates instead:
   sessions all count); `remove` marks the worktree *draining* (no new leases)
   atomically with checking the lease count. While the start loads the index,
   a lease or forced drain of a worktree that is not loaded gets a retryable
-  `unavailable`; a delegate follow-up waits. Without force it checks fresh
+  `unavailable`; a delegate follow-up waits. Draining also fences new broker
+  mail. Without force, held mail refuses removal. With force, the kernel
+  discards held mail and releases its queue charge before stopping sessions.
+  Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
   When `HEAD` is detached, one more Git call asks for commits that no branch,
@@ -5590,8 +5586,9 @@ updates instead:
   not re-dirty every checkout. Work-tree contents are re-scanned
   on demand only: at turn end of any session in that worktree, on
   `RefreshWorktreeStatus` (`fleet wt refresh`, the GUI's refresh button, and
-  the GUI opening an *attached* worktree's page, debounced to once per 10 s per
-  worktree), and when the watcher reports git-state changes. A running daemon
+  the GUI on open or focus, with a 30 s debounce per worktree), and when the
+  watcher reports a change. A page opens for this purpose when the worktree is
+  ready, the window is visible, and the daemon is connected. A running daemon
   has no periodic rescan (a slow tier is deferred); the 6 h age bound below
   applies at start-up only. Never poll every worktree per
   tick. Statuses are persisted as a snapshot with a fingerprint (admin-dir
@@ -5659,7 +5656,14 @@ updates instead:
   merge base moves only if the base newly contains some of HEAD's commits), one
   whose count changed, or that has no provenance yet (it committed since the
   last pass, or is new), rescans alone; a non-fast-forward move, a replaced
-  base or older git re-marks the repository's worktrees at Background priority.
+  base or older git re-marks the repository's worktrees. Each group of worktrees
+  (the boot batch, tracking, lost events, the names in a watcher event, a
+  metadata check) goes through one rule: leased rows keep Background priority,
+  and the others use the lowest status queue. At most two sweep scans run at
+  once, so a group cannot fill a large Git budget. A request that names its
+  worktrees (a page opens or gets the focus, a refresh, the end of a turn) promotes
+  each of them: `fleet wt refresh` with many names can start many scans at once.
+  Until then the status of an idle worktree in this queue can be old.
   The resolved base is kept per repository, so a worktree created into a
   repository that already has one copies it with no ref walk (only the first
   worktree of a repository pays a tracking pass), and creates do that work
@@ -5910,8 +5914,7 @@ Implementation notes:
   name)` to attached worktree ids, and answers `refs/remotes/**` /
   `packed-refs` changes with one `for-each-ref` in the user's repo. Statuses
   go through the same scheduler. As for owned worktrees, edits to work-tree
-  *contents* are only noticed on refresh, at turn end and (attached, GUI) when
-  the worktree's page is opened.
+  *contents* are only noticed on refresh or at turn end.
 - **Bulk attach** (`attach_many`): the project and the common dir of its local
   repository are looked up once per request; each path is validated
   (`rev-parse`, `symbolic-ref`) up to 16 at a time and outside the attach
@@ -6061,8 +6064,7 @@ Implementation notes:
 - **Known blind spot.** The fingerprint covers git state, not work-tree
   contents, so edits the user made in an attached checkout while the daemon
   was down (or between the daemon's scans) are not seen until one of: a
-  `RefreshWorktreeStatus`, the GUI opening that worktree's page (it refreshes
-  attached worktrees on open, debounced), the next turn in it, a git-state
+  `RefreshWorktreeStatus`, the next turn in it, a git-state
   change the watcher reports, or the next *start* more than 6 h after the
   status was taken. The 6 h bound is checked at start-up only: a daemon that
   stays up does not rescan an adopted status on its own (a periodic slow tier
@@ -6658,6 +6660,7 @@ When the harness of the session itself lowers the mode, jobs follow from the mom
 | --- | --- | --- |
 | Stop | Fleet starts supervised shutdown. | Refused. |
 | Person park or harness restart | Continues. A new open sees the same job and retained results. | Refused for the old open. |
+| Harness exits on its own | Fleet starts supervised shutdown even if the session becomes parked. | Refused. |
 | Idle park, eviction or agent park | A running job blocks park until the cutoff below. | Refused if park wins. |
 | Close | Fleet starts supervised shutdown. | Refused. |
 | Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
@@ -6693,7 +6696,7 @@ The guard does not cover the running job. A local person can still read
 legacy jobs after park. Only legacy jobs use the existing completion event
 and system turn. Running jobs return status only. If Fleet cannot confirm
 exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
-output. After a confirmed exit, the owner can read up to 4 KiB per stream.
+output or notices. On exit proof, the owner can read up to 4 KiB per stream.
 Treat output as untrusted data.
 The runner does not clean output or write a log file. The agent-facing CLI
 requires shared output cleaning. This change adds no socket method or CLI
@@ -6720,7 +6723,7 @@ an exit. End writes retry independently for at most five seconds, not during
 daemon shutdown. Restart warns about possible survivors without taking a lease.
 Keep 100 records per session, removing the oldest finished jobs first. Never
 trim unresolved jobs. Session deletion removes its records atomically and
-requires exit proof or a different system boot ID. Missing IDs, including
+requires exit proof or a different system boot ID for each job. Missing IDs, including
 old eight-byte timestamps, cannot prove a reboot. This adds no notices and
 does not change delegate waits or park for legacy `fleet bg` jobs.
 
@@ -10182,9 +10185,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   its way to the harness (the store has it as `held`), so nothing starts a run with
   it later, and writes a notice to the sender's transcript. A tree stop does the
   same. A message that was added to the first task of a new delegate counts as
-  delivered with the first input of the agent. If a start fails without a stop,
-  or fleetd shuts down, the next start of fleetd writes the notice. A stop also ends
-  a scheduled send that was due
+  delivered with the first input of the agent. When a start fails without a stop,
+  fleetd writes the notice at once. When the session itself ends as failed before
+  the follow-up is committed, or when fleetd shuts down, the next start writes
+  the notice. A stop also ends a scheduled send that was due
   and that Fleet already holds back for the session, as failed; a repeating one keeps
   its next date. A pending handoff stays.
   The same `scope` applies to interrupt. Completion
@@ -10523,8 +10527,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     parent hears of the end only
     if the wait began in the last run (`broker.run-started` in `kv`, else within
     24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
-    that was idle at the restart gets one turn for these reports, and for a
-    `daemon_restarted_again`, which recovery does not continue. A turn cut under
+    that was idle at the restart gets one turn for these reports, for a
+    `daemon_restarted_again`, and for a restart report whose delegate session
+    has ended (`Stopped` or `Failed`) and cannot be continued automatically. A turn cut under
     a wait whose end nobody hears is not continued automatically, but by a message.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
@@ -11367,15 +11372,27 @@ the component. `wit/fleet-extension.wit` defines the guest interface.
 
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
 It does not start with Fleet. It accepts synthetic input only in this phase.
-No daemon, CLI, build script or installer depends on it. The worker has no
+No CLI, build script or installer depends on it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
-M2b plan: the daemon will launch the separate worker only behind a Cargo feature that is off by default.
+The Cargo feature `ext-host` of `fleetd` is off by default. It adds the module
+`fleet_daemon::ext_worker`, which starts and supervises workers. Nothing calls
+the module yet.
+
+The worker takes one argument: the pid of its parent. It exits with status 1
+if the argument is missing, if the pid is not its parent, or if it cannot start
+the check. It compares the pid every 20 ms, also during a compile or a call, and
+exits when its parent is gone. End of input alone does not stop that work. The
+worker does not start on a platform without this check.
 
 Private stdio uses `FrameCodec` with the JSON tag. The 1 MiB limit includes
 the tag, not the four-byte length. Both directions enforce it. A bad frame
-ends the stream. Each request has one reply in order. The worker takes no
-paths, precompiled code or plugin consent decisions. Its inputs are:
+ends the stream. Each request has one reply in order. A request is
+`{"id": <number>, "request": {...}}`, and its reply is
+`{"id": <the same number>, "reply": {...}}`. Both are JSON objects: an array
+or another codec is refused. A request frame without this shape also ends the
+stream, because it can have no reply. The worker takes no paths, precompiled
+code or plugin consent decisions. Its inputs are:
 
 1. `begin` with `size` (1 byte through 16 MiB) and lowercase hex `sha256`,
    then one or more `chunk` frames with base64 `data`, then `compile`.
@@ -11390,14 +11407,67 @@ paths, precompiled code or plugin consent decisions. Its inputs are:
    or the string `event`. A trap removes only the affected store. A closed
    scope loses its state. End of input releases all stores and compiled code.
 
+The module `fleet_protocol::extension` holds all limits of the worker. A record
+of an earlier extension worker does not delay the start of an ACP adapter.
+
+**Supervision of the extension worker** (`fleet_daemon::ext_worker`, Linux and
+macOS). The program is the regular file `fleet-ext-host` beside the daemon
+binary. There is no `PATH` search. The worker gets its parent's pid as the only
+argument, an empty environment, `/` as its directory and no stderr.
+
+- **Slots.** At most two workers and one compile. A start without a free slot is
+  refused. A worker slot comes back only on the confirmed exit of the process,
+  or when no process was started. A compile slot also comes back after a
+  successful compile. A lost exit status keeps the slot until the daemon stops.
+- **Watchdog.** One thread per worker checks the limits every 20 ms. The worker
+  gets no input before the first good check. If no check was possible for two
+  seconds during a start or an exchange, the worker ends, and a later good
+  check does not change that.
+- **Memory.** The limit is 1 GiB. On Linux the kernel also limits the address
+  space. On macOS only the watchdog enforces the limit.
+- **Time.** A start has 10 seconds, with the upload and the compile. Each `open`,
+  `invoke` and `close` has 3 seconds. The two-second limit of the worker must
+  stay smaller than these 3 seconds, so that a guest loop ends one store and not
+  the worker.
+- **End.** The first cause stays. The daemon answers without a wait for the
+  signal gate. Each worker has one kill thread, which starts before the
+  process: without it, no process starts. It kills the process group through
+  the gate until the process is gone, with pauses that grow from 20 ms to 1
+  second. When the pauses add up to 30 seconds, the process is logged once with
+  its pid. Its slot stays taken until its exit is confirmed. A dropped start or
+  exchange also ends the worker. A daemon stop ends each worker at once.
+- **Order of end and reply.** One place decides, and always in this order. Is
+  the worker still good? If not, the end wins, also over a complete reply that
+  waits. Only then is the reply looked at. It counts if it has the id of its
+  request and a shape that fits the request, and if the output is open and
+  holds nothing more. A reply that was taken before the end stays valid.
+- **Result.** If no byte of an `invoke` was written, the call did not run. If a
+  byte was written and no reply was taken, the call may have run. Fleet never
+  sends such a call again. An error reply is a reply: it has `error`, and for a
+  reply that is too large also `message` and `invalidated`. After the code
+  `protocol` the worker ends, but the caller still gets that reply.
+- **Earlier run.** A start is refused while a recorded worker of an earlier
+  daemon run is not proven gone.
+
 One process has at most four stores. Each has one linear memory of at most
 64 MiB, four tables of up to 10,000 elements each and up to 16 core instances.
 The 256 MiB total bounds linear memory, not process RSS. Instantiation and
 each invocation get 10 million fuel units and a two-second epoch deadline.
-Guest transfers have a separate 256 KiB lifting budget. Epochs cannot stop
-compilation. Production use needs independent process supervision, compile
-limits, admission checks and panel validation. To reproduce the components,
-run `sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
+Guest transfers have a separate 256 KiB lifting budget. The worker compiles
+without memory images and precomputed tables, because their size follows the
+declared sizes and not the upload. Memories and tables get their data at `open`.
+Epochs cannot stop compilation, and the worker does not limit its own process
+memory. The process that starts it must bound the time and the memory. The
+limit is 1 GiB. On macOS that process can only check the memory in short
+intervals, so this is not a hard limit. The interval is 20 ms
+(`WATCH_INTERVAL`), and it must not be longer than 50 ms. Neither value is a
+bound: a check can be late. The highest value within 50 ms after 1 GiB was
+1,148 MiB, with one or two runs for each input. The largest growth within 50 ms
+was 724 MiB, so the estimated worst case is 1,748 MiB for the measured inputs.
+The measurement ran on a loaded machine, so an idle machine can show faster
+growth. Production use still needs admission checks and panel validation. To
+reproduce the components, run
+`sh crates/fleet-ext-host/fixtures/rebuild.sh` with `wasm-tools 1.264.0`.
 
 The catalog uses the existing Claude, Codex or source layout when a plugin
 also has an Antigravity manifest. Native-only Antigravity plugins list skills

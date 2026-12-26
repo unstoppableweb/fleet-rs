@@ -446,6 +446,7 @@ pub(crate) struct Engine {
     norm: Normalizer,
     ended_system: Option<(TurnId, String)>,
     ended_prompts: HashMap<TurnId, Option<String>>,
+    pub(crate) late_interrupt: Option<String>,
     ended_native: RecentTurnIds,
     compaction_items: HashMap<(String, String, String), bool>,
     unassigned: VecDeque<UnassignedTurn>,
@@ -492,6 +493,7 @@ impl Engine {
             norm: Normalizer::new(fleet_tools),
             ended_system: None,
             ended_prompts: HashMap::new(),
+            late_interrupt: None,
             ended_native: RecentTurnIds::default(),
             compaction_items: HashMap::new(),
             unassigned: VecDeque::new(),
@@ -1202,6 +1204,7 @@ impl Engine {
                 self.echo_owners.insert(fleet);
             }
             if native.is_none() {
+                let first_binding = echoed || !self.echo_owners.contains(&fleet);
                 *native = Some(codex.to_owned());
                 if echoed || self.reply_ids.contains_key(&fleet) {
                     self.replay_history_items(fleet, codex, out);
@@ -1221,6 +1224,8 @@ impl Engine {
                     } else {
                         self.remember_provisional_end(fleet, codex);
                     }
+                } else if first_binding && self.shared.lock().closed {
+                    self.late_interrupt = Some(codex.to_owned());
                 }
             }
             return None;

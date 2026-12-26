@@ -69,6 +69,9 @@ jobs:
         run: |
           if git diff --quiet --no-renames "$BASE" HEAD -- crates/fleet-ext-host/ \
             crates/fleet-protocol/ crates/fleet-core/ wit/fleet-extension.wit \
+            crates/fleet-proc/ crates/fleetd/Cargo.toml crates/fleet-daemon/Cargo.toml \
+            crates/fleet-daemon/src/lib.rs crates/fleet-daemon/src/ext_worker.rs \
+            crates/fleet-daemon/src/ext_worker_tests.rs \
             Cargo.toml Cargo.lock rust-toolchain.toml .cargo/ clippy.toml rustfmt.toml \
             .github/workflows/ci.yml; then
             echo 'changed=false' >> "$GITHUB_OUTPUT"
@@ -80,7 +83,7 @@ jobs:
     needs: extension-inputs
     if: needs.extension-inputs.outputs.changed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
@@ -93,6 +96,11 @@ jobs:
       - run: cargo fmt -p fleet-ext-host --check
       - run: cargo clippy --locked -p fleet-ext-host --all-targets -- -D warnings
       - run: cargo test --locked -p fleet-ext-host
+      # The daemon side, with its Cargo feature on. Its tests start the built worker.
+      - run: cargo build --locked -p fleet-ext-host
+      - run: cargo clippy --locked -p fleet-daemon --features ext-host --lib --tests -- -D warnings
+      - run: cargo check --locked -p fleetd --features ext-host
+      - run: cargo test --locked -p fleet-daemon --features ext-host --lib ext_worker::tests
 
   # Format and lint on their own runner so they report in minutes and do not
   # add to the test job's critical path.
@@ -146,8 +154,12 @@ jobs:
               name = package['name']
               if name == 'fleet-ext-host' and package['id'] in metadata['workspace_default_members']:
                   raise SystemExit('fleet-ext-host must not be a default member')
+              if any('ext-host' in feature for feature in package['features'].get('default', [])):
+                  raise SystemExit(f'{name} must not enable ext-host by default')
               for dependency in package['dependencies']:
                   target = dependency['name']
+                  if any('ext-host' in feature for feature in dependency['features']):
+                      raise SystemExit(f'{name} must not enable ext-host in {target}')
                   if target == 'fleet-ext-host' or (target == 'wasmtime' and name != 'fleet-ext-host'):
                       raise SystemExit(f'{name} must not depend on {target}')
           for package in tomllib.loads(Path('Cargo.lock').read_text())['package']:

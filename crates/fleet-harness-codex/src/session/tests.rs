@@ -1813,6 +1813,7 @@ async fn watchdog_reports_matching_native_closure_during_archive() {
         let archive = server.expect("thread/archive").await;
         if late_start && !completion_first {
             server.reply(&start, start_reply.clone()).await;
+            server.expect("turn/interrupt").await;
         }
         let completion = turn_notice("turn/completed", "th-1", "interrupted");
         let mut stale = completion.clone();
@@ -2156,6 +2157,7 @@ async fn teardown_archive_reply_does_not_discard_a_received_start() {
         .await
         .unwrap()
         .unwrap();
+    server.expect("turn/interrupt").await;
     let mut unrelated = turn_notice("turn/completed", "th-1", "interrupted");
     unrelated["params"]["turn"]["id"] = json!("synthetic-stale");
     server.send(unrelated).await;
@@ -4441,30 +4443,6 @@ async fn dynamic_tool_calls_are_capped_and_carry_their_context() {
 }
 
 #[tokio::test]
-async fn ninth_steer_is_refused_before_the_turn_id_arrives() {
-    let mut rig = rig(test_config());
-    let mut server = None;
-    let opened = rig.open(&mut server, spec(), "th-1").await;
-    let session = &opened.session;
-    session
-        .start_turn(TurnId::new(), TurnInput::text("go"))
-        .await
-        .unwrap();
-    server.as_mut().unwrap().expect("turn/start").await;
-    let mut pending = Vec::new();
-    for _ in 0..8 {
-        let mut steer = session.steer(TurnInput::text("waiting"));
-        assert!(futures::poll!(&mut steer).is_pending());
-        pending.push(steer);
-    }
-    opened.shared_waits_for_steers(8).await;
-    assert!(matches!(
-        session.steer(TurnInput::text("ninth")).await,
-        Err(HarnessError::SteerFull)
-    ));
-}
-
-#[tokio::test]
 async fn steer_sent_while_turn_start_is_in_flight_waits_for_the_turn_id() {
     let mut rig = rig(test_config());
     let mut server = None;
@@ -5497,7 +5475,7 @@ async fn shared_stop_waits_for_proof_but_reserves_time_to_reap() {
         let mut target = rig.open(&mut server, spec(), "th-1").await;
         let mut peer = rig.open(&mut server, spec(), "th-2").await;
         let server = server.as_mut().unwrap();
-        start_turn(&target, server, "work").await;
+        let (local, _) = start_turn(&target, server, "work").await;
         let (turn, _) = start_turn(&peer, server, "other").await;
         let handle = super::test_registry::handle_of(&target.session);
         let start = tokio::time::Instant::now();
@@ -5523,6 +5501,7 @@ async fn shared_stop_waits_for_proof_but_reserves_time_to_reap() {
             server.send(end("th-1", "interrupted")).await;
             let events = &mut target.events;
             while !matches!(next_any(events).await, HarnessEvent::LocalTurnEnd { .. }) {}
+            assert_eq!(next(events).await, HarnessEvent::HistoryTurnClosed(local));
             let followup = turn_notice_for("turn/started", "th-1", "second", "inProgress");
             server.send(followup).await;
             while handle.shared.lock().turn.is_none() {
@@ -5538,6 +5517,21 @@ async fn shared_stop_waits_for_proof_but_reserves_time_to_reap() {
             continue;
         }
         if delay_ms == 20_000 {
+            let events = &mut target.events;
+            let lines = 0..=super::TEARDOWN_EVENTS;
+            for index in lines.clone() {
+                server.send(thread_notice("item/completed", "th-1", json!({
+                    "turnId": "turn-1", "item": {"type": "agentMessage", "id": format!("line-{index}"), "text": "late"}
+                }))).await;
+            }
+            fence_teardown(server, "lines").await;
+            assert_eq!(turn_end_of(events, local).await, TurnOutcome::Interrupted);
+            for index in lines {
+                let id = format!("line-{index}");
+                let line = next_kind(events).await;
+                assert!(matches!(line, EventKind::ItemUpserted { item }
+                    if item.turn == Some(local) && item.native_id.as_deref() == Some(id.as_str())));
+            }
             server.reply(&archive, json!({})).await;
         } else {
             server.send(end("th-1", "interrupted")).await;
@@ -5846,15 +5840,17 @@ async fn an_echoed_end_closes_history_without_its_start_reply() {
 
 #[tokio::test(start_paused = true)]
 async fn archive_drain_accepts_a_predecessor_start_reply() {
-    archive_drain_resolves_predecessor(false).await;
+    archive_drain_resolves_predecessor(false, false).await;
+    archive_drain_resolves_predecessor(false, true).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn archive_drain_accepts_a_predecessor_item_echo() {
-    archive_drain_resolves_predecessor(true).await;
+    archive_drain_resolves_predecessor(true, false).await;
+    archive_drain_resolves_predecessor(true, true).await;
 }
 
-async fn archive_drain_resolves_predecessor(echo: bool) {
+async fn archive_drain_resolves_predecessor(echo: bool, running: bool) {
     let mut rig = rig(test_config());
     let mut server = None;
     let mut opened = rig.open(&mut server, spec(), "th-1").await;
@@ -5873,9 +5869,14 @@ async fn archive_drain_resolves_predecessor(echo: bool) {
 
     opened.session.close(CloseMode::Park).await.unwrap();
     let archive = server.expect("thread/archive").await;
-    server
-        .send(turn_notice("turn/completed", "th-1", "interrupted"))
-        .await;
+    let end = turn_notice("turn/completed", "th-1", "interrupted");
+    if running {
+        let bare = turn_notice("turn/started", "th-1", "inProgress");
+        server.send(bare).await;
+        fence_teardown(server, "unbound").await;
+    } else {
+        server.send(end.clone()).await;
+    }
     if echo {
         server.send(thread_notice("item/started", "th-1", json!({
             "turnId": "turn-1", "item": {"id": "echo", "type": "userMessage", "clientId": turn.to_string(), "content": []}
@@ -5887,6 +5888,18 @@ async fn archive_drain_resolves_predecessor(echo: bool) {
                 json!({"turn": {"id": "turn-1", "status": "inProgress"}}),
             )
             .await;
+    }
+    if running {
+        let interrupt = server.expect("turn/interrupt").await;
+        assert_eq!(interrupt["params"]["turnId"], "turn-1");
+        if echo {
+            let reply = json!({"turn":{"id":"turn-1","status":"inProgress"}});
+            server.reply(&start, reply).await;
+        }
+        fence_teardown(server, "bound").await;
+        server.send(end).await;
+    } else {
+        fence_teardown(server, "completed").await;
     }
     server
         .send(json!({"id": archive["id"], "error": {"code": -32603, "message": "archive failed"}}))

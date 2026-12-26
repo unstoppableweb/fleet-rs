@@ -805,13 +805,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         }
     }
 
-    /// Publishes whether steers wait. Called before a turn is announced over
-    /// and after each later change.
-    fn note_steers(&self) {
-        let waiting = !self.steers.is_empty();
-        self.shared.waiting_steers.store(waiting, Ordering::Release);
-    }
-
     /// Ends the running turn exactly once.
     async fn end_turn(
         &mut self,
@@ -826,7 +819,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         let Some(turn) = turn else {
             return;
         };
-        self.note_steers();
         let native = matches!(by, EndBy::Native(_));
         self.interrupt_deadline = None;
         self.plan_finish_deadline = None;
@@ -1232,7 +1224,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // so are the messages still waiting from it.
         self.cli_active = false;
         self.steers.clear();
-        self.note_steers();
         self.limit_rejected = false;
         self.compact_turn = compact.then_some(turn);
         self.compact_deadline = None;
@@ -1351,7 +1342,9 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 Err("the turn is being interrupted")
             }
             Some(_) if self.steers.len() >= MAX_STEERS => {
-                let _ = reply.send(Err(HarnessError::SteerFull));
+                let full = "not sent; too many messages wait for this turn; send it again later";
+                let full = HarnessError::Unavailable(full.to_owned());
+                let _ = reply.send(Err(full.not_dispatched()));
                 return;
             }
             Some(turn) => Ok(turn),
@@ -1829,7 +1822,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             }
             _ => {}
         }
-        self.note_steers();
     }
 
     async fn on_system(&mut self, kind: SystemKind, frame: &Frame<'_>, text: &str) {
@@ -1928,7 +1920,6 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             "idle" => {
                 // Nothing is queued in the CLI any more.
                 self.steers.clear();
-                self.note_steers();
                 if self.stale {
                     // The abandoned turn's tail is over.
                     self.stale = false;

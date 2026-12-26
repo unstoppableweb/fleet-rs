@@ -426,7 +426,7 @@ Create and change things:
   Claude and ACP sessions read the image bytes that Fleet checked.
   A Codex session gets an image by file path, so an image that is swapped after the check can be read.
   Configured credential stores are protected too. A refusal for a protected source does not identify the file or say whether it exists.
-- `fleet_session_steer` - add guidance to a running turn. Claude and Codex support it. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported`. For them, wait with `fleet_session_wait` or interrupt with `fleet_session_interrupt`, then use `fleet_session_send`. The broker can queue eligible peer messages through `fleet_send_message` for delivery after the turn ends.
+- `fleet_session_steer` - add guidance to a running turn. Claude and Codex support it. When too many steers wait (Claude: eight), the next one is refused as "not sent": send it again later. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported`. For them, wait with `fleet_session_wait` or interrupt with `fleet_session_interrupt`, then use `fleet_session_send`. The broker can queue eligible peer messages through `fleet_send_message` for delivery after the turn ends.
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
@@ -595,7 +595,9 @@ Destructive (confirm with the user first):
   notice, and stay resumable after confirmed termination. If fleet cannot
   confirm termination, resume and fork refuse them because the old process
   can still use the conversations.
-- `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
+- `fleet_worktree_remove` - delete a worktree and its checkout. If a session has a peer message
+  waiting, open it and start a turn to receive the message before removing. `force` discards
+  waiting peer messages and uncommitted work.
   Without `force`, a file that Git ignores directly in the main folder refuses. Ignored files in
   folders, and the project's kept paths, are deleted without a question.
   A Git worktree lock stops ordinary removal. Check the reason before retrying.
@@ -1088,15 +1090,9 @@ is `isError: true` with a JSON text block containing `code: "conflict"`,
 `message`, `holder: "person"`, and `retry_after_ms`. No input was sent. The
 reserved person can retry without a notice. An agent cannot claim the reservation.
 
-For start-or-steer delivery use
+For one-shot start-or-steer delivery use
 `fleet_session_send {session, text, steer: true, if_state: ["idle", "parked", "running", "awaiting_approval"]}`.
 `running` and `awaiting_approval` require `steer: true`; this does not answer approvals.
-If the steer queue is full or your earlier steer is held, `fleet_session_send`
-can return the same `held` receipt, even with `wait: true`. Claude can have
-eight steers waiting for a tool boundary, Codex eight waiting for the turn ID.
-Only plain text to a top-level session qualifies, without a key or attachments;
-`if_state` must permit idle if supplied. `if_busy: "reject"` prevents this
-fallback. Direct `fleet_session_steer` never holds. Retry a `not sent` conflict later.
 Without `steer` or `next_turn`, busy sends remain `Conflict` with a `fleet_session_steer` hint
 (or `fleet_session_interrupt`/`fleet_session_wait` when the harness cannot steer).
 Claude and Codex support steering.
@@ -1105,11 +1101,6 @@ For Antigravity ACP, a raw `/compact` prompt is refused with
 and compaction checks pass. A locally refused prompt sends nothing and does
 not apply a deferred permission-mode restart. Earlier errors keep their
 existing results.
-
-At the end of a turn, Claude can still have steers and run them as one more turn.
-When Fleet holds messages then, the session counts as running until that turn
-starts, at most ten seconds, although it can read `idle`. A plain send returns
-`Conflict`; a send with `next_turn: true` or an eligible steer returns `held`.
 
 An ACP steer adds input to a running turn. An acceptance receipt confirms
 that the peer accepted the input into that turn. Model processing is a

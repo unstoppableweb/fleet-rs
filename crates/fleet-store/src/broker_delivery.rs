@@ -361,6 +361,7 @@ pub enum Write {
         record: Delegation,
         owner: InputOwner,
         report: bool,
+        restart: bool,
     },
     ReleaseLegacyOwner(Box<ReleaseLegacyOwner>),
     Steer(steer::Write),
@@ -1218,10 +1219,17 @@ impl Prepared {
                 record,
                 owner,
                 report,
+                restart,
             } => {
                 require_active(conn)?;
                 return ownership::end::settle_unused(
-                    conn, *operation, record, *owner, *report, data, delivery,
+                    conn,
+                    *operation,
+                    record,
+                    *owner,
+                    (*report, *restart),
+                    data,
+                    delivery,
                 );
             }
             Write::ReleaseLegacyOwner(release) => {
