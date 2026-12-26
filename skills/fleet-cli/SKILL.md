@@ -1041,7 +1041,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   **Ignored files in folders are deleted without a question, also without `--force`:** build output,
   logs, notes. Before you remove a worktree that you did not make, look with
   `git status --porcelain --ignored` in it, and save what somebody needs.
-  `--force` can discard uncommitted work. Confirm with the user first.
+  If a session has a peer message waiting, open it and start a turn to receive the message.
+  `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
   After a daemon stop, a create that Git linked becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. Move files that you want to
   keep out of the path first; `--force` deletes them. Then run `fleet wt rm <wt>` again.

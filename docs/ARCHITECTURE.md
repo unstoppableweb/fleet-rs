@@ -5386,7 +5386,10 @@ updates instead:
   sessions all count); `remove` marks the worktree *draining* (no new leases)
   atomically with checking the lease count. While the start loads the index,
   a lease or forced drain of a worktree that is not loaded gets a retryable
-  `unavailable`; a delegate follow-up waits. Without force it checks fresh
+  `unavailable`; a delegate follow-up waits. Draining also fences new broker
+  mail. Without force, held mail refuses removal. With force, the kernel
+  discards held mail and releases its queue charge before stopping sessions.
+  Without force it checks fresh
   Git status regardless of the row's state and verifies a clean checkout's
   registration in the mirror. A failed registration check requires force.
   When `HEAD` is detached, one more Git call asks for commits that no branch,

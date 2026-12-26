@@ -1261,6 +1261,7 @@ impl Inner {
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
         let mut st = self.state.lock();
+        self.worktrees.check_mail_target(target)?;
         st.push_mail(
             target.id,
             Mail {
@@ -1311,6 +1312,7 @@ impl Inner {
         }
         {
             let mut st = self.state.lock();
+            self.worktrees.check_mail_target(target)?;
             st.push_mail(
                 target.id,
                 Mail {
