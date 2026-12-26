@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1167,7 +1167,7 @@
+ 
+     pub(super) fn add_late(&mut self, entry: NoticeEntry, now: Instant) {
+         let key = entry.key();
+-        if !self.reports.contains_key(&key)
++        if entry.told.is_some() || !self.reports.contains_key(&key)
+             && self
+                 .loaded_away
+                 .as_ref()

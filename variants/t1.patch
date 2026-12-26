@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/broker_delivery/ownership.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership.rs
+@@ -220,7 +220,7 @@
+         )?;
+     }
+     super::accept(conn, operation, acceptance, data, false)?;
+-    for key in conditions.told.iter() {
++    for key in conditions.told.iter().take(0) {
+         conn.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+     }
+     let send = conditions.send.as_ref();

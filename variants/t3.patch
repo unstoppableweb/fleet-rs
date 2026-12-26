@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -918,7 +918,7 @@
+         let mut old = saved.await.unwrap_or_default();
+         old.truncate((old.len() + 1).saturating_sub(MAX_TOLD));
+         let mut write = vec![WriteCmd::PutKv {
+-            key: key.clone(),
++            key: format!("x{key}"),
+             value: text.clone().into_bytes(),
+         }];
+         write.extend(old.iter().map(|(key, _)| WriteCmd::DeleteKv(key.clone())));

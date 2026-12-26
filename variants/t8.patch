@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -47,7 +47,7 @@
+ /// Longest failure reason kept in a record, in characters.
+ const MAX_REASON_CHARS: usize = 300;
+ /// Most untold lines of Fleet's own for one session. The oldest goes first.
+-const MAX_TOLD: usize = 32;
++const MAX_TOLD: usize = 33;
+ /// The reason of a delegation interrupted by the daemon going down.
+ pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
+ /// The same for one that waited, with no turn of its own to continue.

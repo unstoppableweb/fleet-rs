@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3252,7 +3252,7 @@
+                 };
+                 st.notices_of(parent, now).add_late(entry, now);
+             }
+-            let hold = [Hold::ForPerson, Hold::UntilOpen][usize::from(wakes)];
++            let hold = [Hold::ForPerson, Hold::UntilOpen][usize::from(wakes && lines.is_empty())];
+             for (key, text) in &lines {
+                 if let Some(entry) = Self::told_entry(key, text, hold) {
+                     st.hold_startup_wake(parent);

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -899,7 +899,7 @@
+             reason: None,
+             timing: ReportTiming::Recovered(at),
+             busy_steer_at: None,
+-            hold: if old { Hold::ForPerson } else { hold },
++            hold: if old && key.is_empty() { Hold::ForPerson } else { hold },
+             told: Some(String::from_utf8_lossy(text).into_owned()),
+         })
+     }

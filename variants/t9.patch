@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -935,7 +935,7 @@
+         let now = tokio::time::Instant::now().into_std();
+         let batch = st.notices_of(to, now);
+         let entries = |(key, text): &(String, Vec<u8>)| Self::told_entry(key, text, hold);
+-        batch.forget(&old.iter().filter_map(entries).collect::<Vec<_>>());
++        batch.forget(&old.iter().take(0).filter_map(entries).collect::<Vec<_>>());
+         if let Some(entry) = Self::told_entry(&key, text.as_bytes(), hold) {
+             batch.add(entry, now);
+         }
