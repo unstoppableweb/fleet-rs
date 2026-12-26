@@ -1913,18 +1913,7 @@ impl Inner {
             .is_some_and(|run| attempt.can_send(run))
     }
 
-    pub(super) fn check_resume(
-        self: &Arc<Self>,
-        attempt: ResumeAttempt,
-        deadline: Option<tokio::time::Instant>,
-    ) -> ServiceResult<()> {
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            return Err(ServiceError::conflict("the follow-up retry deadline expired").not_sent());
-        }
-        self.check_resume_owner(attempt)
-    }
-
-    fn check_resume_owner(&self, attempt: ResumeAttempt) -> ServiceResult<()> {
+    pub(super) fn check_resume_owner(&self, attempt: ResumeAttempt) -> ServiceResult<()> {
         if self.can_send_resume(attempt) {
             Ok(())
         } else {
