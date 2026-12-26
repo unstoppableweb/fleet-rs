@@ -11380,17 +11380,19 @@ and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
-It does not start with Fleet. It accepts synthetic input only in this phase.
+It does not start with Fleet. No client can dispatch a call in this phase.
 No CLI, build script or installer depends on it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
 The Cargo feature `ext-host` of `fleetd` is off by default. It adds the module
-`fleet_daemon::ext_worker`, which starts and supervises workers. Nothing calls
-the module yet.
+`fleet_daemon::ext_worker`, which starts and supervises workers.
 
-**Extension admission.** On Linux and macOS, the same feature adds a read-only
+**Extension admission.** On Linux and macOS, the same feature adds an admission
 check for a tool call. No request uses it yet. The daemon verifies the local
-peer, the credential and a live full-access session with a dedicated process.
+peer, the credential and a live full-access session with a dedicated process
+and a Fleet tool grant. The check reads but does not change stored approvals.
+It can create a scope in the live session. Only the scope number, not a new
+number for each call, identifies the activation in the worker.
 It checks the session's own selection under the selection lock. The plugin must
 be on. The approval must be current, settled and valid for tools (§10, Extension
 consent). A project default cannot substitute for a session approval.
@@ -11398,8 +11400,31 @@ consent). A project default cannot substitute for a session approval.
 The daemon reads the complete stored root into a bounded file map. It checks
 the root digest, manifest grants and tool name against that same map and takes
 the component bytes from it. Arguments must be a JSON object. Admission does
-not start a worker or authorize a later write. Dispatch must check the caller
-and selection again before it sends the first byte. There is no panel caller.
+not start a worker or authorize a later write. There is no panel caller.
+
+**Extension dispatch (2026-12-26).** Before starting a worker or sending data,
+the daemon checks that the encoded tool request fits one frame, including the
+tag and space for the largest request ID. A worker runs one exchange at a time.
+The session keeps the same store while the approval and plugin switch stay
+active and unchanged. The daemon retires a scope before it writes a withdrawal.
+If the write fails, the old approval stays in the store but the scope can end.
+The next admission then gets a new scope and an empty worker store. A new
+approval after withdrawal also gets a new, empty store.
+The daemon checks the caller and the scope when it writes the first byte of
+`invoke` and again when it accepts the reply. A lower permission mode blocks
+the reply but does not close the store. The daemon never repeats a sent call.
+
+Withdrawal, close and park retire the scope without waiting for the worker.
+If the first byte has not gone out, the call does not run. Otherwise, the
+daemon reports that the call may have run and discards its reply. It lets the
+exchange finish within its original three seconds and closes only that store.
+A timeout still stops the worker. Stopping it on every withdrawal would lose
+the state of up to three other sessions.
+
+This rule depends on guest isolation. It applies only while no host function
+can reach files, network, processes, secrets or another session. Before adding
+such a function, revise the rule and deny every host call from a retired
+store, including host calls during an exchange already in progress.
 
 The worker takes one argument: the pid of its parent. It exits with status 1
 if the argument is missing, if the pid is not its parent, or if it cannot start

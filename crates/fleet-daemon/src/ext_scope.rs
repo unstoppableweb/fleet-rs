@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
@@ -26,10 +27,16 @@ struct Admission {
 pub(crate) struct Scope {
     activation: u64,
     approval: ExtensionConsent,
+    gate: Mutex<()>,
     retired: CancellationToken,
 }
 
 impl Scope {
+    fn retire(&self) {
+        let _gate = self.gate.lock();
+        self.retired.cancel();
+    }
+
     fn matches(&self, next: &ExtensionConsent) -> bool {
         !next.stale
             && next.stamp.pending_from.is_none()
@@ -56,6 +63,7 @@ impl Scopes {
         let scope = Arc::new(Scope {
             activation: activation?,
             approval: approval.clone(),
+            gate: Mutex::new(()),
             retired: CancellationToken::new(),
         });
         scopes.push(Arc::clone(&scope));
@@ -72,7 +80,7 @@ impl Scopes {
                     .consent(id)
                     .is_some_and(|next| scope.matches(next));
             if !keep {
-                scope.retired.cancel();
+                scope.retire();
             }
             keep
         });
@@ -80,7 +88,7 @@ impl Scopes {
 
     pub(crate) fn close(&self) {
         for scope in self.0.lock().drain(..) {
-            scope.retired.cancel();
+            scope.retire();
         }
     }
 }
@@ -241,20 +249,114 @@ impl Kernel {
     }
 }
 
+pub(crate) struct CallerCheck<'a> {
+    kernel: &'a Kernel,
+    ctx: &'a RequestCtx,
+    scope: &'a Scope,
+}
+
+impl CallerCheck<'_> {
+    pub(crate) async fn run<T>(
+        &self,
+        mut action: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> Option<T> {
+        let ctx = self.ctx;
+        let epoch = Kernel::full_access_authority(&self.kernel.reach, &ctx.caller)
+            .await
+            .ok()?;
+        let mut retry = ToolRetry::default();
+        std::future::poll_fn(|cx| {
+            let checked = retry.poll(cx, refused, |retry, cx| {
+                let Some(recheck) = ctx.list_peer.and_then(|peer| peer.sample(&ctx.caller)) else {
+                    return Ok(None);
+                };
+                self.kernel.sessions.with_full_access_caller(
+                    retry,
+                    &ctx.caller,
+                    ctx.tool_credential_generation,
+                    epoch,
+                    false,
+                    |_, _, grant| {
+                        let _gate = self.scope.gate.try_lock()?;
+                        (grant
+                            && !ctx.cancel.is_cancelled()
+                            && !self.scope.retired.is_cancelled()
+                            && recheck())
+                        .then(|| action(cx))
+                    },
+                )
+            });
+            match ready!(checked) {
+                Ok(Some(poll)) => poll.map(Some),
+                _ => Poll::Ready(None),
+            }
+        })
+        .await
+    }
+}
+
+/// Let a sent call finish only while the guest cannot affect files, the network,
+/// processes, secrets or other sessions. Revisit before adding such a host call.
 #[derive(Default)]
 struct Dispatch(Arc<AsyncMutex<Option<Running>>>);
 
 struct Running {
     digest: String,
     worker: Worker,
-    stores: Vec<Value>,
+    stores: Vec<Store>,
+}
+
+struct Store {
+    key: Value,
+    retired: CancellationToken,
+    _end: tokio_util::sync::DropGuard,
+}
+
+impl Running {
+    async fn close_retired(&mut self) -> Result<(), WorkerError> {
+        while let Some(index) = self
+            .stores
+            .iter()
+            .position(|store| store.retired.is_cancelled())
+        {
+            let key = &self.stores[index].key;
+            let reply = self
+                .worker
+                .exchange(&json!({"op": "close", "scope": key}))
+                .await?;
+            if reply["ok"] != true {
+                return Err(WorkerError::Refused(reply));
+            }
+            self.stores.swap_remove(index);
+        }
+        Ok(())
+    }
 }
 
 impl Dispatch {
+    fn watch(&self, key: Value, scope: &Scope) -> Store {
+        let slot = Arc::downgrade(&self.0);
+        let retired = scope.retired.child_token();
+        let wait = retired.clone();
+        tokio::spawn(async move {
+            wait.cancelled().await;
+            if let Some(slot) = slot.upgrade()
+                && let Some(running) = slot.lock().await.as_mut()
+            {
+                let _ = running.close_retired().await;
+            }
+        });
+        Store {
+            key,
+            _end: retired.clone().drop_guard(),
+            retired,
+        }
+    }
+
     async fn invoke(
         &self,
         workers: &ExtWorkers,
-        _kernel: &Kernel,
+        kernel: &Kernel,
         ctx: &RequestCtx,
         call: Admission,
     ) -> Result<Value, WorkerError> {
@@ -264,8 +366,18 @@ impl Dispatch {
         let key = json!({"session": call.session, "activation": call.scope.activation});
         let request = json!({"op": "invoke", "scope": key,
             "operation": {"op": "call-tool", "name": call.tool, "arguments_json": call.arguments}});
+        let frame = json!({"id": u64::MAX, "request": request});
+        if frame.to_string().len() >= fleet_protocol::extension::MAX_FRAME {
+            return Err(denied);
+        }
+        let caller = CallerCheck {
+            kernel,
+            ctx,
+            scope: &call.scope,
+        };
         let mut slot = self.0.lock().await;
-        if ctx.tool_credential_generation != Some(call.session) || call.scope.retired.is_cancelled()
+        if ctx.tool_credential_generation != Some(call.session)
+            || caller.run(|_| Poll::Ready(())).await.is_none()
         {
             return Err(denied);
         }
@@ -279,7 +391,8 @@ impl Dispatch {
                 stores: Vec::new(),
             }),
         };
-        if !running.stores.contains(&key) {
+        running.close_retired().await?;
+        if !running.stores.iter().any(|store| store.key == key) {
             let reply = running
                 .worker
                 .exchange(&json!({"op": "open", "scope": key}))
@@ -287,18 +400,25 @@ impl Dispatch {
             if reply["ok"] != true {
                 return Err(WorkerError::Refused(reply));
             }
-            running.stores.push(key);
+            running.stores.push(self.watch(key.clone(), &call.scope));
         }
         #[cfg(test)]
         if let Some(&id) = ctx.caller.session() {
             tests::BEFORE_WRITE.pause(id).await;
             running.worker.pause = Some(id);
         }
-        let reply = running.worker.exchange(&request).await?;
+        let reply = running.worker.guarded(&request, Some(&caller)).await?;
+        if reply["error"] == "trap" {
+            running.stores.retain(|store| store.key != key);
+        }
         #[cfg(test)]
         if let Some(&id) = ctx.caller.session() {
             tests::AFTER_REPLY.pause(id).await;
         }
+        caller
+            .run(|_| Poll::Ready(()))
+            .await
+            .ok_or(WorkerError::Denied { may_have_run: true })?;
         Ok(reply)
     }
 }
