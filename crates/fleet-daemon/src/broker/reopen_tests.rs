@@ -3084,6 +3084,7 @@ async fn cutover_report_steer_waits_for_the_exact_provider_end() {
                 native_id: None,
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         })
         .await
@@ -11910,11 +11911,12 @@ async fn keyed_send_preserves_the_first_refusal() {
     assert!(retry.message.contains("Look at the chat first") && !retry.not_sent);
     let unused = fleet_store::broker_delivery::SendBinding {
         hosted: false,
+        hosted_message: None,
         key: [9; 32],
         request: [0; 32],
     };
     let busy = crate::error::ServiceError::conflict("receiver_busy").not_sent();
-    let stored = rig.kernel.broker.stored_send(root, unused, Some(&busy));
+    let stored = rig.kernel.broker.stored_send(root, &unused, Some(&busy));
     assert_eq!(stored.await.unwrap_err(), busy);
     assert!(attempts.try_recv().is_err());
     Box::pin(rig.kernel.shutdown()).await;
@@ -12646,6 +12648,140 @@ async fn cutover_stale_person_reservation_cannot_park_an_idle_waiter() {
         assert!(!text.contains("obsolete input"));
         assert_eq!(text.matches("pending mail").count(), 1);
         assert_eq!(text.matches("current input").count(), 1);
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutdatedPark {
+    RestartCancelledAtDecision,
+    HandoffCancelledAfterMark,
+    HandoffExpired,
+}
+
+#[tokio::test]
+async fn cutover_outdated_followup_parks_neither_for_a_restart_nor_for_a_handoff() {
+    use super::state::{Continuation, ResumeAttempt};
+    use fleet_core::Change::{Keep, Set};
+    use tokio_util::sync::CancellationToken;
+
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        rig.probe.close_refusal.get_or_init(Arc::default);
+        let receiver = rig.idle_waiting_delegate(root).await;
+        let sessions = &rig.kernel.sessions;
+        let actor = sessions.mail_actor(receiver).unwrap();
+        // The live harness cannot take this model, so the next turn restarts it.
+        sessions
+            .update_settings(receiver, Set("fake-deep".into()), Keep, None, None)
+            .await
+            .unwrap();
+        let inner = rig.inner();
+        let attempt = {
+            let mut state = inner.state.lock();
+            let issuer = inner.reservation_issuer.read();
+            let run = state.runs.get_mut(&receiver).unwrap();
+            let id = run.reserve_slot(issuer.as_ref().unwrap()).id();
+            let attempt = ResumeAttempt::new(run, id).unwrap();
+            state.trees.get_mut(&root).unwrap().running += 1;
+            attempt
+        };
+        let wake = inner
+            .claim_continuation(attempt, Some(Continuation::Person))
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = || async {
+            let row = inner
+                .deps
+                .store
+                .read(move |conn| fleet_store::sessions::get(conn, receiver))
+                .await;
+            row.unwrap().unwrap()
+        };
+        let harness = stored().await.harness;
+        let ctx = RequestCtx::internal();
+        for case in [
+            OutdatedPark::RestartCancelledAtDecision,
+            OutdatedPark::HandoffCancelledAfterMark,
+            OutdatedPark::HandoffExpired,
+        ] {
+            if case == OutdatedPark::HandoffCancelledAfterMark {
+                queue_handoff(&rig, receiver, HarnessKind::Fake).await;
+            }
+            let retry = CancellationToken::new();
+            let at_decision: Arc<Mutex<Option<CancellationToken>>> = Arc::default();
+            let (target, armed) = (sessions.clone(), Arc::clone(&at_decision));
+            let guard: crate::reach::SendGuard = Arc::new(move || {
+                let (target, retry) = (target.clone(), armed.lock().take());
+                Box::pin(async move {
+                    if let Some(retry) = retry {
+                        target
+                            .at_park_decision(receiver, move || retry.cancel())
+                            .await;
+                    }
+                    Ok(())
+                })
+            });
+            let (parking, park) = sessions.close_pauses().observed.arm(receiver);
+            let (marked, close) = sessions.handoff_final_drain_pause().arm(receiver);
+            let expired = case == OutdatedPark::HandoffExpired;
+            let send = Box::pin(sessions.send_turn_with_dispatch_fence(
+                &ctx,
+                receiver,
+                TurnInput::text("outdated input"),
+                fleet_core::event::Provenance::Agent { from: root },
+                Some(guard),
+                Some(Arc::new(super::FollowupDispatch {
+                    owner: Arc::downgrade(inner),
+                    attempt,
+                    capacity: None,
+                    retry_cancel: Some(retry.clone()),
+                    deadline: expired.then(tokio::time::Instant::now),
+                    followups: Arc::default(),
+                })),
+                false,
+            ));
+            let (result, ()) = tokio::join!(send, async {
+                if case == OutdatedPark::RestartCancelledAtDecision {
+                    parking.await.unwrap();
+                    *at_decision.lock() = Some(retry.clone());
+                    park.send(()).unwrap();
+                    return;
+                }
+                marked.await.unwrap();
+                assert!(stored().await.handoff.unwrap().applying.is_some());
+                if !expired {
+                    retry.cancel();
+                }
+                close.send(()).unwrap();
+            });
+            let error = result.unwrap_err();
+            let reason = if expired {
+                "the follow-up retry deadline expired"
+            } else {
+                "the follow-up retry was cancelled"
+            };
+            assert_eq!((error.message.as_str(), error.not_sent), (reason, true));
+            assert_eq!(
+                sessions.mail_actor(receiver),
+                Some(actor.clone()),
+                "{case:?}"
+            );
+            assert_eq!(sessions.activity(receiver), crate::sessions::Activity::Free);
+            let row = stored().await;
+            assert_eq!((&row.state, &row.harness), (&SessionState::Idle, &harness));
+            let handoff = row
+                .handoff
+                .map(|state| (state.pending.is_some(), state.applying.is_some()));
+            let kept = (case != OutdatedPark::RestartCancelledAtDecision).then_some((true, false));
+            assert_eq!(handoff, kept, "{case:?}");
+        }
+        inner.restore_continuation(&wake, None).await.unwrap();
         rig.kernel.shutdown().await;
     }))
     .await
@@ -21511,6 +21647,7 @@ fn projected_tool(status: fleet_core::event::ToolStatus) -> fleet_core::event::I
         native_id: None,
         parent: None,
         order: None,
+        hosted_message_id: None,
     }
 }
 

@@ -135,6 +135,7 @@ fn message(id: ItemId, turn: TurnId, role: Role, text: String) -> EventKind {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         },
     }
 }
@@ -158,6 +159,7 @@ fn tool(id: ItemId, turn: TurnId, status: ToolStatus) -> EventKind {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         },
     }
 }
@@ -1470,6 +1472,7 @@ async fn superseded_and_unreferenced_blobs_are_collected_on_a_timer() {
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     store
         .write(fleet_store::WriteCmd::UpsertItem {
@@ -1660,6 +1663,7 @@ impl Rig {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         self.kernel
             .deps
@@ -2311,6 +2315,7 @@ async fn bench_open_10k_item_transcript() {
                         order: None,
                         created_at: None,
                         source: None,
+                        hosted_message_id: None,
                     },
                 }
             })

@@ -208,13 +208,21 @@ impl Fixture {
             .await
     }
 
-    async fn withdraw(&self) {
-        let patch = json!({"extensions":[{"op":"disable","id":"notes"}]});
+    async fn scope(&self) -> Arc<Scope> {
+        self.call(&self.ctx()).await.unwrap().scope
+    }
+
+    async fn change(&self, patch: Value) {
         self.kernel
             .sessions
             .change_plugins(self.id, SelectionChange::Patch(from_value(patch).unwrap()))
             .await
             .unwrap();
+    }
+
+    async fn withdraw(&self) {
+        self.change(json!({"extensions":[{"op":"disable","id":"notes"}]}))
+            .await;
     }
 
     fn lower_other_floor(&self) -> crate::credentials::ProcessGuard {
@@ -405,6 +413,253 @@ async fn an_approved_session_is_admitted_once() {
     assert_eq!(admission.arguments, "{}");
     assert_eq!(rig.record().await, before);
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_equal_approval_keeps_the_store() {
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let first = rig.call(&rig.ctx()).await.unwrap();
+    rig.kernel
+        .sessions
+        .change_plugins(rig.id, rig.approval(true))
+        .await
+        .unwrap();
+    let second = rig.call(&rig.ctx()).await.unwrap();
+    assert_ne!(first.activation, second.activation);
+    assert!(Arc::ptr_eq(&first.scope, &second.scope));
+    assert!(!first.scope.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn enable_after_disable_is_a_new_activation() {
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let first = rig.scope().await;
+    rig.withdraw().await;
+    rig.kernel
+        .sessions
+        .change_plugins(rig.id, rig.approval(true))
+        .await
+        .unwrap();
+    let second = rig.scope().await;
+    assert!(first.retired.is_cancelled());
+    assert_ne!(first.activation, second.activation);
+    rig.change(json!({"extensions":[{
+        "op":"set_mode", "id":"notes", "mode":"tools_only",
+        "digest":rig.entry.root, "grants":["tools","ui.session_panel"]
+    }]}))
+    .await;
+    assert!(second.retired.is_cancelled());
+    assert_ne!(second.activation, rig.scope().await.activation);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn withdrawal_and_new_approval_during_read_refuse_the_first_call() {
+    let result = during_read(async |rig| {
+        rig.withdraw().await;
+        rig.kernel
+            .sessions
+            .change_plugins(rig.id, rig.approval(true))
+            .await
+            .unwrap();
+    })
+    .await;
+    assert!(refused(result));
+}
+
+#[tokio::test]
+async fn each_withdrawal_retires_the_scope() {
+    use fleet_core::plugins::{ApprovalAction, ApprovalKey, ApprovalScope};
+
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let plugins = &rig.kernel.deps.plugins;
+    let first = rig.scope().await;
+    rig.change(json!({"disable":["notes"]})).await;
+    assert!(first.retired.is_cancelled());
+    rig.change(json!({"enable":["notes"]})).await;
+    let second = rig.scope().await;
+    let key = ApprovalKey {
+        scope: ApprovalScope::Session(rig.id),
+        id: "notes".into(),
+        generation: rig.record().await.generation,
+    };
+    plugins
+        .edit_approval(key.clone(), ApprovalAction::Seen)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&second, &rig.scope().await));
+    plugins
+        .edit_approval(key, ApprovalAction::Disable)
+        .await
+        .unwrap();
+    assert!(second.retired.is_cancelled());
+    rig.kernel
+        .sessions
+        .change_plugins(rig.id, rig.approval(true))
+        .await
+        .unwrap();
+    let third = rig.scope().await;
+    plugins.remove("notes").await.unwrap();
+    assert!(third.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_update_retires_each_session() {
+    let mut rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let first = rig.scope().await;
+    rig.id = SessionId::new();
+    rig.create(HarnessKind::Claude, PermissionMode::FullAccess, None)
+        .await;
+    let sessions = &rig.kernel.sessions;
+    sessions
+        .change_plugins(rig.id, rig.approval(true))
+        .await
+        .unwrap();
+    let second = sessions
+        .extension_scope(
+            rig.id,
+            sessions.run_tool_generation(rig.id).unwrap(),
+            &rig.record().await.selection.extensions[0],
+            Some(u64::MAX),
+        )
+        .unwrap();
+    fs::write(rig.dir.path().join("notes/README.md"), "new root").unwrap();
+    rig.kernel.deps.plugins.update("notes").await.unwrap();
+    assert!(first.retired.is_cancelled());
+    assert!(second.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn replacing_a_wrapper_with_a_managed_server_retires_its_scope() {
+    use fleet_core::import::{ImportOptions, ImportOutcome, ImportSourceKind};
+
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let notes = rig.scope().await;
+    let source = rig.dir.path().join("canopy");
+    crate::import::tests::write_sample_canopy(&source, &[("search-tool", "Search")]);
+    let wrapper = rig.dir.path().join("home/imports/canopy/canopy-mcp-search");
+    let path = wrapper.join("plugin");
+    fs::create_dir_all(path.join(".claude-plugin")).unwrap();
+    fs::write(
+        wrapper.join("import.json"),
+        r#"{"version":1,"source":"canopy","items":["mcp:search-tool/default"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        path.join(".claude-plugin/plugin.json"),
+        r#"{"name":"canopy-mcp-search"}"#,
+    )
+    .unwrap();
+    fs::write(
+        path.join(".mcp.json"),
+        r#"{"mcpServers":{"search":{"command":"npx","args":["-y","sample-mcp"]}}}"#,
+    )
+    .unwrap();
+    fs::write(path.join("extension.wasm"), COMPONENT).unwrap();
+    fs::copy(
+        rig.dir.path().join("notes/fleet-extension.toml"),
+        path.join("fleet-extension.toml"),
+    )
+    .unwrap();
+    let (entry, _) = rig
+        .kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path { path, root: None })
+        .await
+        .unwrap();
+    rig.change(json!({"enable":[entry.name],"extensions":[{
+        "op":"enable", "id":entry.name, "mode":"declared",
+        "digest":entry.root, "grants":["tools","ui.session_panel"]
+    }]}))
+    .await;
+    let old = rig
+        .kernel
+        .admit_extension(&rig.ctx(), &entry.name, "add", &json!({}))
+        .await
+        .unwrap();
+    let report = rig
+        .kernel
+        .imports
+        .apply(
+            &RequestCtx::internal(),
+            ImportSourceKind::Canopy,
+            &source,
+            vec!["mcp_migration:canopy-mcp-search".into()],
+            ImportOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.results[0].outcome, ImportOutcome::Imported);
+    assert!(old.scope.retired.is_cancelled());
+    assert!(!notes.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unrelated_change_keeps_the_store() {
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let first = rig.scope().await;
+    let servers = &rig.kernel.deps.mcp_servers;
+    let config = from_value(json!({
+        "name":"docs", "source":{"kind":"user"}, "auth":{"kind":"none"},
+        "transport":{"kind":"stdio","command":"example","args":[],"env":[]}
+    }))
+    .unwrap();
+    servers.put(config, None).await.unwrap();
+    rig.change(json!({"enable_mcp":["docs"]})).await;
+    servers.remove("docs".parse().unwrap()).await.unwrap();
+    let path = rig.dir.path().join("another");
+    fs::create_dir_all(path.join(".claude-plugin")).unwrap();
+    fs::write(
+        path.join(".claude-plugin/plugin.json"),
+        r#"{"name":"another"}"#,
+    )
+    .unwrap();
+    rig.kernel
+        .deps
+        .plugins
+        .add(PluginSource::Path { path, root: None })
+        .await
+        .unwrap();
+    rig.change(json!({"enable":["another"]})).await;
+    assert!(Arc::ptr_eq(&first, &rig.scope().await));
+    assert!(!first.retired.is_cancelled());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_closed_session_leaves_no_store() {
+    for park in [false, true] {
+        let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+        let scope = rig.scope().await;
+        let sessions = &rig.kernel.sessions;
+        let (closing, release) = sessions.close_started_gate().arm(rig.id);
+        let close = async {
+            if park {
+                sessions.park(rig.id).await
+            } else {
+                sessions.stop(rig.id).await
+            }
+        };
+        let check = async {
+            closing.await.unwrap();
+            let retired = scope.retired.is_cancelled();
+            release.send(()).unwrap();
+            retired
+        };
+        tokio::pin!(close);
+        let retired = tokio::select! {
+            result = &mut close => panic!("session did not reach the close gate: {result:?}"),
+            retired = check => retired,
+        };
+        close.await.unwrap();
+        rig.kernel.shutdown().await;
+        assert!(retired);
+    }
 }
 
 #[tokio::test]
