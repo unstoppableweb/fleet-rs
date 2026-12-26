@@ -153,6 +153,17 @@ pub struct ServerOptions {
     pub shutdown_grace: Duration,
 }
 
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const CHILDREN_FLUSH: Duration = Duration::from_millis(500);
+
+/// The sum of the fixed limits of a server's stop: the hook, the connections
+/// and the requests, the sessions, the scheduled sends, the list of children.
+pub const STOP_LIMIT: Duration = SHUTDOWN_GRACE
+    .saturating_mul(3)
+    .saturating_add(crate::sessions::SHUTDOWN_LIMIT)
+    .saturating_add(crate::scheduled::DRAIN_WAIT)
+    .saturating_add(CHILDREN_FLUSH);
+
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
@@ -166,7 +177,7 @@ impl Default for ServerOptions {
             idle_timeout: Duration::from_secs(60),
             write_timeout: Duration::from_secs(15),
             delta_interval: Duration::from_millis(16),
-            shutdown_grace: Duration::from_secs(5),
+            shutdown_grace: SHUTDOWN_GRACE,
         }
     }
 }
@@ -967,6 +978,14 @@ impl Drop for InstanceLock {
     }
 }
 
+/// What a stopped server still holds: the lock of the data root. Drop it when
+/// nothing of this daemon works any more: then the next one can start.
+#[derive(Debug)]
+pub struct InstanceHold {
+    #[cfg(any(unix, windows))]
+    _files: FilesGuard,
+}
+
 /// The bound, not-yet-running server.
 #[derive(Debug)]
 pub struct Server {
@@ -1036,7 +1055,7 @@ impl Server {
     pub async fn run_with_pre_shutdown(
         self,
         _pre_shutdown: impl std::future::Future<Output = ()> + Send,
-    ) -> Result<()> {
+    ) -> Result<InstanceHold> {
         Err(ServerError::Unsupported)
     }
 }
@@ -1703,7 +1722,9 @@ impl Server {
     /// Accepts connections until shutdown, then tears everything down; see
     /// the module docs for the sequence.
     pub async fn run(self) -> Result<()> {
-        self.run_with_pre_shutdown(std::future::ready(())).await
+        self.run_with_pre_shutdown(std::future::ready(()))
+            .await
+            .map(drop)
     }
 
     /// Runs the server and awaits `pre_shutdown` before the kernel stops.
@@ -1711,10 +1732,11 @@ impl Server {
     /// The hook runs on a Shutdown request, a stop signal or idle exit.
     /// Use it to drain services that need the kernel during shutdown.
     /// It has at most [`ServerOptions::shutdown_grace`] to finish.
+    /// The lock of the data root goes to the caller.
     pub async fn run_with_pre_shutdown(
         self,
         pre_shutdown: impl std::future::Future<Output = ()> + Send,
-    ) -> Result<()> {
+    ) -> Result<InstanceHold> {
         let UnixServer {
             shared,
             mut listener,
@@ -1814,10 +1836,9 @@ impl Server {
             "server stopped"
         );
         if let Some(children) = &files.lock.children {
-            let _ = tokio::time::timeout(Duration::from_millis(500), children.flush()).await;
+            let _ = tokio::time::timeout(CHILDREN_FLUSH, children.flush()).await;
         }
-        drop(files); // removes the socket and discovery file, releases the lock
-        Ok(())
+        Ok(InstanceHold { _files: files })
     }
 }
 

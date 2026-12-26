@@ -86,6 +86,10 @@ mod view;
 #[cfg(test)]
 mod tests;
 
+/// How long `fleet daemon restart` waits for the old daemon to exit. The stop of
+/// `fleetd` checks at build time that its fixed limits stay below it.
+pub const DAEMON_EXIT_WAIT_SECS: u64 = 90;
+
 pub use client::{Client, Connector, OpenOptions, detach_spawned_daemon, targets_session_home};
 pub use error::{ClientError, DisconnectReason, Result, SpawnError};
 pub use fleet_core::build_id::BuildMatch;

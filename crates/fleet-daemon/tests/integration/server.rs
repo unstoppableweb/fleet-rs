@@ -30,7 +30,7 @@ use fleet_core::{ItemId, ProjectId, SessionEvent, SessionId, Timestamp};
 use fleet_daemon::bus::BusConfig;
 #[cfg(unix)]
 use fleet_daemon::server::Discovery;
-use fleet_daemon::server::{Server, ServerError, ServerOptions};
+use fleet_daemon::server::{InstanceLock, Server, ServerError, ServerOptions};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths};
 use fleet_harness::fake::FakeDriver;
 use fleet_proc::Supervisor;
@@ -1832,8 +1832,13 @@ async fn a_new_daemon_can_start_after_a_clean_shutdown() {
         .await
         .unwrap();
     server.stop_token().cancel();
-    server.run().await.unwrap();
+    let hold = server.run_with_pre_shutdown(std::future::ready(())).await;
+    let hold = hold.unwrap();
     drop(kernel);
+    // The caller ends the last work of the daemon before the lock goes.
+    let refused = InstanceLock::acquire(&paths).await;
+    assert!(matches!(refused, Err(ServerError::AlreadyRunning { .. })));
+    drop(hold);
 
     let (_home2, _paths2, kernel2) = {
         let drivers = DriverRegistry::new().with(Arc::new(FakeDriver::default()));

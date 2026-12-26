@@ -714,7 +714,11 @@ impl Conn {
             subscribed_create,
         )
         .instrument(tracing::debug_span!("request", conn = self.id, id, method));
-        self.shared.requests.spawn(task);
+        self.shared.requests.spawn(async move {
+            let running = Running(Some(method));
+            task.await;
+            running.done();
+        });
         Flow::Continue
     }
 
@@ -1030,6 +1034,23 @@ impl CreateSubscription {
         let cancel = self.forwarder.cancel.clone().drop_guard();
         self.forwarders.spawn(self.forwarder.run());
         Some((ready, cancel))
+    }
+}
+
+/// Names in the log the request that the end of the daemon cancels.
+struct Running(Option<&'static str>);
+
+impl Running {
+    fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(method) = self.0 {
+            tracing::warn!(method, "request still ran at exit; cancelled");
+        }
     }
 }
 
