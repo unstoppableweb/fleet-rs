@@ -785,14 +785,21 @@ impl Inner {
                     return Ok(());
                 }
                 tracing::warn!(target: "fleet::audit", sender = %from, target_session = %to, ?floor, ?ceiling, "refused queued message outside sender reach");
-                Err(ServiceError::new(
-                    ErrorCode::Unauthorized,
-                    format!(
-                        "queued message to {to} exceeds sender authority ({floor:?} < {ceiling:?})"
-                    ),
-                ))
+                Err(Self::queued_level_refusal(to, floor, ceiling))
             })
         })
+    }
+
+    pub(super) fn queued_level_refusal(
+        to: SessionId,
+        floor: PermissionMode,
+        ceiling: PermissionMode,
+    ) -> ServiceError {
+        ServiceError::new(
+            ErrorCode::Unauthorized,
+            format!("queued message to {to} exceeds sender authority ({floor:?} < {ceiling:?})"),
+        )
+        .unsent(UnsentCause::SenderLevel)
     }
 
     async fn retune(

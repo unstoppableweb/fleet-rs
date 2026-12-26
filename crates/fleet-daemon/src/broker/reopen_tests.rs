@@ -13,6 +13,7 @@
 use crate::test_tempdir as tempfile;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -2149,11 +2150,16 @@ async fn the_sender_of_lost_mail_is_told_once() {
                     "The agent may have it."
                 };
                 let words = &text[..80];
-                let end = format!("{end} Fleet will not send it again.");
-                want.push((
-                    code.to_owned(),
-                    format!("Message to {root} ({words}): {end}"),
-                ));
+                let mut message =
+                    format!("Message to {root} ({words}): {end} Fleet will not send it again.");
+                if case == "outside reach" {
+                    write!(
+                        message,
+                        " queued message to {root} exceeds sender authority (Plan < Ask)"
+                    )
+                    .unwrap();
+                }
+                want.push((code.to_owned(), message));
             }
             let authority = floor.map(|floor| QueuedAuthority {
                 floor,
@@ -2314,10 +2320,16 @@ async fn mail_that_the_agent_may_have_is_never_called_unsent_later() {
         } else {
             ("delivery_unknown", "The agent may have it.")
         };
-        want.push((
-            code.to_owned(),
-            format!("Message to {root} ({case}): {end} Fleet will not send it again."),
-        ));
+        let mut message =
+            format!("Message to {root} ({case}): {end} Fleet will not send it again.");
+        if case == "timeout, guard" {
+            write!(
+                message,
+                " queued message to {root} exceeds sender authority (Ask < FullAccess)"
+            )
+            .unwrap();
+        }
+        want.push((code.to_owned(), message));
     }
     assert_eq!(all_mail_notices(&rig, sender).await, want);
     Box::pin(rig.kernel.shutdown()).await;

@@ -2450,6 +2450,7 @@ With `full_access`, a Slack message that reaches this computer can run any comma
 Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
 When the Slack limit drops, Fleet refuses new Fleet-started turns above it in the chat, its delegates, and chats or forks made by its agents, including recovery, retries and scheduled messages.
 If Fleet drops a queued agent message because of this limit, the sender gets one `held_turn_not_sent` notice with the reason. If an earlier attempt may have delivered it, the notice is `delivery_unknown` instead.
+If Slack is set up and Fleet cannot identify the calling agent's session, the new chat runs at Ask. Fleet retains a `slack_caller_unknown` warning in that chat.
 A running turn may finish. Lower the chat mode or send your own message from the app or CLI on this computer (an external MCP bridge is not exempt). A fork you make yourself in the app or CLI keeps its mode.
 With `--json`, a successful change to `accept_edits` or `full_access` prints this warning on stderr only.
 Stdout contains one settings object.

@@ -21,7 +21,9 @@ pub(crate) enum UnsentCause {
     /// A stop of the session ended its reopen.
     ReopenStopped,
     HeldSenderRefused,
+    SenderLevel,
     SlackLevelEnded,
+    SlackLevelUnreadable,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
     /// A reopen found an earlier turn that is not settled.
@@ -127,6 +129,14 @@ impl ServiceError {
         self.not_sent = true;
         self.unsent_cause = Some(cause);
         self
+    }
+
+    pub(crate) fn level_refusal_reason(&self) -> Option<&str> {
+        use UnsentCause::{SenderLevel, SlackLevelEnded, SlackLevelUnreadable};
+        match self.unsent_cause {
+            Some(SenderLevel | SlackLevelEnded | SlackLevelUnreadable) => Some(&self.message),
+            _ => None,
+        }
     }
 
     pub(crate) fn shutting_down() -> Self {

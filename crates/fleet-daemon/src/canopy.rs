@@ -1053,7 +1053,9 @@ impl CanopyService {
                 account: account.account.id.clone(),
                 key_id: account.key_id.clone(),
             });
-        self.remote.sync_auth(auth, shutdown);
+        let storage_unavailable =
+            inner.account == signed_out(Some(CanopySignOutReason::StorageUnavailable));
+        self.remote.sync_auth(auth, storage_unavailable, shutdown);
         self.signals.sync(inner, shutdown);
         self.ingest.sync(inner, shutdown);
     }

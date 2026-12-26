@@ -299,6 +299,7 @@ was merged with yours) were narrowed by then, a follow-up held behind the delega
 does not start, and that run ends `failed`; a delegate still queued for its first slot is
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered.
+If Slack is set up and Fleet cannot identify the calling agent's session, the new chat runs at Ask. Fleet retains a `slack_caller_unknown` warning in that chat.
 
 When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
 a forced worktree removal, your transcript gets one notice with its first words.

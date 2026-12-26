@@ -212,8 +212,7 @@ impl Actor {
             if let Err(CallError::Rejected(error)) = result
                 && let Some(reason) = match error.unsent_cause {
                     Some(UnsentCause::HeldSenderRefused) => Some("Sender permission changed."),
-                    Some(UnsentCause::SlackLevelEnded) => Some(error.message.as_str()),
-                    _ => None,
+                    _ => error.level_refusal_reason(),
                 }
             {
                 self.held_input_notice(turn, "held_turn_not_sent", reason)

@@ -1611,7 +1611,8 @@ impl Inner {
                     return true;
                 }
                 tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %session, ?floor, ?ceiling, "dropped queued mail outside sender reach");
-                outside.push((mail.clone(), Arc::new(AtomicBool::new(true))));
+                let error = Self::queued_level_refusal(session, floor, ceiling);
+                outside.push((mail.clone(), Arc::new(parking_lot::Mutex::new(Some(error)))));
                 false
             });
             self.mark_cut(&st, &mut entries);
@@ -1651,7 +1652,7 @@ impl Inner {
                 let block = content.len();
                 content.push(ContentBlock::Text { text });
                 origins.push(InputOrigin::Mail);
-                let refused = Arc::new(AtomicBool::new(false));
+                let refused = Arc::new(parking_lot::Mutex::new(None));
                 if let Some(authority) = &mail.authority {
                     let check = self.queued_guard(mail.from, session, authority.clone());
                     let consumed = Arc::clone(&refused);
@@ -1663,7 +1664,7 @@ impl Inner {
                             Box::pin(async move {
                                 let result = check().await;
                                 // The last check counts: Fleet can repeat them all.
-                                consumed.store(result.is_err(), Ordering::Relaxed);
+                                *consumed.lock() = result.as_ref().err().cloned();
                                 result
                             })
                         }),
@@ -1889,9 +1890,7 @@ impl Inner {
         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
         let failed = sent.as_ref().err();
         let lost = failed.map(|e| !e.not_sent && e.code != ErrorCode::Unauthorized);
-        let reason = failed
-            .filter(|error| error.unsent_cause == Some(UnsentCause::SlackLevelEnded))
-            .map(|error| error.message.as_str());
+        let reason = failed.and_then(ServiceError::level_refusal_reason);
         if let Some(idle) = worker.finish(retry, lost, sent_by, reason)
             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
@@ -2116,7 +2115,7 @@ struct Claim {
     /// The batch's life the entries were taken in (`None`: no entries).
     life: Option<Life>,
     reservation: Option<ResumeAttempt>,
-    mail: Vec<(Mail, Arc<AtomicBool>)>,
+    mail: Vec<(Mail, Arc<parking_lot::Mutex<Option<ServiceError>>>)>,
     mail_life: Option<Life>,
     mail_attempt: Option<MailAttempt>,
     accepting: bool,
@@ -2213,13 +2212,15 @@ impl Claim {
             let mut mail = Vec::new();
             for (mut rider, refused) in riders {
                 // A refused rider is consumed even if the surrounding turn fails.
-                let refused = refused.load(Ordering::Relaxed);
+                let error = refused.lock().take();
+                let refused = error.is_some();
                 let restored = matches!(disposition, ClaimDisposition::RestoreWithoutWake);
                 rider.may_have |= (restored || was_sent == Some(true)) && !refused;
                 if !refused && !unknown {
                     mail.push(rider);
                 } else if mail_idle.is_some() {
-                    inner.tell_senders(self.session, vec![(rider, !refused)], None);
+                    let reason = error.as_ref().and_then(ServiceError::level_refusal_reason);
+                    inner.tell_senders(self.session, vec![(rider, !refused)], reason);
                 }
             }
             if let ClaimDisposition::RetireUnknownMail { wake_tail } = disposition {
