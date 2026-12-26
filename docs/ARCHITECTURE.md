@@ -6662,6 +6662,7 @@ When the harness of the session itself lowers the mode, jobs follow from the mom
 | --- | --- | --- |
 | Stop | Fleet starts supervised shutdown. | Refused. |
 | Person park or harness restart | Continues. A new open sees the same job and retained results. | Refused for the old open. |
+| Harness exits on its own | Fleet starts supervised shutdown even if the session becomes parked. | Refused. |
 | Idle park, eviction or agent park | A running job blocks park until the cutoff below. | Refused if park wins. |
 | Close | Fleet starts supervised shutdown. | Refused. |
 | Restart of fleetd | Orderly shutdown cancels jobs. Restart loses results. | Not replayed. |
@@ -6697,7 +6698,7 @@ The guard does not cover the running job. A local person can still read
 legacy jobs after park. Only legacy jobs use the existing completion event
 and system turn. Running jobs return status only. If Fleet cannot confirm
 exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
-output. After a confirmed exit, the owner can read up to 4 KiB per stream.
+output or notices. On exit proof, the owner can read up to 4 KiB per stream.
 Treat output as untrusted data.
 The runner does not clean output or write a log file. The agent-facing CLI
 requires shared output cleaning. This change adds no socket method or CLI
@@ -6724,7 +6725,7 @@ an exit. End writes retry independently for at most five seconds, not during
 daemon shutdown. Restart warns about possible survivors without taking a lease.
 Keep 100 records per session, removing the oldest finished jobs first. Never
 trim unresolved jobs. Session deletion removes its records atomically and
-requires exit proof or a different system boot ID. Missing IDs, including
+requires exit proof or a different system boot ID for each job. Missing IDs, including
 old eight-byte timestamps, cannot prove a reboot. This adds no notices and
 does not change delegate waits or park for legacy `fleet bg` jobs.
 

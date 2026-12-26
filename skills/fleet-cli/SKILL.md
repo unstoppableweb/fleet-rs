@@ -110,7 +110,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Keep the returned ID. If Fleet says the job may have started, do not retry.
   Inspect the worktree. A missing result does not mean the command did not run.
   Fleet holds the checkout until it confirms exit. Idle parking does not stop the job. `fleet watch`
-  reports completion and Fleet tries to wake the session with a system turn.
+  reports confirmed completion and Fleet tries to wake the session with a system turn.
+  If Fleet cannot confirm exit, it sends neither the event nor the turn.
   If busy, check `fleet bg <ses> --get <id>` (`--json` for status). Only a
   finished job returns output. If Fleet cannot confirm exit, it reports
   `end not known` (`reap_unconfirmed` in JSON) without output. Exit 0 means
