@@ -313,6 +313,8 @@ pub(super) struct Live {
     pub(super) caps: Mutex<Option<Capabilities>>,
     /// The plugin selection generations and the harness's plugin lease.
     pub(super) plugins: super::plugins::PluginState,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(super) scopes: crate::ext_scope::Scopes,
     /// The model and reasoning effort the harness runs, which can lag the
     /// row's until the next turn starts (see `sessions::settings`). Only the
     /// actor writes it.
@@ -544,6 +546,8 @@ impl Live {
             approvals: Mutex::new(Vec::new()),
             caps: Mutex::new(None),
             plugins,
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            scopes: crate::ext_scope::Scopes::default(),
             settings: Mutex::new(settings),
             turn_mode: Mutex::new(None),
             replay_turn: Mutex::new(None),
