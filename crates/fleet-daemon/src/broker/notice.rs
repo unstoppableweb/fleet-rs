@@ -402,6 +402,7 @@ impl Inner {
                 senders: vec![child],
                 followups: Vec::new(),
             }),
+            may_have: false,
         };
         let Some(auth) = &mail.authority else { return };
         let limit = self.reach.queued_sender_floor(child, auth).await;
@@ -2001,8 +2002,10 @@ impl MailWorker {
     fn finish(&mut self, keep: bool, lost: Option<bool>, by: Option<ActorLife>) -> Option<bool> {
         let token = self.token.take()?;
         let mut st = self.inner.state.lock();
-        let head = st.mail.get(&self.session).and_then(|mail| mail.front());
-        let lost = head.cloned().zip(lost.filter(|_| !keep));
+        let was_sent = st.claim_was_sent(self.session, token)?;
+        let head = st.mail.get_mut(&self.session)?.front_mut()?;
+        head.may_have |= was_sent || lost == Some(true);
+        let lost = lost.filter(|_| !keep).map(|may| (head.clone(), may));
         let idle = st.finish_mail(self.session, token, keep)?;
         self.inner.tell_senders(self.session, Vec::from_iter(lost));
         if let Some(actor) = by {
@@ -2205,11 +2208,15 @@ impl Claim {
                     inner.arm_notice_locked(&mut st, self.session);
                 }
             }
+            // True also when a panic ends the actor in the submission.
+            let was_sent = mail_life.and_then(|token| st.claim_was_sent(self.session, token));
             let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
             let mut mail = Vec::new();
-            for (rider, refused) in riders {
+            for (mut rider, refused) in riders {
                 // A refused rider is consumed even if the surrounding turn fails.
                 let refused = refused.load(Ordering::Relaxed);
+                let restored = matches!(disposition, ClaimDisposition::RestoreWithoutWake);
+                rider.may_have |= (restored || was_sent == Some(true)) && !refused;
                 if !refused && !unknown {
                     mail.push(rider);
                 } else if mail_idle.is_some() {
