@@ -1347,6 +1347,7 @@ impl RemoteService {
         let mut inner = self.inner.lock();
         let auth = auth.filter(|auth| inner.suspended_auth != Some(auth.epoch));
         let changed = inner.auth != auth || (!inner.stopped && shutdown);
+        let previous_mode = inner.slack_mode();
         if inner.auth != auth {
             if inner.auth.as_ref().map(|old| &old.account) != auth.as_ref().map(|to| &to.account) {
                 inner.slack.last = None;
@@ -1358,11 +1359,13 @@ impl RemoteService {
             Self::end_sessions(&mut inner, LeaseEnd::Disabled);
             Self::cancel_pending(&mut inner);
         }
+        let mode_changed = inner.slack_mode() != previous_mode;
         inner.stopped |= shutdown;
         self.sync_run(&mut inner);
         // While Remote Control is off its public state stays `off` whatever
-        // the sign-in does, so there is nothing to announce.
-        if changed && inner.settings.enabled {
+        // the sign-in does, except a sign-in change can still change the
+        // effective Slack permission mode.
+        if (changed && inner.settings.enabled) || mode_changed {
             self.announce();
         }
     }
