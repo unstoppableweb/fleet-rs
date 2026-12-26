@@ -408,7 +408,10 @@ impl Dispatch {
         }
         Self::remove_ended(&mut slot);
         let approval = &call.scope.approval;
-        if slot.as_ref().is_some_and(|old| old.extension != approval.id) {
+        if slot
+            .as_ref()
+            .is_some_and(|old| old.extension != approval.id)
+        {
             return Err(denied);
         }
         if let Some(old) = slot.take_if(|old| old.digest != approval.digest) {
@@ -418,18 +421,17 @@ impl Dispatch {
                 return Err(denied);
             }
         }
-        let running = match slot.as_mut() {
-            Some(running) => running,
-            None => {
-                let worker = workers.start(&call.component).await?;
-                self.watch_end(&worker);
-                slot.insert(Running {
-                    extension: approval.id.clone(),
-                    digest: approval.digest.clone(),
-                    worker,
-                    stores: Vec::new(),
-                })
-            }
+        let running = if let Some(running) = slot.as_mut() {
+            running
+        } else {
+            let worker = workers.start(&call.component).await?;
+            self.watch_end(&worker);
+            slot.insert(Running {
+                extension: approval.id.clone(),
+                digest: approval.digest.clone(),
+                worker,
+                stores: Vec::new(),
+            })
         };
         let result = self.exchange(running, caller, key, &request).await;
         Self::remove_ended(&mut slot);
