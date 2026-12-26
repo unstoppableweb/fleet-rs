@@ -80,7 +80,11 @@ cargo fmt -p fleet-ext-host --check &&
   cargo clippy --locked -p fleet-daemon --features ext-host --lib --tests -- -D warnings &&
   cargo test --locked -p fleet-daemon --features ext-host --lib -- \
     ext_worker::tests ext_scope::tests plugins::tests::extension::consent_binding \
+    plugins::tests::extension::session_copies_at_first_readiness \
     credentials::tests::run_tool_requires_current_process_liveness \
+    server::handshake::tests::a_credential_the_tree_disagrees_with_is_unverified \
+    sessions::settings::tests::autonomy_spans_what_the_row_wants_and_what_the_harness_runs \
+    sessions::index::tests::process_bindings_lower_monotonically_and_revoke_at_admission_drop \
     server::conn::run_mcp::dedicated_caller
 ```
 

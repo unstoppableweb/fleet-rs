@@ -32,18 +32,24 @@ impl Kernel {
         let mut refreshes = 0;
         loop {
             let result = self.extension_at_epoch(ctx, extension, epoch).await;
-            if let Err(error) = &result
-                && error.code == ErrorCode::Unauthorized
-                && refreshes < crate::credentials::AUTHORITY_RECHECKS
-                && !self.reach.authority_settled(epoch)
+            #[cfg(test)]
+            if result.is_err()
+                && let Some(&id) = ctx.caller.session()
             {
-                epoch = Self::full_access_authority(&self.reach, &ctx.caller)
-                    .await
-                    .map_err(|_| refused())?;
-                refreshes += 1;
-                continue;
+                tests::AFTER_REFUSAL.pause(id).await;
             }
-            return result;
+            if let Some(approved) = result? {
+                return Ok(approved);
+            }
+            if self.reach.authority_settled(epoch)
+                || refreshes >= crate::credentials::AUTHORITY_RECHECKS
+            {
+                return Err(refused());
+            }
+            epoch = Self::full_access_authority(&self.reach, &ctx.caller)
+                .await
+                .map_err(|_| refused())?;
+            refreshes += 1;
         }
     }
 
@@ -52,7 +58,7 @@ impl Kernel {
         ctx: &RequestCtx,
         extension: &str,
         epoch: u64,
-    ) -> ServiceResult<(PluginRef, Vec<String>)> {
+    ) -> ServiceResult<Option<(PluginRef, Vec<String>)>> {
         let id = *ctx.caller.session().ok_or_else(refused)?;
         let plugins = &self.deps.plugins;
         let _guard = plugins.selection_lock().lock_owned().await;
@@ -66,7 +72,7 @@ impl Kernel {
             })
             .ok_or_else(refused)?;
         let mut retry = ToolRetry::default();
-        let granted = std::future::poll_fn(|cx| {
+        let caller = std::future::poll_fn(|cx| {
             retry.poll(cx, refused, |retry, _| {
                 let Some(recheck) = ctx.list_peer.and_then(|peer| peer.sample(&ctx.caller)) else {
                     return Ok(None);
@@ -78,12 +84,18 @@ impl Kernel {
                         ctx.tool_credential_generation,
                         epoch,
                         false,
-                        |_, _, grant| recheck().then_some(grant),
+                        |_, _, grant| (recheck(), grant),
                     )
-                    .map(Option::flatten)
+                    .map(Some)
             })
         })
         .await?;
+        let Some((verified, granted)) = caller else {
+            return Ok(None);
+        };
+        if !verified {
+            return Err(refused());
+        }
         #[cfg(test)]
         let granted = granted && !tests::GRANT_REMOVED.is_on(id);
         if !granted {
@@ -92,7 +104,8 @@ impl Kernel {
                 "extension tools require a Fleet tool grant for this session",
             ));
         }
-        Ok((crate::plugins::plugin_ref(&entry)?, approval.grants.clone()))
+        let plugin = crate::plugins::plugin_ref(&entry)?;
+        Ok(Some((plugin, approval.grants.clone())))
     }
 
     async fn admit_extension(

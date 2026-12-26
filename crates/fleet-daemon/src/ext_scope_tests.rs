@@ -19,6 +19,7 @@ use crate::{DaemonConfig, DriverRegistry, Paths, test_support, test_tempdir};
 
 const COMPONENT: &[u8] = b"\0asm\x0d\0\x01\0";
 pub(super) static BEFORE_RECHECK: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static AFTER_REFUSAL: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::default);
 
 struct Driver(HarnessKind, FakeDriver);
@@ -206,6 +207,27 @@ impl Fixture {
             .admit_extension(ctx, "notes", "add", &json!({}))
             .await
     }
+
+    async fn withdraw(&self) {
+        let patch = json!({"extensions":[{"op":"disable","id":"notes"}]});
+        self.kernel
+            .sessions
+            .change_plugins(self.id, SelectionChange::Patch(from_value(patch).unwrap()))
+            .await
+            .unwrap();
+    }
+
+    fn lower_other_floor(&self) -> crate::credentials::ProcessGuard {
+        let other = ProcessIdentity {
+            pid: u32::MAX,
+            start_time: 1,
+        };
+        let credentials = &self.kernel.deps.credentials;
+        let session = SessionId::new();
+        let binding = credentials.register_process(other, session, PermissionMode::FullAccess);
+        credentials.lower_floor(other, PermissionMode::Ask);
+        binding
+    }
 }
 
 fn refused(result: ServiceResult<Admission>) -> bool {
@@ -254,16 +276,39 @@ async fn during_read<Guard>(edit: impl AsyncFnOnce(&Fixture) -> Guard) -> Servic
 
 #[tokio::test]
 async fn withdrawal_during_read_refuses() {
-    let result = during_read(async |rig| {
-        let patch = json!({"extensions":[{"op":"disable","id":"notes"}]});
-        rig.kernel
-            .sessions
-            .change_plugins(rig.id, SelectionChange::Patch(from_value(patch).unwrap()))
-            .await
-            .unwrap();
-    })
-    .await;
+    let result = during_read(async |rig| rig.withdraw().await).await;
     assert!(refused(result));
+}
+
+#[tokio::test]
+async fn reapproval_after_an_authority_change_does_not_reverse_a_refusal() {
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let ctx = rig.ctx();
+    let mut call = Box::pin(rig.call(&ctx));
+    let (reading, resume) = BEFORE_RECHECK.arm(rig.id);
+    tokio::select! {
+        ready = reading => ready.unwrap(),
+        _ = &mut call => panic!("admission finished before the second check"),
+    }
+    rig.withdraw().await;
+    let _binding = rig.lower_other_floor();
+    let (denied, release) = AFTER_REFUSAL.arm(rig.id);
+    resume.send(()).unwrap();
+    tokio::select! {
+        ready = denied => ready.unwrap(),
+        _ = &mut call => panic!("admission did not observe the withdrawal"),
+    }
+    rig.kernel
+        .sessions
+        .change_plugins(rig.id, rig.approval(true))
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let first = call.await;
+    let next = rig.call(&ctx).await;
+    rig.kernel.shutdown().await;
+    assert!(refused(first));
+    next.unwrap();
 }
 
 #[tokio::test]
@@ -302,19 +347,9 @@ async fn removed_grant_during_read_refuses() {
 
 #[tokio::test]
 async fn another_sessions_lower_floor_during_read_does_not_refuse() {
-    during_read(async |rig| {
-        let other = ProcessIdentity {
-            pid: u32::MAX,
-            start_time: 1,
-        };
-        let credentials = &rig.kernel.deps.credentials;
-        let session = SessionId::new();
-        let binding = credentials.register_process(other, session, PermissionMode::FullAccess);
-        credentials.lower_floor(other, PermissionMode::Ask);
-        binding
-    })
-    .await
-    .unwrap();
+    during_read(async |rig| rig.lower_other_floor())
+        .await
+        .unwrap();
 }
 
 #[test]
