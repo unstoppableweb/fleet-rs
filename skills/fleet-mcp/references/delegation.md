@@ -65,8 +65,10 @@ cannot grant consent or change an extension mode.
    and starts the next run when the current one ends. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
    their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
-   If Fleet itself must still continue the delegate, the message waits up to 20 s for that and
-   then goes behind the continued run. A `conflict` with "send again in a minute" sent nothing.
+   If Fleet itself must still continue the delegate, the message waits up to 20 s for that. If
+   the run continued, the usual rules for a working delegate apply. A `conflict` with "send again
+   in a minute" sent nothing. If the continuation waits in the queue of the tree, the message is
+   refused with a `conflict` at once: send it again when the delegate runs.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
@@ -326,7 +328,9 @@ With `wake: false`, or when the recipient is a parked delegate, the tool holds t
 for the recipient’s next turn. If a wake is in progress and the recipient still shows as
 parked, the tool holds the message and gives the reason in `note`. If the recipient shows as
 starting, the tool can return `queued` without a `note`. If Fleet must still continue the
-recipient after a daemon restart, the call waits up to 20 s and then holds the message.
+recipient after a daemon restart, the call waits up to 20 s. Then the rules for an unsent
+refusal apply: a parked recipient gets the message in its next turn, which can be the
+continuation, and a live one gets it from the queue.
 For a definite unsent refusal unrelated to
 policy, the tool can hold the message for an eligible parked recipient. The `note` gives the
 error code. The tool returns an error and holds nothing if the recipient is stopped, failed,

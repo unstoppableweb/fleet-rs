@@ -1054,7 +1054,7 @@ impl SessionManager {
     pub(crate) async fn wait_restart_turn(&self, id: SessionId) -> ServiceResult<()> {
         let until = Some(tokio::time::Instant::now() + ops::RESTART_SEND_WAIT);
         let (env, caller) = (&self.env, &self.env.deps.shutdown);
-        env.wait_restart_turn(id, caller, until).await
+        Box::pin(env.wait_restart_turn(id, None, caller, until)).await
     }
 
     pub(crate) fn tab_closed(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
