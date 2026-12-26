@@ -2148,7 +2148,9 @@ impl ScheduledSendService {
             match self.sessions.activity(session) {
                 Activity::Settling => Some(false),
                 Activity::Busy => (!steer || wait_for_idle).then_some(true),
-                Activity::Free => None,
+                Activity::Free => (self.sessions.restart_turns().lock().as_ref())
+                    .is_some_and(|ids| ids.contains(&session))
+                    .then_some(true),
             }
         };
         if let Some(busy) = wait

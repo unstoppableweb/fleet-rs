@@ -556,7 +556,9 @@ daemon restart without a persisted counter or deleted-child records.
     Every record change publishes `SessionUpserted`; indexed interrupted
     listings visit only recorded rows and filter by `cause`
     (`interrupted_cause`). A person's resume, message, Stop or tab close
-    clears it, including lifecycle no-ops. A message that is refused during the
+    clears it, including lifecycle no-ops. So does each other accepted turn, but
+    a message that is not the person's first waits for the restart continuation
+    (below). A message that is refused during the
     worktree load keeps it. Dismiss checks reach and permission
     inside the row edit that clears each record. It cancels the session's
     usage-limit retry only after the clear succeeds. A failed interrupted
@@ -670,6 +672,30 @@ daemon restart without a persisted counter or deleted-child records.
     an active continuation's private store marker with the session row, then
     clears it with the turn's end; crash recovery can therefore recognize
     the same continuation even after its interruption record was cleared.
+
+    *Other messages wait for the continuation.* Each accepted turn clears the
+    record, and recovery then has nothing to continue. So from its start,
+    recovery keeps the set of sessions whose cut turn it must still continue
+    (`Env::restart_turns`, in memory). A send to one of them that is not the
+    person's (an agent, queued mail, a scheduled send, also one that the person
+    scheduled) waits at the start of `send_turn_inner`. `fleet_delegate_message`
+    waits before it makes a run, because recovery refuses to continue a delegate
+    that has one. The person's message and explicit resume never wait. A delegate
+    report has its own hold (`release_startup_wakes`).
+    The wait ends when the continuation is accepted, when recovery of this
+    session fails, when the record is gone (the person wrote or dismissed it),
+    when recovery ends, or 5 minutes after its start (`RECOVERY_TURN_LIMIT`: a
+    delegate can wait hours for a slot of its tree). After that a message starts
+    its turn as usual. Manual mode, a `continued` record and a `usage_limit`
+    record hold nothing back. After the continuation is accepted, the session is
+    busy, and the usual rules for a busy session apply.
+    A direct send waits at most 20 s (`RESTART_SEND_WAIT`, below the 30 s limit
+    of the MCP client) or until the deadline of its request. Then it is refused
+    with a `Conflict` that sent nothing. It never goes out later, and neither
+    does a send whose connection closed. `fleet_send_message` then holds the
+    message as mail. An `if_state` without `parked` is refused at once for a
+    parked session. Queued mail and scheduled sends have no such limit: mail
+    keeps its place, and a scheduled send stays `pending` without a delivery slot.
   - *Resume* (`resume_session`, `fleet session resume`, `fleet_session_resume`,
     the GUI's **Resume**) brings a `Stopped` (or `Parked`) session back: its
     row is reopened and its harness is started on the native conversation
@@ -1494,7 +1520,9 @@ daemon restart without a persisted counter or deleted-child records.
     send (one per session at a time, so two due together go one after the
     other), is settling (starting, resuming or closing: every send waits,
     steers too), or is running a turn (only a send that does not steer
-    waits; a steer goes into the running turn). `SessionManager::activity` is
+    waits; a steer goes into the running turn). A send to a session whose cut turn
+    restart recovery must still continue waits in the same way (see "Interrupted
+    work"), a steer too. `SessionManager::activity` is
     the index read behind this. Fleet checks a settling session every second
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not

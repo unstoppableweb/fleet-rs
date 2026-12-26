@@ -65,6 +65,8 @@ cannot grant consent or change an extension mode.
    and starts the next run when the current one ends. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
    their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
+   If Fleet itself must still continue the delegate, the message waits up to 20 s for that and
+   then goes behind the continued run. A `conflict` with "send again in a minute" sent nothing.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
@@ -323,7 +325,9 @@ or `held_until_next_turn`. A peer message wakes an eligible parked top-level ses
 With `wake: false`, or when the recipient is a parked delegate, the tool holds the message
 for the recipient’s next turn. If a wake is in progress and the recipient still shows as
 parked, the tool holds the message and gives the reason in `note`. If the recipient shows as
-starting, the tool can return `queued` without a `note`. For a definite unsent refusal unrelated to
+starting, the tool can return `queued` without a `note`. If Fleet must still continue the
+recipient after a daemon restart, the call waits up to 20 s and then holds the message.
+For a definite unsent refusal unrelated to
 policy, the tool can hold the message for an eligible parked recipient. The `note` gives the
 error code. The tool returns an error and holds nothing if the recipient is stopped, failed,
 or removed, if authority or launch policy blocks the request, or if the outcome is unknown.

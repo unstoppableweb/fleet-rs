@@ -28208,3 +28208,382 @@ async fn a_held_wake_lets_a_waiting_message_of_the_person_through() {
     assert!(attempts.try_recv().is_err() && record(&rig, root, delegate).await.notified);
     rig.kernel.shutdown().await;
 }
+
+/// A live root, eight idle roots and a root in a turn, in the order in which
+/// recovery takes them. Recovery reopens eight at a time.
+async fn roots_before_a_cut_one(
+    agent: &str,
+    clock: Option<Arc<ManualClock>>,
+) -> (Rig, SessionId, Vec<SessionId>, SessionId) {
+    let limits = Limits {
+        idle_park_after: Duration::from_hours(1),
+        ..quiet()
+    };
+    let rig = Box::pin(Rig::with_clock(limits, clock)).await;
+    let peer = rig.root().await;
+    let mut first = Vec::new();
+    for _ in 0..8 {
+        first.push(rig.root().await);
+    }
+    let cut = rig.root_with(agent).await;
+    let turn = rig.send(cut, "!wait").await;
+    rig.wait_state(cut, &SessionState::Running { turn }).await;
+    (rig, peer, first, cut)
+}
+
+/// Starts recovery and holds the opens of `first`: it cannot reach the root
+/// after them until a gate goes.
+async fn hold_recovery(rig: &Rig, first: &[SessionId]) -> Vec<tokio::sync::oneshot::Sender<()>> {
+    let gates = first.iter().map(|id| rig.probe.opening.arm(*id));
+    let (reached, gates): (Vec<_>, Vec<_>) = gates.unzip();
+    rig.kernel.start_restart_recovery();
+    for opening in reached {
+        tokio::time::timeout(WAIT, opening).await.unwrap().unwrap();
+    }
+    gates
+}
+
+/// A direct send of an agent, as `fleet session send` makes it.
+async fn agent_send(
+    rig: &Rig,
+    ctx: &RequestCtx,
+    to: SessionId,
+    text: &str,
+) -> crate::error::ServiceResult<TurnId> {
+    let from = fleet_core::event::Provenance::Agent {
+        from: SessionId::new(),
+    };
+    let input = TurnInput::text(text);
+    let sessions = &rig.kernel.sessions;
+    let sent = sessions.send_turn_with_dispatch_fence(ctx, to, input, from, None, None, true);
+    Box::pin(sent).await.map(|(turn, _)| turn)
+}
+
+/// Sends again after each refusal that sent nothing, as an agent does.
+async fn agent_sends(rig: &Rig, to: SessionId, text: &str) {
+    wait_for("the session takes the agent's message", || async {
+        match agent_send(rig, &RequestCtx::internal(), to, text).await {
+            Ok(_) => Some(()),
+            Err(error) => {
+                assert!(error.not_sent, "{error:?}");
+                None
+            }
+        }
+    })
+    .await;
+}
+
+/// Whether `send` still waits after a short time.
+async fn still_waits(send: impl Future) -> bool {
+    tokio::time::timeout(Duration::from_millis(300), send)
+        .await
+        .is_err()
+}
+
+/// The user texts of `id` once one has `text`, which must be there one time.
+async fn texts_with(rig: &Rig, id: SessionId, text: &str) -> Vec<String> {
+    let texts = wait_for(text, || async {
+        let texts = rig.user_texts(id).await;
+        texts.concat().contains(text).then_some(texts)
+    })
+    .await;
+    assert_eq!(texts.concat().matches(text).count(), 1, "{texts:?}");
+    texts
+}
+
+fn continues(text: &str) -> bool {
+    text.contains(crate::sessions::RESTART_CONTINUATION)
+}
+
+/// A message of another agent comes before recovery reaches the session. The
+/// cut turn goes on first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_message_waits_behind_the_restart_continuation() {
+    for tool in [false, true] {
+        Box::pin(agent_message_waits(tool)).await;
+    }
+}
+
+async fn agent_message_waits(tool: bool) {
+    let (mut rig, peer, first, cut) = roots_before_a_cut_one("fake:chunks=1", None).await;
+    rig.restart().await;
+    let gates = hold_recovery(&rig, &first).await;
+    let mut send = Box::pin(async {
+        if tool {
+            let args = json!({"to": cut, "message": "from an agent"});
+            rig.tool(peer, "fleet_send_message", args).await;
+        } else {
+            agent_sends(&rig, cut, "from an agent").await;
+        }
+    });
+    let waits = still_waits(&mut send).await;
+    drop(gates);
+    if waits {
+        send.await;
+    }
+    let texts = texts_with(&rig, cut, "from an agent").await;
+    assert!(continues(&texts[1]), "tool={tool}: {texts:?}");
+    assert!(waits, "tool={tool}: {texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// A person goes first, as before. Their turn, or a dismissal, removes the
+/// record: the message of an agent then goes, while recovery still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_goes_before_the_restart_continuation_and_ends_the_wait() {
+    for dismiss in [false, true] {
+        Box::pin(person_ends_the_wait(dismiss)).await;
+    }
+}
+
+async fn person_ends_the_wait(dismiss: bool) {
+    let (mut rig, _, first, cut) = roots_before_a_cut_one("fake:chunks=1", None).await;
+    rig.restart().await;
+    let gates = hold_recovery(&rig, &first).await;
+    let mut send = Box::pin(agent_sends(&rig, cut, "from an agent"));
+    assert!(still_waits(&mut send).await, "dismiss={dismiss}");
+    if dismiss {
+        let sessions = &rig.kernel.sessions;
+        let out = sessions
+            .dismiss_interrupted(vec![cut], false)
+            .await
+            .unwrap();
+        assert_eq!(out.dismissed, [cut]);
+    } else {
+        rig.person_writes(cut, "from the person").await;
+    }
+    send.await;
+    let texts = texts_with(&rig, cut, "from an agent").await;
+    assert_eq!(texts.len(), if dismiss { 2 } else { 3 }, "{texts:?}");
+    assert!(dismiss || texts[1].contains("from the person"), "{texts:?}");
+
+    drop(gates);
+    wait_for("recovery ends", || async {
+        let turns = rig.kernel.sessions.restart_turns().lock();
+        let done = turns
+            .as_ref()
+            .is_some_and(std::collections::HashSet::is_empty);
+        done.then_some(())
+    })
+    .await;
+    assert_eq!(rig.user_texts(cut).await, texts);
+    rig.kernel.shutdown().await;
+}
+
+/// Recovery of the session fails while it still works on another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_restart_continuation_lets_an_agent_message_go() {
+    let (mut rig, _, first, cut) = roots_before_a_cut_one("fake:chunks=1", None).await;
+    rig.restart().await;
+    let mut gates = hold_recovery(&rig, &first).await;
+    *rig.probe.fail_open.lock() = Some(cut);
+    let mut send = Box::pin(agent_sends(&rig, cut, "from an agent"));
+    assert!(still_waits(&mut send).await);
+    let last = gates.pop();
+    drop(gates);
+    send.await;
+    let texts = texts_with(&rig, cut, "from an agent").await;
+    assert_eq!(texts.len(), 2, "no continuation: {texts:?}");
+    drop(last);
+    rig.kernel.shutdown().await;
+}
+
+/// Recovery does not continue the turn: the choice is manual, or the cut turn
+/// was itself a continuation. A message goes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_message_does_not_wait_when_recovery_owes_no_turn() {
+    use fleet_core::model::OnRestart;
+
+    let (mut rig, _, _, cut) = roots_before_a_cut_one("fake:chunks=1", None).await;
+    let manual = Some(OnRestart::Manual);
+    rig.kernel.deps.on_restart.set(manual).await.unwrap();
+    rig.restart().await;
+    rig.kernel.start_restart_recovery();
+    agent_sends(&rig, cut, "from an agent").await;
+    let texts = texts_with(&rig, cut, "from an agent").await;
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    rig.kernel.shutdown().await;
+
+    let (mut rig, _, first, cut) = roots_before_a_cut_one(LONG, None).await;
+    rig.restart().await;
+    rig.kernel.start_restart_recovery();
+    wait_for("the continuation is accepted", || async {
+        let row = rig.kernel.sessions.get(cut).await.unwrap();
+        row.interrupted.is_none().then_some(())
+    })
+    .await;
+    rig.restart().await;
+    let row = rig.kernel.sessions.get(cut).await.unwrap();
+    assert!(row.interrupted.is_some_and(|record| record.continued));
+    let gates = hold_recovery(&rig, &first).await;
+    agent_sends(&rig, cut, "from an agent").await;
+    let texts = texts_with(&rig, cut, "from an agent").await;
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    drop(gates);
+    rig.kernel.shutdown().await;
+}
+
+/// A direct send does not wait longer than its caller. A refused send, and one
+/// whose caller left, never go out later.
+#[tokio::test]
+async fn a_direct_send_is_refused_when_the_restart_continuation_takes_long() {
+    let (mut rig, _, first, cut) = roots_before_a_cut_one("fake:chunks=1", None).await;
+    rig.restart().await;
+    let gates = Box::pin(hold_recovery(&rig, &first)).await;
+
+    let left = RequestCtx::internal();
+    let mut send = Box::pin(agent_send(&rig, &left, cut, "the caller left"));
+    assert!(still_waits(&mut send).await);
+    left.cancel.cancel();
+    let error = tokio::time::timeout(WAIT, send).await.unwrap().unwrap_err();
+    assert!(error.not_sent, "{error:?}");
+    assert!(error.message.contains("cancelled"), "{error:?}");
+
+    let ctx = RequestCtx::internal();
+    let mut send = Box::pin(agent_send(&rig, &ctx, cut, "too early"));
+    assert!(still_waits(&mut send).await);
+    advance_retry_time(Duration::from_secs(20)).await;
+    let error = tokio::time::timeout(WAIT, send).await.unwrap().unwrap_err();
+    assert!(error.not_sent, "{error:?}");
+    assert!(error.message.contains("send again"), "{error:?}");
+
+    drop(gates);
+    Box::pin(agent_sends(&rig, cut, "the next one")).await;
+    let texts = texts_with(&rig, cut, "the next one").await;
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(continues(&texts[1]), "{texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// Mail comes between the reopen and the continuation, which the harness first
+/// refuses as busy. The mail waits longer than a direct send can.
+#[tokio::test]
+async fn queued_mail_waits_behind_the_restart_continuation_without_a_limit() {
+    let is_continuation = |attempt: &DispatchAttempt| {
+        let content = serde_json::to_string(&attempt.input.content).unwrap();
+        continues(&content)
+    };
+    let mut rig = Box::pin(Rig::new()).await;
+    let cut = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
+    let turn = rig.send(cut, "!wait").await;
+    rig.wait_state(cut, &SessionState::Running { turn }).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    rig.restart().await;
+    rig.kernel.start_restart_recovery();
+    let mut refused = retry_dispatch(&mut attempts).await;
+
+    let inner = rig.inner();
+    let (taken, send) = inner.gates.mail_taken.arm(cut);
+    let (mut exiting, exit) = inner.gates.mail_exiting.arm(cut);
+    queue_peer_mail(&rig, cut, "queued mail");
+    inner.spawn_mail(cut, true);
+    tokio::time::timeout(WAIT, taken).await.unwrap().unwrap();
+    send.send(()).unwrap();
+    // 22 s: longer than a direct send waits, shorter than the continuation
+    // tries (30 s). The harness must answer each try within 8 s.
+    for _ in 0..4 {
+        assert!(is_continuation(&refused));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        advance_retry_time(Duration::from_millis(5500)).await;
+        refused.reply.send(Err(HarnessError::Busy)).unwrap();
+        refused = retry_dispatch(&mut attempts).await;
+    }
+    assert!(exiting.try_recv().is_err(), "the mail used up its try");
+    drop(exit);
+
+    let continuation = refused;
+    assert!(is_continuation(&continuation));
+    continuation.reply.send(Ok(())).unwrap();
+    let mail = retry_dispatch(&mut attempts).await;
+    assert!(!is_continuation(&mail));
+    mail.reply.send(Ok(())).unwrap();
+    rig.turn_ended(cut, mail.turn).await;
+    let texts = texts_with(&rig, cut, "queued mail").await;
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(attempts.try_recv().is_err());
+    rig.kernel.shutdown().await;
+}
+
+/// An overdue scheduled send stays in line, also across one more restart, and
+/// goes out one time behind the continuation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overdue_scheduled_send_waits_in_line_behind_the_restart_continuation() {
+    use fleet_core::scheduled::ScheduledState;
+
+    let clock = ManualClock::new(Timestamp(1_800_000_000_000));
+    let (mut rig, _, first, cut) =
+        roots_before_a_cut_one("fake:chunks=1", Some(Arc::clone(&clock))).await;
+    let send = rig
+        .kernel
+        .scheduled
+        .schedule(
+            &RequestCtx::internal(),
+            cut,
+            TurnInput::text("from the schedule"),
+            fleet_protocol::request::SendOptions::default(),
+            Timestamp(1_800_000_060_000),
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+    clock.advance(Duration::from_mins(2));
+    rig.restart_on_clock(Some(Arc::clone(&clock))).await;
+    for again in [true, false] {
+        let gates = hold_recovery(&rig, &first).await;
+        rig.kernel.start_scheduled_sends();
+        // The clock stands still: the send looks one time and stays in line.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let state = rig.kernel.scheduled.get(send).await.unwrap().state;
+        assert_eq!(state, ScheduledState::Pending);
+        if again {
+            let kernel = Arc::clone(&rig.kernel);
+            let release = async move {
+                wait_for("the shutdown", || async {
+                    kernel.is_shutting_down().then_some(())
+                })
+                .await;
+                drop(gates);
+            };
+            tokio::join!(rig.restart_on_clock(Some(Arc::clone(&clock))), release);
+        }
+    }
+    texts_with(&rig, cut, crate::sessions::RESTART_CONTINUATION).await;
+    wait_for("the scheduled send goes out", || async {
+        clock.advance(Duration::from_secs(1));
+        let state = rig.kernel.scheduled.get(send).await.unwrap().state;
+        (state == ScheduledState::Sent).then_some(())
+    })
+    .await;
+    let texts = texts_with(&rig, cut, "from the schedule").await;
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(continues(&texts[1]), "{texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// A lead goes on before its delegate does, and sends it a follow-up. The
+/// follow-up starts no run of its own: it goes behind the continuation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_up_waits_behind_the_restart_continuation_of_a_delegate() {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let other = rig.root().await;
+    let delegate = rig.long_delegate(root).await;
+    let (opening, open) = rig.probe.opening.arm(other);
+    Box::pin(next_daemon(&mut rig, None)).await;
+    tokio::time::timeout(WAIT, opening).await.unwrap().unwrap();
+    rig.wait_state(root, &SessionState::Idle).await;
+
+    let args = json!({"delegate": delegate, "message": "also this"});
+    let mut call = Box::pin(rig.tool(root, "fleet_delegate_message", args));
+    assert!(still_waits(&mut call).await);
+    open.send(()).unwrap();
+    let out = call.await;
+    assert_eq!(out["delivery"], "queued_behind_current_run", "{out}");
+    let texts = texts_with(&rig, delegate, crate::sessions::RESTART_CONTINUATION).await;
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert_eq!(record(&rig, root, delegate).await.generation, 2);
+    rig.kernel.shutdown().await;
+}

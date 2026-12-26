@@ -34,6 +34,13 @@ use crate::{
 /// Limits outstanding reopens as well as tasks waiting on admission.
 const CONCURRENCY: usize = 8;
 
+pub(crate) type RestartTurns = parking_lot::Mutex<Option<HashSet<SessionId>>>;
+pub(super) fn owes_restart_turn(row: &Session) -> bool {
+    row.interrupted.as_deref().is_some_and(|record| {
+        record.mid_turn && !record.continued && record.cause != InterruptionCause::UsageLimit
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct InterruptionKey {
     pub(super) id: SessionId,
@@ -647,6 +654,11 @@ impl SessionManager {
                 rows.insert(row.id, row);
             }
         }
+        if automatic {
+            let owed = rows.values().filter(|row| owes_restart_turn(row));
+            let mut turns = self.env.restart_turns.lock();
+            turns.get_or_insert_with(|| owed.map(|row| row.id).collect());
+        }
 
         // A selected root brings back only descendants with the requested
         // cause. Ancestors are expanded separately as restart prerequisites.
@@ -1113,6 +1125,7 @@ impl SessionManager {
                                 .await
                                 .map(|_| ());
                         }
+                        let _ = env.restart_turns.lock().as_mut().map(|ids| ids.remove(&id));
                         Ok::<_, ServiceError>((id, result))
                     }
                 })
