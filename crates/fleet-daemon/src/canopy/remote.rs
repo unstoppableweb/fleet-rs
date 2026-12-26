@@ -85,6 +85,8 @@ pub enum HostedError {
     NotRunning,
     #[error("This key was used for a different message.")]
     Mismatch,
+    #[error("This message was already sent in this chat.")]
+    MessageIdInUse,
     #[error("Fleet refused this message.")]
     Refused,
     #[error("Fleet does not know yet if this was sent. Look at the chat first.")]

@@ -169,10 +169,29 @@ pub(crate) struct FollowupDispatch {
 
 impl FollowupDispatch {
     pub(crate) fn check(&self) -> ServiceResult<()> {
+        self.check_current()?;
         self.owner
             .upgrade()
             .ok_or_else(|| ServiceError::unavailable("the delegation broker is closing"))?
-            .check_resume(self.attempt, self.deadline)
+            .check_resume_owner(self.attempt)
+    }
+
+    /// The part of [`Self::check`] that takes no lock, for a decision under the row lock.
+    pub(crate) fn check_current(&self) -> ServiceResult<()> {
+        if self
+            .retry_cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Err(ServiceError::conflict("the follow-up retry was cancelled").not_sent());
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Err(ServiceError::conflict("the follow-up retry deadline expired").not_sent());
+        }
+        Ok(())
     }
 }
 

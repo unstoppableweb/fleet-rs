@@ -712,7 +712,7 @@ async fn gate230_send_after_mailbox_close_resolves_handoff_park() {
 }
 
 async fn send_after_parked_mailbox_close(policy: super::super::actor::ClosePolicy) {
-    use super::super::actor::{ClosePolicy, Command, HandoffParkCmd};
+    use super::super::actor::{ClosePolicy, Command, HandoffParkCmd, ParkGuard};
 
     let rig = Rig::new().await;
     let session = rig.live_session().await;
@@ -750,7 +750,10 @@ async fn send_after_parked_mailbox_close(policy: super::super::actor::ClosePolic
                 Command::HandoffPark(Box::new(HandoffParkCmd {
                     pending,
                     attachments: false,
-                    guard: None,
+                    guard: ParkGuard {
+                        reach: None,
+                        dispatch_fence: None,
+                    },
                     reply,
                 }))
             })
@@ -1289,6 +1292,7 @@ async fn first_quiet_agreement_clears_only_repair_fence_and_fresh_fork_copies_no
                     order: None,
                     native_id: None,
                     parent: None,
+                    hosted_message_id: None,
                 },
             })
             .await

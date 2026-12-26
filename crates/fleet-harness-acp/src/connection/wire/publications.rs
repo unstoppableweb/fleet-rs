@@ -126,6 +126,16 @@ const FRAGMENT: usize = 16;
 /// A shorter value would match ordinary text.
 const MIN_SECRET: usize = 8;
 
+/// The long field names Fleet reads in the data of an agent error.
+const ERROR_FIELDS: [&str; 6] = [
+    "steerRefused",
+    "quotaResetTimeStamp",
+    "quotaResetDelay",
+    "reset_seconds",
+    "reset_time",
+    "retryDelay",
+];
+
 struct Redactor {
     literal: Secret,
     fragments: HashSet<[u8; FRAGMENT]>,
@@ -295,7 +305,9 @@ impl Publications {
             }
             Value::Object(fields) => {
                 for (mut key, mut item) in std::mem::take(fields) {
-                    self.redact(&mut key);
+                    if !ERROR_FIELDS.contains(&key.as_str()) {
+                        self.redact(&mut key);
+                    }
                     self.redact_data(&mut item);
                     fields.insert(key, item);
                 }

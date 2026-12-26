@@ -1265,6 +1265,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         })
         .await;
@@ -1379,6 +1380,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         if settle {
             self.await_proof(uuid.clone(), item.id);

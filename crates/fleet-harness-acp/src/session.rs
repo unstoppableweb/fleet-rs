@@ -2633,6 +2633,10 @@ fn stall_action(shared: &Arc<Shared>, stalled: watch::Sender<bool>) -> StallActi
     let shared = Arc::downgrade(shared);
     Arc::new(move |token| {
         if let Some(shared) = shared.upgrade() {
+            tracing::warn!(
+                session = %shared.owner,
+                "session input backlog exceeded its bounds; dropping its route"
+            );
             drop(shared.start_stalled_close(token));
         }
         stalled.send_replace(true);
@@ -3222,6 +3226,15 @@ pub(crate) async fn open(
     );
     if !selects_known {
         advertised.selects = None;
+    }
+    // Only the shown names: a choice sends the agent's own id.
+    let models = advertised.models.iter_mut().map(|model| &mut model.name);
+    let selects = advertised.selects.iter_mut().flatten().flat_map(|select| {
+        let values = select.values.iter_mut().map(|value| &mut value.name);
+        std::iter::once(&mut select.name).chain(values)
+    });
+    for name in models.chain(selects) {
+        *name = session.shared.clean(std::mem::take(name));
     }
     let _ = session.shared.opened.set(advertised);
     let native = session.native_ref();
@@ -7374,7 +7387,11 @@ impl Actor {
                 .iter()
                 .any(|command| matches!(command.name.trim(), "compact" | "/compact"));
         }
-        self.pending_commands = Some(commands_report(update));
+        let (report, left_out) = commands_report(update, |text| self.shared.clean(text.to_owned()));
+        self.pending_commands = Some(report);
+        if left_out > 0 {
+            tracing::warn!(left_out, "commands left out: the name holds a secret");
+        }
     }
 
     async fn on_inbound(&mut self, msg: Inbound, progress: &mut bool) -> Flow {
@@ -7439,6 +7456,7 @@ impl Actor {
                 native_id: None,
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         });
     }
@@ -7922,6 +7940,7 @@ impl Actor {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         });
     }
@@ -8780,7 +8799,7 @@ impl Actor {
         };
         tracing::warn!(
             agent = %self.shared.agent.id,
-            session = %self.shared.acp_id.0,
+            session = %self.shared.owner,
             "agent did not end the turn after session/cancel; ending it as interrupted"
         );
         self.end_turn(turn, TurnOutcome::Interrupted, None).await
@@ -8967,7 +8986,7 @@ impl Actor {
             }
             // Logged, never queued: the sink may be the thing that is stuck.
             tracing::warn!(
-                session = %self.shared.acp_id.0,
+                session = %self.shared.owner,
                 timed_out = drained.is_err(),
                 "session teardown did not finish its queue; requests still queued were cancelled"
             );
