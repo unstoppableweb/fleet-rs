@@ -8,7 +8,7 @@ use fleet_harness::CloseMode;
 use fleet_protocol::event::EventBody;
 use fleet_store::WriteCmd;
 
-use super::super::actor::{CallError, ClosePolicy, Command, Emitter, ParkGuard};
+use super::super::actor::{CallError, CloseCmd, ClosePolicy, Command, Emitter, ParkGuard};
 use super::super::env::{Claim, Env};
 use super::super::index::{Generation, Slot};
 use super::{MAX_ATTEMPTS, RETRY_PAUSE, check_live_admission, kind_of};
@@ -82,14 +82,16 @@ impl Env {
                     };
                     let mut wait_close = in_progress();
                     if wait_close.is_none() {
-                        let call = live.call(|reply| Command::Close {
-                            mode,
-                            policy,
-                            reply,
-                            ancestor,
-                            tree_stop: tree_stop.clone(),
-                            accepted: accepted.clone(),
-                            guard: expected.and_then(|(_, guard)| guard.cloned()),
+                        let call = live.call(|reply| {
+                            Command::Close(Box::new(CloseCmd {
+                                mode,
+                                policy,
+                                reply,
+                                ancestor,
+                                tree_stop: tree_stop.clone(),
+                                accepted: accepted.clone(),
+                                guard: expected.and_then(|(_, guard)| guard.cloned()),
+                            }))
                         });
                         let closed = if acp {
                             tokio::time::timeout_at(deadline, call).await.map_err(|_| {

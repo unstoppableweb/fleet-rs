@@ -507,11 +507,7 @@ pub(super) enum Command {
     Compact(Box<CompactCmd>),
     Steer(Box<SteerCmd>),
     ReportSteer(Box<ReportSteerCmd>),
-    EndReportWait {
-        turn: TurnId,
-        claim: Arc<dyn Fn() -> bool + Send + Sync>,
-        reply: Reply<()>,
-    },
+    EndReportWait(Box<EndReportWaitCmd>),
     ReleaseWaitInstall(Reply<()>),
     ExpireWait(Box<ExpireWait>),
     Interrupt {
@@ -558,16 +554,29 @@ pub(super) enum Command {
     HandoffPark(Box<HandoffParkCmd>),
     /// Answers once the actor has fully ended (state persisted, index entry
     /// removed, permits released).
-    Close {
-        mode: CloseMode,
-        policy: ClosePolicy,
-        reply: Reply<()>,
-        tree_stop: Option<Arc<super::tree::TreeStop>>,
-        accepted: Option<Arc<std::sync::atomic::AtomicBool>>,
-        guard: Option<ParkGuard>,
-        /// Closed because an ancestor was stopped (a tree stop): say so.
-        ancestor: bool,
-    },
+    Close(Box<CloseCmd>),
+}
+
+// A larger command makes the channel block of every live session larger.
+const _: () = assert!(std::mem::size_of::<Command>() <= 32);
+
+/// [`Command::EndReportWait`].
+pub(super) struct EndReportWaitCmd {
+    pub(super) turn: TurnId,
+    pub(super) claim: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub(super) reply: Reply<()>,
+}
+
+/// [`Command::Close`].
+pub(super) struct CloseCmd {
+    pub(super) mode: CloseMode,
+    pub(super) policy: ClosePolicy,
+    pub(super) reply: Reply<()>,
+    pub(super) tree_stop: Option<Arc<super::tree::TreeStop>>,
+    pub(super) accepted: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) guard: Option<ParkGuard>,
+    /// Closed because an ancestor was stopped (a tree stop): say so.
+    pub(super) ancestor: bool,
 }
 
 #[derive(Clone)]
@@ -2488,11 +2497,14 @@ impl Actor {
                 Command::Endpoint(c) => {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
-                Command::Interrupt { reply, .. }
-                | Command::ReleaseWaitInstall(reply)
-                | Command::Close { reply, .. }
-                | Command::EndReportWait { reply, .. } => {
+                Command::Interrupt { reply, .. } | Command::ReleaseWaitInstall(reply) => {
                     let _ = reply.send(Err(CallError::Gone));
+                }
+                Command::Close(c) => {
+                    let _ = c.reply.send(Err(CallError::Gone));
+                }
+                Command::EndReportWait(c) => {
+                    let _ = c.reply.send(Err(CallError::Gone));
                 }
                 Command::ExpireWait(command) => {
                     let _ = command.reply.send(Err(CallError::Gone));
@@ -2613,7 +2625,8 @@ impl Actor {
                 let _ = c.reply.send(result);
             }
             Command::ReportSteer(c) => Box::pin(self.submit_report_steer(*c)).await,
-            Command::EndReportWait { turn, claim, reply } => {
+            Command::EndReportWait(c) => {
+                let EndReportWaitCmd { turn, claim, reply } = *c;
                 if self.has_turn(turn) && claim() {
                     Box::pin(self.close(
                         CloseMode::Stop,
@@ -2739,15 +2752,16 @@ impl Actor {
                 self.answer_by_person = true;
                 let _ = c.reply.send(result);
             }
-            Command::Close {
-                mode,
-                policy,
-                reply,
-                ancestor,
-                tree_stop,
-                accepted,
-                guard,
-            } => {
+            Command::Close(c) => {
+                let CloseCmd {
+                    mode,
+                    policy,
+                    reply,
+                    ancestor,
+                    tree_stop,
+                    accepted,
+                    guard,
+                } = *c;
                 if policy == ClosePolicy::Unused
                     && (self.state != SessionState::Idle
                         || !self.live.idle_without_input()

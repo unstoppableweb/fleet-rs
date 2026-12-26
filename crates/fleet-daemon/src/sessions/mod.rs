@@ -125,7 +125,7 @@ use crate::kernel::{Deps, DriverRegistry};
 use crate::plugins::SelectionChange;
 use crate::reach::{CallerAuthority, Reach};
 use crate::worktrees::WorktreeService;
-use actor::{CallError, Command, ReportSteerCmd, SteerCmd};
+use actor::{CallError, CloseCmd, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
 use env::Env;
 pub(crate) use hooks::OwnedEnd;
@@ -1692,7 +1692,7 @@ impl SessionManager {
     ) -> ServiceResult<()> {
         self.env
             .live_command(id, "end unresolved report wait", None, |reply| {
-                Command::EndReportWait { turn, claim, reply }
+                Command::EndReportWait(Box::new(actor::EndReportWaitCmd { turn, claim, reply }))
             })
             .await
     }
@@ -1857,14 +1857,16 @@ impl SessionManager {
 
     pub(crate) async fn stop_if_unused(&self, id: SessionId) {
         if let Some(live) = self.env.index.live(id) {
-            let stop = live.call(|reply| Command::Close {
-                mode: fleet_harness::CloseMode::Stop,
-                policy: actor::ClosePolicy::Unused,
-                reply,
-                ancestor: false,
-                tree_stop: None,
-                accepted: None,
-                guard: None,
+            let stop = live.call(|reply| {
+                Command::Close(Box::new(CloseCmd {
+                    mode: fleet_harness::CloseMode::Stop,
+                    policy: actor::ClosePolicy::Unused,
+                    reply,
+                    ancestor: false,
+                    tree_stop: None,
+                    accepted: None,
+                    guard: None,
+                }))
             });
             let _ = stop.await;
         }
