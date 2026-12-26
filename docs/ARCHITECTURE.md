@@ -10483,10 +10483,22 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       delegate that has finished. They wait for the next turn that takes
       reports. A report that starts a turn there leaves them in the batch.
     - Nothing opens a stopped, parked, closed or deleted session for a line.
-      A stop drops the lines; the notices stay in the transcript.
+      The line stays stored, and the reopen loads it.
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
-    - Lines are in memory only. A restart loses the ones that no turn took.
+    - *Exactly once.* Each untold line has one `kv` key,
+      `broker.told/<session id>/<UUID v7>`, with the text as its value. Fleet
+      writes the key before the line joins the batch. The transaction that
+      accepts the input deletes the keys of the lines that the input carries
+      (`InputConditions.told`), so a key that is gone means "told". Each open
+      of a session loads its lines together with its unread reports, by the
+      range of the key prefix. After a restart, a line starts a turn in a tab
+      that was idle, as such a report does. A line older than one day (the
+      time in its UUID) starts none and waits for the person. A session keeps
+      at most 32 lines: the oldest key goes, and its notice stays in the
+      transcript. The delete of a session deletes its keys. A crash before the
+      key is written loses the line. A crash after the input is accepted and
+      before the agent has it can lose the turn, but does not repeat it.
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked

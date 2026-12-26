@@ -238,6 +238,8 @@ pub struct InputConditions {
     pub deadline: Option<Instant>,
     pub handoff: Option<HandoffInput>,
     pub followups: Arc<[Uuid]>,
+    /// The `kv` keys of the lines that the input carries.
+    pub told: Arc<[String]>,
 }
 
 /// Writes performed by the store's group-committing writer.
