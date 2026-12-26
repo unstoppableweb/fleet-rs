@@ -983,12 +983,16 @@ impl Notices {
         self.entries.is_empty() && self.steered.is_empty()
     }
 
-    pub(super) fn output_read(&mut self, key: Key) -> bool {
-        let pending = self.reports.contains_key(&key);
-        if pending {
+    pub(super) fn output_read(&mut self, key: Key) {
+        if self.reports.contains_key(&key) {
             self.outputs_read.insert(key);
         }
-        pending
+    }
+
+    /// The reports of `entries` whose output the parent has read.
+    pub(super) fn read_of(&self, entries: &[NoticeEntry]) -> Vec<Key> {
+        let keys = entries.iter().map(NoticeEntry::key);
+        keys.filter(|key| self.outputs_read.contains(key)).collect()
     }
 
     pub(super) fn retry_unconfirmed(&mut self, mut entries: Vec<NoticeEntry>) {

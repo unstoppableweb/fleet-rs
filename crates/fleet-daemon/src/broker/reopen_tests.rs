@@ -18809,6 +18809,12 @@ async fn busy_codex_keeps_an_interrupted_report_fenced() {
 }
 
 #[tokio::test]
+async fn busy_codex_names_an_unconfirmed_report_after_a_repeated_turn() {
+    busy_codex_command("fail").await;
+    busy_codex_command("fail-read").await;
+}
+
+#[tokio::test]
 async fn busy_codex_accepts_an_echo_immediately_before_completion() {
     busy_codex_command("race").await;
 }
@@ -18818,9 +18824,15 @@ async fn busy_codex_command(case: &str) {
     use fleet_store::broker_delivery::{GenerationId, steer};
 
     tokio::time::timeout(
-        WAIT + Duration::from_mins(6),
+        // The steps of the clock below, up to 7 minutes with a repeated turn.
+        WAIT + Duration::from_mins(8),
         Box::pin(async {
-            let rig = Rig::new().await;
+            let limits = Limits {
+                idle_park_after: Duration::from_hours(1),
+                ..quiet()
+            };
+            // Only a run with retries repeats a failed turn.
+            let rig = Rig::with_setup(limits, None, true, None, case.starts_with("fail")).await;
             let root = rig
                 .root_with_harness(HarnessKind::Codex, "fake:chunks=1")
                 .await;
@@ -18879,12 +18891,13 @@ async fn busy_codex_command(case: &str) {
             assert_eq!(first.turn, turn);
             first.reply.send(Ok(())).unwrap();
             rig.finish_start_batch(parent, turn).await;
-            if matches!(case, "read" | "unread") {
-                let reader = if case == "read" { parent } else { root };
+            if matches!(case, "read" | "unread" | "fail-read") {
+                let reader = if case == "unread" { root } else { parent };
                 let output = rig
                     .tool(reader, "fleet_delegate_output", json!({"delegate": child}))
                     .await;
                 assert_eq!(output["result_generation"], 1);
+                assert_eq!(inner.state.lock().runs[&parent].read_reports.len(), 0);
             }
             let later = if matches!(case, "echo" | "unread") {
                 Some(finish_child().await)
@@ -18957,10 +18970,13 @@ async fn busy_codex_command(case: &str) {
             let end = |turn| {
                 sink.emit(EventKind::TurnEnded {
                     turn,
-                    outcome: if case == "interrupt" {
-                        TurnOutcome::Interrupted
-                    } else {
-                        TurnOutcome::Completed
+                    outcome: match case {
+                        "interrupt" => TurnOutcome::Interrupted,
+                        "fail" | "fail-read" => TurnOutcome::Failed {
+                            message: "synthetic overload".into(),
+                            retryable: true,
+                        },
+                        _ => TurnOutcome::Completed,
                     },
                     usage: None,
                 })
@@ -19015,7 +19031,47 @@ async fn busy_codex_command(case: &str) {
                 db.execute_batch("COMMIT").unwrap();
                 finish.send(()).unwrap();
             } else {
+                if case.starts_with("fail") {
+                    let hint = HarnessEvent::RetryHint { status: 503 };
+                    sink.send(hint).await.unwrap();
+                }
                 end(turn).await.unwrap();
+            }
+            if case.starts_with("fail") {
+                wait_for("the wait before the repeated turn", || async {
+                    let state = inner.state.lock();
+                    let run = &state.runs[&parent];
+                    (run.retry_wait.is_some() && !run.settling).then_some(())
+                })
+                .await;
+                advance_retry_step(1, parent).await;
+                let repeated = retry_dispatch(&mut sends).await;
+                repeated.reply.send(Ok(())).unwrap();
+                let started = EventKind::TurnStarted {
+                    turn: repeated.turn,
+                    provenance: Provenance::Human,
+                };
+                sink.emit(started).await.unwrap();
+                rig.finish_start_batch(parent, repeated.turn).await;
+                answer.id = fleet_core::ItemId::new();
+                answer.turn = Some(repeated.turn);
+                sink.emit(EventKind::ItemUpserted { item: answer })
+                    .await
+                    .unwrap();
+                let ended = EventKind::TurnEnded {
+                    turn: repeated.turn,
+                    outcome: TurnOutcome::Completed,
+                    usage: None,
+                };
+                sink.emit(ended).await.unwrap();
+                wait_for_retry_settlement(&rig, root, parent).await;
+                let record = retry_generation(&rig, root, parent).await.record;
+                assert_eq!(record.status, DelegationStatus::Completed);
+                let unread = Vec::from_iter((case == "fail").then_some(child));
+                let result = record.latest_result().unwrap();
+                assert_eq!(result.unconfirmed_children, unread);
+                rig.kernel.shutdown().await;
+                return;
             }
             if matches!(case, "unread" | "slow") {
                 let wake = retry_dispatch(&mut sends).await;

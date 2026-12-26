@@ -1217,11 +1217,20 @@ impl Inner {
             _ if method == steer::Method::CodexTransport && self.closing() => Delivery::InFlight,
             ReportSteerOutcome::Resolved(steer::Resolution::Unresolved) => {
                 let mut st = self.state.lock();
-                if method == steer::Method::NativeWait
-                    && let Some(stamp) = owner
+                let read = st
+                    .notices_in(parent, life)
+                    .map(|batch| batch.read_of(&entries));
+                if let Some(stamp) = owner
                     && let Some(run) = st.runs.get_mut(&parent)
                 {
-                    self.record_unresolved_steer(run, stamp, entries.iter().map(NoticeEntry::key));
+                    let ids = entries.iter().map(NoticeEntry::key);
+                    if method == steer::Method::NativeWait {
+                        self.record_unresolved_steer(run, stamp, ids);
+                    } else if run.rec.generation == stamp.generation {
+                        // Fleet can repeat this turn, so nothing ends the run here.
+                        run.unresolved_delivery.extend(ids);
+                    }
+                    run.read_reports.extend(read.into_iter().flatten());
                 }
                 Self::retire_claimed_reports(&mut st, parent, life, &entries);
                 Delivery::Fenced
