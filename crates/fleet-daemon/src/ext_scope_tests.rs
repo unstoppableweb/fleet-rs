@@ -780,6 +780,64 @@ fn denied(may_have_run: bool) -> Result<Value, WorkerError> {
 }
 
 #[tokio::test]
+async fn an_idle_end_releases_the_store_before_the_next_call() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let watcher = {
+        let mut slot = calls.dispatch.0.lock().await;
+        let running = slot.as_mut().unwrap();
+        crate::ext_worker::tests::end_idle(&running.worker);
+        running.stores[0].watcher.take().unwrap()
+    };
+    crate::ext_worker::tests::all_slots_return(&calls.workers).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), watcher)
+        .await
+        .expect("the ended worker kept its stores")
+        .unwrap();
+    assert!(calls.dispatch.0.lock().await.is_none());
+    calls.count(&rig, "1").await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_new_approved_root_replaces_the_old_worker() {
+    let mut rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    fs::write(rig.dir.path().join("notes/README.md"), "new root").unwrap();
+    rig.kernel.deps.plugins.update("notes").await.unwrap();
+    rig.entry = rig.kernel.deps.plugins.get("notes").await.unwrap();
+    approve_again(&rig).await;
+    calls.count(&rig, "1").await;
+    calls.count(&rig, "2").await;
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 2);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_start_returns_its_reason_once_per_call() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    for attempts in 1..=2 {
+        let ctx = rig.ctx();
+        let mut call = rig.call(&ctx).await.unwrap();
+        call.component = Bytes::from_static(b"not a component");
+        let result = calls
+            .dispatch
+            .invoke(&calls.workers, &rig.kernel, &ctx, call)
+            .await;
+        assert_eq!(
+            result,
+            Err(WorkerError::Refused(json!({"error":"compile"})))
+        );
+        crate::ext_worker::tests::all_slots_return(&calls.workers).await;
+        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), attempts);
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_large_argument_starts_nothing() {
     let rig = approved().await;
     let calls = Calls::new();
@@ -895,6 +953,7 @@ async fn a_withdrawn_call_that_is_too_slow_stops_the_worker() {
         })
     );
     crate::ext_worker::tests::all_slots_return(&calls.workers).await;
+    assert!(calls.dispatch.0.lock().await.is_none());
     assert!(refused(rig.call(&rig.ctx()).await));
     rig.kernel.shutdown().await;
 }

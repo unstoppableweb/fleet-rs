@@ -14,7 +14,7 @@ use std::{io, thread};
 
 use bytes::{Buf as _, BytesMut};
 use data_encoding::{BASE64, HEXLOWER};
-use fleet_proc::{Child, EnvPolicy, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
+use fleet_proc::{Child, EnvPolicy, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::extension::{
     CHECK_LIMIT, DRAIN_LIMIT, ERRORS, EXCHANGE_LIMIT, KILL_PAUSE, KILL_REPORT, MAX_COMPILES,
     MAX_FRAME, MAX_PROCESS_MEMORY, MAX_WORKERS, START_LIMIT, WATCH_INTERVAL,
@@ -163,6 +163,7 @@ impl Shared {
     /// Records the first cause and returns it without a wait for the signal gate.
     fn end(self: &Arc<Self>, cause: End) -> End {
         let cause = *self.state.lock().ended.get_or_insert(cause);
+        self.stop.cancel();
         let _ = self.kill.send(Arc::clone(self));
         if thread::panicking() {
             self.child.try_kill_tree();
@@ -189,6 +190,8 @@ impl Shared {
 }
 
 fn pace(pid: u32, reported: &mut bool, elapsed: Duration) -> Duration {
+    #[cfg(test)]
+    tests::attempted(pid);
     if !*reported && elapsed >= KILL_REPORT {
         *reported = true;
         tracing::error!(pid, "extension worker does not end; its slot stays taken");
@@ -218,8 +221,8 @@ fn kill_when_ended(ended: &mpsc::Receiver<Arc<Shared>>) {
     let mut kill = || {
         #[cfg(test)]
         tests::before_kill(pid);
-        while shared.child.peak_memory().is_some() {
-            let _ = shared.child.kill_tree();
+        while shared.child.try_exit_kind().is_none() {
+            shared.child.try_kill_tree();
             thread::sleep(pace(pid, &mut reported, started.elapsed()));
         }
     };
@@ -386,10 +389,13 @@ fn launch(
         Ok(())
     });
     // The notice, not the result, says whether a process exists.
+    let released = CancellationToken::new();
     if let Ok(started) = started.try_recv() {
+        let notice = released.clone();
         tokio::spawn(async move {
             if started.reaped.await.is_ok() {
                 slots.worker_gone();
+                notice.cancel();
             }
         });
     } else {
@@ -429,6 +435,7 @@ fn launch(
     guard.1 = None;
     Some(Worker {
         shared,
+        released,
         stdin: Some(stdin),
         stdout,
         input: BytesMut::new(),
@@ -463,6 +470,7 @@ fn expected(op: &Value, reply: &Value) -> bool {
 #[derive(Debug)]
 pub struct Worker {
     shared: Arc<Shared>,
+    released: CancellationToken,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     input: BytesMut,
@@ -479,6 +487,14 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    pub(crate) fn ended(&self) -> bool {
+        self.shared.stop.is_cancelled() || self.shared.child.try_exit_kind().is_some()
+    }
+
+    pub(crate) fn end_notice(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.shared.stop.clone().cancelled_owned()
+    }
+
     async fn upload(&mut self, component: &[u8]) -> Result<(), WorkerError> {
         let sha256 = HEXLOWER.encode(&Sha256::digest(component));
         let begin = json!({"op": "begin", "size": component.len(), "sha256": sha256});
@@ -626,11 +642,10 @@ impl Worker {
         }
     }
 
-    /// Closes the input, waits for the exit, then uses the shutdown ladder.
+    /// Closes the input and waits at most one drain interval for the slot.
     pub async fn stop(mut self) {
         self.stdin = None;
-        let _ = tokio::time::timeout(DRAIN_LIMIT, self.shared.child.wait()).await;
-        let _ = self.shared.child.shutdown(ShutdownLadder::default()).await;
+        let _ = tokio::time::timeout(DRAIN_LIMIT, self.released.cancelled()).await;
     }
 }
 

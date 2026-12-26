@@ -34,6 +34,22 @@ pub(crate) fn built() -> ExtWorkers {
 static KILLS: Mutex<Vec<(u32, thread::ThreadId)>> = Mutex::new(Vec::new());
 static PANICS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static ATTEMPTS: Mutex<Vec<(u32, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
+
+pub(super) fn attempted(pid: u32) {
+    let mut attempts = ATTEMPTS.lock();
+    if let Some(index) = attempts.iter().position(|entry| entry.0 == pid) {
+        let _ = attempts.swap_remove(index).1.send(());
+    }
+}
+
+pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
+    workers.supervisor.spawned_total()
+}
+
+pub(crate) fn end_idle(worker: &Worker) {
+    worker.shared.end(End::WorkerEnded);
+}
 
 #[cfg(target_os = "linux")]
 thread_local! {
@@ -892,4 +908,21 @@ fn the_kill_slows_down_and_logs_a_worker_once() {
         assert_eq!(output.lines().count(), 1);
         assert!(output.contains("pid=123"));
     });
+}
+
+#[tokio::test]
+async fn a_locked_signal_gate_does_not_stop_the_kill_report_clock() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let (attempt, observed) = mpsc::channel();
+    ATTEMPTS.lock().push((worker.shared.child.pid(), attempt));
+    let mut advanced = false;
+    worker.shared.child.hold_gate(|| {
+        worker.shared.end(End::Stopped);
+        advanced = observed.recv_timeout(Duration::from_secs(5)).is_ok();
+        assert_eq!(free(&workers), (1, 1));
+    });
+    all_slots_return(&workers).await;
+    assert!(advanced, "the kill thread waited for the signal gate");
 }

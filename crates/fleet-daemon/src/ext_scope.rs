@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
+use compact_str::CompactString;
 use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
@@ -301,6 +302,7 @@ impl CallerCheck<'_> {
 struct Dispatch(Arc<AsyncMutex<Option<Running>>>);
 
 struct Running {
+    extension: CompactString,
     digest: String,
     worker: Worker,
     stores: Vec<Store>,
@@ -336,6 +338,21 @@ impl Running {
 }
 
 impl Dispatch {
+    fn remove_ended(slot: &mut Option<Running>) {
+        slot.take_if(|running| running.worker.ended());
+    }
+
+    fn watch_end(&self, worker: &Worker) {
+        let slot = Arc::downgrade(&self.0);
+        let notice = worker.end_notice();
+        tokio::spawn(async move {
+            notice.await;
+            if let Some(slot) = slot.upgrade() {
+                Self::remove_ended(&mut *slot.lock().await);
+            }
+        });
+    }
+
     fn watch(&self, key: Value, scope: &Scope) -> Store {
         let slot = Arc::downgrade(&self.0);
         let retired = scope.retired.child_token();
@@ -389,16 +406,45 @@ impl Dispatch {
         {
             return Err(denied);
         }
-        let digest = &call.scope.approval.digest;
-        let running = match slot.as_mut() {
-            Some(running) if &running.digest == digest => running,
-            Some(_) => return Err(denied),
-            None => slot.insert(Running {
-                digest: digest.clone(),
-                worker: workers.start(&call.component).await?,
+        Self::remove_ended(&mut slot);
+        let approval = &call.scope.approval;
+        if slot
+            .as_ref()
+            .is_some_and(|old| old.extension != approval.id)
+        {
+            return Err(denied);
+        }
+        if let Some(old) = slot.take_if(|old| old.digest != approval.digest) {
+            drop(old.stores);
+            old.worker.stop().await;
+            if caller.run(|_| Poll::Ready(())).await.is_none() {
+                return Err(denied);
+            }
+        }
+        let running = if let Some(running) = slot.as_mut() {
+            running
+        } else {
+            let worker = workers.start(&call.component).await?;
+            self.watch_end(&worker);
+            slot.insert(Running {
+                extension: approval.id.clone(),
+                digest: approval.digest.clone(),
+                worker,
                 stores: Vec::new(),
-            }),
+            })
         };
+        let result = self.exchange(running, caller, key, &request).await;
+        Self::remove_ended(&mut slot);
+        result
+    }
+
+    async fn exchange(
+        &self,
+        running: &mut Running,
+        caller: CallerCheck<'_>,
+        key: Value,
+        request: &Value,
+    ) -> Result<Value, WorkerError> {
         running.close_retired().await?;
         if !running.stores.iter().any(|store| store.key == key) {
             let open = json!({"op": "open", "scope": key});
@@ -406,19 +452,19 @@ impl Dispatch {
             if reply["ok"] != true {
                 return Err(WorkerError::Refused(reply));
             }
-            running.stores.push(self.watch(key.clone(), &call.scope));
+            running.stores.push(self.watch(key.clone(), caller.scope));
         }
         #[cfg(test)]
-        if let Some(&id) = ctx.caller.session() {
+        if let Some(&id) = caller.ctx.caller.session() {
             tests::BEFORE_WRITE.pause(id).await;
             running.worker.pause = Some(id);
         }
-        let reply = running.worker.guarded(&request, Some(&caller)).await?;
+        let reply = running.worker.guarded(request, Some(&caller)).await?;
         if reply["error"] == "trap" {
             running.stores.retain(|store| store.key != key);
         }
         #[cfg(test)]
-        if let Some(&id) = ctx.caller.session() {
+        if let Some(&id) = caller.ctx.caller.session() {
             tests::AFTER_REPLY.pause(id).await;
         }
         caller
