@@ -1730,6 +1730,173 @@ async fn acp_report_carrier_receipt(receipt: Option<bool>) {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// The store takes the reports and the mail of a turn before the agent does.
+/// The mail follows the verdict of the dispatch: a refused one goes once more.
+#[tokio::test]
+async fn mail_beside_a_saved_report_follows_the_dispatch_verdict() {
+    use std::sync::atomic::AtomicBool;
+
+    use super::state::Mail;
+    use crate::error::ServiceError;
+    use fleet_core::event::{EventKind, Provenance};
+
+    const UNKNOWN: &str = "delivery_unknown";
+    let ctx = RequestCtx::internal();
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    let store = &inner.deps.store;
+    let sender = Box::pin(rig.root()).await;
+    let busy = || Err(HarnessError::Busy);
+    let mut want = Vec::new();
+    for (case, replies, unknown) in [
+        ("sent", vec![Ok(())], false),
+        ("lost before the agent", vec![], false),
+        ("refused by the last check", vec![busy()], false),
+        ("refused by the agent", vec![busy(), busy()], false),
+        ("started, then refused", vec![busy()], true),
+        (
+            "ambiguous",
+            vec![Err(HarnessError::Protocol("reply lost".into()))],
+            true,
+        ),
+    ] {
+        let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+        let child = Box::pin(rig.root()).await;
+        let report = commit_test_report(inner, root, child).await;
+        rig.report(root, child);
+        {
+            let mut state = inner.state.lock();
+            let mail = Mail {
+                from: sender,
+                text: case.into(),
+                authority: None,
+                may_have: false,
+            };
+            state.restore_mail(root, vec![mail]);
+            inner.interest_changed(&state, root);
+        }
+        let (taken, go) = inner.gates.mail_taken.arm(root);
+        let (finished, _signal) = inner.gates.mail_finished.arm(root);
+        if replies.is_empty() {
+            sessions.lose_next_submission_ack();
+        }
+        let refuse = Arc::new(AtomicBool::new(false));
+        let check = Arc::clone(&refuse);
+        let guard: crate::reach::SendGuard = Arc::new(move || {
+            let refused = check.load(Ordering::Relaxed);
+            Box::pin(async move {
+                if refused {
+                    return Err(ServiceError::conflict("refused in the test").not_sent());
+                }
+                Ok(())
+            })
+        });
+        let input = TurnInput::text("person");
+        let human = Provenance::Human;
+        let send = sessions.send_turn_as_guarded(&ctx, root, input, human, Some(guard));
+        let drive = async {
+            for reply in replies {
+                let attempt = retry_dispatch(&mut attempts).await;
+                assert_eq!(
+                    attempt.input.content.len(),
+                    3,
+                    "{case}: report, mail, person"
+                );
+                assert_eq!(mail_queue(&rig, root), [case], "the mail stays claimed");
+                refuse.store(case == "refused by the last check", Ordering::Relaxed);
+                if case == "started, then refused" {
+                    let started = EventKind::TurnStarted {
+                        turn: attempt.turn,
+                        provenance: Provenance::Human,
+                    };
+                    acp_mail_event(&rig, root, HarnessEvent::Event(started)).await;
+                }
+                attempt.reply.send(reply).unwrap();
+            }
+        };
+        let (_sent, ()) = tokio::join!(Box::pin(send), Box::pin(drive));
+        let accepted = accepted_test_report(store, report).await;
+        assert!(accepted.is_some(), "{case}: the report keeps its way");
+        if unknown {
+            let text = format!(
+                "Message to {root} ({case}): The agent may have it. Fleet will not send it again."
+            );
+            want.push((UNKNOWN.to_owned(), text));
+        } else if case != "sent" {
+            inner.after_idle(root);
+            mail_step("the mail gets its own turn", taken)
+                .await
+                .unwrap();
+            assert_eq!(mail_queue(&rig, root), [case]);
+            go.send(()).unwrap();
+            let attempt = retry_dispatch(&mut attempts).await;
+            assert_acp_mail(&attempt, case);
+            attempt.reply.send(Ok(())).unwrap();
+            mail_step("the mail is sent", finished).await.unwrap();
+        }
+        assert_eq!(mail_queue(&rig, root), Vec::<String>::new(), "{case}");
+        assert!(attempts.try_recv().is_err(), "{case}: nothing goes twice");
+    }
+    let mut told = wait_for("the notices of the sender", || async {
+        let told = stored_notices(&rig, sender, &[UNKNOWN, "held_turn_not_sent"]).await;
+        (told.len() >= want.len()).then_some(told)
+    })
+    .await;
+    told.sort();
+    want.sort();
+    assert_eq!(told, want);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The actor ends by a panic when the agent can have the input already: a later
+/// stop does not say that the agent did not get the message.
+#[tokio::test]
+async fn mail_in_a_submission_that_panics_is_not_called_unsent() {
+    use crate::sessions::SessionHooks;
+
+    let ctx = RequestCtx::internal();
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    let sender = Box::pin(rig.root()).await;
+    let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let child = Box::pin(rig.root()).await;
+    commit_test_report(inner, root, child).await;
+    rig.report(root, child);
+    guarded_mail(&rig, root, sender, "rider");
+    let life = sessions.mail_actor(root).unwrap();
+    let send = sessions.send_turn(&ctx, root, TurnInput::text("person"));
+    // The caller looks for a new actor after the panic: it never ends the test.
+    let send = async {
+        let _ = send.await;
+        std::future::pending::<()>().await;
+    };
+    let drive = async {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_eq!(attempt.input.content.len(), 3, "report, mail, person");
+        assert_eq!(mail_queue(&rig, root), ["rider"]);
+        let unwind = Err(HarnessError::Protocol(UNWIND.into()));
+        attempt.reply.send(unwind).unwrap();
+        mail_step("the actor ends", sessions.mail_actor_ended(root, &life)).await;
+    };
+    tokio::select! {
+        biased;
+        () = Box::pin(drive) => {}
+        () = Box::pin(send) => {}
+    }
+    assert_eq!(mail_queue(&rig, root), ["rider"], "the mail is not lost");
+    super::Hooks(Arc::downgrade(inner)).session_ended(stopped(root));
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    let text =
+        format!("Message to {root} (rider): The agent may have it. Fleet will not send it again.");
+    assert_eq!(
+        all_mail_notices(&rig, sender).await,
+        [("delivery_unknown".to_owned(), text)]
+    );
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 #[tokio::test]
 async fn a_carrier_with_an_ambiguous_dispatch_keeps_the_head_unsent_wake() {
     let (rig, root, mut attempts) = gated_mail_rig().await;
@@ -4528,6 +4695,9 @@ impl HarnessDriver for ControlledFake {
     }
 }
 
+/// The reply to a [`DispatchAttempt`] that makes the harness call panic.
+const UNWIND: &str = "unwind the actor";
+
 #[derive(Debug)]
 struct DispatchAttempt {
     session: SessionId,
@@ -4632,7 +4802,12 @@ impl HarnessSession for GatedHarness {
                     reply,
                 })
                 .map_err(|_| HarnessError::Closed)?;
-            verdict.await.map_err(|_| HarnessError::Closed)??;
+            let verdict = verdict.await.map_err(|_| HarnessError::Closed)?;
+            assert!(
+                !matches!(&verdict, Err(HarnessError::Protocol(why)) if why == UNWIND),
+                "unwind the actor in a submission"
+            );
+            verdict?;
             if self.local_ack {
                 return Ok(());
             }
