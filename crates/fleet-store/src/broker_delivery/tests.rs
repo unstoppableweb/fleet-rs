@@ -9003,7 +9003,7 @@ async fn hosted_message_id_uniqueness_refuses_reuse_and_cleans_up_bindings() {
             let snap = owner_snapshot(conn, session)?.unwrap();
             assert_eq!(snap.phase, OwnerPhase::Idle);
             assert_eq!(snap.turn, None);
-            assert_eq!(person_verdict(conn, session, [3; 32], [13; 32])?, None);
+            assert!(person_verdict(conn, session, [3; 32], [13; 32])?.is_none());
             assert_eq!(crate::kv::hosted_message(conn, session, turn2)?, None);
             assert_eq!(
                 crate::kv::hosted_message(conn, session, turn1)?,
