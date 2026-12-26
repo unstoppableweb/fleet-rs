@@ -1,0 +1,43 @@
+name: variants
+on:
+  push:
+    branches: [check-one-question-3]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_DEV_OPT_LEVEL: 0
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+          components: clippy
+      - run: cargo clippy --locked -p fleet-daemon -p fleet --all-targets -- -D warnings
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        variant: [t0]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: "1.99.0"
+      - name: Apply the variant
+        run: if [ "${{ matrix.variant }}" != t0 ]; then git apply --whitespace=nowarn variants/${{ matrix.variant }}.patch; fi
+      - name: Run
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            echo "RUN $i"
+            cargo test --locked -p fleet-daemon --lib -- restart_wait 2>&1 || true
+          done
