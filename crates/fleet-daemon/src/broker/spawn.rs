@@ -325,7 +325,7 @@ impl Inner {
             notified: true,
             waiting_on: None,
         };
-        let (reply, launched_rx) = oneshot::channel();
+        let (reply, mut launched_rx) = oneshot::channel();
         let cancel = LaunchCancellation::new(self.deps.shutdown.child_token());
         let (launched, position, running, run_cap) = {
             let mut st = self.state.lock();
@@ -401,11 +401,16 @@ impl Inner {
             }
             self.publish_waits(&mut st);
             let position = st.queue_position(parent.root, child);
+            if position.is_some() {
+                launched_rx.close(); // The answer is `queued`: a notice tells a failure.
+            }
             let running = st.trees.get(&parent.root).map_or(0, |t| t.running);
             (launched, position, running, run_cap)
         };
         self.repin(parent.id);
         self.launch(launched);
+        #[cfg(test)]
+        self.gates.delegation_answer.pause(parent.id).await;
         // After the launch: a caller cancelled at this await must not drop admitted jobs.
         self.sessions.note_delegation(parent.id, cx.turn).await;
 
@@ -1292,8 +1297,14 @@ impl Inner {
                 } else {
                     self.fail_unsent(child, &followups);
                 }
-                if let Some(reply) = reply {
-                    let _ = reply.send(Err(error.clone()));
+                let told = reply.is_some_and(|reply| reply.send(Err(error.clone())).is_ok());
+                if !told && cancelled.as_ref().is_none_or(|(_, silent, _)| !silent) {
+                    let status = if cancelled.is_some() {
+                        DelegationStatus::Stopped
+                    } else {
+                        DelegationStatus::Failed
+                    };
+                    Box::pin(self.tell_not_started(parent, child, status, &reason)).await;
                 }
                 return false;
             }

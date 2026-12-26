@@ -383,6 +383,7 @@ pub(crate) struct Gates {
     /// `run_spawn` of a child of this parent, after its launch and before it
     /// takes the spawn off the registry (where a late stop lands).
     pub(crate) launched: crate::test_gate::Gate,
+    pub(crate) delegation_answer: crate::test_gate::Gate,
 }
 
 /// The set of sessions the broker holds something for (see [`Inner`]).
@@ -907,7 +908,7 @@ impl SessionHooks for Hooks {
             }
             st.away.insert(session, state::Away::Stopped);
             st.drop_batch(session);
-            st.take_mail(session);
+            inner.tell_senders(session, st.take_mail(session));
             inner.interest_changed(&st, session);
         }
     }
@@ -1086,9 +1087,11 @@ impl Broker {
         let mut state = self.inner.state.lock();
         for (id, title) in recipients {
             if force {
-                for mail in state.take_mail(id) {
+                let gone = state.take_mail(id);
+                for (mail, _) in &gone {
                     tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail for forced worktree removal");
                 }
+                self.inner.tell_senders(id, gone);
                 self.inner.interest_changed(&state, id);
             } else if state.mail.contains_key(&id) {
                 return Err(ServiceError::conflict(format!(

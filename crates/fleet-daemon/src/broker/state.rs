@@ -1357,6 +1357,8 @@ pub(crate) struct Mail {
     pub(crate) from: SessionId,
     pub(crate) text: String,
     pub(crate) authority: Option<QueuedAuthority>,
+    /// The agent may have it from an earlier send. Never taken back.
+    pub(crate) may_have: bool,
 }
 
 struct MailClaim {
@@ -2411,6 +2413,13 @@ impl State {
             .is_some_and(|claim| claim.token == token)
     }
 
+    /// Whether the agent may have the mail of this claim. `None`: an old claim.
+    pub(super) fn claim_was_sent(&self, to: SessionId, token: Life) -> Option<bool> {
+        let claim = self.mail_claims.get(&to).filter(|c| c.token == token)?;
+        let refused = Some(MailVerdict::Refused);
+        Some(matches!(claim.phase, MailPhase::Submitting { outcome, .. } if outcome != refused))
+    }
+
     /// Transfers the prefix to the receipt owner and fences the old worker.
     pub(super) fn transfer_mail(&mut self, to: SessionId, token: Life) -> Option<Life> {
         if !self.mail_claim_is_current(to, token) {
@@ -2477,15 +2486,17 @@ impl State {
         mail
     }
 
-    /// Every message waiting for `to`, oldest first.
-    pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
-        self.mail_claims.remove(&to);
+    /// Every message waiting for `to`, oldest first, and whether its agent may
+    /// have it: a claimed one can be on its way.
+    pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<(Mail, bool)> {
+        let claimed = self.mail_claims.remove(&to).map_or(0, |claim| claim.count);
         self.mail_refused.remove(&to);
         self.mail_waits.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
         self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
-        taken
+        let taken = taken.into_iter().enumerate();
+        taken.map(|(at, mail)| (mail, at < claimed)).collect()
     }
 
     /// Reinserts messages that were already accepted, in their original order.
@@ -2872,6 +2883,7 @@ mod tests {
                 authority: None,
                 from: d,
                 text: "mail".into(),
+                may_have: false,
             },
             Caps::UNBOUNDED,
         )
@@ -2888,7 +2900,8 @@ mod tests {
                 Mail {
                     authority: None,
                     from: d,
-                    text: "z".into()
+                    text: "z".into(),
+                    may_have: false,
                 },
                 Caps::budget(14)
             )
@@ -2910,11 +2923,13 @@ mod tests {
                     authority: None,
                     from: d,
                     text: "a".into(),
+                    may_have: false,
                 },
                 Mail {
                     authority: None,
                     from: d,
                     text: "b".into(),
+                    may_have: false,
                 },
             ],
         );
@@ -3083,6 +3098,7 @@ mod tests {
             authority: None,
             from: d,
             text: text.into(),
+            may_have: false,
         };
         st.push_mail(me, mail("one"), small).unwrap();
         let err = st.push_mail(me, mail("two"), small).unwrap_err();

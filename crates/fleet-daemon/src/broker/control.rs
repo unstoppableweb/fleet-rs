@@ -1281,6 +1281,7 @@ impl Inner {
                 from,
                 text: text.to_owned(),
                 authority: Some(authority.clone()),
+                may_have: false,
             },
             Caps::of(&self.limits()),
         )?;
@@ -1332,6 +1333,7 @@ impl Inner {
                     from,
                     text: text.to_owned(),
                     authority: Some(authority.clone()),
+                    may_have: false,
                 },
                 Caps::of(&self.limits()),
             )?;

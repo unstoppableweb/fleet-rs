@@ -397,6 +397,7 @@ impl Inner {
                 senders: vec![child],
                 followups: Vec::new(),
             }),
+            may_have: false,
         };
         let Some(auth) = &mail.authority else { return };
         let limit = self.reach.queued_sender_floor(child, auth).await;
@@ -1551,6 +1552,7 @@ impl Inner {
             return PreparedTurn::unchanged(input);
         }
         let takes_notices = !matches!(from, TurnFrom::Agent { top_level: true });
+        let mut outside = Vec::new();
         let (entries, life, mail, mail_life, kids) = {
             let mut st = self.state.lock();
             let limits = self.limits();
@@ -1594,6 +1596,7 @@ impl Inner {
                     return true;
                 }
                 tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %session, ?floor, ?ceiling, "dropped queued mail outside sender reach");
+                outside.push((mail.clone(), Arc::new(AtomicBool::new(true))));
                 false
             });
             let kids = Self::kids_after_reports(&st, session, &entries);
@@ -1643,9 +1646,8 @@ impl Inner {
                             let consumed = Arc::clone(&consumed);
                             Box::pin(async move {
                                 let result = check().await;
-                                if result.is_err() {
-                                    consumed.store(true, Ordering::Relaxed);
-                                }
+                                // The last check counts: Fleet can repeat them all.
+                                consumed.store(result.is_err(), Ordering::Relaxed);
                                 result
                             })
                         }),
@@ -1653,6 +1655,7 @@ impl Inner {
                 }
                 (mail, refused)
             })
+            .chain(outside)
             .collect();
         let own = match from {
             TurnFrom::Person | TurnFrom::HeldPerson => InputOrigin::Person,
@@ -1868,7 +1871,9 @@ impl Inner {
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
-        if let Some(idle) = worker.finish(retry, sent_by)
+        let failed = sent.as_ref().err();
+        let lost = failed.map(|e| !e.not_sent && e.code != ErrorCode::Unauthorized);
+        if let Some(idle) = worker.finish(retry, lost, sent_by)
             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
             self.spawn_mail(session, idle);
@@ -1972,11 +1977,17 @@ struct MailWorker {
 }
 
 impl MailWorker {
-    fn finish(&mut self, keep: bool, sent_by: Option<ActorLife>) -> Option<bool> {
+    /// `lost`: the send had no success; `true` when the agent may have the mail.
+    fn finish(&mut self, keep: bool, lost: Option<bool>, by: Option<ActorLife>) -> Option<bool> {
         let token = self.token.take()?;
         let mut st = self.inner.state.lock();
+        let was_sent = st.claim_was_sent(self.session, token)?;
+        let head = st.mail.get_mut(&self.session)?.front_mut()?;
+        head.may_have |= was_sent || lost == Some(true);
+        let lost = lost.filter(|_| !keep).map(|may| (head.clone(), may));
         let idle = st.finish_mail(self.session, token, keep)?;
-        if let Some(actor) = sent_by {
+        self.inner.tell_senders(self.session, Vec::from_iter(lost));
+        if let Some(actor) = by {
             self.inner.arm_mail_wait(&mut st, self.session, actor);
         }
         self.inner.interest_changed(&st, self.session);
@@ -1987,7 +1998,7 @@ impl MailWorker {
 impl TurnClaim for MailWorker {
     fn commit(mut self: Box<Self>) {
         let actor = self.receipt_actor.take();
-        if let Some(idle) = self.finish(false, actor) {
+        if let Some(idle) = self.finish(false, None, actor) {
             self.inner.spawn_mail(self.session, idle);
         }
     }
@@ -2008,7 +2019,7 @@ impl TurnClaim for MailWorker {
 
     fn retire_unknown_mail(mut self: Box<Self>, wake_tail: bool) {
         let actor = self.receipt_actor.take().filter(|_| wake_tail);
-        let _ = self.finish(false, actor);
+        let _ = self.finish(false, Some(true), actor);
     }
 
     fn restore_after_unknown_dispatch(self: Box<Self>) {
@@ -2018,7 +2029,7 @@ impl TurnClaim for MailWorker {
 
 impl Drop for MailWorker {
     fn drop(&mut self) {
-        if let Some(idle) = self.finish(!self.may_send, None) {
+        if let Some(idle) = self.finish(!self.may_send, Some(true), None) {
             if self.may_send {
                 tracing::warn!(session = %self.session, "queued mail delivery is unknown");
             }
@@ -2119,11 +2130,8 @@ impl Claim {
         } else {
             (self.mail_life.take(), std::mem::take(&mut self.mail))
         };
-        // A refused rider is consumed even if the surrounding turn fails.
-        let mail: Vec<Mail> = riders
-            .into_iter()
-            .filter_map(|(mail, refused)| (!refused.load(Ordering::Relaxed)).then_some(mail))
-            .collect();
+        let unknown = matches!(disposition, ClaimDisposition::RetireUnknownMail { .. })
+            || (self.accepting && matches!(disposition, ClaimDisposition::Consumed));
         if entries.is_empty() && mail_life.is_none() {
             return;
         }
@@ -2183,6 +2191,18 @@ impl Claim {
                 }
             }
             let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
+            let mut mail = Vec::new();
+            for (mut rider, refused) in riders {
+                // A refused rider is consumed even if the surrounding turn fails.
+                let refused = refused.load(Ordering::Relaxed);
+                let restored = matches!(disposition, ClaimDisposition::RestoreWithoutWake);
+                rider.may_have |= restored && !refused;
+                if !refused && !unknown {
+                    mail.push(rider);
+                } else if mail_idle.is_some() {
+                    inner.tell_senders(self.session, vec![(rider, !refused)]);
+                }
+            }
             if let ClaimDisposition::RetireUnknownMail { wake_tail } = disposition {
                 if wake_tail
                     && mail_idle.is_some()
