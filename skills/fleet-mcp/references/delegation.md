@@ -307,7 +307,8 @@ that waits behind the run, for a slot or for a live session, or with a new deleg
 its first input is committed, is not sent: `unsent_followups` lists each `followup_id` for
 `delegate`, and the sender's transcript gets a notice. A message that was added to the first
 task of a new delegate counts as delivered with the first input of the agent. If a start
-fails without a stop, the notice comes after the next start of Fleet.
+fails without a stop, Fleet writes the notice at once. When Fleet shuts down, the next
+start writes the notice.
 
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
 `true`), `next_turn` (default `false`). Set `next_turn: true` to skip steering

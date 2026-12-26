@@ -604,6 +604,14 @@ impl Inner {
         tokio::spawn(fail_held(self.deps.store.clone(), followups.to_vec()));
     }
 
+    /// Tells the senders of `followups` that a failed start did not take them,
+    /// without adding already-admitted IDs to a concurrent stop answer.
+    pub(super) fn fail_unsent(&self, followups: &[Uuid]) {
+        if !followups.is_empty() && !self.closing() {
+            tokio::spawn(fail_held(self.deps.store.clone(), followups.to_vec()));
+        }
+    }
+
     /// The same for the messages that came until now and are on their way to
     /// the harness: neither the run nor the queue has them.
     pub(super) fn tell_held(self: &Arc<Self>, child: SessionId) {

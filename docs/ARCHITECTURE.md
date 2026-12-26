@@ -10178,8 +10178,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   it later, and writes a notice to the sender's transcript. A tree stop does the
   same. A message that was added to the first task of a new delegate counts as
   delivered with the first input of the agent. If a start fails without a stop,
-  or fleetd shuts down, the next start of fleetd writes the notice. A stop also ends
-  a scheduled send that was due
+  fleetd writes the notice at once. When fleetd shuts down, the next start writes
+  the notice. A stop also ends a scheduled send that was due
   and that Fleet already holds back for the session, as failed; a repeating one keeps
   its next date. A pending handoff stays.
   The same `scope` applies to interrupt. Completion

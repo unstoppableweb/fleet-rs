@@ -12847,6 +12847,212 @@ async fn cutover_merged_first_task_message_runs_once_without_notice() {
     .unwrap();
 }
 
+/// Start fails before the child session row exists: one notice at once, still one after restart.
+#[tokio::test]
+async fn cutover_rowless_launch_failure_tells_merged_followup_sender_once() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let mut rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let (blocker, child, _sent) =
+            queue_first_task_with_followup(&rig, root, LONG, "too late").await;
+        let (granted, release) = rig.inner().gates.launch_granted.arm(root);
+        rig.finish(root, blocker).await;
+        assert_eq!(granted.await.unwrap(), child);
+        {
+            let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+            db.execute_batch(
+                "CREATE TABLE refused_launch (id BLOB PRIMARY KEY);
+                 CREATE TRIGGER refuse_launch BEFORE INSERT ON sessions
+                 WHEN NEW.id IN (SELECT id FROM refused_launch)
+                 BEGIN SELECT RAISE(ABORT, 'synthetic session creation refusal'); END;",
+            )
+            .unwrap();
+            db.execute("INSERT INTO refused_launch VALUES (?1)", [child.as_uuid()])
+                .unwrap();
+        }
+        release.send(()).unwrap();
+        wait_for_unsent(&rig, root, 1).await;
+        assert!(
+            rig.kernel
+                .sessions
+                .get_optional(child)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        rig.restart().await;
+        wait_for_unsent(&rig, root, 1).await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+/// Harness fails after the child session row exists: one notice at once, agent gets nothing.
+#[tokio::test]
+async fn cutover_open_failure_after_session_row_tells_merged_followup_sender_once() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let (blocker, child, _sent) =
+            queue_first_task_with_followup(&rig, root, LONG, "too late").await;
+        *rig.probe.fail_open.lock() = Some(child);
+        rig.finish(root, blocker).await;
+        let end = settled_record(&rig, root, child).await;
+        assert_eq!(end.status, DelegationStatus::Failed);
+        assert!(
+            rig.kernel
+                .sessions
+                .get_optional(child)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        wait_for_unsent(&rig, root, 1).await;
+        assert_eq!(rig.user_texts(child).await.len(), 0);
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+/// Restart while a merged first-task message is still held after the session row: one notice.
+#[tokio::test]
+async fn cutover_restart_tells_merged_followup_sender_once_after_session_row() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let mut rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let (blocker, child, sent) =
+            queue_first_task_with_followup(&rig, root, LONG, "too late").await;
+        let id: uuid::Uuid = sent["followup_id"].as_str().unwrap().parse().unwrap();
+        let (before_commit, release) = rig.kernel.sessions.before_owned_input_commit().arm(child);
+        rig.finish(root, blocker).await;
+        before_commit.await.unwrap();
+        assert!(
+            rig.kernel
+                .sessions
+                .get_optional(child)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(followup_outcome(&rig, id).await, "held");
+        wait_for_unsent(&rig, root, 0).await;
+        rig.inner().deps.shutdown.cancel();
+        release.send(()).unwrap();
+        rig.restart().await;
+        assert_eq!(followup_outcome(&rig, id).await, "requires_new_request");
+        wait_for_unsent(&rig, root, 1).await;
+        let page = PageRequest::first(500);
+        let items = rig.kernel.sessions.transcript(root, page).await.unwrap();
+        let text = format!("{:?}", items.items);
+        assert!(text.contains("not admitted before restart"));
+        let texts = rig.user_texts(child).await.concat();
+        assert!(!texts.contains("too late"));
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+/// Tree stop from an ancestor of the parent after the child session row and before commit.
+#[tokio::test]
+async fn cutover_ancestor_tree_stop_takes_a_merged_first_task_message_after_session_row() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 3,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let parent = rig.long_delegate(root).await;
+        let (blocker, child, _sent) =
+            queue_first_task_with_followup(&rig, parent, LONG, "too late").await;
+        let (before_commit, release) = rig.kernel.sessions.before_owned_input_commit().arm(child);
+        rig.finish(parent, blocker).await;
+        before_commit.await.unwrap();
+        assert!(
+            rig.kernel
+                .sessions
+                .get_optional(child)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let inner = rig.inner();
+        let ctx = RequestCtx::internal();
+        let scope = StopScope::Tree;
+        let stop = RequestBody::StopSession { id: root, scope };
+        let go = async {
+            wait_for(
+                "the ancestor tree stop to cancel the grandchild",
+                || async {
+                    let state = inner.state.lock();
+                    let launch = &state.trees[&root].spawning[&child];
+                    launch.cancel.is_cancelled().then_some(())
+                },
+            )
+            .await;
+            release.send(()).unwrap();
+        };
+        tokio::join!(rig.kernel.handle(&ctx, stop), go).0.unwrap();
+        let end = settled_record(&rig, parent, child).await;
+        assert_eq!(end.status, DelegationStatus::Stopped);
+        wait_for_unsent(&rig, parent, 1).await;
+        let texts = rig.user_texts(child).await.concat();
+        assert!(!texts.contains("too late"));
+        wait_for_unsent(&rig, parent, 1).await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+/// Follow-up to a finished, parked delegate whose reopen fails: one notice at once.
+#[tokio::test]
+async fn cutover_followup_reopen_failure_tells_sender_once() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(quiet()).await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let child = rig.long_delegate(root).await;
+        rig.finish(root, child).await;
+        rig.actor_idle(child).await;
+        rig.kernel.sessions.park(child).await.unwrap();
+        *rig.probe.fail_open.lock() = Some(child);
+        let message = json!({"delegate": child, "message": "too late"});
+        rig.tool(root, "fleet_delegate_message", message).await;
+        let end = wait_for("the failed follow-up settlement", || async {
+            let rec = record(&rig, root, child).await;
+            (rec.generation == 2 && rec.status.is_terminal()).then_some(rec)
+        })
+        .await;
+        assert_eq!(end.status, DelegationStatus::Failed);
+        wait_for_unsent(&rig, root, 1).await;
+        let texts = rig.user_texts(child).await.concat();
+        assert!(!texts.contains("too late"));
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
 /// A reopen retry of the first turn preserves the merged follow-up IDs until commit.
 #[tokio::test]
 async fn cutover_reopen_of_first_turn_keeps_merged_followup_ids() {
@@ -13462,8 +13668,8 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
         assert!(!retry_owner(&rig, parent).await.slot_held);
         assert_eq!(record(&rig, root, parent).await.generation, 1);
-        // The stop also ends the send of "continue", which had not begun.
-        let unsent = stop || status == DelegationStatus::Stopped;
+        // A stop, or the failed start, also ends the send of "continue".
+        let unsent = stop || status != DelegationStatus::Completed;
         wait_for_unsent(&rig, root, usize::from(unsent)).await;
         if status == DelegationStatus::Completed {
             assert_eq!(rig.queued(root), [parent]);
@@ -17425,6 +17631,7 @@ async fn cutover_followup_reopen_deadline_settles_without_sending() {
             Some("reopen_timeout")
         );
         assert_eq!(rig.kernel.broker.tree_stats(parent).active, 0);
+        wait_for_unsent(&rig, parent, 1).await;
         release_settlement.send(()).unwrap();
         release_load.send(()).unwrap();
         assert!(reopen.await.unwrap().resumed.contains(&child));
