@@ -5660,12 +5660,13 @@ updates instead:
   merge base moves only if the base newly contains some of HEAD's commits), one
   whose count changed, or that has no provenance yet (it committed since the
   last pass, or is new), rescans alone; a non-fast-forward move, a replaced
-  base or older git re-marks the repository's worktrees. For tracking, overflow
-  and the initial boot batch, leased rows keep Background priority. Other rows
-  use the lowest status queue. At most two sweep scans run at once so a batch
-  cannot fill a large Git budget. A normal mark promotes a queued sweep key.
-  After lost file events, the status of an idle worktree can be old until its
-  page is opened or gets the focus.
+  base or older git re-marks the repository's worktrees. Each group of worktrees
+  (the boot batch, tracking, lost events, the names in a watcher event, a
+  metadata check) goes through one rule: leased rows keep Background priority,
+  and the others use the lowest status queue. At most two sweep scans run at
+  once, so a group cannot fill a large Git budget. A request for one worktree
+  (its page opens or gets the focus, a refresh, the end of a turn) promotes it.
+  Until then the status of an idle worktree in this queue can be old.
   The resolved base is kept per repository, so a worktree created into a
   repository that already has one copies it with no ref walk (only the first
   worktree of a repository pays a tracking pass), and creates do that work

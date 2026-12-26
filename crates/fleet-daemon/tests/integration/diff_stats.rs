@@ -2007,16 +2007,18 @@ async fn overflow_sweeps_idle_checkouts_and_prioritizes_the_lease() -> TestResul
     init_source(&source)?;
     let project = env.add_project(&source).await?;
     let mut ids = Vec::new();
-    for branch in ["one", "two", "live", "three", "four"] {
+    for branch in ["one", "two", "three", "four", "live"] {
         let id = env.create_branch(project.id, branch).await?;
         wait_status(&env.kernel, id).await?;
         ids.push(id);
     }
     let service = &env.kernel.worktrees;
-    let live = ids[2];
+    let live = ids[4];
+    let live_path = service.get(live).await?.path;
     let lease = service.lease(live)?;
     tokio::time::timeout(WAIT, service.wait_for_status_idle()).await?;
     let before = env.log.dirs_of("status");
+    let calls = env.log.entries().len();
     let log = env.root.join("waves");
     let _trace = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
@@ -2027,7 +2029,7 @@ async fn overflow_sweeps_idle_checkouts_and_prioritizes_the_lease() -> TestResul
     let mut sub = env.subscribe()?;
     let mut idle_events = env.subscribe()?;
     std::fs::write(service.get(ids[0]).await?.path.join("root.txt"), "edit")?;
-    std::fs::write(service.get(live).await?.path.join("root.txt"), "new")?;
+    std::fs::write(live_path.join("root.txt"), "new")?;
     env.watch
         .emit(&project.mirror_path, fleet_git::WatchEvent::Overflow)
         .await;
@@ -2035,11 +2037,35 @@ async fn overflow_sweeps_idle_checkouts_and_prioritizes_the_lease() -> TestResul
     let changed = wait_status_event(&mut idle_events, ids[0], "idle checkout").await?;
     assert_eq!(changed.unstaged, 1);
     tokio::time::timeout(WAIT, service.wait_for_status_idle()).await?;
+    // It does not wait behind the idle checkouts: at most two of them start first.
+    let entries = env.log.entries();
+    let mut scans = entries[calls..].iter().filter(|(_, name)| name == "status");
+    let place = scans.position(|(dir, _)| *dir == live_path);
+    assert!(place.is_some_and(|place| place <= 2), "{place:?}");
     let after = env.log.dirs_of("status");
     assert_eq!(before.len(), ids.len());
     for (path, count) in before {
         assert_eq!(after[&path], count + 1);
     }
+    // Changes that the watcher names take the same way, also beside an overflow.
+    let mut names = Vec::new();
+    for id in ids {
+        let path = service.get(id).await?.path;
+        names.push(path.file_name().ok_or("name")?.to_string_lossy().into());
+    }
+    env.watch
+        .emit(
+            &project.mirror_path,
+            fleet_git::WatchEvent::WorktreesDirty(names),
+        )
+        .await;
+    crate::wait::wait_for("the group of names", || async {
+        let waves = std::fs::read_to_string(&log).ok()?;
+        waves
+            .contains("cause=\"names\" background=1 sweep=4")
+            .then_some(())
+    })
+    .await;
     let waves = std::fs::read_to_string(log)?;
     assert!(
         waves.contains("cause=\"overflow\" background=1 sweep=4"),

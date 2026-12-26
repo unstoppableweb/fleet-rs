@@ -274,10 +274,9 @@ impl Inner {
         for (id, _, common) in &claimed {
             self.ensure_user_diff_base_for_id(common, *id).await;
         }
-        for (id, path, _) in claimed {
-            // Its fingerprint (if any) was taken from the old location.
-            self.scheduler.mark_dirty(id, path, Priority::Background);
-        }
+        // The fingerprints (if any) were taken from the old locations.
+        let claimed = claimed.into_iter().map(|(id, path, _)| (id, path));
+        self.mark_group("claimed", 0, claimed.collect());
     }
 
     /// The vetting context of every project these rows belong to.
@@ -506,11 +505,11 @@ impl Inner {
                 })
                 .collect()
         };
-        for ((id, path), changed) in check_each(targets, fingerprint_moved, CHECK_DEADLINE).await {
-            if changed == Some(true) {
-                self.scheduler.mark_dirty(id, path, Priority::Background);
-            }
-        }
+        let checked = check_each(targets, fingerprint_moved, CHECK_DEADLINE).await;
+        let moved = checked
+            .into_iter()
+            .filter(|(_, moved)| *moved == Some(true));
+        self.mark_group("moved", 0, moved.map(|(target, _)| target).collect());
     }
 
     /// Catches up a watcher that became live after its batch stopped waiting.
@@ -551,9 +550,7 @@ impl Inner {
                     .map(|e| (e.row.id, e.row.path.clone()))
                     .collect()
             };
-            for (id, path) in unverified {
-                self.scheduler.mark_dirty(id, path, Priority::Background);
-            }
+            self.mark_group("unverified", 0, unverified);
             if !run.again() {
                 break;
             }

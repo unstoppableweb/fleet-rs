@@ -1009,11 +1009,12 @@ impl Inner {
                 })
                 .collect()
         };
-        for (id, path) in targets {
-            self.scheduler.mark_dirty(id, path, Priority::Background);
-        }
+        self.mark_group("names", 0, targets);
     }
 
+    /// Every group of worktrees goes through here, whatever found it. The ones
+    /// in use keep their priority. The others take the slow queue, so a group
+    /// never fills the Git budget; a request for one worktree lifts it out.
     pub(super) fn mark_group(
         &self,
         cause: &str,
@@ -1028,7 +1029,9 @@ impl Inner {
             .collect()
         };
         let (background, sweep) = (live.len(), idle.len());
-        tracing::info!(cause, background, sweep, ref_events, "status group");
+        if background + sweep > 1 {
+            tracing::info!(cause, background, sweep, ref_events, "status group");
+        }
         for (id, path) in live {
             self.scheduler.mark_dirty(id, path, Priority::Background);
         }
@@ -1190,9 +1193,7 @@ impl Inner {
                 })
                 .collect()
         };
-        for (id, path) in targets {
-            self.scheduler.mark_dirty(id, path, Priority::Background);
-        }
+        self.mark_group("names", 0, targets);
     }
 
     /// Marks every ready attached worktree of the repository dirty.
