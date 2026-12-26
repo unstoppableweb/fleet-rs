@@ -377,6 +377,24 @@ async fn dedicated_metadata_redacts_the_credential() {
         caps.contains("agent [redacted]") && !caps.contains(&value),
         "unsafe metadata"
     );
+
+    // The vendor key goes back to the agent as it came, also when it has the
+    // text of the credential.
+    let key = "0".repeat(16);
+    let agent = mock("mock")
+        .max_sessions_per_process(1)
+        .env("MOCK_SYSTEM_PROMPT", "1")
+        .env("MOCK_SYSTEM_PROMPT_KEY", key.as_str());
+    let (driver, _) = driver(vec![agent]);
+    let mut request = dedicated_spec("mock");
+    request.system_prompt_append = Some("Be brief.".into());
+    let (session, mut stream) = open_spec(&driver, request).await.unwrap();
+    let events = run_turn(&session, &mut stream, "meta").await;
+    let sent = assistant_texts(&events).pop().unwrap();
+    let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    let expected = serde_json::json!({ key.as_str(): {"systemPrompt": {"append": "Be brief."}} });
+    assert_eq!(sent, expected);
+    driver.shutdown().await;
 }
 
 #[tokio::test]
@@ -5343,12 +5361,61 @@ async fn model_messages_hold_no_endpoint_secret() {
         "the agent did not take model `gone-[redacted]`",
         "offers no model matching `gone-[redacted]`; the agent keeps its own",
         "offers no model matching `gone-[redacted]`\")",
-        "(code -32603); the agent keeps its own",
-        "did not switch the model to `fast-[redacted]`",
+        "message: \"setting the model to `fast-[redacted]` failed: protocol error: session/set_config_option failed (code -32603); the agent keeps its own\"",
+        "message: \"the agent did not switch the model to `fast-[redacted]`; the agent keeps its own\"",
     ] {
         assert!(seen.contains(text), "{text}: {seen}");
     }
     assert!(!seen.contains("route-token"), "{seen}");
+}
+
+#[tokio::test]
+async fn menus_hold_no_endpoint_secret_and_a_choice_sends_the_agents_id() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("off,fleet_harness_acp=warn")
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let agent = routed_mock("mock")
+        .env("MOCK_COMMANDS", "1")
+        .env("MOCK_MODELS", "1")
+        .env("MOCK_SELECT_VALUE", "tiny-route-token")
+        .env("MOCK_MENU_TEXT", "route-token");
+    let (driver, _) = driver(vec![agent]);
+    let (session, mut stream) = open_spec(&driver, routed_spec("mock")).await.unwrap();
+
+    let report = next_report(&mut stream).await;
+    let commands: Vec<_> = report
+        .commands
+        .iter()
+        .map(|c| (c.name.as_str(), &*c.description, &*c.argument_hint))
+        .collect();
+    let review = ("review", "Review [redacted] now", "<[redacted]>");
+    assert_eq!(commands, [review]);
+    let log = log_text(&log);
+    assert!(!log.contains("route-token"), "{log}");
+
+    let models = driver.models(Some("mock")).await;
+    let models: Vec<_> = models.iter().map(|m| (m.id.as_str(), &*m.name)).collect();
+    let expected = [
+        ("fast", "Fast"),
+        ("smart", "Smart"),
+        ("a-route-token", "Model [redacted]"),
+        ("b-route-token", "Model [redacted]"),
+    ];
+    assert_eq!(models, expected);
+    let selects = driver.observed_select_options(Some("mock"), None).unwrap();
+    assert_eq!(selects.len(), 1);
+    assert_eq!(selects[0].name, "Compaction model[redacted]");
+    let value = &selects[0].values[0];
+    let value = (value.id.as_str(), value.name.as_str());
+    assert_eq!(value, ("tiny-route-token", "Compact[redacted]"));
+
+    session.set_model("b-route-token".into()).await.unwrap();
+    let events = run_turn(&session, &mut stream, "model").await;
+    assert_eq!(assistant_texts(&events).pop().unwrap(), "b-route-token");
+    driver.shutdown().await;
 }
 
 #[tokio::test]

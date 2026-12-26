@@ -903,6 +903,7 @@ mod tests {
             parent: None,
             native_id: Some("S-ITEM-NATIVE-ID".into()),
             order: None,
+            hosted_message_id: None,
         }
     }
 

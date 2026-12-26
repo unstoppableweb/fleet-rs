@@ -603,7 +603,7 @@ pub(crate) fn short_hash(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(windows)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1088,7 +1088,7 @@ mod tests {
         assert_eq!(valid.item(&server_id).unwrap().state, ImportState::Conflict);
     }
 
-    fn write_sample_canopy(root: &Path, server_ids: &[(&str, &str)]) {
+    pub(crate) fn write_sample_canopy(root: &Path, server_ids: &[(&str, &str)]) {
         use serde_json::json;
 
         let skill_dir = root.join("skills/custom%3Aapp/demo");

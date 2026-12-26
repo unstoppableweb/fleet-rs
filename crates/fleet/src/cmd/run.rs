@@ -130,7 +130,9 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
 
 async fn github(ctx: &Ctx, command: crate::cli::GhCommand) -> ExitCode {
     use crate::cli::{GhCommand, GhPrCommand};
-    use fleet_core::pull_request::{PR_VIEW_FIELDS, github_repo_parts};
+    use fleet_core::pull_request::{
+        EXTERNAL_ROOT_GITHUB_REFUSAL, PR_VIEW_FIELDS, github_repo_parts,
+    };
     use fleet_protocol::response::GithubRead;
 
     let GhCommand::Pr {
@@ -166,11 +168,21 @@ async fn github(ctx: &Ctx, command: crate::cli::GhCommand) -> ExitCode {
         )
     };
     let result = tokio::time::timeout(std::time::Duration::from_secs(65), request).await;
-    let Ok(Some(Ok(ResponseBody::GithubRead(read)))) = result else {
-        out::note(
-            "Cannot read the pull request. Check the running daemon, local access and GitHub account.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.",
-        );
-        return ExitCode::from(70);
+    let read = match result {
+        Ok(Some(Ok(ResponseBody::GithubRead(read)))) => read,
+        Ok(Some(Err(fleet_client::ClientError::Daemon(error))))
+            if error.code == ErrorCode::Unauthorized
+                && error.message == EXTERNAL_ROOT_GITHUB_REFUSAL =>
+        {
+            out::note(EXTERNAL_ROOT_GITHUB_REFUSAL);
+            return ExitCode::from(70);
+        }
+        _ => {
+            out::note(
+                "Cannot read the pull request. Check the running daemon, local access and GitHub account.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.",
+            );
+            return ExitCode::from(70);
+        }
     };
     match read {
         GithubRead::View { login, fields } => {

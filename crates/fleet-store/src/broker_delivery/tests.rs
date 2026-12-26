@@ -68,6 +68,7 @@ fn record(
     status: DelegationStatus,
 ) -> Delegation {
     let result = DelegationResult {
+        unconfirmed_children: Vec::new(),
         generation,
         status,
         item: None,
@@ -2749,6 +2750,8 @@ async fn keyed_input(
         owner,
         InputConditions {
             send: Some(SendBinding {
+                hosted: false,
+                hosted_message: None,
                 key: [7; 32],
                 request: ownership::fingerprint(text).unwrap(),
             }),
@@ -3441,6 +3444,7 @@ async fn reopen_marker_clears_when_exact_settlement_wins_before_install() {
                 record: stopped,
                 owner: begun.key,
                 report: false,
+                restart: false,
             }
         };
         write(&store, settlement).await.unwrap();
@@ -3500,6 +3504,211 @@ async fn restart_settles_an_unused_charged_start_once() {
             })
             .unwrap();
     }
+    close(store).await;
+}
+
+#[tokio::test]
+async fn restart_input_committed_ignores_unsent_continuation_mark() {
+    for (continued, expected) in [
+        (false, "daemon_restarted"),
+        (true, "daemon_restarted_again"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fleet.db");
+        let (store, _issuer, running, accepted) = charged_input_fixture(&path).await;
+        let key = GenerationId::from(&running);
+        let turn = accepted.turn.unwrap().turn;
+        assert_eq!(accepted.phase, OwnerPhase::InputCommitted);
+        write_cmd(&store, WriteCmd::ClaimRestartTurn(key.child, turn))
+            .await
+            .unwrap();
+        close(store).await;
+        let db = Connection::open(&path).unwrap();
+        let data = serde_json::json!({
+            "interrupted": { "mid_turn": true, "continued": continued }
+        })
+        .to_string();
+        db.execute(
+            "UPDATE sessions SET data = ?2 WHERE id = ?1",
+            params![key.child.as_bytes(), data],
+        )
+        .unwrap();
+        drop(db);
+
+        let store = open(&path);
+        let import = cutover::activate_store(&store).await.unwrap();
+        for now in [Timestamp(20), Timestamp(30)] {
+            let errors = cutover::recover_generations_after_restart(&store, import, now, [])
+                .await
+                .unwrap();
+            assert_eq!(errors, [], "continued={continued}");
+            store
+                .read_blocking(|conn| {
+                    let owner = owner_snapshot(conn, key.child)?.unwrap();
+                    assert_eq!(owner.phase, OwnerPhase::Idle);
+                    assert!(!owner.slot_held && owner.turn.is_none());
+                    assert_eq!(crate::sessions::restart_turn(conn, key.child)?, None);
+                    let receipt = generation(conn, key)?.unwrap();
+                    assert_eq!(receipt.state, GenerationState::Settled);
+                    assert_eq!(receipt.record.status, DelegationStatus::Stopped);
+                    assert_eq!(
+                        receipt.record.reason.as_deref(),
+                        Some(expected),
+                        "continued={continued}"
+                    );
+                    let reports = unread(conn, key.parent, None, 2)?;
+                    assert_eq!(reports.len(), 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        close(store).await;
+    }
+}
+
+#[tokio::test]
+async fn restart_unused_reservation_clears_unsent_continuation_mark() {
+    for (continued, expected) in [
+        (false, "daemon_restarted"),
+        (true, "daemon_restarted_again"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fleet.db");
+        let (store, _issuer, running, reserved) = charged_reservation_fixture(&path).await;
+        let key = GenerationId::from(&running);
+        let claimed = TurnId::new();
+        assert_eq!(reserved.phase, OwnerPhase::Reserved);
+        assert!(reserved.slot_held && reserved.turn.is_none());
+        write_cmd(&store, WriteCmd::ClaimRestartTurn(key.child, claimed))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .read_blocking(|conn| crate::sessions::restart_turn(conn, key.child))
+                .unwrap(),
+            Some(claimed)
+        );
+        close(store).await;
+        let db = Connection::open(&path).unwrap();
+        let data = serde_json::json!({
+            "interrupted": { "mid_turn": true, "continued": continued }
+        })
+        .to_string();
+        db.execute(
+            "UPDATE sessions SET data = ?2 WHERE id = ?1",
+            params![key.child.as_bytes(), data],
+        )
+        .unwrap();
+        drop(db);
+
+        let store = open(&path);
+        let import = cutover::activate_store(&store).await.unwrap();
+        for now in [Timestamp(20), Timestamp(30)] {
+            let errors = cutover::recover_generations_after_restart(&store, import, now, [])
+                .await
+                .unwrap();
+            assert_eq!(errors, [], "continued={continued}");
+            store
+                .read_blocking(|conn| {
+                    let owner = owner_snapshot(conn, key.child)?.unwrap();
+                    assert_eq!(owner.phase, OwnerPhase::Idle);
+                    assert!(!owner.slot_held && owner.turn.is_none());
+                    assert_eq!(
+                        crate::sessions::restart_turn(conn, key.child)?,
+                        None,
+                        "continued={continued}"
+                    );
+                    let receipt = generation(conn, key)?.unwrap();
+                    assert_eq!(receipt.state, GenerationState::Settled);
+                    assert_eq!(receipt.record.status, DelegationStatus::Stopped);
+                    assert_eq!(
+                        receipt.record.reason.as_deref(),
+                        Some(expected),
+                        "continued={continued}"
+                    );
+                    let reports = unread(conn, key.parent, None, 2)?;
+                    assert_eq!(reports.len(), 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        close(store).await;
+    }
+}
+
+#[tokio::test]
+async fn live_settle_unused_keeps_restart_mark_while_recovery_clears_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("live.db");
+    let (store, _issuer, running, reserved) = charged_reservation_fixture(&path).await;
+    let key = GenerationId::from(&running);
+    let claimed = TurnId::new();
+    write_cmd(&store, WriteCmd::ClaimRestartTurn(key.child, claimed))
+        .await
+        .unwrap();
+    let operation = Uuid::now_v7();
+    let stopped = record(
+        running.parent,
+        key.child,
+        running.generation,
+        DelegationStatus::Stopped,
+    );
+    write(
+        &store,
+        Write::SettleUnused {
+            operation,
+            record: stopped.clone(),
+            owner: reserved.key,
+            report: true,
+            restart: false,
+        },
+    )
+    .await
+    .unwrap();
+    store
+        .read_blocking(|conn| {
+            let owner = owner_snapshot(conn, key.child)?.unwrap();
+            assert_eq!(owner.phase, OwnerPhase::Idle);
+            assert!(!owner.slot_held);
+            assert_eq!(
+                crate::sessions::restart_turn(conn, key.child)?,
+                Some(claimed)
+            );
+            Ok(())
+        })
+        .unwrap();
+    refused_write(
+        &store,
+        Write::SettleUnused {
+            operation,
+            record: stopped,
+            owner: reserved.key,
+            report: true,
+            restart: true,
+        },
+    )
+    .await;
+    close(store).await;
+
+    let recovery_path = directory.path().join("recovery.db");
+    let (store, _issuer, running, _reserved) = charged_reservation_fixture(&recovery_path).await;
+    let key = GenerationId::from(&running);
+    write_cmd(&store, WriteCmd::ClaimRestartTurn(key.child, TurnId::new()))
+        .await
+        .unwrap();
+    close(store).await;
+    let store = open(&recovery_path);
+    let import = cutover::activate_store(&store).await.unwrap();
+    let errors = cutover::recover_generations_after_restart(&store, import, Timestamp(20), [])
+        .await
+        .unwrap();
+    assert_eq!(errors, []);
+    store
+        .read_blocking(|conn| {
+            assert_eq!(crate::sessions::restart_turn(conn, key.child)?, None);
+            Ok(())
+        })
+        .unwrap();
     close(store).await;
 }
 
@@ -4780,6 +4989,7 @@ mod parked_timeout {
         stopped.reason = Some("stopped_by_parent".into());
         stopped.notified = true;
         stopped.push_result(DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: parked.id.generation,
             status: stopped.status,
             reason: stopped.reason.clone(),
@@ -8605,6 +8815,535 @@ async fn rejected_settlement_preserves_prior_report_and_allows_quarantine() {
                 GenerationState::Quarantined
             );
             assert!(generation(conn, missing)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    close(store).await;
+}
+
+#[tokio::test]
+async fn materialized_launch_keeps_followups_held_until_first_input_commit() {
+    use fleet_core::SessionSpeed;
+    use fleet_core::model::{HarnessKind, HarnessRef, NativeRef, PermissionMode, SessionState};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let parent = SessionId::new();
+    let child = SessionId::new();
+    let conn = fixture(&path, crate::migrate::STEPS.len(), &[parent]);
+    drop(conn);
+    let (store, issuer) = open_reserved(&path);
+    cutover::activate_store(&store).await.unwrap();
+
+    let followup = Uuid::now_v7();
+    write(
+        &store,
+        Write::HoldFollowup {
+            id: followup,
+            sender: parent,
+            target: child,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut pending = record(parent, child, 1, DelegationStatus::Running);
+    pending.phase = DelegationPhase::Starting;
+    let grant = issuer.grant(&pending);
+    let lineage = store
+        .read_blocking(|conn| launch_lineage(conn, parent, parent))
+        .unwrap()
+        .unwrap();
+    let admission = Box::new(LaunchAdmission {
+        operation: Uuid::now_v7(),
+        record: pending,
+        reservation: grant.proof(),
+        lineage,
+        followups: Arc::from([followup]),
+    });
+    write(&store, Write::IssueLaunch(admission.clone()))
+        .await
+        .unwrap();
+    let now = Timestamp::now();
+    let session = Session {
+        pinned: false,
+        open_questions: 0,
+        focus: false,
+        id: child,
+        parent: Some(parent),
+        root: parent,
+        depth: 1,
+        project_id: None,
+        worktree_id: None,
+        cwd: ".".into(),
+        harness: HarnessRef::new(HarnessKind::Fake),
+        model: None,
+        reasoning_effort: None,
+        speed: SessionSpeed::Normal,
+        permission_mode: PermissionMode::Ask,
+        endpoint: None,
+        title: "synthetic child".into(),
+        state: SessionState::Starting,
+        native: NativeRef::default(),
+        created_at: now,
+        last_active_at: now,
+        tab_order: 0,
+        hidden: false,
+        background: Vec::new(),
+        pending_plan: None,
+        mode_before_plan: None,
+        authorized_mode: None,
+        last_turn: None,
+        interrupted: None,
+        model_hold: None,
+        model_choice: None,
+        handoff: None,
+        labels: fleet_core::session_labels::SessionLabels::default(),
+        select: None,
+        native_sign_in: None,
+        checkout: None,
+    };
+    write(
+        &store,
+        Write::MaterializeLaunch {
+            admission,
+            session: Box::new(session),
+        },
+    )
+    .await
+    .unwrap();
+
+    let outcome = || {
+        store
+            .read_blocking(|conn| {
+                Ok(conn.query_row(
+                    "SELECT outcome FROM broker_delivery_owner_operations WHERE operation_id = ?1",
+                    [followup],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(outcome(), "held");
+    let held = store
+        .read_blocking(|conn| held_followups(conn, child, followup))
+        .unwrap();
+    assert_eq!(held, [followup]);
+
+    let materialized = store
+        .read_blocking(|conn| owner_snapshot(conn, child))
+        .unwrap()
+        .unwrap();
+    write(
+        &store,
+        Write::ReopenOwner(Box::new(ReopenOwner {
+            operation: Uuid::now_v7(),
+            session: child,
+            expected: materialized,
+            update: ReopenUpdate::InstallFreshLife,
+        })),
+    )
+    .await
+    .unwrap();
+    let owner = store
+        .read_blocking(|conn| owner_snapshot(conn, child))
+        .unwrap()
+        .unwrap()
+        .key;
+    let acceptance = Acceptance {
+        parent: child,
+        target: InputTarget {
+            turn: TurnId::new(),
+            steer: None,
+        },
+        input: TurnInput::text("first task\n\nmerged followup"),
+        reports: Vec::new(),
+    };
+    write(
+        &store,
+        Write::AcceptOwned {
+            operation: Uuid::now_v7(),
+            acceptance,
+            owner,
+            conditions: InputConditions {
+                followups: Arc::from([followup]),
+                ..InputConditions::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome(), "admitted");
+    let held = store
+        .read_blocking(|conn| held_followups(conn, child, followup))
+        .unwrap();
+    assert_eq!(held.len(), 0);
+    close(store).await;
+}
+
+#[tokio::test]
+async fn non_hosted_send_binding_keeps_fingerprint_bytes_and_hosted_persists_in_kv() {
+    #[derive(serde::Serialize)]
+    struct LegacySendBinding {
+        key: [u8; 32],
+        request: [u8; 32],
+    }
+
+    let key = [3_u8; 32];
+    let request = [9_u8; 32];
+    let binding = SendBinding {
+        hosted: false,
+        hosted_message: None,
+        key,
+        request,
+    };
+    let legacy = LegacySendBinding { key, request };
+    assert_eq!(
+        serde_json::to_vec(&binding).unwrap(),
+        serde_json::to_vec(&legacy).unwrap(),
+        "non-hosted SendBinding must serialize to the exact legacy fingerprint bytes"
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let session = SessionId::new();
+    let turn = TurnId::new();
+    drop(fixture(&path, 36, &[session]));
+    let store = open(&path);
+    cutover::activate_store(&store).await.unwrap();
+    let owner = install_input_life(&store, session).await;
+    let committed = cutover::commit_owned_input(
+        &store,
+        Uuid::now_v7(),
+        Acceptance {
+            parent: session,
+            target: InputTarget { turn, steer: None },
+            input: TurnInput::text("hosted prompt"),
+            reports: Vec::new(),
+        },
+        owner,
+        InputConditions {
+            send: Some(SendBinding {
+                hosted: true,
+                hosted_message: Some("web-msg-99".into()),
+                key,
+                request,
+            }),
+            ..InputConditions::default()
+        },
+        || true,
+    )
+    .await;
+    assert_eq!(committed, cutover::InputCommit::Committed);
+    let stamp = store
+        .read_blocking(move |conn| {
+            assert_eq!(
+                crate::kv::hosted_message(conn, session, turn)?,
+                Some("web-msg-99".into())
+            );
+            Ok(owner_snapshot(conn, session)?.unwrap().turn.unwrap())
+        })
+        .unwrap();
+
+    let dispatch = DispatchOwner {
+        operation: Uuid::now_v7(),
+        session,
+        owner,
+        turn: stamp,
+        attempt: DispatchAttempt::First,
+        update: DispatchUpdate::Submit,
+    };
+    write(&store, Write::DispatchOwner(Box::new(dispatch)))
+        .await
+        .unwrap();
+    write_cmd(&store, WriteCmd::ConfirmPersonStart(session, turn))
+        .await
+        .unwrap();
+    let end = EndOwner {
+        operation: Uuid::now_v7(),
+        session,
+        owner,
+        turn: stamp,
+        evidence: EndEvidence::Confirmed(DispatchAttempt::First),
+        disposition: EndDisposition::Idle,
+    };
+    write(&store, Write::EndOwner(Box::new(end))).await.unwrap();
+    store
+        .read_blocking(move |conn| {
+            assert_eq!(
+                crate::kv::hosted_message(conn, session, turn)?,
+                Some("web-msg-99".into())
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    write_cmd(&store, WriteCmd::DeleteSession(session))
+        .await
+        .unwrap();
+    store
+        .read_blocking(move |conn| {
+            assert_eq!(crate::kv::hosted_message(conn, session, turn)?, None);
+            Ok(())
+        })
+        .unwrap();
+    close(store).await;
+}
+
+#[tokio::test]
+async fn hosted_message_id_uniqueness_refuses_reuse_and_cleans_up_bindings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let session = SessionId::new();
+    let other_session = SessionId::new();
+    drop(fixture(&path, 36, &[session, other_session]));
+    let store = open(&path);
+    let import = cutover::activate_store(&store).await.unwrap();
+    let owner = install_input_life(&store, session).await;
+    let other_owner = install_input_life(&store, other_session).await;
+
+    let accept_hosted = |target_session: SessionId,
+                         target_owner: InputOwner,
+                         turn: TurnId,
+                         key: [u8; 32],
+                         request: [u8; 32],
+                         message: &str| {
+        let store = store.clone();
+        let message = message.to_owned();
+        async move {
+            cutover::commit_owned_input(
+                &store,
+                Uuid::now_v7(),
+                Acceptance {
+                    parent: target_session,
+                    target: InputTarget { turn, steer: None },
+                    input: TurnInput::text("hosted prompt"),
+                    reports: Vec::new(),
+                },
+                target_owner,
+                InputConditions {
+                    send: Some(SendBinding {
+                        hosted: true,
+                        hosted_message: Some(message),
+                        key,
+                        request,
+                    }),
+                    ..InputConditions::default()
+                },
+                || true,
+            )
+            .await
+        }
+    };
+
+    let settle = |target_session: SessionId, target_owner: InputOwner, turn: TurnId| {
+        let store = store.clone();
+        async move {
+            let stamp = store
+                .read_blocking(move |conn| {
+                    Ok(owner_snapshot(conn, target_session)?.unwrap().turn.unwrap())
+                })
+                .unwrap();
+            let dispatch = DispatchOwner {
+                operation: Uuid::now_v7(),
+                session: target_session,
+                owner: target_owner,
+                turn: stamp,
+                attempt: DispatchAttempt::First,
+                update: DispatchUpdate::Submit,
+            };
+            write(&store, Write::DispatchOwner(Box::new(dispatch)))
+                .await
+                .unwrap();
+            write_cmd(&store, WriteCmd::ConfirmPersonStart(target_session, turn))
+                .await
+                .unwrap();
+            let end = EndOwner {
+                operation: Uuid::now_v7(),
+                session: target_session,
+                owner: target_owner,
+                turn: stamp,
+                evidence: EndEvidence::Confirmed(DispatchAttempt::First),
+                disposition: EndDisposition::Idle,
+            };
+            write(&store, Write::EndOwner(Box::new(end))).await.unwrap();
+        }
+    };
+
+    // First hosted send binds the message ID to turn1 within `session`.
+    let turn1 = TurnId::new();
+    assert_eq!(
+        accept_hosted(session, owner, turn1, [1; 32], [11; 32], "web-msg-unique").await,
+        cutover::InputCommit::Committed
+    );
+    settle(session, owner, turn1).await;
+
+    // A different chat can use the same message ID independently.
+    let other_turn = TurnId::new();
+    assert_eq!(
+        accept_hosted(
+            other_session,
+            other_owner,
+            other_turn,
+            [2; 32],
+            [12; 32],
+            "web-msg-unique",
+        )
+        .await,
+        cutover::InputCommit::Committed
+    );
+    settle(other_session, other_owner, other_turn).await;
+
+    // Conflicting reuse in the same chat with a different command key is refused
+    // and leaves no durable state behind.
+    let current = store
+        .read_blocking(move |conn| Ok(owner_snapshot(conn, session)?.unwrap().key))
+        .unwrap();
+    let turn2 = TurnId::new();
+    assert_eq!(
+        accept_hosted(session, current, turn2, [3; 32], [13; 32], "web-msg-unique").await,
+        cutover::InputCommit::Refused("hosted_message_in_use".into())
+    );
+    store
+        .read_blocking(move |conn| {
+            let snap = owner_snapshot(conn, session)?.unwrap();
+            assert_eq!(snap.phase, OwnerPhase::Idle);
+            assert_eq!(snap.turn, None);
+            assert!(person_verdict(conn, session, [3; 32], [13; 32])?.is_none());
+            assert_eq!(crate::kv::hosted_message(conn, session, turn2)?, None);
+            assert_eq!(
+                crate::kv::hosted_message(conn, session, turn1)?,
+                Some("web-msg-unique".into())
+            );
+            assert_eq!(
+                crate::kv::get(
+                    conn,
+                    &crate::kv::hosted_message_owner_key(session, "web-msg-unique"),
+                )?,
+                Some(turn1.as_bytes().to_vec())
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Cleanup path 1: DefinitelyUnsent removes both forward alias and reverse binding.
+    let turn_unsent = TurnId::new();
+    assert_eq!(
+        accept_hosted(
+            session,
+            current,
+            turn_unsent,
+            [4; 32],
+            [14; 32],
+            "web-msg-retry"
+        )
+        .await,
+        cutover::InputCommit::Committed
+    );
+    let errors = cutover::recover_generations_after_restart(&store, import, Timestamp::now(), [])
+        .await
+        .unwrap();
+    assert_eq!(errors.len(), 0);
+    store
+        .read_blocking(move |conn| {
+            assert_eq!(crate::kv::hosted_message(conn, session, turn_unsent)?, None);
+            assert_eq!(
+                crate::kv::get(
+                    conn,
+                    &crate::kv::hosted_message_owner_key(session, "web-msg-retry"),
+                )?,
+                None
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Cleanup path 2: RefusePersonStart removes both forward alias and reverse binding.
+    let current = store
+        .read_blocking(move |conn| Ok(owner_snapshot(conn, session)?.unwrap().key))
+        .unwrap();
+    let turn_refused = TurnId::new();
+    assert_eq!(
+        accept_hosted(
+            session,
+            current,
+            turn_refused,
+            [5; 32],
+            [15; 32],
+            "web-msg-retry"
+        )
+        .await,
+        cutover::InputCommit::Committed
+    );
+    write_cmd(&store, WriteCmd::RefusePersonStart(session, turn_refused))
+        .await
+        .unwrap();
+    store
+        .read_blocking(move |conn| {
+            assert_eq!(
+                crate::kv::hosted_message(conn, session, turn_refused)?,
+                None
+            );
+            assert_eq!(
+                crate::kv::get(
+                    conn,
+                    &crate::kv::hosted_message_owner_key(session, "web-msg-retry"),
+                )?,
+                None
+            );
+            Ok(())
+        })
+        .unwrap();
+    let errors = cutover::recover_generations_after_restart(&store, import, Timestamp::now(), [])
+        .await
+        .unwrap();
+    assert_eq!(errors.len(), 0);
+
+    // The freed message ID can now be bound cleanly by a fresh command key.
+    let current = store
+        .read_blocking(move |conn| Ok(owner_snapshot(conn, session)?.unwrap().key))
+        .unwrap();
+    let turn_reused = TurnId::new();
+    assert_eq!(
+        accept_hosted(
+            session,
+            current,
+            turn_reused,
+            [6; 32],
+            [16; 32],
+            "web-msg-retry"
+        )
+        .await,
+        cutover::InputCommit::Committed
+    );
+    settle(session, current, turn_reused).await;
+
+    // Cleanup path 3: DeleteSession removes both forward and reverse prefixes for `session`
+    // without disturbing another session's bindings.
+    write_cmd(&store, WriteCmd::DeleteSession(session))
+        .await
+        .unwrap();
+    store
+        .read_blocking(move |conn| {
+            let forward =
+                crate::kv::entries_with_prefix(conn, &format!("remote.hosted-message/{session}/"))?;
+            let reverse = crate::kv::entries_with_prefix(
+                conn,
+                &format!("remote.hosted-message-id/{session}/"),
+            )?;
+            assert_eq!(forward.len(), 0);
+            assert_eq!(reverse.len(), 0);
+            assert_eq!(
+                crate::kv::hosted_message(conn, other_session, other_turn)?,
+                Some("web-msg-unique".into())
+            );
+            assert_eq!(
+                crate::kv::get(
+                    conn,
+                    &crate::kv::hosted_message_owner_key(other_session, "web-msg-unique"),
+                )?,
+                Some(other_turn.as_bytes().to_vec())
+            );
             Ok(())
         })
         .unwrap();

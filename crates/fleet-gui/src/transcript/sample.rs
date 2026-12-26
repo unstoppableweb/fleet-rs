@@ -103,6 +103,7 @@ fn item(body: ItemBody) -> Item {
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 

@@ -111,6 +111,8 @@ pub struct SessionEnd {
     pub ancestor: bool,
     /// A turn was cut short by the end (it never reported `turn_ended`).
     pub turn_cut: bool,
+    /// That turn was a restart continuation, which recovery does not repeat.
+    pub(crate) continued: bool,
     pub(crate) owned: Option<OwnedEnd>,
     pub(crate) unused: Option<Box<fleet_store::broker_delivery::InputOwner>>,
     pub(crate) writer_life: Option<(i64, i64)>,

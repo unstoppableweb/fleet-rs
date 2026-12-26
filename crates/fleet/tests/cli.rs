@@ -65,6 +65,8 @@ fn run_gh_pr_view_usage_and_offline() {
     ));
     assert!(help.contains("Windows sessions are refused"));
     assert!(help.contains("any repository the daemon GitHub account can read"));
+    assert!(help.contains("input from outside this computer"));
+    assert!(help.contains("before the first reply byte"));
     for extra in [&["--json", "title"][..], &["--no-start", "--json", "title"]] {
         let offline = invoke(extra);
         assert_eq!(offline.status.code(), Some(70));
@@ -128,25 +130,47 @@ async fn run_gh_pr_view_output() {
     };
     let object = json!({"headRefOid":"a".repeat(40),"title":"New title", "mergeCommit":null});
     let read = |data: Value| json!({"ok":{"type":"github_read","data":data}});
-    for (reply, code) in [
+    let external_refusal = "This chat has input from outside this computer, so Fleet does not lend its GitHub access here. Ask the person to start a new chat in the Fleet app for GitHub work.";
+    for (reply, code, expected, hidden) in [
         (
             read(json!({"kind":"view","login":"fixture-reader","fields":object})),
             0,
+            None,
+            None,
         ),
         (
             read(json!({"kind":"quota","retry_at":1_700_000_000_000_i64})),
             75,
+            Some("22:13:20 UTC"),
+            None,
         ),
-        (read(json!({"kind":"head_changed"})), 76),
+        (read(json!({"kind":"head_changed"})), 76, None, None),
         (
-            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"refused")}),
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"hidden-detail")}),
             70,
+            Some(
+                "This works only in Claude sessions now. Support for Codex and ACP sessions comes later.",
+            ),
+            Some("hidden-detail"),
+        ),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unavailable,external_refusal)}),
+            70,
+            Some("Cannot read the pull request."),
+            Some(external_refusal),
+        ),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,external_refusal)}),
+            70,
+            Some(external_refusal),
+            Some("Cannot read the pull request."),
         ),
     ] {
         let output = run_scripted_cli(&args, [(request.clone(), reply)]).await;
         assert_eq!(output.status.code(), Some(code));
+        let stderr = String::from_utf8_lossy(&output.stderr);
         if code == 0 {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("fixture-reader"));
+            assert!(stderr.contains("fixture-reader"));
             assert_eq!(
                 serde_json::from_slice::<Value>(&output.stdout).unwrap(),
                 object
@@ -154,12 +178,11 @@ async fn run_gh_pr_view_output() {
         } else {
             assert_eq!(output.stdout, b"");
             assert_ne!(output.stderr, b"");
-            if code == 70 {
-                assert!(String::from_utf8_lossy(&output.stderr).contains(
-                    "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
-                ));
-            } else if code == 75 {
-                assert!(String::from_utf8_lossy(&output.stderr).contains("22:13:20 UTC"));
+            if let Some(expected) = expected {
+                assert!(stderr.contains(expected), "{stderr}");
+            }
+            if let Some(hidden) = hidden {
+                assert!(!stderr.contains(hidden), "{stderr}");
             }
         }
     }
@@ -2639,7 +2662,9 @@ fn session_lifecycle_commands() {
         fleet.json(&["session", "show", &id])["state"]["state"],
         "parked"
     );
-    fleet.ok(&["session", "stop", &id]);
+    let stop = fleet.output(&["session", "stop", &id]);
+    assert!(stop.status.success());
+    assert!(String::from_utf8_lossy(&stop.stderr).contains("Stopping"));
     assert_eq!(
         fleet.json(&["session", "show", &id])["state"]["state"],
         "stopped"
@@ -4267,6 +4292,41 @@ fn session_in_a_worktree_by_slug() {
     assert_eq!(by_wt.as_array().unwrap().len(), 1);
     let by_project = fleet.json(&["session", "list", "--project", "demo"]);
     assert_eq!(by_project.as_array().unwrap().len(), 1);
+
+    let other = tempfile::tempdir().unwrap();
+    let cwd = other.path().to_str().unwrap();
+    fleet.ok(&["session", "new", "--harness", "fake", "--cwd", cwd]);
+    let second = fleet.json(&[
+        "session",
+        "new",
+        "--harness",
+        "fake",
+        "--worktree",
+        "demo/w1",
+    ]);
+    let mut args = vec!["session", "list", "--worktree", "demo/w1"];
+    let all = fleet.json(&args);
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert!(!fleet.ok(&args).contains("--cursor"));
+    args.extend(["--limit", "1"]);
+    let first = fleet.json(&args);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    let cursor = first["next"].as_str().unwrap();
+    let more = format!("More sessions: run the same command with --cursor {cursor}");
+    assert_eq!(fleet.ok(&args).lines().last(), Some(more.as_str()));
+    args.extend(["--cursor", cursor]);
+    let last = fleet.json(&args);
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert!(last.get("next").is_none());
+    let ids = [&first["items"][0]["id"], &last["items"][0]["id"]];
+    assert!(ids.contains(&&session["id"]));
+    assert!(ids.contains(&&second["id"]));
+    let tail = fleet.ok(&args);
+    assert!(tail.contains(last["items"][0]["id"].as_str().unwrap()));
+    assert!(!tail.contains("--cursor"));
+    args.pop();
+    args.push("bad");
+    assert!(fleet.fail(&args).contains("invalid pagination cursor"));
 }
 
 #[test]

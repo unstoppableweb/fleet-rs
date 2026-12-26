@@ -999,6 +999,14 @@ impl Connection {
         Some(route.revision)
     }
 
+    pub(crate) fn other_active_turns(&self, thread: &str) -> usize {
+        let routes = self.inner.routes.lock();
+        routes
+            .iter()
+            .filter(|(id, route)| id.as_str() != thread && route.active_native.is_some())
+            .count()
+    }
+
     pub(crate) fn native_start_still_active(&self, thread: &str, native: &str) -> bool {
         self.inner
             .routes
