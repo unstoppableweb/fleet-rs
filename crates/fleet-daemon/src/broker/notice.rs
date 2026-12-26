@@ -401,6 +401,10 @@ impl Inner {
             skip("shutdown, session or authority changed");
             return;
         }
+        if self.worktrees.check_mail_target(&target).is_err() {
+            skip("parent worktree unavailable");
+            return;
+        }
         if let Err(error) = st.push_mail(parent, mail, super::state::Caps::of(&self.limits())) {
             tracing::warn!(%child, %parent, reason = error.code, "reclaim mail refused");
             return;

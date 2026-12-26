@@ -45,10 +45,24 @@ async fn session_deletion_needs_proof_for_each_unfinished_job() {
             kept.push(id);
         }
     }
+    let mixed = kept[1];
+    store
+        .write(WriteCmd::PutKv {
+            key: format!("agent-job:{mixed}:old"),
+            value: 5_i64.to_le_bytes().to_vec(),
+        })
+        .await
+        .unwrap();
+    let result = store.write(WriteCmd::DeleteSession(mixed)).await;
+    let scoped = |text: &str| text.contains("this job") || text.contains("boot ID");
+    assert!(scoped(&result.unwrap_err().to_string()));
     store
         .read(move |conn| {
+            let warnings = kv::job_warnings(conn, &format!("agent-job:{mixed}:*"))?;
+            assert_eq!(warnings.len(), 2);
+            assert!(warnings.iter().all(|text| scoped(text)));
             let rows = kv::entries_with_prefix(conn, "agent-job:")?;
-            assert_eq!(rows.len(), 2);
+            assert_eq!(rows.len(), 3);
             for id in kept {
                 assert!(rows.iter().any(|(key, _)| key.contains(&id.to_string())));
                 assert!(sessions::get(conn, id)?.is_some());

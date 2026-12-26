@@ -1667,6 +1667,7 @@ impl Kernel {
             reservation_issuer,
             delivery,
         );
+        worktrees.register_broker(&broker);
         let scheduled = async {
             for driver in drivers.iter() {
                 driver
@@ -3575,6 +3576,7 @@ impl Kernel {
         }
         let result = async {
             if force {
+                self.broker.settle_worktree_mail(id, true).await?;
                 self.sessions.stop_in_worktree(id).await?;
             }
             self.worktrees.remove(id, force).await
