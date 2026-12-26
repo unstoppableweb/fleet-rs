@@ -403,6 +403,11 @@ mod platform {
         else {
             return Ok(None);
         };
+        // The kernel gives -1 as the group of a process that has already ended.
+        let fields = contents.rsplit(')').next().unwrap_or_default();
+        if fields.split_ascii_whitespace().nth(2) == Some("-1") {
+            return Ok(None);
+        }
         parse_stat(&contents)
             .map(Some)
             .ok_or_else(|| invalid_process_data(pid, "malformed /proc stat"))
@@ -607,6 +612,21 @@ mod platform {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             });
             assert!(matches!(denied, Ok(None)), "PermissionDenied stays skipped");
+        }
+
+        /// A process that has ended has no group any more: the kernel writes
+        /// `-1` for it, with no parent and no session.
+        #[test]
+        fn an_ended_process_is_skipped_and_a_cut_stat_is_an_error() {
+            let rest = "0 -1 4194564 0 0 0 0 0 0 0 0 20 0 0 0 7310 0 0";
+            let read = |text: String| process_stat(LISTED_PID, |_| Ok(text));
+            let ended = read(format!("123 (a) b) X 0 -1 -1 {rest}"));
+            assert!(matches!(ended, Ok(None)), "{ended:?}");
+            let runs = read(format!("123 (a) b) S 1 77 77 {rest}"));
+            assert!(matches!(runs, Ok(Some(stat)) if stat.process_group == 77));
+            for cut in ["", "123 (a) b) S 1 77 77"] {
+                assert!(read(cut.into()).is_err(), "{cut:?}");
+            }
         }
     }
 }

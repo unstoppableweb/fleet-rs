@@ -80,6 +80,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         }
     }
 

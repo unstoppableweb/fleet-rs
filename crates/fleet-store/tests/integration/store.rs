@@ -13,6 +13,66 @@ use fleet_store::{
     sessions, turns, worktrees,
 };
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn session_deletion_needs_proof_for_each_unfinished_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(&temp);
+    let current = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let other = uuid::Uuid::now_v7().to_string();
+    let mut kept = Vec::new();
+    for boot in [None, Some(current.trim()), Some(other.as_str())] {
+        let row = session();
+        let id = row.id;
+        let key = format!("agent-job:{id}:pending");
+        let value = match boot {
+            None => 5_i64.to_le_bytes().to_vec(),
+            Some(boot) => serde_json::to_vec(&serde_json::json!({
+                "version": 1, "state": "intent", "boot": boot, "since": 5, "worktree": "tree"
+            }))
+            .unwrap(),
+        };
+        store.write(WriteCmd::UpsertSession(row)).await.unwrap();
+        store.write(WriteCmd::PutKv { key, value }).await.unwrap();
+        let result = store.write(WriteCmd::DeleteSession(id)).await;
+        if boot == Some(other.as_str()) {
+            result.unwrap();
+        } else {
+            let text = result.unwrap_err().to_string();
+            assert!(text.contains("pending") && text.contains("1970"), "{text}");
+            let advice = boot.map_or("boot ID", |_| "restart of the computer");
+            assert!(text.contains(advice), "{text}");
+            kept.push(id);
+        }
+    }
+    let mixed = kept[1];
+    store
+        .write(WriteCmd::PutKv {
+            key: format!("agent-job:{mixed}:old"),
+            value: 5_i64.to_le_bytes().to_vec(),
+        })
+        .await
+        .unwrap();
+    let result = store.write(WriteCmd::DeleteSession(mixed)).await;
+    let scoped = |text: &str| text.contains("this job") || text.contains("boot ID");
+    assert!(scoped(&result.unwrap_err().to_string()));
+    store
+        .read(move |conn| {
+            let warnings = kv::job_warnings(conn, &format!("agent-job:{mixed}:*"))?;
+            assert_eq!(warnings.len(), 2);
+            assert!(warnings.iter().all(|text| scoped(text)));
+            let rows = kv::entries_with_prefix(conn, "agent-job:")?;
+            assert_eq!(rows.len(), 3);
+            for id in kept {
+                assert!(rows.iter().any(|(key, _)| key.contains(&id.to_string())));
+                assert!(sessions::get(conn, id)?.is_some());
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn turnless_exit_requires_both_pid_and_start_time() {
     let temp = tempfile::tempdir().unwrap();

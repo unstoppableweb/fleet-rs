@@ -1813,6 +1813,7 @@ async fn watchdog_reports_matching_native_closure_during_archive() {
         let archive = server.expect("thread/archive").await;
         if late_start && !completion_first {
             server.reply(&start, start_reply.clone()).await;
+            server.expect("turn/interrupt").await;
         }
         let completion = turn_notice("turn/completed", "th-1", "interrupted");
         let mut stale = completion.clone();
@@ -2156,6 +2157,7 @@ async fn teardown_archive_reply_does_not_discard_a_received_start() {
         .await
         .unwrap()
         .unwrap();
+    server.expect("turn/interrupt").await;
     let mut unrelated = turn_notice("turn/completed", "th-1", "interrupted");
     unrelated["params"]["turn"]["id"] = json!("synthetic-stale");
     server.send(unrelated).await;
@@ -3750,6 +3752,42 @@ async fn an_open_can_be_repeated_until_it_asks_for_the_thread() {
 }
 
 #[tokio::test]
+async fn a_level_lowered_during_the_build_check_sends_no_fork() {
+    let mut rig = rig(test_config());
+    let mut spec = spec();
+    spec.resume = Some(NativeRef {
+        id: Some("th-old".to_owned()),
+        extra: Value::Null,
+    });
+    spec.resume_mode = fleet_harness::ResumeMode::Fork { at: None };
+    let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let asked = Arc::new(AtomicBool::new(false));
+    let epoch = fleet_harness::AuthorityEpoch::now(Arc::clone(&counter));
+    spec.open_authority = Some((epoch, Arc::clone(&asked)));
+    let last = Arc::new(AtomicBool::new(false));
+    let lowers = Arc::clone(&last);
+    spec.check_open = Some(Arc::new(move || {
+        if lowers.load(Ordering::SeqCst) {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }));
+    let (sink, _events) = channel(16);
+    let driver = rig.driver.clone();
+    let mut open = tokio::spawn(async move { driver.open(spec, sink).await });
+    let mut server = rig.servers.recv().await.unwrap();
+    let read = server.expect("config/read").await;
+    // Only the check directly before `thread/fork` comes after this reply.
+    last.store(true, Ordering::SeqCst);
+    server.reply(&read, json!({"config": {}})).await;
+    tokio::select! {
+        result = &mut open => assert!(matches!(result, Ok(Err(HarnessError::AuthorityChanged)))),
+        fork = server.recv() => panic!("unexpected request: {fork}"),
+    }
+    assert!(!asked.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn config_read_failure_does_not_fail_the_open() {
     let mut rig = rig(CodexConfig {
         disable_ambient_mcp: true,
@@ -3908,6 +3946,61 @@ fn request_ids_in_events_are_fleet_ids_not_wire_ids() {
     assert_ne!(a, b);
 }
 
+/// The turns of the transcript items that report an interruption by Codex.
+fn interruption_warnings(events: &[EventKind]) -> Vec<Option<TurnId>> {
+    let is_warning = |body: &ItemBody| matches!(body, ItemBody::Notice(notice) if notice.code == "codex_turn_interrupted");
+    events
+        .iter()
+        .filter_map(|event| match event {
+            EventKind::ItemUpserted { item } if is_warning(&item.body) => Some(item.turn),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interruption_by_codex_stays_in_the_transcript_and_a_later_stop_does_not_hide_it() {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let mut o = rig.open(&mut server, spec(), "th-1").await;
+    let server = server.as_mut().unwrap();
+    let (turn, _) = start_turn(&o, server, "work").await;
+    server
+        .send(turn_notice("turn/completed", "th-1", "interrupted"))
+        .await;
+    let events = until_turn_end(&mut o.events).await;
+    assert_eq!(interruption_warnings(&events), [Some(turn)]);
+
+    // Codex ends the next turn before it answers its start; then the person
+    // stops the turn, which still runs for Fleet.
+    let next_turn = TurnId::new();
+    o.session
+        .start_turn(next_turn, TurnInput::text("next"))
+        .await
+        .unwrap();
+    let request = server.expect("turn/start").await;
+    server
+        .send(turn_notice_for(
+            "turn/completed",
+            "th-1",
+            "turn-2",
+            "interrupted",
+        ))
+        .await;
+    // The actor reports this frame after it has read the completion.
+    server.send(compaction_fence("th-1")).await;
+    assert!(is_compaction_observation(next_kind(&mut o.events).await));
+    o.session.interrupt().await.unwrap();
+    server
+        .reply(
+            &request,
+            json!({"turn": {"id": "turn-2", "status": "inProgress"}}),
+        )
+        .await;
+    let events = until_turn_end(&mut o.events).await;
+    assert_eq!(interruption_warnings(&events), [Some(next_turn)]);
+}
+
 #[tokio::test]
 async fn interrupt_racing_start_turn_is_remembered_until_the_codex_turn_id_is_known() {
     let mut rig = rig(test_config());
@@ -3940,6 +4033,7 @@ async fn interrupt_racing_start_turn_is_remembered_until_the_codex_turn_id_is_kn
         .send(turn_notice("turn/completed", "th-1", "interrupted"))
         .await;
     let events = until_turn_end(&mut o.events).await;
+    assert_eq!(interruption_warnings(&events).len(), 0);
     assert!(matches!(
         events.last(),
         Some(EventKind::TurnEnded {
@@ -5473,7 +5567,7 @@ async fn shared_stop_waits_for_proof_but_reserves_time_to_reap() {
         let mut target = rig.open(&mut server, spec(), "th-1").await;
         let mut peer = rig.open(&mut server, spec(), "th-2").await;
         let server = server.as_mut().unwrap();
-        start_turn(&target, server, "work").await;
+        let (local, _) = start_turn(&target, server, "work").await;
         let (turn, _) = start_turn(&peer, server, "other").await;
         let handle = super::test_registry::handle_of(&target.session);
         let start = tokio::time::Instant::now();
@@ -5499,6 +5593,7 @@ async fn shared_stop_waits_for_proof_but_reserves_time_to_reap() {
             server.send(end("th-1", "interrupted")).await;
             let events = &mut target.events;
             while !matches!(next_any(events).await, HarnessEvent::LocalTurnEnd { .. }) {}
+            assert_eq!(next(events).await, HarnessEvent::HistoryTurnClosed(local));
             let followup = turn_notice_for("turn/started", "th-1", "second", "inProgress");
             server.send(followup).await;
             while handle.shared.lock().turn.is_none() {
@@ -5514,6 +5609,21 @@ async fn shared_stop_waits_for_proof_but_reserves_time_to_reap() {
             continue;
         }
         if delay_ms == 20_000 {
+            let events = &mut target.events;
+            let lines = 0..=super::TEARDOWN_EVENTS;
+            for index in lines.clone() {
+                server.send(thread_notice("item/completed", "th-1", json!({
+                    "turnId": "turn-1", "item": {"type": "agentMessage", "id": format!("line-{index}"), "text": "late"}
+                }))).await;
+            }
+            fence_teardown(server, "lines").await;
+            assert_eq!(turn_end_of(events, local).await, TurnOutcome::Interrupted);
+            for index in lines {
+                let id = format!("line-{index}");
+                let line = next_kind(events).await;
+                assert!(matches!(line, EventKind::ItemUpserted { item }
+                    if item.turn == Some(local) && item.native_id.as_deref() == Some(id.as_str())));
+            }
             server.reply(&archive, json!({})).await;
         } else {
             server.send(end("th-1", "interrupted")).await;
@@ -5822,15 +5932,17 @@ async fn an_echoed_end_closes_history_without_its_start_reply() {
 
 #[tokio::test(start_paused = true)]
 async fn archive_drain_accepts_a_predecessor_start_reply() {
-    archive_drain_resolves_predecessor(false).await;
+    archive_drain_resolves_predecessor(false, false).await;
+    archive_drain_resolves_predecessor(false, true).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn archive_drain_accepts_a_predecessor_item_echo() {
-    archive_drain_resolves_predecessor(true).await;
+    archive_drain_resolves_predecessor(true, false).await;
+    archive_drain_resolves_predecessor(true, true).await;
 }
 
-async fn archive_drain_resolves_predecessor(echo: bool) {
+async fn archive_drain_resolves_predecessor(echo: bool, running: bool) {
     let mut rig = rig(test_config());
     let mut server = None;
     let mut opened = rig.open(&mut server, spec(), "th-1").await;
@@ -5849,9 +5961,14 @@ async fn archive_drain_resolves_predecessor(echo: bool) {
 
     opened.session.close(CloseMode::Park).await.unwrap();
     let archive = server.expect("thread/archive").await;
-    server
-        .send(turn_notice("turn/completed", "th-1", "interrupted"))
-        .await;
+    let end = turn_notice("turn/completed", "th-1", "interrupted");
+    if running {
+        let bare = turn_notice("turn/started", "th-1", "inProgress");
+        server.send(bare).await;
+        fence_teardown(server, "unbound").await;
+    } else {
+        server.send(end.clone()).await;
+    }
     if echo {
         server.send(thread_notice("item/started", "th-1", json!({
             "turnId": "turn-1", "item": {"id": "echo", "type": "userMessage", "clientId": turn.to_string(), "content": []}
@@ -5863,6 +5980,18 @@ async fn archive_drain_resolves_predecessor(echo: bool) {
                 json!({"turn": {"id": "turn-1", "status": "inProgress"}}),
             )
             .await;
+    }
+    if running {
+        let interrupt = server.expect("turn/interrupt").await;
+        assert_eq!(interrupt["params"]["turnId"], "turn-1");
+        if echo {
+            let reply = json!({"turn":{"id":"turn-1","status":"inProgress"}});
+            server.reply(&start, reply).await;
+        }
+        fence_teardown(server, "bound").await;
+        server.send(end).await;
+    } else {
+        fence_teardown(server, "completed").await;
     }
     server
         .send(json!({"id": archive["id"], "error": {"code": -32603, "message": "archive failed"}}))
@@ -6971,6 +7100,7 @@ async fn review5_detached_close_ignores_only_unattributed_epoch_loss_after_fence
         let (proof, observed) = tokio::sync::watch::channel(None);
         let mut tail = super::CompactionCloseTail {
             core: super::Engine::new(
+                "synthetic-thread",
                 super::Shared::new(PermissionMode::Ask, false),
                 std::iter::empty(),
                 false,

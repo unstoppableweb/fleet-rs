@@ -62,25 +62,45 @@ pub(crate) struct Row {
     pub(crate) questions: u32,
 }
 
-/// What one read found: the turns its own row names with their user items,
-/// and the request ids of open questions.
+/// What one read found: the turns its own row names with their shown user
+/// message IDs, and the request ids of open questions.
 #[derive(Debug, Default)]
 pub(crate) struct Found {
-    running: Option<(TurnId, Option<ItemId>)>,
-    last: Option<(TurnId, Option<ItemId>)>,
+    running: Option<(TurnId, Option<String>)>,
+    last: Option<(TurnId, Option<String>)>,
     questions: Vec<String>,
+}
+
+fn shown_message_id(item: Option<ItemId>, hosted: Option<&str>) -> Option<String> {
+    let item = item?;
+    Some(
+        hosted
+            .filter(|id| fleet_core::remote::valid_hosted_message_id(id))
+            .map_or_else(|| item.to_string(), str::to_owned),
+    )
 }
 
 impl Found {
     pub(crate) fn of(detail: &SessionDetail) -> Self {
         Self {
-            running: projection::running(&detail.session.state)
-                .map(|turn| (turn, detail.running_turn_user_item)),
-            last: detail
-                .session
-                .last_turn
-                .as_ref()
-                .map(|last| (last.turn, detail.last_turn_user_item)),
+            running: projection::running(&detail.session.state).map(|turn| {
+                (
+                    turn,
+                    shown_message_id(
+                        detail.running_turn_user_item,
+                        detail.running_turn_hosted_message_id.as_deref(),
+                    ),
+                )
+            }),
+            last: detail.session.last_turn.as_ref().map(|last| {
+                (
+                    last.turn,
+                    shown_message_id(
+                        detail.last_turn_user_item,
+                        detail.last_turn_hosted_message_id.as_deref(),
+                    ),
+                )
+            }),
             questions: detail
                 .pending_approvals
                 .iter()
@@ -135,16 +155,16 @@ pub(crate) enum Action {
     EndEpoch,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Item {
     Unknown,
-    Known(ItemId),
+    Known(String),
     GaveUp,
 }
 
 /// The turn the row names. `running` true is the table's `Running`, false is
 /// `Ended`; no turn is `Idle`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Turn {
     id: TurnId,
     item: Item,
@@ -192,7 +212,9 @@ impl Session {
     }
 
     fn unknown(&self) -> bool {
-        self.turn.is_some_and(|turn| turn.item == Item::Unknown)
+        self.turn
+            .as_ref()
+            .is_some_and(|turn| turn.item == Item::Unknown)
     }
 
     fn give_up_if_spent(&mut self) {
@@ -243,16 +265,16 @@ pub(crate) struct SessionDetailState {
 /// What a summary may show for one session.
 pub(crate) struct Shown<'a> {
     pub(crate) questions: &'a [String],
-    /// The last ended turn and its user item.
-    pub(crate) last: Option<(TurnId, ItemId)>,
+    /// The last ended turn and its shown user message ID.
+    pub(crate) last: Option<(TurnId, &'a str)>,
     pub(crate) end: Option<(&'static str, Timestamp)>,
-    /// The running turn's user item.
-    pub(crate) running: Option<ItemId>,
+    /// The running turn's shown user message ID.
+    pub(crate) running: Option<&'a str>,
 }
 
-const fn known(item: Item) -> Option<ItemId> {
+fn known(item: &Item) -> Option<&str> {
     match item {
-        Item::Known(id) => Some(id),
+        Item::Known(id) => Some(id.as_str()),
         Item::Unknown | Item::GaveUp => None,
     }
 }
@@ -345,7 +367,7 @@ impl SessionDetailState {
             .sessions
             .get(id)
             .filter(|session| session.row.is_some());
-        let last = session.and_then(|session| session.last_ended);
+        let last = session.and_then(|session| session.last_ended.as_ref());
         Shown {
             questions: session
                 .and_then(|session| {
@@ -355,15 +377,15 @@ impl SessionDetailState {
                         .filter(|(row_gen, _)| *row_gen == session.row_gen)
                 })
                 .map_or(&[], |(_, questions)| questions.as_slice()),
-            last: last.and_then(|(turn, item)| Some((turn, known(item)?))),
+            last: last.and_then(|(turn, item)| Some((*turn, known(item)?))),
             end: session.and_then(|session| {
                 let (turn, outcome, at) = session.last_end?;
                 (last?.0 == turn).then_some((outcome, at))
             }),
             running: session
-                .and_then(|session| session.turn)
+                .and_then(|session| session.turn.as_ref())
                 .filter(|turn| turn.running)
-                .and_then(|turn| known(turn.item)),
+                .and_then(|turn| known(&turn.item)),
         }
     }
 
@@ -377,7 +399,7 @@ impl SessionDetailState {
         let mut read = false;
         // The running turn ended, or the row names an ended turn the reader
         // never saw run (a load, or a turn that ran while no one watched).
-        let ended = match session.turn {
+        let ended = match session.turn.as_ref() {
             Some(turn) if turn.running && row.running != Some(turn.id) => {
                 if let Some(last) = row
                     .last
@@ -385,30 +407,36 @@ impl SessionDetailState {
                 {
                     session
                         .last_ended
-                        .filter(|(turn, item)| *turn == last && known(*item).is_some())
+                        .as_ref()
+                        .filter(|(turn, item)| *turn == last && known(item).is_some())
+                        .cloned()
                         .or(Some((last, Item::Unknown)))
                 } else {
-                    Some((turn.id, turn.item))
+                    Some((turn.id, turn.item.clone()))
                 }
             }
             _ => row
                 .last
                 .filter(|last| {
                     row.running.is_none()
-                        && session.turn.is_none_or(|turn| turn.id != *last)
-                        && session.last_ended.is_none_or(|(turn, _)| turn != *last)
+                        && session.turn.as_ref().is_none_or(|turn| turn.id != *last)
+                        && session
+                            .last_ended
+                            .as_ref()
+                            .is_none_or(|(turn, _)| *turn != *last)
                 })
                 .map(|last| (last, Item::Unknown)),
         };
         if let Some((turn, item)) = ended {
             // A turn not named while it ran gets its retries again: its end
             // can store the prompt.
-            let item = if known(item).is_some() {
+            let item = if known(&item).is_some() {
                 item
             } else {
                 Item::Unknown
             };
-            session.last_ended = Some((turn, item));
+            read |= item == Item::Unknown;
+            session.last_ended = Some((turn, item.clone()));
             session.turn = Some(Turn {
                 id: turn,
                 item,
@@ -416,17 +444,19 @@ impl SessionDetailState {
                 running: false,
             });
             session.retry_at = None;
-            read |= item == Item::Unknown;
         }
         if let Some(turn) = row.running
             && session
                 .turn
+                .as_ref()
                 .is_none_or(|old| !old.running || old.id != turn)
         {
             let item = session
                 .last_ended
-                .filter(|(ended, item)| *ended == turn && known(*item).is_some())
-                .map_or(Item::Unknown, |(_, item)| item);
+                .as_ref()
+                .filter(|(ended, item)| *ended == turn && known(item).is_some())
+                .map_or(Item::Unknown, |(_, item)| item.clone());
+            read |= item == Item::Unknown;
             session.turn = Some(Turn {
                 id: turn,
                 item,
@@ -434,7 +464,6 @@ impl SessionDetailState {
                 running: true,
             });
             session.retry_at = None;
-            read |= item == Item::Unknown;
         }
         if row.questions != was || row.questions > 0 {
             session.questions = None;
@@ -522,14 +551,14 @@ impl SessionDetailState {
                 let Some(item) = item else { continue };
                 if let Some(tracked) = &mut session.turn
                     && tracked.id == turn
-                    && tracked.item != Item::Known(item)
+                    && known(&tracked.item) != Some(item.as_str())
                 {
-                    tracked.item = Item::Known(item);
+                    tracked.item = Item::Known(item.clone());
                     push = true;
                 }
                 if let Some((ended, named)) = &mut session.last_ended
                     && *ended == turn
-                    && *named != Item::Known(item)
+                    && known(named) != Some(item.as_str())
                 {
                     *named = Item::Known(item);
                     push = true;
@@ -552,7 +581,7 @@ impl SessionDetailState {
             }
         }
         session.give_up_if_spent();
-        let turn_try = session.turn.and_then(|turn| {
+        let turn_try = session.turn.as_ref().and_then(|turn| {
             turn.tries
                 .checked_sub(1)
                 .filter(|_| turn.item == Item::Unknown)
@@ -777,8 +806,17 @@ mod tests {
             let shown = self.state.shown(&id);
             (
                 shown.questions.len(),
-                shown.last.map(|(_, item)| item),
-                shown.running,
+                shown.last.and_then(|(_, item)| item.parse().ok()),
+                shown.running.and_then(|item| item.parse().ok()),
+            )
+        }
+
+        fn shown_ids(&self, id: SessionId) -> (usize, Option<String>, Option<String>) {
+            let shown = self.state.shown(&id);
+            (
+                shown.questions.len(),
+                shown.last.map(|(_, item)| item.to_owned()),
+                shown.running.map(str::to_owned),
             )
         }
     }
@@ -806,8 +844,8 @@ mod tests {
         questions: usize,
     ) -> Found {
         Found {
-            running,
-            last,
+            running: running.map(|(turn, item)| (turn, item.map(|id| id.to_string()))),
+            last: last.map(|(turn, item)| (turn, item.map(|id| id.to_string()))),
             questions: (0..questions).map(|index| index.to_string()).collect(),
         }
     }
@@ -840,7 +878,7 @@ mod tests {
         let row = rig.facts(Some(running), None, 0);
         rig.step(Event::Install(vec![(id, row)]));
         let shown = rig.state.shown(&id);
-        assert_eq!(shown.last, Some((last, item)));
+        assert_eq!(shown.last, Some((last, item.to_string().as_str())));
         assert_eq!(shown.end, end, "the new view must show the last turn end");
     }
 
@@ -864,7 +902,10 @@ mod tests {
 
         let actions = rig.row(id, None, Some(last), 0);
         assert_eq!(reads(&actions), 0, "a named turn needs no read");
-        assert_eq!(rig.state.shown(&id).last, Some((last, item)));
+        assert_eq!(
+            rig.state.shown(&id).last,
+            Some((last, item.to_string().as_str()))
+        );
     }
 
     #[test]
@@ -881,7 +922,7 @@ mod tests {
         let ended = rig.row(id, None, Some(turn), 0);
         assert_eq!(
             rig.state.shown(&id).last,
-            Some((turn, item)),
+            Some((turn, item.to_string().as_str())),
             "the replay must keep the known item"
         );
         assert_eq!(
@@ -911,7 +952,10 @@ mod tests {
         let row = rig.facts(Some(next), None, 0);
         let actions = rig.step(Event::Install(vec![(id, row)]));
         assert_eq!(reads(&actions), 1);
-        assert_eq!(rig.state.shown(&id).last, Some((first, first_item)));
+        assert_eq!(
+            rig.state.shown(&id).last,
+            Some((first, first_item.to_string().as_str()))
+        );
         assert_eq!(rig.state.shown(&id).end, end);
         rig.done(
             id,
@@ -1008,7 +1052,7 @@ mod tests {
         let session = rig.session(id);
         assert_eq!(session.last_ended, Some((turn, Item::Unknown)));
         assert_eq!(
-            session.turn.map(|turn| (turn.running, turn.tries)),
+            session.turn.as_ref().map(|turn| (turn.running, turn.tries)),
             Some((false, 1))
         );
     }
@@ -1020,7 +1064,10 @@ mod tests {
         rig.row(id, Some(turn), None, 0);
         rig.done(id, FIRST, found(Some((turn, Some(item))), None, 0));
         assert_eq!(rig.row(id, None, Some(turn), 0), [Action::Push]);
-        assert_eq!(rig.session(id).last_ended, Some((turn, Item::Known(item))));
+        assert_eq!(
+            rig.session(id).last_ended,
+            Some((turn, Item::Known(item.to_string())))
+        );
         assert_eq!(rig.shown(id), (0, Some(item), None));
     }
 
@@ -1043,7 +1090,10 @@ mod tests {
             read_of(&actions, id),
             found(None, Some((last, Some(item))), 0),
         );
-        assert_eq!(rig.state.shown(&id).last, Some((last, item)));
+        assert_eq!(
+            rig.state.shown(&id).last,
+            Some((last, item.to_string().as_str()))
+        );
     }
 
     #[test]
@@ -1087,7 +1137,7 @@ mod tests {
         assert_eq!(actions, [Action::Timer, Action::Push]);
         let session = rig.session(id);
         assert_eq!(session.retry_at, Some(rig.now + RETRIES[0]));
-        assert_eq!(session.turn.map(|turn| turn.tries), Some(1));
+        assert_eq!(session.turn.as_ref().map(|turn| turn.tries), Some(1));
         assert_eq!(session.owed, None);
         assert_eq!(rig.shown(id), (1, None, None));
         // A count the read does not match serves no questions.
@@ -1180,7 +1230,7 @@ mod tests {
         assert_eq!(rig.done(id, FIRST, None), [Action::Timer]);
         let session = rig.session(id);
         assert!(session.questions.is_none());
-        assert_eq!(session.turn.map(|turn| turn.tries), Some(1));
+        assert_eq!(session.turn.as_ref().map(|turn| turn.tries), Some(1));
         assert_eq!(rig.later(RETRIES[0]), [Action::Read(id, SECOND)]);
         assert_eq!(
             rig.later(Duration::from_secs(5).saturating_sub(RETRIES[0])),
@@ -1345,7 +1395,10 @@ mod tests {
         for id in [unnamed, asking] {
             assert_eq!(read_of(&actions, id).epoch, 1);
         }
-        assert_eq!(rig.session(unnamed).turn.map(|turn| turn.tries), Some(2));
+        assert_eq!(
+            rig.session(unnamed).turn.as_ref().map(|turn| turn.tries),
+            Some(2)
+        );
         assert_eq!(rig.state.reads, 2);
     }
 
@@ -1372,8 +1425,8 @@ mod tests {
         // Only the owed push: a retry that finds nothing shows nothing new.
         assert_eq!(pushes, 1);
         assert_eq!(
-            rig.session(id).turn.map(|turn| turn.item),
-            Some(Item::GaveUp)
+            rig.session(id).turn.as_ref().map(|turn| &turn.item),
+            Some(&Item::GaveUp)
         );
         count = reads(&rig.row(id, None, Some(turn), 0));
         for wait in [
@@ -1505,7 +1558,7 @@ mod tests {
             count += reads(&actions);
         }
         assert_eq!(count, 4, "discarded reads must count toward the limit");
-        assert_eq!(rig.session(id).turn.unwrap().item, Item::GaveUp);
+        assert_eq!(rig.session(id).turn.as_ref().unwrap().item, Item::GaveUp);
     }
 
     #[test]
@@ -1589,7 +1642,7 @@ mod tests {
         assert!(rig.session(queued).queued.is_some());
         rig.row(named, None, None, 0);
         rig.state.sessions.get_mut(&named).unwrap().last_ended =
-            Some((TurnId::new(), Item::Known(ItemId::new())));
+            Some((TurnId::new(), Item::Known(ItemId::new().to_string())));
         // One busy session also lives in the worktree that leaves.
         rig.state.sessions.get_mut(&busy[0]).unwrap().row = Some(rig.facts(None, None, 1));
         assert_eq!(rig.step(Event::WorktreesGone(vec![other])), [Action::Push]);
@@ -1635,7 +1688,10 @@ mod tests {
         assert_eq!(reads(&rig.row(id, Some(second), None, 0)), 0);
         let actions = rig.done(id, FIRST, found(Some((first, None)), None, 0));
         assert_eq!(reads(&actions), 1);
-        assert_eq!(rig.session(id).turn.map(|turn| turn.id), Some(second));
+        assert_eq!(
+            rig.session(id).turn.as_ref().map(|turn| turn.id),
+            Some(second)
+        );
     }
 
     #[test]
@@ -1646,5 +1702,79 @@ mod tests {
         rig.done(id, FIRST, found(None, Some((first, Some(item))), 0));
         rig.row(id, Some(TurnId::new()), None, 0);
         assert_eq!(rig.shown(id), (0, Some(item), None));
+    }
+
+    #[test]
+    fn hosted_message_id_requires_user_item_and_survives_end_and_reload() {
+        use fleet_core::model::{HarnessKind, HarnessRef, LastTurn, PermissionMode, SessionState};
+        use serde_json::json;
+
+        let mut rig = Rig::new();
+        let (id, turn, item) = (SessionId::new(), TurnId::new(), ItemId::new());
+        rig.row(id, Some(turn), None, 0);
+        let detail_without_item: SessionDetail = serde_json::from_value(json!({
+            "session": {
+                "id": id, "root": id, "depth": 0, "worktree_id": rig.tree, "cwd": "/",
+                "harness": HarnessRef::new(HarnessKind::Fake), "permission_mode": PermissionMode::Ask,
+                "title": "chat", "state": SessionState::Running { turn },
+                "created_at": 0, "last_active_at": 0,
+            },
+            "running_turn_hosted_message_id": "web-msg-1",
+        }))
+        .unwrap();
+        rig.done(id, FIRST, Found::of(&detail_without_item));
+        assert_eq!(
+            rig.shown_ids(id),
+            (0, None, None),
+            "hosted message ID must not appear before turns.user_item is set"
+        );
+
+        let detail_with_item: SessionDetail = serde_json::from_value(json!({
+            "session": {
+                "id": id, "root": id, "depth": 0, "worktree_id": rig.tree, "cwd": "/",
+                "harness": HarnessRef::new(HarnessKind::Fake), "permission_mode": PermissionMode::Ask,
+                "title": "chat", "state": SessionState::Running { turn },
+                "created_at": 0, "last_active_at": 0,
+            },
+            "running_turn_user_item": item,
+            "running_turn_hosted_message_id": "web-msg-1",
+        }))
+        .unwrap();
+        let actions = rig.later(RETRIES[0]);
+        let second = read_of(&actions, id);
+        rig.done(id, second, Found::of(&detail_with_item));
+        assert_eq!(rig.shown_ids(id), (0, None, Some("web-msg-1".to_owned())));
+
+        let end = Some(("completed", Timestamp(1234)));
+        let ended_row = Row {
+            end,
+            ..rig.facts(None, Some(turn), 0)
+        };
+        assert_eq!(rig.step(Event::Row(id, ended_row)), [Action::Push]);
+        assert_eq!(rig.shown_ids(id), (0, Some("web-msg-1".to_owned()), None));
+
+        rig.step(Event::ReloadStart);
+        rig.step(Event::NewEpoch);
+        let actions = rig.step(Event::Install(vec![(id, ended_row)]));
+        assert_eq!(reads(&actions), 0);
+        assert_eq!(rig.shown_ids(id), (0, Some("web-msg-1".to_owned()), None));
+
+        // A non-hosted ended turn still uses the internal Fleet ItemId.
+        let (local_turn, local_item) = (TurnId::new(), ItemId::new());
+        let local_detail: SessionDetail = serde_json::from_value(json!({
+            "session": {
+                "id": id, "root": id, "depth": 0, "worktree_id": rig.tree, "cwd": "/",
+                "harness": HarnessRef::new(HarnessKind::Fake), "permission_mode": PermissionMode::Ask,
+                "title": "chat", "state": SessionState::Idle,
+                "created_at": 0, "last_active_at": 0,
+                "last_turn": LastTurn::new(local_turn, Timestamp(5678), &fleet_core::event::TurnOutcome::Completed),
+            },
+            "last_turn_user_item": local_item,
+        }))
+        .unwrap();
+        let actions = rig.row(id, None, Some(local_turn), 0);
+        let third = read_of(&actions, id);
+        rig.done(id, third, Found::of(&local_detail));
+        assert_eq!(rig.shown_ids(id), (0, Some(local_item.to_string()), None));
     }
 }

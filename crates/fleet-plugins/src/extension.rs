@@ -116,6 +116,23 @@ pub fn validate_extension(
     files: &FileMap,
     plugin_name: &str,
 ) -> Result<Option<Vec<String>>, ExtensionError> {
+    Ok(parse_extension(files, plugin_name)?.map(|manifest| manifest.grants))
+}
+
+pub(crate) fn tool_component(
+    mut files: FileMap,
+    plugin_name: &str,
+    grants: &[String],
+    tool: &str,
+) -> Option<bytes::Bytes> {
+    let manifest = parse_extension(&files, plugin_name).ok()??;
+    if manifest.grants != grants || !manifest.tools.iter().any(|item| item.name == tool) {
+        return None;
+    }
+    files.remove(COMPONENT)
+}
+
+fn parse_extension(files: &FileMap, plugin_name: &str) -> Result<Option<Manifest>, ExtensionError> {
     let Some(manifest) = files.get(MANIFEST) else {
         return Ok(None);
     };
@@ -145,7 +162,7 @@ pub fn validate_extension(
         toml::from_str(manifest).map_err(|_| ExtensionError::InvalidManifest)?;
     manifest.validate()?;
     manifest.grants.sort_unstable();
-    Ok(Some(manifest.grants))
+    Ok(Some(manifest))
 }
 
 fn manifest_nesting_is_bounded(text: &str) -> bool {

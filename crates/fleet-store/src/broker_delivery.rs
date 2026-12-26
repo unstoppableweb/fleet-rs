@@ -26,6 +26,7 @@ pub use ownership::dispatch::{
     TransportProcess, dispatch_receipt_matches,
 };
 pub use ownership::end::{EndDisposition, EndEvidence, EndOwner};
+pub use ownership::followup::held as held_followups;
 pub use ownership::launch::{LaunchGrant, LaunchLineage, lineage as launch_lineage};
 pub use ownership::legacy_recovery::{
     LegacyHarnessSession, LegacyReleaseEvidence, RecoveredCharge, ReleaseLegacyOwner, legacy_owner,
@@ -220,8 +221,12 @@ struct OwnedAcceptanceData<'a> {
     handoff_input: HandoffInput,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SendBinding {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hosted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosted_message: Option<String>,
     pub key: [u8; 32],
     pub request: [u8; 32],
 }
@@ -358,6 +363,7 @@ pub enum Write {
         record: Delegation,
         owner: InputOwner,
         report: bool,
+        restart: bool,
     },
     ReleaseLegacyOwner(Box<ReleaseLegacyOwner>),
     Steer(steer::Write),
@@ -910,7 +916,6 @@ impl Prepared {
                     record.child,
                     incarnation,
                 )?;
-                ownership::followup::admit(conn, record.child, &admission.followups)?;
                 delivery.reservations.push(reservation);
                 return Ok(1);
             }
@@ -1216,10 +1221,17 @@ impl Prepared {
                 record,
                 owner,
                 report,
+                restart,
             } => {
                 require_active(conn)?;
                 return ownership::end::settle_unused(
-                    conn, *operation, record, *owner, *report, data, delivery,
+                    conn,
+                    *operation,
+                    record,
+                    *owner,
+                    (*report, *restart),
+                    data,
+                    delivery,
                 );
             }
             Write::ReleaseLegacyOwner(release) => {

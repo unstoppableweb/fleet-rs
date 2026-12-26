@@ -55,7 +55,7 @@ mod status;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use compact_str::CompactString;
 use fleet_core::group::{GroupColor, GroupPosition, TopBlock, WorktreeGroup};
@@ -155,6 +155,7 @@ struct Watch {
 struct Inner {
     deps: Deps,
     state: RwLock<Index>,
+    broker: OnceLock<Weak<crate::broker::Broker>>,
     /// Canonical checkout root, fixed when the service is constructed.
     owned_root: PathBuf,
     #[cfg(feature = "test-support")]
@@ -327,6 +328,7 @@ impl WorktreeService {
             Inner {
                 deps: deps.clone(),
                 state: RwLock::new(Index::default()),
+                broker: OnceLock::new(),
                 owned_root,
                 #[cfg(feature = "test-support")]
                 unresolved_worktrees_root: std::sync::atomic::AtomicBool::new(false),
@@ -372,6 +374,28 @@ impl WorktreeService {
     ) -> Self {
         self.ready_wait_observer = observer;
         self
+    }
+
+    pub(crate) fn register_broker(&self, broker: &Arc<crate::broker::Broker>) {
+        let _ = self.inner.broker.set(Arc::downgrade(broker));
+    }
+
+    /// Called with the mail queue locked, so a removal that has begun draining
+    /// can see every insertion that passed this check.
+    pub(crate) fn check_mail_target(
+        &self,
+        target: &fleet_core::model::Session,
+    ) -> ServiceResult<()> {
+        if let Some(id) = target.worktree_id.or(target.checkout) {
+            let state = self.inner.state.read();
+            let entry = state.get(id).ok_or_else(|| ServiceError::not_found(id))?;
+            if entry.draining {
+                return Err(ServiceError::conflict(format!(
+                    "worktree {id} is being removed"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Starts background work: loads the index, recovers `Creating` /

@@ -3,7 +3,8 @@ use std::io::{Result as IoResult, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fleet_core::event::{Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::event::{ContentBlock, Item, ItemBody, Notice, Provenance, Severity, TurnInput};
+use fleet_core::session_credential::cut_end;
 use fleet_core::{ItemId, TurnId};
 use fleet_protocol::request::SendOptions;
 use tokio_util::sync::CancellationToken;
@@ -127,6 +128,13 @@ impl Actor {
         let Some(charge) = Charge::reserve(&self.env, &input, sender.interactive_person) else {
             return false;
         };
+        if let Provenance::Agent { from } = sender.provenance
+            && from != self.id
+            && let Some(ContentBlock::Text { text }) = input.content.first()
+        {
+            let words = text[..cut_end(text, 80)].to_owned();
+            self.held_sent.insert(turn, (from, words));
+        }
         self.held_input
             .get_or_insert_with(|| {
                 Box::new(Queue {
@@ -202,9 +210,12 @@ impl Actor {
             .await;
         if self.held_start.take().is_some() {
             if let Err(CallError::Rejected(error)) = result
-                && error.unsent_cause == Some(UnsentCause::HeldSenderRefused)
+                && let Some(reason) = match error.unsent_cause {
+                    Some(UnsentCause::HeldSenderRefused) => Some("Sender permission changed."),
+                    _ => error.level_refusal_reason(),
+                }
             {
-                self.held_input_notice(turn, "held_turn_not_sent", "Sender permission changed.")
+                self.held_input_notice(turn, "held_turn_not_sent", reason)
                     .await;
                 self.flush_items().await;
                 self.note_held_input_end(turn, true);
@@ -236,7 +247,14 @@ impl Actor {
         self.flush_items().await;
     }
 
+    /// Also tells the session that sent the message, one time.
     pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
+        if let Some((from, words)) = self.held_sent.remove(&turn) {
+            let told = format!("Message to {}, turn {turn} ({words}): {message}", self.id);
+            let notice = super::super::plugins::notice(Severity::Warning, code, told);
+            let env = Arc::clone(&self.env);
+            tokio::spawn(async move { env.post_notice(from, notice).await });
+        }
         self.on_item(Item {
             id: ItemId::from_uuid(turn.as_uuid()),
             turn: Some(turn),
@@ -252,6 +270,7 @@ impl Actor {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         })
         .await;
     }

@@ -1879,7 +1879,7 @@ impl Inner {
             return Ok(());
         }
         let mut refused = refuse(describe_local_work(&work));
-        refused.local_work = work;
+        refused.local_work = work.into();
         Err(refused)
     }
 

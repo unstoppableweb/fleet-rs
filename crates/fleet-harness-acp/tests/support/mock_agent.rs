@@ -46,7 +46,8 @@
 //! | `hugecommands` | an `available_commands_update` with 3000 commands |
 //! | anything else | `echo: <prompt>` |
 //!
-//! Environment switches: `MOCK_COMMANDS=1` (send an
+//! Environment switches: `MOCK_MENU_TEXT=<text>` (the text is in the names of
+//! commands, models and selects), `MOCK_COMMANDS=1` (send an
 //! `available_commands_update` of three commands before the `session/new` or
 //! `session/load` response, so the client must stage it), `MOCK_EARLY_UPDATE=1` (send an update before the
 //! `session/new` response), `MOCK_NO_HTTP_MCP=1`, `MOCK_AUTH=1` (require
@@ -213,6 +214,14 @@ fn notify(
 /// The commands `MOCK_COMMANDS=1` announces: one with an argument hint, one
 /// whose name carries a slash, one plain.
 fn mock_commands() -> SessionUpdate {
+    if let Ok(value) = std::env::var("MOCK_MENU_TEXT") {
+        let hint = UnstructuredCommandInput::new(format!("<{value}>"));
+        return SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
+            AvailableCommand::new(format!("run-{value}"), "Run"),
+            AvailableCommand::new("review", format!("Review {value} now"))
+                .input(AvailableCommandInput::Unstructured(hint)),
+        ]));
+    }
     SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
         AvailableCommand::new("compact", "Summarize the conversation").input(
             AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[instructions]")),
@@ -238,27 +247,35 @@ fn mode_state(current: &str) -> SessionModeState {
 }
 
 fn model_option(current: &str) -> SessionConfigOption {
-    SessionConfigOption::select(
-        "model",
-        "Model",
-        current.to_owned(),
-        vec![
-            SessionConfigSelectOption::new("fast", "Fast"),
-            SessionConfigSelectOption::new("smart", "Smart"),
-        ],
-    )
-    .category(SessionConfigOptionCategory::Model)
+    let mut models = vec![
+        SessionConfigSelectOption::new("fast", "Fast"),
+        SessionConfigSelectOption::new("smart", "Smart"),
+    ];
+    if let Ok(value) = std::env::var("MOCK_MENU_TEXT") {
+        for id in ["a", "b"] {
+            models.push(SessionConfigSelectOption::new(
+                format!("{id}-{value}"),
+                format!("Model {value}"),
+            ));
+        }
+    }
+    SessionConfigOption::select("model", "Model", current.to_owned(), models)
+        .category(SessionConfigOptionCategory::Model)
 }
 
 fn config_options(model: &str, effort: &str, mode: &str) -> Vec<SessionConfigOption> {
     let mut options = vec![model_option(model)];
     if let Ok(value) = std::env::var("MOCK_SELECT_VALUE") {
+        let text = std::env::var("MOCK_MENU_TEXT").unwrap_or_default();
         options.push(
             SessionConfigOption::select(
                 "compaction_model",
-                "Compaction model",
+                format!("Compaction model{text}"),
                 std::env::var("MOCK_SELECT_CURRENT").unwrap_or_else(|_| "unavailable".into()),
-                vec![SessionConfigSelectOption::new(value, "Compact")],
+                vec![SessionConfigSelectOption::new(
+                    value,
+                    format!("Compact{text}"),
+                )],
             )
             .category(SessionConfigOptionCategory::Model),
         );

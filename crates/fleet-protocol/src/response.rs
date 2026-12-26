@@ -1471,6 +1471,14 @@ pub struct SessionDetail {
     /// daemon that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_user_item: Option<fleet_core::ItemId>,
+    /// The remote client's message ID for the row's last turn (`last_turn`),
+    /// when that turn came from a hosted send and its opening user item is
+    /// stored (`last_turn_user_item` is `Some`). Carries an opaque message
+    /// identity only: never an account, email, token, sender name, or message
+    /// text. Absent for non-hosted turns and from daemons that predate the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_hosted_message_id: Option<String>,
     /// The user item that started the turn the row's state names as running
     /// (`Running` or `AwaitingApproval`), read from the store like
     /// `last_turn_user_item`. `None` when no turn runs, when the running
@@ -1479,6 +1487,14 @@ pub struct SessionDetail {
     /// that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_turn_user_item: Option<fleet_core::ItemId>,
+    /// The remote client's message ID for the running turn, when that turn
+    /// came from a hosted send and its opening user item is stored
+    /// (`running_turn_user_item` is `Some`). Carries an opaque message
+    /// identity only: never an account, email, token, sender name, or message
+    /// text. Absent for non-hosted turns and from daemons that predate the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_turn_hosted_message_id: Option<String>,
 }
 
 /// A repair receipt without the local principal or confirmation challenge.

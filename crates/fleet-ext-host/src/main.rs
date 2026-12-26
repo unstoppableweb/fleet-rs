@@ -1,18 +1,36 @@
 mod engine;
-mod limits;
 mod preflight;
 
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::parent_id;
 use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use data_encoding::{BASE64, HEXLOWER};
 use engine::{Operation, Response, Runtime, Scope};
+use fleet_protocol::extension::{MAX_COMPONENT, MAX_FRAME, PARENT_CHECK_MS};
 use fleet_protocol::{Codec, Frame, FrameCodec};
-use limits::{MAX_COMPONENT, MAX_FRAME};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use tokio_util::codec::{Decoder, Encoder};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope<'a> {
+    id: u64,
+    #[serde(borrow)]
+    request: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct Answer<'a> {
+    id: u64,
+    reply: &'a Reply,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -136,14 +154,15 @@ impl Worker {
     }
 }
 
-fn encode(reply: &Reply, buffer: &mut [u8]) -> io::Result<Bytes> {
+fn encode(id: u64, reply: &Reply, buffer: &mut [u8]) -> io::Result<Bytes> {
     let mut target = &mut *buffer;
-    if let Err(error) = serde_json::to_writer(&mut target, reply) {
+    if let Err(error) = serde_json::to_writer(&mut target, &Answer { id, reply }) {
         let Reply::Result(result) = reply else {
             return Err(error.into());
         };
         target = &mut *buffer;
-        serde_json::to_writer(&mut target, &Reply::oversized("output", result.invalidated))?;
+        let reply = &Reply::oversized("output", result.invalidated);
+        serde_json::to_writer(&mut target, &Answer { id, reply })?;
     }
     let remaining = target.len();
     let len = buffer.len() - remaining;
@@ -173,14 +192,17 @@ fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
             pending.extend_from_slice(&block[..count]);
             continue;
         };
-        if frame.codec != Codec::Json {
+        // An array could also fill the two fields of the envelope.
+        if frame.codec != Codec::Json || !frame.payload.starts_with(b"{") {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let result = serde_json::from_slice(&frame.payload)
+        // Without an id there is no reply, so a bad envelope ends the stream.
+        let Envelope { id, request } = serde_json::from_slice(&frame.payload)?;
+        let result = serde_json::from_str(request.get())
             .map_err(|_| Failure::Protocol)
             .and_then(|request| worker.handle(request));
         let reply = result.unwrap_or_else(|error| Reply::Error { error });
-        let payload = encode(&reply, &mut scratch)?;
+        let payload = encode(id, &reply, &mut scratch)?;
         outgoing.clear();
         codec
             .encode(Frame::new(Codec::Json, payload), &mut outgoing)
@@ -190,8 +212,36 @@ fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     }
 }
 
+/// No parent check exists here, so the worker refuses to start.
+#[cfg(not(unix))]
+fn parent_id() -> u32 {
+    0
+}
+
+/// Ends this process when `parent` is no longer its parent. End of input does not
+/// stop a compile or a call. The caller supplies the pid, so a parent that is
+/// gone before the first check is also found.
+fn watch_parent(parent: u32) -> io::Result<()> {
+    if parent == 0 || parent_id() != parent {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    thread::Builder::new().spawn(move || {
+        while parent_id() == parent {
+            thread::sleep(Duration::from_millis(PARENT_CHECK_MS));
+        }
+        std::process::exit(1);
+    })?;
+    Ok(())
+}
+
+fn run() -> io::Result<()> {
+    let parent = std::env::args().nth(1).and_then(|pid| pid.parse().ok());
+    watch_parent(parent.ok_or(io::ErrorKind::InvalidInput)?)?;
+    serve(io::stdin().lock(), io::stdout().lock())
+}
+
 fn main() -> ExitCode {
-    match serve(io::stdin().lock(), io::stdout().lock()) {
+    match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }

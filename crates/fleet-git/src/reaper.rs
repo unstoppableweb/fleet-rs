@@ -20,6 +20,7 @@ use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
+use compact_str::CompactString;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -722,6 +723,8 @@ async fn open_trash(root: &TrashRoot, path: &Path) -> io::Result<PinnedTrash> {
 pub struct DirectoryPin {
     pub(crate) handle: Arc<same_file::Handle>,
     worktree_lock: Option<PathBuf>,
+    /// The ignored files that may go with the checkout.
+    pub(crate) keep: Vec<CompactString>,
     #[cfg(windows)]
     id: fleet_core::win_fs::StableFileId,
 }
@@ -742,12 +745,14 @@ impl DirectoryPin {
             id: fleet_core::win_fs::file_identity(&file)?.stable_id()?,
             handle: Arc::new(same_file::Handle::from_file(file)?),
             worktree_lock: None,
+            keep: Vec::new(),
         })
     }
 
     #[must_use]
-    pub fn require_unlocked(mut self, admin: &Path) -> Self {
+    pub fn require_unlocked(mut self, admin: &Path, keep: Vec<CompactString>) -> Self {
         self.worktree_lock = Some(admin.join("locked"));
+        self.keep = keep;
         self
     }
 

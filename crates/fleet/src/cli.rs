@@ -1073,7 +1073,7 @@ pub(crate) enum GhCommand {
 pub(crate) enum GhPrCommand {
     /// Read a live pull request. Always includes headRefOid.
     #[command(
-        after_help = "Requires a running daemon and a local person or verified local session with full access.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.\nReads any repository the daemon GitHub account can read. Prints its login on stderr.\nWindows sessions are refused. A local person can still read on Windows.\nFleet refuses Slack sessions and their delegates, not independent sessions they start.\n\nOne read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.\n\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, detected token change, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
+        after_help = "Requires a running daemon and a local person or verified local session with full access.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.\nReads any repository the daemon GitHub account can read. Prints its login on stderr.\nWindows sessions are refused. A local person can still read on Windows.\nFleet refuses sessions with input from outside this computer (such as Slack or web messages), their delegates and their forks, not independent local sessions. Fleet checks this mark again before the first reply byte.\n\nOne read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.\n\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, detected token change, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
     )]
     View {
         #[arg(value_parser = clap::value_parser!(i32).range(1..))]
@@ -1664,6 +1664,10 @@ pub(crate) enum WorktreeCommand {
         after: Option<String>,
     },
     /// Remove a worktree.
+    ///
+    /// Without --force, a file that Git ignores directly in the main folder
+    /// refuses. Ignored files in folders, and paths that a reuse keeps
+    /// (`fleet project set --reuse-keep`), are deleted with the worktree.
     #[command(visible_alias = "remove")]
     Rm {
         /// Worktree id, slug, or `<project>/<slug>`.
@@ -1674,6 +1678,9 @@ pub(crate) enum WorktreeCommand {
         force: bool,
     },
     /// Mark a finished worktree recyclable, or undo that mark.
+    ///
+    /// Without --force, a file that Git ignores directly in the main folder
+    /// refuses, except a path that a reuse keeps.
     Recycle {
         /// Worktree id, slug, or `<project>/<slug>`.
         worktree: String,
@@ -2113,6 +2120,17 @@ pub(crate) struct SessionNew {
     pub(crate) disable_skill: Vec<SkillRef>,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct SessionPage {
+    /// Return one page in ID order (1 to 500 sessions). JSON has items and an optional next cursor.
+    /// Tab moves do not change ID order. Changes to filter matches can add or remove sessions ahead of the cursor.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+    pub(crate) limit: Option<u32>,
+    /// Continue after the ID in the previous page's next cursor. Each page uses the filters you specify.
+    #[arg(long, requires = "limit")]
+    pub(crate) cursor: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum SessionCommand {
     /// Create a session, optionally running a first prompt.
@@ -2132,6 +2150,8 @@ pub(crate) enum SessionCommand {
         /// Also list closed (hidden) sessions.
         #[arg(long)]
         hidden: bool,
+        #[command(flatten)]
+        page: SessionPage,
     },
     /// List, resume or dismiss sessions interrupted by a daemon shutdown or crash, or a usage limit.
     #[command(args_conflicts_with_subcommands = true)]
@@ -2299,6 +2319,7 @@ pub(crate) enum SessionCommand {
         steer: bool,
         /// Start now if idle; on a busy top-level session hold nonempty text for
         /// the next turn instead of steering. A held receipt returns even with --wait.
+        /// A Claude session that still has a late steer can lose the held text.
         #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
         next_turn: bool,
         /// Retry a start or queued send, not a steer. A key prevents holding.

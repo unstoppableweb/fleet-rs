@@ -285,8 +285,9 @@ impl std::fmt::Debug for SessionSpec {
 impl SessionSpec {
     /// Rechecks the daemon prerequisite immediately before a launch or open request.
     pub fn ensure_can_open(&self) -> Result<(), HarnessError> {
-        AuthorityEpoch::check(self.open_authority.as_ref().map(|(epoch, _)| epoch))?;
-        check_admission(self.check_open.as_ref())
+        // The build check reads files, so the authority check comes last.
+        check_admission(self.check_open.as_ref())?;
+        AuthorityEpoch::check(self.open_authority.as_ref().map(|(epoch, _)| epoch))
     }
 
     /// The check for a spawn or native open that may wait for admission.
@@ -296,8 +297,8 @@ impl SessionSpec {
             return build;
         };
         Some(Arc::new(move || {
-            AuthorityEpoch::check(Some(&epoch))?;
-            check_admission(build.as_ref()).map(|()| committed.store(true, Ordering::Relaxed))
+            check_admission(build.as_ref())?;
+            AuthorityEpoch::commit(Some(&epoch), || committed.store(true, Ordering::Relaxed))
         }))
     }
 

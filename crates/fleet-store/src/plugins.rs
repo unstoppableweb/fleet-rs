@@ -38,16 +38,19 @@ pub fn list(conn: &Connection) -> Result<Vec<PluginEntry>> {
 
 pub(crate) fn revoke_pending(conn: &Connection, project: ProjectId, next: &str) -> Result<()> {
     let mut removed = conn.prepare_cached(
-        "SELECT item.value->>'id' FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
+        "SELECT item.value->>'id', item.value->>'mode', item.value->>'digest', item.value->>'grants'
+         FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
          WHERE p.scope='project' AND p.scope_id=?1
-         EXCEPT SELECT value->>'id' FROM json_each(?2,'$.selection.extensions')")?;
+         EXCEPT SELECT value->>'id', value->>'mode', value->>'digest', value->>'grants'
+         FROM json_each(?2,'$.selection.extensions')")?;
     let mut ids = removed.query(rusqlite::params![project.as_bytes(), next])?;
     while let Some(row) = ids.next()? {
         conn.prepare_cached(
-            "UPDATE plugin_selections AS pending SET data=json_remove(pending.data, copy.fullkey)
+            "UPDATE plugin_selections AS pending SET data=json_set(json_remove(pending.data, copy.fullkey),
+                '$.generation', (pending.data->>'generation')+1)
              FROM (SELECT p.scope_id, item.fullkey FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
-                   WHERE p.scope='session' AND NOT EXISTS(SELECT 1 FROM sessions WHERE id=p.scope_id)
-                   AND item.value->>'inherited_from'=?1 AND item.value->>'id'=?2) copy
+                   WHERE p.scope='session' AND instr(p.data,'pending_from')
+                   AND item.value->>'pending_from'=?1 AND item.value->>'id'=?2) copy
              WHERE pending.scope='session' AND pending.scope_id=copy.scope_id")?
             .execute(rusqlite::params![project.to_string(), row.get::<_, String>(0)?])?;
     }

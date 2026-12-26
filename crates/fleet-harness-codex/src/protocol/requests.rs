@@ -478,6 +478,9 @@ pub struct TurnInfo {
         deserialize_with = "unrepresented_turn_items"
     )]
     pub(crate) has_items: bool,
+    /// Fleet had asked for the end of the turn when its completion came.
+    #[serde(skip)]
+    pub(crate) end_requested: bool,
 }
 
 fn unrepresented_turn_items<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
