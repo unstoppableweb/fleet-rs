@@ -58,6 +58,8 @@ pub enum WorkerError {
     /// The worker did not accept the component. Holds its reply.
     #[error("the extension worker refused the component")]
     Refused(Value),
+    #[error("extension call denied")]
+    Denied { may_have_run: bool },
     /// `may_have_run` is true once a byte of an `invoke` was written. Such a call
     /// is never sent again.
     #[error("the extension worker ended ({cause:?})")]
@@ -421,6 +423,8 @@ fn launch(
         stdout,
         input: BytesMut::new(),
         id: 0,
+        #[cfg(test)]
+        pause: None,
     })
 }
 
@@ -454,6 +458,8 @@ pub struct Worker {
     input: BytesMut,
     /// The id of the last request.
     id: u64,
+    #[cfg(test)]
+    pub(crate) pause: Option<fleet_core::SessionId>,
 }
 
 impl Drop for Worker {
@@ -555,6 +561,10 @@ impl Worker {
             *sent += count;
             output.advance(count);
         }
+        #[cfg(test)]
+        if let Some(id) = self.pause.take() {
+            crate::ext_scope::tests::AFTER_WRITE.pause(id).await;
+        }
         loop {
             if let Some(frame) = codec.decode(&mut self.input).map_err(|_| End::Protocol)? {
                 // An array could also fill the two fields of the answer.
@@ -580,4 +590,4 @@ impl Worker {
 
 #[cfg(test)]
 #[path = "ext_worker_tests.rs"]
-mod tests;
+pub(crate) mod tests;

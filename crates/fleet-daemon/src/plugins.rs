@@ -3122,6 +3122,19 @@ fn read_marketplace_json(file: std::fs::File) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    impl PluginService {
+        pub(crate) async fn insert_duplicate_selection(
+            &self,
+            id: SessionId,
+            record: SelectionRecord,
+        ) -> ServiceResult<()> {
+            let _guard = self.selection_lock.lock().await;
+            self.save_selection(SelectionScope::Session(id), record, false)
+                .await
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn reclaim_only_the_oldest_idle_approval_list() {
         let scope = ApprovalScope::Session(SessionId::new());

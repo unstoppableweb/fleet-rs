@@ -6,16 +6,17 @@ use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection}
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::credentials::ToolRetry;
 use crate::ctx::RequestCtx;
+use crate::ext_worker::{ExtWorkers, Worker, WorkerError};
 use crate::{Kernel, ServiceError, ServiceResult};
 
 struct Admission {
     session: u64,
-    activation: u64,
     scope: Arc<Scope>,
     component: Bytes,
     tool: String,
@@ -61,6 +62,8 @@ impl Scopes {
         Some(scope)
     }
 
+    /// An unchanged approval keeps its scope. Retirement precedes the write,
+    /// so even a failed withdrawal can end a scope without changing consent.
     pub(crate) fn retain(&self, selection: &PluginSelection) {
         self.0.lock().retain(|scope| {
             let id = &scope.approval.id;
@@ -230,7 +233,6 @@ impl Kernel {
         }
         Ok(Admission {
             session,
-            activation,
             scope,
             component,
             tool,
@@ -239,6 +241,68 @@ impl Kernel {
     }
 }
 
+#[derive(Default)]
+struct Dispatch(Arc<AsyncMutex<Option<Running>>>);
+
+struct Running {
+    digest: String,
+    worker: Worker,
+    stores: Vec<Value>,
+}
+
+impl Dispatch {
+    async fn invoke(
+        &self,
+        workers: &ExtWorkers,
+        _kernel: &Kernel,
+        ctx: &RequestCtx,
+        call: Admission,
+    ) -> Result<Value, WorkerError> {
+        let denied = WorkerError::Denied {
+            may_have_run: false,
+        };
+        let key = json!({"session": call.session, "activation": call.scope.activation});
+        let request = json!({"op": "invoke", "scope": key,
+            "operation": {"op": "call-tool", "name": call.tool, "arguments_json": call.arguments}});
+        let mut slot = self.0.lock().await;
+        if ctx.tool_credential_generation != Some(call.session) || call.scope.retired.is_cancelled()
+        {
+            return Err(denied);
+        }
+        let digest = &call.scope.approval.digest;
+        let running = match slot.as_mut() {
+            Some(running) if &running.digest == digest => running,
+            Some(_) => return Err(denied),
+            None => slot.insert(Running {
+                digest: digest.clone(),
+                worker: workers.start(&call.component).await?,
+                stores: Vec::new(),
+            }),
+        };
+        if !running.stores.contains(&key) {
+            let reply = running
+                .worker
+                .exchange(&json!({"op": "open", "scope": key}))
+                .await?;
+            if reply["ok"] != true {
+                return Err(WorkerError::Refused(reply));
+            }
+            running.stores.push(key);
+        }
+        #[cfg(test)]
+        if let Some(&id) = ctx.caller.session() {
+            tests::BEFORE_WRITE.pause(id).await;
+            running.worker.pause = Some(id);
+        }
+        let reply = running.worker.exchange(&request).await?;
+        #[cfg(test)]
+        if let Some(&id) = ctx.caller.session() {
+            tests::AFTER_REPLY.pause(id).await;
+        }
+        Ok(reply)
+    }
+}
+
 #[cfg(test)]
 #[path = "ext_scope_tests.rs"]
-mod tests;
+pub(crate) mod tests;
