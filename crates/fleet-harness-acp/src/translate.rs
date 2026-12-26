@@ -1416,24 +1416,34 @@ const MAX_COMMANDS_READ: usize = 1024;
 /// The commands an `available_commands_update` offers, as a report in `/`
 /// syntax. The update replaces the whole list. A name an agent sends with its
 /// slash (`/compact`) is stored without it; an unstructured input hint becomes
-/// the argument hint.
-pub(crate) fn commands_report(update: &acp::AvailableCommandsUpdate) -> CommandReport {
+/// the argument hint. `clean` takes the secrets out of a shown text. The person
+/// types the name, so a command whose name holds a secret is left out and counted.
+pub(crate) fn commands_report(
+    update: &acp::AvailableCommandsUpdate,
+    clean: impl Fn(&str) -> String,
+) -> (CommandReport, usize) {
+    let mut left_out = 0_usize;
     let commands = update
         .available_commands
         .iter()
         .take(MAX_COMMANDS_READ)
-        .map(|command| {
+        .filter_map(|command| {
             let name = command.name.trim().trim_start_matches('/');
-            let info = CommandInfo::new(name, CommandKind::Command)
-                .described(command.description.as_str());
-            match &command.input {
+            if clean(name) != name {
+                left_out += 1;
+                return None;
+            }
+            let info =
+                CommandInfo::new(name, CommandKind::Command).described(clean(&command.description));
+            Some(match &command.input {
                 Some(acp::AvailableCommandInput::Unstructured(input)) => {
-                    info.hinted(input.hint.as_str())
+                    info.hinted(clean(&input.hint))
                 }
                 _ => info,
-            }
+            })
         });
-    CommandReport::new(CommandSyntax::Slash, commands)
+    let report = CommandReport::new(CommandSyntax::Slash, commands);
+    (report, left_out)
 }
 
 fn debug_notice(out: &mut Output, code: &str, message: String) {
@@ -1479,8 +1489,10 @@ mod tests {
             acp::AvailableCommand::new("alpha", "first\n  line"),
             acp::AvailableCommand::new("two words", "cannot be typed"),
             acp::AvailableCommand::new("alpha", "duplicate"),
+            acp::AvailableCommand::new("/run-secret", "the name holds a secret"),
         ]);
-        let report = commands_report(&update);
+        let (report, left_out) = commands_report(&update, |text| text.replace("secret", "-"));
+        assert_eq!(left_out, 1);
         let seen: Vec<_> = report
             .commands
             .iter()

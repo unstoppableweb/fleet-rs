@@ -1090,7 +1090,7 @@ impl McpServerService {
                 "session" => {
                     let session = fleet_core::SessionId::from_uuid(uuid);
                     if let Some(manager) = self.sessions.get().and_then(Weak::upgrade) {
-                        manager.invalidate_mcp_list(session);
+                        manager.selection_changing(session, &record.selection);
                     }
                     sessions.push(session);
                     SelectionScope::Session(session)

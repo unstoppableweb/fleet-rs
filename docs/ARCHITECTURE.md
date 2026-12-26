@@ -779,7 +779,7 @@ daemon restart without a persisted counter or deleted-child records.
     | Prepare route | A fork preserves an explicit native sign-in choice. For Antigravity, take the tree route permit before selecting the source route. For other harnesses, validate before taking that permit. A source route edit during validation does not move an already prepared route, except that a new native sign-in choice refuses a prepared endpoint route. The permit follows the native open until it returns or 150 seconds after admission, even if the caller cancels. Recovery uses the route prepared for the child. |
     | Capture and open | Capture a durable native boundary after validation for Claude and ACP. Claude opens at the exact recorded point. A later unsolicited turn is outside the copy. ACP opens at latest (`at: None`) only when the source hold excludes input, no native input is queued or in flight, and the recorded copy point is still the latest native point. Each new turn reserves a position in item sequence, even when it has no items. Use that position, not end time, for the SQL cutoff and the latest-point check. Legacy itemless turns with no recorded position leave the cutoff unconfirmed; refuse instead of silently omitting them or guessing their order. If the ACP source is not quiet at the recorded point, return a retryable `Conflict` that explains why. Codex uses its existing unpinned native fork and unbounded SQL transcript copy, without a history checkpoint. |
     | Register | Check the caller's authority after restoring the transcript. In both copy and registration, check the epoch and claim the commit fence in one writer step, serialized with epoch changes. A changed epoch refuses the transaction. |
-    | Discard | A close request is not cleanup proof. Delete the reservation only after confirmed native discard, proof the driver was never called, confirmed reap of the dedicated Claude child, or a definite Claude open failure before the process starts. The Claude adapter reports every successful spawn before initialization. ACP cleanup uses the same gateway launch environment as normal open. Codex cleanup uses the shared app-server profile builder. An open timeout or missing handle alone is not proof. Otherwise retain the reservation for recovery. |
+    | Discard | A close request is not cleanup proof. Delete the reservation only after confirmed native discard, proof the driver was never called, confirmed reap of the dedicated Claude child, a definite Claude open failure before the process starts, or, for ACP, proof that the fork request was not dispatched. The Claude adapter reports every successful spawn before initialization. ACP cleanup uses the same gateway launch environment as normal open. Codex cleanup uses the shared app-server profile builder. An open timeout or missing handle alone is not proof. Otherwise retain the reservation for recovery. |
     | Recover history | A reap proves that the adapter is quiet, not that the transcript agrees. Keep a turnless fence if agreement remains unknown. Delete the pending row only on proven agreement. Report an unresolved conflict visibly. A synthetic end does not replace the last native turn or its capture boundary. |
 
     The ACP latest-point check compares against the recorded source point.
@@ -3055,7 +3055,10 @@ the commit. The park runs in the actor's order (`Command::HandoffPark`):
 the sender's reach, the same pending record (its id), the target's
 attachment support and background coverage, so a turn whose files the target
 cannot take parks nothing; only a turn that applies the handoff takes that
-park (a plugin or settings restart parks an idle harness only). A queued
+park (a plugin or settings restart parks an idle harness only). When a
+broker follow-up parks a session for a restart or a handoff, the close
+decision checks its cancellation and its deadline under the row lock. An
+outdated follow-up parks nothing. A queued
 pick of the harness the session runs by then cancels. A handoff edit the
 store refused never stays in the live row. A stopped session hands off
 without resuming its old harness. Only the agent's own answer that it does not
@@ -9986,9 +9989,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   with managed stdio servers or after its caller left. The open and its first turn
   each have their own limit; the complete check runs again before each dispatch. A
   permission lowering after ACP initialization, or after a reservation,
-  ends the attempt. For a delegate with a session row, Fleet records
+  ends the attempt. A fork that an agent asks for follows the same rule: a
+  refusal here proves that the agent did not get the fork request, so Fleet
+  deletes the reservation. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check
-  still applies.
+  still applies. A delegate that ends before it has a session row has no
+  report. When its `fleet_delegate` call has its answer already, the parent
+  gets one `delegate_not_started` notice in its transcript with the status and
+  the reason. The notice starts no turn. `fleet_delegate_output` also gives
+  the reason.
   Mail merged into another turn first passes a cheap synchronous filter
   (recorded process floors only, with no OS probe under the broker lock),
   then travels as separate text blocks with independent queued guards. The
@@ -10075,7 +10084,19 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   the window up to the commit only. A queued mail that is finally refused
   at delivery is logged on `fleet::audit`.
   A refused rider is removed and consumed, even if the surrounding turn fails;
-  other input still runs.
+  other input still runs. When the last check accepts a rider that an earlier
+  one refused, the rider stays.
+  The sender of queued mail that leaves the queue without a delivery gets one
+  notice in its transcript, with at most the first 80 bytes of the message:
+  `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
+  it may have it. This holds for a refusal, an unknown dispatch, a stop or
+  failure of the recipient, a report wait that ends without a confirmation,
+  and a forced worktree removal. A message whose send had an unknown result
+  keeps that mark when it goes back into the queue, so a later loss is always
+  `delivery_unknown`. The notice starts no turn. It is posted once, without a
+  second try. Queued mail is in memory only: a crash or a restart loses it, and
+  at a shutdown the notice can be missing. A message whose turn is stored
+  before the agent refuses it can also be lost without a notice.
   Dropped mail logs at `warn` on `fleet::audit`, without message text:
   mail outside its sender's reach logs sender, target and the floor and
   ceiling modes; mail refused at delivery logs sender, target and the
@@ -10450,7 +10471,16 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
 
     A successful queued mail send arms one timer for the next waiting message
     on that actor life. An active timer takes priority over idle wakes, and
-    checks a store snapshot before claiming the next head. ACP keeps the mail
+    checks a store snapshot before claiming the next head. The durable write that
+    accepts the reports of a turn does not consume the mail riding that turn:
+    the mail stays claimed until the verdict of the dispatch. A sent turn
+    consumes it. A definite refusal, before or by the agent, puts it back in
+    the queue in its order. An unknown result, or a refusal after the turn
+    started, retires it, and its sender is told. If a panic ends the actor during
+    the submission, the mail goes back into the queue with the mark that the
+    agent may have it. Fleet relies on one order of the adapters: a definite
+    refusal never comes together with the start of the same submission, because
+    an adapter refuses before it submits. ACP keeps the mail
     prefix claimed after local enqueue, including mail riding another turn.
     The matching provider receipt consumes the prefix on acceptance or releases
     it in queue order on refusal. A refusal holds the queue through automatic
@@ -10463,7 +10493,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     uncertain prefix.
     Durable delivery notices are tracked separately.
     When the durable write that accepts a report-carrying carrier or worker
-    returns `Unresolved`, no `delivery_unknown` notice is sent for its mail.
+    returns `Unresolved`, the recipient gets no `delivery_unknown` notice for
+    its mail.
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,
     `notice_cap` (2.5 s) after the first. Idle parent: a turn with
     `Provenance::DelegateNotice{child}`; busy: normally delivered when its turn ends,
@@ -10570,7 +10601,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     recovery. The parent's next turn is prefixed with a notice that says so
     ("The daemon restarted; N delegates were interrupted before they
     finished", or "N delegates reported (K interrupted because the daemon
-    restarted)" when mixed) and that the delegate's session is kept: a
+    restarted)" when mixed). For each delegate that the restart cut, the text says
+    what Fleet knows when the turn is built (`Inner::mark_cut`). A delegate with
+    a later run: such a run exists, and the parent looks at it before it sends a
+    message. The run can be refused before it reaches the agent, or come from
+    another message, so the text does not say that it continued the work. While
+    automatic recovery is not over (`State::startup_wakes`): Fleet may continue
+    it. The hold is for the whole start and says nothing about one delegate, so
+    the parent looks at `fleet_delegates` before it ends its turn.
+    In all other cases, also with manual recovery: its session is kept, and a
     `fleet_delegate_message` starts its next generation on the same
     conversation. A delegate that had to be stopped at shutdown (it could not
     resume) settles with the same reason. Before it closes the store, shutdown

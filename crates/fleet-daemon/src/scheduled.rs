@@ -110,7 +110,11 @@ pub(crate) const CAPACITY_RETRY_CODE: &str = "capacity_retry";
 pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
     matches!(
         notice.code.as_str(),
-        RETRY_EXHAUSTED_CODE | CAPACITY_RETRY_CODE | "held_turn_not_sent" | "delivery_unknown"
+        RETRY_EXHAUSTED_CODE
+            | CAPACITY_RETRY_CODE
+            | "held_turn_not_sent"
+            | "delivery_unknown"
+            | "delegate_not_started"
     )
 }
 

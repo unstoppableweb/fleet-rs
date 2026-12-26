@@ -1061,6 +1061,28 @@ impl SessionManager {
         self.env.tab_closed(id, false)
     }
 
+    /// Holds the row of `id` until its actor waits for it at a park decision, then runs `act`.
+    #[cfg(test)]
+    pub(crate) async fn at_park_decision(
+        &self,
+        id: SessionId,
+        act: impl FnOnce() + Send + 'static,
+    ) {
+        let live = self.env.index.live(id).unwrap();
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _row = live.row.lock();
+            locked.send(()).unwrap();
+            let start = std::time::Instant::now();
+            while !live.provisional.is_locked() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(30));
+                std::thread::yield_now();
+            }
+            act();
+        });
+        ready.await.unwrap();
+    }
+
     #[cfg(test)]
     pub(crate) fn show_replay_row(&self, id: SessionId, row: Option<Box<Session>>) {
         *self.env.index.live(id).unwrap().provisional.lock() = row;

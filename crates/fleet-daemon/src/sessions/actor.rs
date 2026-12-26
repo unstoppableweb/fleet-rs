@@ -591,7 +591,7 @@ pub(super) struct HandoffParkCmd {
     pub(super) pending: ItemId,
     /// The turn carries attached files.
     pub(super) attachments: bool,
-    pub(super) guard: Option<crate::reach::SendGuard>,
+    pub(super) guard: ParkGuard,
     pub(super) reply: Reply<()>,
 }
 
@@ -2844,8 +2844,8 @@ impl Actor {
                     let _ = reply.send(Err(CallError::Rejected(refusal.not_sent())));
                     return;
                 }
-                if let Some(guard) = &guard
-                    && let Err(e) = self.env.deps.credentials.settled_check(|| guard()).await
+                if let Some(reach) = &guard.reach
+                    && let Err(e) = self.env.deps.credentials.settled_check(|| reach()).await
                 {
                     let _ = reply.send(Err(CallError::Rejected(e.not_sent())));
                     return;
@@ -2898,10 +2898,7 @@ impl Actor {
                             ClosePolicy::Handoff,
                             reply,
                             None,
-                            Some(&ParkGuard {
-                                reach: guard,
-                                dispatch_fence: None,
-                            }),
+                            Some(&guard),
                         )
                         .await;
                     }
@@ -4561,7 +4558,7 @@ impl Actor {
                     .as_ref()
                     .and_then(super::hooks::PendingTurnClaim::mail_claim)
             })
-            .map(|claim| claim.bind(self.live.generation.clone(), acp));
+            .map(|claim| claim.bind(self.live.generation.clone()));
         if let (Some(claim), Some(mail)) = (&delivery, &mail) {
             claim.set_mail_attempt(mail.clone());
         }
@@ -5115,10 +5112,16 @@ impl Actor {
                 };
                 mail.observe(crate::broker::MailEvidence::Adapter(submission, verdict));
             }
-            if outcome == StartOutcome::Ambiguous
+            // A turn that started before the refusal can have its mail too.
+            let started = reports_committed && !pending;
+            if (outcome == StartOutcome::Ambiguous || started)
                 && let Some(claim) = legacy_claim.take()
             {
-                claim.restore_after_unknown_dispatch();
+                if reports_committed {
+                    claim.retire_unknown_mail(true);
+                } else {
+                    claim.restore_after_unknown_dispatch();
+                }
             }
             let held_unknown = held && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
@@ -7771,20 +7774,27 @@ impl Actor {
                 );
             }
         }
-        if let Some(fence) = park_guard.and_then(|park| park.dispatch_fence.as_ref())
-            && let Err(error) = fence.check()
-        {
-            let _ = reply.send(Err(error.unsent(UnsentCause::Superseded).into()));
-            return;
-        }
+        let fence = park_guard.and_then(|park| park.dispatch_fence.as_ref());
+        let superseded = |error: ServiceError| error.unsent(UnsentCause::Superseded);
+        let owned = fence.map_or(Ok(()), |fence| fence.check().map_err(superseded));
         let stale = || reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at));
-        let closing = self.live.with_shown_row(|_| {
-            if stale() {
-                return Err(crate::credentials::authority_unsettled());
-            }
-            self.env.index.begin_close(&self.live, check_jobs)
+        let closing = owned.and_then(|()| {
+            self.live.with_shown_row(|_| {
+                if stale() {
+                    return Err(crate::credentials::authority_unsettled());
+                }
+                // A cancellation before this point stops the park. A later one does not.
+                if let Some(fence) = fence {
+                    fence.check_current().map_err(superseded)?;
+                }
+                self.env.index.begin_close(&self.live, check_jobs)
+            })
         });
         if let Err(error) = closing {
+            if policy == ClosePolicy::Handoff {
+                self.clear_park_mark().await;
+                self.close_started = None;
+            }
             let _ = reply.send(Err(error.into()));
             return;
         }
@@ -12362,6 +12372,8 @@ impl Actor {
                         copy.stamp.inherited_from = Some(project);
                     }
                 }
+                #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+                self.live.scopes.retain(&record.selection);
                 let settle = WriteCmd::UpdatePluginSelection {
                     scope: fleet_store::SelectionScope::Session(self.id),
                     record,

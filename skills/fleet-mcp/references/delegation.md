@@ -64,7 +64,12 @@ cannot grant consent or change an extension mode.
    3, ...) starts at once and ends with a new notice; if it is working the message waits
    and starts the next run when the current one ends. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
-   their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
+   their sessions are kept. The notice says what to do for each of them. When a later run
+   of it exists, look at that run in `fleet_delegates` first: it can work, have finished or have
+   failed. When Fleet may continue it by itself, send it no message now, because a second
+   message can start one more run. Look at `fleet_delegates` before you end your turn. When it
+   still shows the delegate as stopped, or when the notice tells you to,
+   `fleet_delegate_message` continues it where it stopped.
    If Fleet itself must still continue the delegate, the message waits up to 20 s for that. If
    the run continued, the usual rules for a working delegate apply. A `conflict` with "send again
    in a minute" sent nothing. If the continuation waits in the queue of the tree, the message is
@@ -174,6 +179,8 @@ If `answer.truncated` is true, call again with `offset` = `next_offset`. Each ge
 its own result. A failed or stopped run includes `reason` and any partial answer.
 Retired queued work is shown as `stopped` in both the list and the output.
 If it never ran, there is no result and no completion notice to wait for.
+When a queued delegate cannot start, the output shows `failed` and the `reason`, and your
+transcript gets a notice. That notice does not start a turn.
 
 `fleet_delegates`: `under` (list a descendant's delegates), `status` (`all`, `active`, or `delivery`),
 `limit` (1-50, default 20), `cursor` (the previous `next_cursor`). To inspect outcomes,
@@ -296,6 +303,13 @@ was merged with yours) were narrowed by then, a follow-up held behind the delega
 does not start, and that run ends `failed`; a delegate still queued for its first slot is
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered.
+
+When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
+a forced worktree removal, your transcript gets one notice with its first words.
+`held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
+it, so do not repeat it blindly. The notice starts no turn. Not every loss has a notice: a
+restart of Fleet loses held mail, and a stored turn that the agent refuses can lose it too. No
+notice is no proof of a delivery.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level

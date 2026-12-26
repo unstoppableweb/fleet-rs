@@ -457,8 +457,9 @@ impl Inner {
         };
         let rec = self.check_descendant(&me, rec).await?;
 
+        let unstarted = rec.status.is_terminal() && rec.results.is_empty();
         let result = match args.generation {
-            Some(g) => {
+            Some(g) if !(unstarted && g == rec.generation) => {
                 let mut result = rec.result_of(g).cloned();
                 if result.is_none() && self.delivery.get().is_some() {
                     let id = fleet_store::broker_delivery::GenerationId {
@@ -481,7 +482,7 @@ impl Inner {
                     rec.results.len()
                 )))?)
             }
-            None => rec.latest_result().cloned(),
+            _ => rec.latest_result().cloned(),
         };
         let current_generation = rec.generation;
         let mut out = json!({
@@ -512,6 +513,8 @@ impl Inner {
                 }
                 out["note"] =
                     json!("no run has finished yet; a completion notice will arrive when it does");
+            } else if let Some(reason) = &rec.reason {
+                out["reason"] = json!(reason);
             }
             return Ok(out);
         };
