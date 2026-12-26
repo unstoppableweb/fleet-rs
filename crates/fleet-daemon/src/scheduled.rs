@@ -107,6 +107,9 @@ pub(crate) const RETRY_EXHAUSTED_TEXT: &str =
     "The provider kept refusing the turn; there are no more automatic tries.";
 pub(crate) const CAPACITY_RETRY_CODE: &str = "capacity_retry";
 
+/// What the sender of a lost message can do; the second when the agent may have it.
+pub(crate) const NEXT_STEP: [&str; 2] = ["You can send it again.", "Look at its chat first."];
+
 pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
     matches!(
         notice.code.as_str(),
@@ -115,6 +118,7 @@ pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
             | "held_turn_not_sent"
             | "delivery_unknown"
             | "delegate_not_started"
+            | "scheduled_send_failed"
     )
 }
 
@@ -3372,6 +3376,12 @@ impl ScheduledSendService {
         if let Some(text) = change.text {
             let before = weight(&send);
             send.set_text(text);
+            // The text is no longer the agent's, so the agent does not hear of it.
+            if !matches!(caller, Caller::Session(_))
+                && let Some(ScheduledCreator::Session { notify, .. }) = &mut send.creator
+            {
+                *notify = None;
+            }
             check_input(&send.input)?;
             open.room_for(send.session, false, weight(&send).saturating_sub(before))?;
         }
@@ -3701,10 +3711,13 @@ impl ScheduledSendService {
             .error
             .as_ref()
             .map_or("the cause is unknown", |e| e.message.as_str());
+        let (text, next) = (send.text(), NEXT_STEP[0]);
+        let words = &text[..fleet_core::session_credential::cut_end(&text, 80)];
+        let what = format!("{} to {} ({words})", send.id, send.session);
         let notice = fleet_core::event::Notice {
             severity: fleet_core::event::Severity::Warning,
             code: "scheduled_send_failed".into(),
-            message: format!("scheduled send {} failed: {reason}", send.id),
+            message: format!("Scheduled message {what} was not sent: {reason}. {next}"),
             limit: None,
             compaction: None,
         };

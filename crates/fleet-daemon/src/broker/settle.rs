@@ -268,6 +268,11 @@ enum SettlementState {
     Quarantined,
 }
 
+pub(super) fn not_started_line(child: SessionId, failed: bool, reason: &str) -> String {
+    let end = ["stopped", "failed"][usize::from(failed)];
+    format!("Delegate {child} did not start: {end} ({reason}). You can start it again.")
+}
+
 pub(super) fn reason_text(text: &str) -> CompactString {
     CompactString::from(
         truncate_bytes(text, MAX_REASON_CHARS * 4)
@@ -854,15 +859,14 @@ impl Inner {
         reason: &str,
     ) {
         if !self.closing() {
-            let status = status.as_str();
-            let message = format!("Delegate {child} did not start: {status} ({reason}).");
+            let message = not_started_line(child, status == DelegationStatus::Failed, reason);
             self.capacity_notice(parent, "delegate_not_started", message)
                 .await;
         }
     }
 
     /// Tells the senders of mail that left the queue of `to`: the agent may have
-    /// it (`true`), or does not have it. Starts no turn.
+    /// it (`true`), or does not have it.
     pub(super) fn tell_senders(self: &Arc<Self>, to: SessionId, gone: Vec<(Mail, bool)>) {
         for (mail, may_have) in gone {
             let may_have = may_have || mail.may_have;
@@ -871,10 +875,43 @@ impl Inner {
                 ("delivery_unknown", "The agent may have it."),
             ][usize::from(may_have)];
             let words = &mail.text[..cut_end(&mail.text, 80)];
-            let message = format!("Message to {to} ({words}): {end} Fleet will not send it again.");
+            let why = ["It ended or was refused", "No answer came"][usize::from(may_have)];
+            let next = crate::scheduled::NEXT_STEP[usize::from(may_have)];
+            let message = format!("Message to {to} ({words}): {end} {why}. {next}");
             let inner = Arc::clone(self);
             tokio::spawn(async move { inner.capacity_notice(mail.from, code, message).await });
         }
+    }
+
+    /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
+    pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+        let mut st = self.state.lock();
+        // In a run, a line that waits would keep the run open: so one turn for each run.
+        let run = st.runs.get(&to).map(|run| run.rec.generation);
+        let again = run.is_some() && st.told_turns.get(&to).is_some_and(|told| told.1 == run);
+        let stopped = st.away.get(&to) == Some(&Away::Stopped);
+        if stopped || (lost && again) || self.delivery.get().is_none() {
+            return;
+        }
+        let news = if lost { Hold::Lost } else { Hold::No };
+        st.told += 1;
+        let entry = NoticeEntry {
+            unconfirmed_children: Vec::new(),
+            retried: false,
+            child: to,
+            generation: st.told,
+            status: DelegationStatus::Failed,
+            title: CompactString::default(),
+            reason: None,
+            timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
+            busy_steer_at: None,
+            hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
+            told: Some(text),
+        };
+        let now = tokio::time::Instant::now().into_std();
+        st.notices_of(to, now).add(entry, now);
+        self.interest_changed(&st, to);
+        self.arm_notice_locked(&mut st, to);
     }
 
     async fn capacity_notice(&self, child: SessionId, code: &str, message: String) -> bool {
@@ -1862,6 +1899,10 @@ impl Inner {
             let not_started = (verdict == SettlementCommit::ClosedBeforeAdmission
                 && !record.notified)
                 .then(|| (record.status, record.reason.clone().unwrap_or_default()));
+            if let Some((status, reason)) = &not_started {
+                let line = not_started_line(child, *status == DelegationStatus::Failed, reason);
+                inner.told(generation.parent, line, false);
+            }
             let finish = |st: &mut State, state| {
                 let run = st.runs.get_mut(&child).filter(|run| same_run(run))?;
                 let waiters = std::mem::take(&mut run.settlement_waiters);
@@ -2461,6 +2502,7 @@ impl Inner {
                     timing: ReportTiming::Queued(self.deps.clock.now()),
                     busy_steer_at,
                     hold,
+                    told: None,
                 },
                 quiet_start,
             );
@@ -3302,6 +3344,7 @@ fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {
         timing: ReportTiming::Recovered(result.finished_at),
         busy_steer_at: None,
         hold: Hold::ForPerson,
+        told: None,
     }
 }
 

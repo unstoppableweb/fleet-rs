@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use fleet_core::endpoint::{
     EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia,
 };
-use fleet_core::event::{EventKind, TurnInput};
+use fleet_core::event::{EventKind, ItemBody, Role, TurnInput};
 use fleet_core::model::{
     HarnessKind, HarnessRef, Interruption, InterruptionCause, PermissionMode, SendOptions,
     SessionStateKind, UsageLimitKind, UsageLimitStop,
@@ -2422,9 +2422,83 @@ async fn a_creator_narrowed_while_its_send_waits_for_admission_opens_no_harness(
         notices,
         [(
             creator_session,
-            format!("scheduled send {} failed: {reason}", send.id)
+            format!(
+                "Scheduled message {} to {b} (from an agent) was not sent: {reason}. \
+                 You can send it again.",
+                send.id
+            )
         )]
     );
+    // Its agent reads the same text in a turn of its own.
+    let read = wait_for("the turn of the creator", || async {
+        let page = fleet_protocol::PageRequest::default();
+        let page = kernel.sessions.transcript(creator_session, page);
+        let mut items = page.await.unwrap().items.into_iter();
+        items.find_map(|item| match item.body {
+            ItemBody::Message {
+                role: Role::User,
+                content,
+            } => Some(content),
+            _ => None,
+        })
+    })
+    .await;
+    assert_eq!(read, TurnInput::text(notices[0].1.clone()).content);
+    kernel.shutdown().await;
+}
+
+/// A person changes the text of a message that an agent scheduled, and it
+/// fails. The agent hears nothing of it. It hears of its own text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_does_not_read_the_text_that_a_person_gave_its_send() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let creator = session_with_mode(&kernel, cwd.path(), PermissionMode::Ask).await;
+    let target = session_with_mode(&kernel, cwd.path(), PermissionMode::Ask).await;
+    let process = current_process();
+    let _binding = kernel.deps.credentials.bind_process(
+        process.pid,
+        process.start_time,
+        creator,
+        PermissionMode::Ask,
+    );
+    let agent = session_ctx(creator, process);
+    let edit = |id, text: &str| RequestBody::UpdateScheduledSend {
+        id,
+        due_at: None,
+        text: Some(text.into()),
+        expected_revision: None,
+    };
+    let due = Timestamp(T0.0 + 60_000);
+    let send = request_schedule(&kernel, &agent, target, "first text", due).await;
+    let person = caller_ctx(Caller::Person);
+    let words = edit(send.id, "words of the person");
+    kernel.handle(&person, words).await.unwrap();
+    let due = Timestamp(T0.0 + 120_000);
+    let own = request_schedule(&kernel, &agent, target, "first text", due).await;
+    let words = edit(own.id, "words of the agent");
+    kernel.handle(&agent, words).await.unwrap();
+    kernel.sessions.stop(target).await.unwrap();
+    for (id, hears) in [(send.id, None), (own.id, Some(creator))] {
+        clock.advance(MINUTE);
+        let record = final_record(&kernel, id).await;
+        assert_eq!(record.state, ScheduledState::Failed);
+        let Some(ScheduledCreator::Session { notify, .. }) = record.creator else {
+            panic!("an agent made the send");
+        };
+        assert_eq!(notify, hears);
+    }
+    let read = wait_for("the turn of the agent", || async {
+        let page = fleet_protocol::PageRequest::default();
+        let page = kernel.sessions.transcript(creator, page).await.unwrap();
+        let items: Vec<String> = page.items.iter().map(|item| format!("{item:?}")).collect();
+        let text = items.concat();
+        text.contains("words of the agent").then_some(text)
+    })
+    .await;
+    assert!(!read.contains(&send.id.to_string()), "{read}");
+    assert!(!read.contains("words of the person"), "{read}");
     kernel.shutdown().await;
 }
 
@@ -7213,7 +7287,10 @@ async fn recurring_failure_notices_reset_on_success_and_report_deletion() {
             let message = error.unwrap().message;
             assert!(message.contains(reason), "{message}");
             if index != 1 {
-                let text = format!("scheduled send {} failed: {message}", send.id);
+                let what = format!("{} to {target} (from one of two sessions)", send.id);
+                let text = format!(
+                    "Scheduled message {what} was not sent: {message}. You can send it again."
+                );
                 expected.push((creator_session, text));
             }
         } else {

@@ -170,8 +170,8 @@ If `answer.truncated` is true, call again with `offset` = `next_offset`. Each ge
 its own result. A failed or stopped run includes `reason` and any partial answer.
 Retired queued work is shown as `stopped` in both the list and the output.
 If it never ran, there is no result and no completion notice to wait for.
-When a queued delegate cannot start, the output shows `failed` and the `reason`, and your
-transcript gets a notice. That notice does not start a turn.
+When a queued delegate cannot start, the output shows `failed` and the `reason`. You also get
+one line that says so, in the same way as a completion notice: you can end your turn and wait.
 
 `fleet_delegates`: `under` (list a descendant's delegates), `status` (`all`, `active`, or `delivery`),
 `limit` (1-50, default 20), `cursor` (the previous `next_cursor`). To inspect outcomes,
@@ -298,9 +298,17 @@ recipient: it is dropped from the recipient's next turn instead of delivered.
 When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
 a forced worktree removal, your transcript gets one notice with its first words.
 `held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
-it, so do not repeat it blindly. The notice starts no turn. Not every loss has a notice: a
-restart of Fleet loses held mail, and a stored turn that the agent refuses can lose it too. No
-notice is no proof of a delivery.
+it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet loses held
+mail, and a stored turn that the agent refuses can lose it too. No notice is no proof of a
+delivery.
+
+You also read each such notice as one line: which message, to whom, why, and what you can do.
+Lines that come close together make one turn. If you are idle, they start that turn. When you
+send again in it and lose the message again, no new turn starts: the line comes with your next
+turn from the person or with the next report. In plan mode, with an open plan or question, or
+at a usage limit, a line about a lost message also waits. A line about a delegate that did not
+start comes as a report does. A stopped or parked session is not opened for a line, except a
+delegate that still waits for its own delegates.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level
