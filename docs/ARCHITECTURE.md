@@ -9942,7 +9942,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   permission lowering after ACP initialization, or after a reservation,
   ends the attempt. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check
-  still applies.
+  still applies. A delegate that ends before it has a session row has no
+  report. When its `fleet_delegate` call has its answer already, the parent
+  gets one `delegate_not_started` notice in its transcript with the status and
+  the reason. The notice starts no turn. `fleet_delegate_output` also gives
+  the reason.
   Mail merged into another turn first passes a cheap synchronous filter
   (recorded process floors only, with no OS probe under the broker lock),
   then travels as separate text blocks with independent queued guards. The

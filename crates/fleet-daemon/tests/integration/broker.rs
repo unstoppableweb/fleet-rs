@@ -933,6 +933,22 @@ impl Rig {
         self.texts(session, Role::User).await
     }
 
+    /// The text of the notices with `code` in `session`'s transcript.
+    async fn notices(&self, session: SessionId, code: &str) -> Vec<String> {
+        let page = PageRequest::first(500);
+        let page = self
+            .kernel
+            .sessions
+            .transcript(session, page)
+            .await
+            .unwrap();
+        let notices = page.items.into_iter().filter_map(|item| match item.body {
+            ItemBody::Notice(notice) if notice.code == code => Some(notice.message),
+            _ => None,
+        });
+        notices.collect()
+    }
+
     /// The text of `session`'s messages by `role`, in order.
     async fn texts(&self, session: SessionId, role: Role) -> Vec<String> {
         let page = self
@@ -4969,6 +4985,14 @@ async fn tree_queued_rowless_messages_check_planned_mode_and_a_narrowed_spawn_ne
         rig.kernel.sessions.get(*full_access).await.is_err(),
         "the refused delegate has no session"
     );
+    let told = wait_for("the notice of the refused start", || async {
+        let told = rig.notices(parent.id, "delegate_not_started").await;
+        (!told.is_empty()).then_some(told)
+    })
+    .await;
+    let start = format!("Delegate {full_access} did not start: failed (policy_blocked: ");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with(&start), "{told:?}");
     let ask_row = rig.session(*ask).await;
     assert_eq!(ask_row.permission_mode, PermissionMode::Ask);
     assert_eq!(ask_row.model.as_deref(), Some("fake-deep"));

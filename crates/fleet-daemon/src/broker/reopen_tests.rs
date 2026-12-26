@@ -8292,6 +8292,9 @@ async fn assert_live_rowless_launch_receipt(end: RowlessLaunchEnd) {
             db.execute("INSERT INTO refused_launch VALUES (?1)", [child.as_uuid()])
                 .unwrap();
             complete_launch.await;
+            // The call that waited has the error: no second message.
+            let told = stored_notices(&rig, parent, &["delegate_not_started"]);
+            assert_eq!(Box::pin(told).await.len(), 0);
         } else if tree {
             stop_tree_with_rowless_launch(&rig, parent, child, end, complete_launch).await;
         } else {
@@ -13003,7 +13006,21 @@ async fn cutover_merged_first_task_message_runs_once_without_notice() {
     .unwrap();
 }
 
+/// The notices with one of `codes` in the transcript of `session`: code and text.
+async fn stored_notices(rig: &Rig, session: SessionId, codes: &[&str]) -> Vec<(String, String)> {
+    let page = PageRequest::first(500);
+    let page = rig.kernel.sessions.transcript(session, page).await.unwrap();
+    let notices = page.items.into_iter().filter_map(|item| match item.body {
+        ItemBody::Notice(notice) if codes.contains(&notice.code.as_str()) => {
+            Some((notice.code.to_string(), notice.message))
+        }
+        _ => None,
+    });
+    notices.collect()
+}
+
 /// Start fails before the child session row exists: one notice at once, still one after restart.
+/// The parent, which has the answer of its call already, also hears why once.
 #[tokio::test]
 async fn cutover_rowless_launch_failure_tells_merged_followup_sender_once() {
     Box::pin(tokio::time::timeout(WAIT, async {
@@ -13041,8 +13058,22 @@ async fn cutover_rowless_launch_failure_tells_merged_followup_sender_once() {
                 .unwrap()
                 .is_none()
         );
+        let codes = ["delegate_not_started"];
+        let told = wait_for("the notice of the failed start", || async {
+            let told = stored_notices(&rig, root, &codes).await;
+            (!told.is_empty()).then_some(told)
+        })
+        .await;
+        let args = json!({"delegate": child});
+        let out = rig.tool(root, "fleet_delegate_output", args).await;
+        assert_eq!(out["status"], "failed", "{out}");
+        assert_eq!(out["result_available"], false, "{out}");
+        let reason = out["reason"].as_str().expect("the output has the reason");
+        let text = format!("Delegate {child} did not start: failed ({reason}).");
+        assert_eq!(told, [(codes[0].to_owned(), text)]);
         rig.restart().await;
         wait_for_unsent(&rig, root, 1).await;
+        assert_eq!(stored_notices(&rig, root, &codes).await, told);
         rig.kernel.shutdown().await;
     }))
     .await

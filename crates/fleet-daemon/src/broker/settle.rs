@@ -843,6 +843,23 @@ impl Inner {
         });
     }
 
+    /// Tells `parent` why `child` ended before it had a session: such an end
+    /// has no report. At a shutdown nothing is told.
+    pub(super) async fn tell_not_started(
+        &self,
+        parent: SessionId,
+        child: SessionId,
+        status: DelegationStatus,
+        reason: &str,
+    ) {
+        if !self.closing() {
+            let status = status.as_str();
+            let message = format!("Delegate {child} did not start: {status} ({reason}).");
+            self.capacity_notice(parent, "delegate_not_started", message)
+                .await;
+        }
+    }
+
     async fn capacity_notice(&self, child: SessionId, code: &str, message: String) -> bool {
         let notice = Notice {
             severity: Severity::Warning,
@@ -852,7 +869,7 @@ impl Inner {
             compaction: None,
         };
         if let Err(error) = self.sessions.post_notice(child, notice).await {
-            tracing::warn!(session = %child, %error, "could not save capacity notice");
+            tracing::warn!(session = %child, %error, "could not save a notice");
             return false;
         }
         true
@@ -1823,6 +1840,9 @@ impl Inner {
                 inner.gates.settlement_exit.signal(child);
                 return;
             }
+            let not_started = (verdict == SettlementCommit::ClosedBeforeAdmission
+                && !record.notified)
+                .then(|| (record.status, record.reason.clone().unwrap_or_default()));
             let finish = |st: &mut State, state| {
                 let run = st.runs.get_mut(&child).filter(|run| same_run(run))?;
                 let waiters = std::mem::take(&mut run.settlement_waiters);
@@ -1855,6 +1875,9 @@ impl Inner {
             inner.gates.settlement_published.pause(child).await;
             if exhausted && confirmed {
                 post_exhausted.await;
+            }
+            if let Some((status, reason)) = not_started {
+                Box::pin(inner.tell_not_started(generation.parent, child, status, &reason)).await;
             }
             break;
         }

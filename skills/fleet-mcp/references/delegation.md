@@ -170,6 +170,8 @@ If `answer.truncated` is true, call again with `offset` = `next_offset`. Each ge
 its own result. A failed or stopped run includes `reason` and any partial answer.
 Retired queued work is shown as `stopped` in both the list and the output.
 If it never ran, there is no result and no completion notice to wait for.
+When a queued delegate cannot start, the output shows `failed` and the `reason`, and your
+transcript gets a notice. That notice does not start a turn.
 
 `fleet_delegates`: `under` (list a descendant's delegates), `status` (`all`, `active`, or `delivery`),
 `limit` (1-50, default 20), `cursor` (the previous `next_cursor`). To inspect outcomes,

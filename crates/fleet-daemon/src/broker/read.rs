@@ -512,6 +512,8 @@ impl Inner {
                 }
                 out["note"] =
                     json!("no run has finished yet; a completion notice will arrive when it does");
+            } else if let Some(reason) = &rec.reason {
+                out["reason"] = json!(reason);
             }
             return Ok(out);
         };

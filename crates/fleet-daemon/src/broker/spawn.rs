@@ -1292,8 +1292,14 @@ impl Inner {
                 } else {
                     self.fail_unsent(child, &followups);
                 }
-                if let Some(reply) = reply {
-                    let _ = reply.send(Err(error.clone()));
+                let told = reply.is_some_and(|reply| reply.send(Err(error.clone())).is_ok());
+                if !told && cancelled.as_ref().is_none_or(|(_, silent, _)| !silent) {
+                    let status = if cancelled.is_some() {
+                        DelegationStatus::Stopped
+                    } else {
+                        DelegationStatus::Failed
+                    };
+                    Box::pin(self.tell_not_started(parent, child, status, &reason)).await;
                 }
                 return false;
             }
