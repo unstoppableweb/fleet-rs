@@ -62,8 +62,9 @@ Root `cargo test` skips `fleet-gui` and `fleet-ext-host`. Linux CI uses
 `--workspace --exclude fleet-gui --exclude fleet-ext-host` for Clippy and tests.
 The separate `fleet-ext-host` job runs for changes to `crates/fleet-ext-host/`
 (including fixtures), `crates/fleet-protocol/`, `crates/fleet-core/`,
-`crates/fleet-proc/`, `crates/fleet-plugins/src/`, the daemon's extension
-worker and admission files, `crates/fleet-daemon/src/sessions/plugins.rs`,
+`crates/fleet-proc/`, the plugin source and manifest, the plugin store,
+the daemon's extension worker, admission and its caller, grant and consent
+dependencies (see `extension-inputs` for the file list),
 `wit/fleet-extension.wit`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
 `.cargo/`, `clippy.toml`, `rustfmt.toml` or `.github/workflows/ci.yml`.
 Otherwise the job is skipped. The required `linux (headless crates)` check
@@ -77,7 +78,10 @@ cargo fmt -p fleet-ext-host --check &&
   cargo test --locked -p fleet-ext-host &&
   cargo build --locked -p fleet-ext-host &&
   cargo clippy --locked -p fleet-daemon --features ext-host --lib --tests -- -D warnings &&
-  cargo test --locked -p fleet-daemon --features ext-host --lib -- ext_worker::tests ext_scope::tests
+  cargo test --locked -p fleet-daemon --features ext-host --lib -- \
+    ext_worker::tests ext_scope::tests plugins::tests::extension::consent_binding \
+    credentials::tests::run_tool_requires_current_process_liveness \
+    server::conn::run_mcp::dedicated_caller
 ```
 
 Agent verification selects `--lib --bins --tests` so rustdoc does not create

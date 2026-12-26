@@ -1,5 +1,5 @@
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use fleet_core::model::{HarnessKind, PermissionMode, ProjectSource};
 use fleet_core::plugins::{ExtensionMode, PluginEntry, PluginSource, SelectionRecord};
@@ -14,9 +14,12 @@ use serde_json::{from_value, json};
 use super::*;
 use crate::ctx::{Caller, Evidence, ProcessIdentity, RemoteCaller, SessionCaller};
 use crate::plugins::SelectionChange;
+use crate::test_gate::{Gate, Switch};
 use crate::{DaemonConfig, DriverRegistry, Paths, test_support, test_tempdir};
 
 const COMPONENT: &[u8] = b"\0asm\x0d\0\x01\0";
+pub(super) static BEFORE_RECHECK: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::default);
 
 struct Driver(HarnessKind, FakeDriver);
 
@@ -49,10 +52,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new(kind: HarnessKind) -> Self {
+        Self::with_config(kind, DaemonConfig::default()).await
+    }
+
+    async fn with_config(kind: HarnessKind, config: DaemonConfig) -> Self {
         let dir = test_tempdir::tempdir().unwrap();
         let kernel = test_support::open(
             Paths::new(dir.path().join("home")),
-            DaemonConfig::default(),
+            config,
             DriverRegistry::new().with(Arc::new(Driver(kind, FakeDriver::default()))),
             fleet_proc::Supervisor::new(),
         )
@@ -203,6 +210,111 @@ impl Fixture {
 
 fn refused(result: ServiceResult<Admission>) -> bool {
     matches!(result, Err(error) if error.code == ErrorCode::Unauthorized)
+}
+
+fn grant_refused(result: ServiceResult<Admission>) -> bool {
+    matches!(result, Err(error) if error.code == ErrorCode::Unauthorized
+        && error.message.contains("Fleet tool grant"))
+}
+
+#[tokio::test]
+async fn delegation_off_refuses_extension_tools() {
+    let config = DaemonConfig {
+        delegation: false,
+        ..DaemonConfig::default()
+    };
+    let rig = Fixture::with_config(HarnessKind::Claude, config).await;
+    rig.create(HarnessKind::Claude, PermissionMode::FullAccess, None)
+        .await;
+    rig.kernel
+        .sessions
+        .change_plugins(rig.id, rig.approval(true))
+        .await
+        .unwrap();
+    let result = rig.call(&rig.ctx()).await;
+    rig.kernel.shutdown().await;
+    assert!(grant_refused(result));
+}
+
+async fn during_read<Guard>(edit: impl AsyncFnOnce(&Fixture) -> Guard) -> ServiceResult<Admission> {
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let ctx = rig.ctx();
+    let (reached, release) = BEFORE_RECHECK.arm(rig.id);
+    let mut call = Box::pin(rig.call(&ctx));
+    tokio::select! {
+        ready = reached => ready.unwrap(),
+        _ = &mut call => panic!("admission finished before the second check"),
+    }
+    let _guard = edit(&rig).await;
+    release.send(()).unwrap();
+    let result = call.await;
+    rig.kernel.shutdown().await;
+    result
+}
+
+#[tokio::test]
+async fn withdrawal_during_read_refuses() {
+    let result = during_read(async |rig| {
+        let patch = json!({"extensions":[{"op":"disable","id":"notes"}]});
+        rig.kernel
+            .sessions
+            .change_plugins(rig.id, SelectionChange::Patch(from_value(patch).unwrap()))
+            .await
+            .unwrap();
+    })
+    .await;
+    assert!(refused(result));
+}
+
+#[tokio::test]
+async fn lower_mode_during_read_refuses() {
+    let result = during_read(async |rig| {
+        use fleet_core::Change;
+        let row = rig
+            .kernel
+            .sessions
+            .update_settings(
+                rig.id,
+                Change::Keep,
+                Change::Keep,
+                Some(PermissionMode::Ask),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.permission_mode, PermissionMode::Ask);
+    })
+    .await;
+    assert!(refused(result));
+}
+
+#[tokio::test]
+async fn new_credential_during_read_refuses() {
+    let result = during_read(async |rig| rig.kernel.deps.credentials.issue(rig.id)).await;
+    assert!(refused(result));
+}
+
+#[tokio::test]
+async fn removed_grant_during_read_refuses() {
+    let result = during_read(async |rig| GRANT_REMOVED.arm(rig.id)).await;
+    assert!(grant_refused(result));
+}
+
+#[tokio::test]
+async fn another_sessions_lower_floor_during_read_does_not_refuse() {
+    during_read(async |rig| {
+        let other = ProcessIdentity {
+            pid: u32::MAX,
+            start_time: 1,
+        };
+        let credentials = &rig.kernel.deps.credentials;
+        let session = SessionId::new();
+        let binding = credentials.register_process(other, session, PermissionMode::FullAccess);
+        credentials.lower_floor(other, PermissionMode::Ask);
+        binding
+    })
+    .await
+    .unwrap();
 }
 
 #[test]
