@@ -394,6 +394,8 @@ fn launch(
         let notice = released.clone();
         tokio::spawn(async move {
             if started.reaped.await.is_ok() {
+                #[cfg(test)]
+                tests::before_release(started.pid).await;
                 slots.worker_gone();
                 notice.cancel();
             }

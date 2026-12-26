@@ -35,6 +35,24 @@ static KILLS: Mutex<Vec<(u32, thread::ThreadId)>> = Mutex::new(Vec::new());
 static PANICS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static ATTEMPTS: Mutex<Vec<(u32, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
+static RELEASES: Mutex<Vec<(u32, oneshot::Receiver<()>)>> = Mutex::new(Vec::new());
+
+pub(crate) fn hold_release(worker: &Worker) -> oneshot::Sender<()> {
+    let (release, wait) = oneshot::channel();
+    RELEASES.lock().push((worker.shared.child.pid(), wait));
+    release
+}
+
+pub(super) async fn before_release(pid: u32) {
+    let wait = {
+        let mut releases = RELEASES.lock();
+        let Some(index) = releases.iter().position(|entry| entry.0 == pid) else {
+            return;
+        };
+        releases.swap_remove(index).1
+    };
+    let _ = wait.await;
+}
 
 pub(super) fn attempted(pid: u32) {
     let mut attempts = ATTEMPTS.lock();
@@ -908,6 +926,32 @@ fn the_kill_slows_down_and_logs_a_worker_once() {
         assert_eq!(output.lines().count(), 1);
         assert!(output.contains("pid=123"));
     });
+}
+
+#[tokio::test]
+async fn stop_requests_a_kill_at_one_second_when_the_worker_ignores_eof() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let shared = Arc::clone(&worker.shared);
+    tokio::time::pause();
+    let mut stop = Box::pin(worker.stop());
+    assert!(futures::poll!(&mut stop).is_pending());
+    tokio::time::advance(Duration::from_millis(999)).await;
+    assert!(futures::poll!(&mut stop).is_pending());
+    assert_eq!(shared.judge(), None);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert!(futures::poll!(&mut stop).is_ready());
+    assert_eq!(shared.judge(), Some(End::Stopped));
+    tokio::time::resume();
+    let status = tokio::time::timeout(LONG, shared.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.signal(), Some(9));
+    all_slots_return(&workers).await;
 }
 
 #[tokio::test]

@@ -816,6 +816,32 @@ async fn a_new_approved_root_replaces_the_old_worker() {
 }
 
 #[tokio::test]
+async fn a_free_second_slot_cannot_start_another_version_before_release() {
+    use crate::ext_worker::tests::{all_slots_return, hold_release, spawned};
+
+    let mut rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let release = {
+        let slot = calls.dispatch.0.lock().await;
+        hold_release(&slot.as_ref().unwrap().worker)
+    };
+    fs::write(rig.dir.path().join("notes/README.md"), "new root").unwrap();
+    rig.kernel.deps.plugins.update("notes").await.unwrap();
+    rig.entry = rig.kernel.deps.plugins.get("notes").await.unwrap();
+    approve_again(&rig).await;
+    for _ in 0..2 {
+        assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
+        assert_eq!(spawned(&calls.workers), 1);
+    }
+    release.send(()).unwrap();
+    all_slots_return(&calls.workers).await;
+    calls.count(&rig, "1").await;
+    assert_eq!(spawned(&calls.workers), 2);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_failed_start_returns_its_reason_once_per_call() {
     let rig = approved().await;
     let calls = Calls::new();
