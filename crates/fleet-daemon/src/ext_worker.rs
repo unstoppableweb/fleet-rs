@@ -189,6 +189,8 @@ impl Shared {
 }
 
 fn pace(pid: u32, reported: &mut bool, elapsed: Duration) -> Duration {
+    #[cfg(test)]
+    tests::attempted(pid);
     if !*reported && elapsed >= KILL_REPORT {
         *reported = true;
         tracing::error!(pid, "extension worker does not end; its slot stays taken");
