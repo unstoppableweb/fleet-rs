@@ -2723,10 +2723,17 @@ impl Kernel {
                 .await
                 .map(|()| S::Ok),
             R::StopSession { id, scope } => {
-                Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
-                // Uploads it never sent will not be sent now.
-                self.attachments.discard_staged(id).await;
-                Ok(S::Ok)
+                let stop = self.broker.stop_session_request(ctx, id, scope, admission);
+                let stopped = Box::pin(stop).await;
+                // Uploads it never sent will not be sent now, also when the
+                // accepted stop goes on after the deadline.
+                if stopped
+                    .as_ref()
+                    .map_or_else(|error| error.stop_accepted, |()| true)
+                {
+                    self.attachments.discard_staged(id).await;
+                }
+                stopped.map(|()| S::Ok)
             }
             R::ResumeSession { id, scope } => {
                 let auth = self.reach.authority(&ctx.caller).await;
