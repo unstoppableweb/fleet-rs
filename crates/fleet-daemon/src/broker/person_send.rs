@@ -144,6 +144,9 @@ impl Broker {
                 Err(error) => match error.actual_state {
                     Some(Starting | Running | AwaitingApproval) => return Err(Busy),
                     Some(Parked | Stopped | Failed) => return Err(HostedError::NotRunning),
+                    None if error.not_sent && error.message == "hosted_message_in_use" => {
+                        return Err(HostedError::MessageIdInUse);
+                    }
                     state if state.is_some() || error.not_sent => return Err(Refused),
                     _ => return Err(Unconfirmed),
                 },

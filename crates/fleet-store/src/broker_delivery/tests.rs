@@ -8883,3 +8883,263 @@ async fn non_hosted_send_binding_keeps_fingerprint_bytes_and_hosted_persists_in_
         .unwrap();
     close(store).await;
 }
+
+#[tokio::test]
+async fn hosted_message_id_uniqueness_refuses_reuse_and_cleans_up_bindings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let session = SessionId::new();
+    let other_session = SessionId::new();
+    drop(fixture(&path, 36, &[session, other_session]));
+    let store = open(&path);
+    let import = cutover::activate_store(&store).await.unwrap();
+    let owner = install_input_life(&store, session).await;
+    let other_owner = install_input_life(&store, other_session).await;
+
+    let accept_hosted = |target_session: SessionId,
+                         target_owner: InputOwner,
+                         turn: TurnId,
+                         key: [u8; 32],
+                         request: [u8; 32],
+                         message: &str| {
+        let store = store.clone();
+        let message = message.to_owned();
+        async move {
+            cutover::commit_owned_input(
+                &store,
+                Uuid::now_v7(),
+                Acceptance {
+                    parent: target_session,
+                    target: InputTarget { turn, steer: None },
+                    input: TurnInput::text("hosted prompt"),
+                    reports: Vec::new(),
+                },
+                target_owner,
+                InputConditions {
+                    send: Some(SendBinding {
+                        hosted: true,
+                        hosted_message: Some(message),
+                        key,
+                        request,
+                    }),
+                    ..InputConditions::default()
+                },
+                || true,
+            )
+            .await
+        }
+    };
+
+    let settle = |target_session: SessionId, target_owner: InputOwner, turn: TurnId| {
+        let store = store.clone();
+        async move {
+            let stamp = store
+                .read_blocking(move |conn| {
+                    Ok(owner_snapshot(conn, target_session)?.unwrap().turn.unwrap())
+                })
+                .unwrap();
+            let dispatch = DispatchOwner {
+                operation: Uuid::now_v7(),
+                session: target_session,
+                owner: target_owner,
+                turn: stamp,
+                attempt: DispatchAttempt::First,
+                update: DispatchUpdate::Submit,
+            };
+            write(&store, Write::DispatchOwner(Box::new(dispatch)))
+                .await
+                .unwrap();
+            write_cmd(&store, WriteCmd::ConfirmPersonStart(target_session, turn))
+                .await
+                .unwrap();
+            let end = EndOwner {
+                operation: Uuid::now_v7(),
+                session: target_session,
+                owner: target_owner,
+                turn: stamp,
+                evidence: EndEvidence::Confirmed(DispatchAttempt::First),
+                disposition: EndDisposition::Idle,
+            };
+            write(&store, Write::EndOwner(Box::new(end))).await.unwrap();
+        }
+    };
+
+    // First hosted send binds the message ID to turn1 within `session`.
+    let turn1 = TurnId::new();
+    assert_eq!(
+        accept_hosted(session, owner, turn1, [1; 32], [11; 32], "web-msg-unique").await,
+        cutover::InputCommit::Committed
+    );
+    settle(session, owner, turn1).await;
+
+    // A different chat can use the same message ID independently.
+    let other_turn = TurnId::new();
+    assert_eq!(
+        accept_hosted(
+            other_session,
+            other_owner,
+            other_turn,
+            [2; 32],
+            [12; 32],
+            "web-msg-unique",
+        )
+        .await,
+        cutover::InputCommit::Committed
+    );
+    settle(other_session, other_owner, other_turn).await;
+
+    // Conflicting reuse in the same chat with a different command key is refused
+    // and leaves no durable state behind.
+    let current = store
+        .read_blocking(move |conn| Ok(owner_snapshot(conn, session)?.unwrap().key))
+        .unwrap();
+    let turn2 = TurnId::new();
+    assert_eq!(
+        accept_hosted(session, current, turn2, [3; 32], [13; 32], "web-msg-unique").await,
+        cutover::InputCommit::Refused("hosted_message_in_use".into())
+    );
+    store
+        .read_blocking(move |conn| {
+            let snap = owner_snapshot(conn, session)?.unwrap();
+            assert_eq!(snap.phase, OwnerPhase::Idle);
+            assert_eq!(snap.turn, None);
+            assert_eq!(person_verdict(conn, session, [3; 32], [13; 32])?, None);
+            assert_eq!(crate::kv::hosted_message(conn, session, turn2)?, None);
+            assert_eq!(
+                crate::kv::hosted_message(conn, session, turn1)?,
+                Some("web-msg-unique".into())
+            );
+            assert_eq!(
+                crate::kv::get(
+                    conn,
+                    &crate::kv::hosted_message_owner_key(session, "web-msg-unique"),
+                )?,
+                Some(turn1.as_bytes().to_vec())
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Cleanup path 1: DefinitelyUnsent removes both forward alias and reverse binding.
+    let turn_unsent = TurnId::new();
+    assert_eq!(
+        accept_hosted(
+            session,
+            current,
+            turn_unsent,
+            [4; 32],
+            [14; 32],
+            "web-msg-retry"
+        )
+        .await,
+        cutover::InputCommit::Committed
+    );
+    let errors = cutover::recover_generations_after_restart(&store, import, Timestamp::now(), [])
+        .await
+        .unwrap();
+    assert_eq!(errors.len(), 0);
+    store
+        .read_blocking(move |conn| {
+            assert_eq!(crate::kv::hosted_message(conn, session, turn_unsent)?, None);
+            assert_eq!(
+                crate::kv::get(
+                    conn,
+                    &crate::kv::hosted_message_owner_key(session, "web-msg-retry"),
+                )?,
+                None
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Cleanup path 2: RefusePersonStart removes both forward alias and reverse binding.
+    let current = store
+        .read_blocking(move |conn| Ok(owner_snapshot(conn, session)?.unwrap().key))
+        .unwrap();
+    let turn_refused = TurnId::new();
+    assert_eq!(
+        accept_hosted(
+            session,
+            current,
+            turn_refused,
+            [5; 32],
+            [15; 32],
+            "web-msg-retry"
+        )
+        .await,
+        cutover::InputCommit::Committed
+    );
+    write_cmd(&store, WriteCmd::RefusePersonStart(session, turn_refused))
+        .await
+        .unwrap();
+    store
+        .read_blocking(move |conn| {
+            assert_eq!(
+                crate::kv::hosted_message(conn, session, turn_refused)?,
+                None
+            );
+            assert_eq!(
+                crate::kv::get(
+                    conn,
+                    &crate::kv::hosted_message_owner_key(session, "web-msg-retry"),
+                )?,
+                None
+            );
+            Ok(())
+        })
+        .unwrap();
+    let errors = cutover::recover_generations_after_restart(&store, import, Timestamp::now(), [])
+        .await
+        .unwrap();
+    assert_eq!(errors.len(), 0);
+
+    // The freed message ID can now be bound cleanly by a fresh command key.
+    let current = store
+        .read_blocking(move |conn| Ok(owner_snapshot(conn, session)?.unwrap().key))
+        .unwrap();
+    let turn_reused = TurnId::new();
+    assert_eq!(
+        accept_hosted(
+            session,
+            current,
+            turn_reused,
+            [6; 32],
+            [16; 32],
+            "web-msg-retry"
+        )
+        .await,
+        cutover::InputCommit::Committed
+    );
+    settle(session, current, turn_reused).await;
+
+    // Cleanup path 3: DeleteSession removes both forward and reverse prefixes for `session`
+    // without disturbing another session's bindings.
+    write_cmd(&store, WriteCmd::DeleteSession(session))
+        .await
+        .unwrap();
+    store
+        .read_blocking(move |conn| {
+            let forward =
+                crate::kv::entries_with_prefix(conn, &format!("remote.hosted-message/{session}/"))?;
+            let reverse = crate::kv::entries_with_prefix(
+                conn,
+                &format!("remote.hosted-message-id/{session}/"),
+            )?;
+            assert_eq!(forward.len(), 0);
+            assert_eq!(reverse.len(), 0);
+            assert_eq!(
+                crate::kv::hosted_message(conn, other_session, other_turn)?,
+                Some("web-msg-unique".into())
+            );
+            assert_eq!(
+                crate::kv::get(
+                    conn,
+                    &crate::kv::hosted_message_owner_key(other_session, "web-msg-unique"),
+                )?,
+                Some(other_turn.as_bytes().to_vec())
+            );
+            Ok(())
+        })
+        .unwrap();
+    close(store).await;
+}

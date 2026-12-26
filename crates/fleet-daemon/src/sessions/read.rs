@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use fleet_core::commands::SessionCommands;
-use fleet_core::event::{ApprovalRequest, Item};
+use fleet_core::event::{ApprovalRequest, Item, ItemBody, Role};
 use fleet_core::model::{Session, SessionState};
 use fleet_core::{Capabilities, SessionId, TurnId};
 use fleet_protocol::page::{Page, PageRequest};
@@ -286,24 +286,26 @@ impl Env {
                     };
                     items::page(conn, id, &spage)?
                 };
-                if fleet_store::kv::has_prefix(conn, &fleet_store::kv::hosted_message_prefix(id))? {
-                    for row in &mut paged.rows {
-                        if let Some(turn) = row.item.turn
-                            && row.item.parent.is_none()
-                            && matches!(
-                                row.item.body,
-                                fleet_core::event::ItemBody::Message {
-                                    role: fleet_core::event::Role::User,
-                                    ..
-                                }
-                            )
-                            && fleet_store::turns::user_item(conn, id, turn).ok().flatten()
-                                == Some(row.item.id)
-                        {
-                            row.item.hosted_message_id =
-                                fleet_store::kv::hosted_message(conn, id, turn)?;
-                        }
-                    }
+                let candidates: Vec<_> = paged
+                    .rows
+                    .iter()
+                    .filter_map(|r| {
+                        let user = matches!(
+                            r.item.body,
+                            ItemBody::Message {
+                                role: Role::User,
+                                ..
+                            }
+                        );
+                        (r.item.parent.is_none() && user).then_some((r.item.turn?, r.item.id))
+                    })
+                    .collect();
+                let mut hosted: std::collections::HashMap<_, _> =
+                    fleet_store::kv::hosted_messages_for_page(conn, id, &candidates)?
+                        .into_iter()
+                        .collect();
+                for row in &mut paged.rows {
+                    row.item.hosted_message_id = hosted.remove(&row.item.id);
                 }
                 Ok(Some(paged))
             })

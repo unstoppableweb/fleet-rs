@@ -16500,6 +16500,99 @@ mod leases {
         web.rig.kernel.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn hosted_send_refuses_duplicate_message_id_with_different_command_id() {
+        let mut web = Web::open(slack_read_drivers()).await;
+        let chat = web.request.chat;
+        web.request.command = "cmd-1".into();
+        web.request.message = "hosted-dup-1".into();
+        web.request.text = "first turn".into();
+        let turn1 = web.start().await;
+        wait::turn_ended(&web.rig.kernel, chat, turn1).await;
+
+        // Exact replay of the same command ID still replays the first turn.
+        assert_eq!(web.send().await, Ok(Replay(turn1)));
+
+        // Reusing the same message ID under a different command ID is refused with a
+        // clear "already used" error (not Unconfirmed) and leaves no second turn behind.
+        web.request.command = "cmd-2".into();
+        web.request.text = "second turn".into();
+        let err = web.send().await.unwrap_err();
+        assert_eq!(err, HostedError::MessageIdInUse);
+        let text = err.to_string();
+        assert!(
+            text.contains("message ID") && text.contains("already used"),
+            "unexpected client error text: {text}"
+        );
+
+        {
+            let page = web
+                .rig
+                .kernel
+                .sessions
+                .transcript(chat, PageRequest::first(50))
+                .await
+                .unwrap();
+            let hosted: Vec<_> = page
+                .items
+                .iter()
+                .filter(|item| item.hosted_message_id.is_some())
+                .collect();
+            assert_eq!(hosted.len(), 1);
+            assert_eq!(hosted[0].turn, Some(turn1));
+            assert_eq!(hosted[0].hosted_message_id.as_deref(), Some("hosted-dup-1"));
+        }
+
+        // The chat remains idle and accepts a new message ID; one transcript page returns
+        // both hosted message IDs cleanly.
+        web.request.command = "cmd-3".into();
+        web.request.message = "hosted-dup-2".into();
+        web.request.text = "third turn".into();
+        let turn2 = web.start().await;
+        wait::turn_ended(&web.rig.kernel, chat, turn2).await;
+        {
+            let page = web
+                .rig
+                .kernel
+                .sessions
+                .transcript(chat, PageRequest::first(50))
+                .await
+                .unwrap();
+            let hosted: Vec<_> = page
+                .items
+                .iter()
+                .filter_map(|item| Some((item.turn?, item.hosted_message_id.as_deref()?)))
+                .collect();
+            assert_eq!(
+                hosted,
+                vec![(turn1, "hosted-dup-1"), (turn2, "hosted-dup-2")]
+            );
+        }
+
+        // Uniqueness is per chat: another top-level chat can still use the same message ID.
+        let other_chat = web
+            .rig
+            .kernel
+            .sessions
+            .create(&RequestCtx::internal(), full_access_claude(&web.rig))
+            .await
+            .unwrap()
+            .id;
+        web.request.chat = other_chat;
+        web.request.command = "cmd-other".into();
+        web.request.message = "hosted-dup-1".into();
+        web.request.text = "other chat turn".into();
+        let other_turn = web.start().await;
+        wait::turn_ended(&web.rig.kernel, other_chat, other_turn).await;
+        let other_detail = web.rig.kernel.sessions.detail(other_chat).await.unwrap();
+        assert_eq!(
+            other_detail.last_turn_hosted_message_id.as_deref(),
+            Some("hosted-dup-1")
+        );
+
+        web.rig.kernel.shutdown().await;
+    }
+
     async fn github_read_code(kernel: &Kernel, id: SessionId) -> ErrorCode {
         fleet_daemon::server::github_session_read_fixture(kernel, id, async {})
             .await

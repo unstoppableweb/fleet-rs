@@ -2079,9 +2079,7 @@ pub(crate) fn delete_session_rows(
     conn.execute("DELETE FROM kv WHERE key GLOB ?1", [pattern])?;
     conn.prepare_cached("DELETE FROM kv WHERE key = ?1")?
         .execute([crate::items::account_state_key(session)])?;
-    let hosted_prefix = crate::kv::hosted_message_prefix(session);
-    conn.prepare_cached("DELETE FROM kv WHERE key >= ?1 AND key < ?2")?
-        .execute((&hosted_prefix, format!("{hosted_prefix}\u{10ffff}")))?;
+    crate::kv::delete_hosted_session(conn, session)?;
     seqs.forget(id);
     let mut rows = 0;
     for sql in [
@@ -2971,12 +2969,11 @@ impl Op {
                     })?
                     .execute(params![session, turn])?;
                 if !*confirmed && changed != 0 {
-                    let key = crate::kv::hosted_message_key(
+                    crate::kv::delete_hosted_message(
+                        conn,
                         SessionId::from_uuid(Uuid::from_bytes(*session)),
                         TurnId::from_uuid(Uuid::from_bytes(*turn)),
-                    );
-                    conn.prepare_cached("DELETE FROM kv WHERE key = ?1")?
-                        .execute([key])?;
+                    )?;
                 }
                 changed
             }
@@ -3383,6 +3380,7 @@ impl Op {
                 | Self::SetWorktreeRanks(_)
                 | Self::ApplyWorktreeGroups { .. }
                 | Self::Watch(_)
+                | Self::PersonStart(_, _, false)
                 | Self::BrokerDelivery(_)
                 | Self::Batch(_)
                 | Self::BatchOneRowEach(_)

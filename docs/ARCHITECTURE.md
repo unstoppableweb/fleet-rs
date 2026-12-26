@@ -12613,12 +12613,15 @@ For hosted input a key is per chat, shared by all hosted agents of the admitted 
 Agents of one account can see each other's first result for a known key.
 Retries match the command ID, message ID and exact text and wait for the same start before the busy check.
 Hosted message IDs must be non-blank, free of control characters, and at most 256 UTF-8 bytes (`valid_hosted_message_id`).
-Only a visible idle top-level chat can accept input. The acceptance transaction first writes the lifetime root mark
-and stores the hosted message ID in `kv` under `remote.hosted-message/<session id>/<turn id>` (no schema migration).
-An earlier refusal leaves no new mark or message ID, and session deletion removes all `remote.hosted-message/<session id>/` entries.
+Only a visible idle top-level chat can accept input. The acceptance transaction writes the lifetime root mark,
+binds the hosted message ID uniquely per chat in `kv` under `remote.hosted-message-id/<session id>/<message id>`,
+and stores the turn alias under `remote.hosted-message/<session id>/<turn id>` (no schema migration).
+Reusing a hosted message ID in the same chat under a different command ID is refused inside the acceptance transaction
+with no durable writes (`HostedError::MessageIdInUse`); exact retries of the same command ID keep their replay verdict.
+A definitely unsent turn or refused start clears both `kv` keys, and session deletion removes both prefixes.
 The hosted message ID never goes into `items.data` and is not copied on session fork (a fork keeps its normal Fleet item IDs).
 Two additive optional wire fields carry this identity from the daemon to `fleet-remote` (both default to `None` and are omitted on the wire when absent, so older and newer peers interoperate):
-`Item.hosted_message_id` (populated on `get_transcript` only for the top-level user item matching `turns.user_item`) and `SessionDetail`'s `last_turn_hosted_message_id` / `running_turn_hosted_message_id` (populated on `get_session_detail` only when `turns.user_item` is set).
+`Item.hosted_message_id` (populated on `get_transcript` in one page-bounded query only for top-level user items matching `turns.user_item`) and `SessionDetail`'s `last_turn_hosted_message_id` / `running_turn_hosted_message_id` (populated on `get_session_detail` only when `turns.user_item` is set).
 These fields carry the opaque message identity only: never an account, email, token, sender name, or text of the web sender.
 The last authority check at dispatch can refuse after marking.
 Handoff does not prove execution. Check the chat if unsure. Fleet never resends. No hosted send channel is open.

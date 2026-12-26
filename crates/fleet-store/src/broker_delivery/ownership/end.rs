@@ -367,8 +367,7 @@ pub(in crate::broker_delivery) fn apply(
             freed
         ])?;
         if cleared != 0 {
-            conn.prepare_cached("DELETE FROM kv WHERE key = ?1")?
-                .execute([crate::kv::hosted_message_key(end.session, end.turn.turn)])?;
+            crate::kv::delete_hosted_message(conn, end.session, end.turn.turn)?;
         }
         clear_unsent_handoff(conn, end)?;
         conn.prepare_cached(

@@ -213,20 +213,11 @@ pub(super) fn accept(
         }
     }
     followup::admit(conn, acceptance.parent, &conditions.followups)?;
-    if let Some(send) = conditions.send.as_ref().filter(|send| send.hosted) {
+    if conditions.send.as_ref().is_some_and(|send| send.hosted) {
         conn.execute(
             "INSERT INTO kv(key,value) VALUES (?1,X'') ON CONFLICT(key) DO NOTHING",
             [crate::kv::external_root_key(acceptance.parent)],
         )?;
-        if let Some(message) = send.hosted_message.as_deref() {
-            conn.prepare_cached(
-                "INSERT INTO kv(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
-            )?
-            .execute(params![
-                crate::kv::hosted_message_key(acceptance.parent, acceptance.target.turn),
-                message.as_bytes(),
-            ])?;
-        }
     }
     super::accept(conn, operation, acceptance, data, false)?;
     let send = conditions.send.as_ref();
@@ -252,6 +243,24 @@ pub(super) fn accept(
     ])?;
     if inserted != 1 {
         return Err(refused("send_key_in_use"));
+    }
+    if let Some(msg) = send
+        .filter(|b| b.hosted)
+        .and_then(|b| b.hosted_message.as_deref())
+    {
+        let mut kv = conn.prepare_cached(
+            "INSERT INTO kv(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
+        )?;
+        let owner_key = crate::kv::hosted_message_owner_key(acceptance.parent, msg);
+        if kv.execute(params![
+            owner_key,
+            acceptance.target.turn.as_bytes().as_slice()
+        ])? != 1
+        {
+            return Err(refused("hosted_message_in_use"));
+        }
+        let turn_key = crate::kv::hosted_message_key(acceptance.parent, acceptance.target.turn);
+        kv.execute(params![turn_key, msg.as_bytes()])?;
     }
     Ok(true)
 }
