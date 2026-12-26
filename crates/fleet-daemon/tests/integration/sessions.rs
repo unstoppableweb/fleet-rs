@@ -19252,6 +19252,75 @@ async fn stop_deadline_reports_only_this_requests_acceptance() {
     }
 }
 
+/// A Stop that joins while the session still ends its jobs is not accepted
+/// before the agent has the close. An accepted one also drops staged uploads.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_joined_stop_is_accepted_only_with_the_close() {
+    for accepted in [false, true] {
+        let gate = Arc::new(Gate::new());
+        let probe = Arc::new(Probe {
+            accepted_close_gate: Some(gate.clone()),
+            acp: true,
+            ..Probe::default()
+        });
+        let rig = rig_with(limits(8, 4), probe_registry(&probe, true)).await;
+        let sessions = &rig.kernel.sessions;
+        let mut req = rig.req(Some("synthetic"), None);
+        req.harness.kind = HarnessKind::Acp;
+        let id = sessions.create(&hold_person(), req).await.unwrap().id;
+        let store = &rig.kernel.attachments;
+        let staged = store.stage(id, "note".into(), b"unsent".to_vec());
+        let staged = staged.await.unwrap().path;
+        let client = hold_client(&rig, false).await;
+        let client = client.with_timeout(Some(Duration::from_secs(30)));
+        let scope = StopScope::Session;
+        let stop = || {
+            let client = client.clone();
+            let mut meta = hold_person().meta;
+            meta.deadline_ms = Some(25_000);
+            let body = RequestBody::StopSession { id, scope };
+            tokio::spawn(async move { client.request_with(meta, body).await })
+        };
+        let (ending_jobs, go_on) = sessions.close_pauses().job_closing.arm(id);
+        let first = stop();
+        ending_jobs.await.unwrap();
+        let joined = stop();
+        while sessions.acp_close_waiters(id) != Some(1) {
+            assert!(!joined.is_finished());
+            tokio::task::yield_now().await;
+        }
+        let mut go_on = Some(go_on);
+        if accepted {
+            go_on.take().unwrap().send(()).unwrap();
+            gate.wait().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(24)).await;
+        tokio::time::resume();
+        for task in [first, joined] {
+            let reply = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+            let Err(fleet_client::ClientError::Daemon(error)) = reply else {
+                panic!("the time ran out")
+            };
+            assert_eq!(error.stop_accepted, accepted);
+        }
+        assert_eq!(staged.exists(), !accepted);
+        if let Some(go_on) = go_on {
+            go_on.send(()).unwrap();
+        }
+        gate.release.add_permits(1);
+        // A stop that still joins the given-up close gets its error.
+        wait_for("a stop that counts", || async {
+            sessions.stop(id).await.ok()
+        })
+        .await;
+        assert_eq!(rig.state(id).await, SessionState::Stopped);
+        rig.kernel.shutdown().await;
+    }
+}
+
 /// Nobody stops the rest of the tree when the time runs out, so the caller
 /// must not read that the stop goes on.
 #[tokio::test]

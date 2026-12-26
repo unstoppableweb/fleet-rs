@@ -7784,6 +7784,7 @@ impl Actor {
             *self.live.acp_close.lock() = Some(super::index::AcpClose {
                 mode,
                 tree_stop_admitted: policy == ClosePolicy::Stop,
+                joined: Some(Vec::new()),
                 result: tokio::sync::watch::Sender::new(None),
             });
         }
@@ -7850,6 +7851,11 @@ impl Actor {
                 }
                 let _ = reply.send(Err(error.into()));
                 return;
+            }
+        }
+        if let Some(close) = self.live.acp_close.lock().as_mut() {
+            for flag in close.joined.take().into_iter().flatten() {
+                flag.store(true, Ordering::Release);
             }
         }
         // Answered by `end()`, once the session is fully gone: the index

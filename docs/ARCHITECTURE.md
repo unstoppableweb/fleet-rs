@@ -509,7 +509,8 @@ daemon restart without a persisted counter or deleted-child records.
     not strictly final. Concurrent Stops share the live actor's close result.
     The app and CLI show `Stopping` while waiting. At the MCP deadline the daemon
     sets `stop_accepted` on `Timeout` only for a request that started or joined
-    a Stop. MCP reports `Stopping` (`in_progress`) only with that receipt.
+    a Stop, and only when the harness has accepted the close. Then uploads that were
+    not sent are dropped, as at the end of a Stop. MCP reports `Stopping` (`in_progress`) only with that receipt.
     A tree Stop never sets it: when its time runs out below an ACP session,
     the rest of the tree can run on.
   - *Shutdown* (client `shutdown`, the first SIGTERM/SIGINT/SIGHUP, idle-exit)
