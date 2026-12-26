@@ -13969,7 +13969,7 @@ async fn a_waiting_delegate_gets_one_turn_for_lost_messages() {
 }
 
 /// A tab in which the person is to act, or that a usage limit stopped, gets no
-/// turn. A report can start one there, and it does not use the line up.
+/// turn for the line. At a limit a report waits, too: the person's turn has both.
 #[tokio::test]
 async fn a_lost_message_waits_while_the_person_is_to_act_or_a_limit_holds() {
     let ask = r#"!ask-async [{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
@@ -13999,24 +13999,23 @@ async fn a_lost_message_waits_while_the_person_is_to_act_or_a_limit_holds() {
         .await;
         let line = lose_message(&rig, tab, other, case).await;
         assert_eq!(inner.deliver_now(tab).await, Some(Delivery::Held), "{case}");
-        assert!(lines_wait(&rig, tab), "{case}");
-        assert_eq!(rig.user_texts(tab).await.len(), 1, "{case}");
+        let mut child = None;
         if case == "usage limit" {
-            let child = Box::pin(rig.root()).await;
-            Box::pin(commit_test_report(inner, tab, child)).await;
-            rig.report(tab, child);
-            let delivery = inner.deliver_now(tab).await;
-            assert_eq!(delivery, Some(Delivery::Delivered));
-            let texts = texts_of_turns(&rig, tab, 2).await;
-            assert!(texts[1].contains(&child.to_string()), "{texts:?}");
-            assert!(!texts[1].contains(&line), "{texts:?}");
-            assert!(lines_wait(&rig, tab), "the report left the line");
+            let report = Box::pin(rig.root()).await;
+            Box::pin(commit_test_report(inner, tab, report)).await;
+            rig.report(tab, report);
+            assert_eq!(inner.deliver_now(tab).await, Some(Delivery::Held));
+            child = Some(report.to_string());
+        } else {
+            assert!(lines_wait(&rig, tab), "{case}");
         }
+        assert_eq!(rig.user_texts(tab).await.len(), 1, "{case}");
         rig.person_writes(tab, "go on").await;
         let texts = rig.user_texts(tab).await;
         let last = texts.last().unwrap();
         assert!(last.contains("[delegate update]\n"), "{case}: {texts:?}");
         assert_eq!(last.matches(&line).count(), 1, "{case}: {texts:?}");
+        assert!(child.is_none_or(|id| last.contains(&id)), "{texts:?}");
     }
     Box::pin(rig.kernel.shutdown()).await;
 }
