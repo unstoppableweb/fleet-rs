@@ -2155,9 +2155,7 @@ impl Actor {
         }
         for notice in startup.notices {
             if notice.code == "slack_caller_unknown"
-                && self
-                    .emitter
-                    .retain_notice(self.env.store(), notice.clone())
+                && Box::pin(self.emitter.retain_notice(self.env.store(), notice.clone()))
                     .await
                     .is_ok()
             {
@@ -4455,7 +4453,7 @@ impl Actor {
         let root = self.live.row.lock().root;
         let mode = self.live.autonomy().ceiling;
         let r = self.env.deps.canopy.remote_control();
-        r.slack_turn_gate(root, &mut self.slack_root, mode).await
+        Box::pin(r.slack_turn_gate(root, &mut self.slack_root, mode)).await
     }
 
     async fn slack_refusal(&mut self, unreadable: bool) -> ServiceError {
@@ -4471,7 +4469,7 @@ impl Actor {
             )
         };
         let notice = super::plugins::notice(Severity::Warning, "slack_level_ended", message);
-        let _ = self.emitter.retain_notice(self.env.store(), notice).await;
+        let _ = Box::pin(self.emitter.retain_notice(self.env.store(), notice)).await;
         ServiceError::new(fleet_protocol::error::ErrorCode::Unauthorized, message).unsent(cause)
     }
 

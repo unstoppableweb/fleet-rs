@@ -412,7 +412,7 @@ impl Reach {
         row: &fleet_core::model::Session,
     ) -> PermissionMode {
         let floor = self.sessions.autonomy(session, row.permission_mode).floor;
-        match self.sessions.slack_root_limit(row.root).await {
+        match Box::pin(self.sessions.slack_root_limit(row.root)).await {
             Some(limit) => lower(floor, limit),
             None => floor,
         }
