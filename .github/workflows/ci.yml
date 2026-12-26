@@ -78,6 +78,7 @@ jobs:
             crates/fleet-daemon/src/credentials.rs crates/fleet-daemon/src/ctx.rs \
             crates/fleet-daemon/src/reach.rs crates/fleet-daemon/src/plugins.rs \
             crates/fleet-daemon/src/import/ crates/fleet-daemon/src/mcp_servers.rs \
+            crates/fleet-daemon/src/mcp_servers/ crates/fleet-store/src/ops.rs \
             crates/fleet-import/ \
             crates/fleet-daemon/src/broker/mod.rs crates/fleet-daemon/src/broker/settle.rs \
             crates/fleet-daemon/src/server.rs crates/fleet-daemon/src/server/peer.rs \
