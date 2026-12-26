@@ -835,6 +835,7 @@ impl Engine {
                     native_id: Some(json!([&key.0, &key.1, &key.2]).to_string().into()),
                     parent: None,
                     order: None,
+                    hosted_message_id: None,
                 },
             });
         }
@@ -1828,6 +1829,7 @@ impl Engine {
                     order: None,
                     created_at: None,
                     source: None,
+                    hosted_message_id: None,
                 },
             });
         }

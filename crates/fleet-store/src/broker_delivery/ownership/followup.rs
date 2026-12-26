@@ -140,6 +140,7 @@ pub(in crate::broker_delivery) fn recover(
             native_id: None,
             parent: None,
             order: None,
+            hosted_message_id: None,
         },
     )))
 }

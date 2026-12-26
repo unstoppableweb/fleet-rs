@@ -136,6 +136,7 @@ fn transcript_gap_commands(id: SessionId) -> [WriteCmd; 2] {
                 native_id: None,
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         },
     ]
@@ -1009,6 +1010,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         }
     }
 

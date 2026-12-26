@@ -3009,7 +3009,10 @@ the commit. The park runs in the actor's order (`Command::HandoffPark`):
 the sender's reach, the same pending record (its id), the target's
 attachment support and background coverage, so a turn whose files the target
 cannot take parks nothing; only a turn that applies the handoff takes that
-park (a plugin or settings restart parks an idle harness only). A queued
+park (a plugin or settings restart parks an idle harness only). When a
+broker follow-up parks a session for a restart or a handoff, the close
+decision checks its cancellation and its deadline under the row lock. An
+outdated follow-up parks nothing. A queued
 pick of the harness the session runs by then cancels. A handoff edit the
 store refused never stays in the live row. A stopped session hands off
 without resuming its old harness. Only the agent's own answer that it does not
@@ -11447,7 +11450,9 @@ argument, an empty environment, `/` as its directory and no stderr.
   check does not change that.
 - **Memory.** The limit is 1 GiB. On Linux the kernel also limits the address
   space. On macOS only the watchdog enforces the limit.
-- **Time.** A start has 10 seconds, with the upload and the compile. Each `open`,
+- **Time.** A start has 10 seconds, with the upload and the compile. The daemon
+  checks cancellation and the deadline before each spawn attempt, including
+  retries when the executable is busy. Each `open`,
   `invoke` and `close` has 3 seconds. The two-second limit of the worker must
   stay smaller than these 3 seconds, so that a guest loop ends one store and not
   the worker.
@@ -11455,8 +11460,9 @@ argument, an empty environment, `/` as its directory and no stderr.
   signal gate. Each worker has one kill thread, which starts before the
   process: without it, no process starts. It kills the process group through
   the gate until the process is gone, with pauses that grow from 20 ms to 1
-  second. When the pauses add up to 30 seconds, the process is logged once with
-  its pid. Its slot stays taken until its exit is confirmed. A dropped start or
+  second. At the first attempt after 30 seconds of elapsed time, the kill thread
+  logs the pid once. This includes time spent waiting for the signal gate.
+  Its slot stays taken until its exit is confirmed. A dropped start or
   exchange also ends the worker. A daemon stop ends each worker at once.
 - **Order of end and reply.** One place decides, and always in this order. Is
   the worker still good? If not, the end wins, also over a complete reply that
@@ -12704,8 +12710,19 @@ read. The active thread map comes from the imported data.
 For hosted input a key is per chat, shared by all hosted agents of the admitted Canopy account on this installation.
 Agents of one account can see each other's first result for a known key.
 Retries match the command ID, message ID and exact text and wait for the same start before the busy check.
-Only a visible idle top-level chat can accept input. The acceptance transaction first writes the lifetime root mark.
-An earlier refusal leaves no new mark. The last authority check at dispatch can refuse after marking.
+Hosted message IDs must be non-blank, free of control characters, and at most 256 UTF-8 bytes (`valid_hosted_message_id`).
+Only a visible idle top-level chat can accept input. The acceptance transaction writes the lifetime root mark,
+binds the hosted message ID uniquely per chat in `kv` under `remote.hosted-message-id/<session id>/<message id>`,
+and stores the turn alias under `remote.hosted-message/<session id>/<turn id>` (no schema migration).
+Reusing a hosted message ID in the same chat under a different command ID is refused inside the acceptance transaction
+with no durable writes (`HostedError::MessageIdInUse`); exact retries of the same command ID keep their replay verdict.
+A message ID keeps its one turn also when the person signs in with another account.
+A definitely unsent turn or refused start clears both `kv` keys, and session deletion removes both prefixes.
+The hosted message ID never goes into `items.data` and is not copied on session fork (a fork keeps its normal Fleet item IDs).
+Two additive optional wire fields carry this identity from the daemon to `fleet-remote` (both default to `None` and are omitted on the wire when absent, so older and newer peers interoperate):
+`Item.hosted_message_id` (populated on `get_transcript` in one page-bounded query only for top-level user items matching `turns.user_item`) and `SessionDetail`'s `last_turn_hosted_message_id` / `running_turn_hosted_message_id` (populated on `get_session_detail` only when `turns.user_item` is set).
+These fields carry the opaque message identity only: never an account, email, token, sender name, or text of the web sender.
+The last authority check at dispatch can refuse after marking.
 Handoff does not prove execution. Check the chat if unsure. Fleet never resends. No hosted send channel is open.
 
 Pairing and first-party calls take an answer slot only when the reply is ready.
@@ -12846,8 +12863,8 @@ constant. Each new item has a higher order, a body update keeps the
 item ID and order, and only session deletion removes the rows. An ordinal
 selects a position, not a chat. Each call checks the full scope.
 
-Each message contains its item `id`, `role`, `timestamp` in milliseconds
-(zero if unknown) and one text block. Only top-level user and assistant
+Each message contains its `id` (the stored hosted message ID for the opening user item of a hosted turn, otherwise the internal Fleet item ID), `role`, `timestamp` in milliseconds
+(zero if unknown) and one text block. Internal Fleet item IDs remain in `Item.id`; `Item.hosted_message_id` is an optional read-time field populated by the daemon on `get_transcript` only for the top-level user item matching `turns.user_item`. Only top-level user and assistant
 text is included. A top-level `ItemBody::FocusedResponse` is shown as assistant
 text without its label. The host does not project tool inputs or results, file
 or environment data, paths, attachments, reasoning, or system messages.
@@ -12862,8 +12879,13 @@ full. The mirror does not cache transcript text.
 **Detail reader.** The row counts open questions but does not name them,
 and it does not carry the user item that started a turn. Only
 `get_session_detail` gives both (`pending_approvals`, `last_turn_user_item`,
-`running_turn_user_item`), so the mirror reads it on the events of the table
-below, never per snapshot. `fleet-remote::reader` is a pure core:
+`running_turn_user_item`, and the optional `last_turn_hosted_message_id` /
+`running_turn_hosted_message_id` when a turn came from a hosted send and its
+`turns.user_item` is set), so the mirror reads it on the events of the table
+below, never per snapshot. For a hosted turn whose `turns.user_item` is set,
+the reader keeps the hosted message ID and projects it as `userMessageId` in
+both `chatTurnGroups` and `lastTurnEnd`; non-hosted turns continue to project
+`turns.user_item`. `fleet-remote::reader` is a pure core:
 `step(&mut SessionDetailState, Event, now) -> Vec<Action>` does no I/O,
 reads no clock and takes no lock; the mirror runs its actions under the
 mirror's lock (start a read, wake the timer, clear the cached answers and

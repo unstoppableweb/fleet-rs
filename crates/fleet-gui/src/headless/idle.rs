@@ -499,6 +499,7 @@ pub fn run_idle_check(sessions: usize, seconds: u64) -> Result<Vec<IdleScene>> {
             },
             created_at: None,
             source: None,
+            hosted_message_id: None,
         },
         Item {
             id: fleet_core::ItemId::new(),
@@ -515,6 +516,7 @@ pub fn run_idle_check(sessions: usize, seconds: u64) -> Result<Vec<IdleScene>> {
             }),
             created_at: None,
             source: None,
+            hosted_message_id: None,
         },
     ])?;
     scenes.push(app.count("session", seconds, false));

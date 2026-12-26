@@ -591,7 +591,7 @@ pub(super) struct HandoffParkCmd {
     pub(super) pending: ItemId,
     /// The turn carries attached files.
     pub(super) attachments: bool,
-    pub(super) guard: Option<crate::reach::SendGuard>,
+    pub(super) guard: ParkGuard,
     pub(super) reply: Reply<()>,
 }
 
@@ -737,6 +737,7 @@ impl Emitter {
             },
             created_at: None,
             source: None,
+            hosted_message_id: None,
         }
     }
 
@@ -774,6 +775,7 @@ impl Emitter {
             order: Some(self.seq + 2),
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         store
             .write(WriteCmd::UpsertItem {
@@ -2705,6 +2707,7 @@ impl Actor {
                     order: None,
                     created_at: None,
                     source: None,
+                    hosted_message_id: None,
                 };
                 scrub::item(&mut item);
                 let id = item.id;
@@ -2841,8 +2844,8 @@ impl Actor {
                     let _ = reply.send(Err(CallError::Rejected(refusal.not_sent())));
                     return;
                 }
-                if let Some(guard) = &guard
-                    && let Err(e) = self.env.deps.credentials.settled_check(|| guard()).await
+                if let Some(reach) = &guard.reach
+                    && let Err(e) = self.env.deps.credentials.settled_check(|| reach()).await
                 {
                     let _ = reply.send(Err(CallError::Rejected(e.not_sent())));
                     return;
@@ -2895,10 +2898,7 @@ impl Actor {
                             ClosePolicy::Handoff,
                             reply,
                             None,
-                            Some(&ParkGuard {
-                                reach: guard,
-                                dispatch_fence: None,
-                            }),
+                            Some(&guard),
                         )
                         .await;
                     }
@@ -4730,7 +4730,7 @@ impl Actor {
                 }
             }
             let conditions = broker_delivery::InputConditions {
-                send: send.as_ref().map(|owned| owned.0),
+                send: send.as_ref().map(|owned| owned.0.clone()),
                 compaction: matches!(dispatch, Dispatch::Compact { .. }),
                 deadline: deadline.map(Instant::into_std),
                 handoff,
@@ -4745,7 +4745,11 @@ impl Actor {
                 },
             };
             let mut origin_lock = None;
-            if conditions.send.is_some_and(|binding| binding.hosted) {
+            if conditions
+                .send
+                .as_ref()
+                .is_some_and(|binding| binding.hosted)
+            {
                 let remote = self.env.deps.canopy.remote_control();
                 origin_lock = Some(remote.root_lock(self.id).await);
                 let current = commit_check.as_ref().is_some_and(|check| check(&mut || {}));
@@ -7764,20 +7768,27 @@ impl Actor {
                 );
             }
         }
-        if let Some(fence) = park_guard.and_then(|park| park.dispatch_fence.as_ref())
-            && let Err(error) = fence.check()
-        {
-            let _ = reply.send(Err(error.unsent(UnsentCause::Superseded).into()));
-            return;
-        }
+        let fence = park_guard.and_then(|park| park.dispatch_fence.as_ref());
+        let superseded = |error: ServiceError| error.unsent(UnsentCause::Superseded);
+        let owned = fence.map_or(Ok(()), |fence| fence.check().map_err(superseded));
         let stale = || reach.is_some_and(|at| !self.env.deps.credentials.authority_settled(at));
-        let closing = self.live.with_shown_row(|_| {
-            if stale() {
-                return Err(crate::credentials::authority_unsettled());
-            }
-            self.env.index.begin_close(&self.live, check_jobs)
+        let closing = owned.and_then(|()| {
+            self.live.with_shown_row(|_| {
+                if stale() {
+                    return Err(crate::credentials::authority_unsettled());
+                }
+                // A cancellation before this point stops the park. A later one does not.
+                if let Some(fence) = fence {
+                    fence.check_current().map_err(superseded)?;
+                }
+                self.env.index.begin_close(&self.live, check_jobs)
+            })
         });
         if let Err(error) = closing {
+            if policy == ClosePolicy::Handoff {
+                self.clear_park_mark().await;
+                self.close_started = None;
+            }
             let _ = reply.send(Err(error.into()));
             return;
         }
@@ -8806,6 +8817,7 @@ impl Actor {
             body: ItemBody::AccountTransition(change),
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         let committed = self.commit_account_item(item.clone()).await;
         if turn.is_some() {
@@ -8970,6 +8982,7 @@ impl Actor {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             }))
             .await;
             // After `on_item`, which forgets the last error for any item.
@@ -9004,6 +9017,7 @@ impl Actor {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         })
         .await;
     }
@@ -12352,6 +12366,8 @@ impl Actor {
                         copy.stamp.inherited_from = Some(project);
                     }
                 }
+                #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+                self.live.scopes.retain(&record.selection);
                 let settle = WriteCmd::UpdatePluginSelection {
                     scope: fleet_store::SelectionScope::Session(self.id),
                     record,
@@ -13277,6 +13293,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         }
     }
 

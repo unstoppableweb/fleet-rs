@@ -4,6 +4,8 @@
 //! frame, and then does what the test names. The other tests need the built
 //! `fleet-ext-host` in the target directory of this test binary.
 
+#[cfg(target_os = "linux")]
+use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -32,6 +34,22 @@ fn built() -> ExtWorkers {
 static KILLS: Mutex<Vec<(u32, thread::ThreadId)>> = Mutex::new(Vec::new());
 static PANICS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static BUSY: Cell<Option<(std::fs::File, bool)>> = const { Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn before_spawn(stop: &CancellationToken) {
+    if let Some((file, retry)) = BUSY.take() {
+        if retry {
+            stop.cancel();
+        } else {
+            BUSY.set(Some((file, true)));
+        }
+    }
+}
 
 /// Runs in the kill thread of the worker `pid` before its first attempt.
 pub(super) fn before_kill(pid: u32) {
@@ -407,6 +425,18 @@ async fn unrequested_output_never_becomes_a_reply() {
     all_slots_return(&workers).await;
 }
 
+#[test]
+fn a_byte_between_output_checks_is_a_protocol_error() {
+    use std::io::Write as _;
+
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    assert_eq!(rustix::io::ioctl_fionread(&reader).unwrap(), 0);
+    writer.write_all(b"x").unwrap();
+    assert_eq!(poll_output(&reader), Err(End::Protocol));
+    drop(writer);
+    assert_eq!(poll_output(&reader), Err(End::Protocol));
+}
+
 #[tokio::test]
 async fn a_bad_reply_or_a_closed_pipe_ends_a_living_worker() {
     let frame = "printf '\\000\\000\\000\\002\\001x'";
@@ -724,6 +754,29 @@ async fn a_launch_that_is_cancelled_or_late_spawns_nothing() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_cancel_before_the_spawn_retry_starts_no_process() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let spec = SpawnSpec::new(&workers.program);
+    let stop = CancellationToken::new();
+    let slots = workers.slots.take().unwrap();
+    let busy = std::fs::OpenOptions::new()
+        .write(true)
+        .open(script.program())
+        .unwrap();
+    BUSY.set(Some((busy, false)));
+    let worker = launch(&workers, &spec, slots, stop.clone(), Instant::now() + LONG);
+    drop(worker);
+    all_slots_return(&workers).await;
+    assert!(
+        stop.is_cancelled(),
+        "the supervisor did not retry the spawn"
+    );
+    assert_eq!(workers.supervisor.spawned_total(), 0);
+}
+
 /// The kill thread is held, so only the direct kill of the panic path can end it.
 #[tokio::test]
 async fn an_end_in_a_panic_kills_without_the_kill_thread() {
@@ -811,17 +864,32 @@ async fn an_end_in_a_panic_does_not_wait_for_the_gate() {
 
 #[test]
 fn the_kill_slows_down_and_logs_a_worker_once() {
-    let (mut waited, mut last, mut reports) = (Duration::ZERO, Duration::ZERO, Vec::new());
-    while waited < KILL_REPORT * 4 {
-        let (pause, report) = pace(waited);
-        assert!(pause >= last && pause >= WATCH_INTERVAL && pause <= KILL_PAUSE);
-        if report {
-            reports.push(waited);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::fs::File::create(&path).unwrap())
+        .with_ansi(false)
+        .finish();
+    let log = || std::fs::read_to_string(&path).unwrap();
+    tracing::subscriber::with_default(subscriber, || {
+        let mut reported = false;
+        let mut elapsed = Duration::ZERO;
+        let mut last = Duration::ZERO;
+        while elapsed < KILL_PAUSE * 2 {
+            let pause = pace(123, &mut reported, elapsed);
+            assert!(pause >= last && pause >= WATCH_INTERVAL && pause <= KILL_PAUSE);
+            elapsed += pause;
+            last = pause;
         }
-        waited += pause;
-        last = pause;
-    }
-    assert_eq!(last, KILL_PAUSE);
-    assert_eq!(reports.len(), 1);
-    assert!(reports[0] < KILL_REPORT && reports[0] + KILL_PAUSE >= KILL_REPORT);
+        assert_eq!(last, KILL_PAUSE);
+        let limit = Duration::from_secs(30);
+        pace(123, &mut reported, Duration::new(29, 999_999_999));
+        assert_eq!(log(), "");
+        pace(123, &mut reported, limit);
+        assert!(log().contains("extension worker does not end"));
+        pace(123, &mut reported, limit * 2);
+        let output = log();
+        assert_eq!(output.lines().count(), 1);
+        assert!(output.contains("pid=123"));
+    });
 }
