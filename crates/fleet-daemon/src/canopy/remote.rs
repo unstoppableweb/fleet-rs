@@ -942,10 +942,7 @@ impl RemoteService {
         let sessions = self.sessions.get().and_then(Weak::upgrade).ok_or(REFUSED)?;
         sessions.wait_for_worktrees().await.map_err(|_| REFUSED)?;
         let commit = self.commit.lock().await;
-        let (mut accounts, links) = {
-            let inner = self.inner.lock();
-            (inner.slack.threads.clone(), Arc::clone(&inner.slack.turns))
-        };
+        let mut accounts = self.inner.lock().slack.threads.clone();
         drop(commit);
         let target = self
             .store
@@ -977,22 +974,9 @@ impl RemoteService {
         });
         let allowed = || authorize(&mut || {});
         let broker = self.broker.get().and_then(Weak::upgrade).ok_or(REFUSED)?;
-        let mut chats: HashSet<_> = accounts
-            .get(&pending.account)
-            .into_iter()
-            .flat_map(HashMap::values)
-            .copied()
-            .collect();
-        for (owner, chat, _, message) in links.iter() {
-            if owner == &pending.account && message == &pending.message {
-                chats.insert(*chat);
-            }
-        }
-        drop(links);
         let claim = broker.claim_slack_send(
             (self.origin.key(), &pending.account, &pending.id),
             (worktree, &thread, &pending.message),
-            chats,
         );
         let (binding, replay) = claim.await.map_err(|_| REFUSED)?;
         let mut worktrees = HashMap::new();
@@ -1182,6 +1166,7 @@ impl RemoteService {
         let links = {
             let mut inner = self.inner.lock();
             let links = Arc::make_mut(&mut inner.slack.turns);
+            links.retain(|(_, chat, ..)| !dead.contains(chat));
             links.push_front((pending.account.clone(), id, turn, pending.message.clone()));
             links.truncate(256);
             inner.slack.turns.clone()

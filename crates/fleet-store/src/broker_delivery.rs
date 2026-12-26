@@ -34,7 +34,7 @@ pub use ownership::legacy_recovery::{
 };
 pub use ownership::start_owner;
 pub(crate) use ownership::wake::prune_person_wakes;
-pub use ownership::wake::{PersonVerdict, PersonWake, person_verdict};
+pub use ownership::wake::{PersonVerdict, PersonWake, person_verdict, person_wake_session};
 
 #[derive(Debug)]
 pub enum WaitExpiryState {

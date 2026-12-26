@@ -16519,7 +16519,7 @@ mod leases {
 
     #[tokio::test]
     async fn slack_restart_does_not_route_a_retry_to_a_replacement_chat() {
-        let (rig, _provider) = Box::pin(slack_rig()).await;
+        let (rig, provider) = Box::pin(slack_rig()).await;
         let kernel = &rig.kernel;
         let first = Box::pin(slack_thread(kernel, rig.worktree)).await;
         kernel.sessions.stop(first).await.unwrap();
@@ -16536,12 +16536,29 @@ mod leases {
         let status = restored.read_slack(None, "thread", "msg", || true);
         let (reply, _) = status.await.unwrap();
         assert_eq!(reply.to_json(), serde_json::json!({"state": "not_found"}));
-        let retry = restored.deliver_slack("one", "thread", "msg", "edited", || true);
-        assert_eq!(retry.await, Err("Slack message could not be delivered."));
-        let row = reopened.sessions.get(second).await.unwrap();
-        assert_eq!(row.state, SessionState::Parked);
-        assert_eq!(row.last_turn.unwrap().turn, turn);
-        reopened.shutdown().await;
+        let check_retry = async |kernel: &Kernel, message: &str| {
+            let remote = kernel.remote_control();
+            let retry = remote.deliver_slack("one", "thread", message, "edited", || true);
+            assert_eq!(retry.await, Err("Slack message could not be delivered."));
+            let row = kernel.sessions.get(second).await.unwrap();
+            assert_eq!(row.state, SessionState::Parked);
+            assert_eq!(row.last_turn.unwrap().turn, turn);
+            let turns = kernel
+                .deps
+                .store
+                .read(move |db| fleet_store::turns::list(db, second, &fleet_store::Page::default()))
+                .await
+                .unwrap();
+            assert_eq!(turns.rows.len(), 1);
+        };
+        check_retry(&reopened, "msg").await;
+        restored.advance_slack_time();
+        check_retry(&reopened, "changed").await;
+        let key = format!("remote.slack-turns/{}", provider.origin.key());
+        write_fixture_kv(&reopened, key, b"[]".to_vec()).await;
+        let empty = Box::pin(reopen_slack(&reopened, slack_drivers())).await;
+        check_retry(&empty, "msg").await;
+        empty.shutdown().await;
     }
 
     async fn check_slack_delegate_read(restart: bool) {
