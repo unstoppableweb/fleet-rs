@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -3594,7 +3594,7 @@
+             // can obscure a local refusal or cause a deferred restart.
+             let prepared = if capacity_retry {
+                 super::PreparedTurn::unchanged(input)
+-            } else if held_first && usage_stop.is_none() {
++            } else if held_first {
+                 self.env
+                     .prepare_restart_turn(self.id, input, self.live.autonomy().ceiling)
+             } else {

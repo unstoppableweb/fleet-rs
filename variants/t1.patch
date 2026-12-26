@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -826,7 +826,7 @@
+         }
+         // At a usage limit the turn fails, and what it carries is used up. It stays news.
+         let stop = row.interrupted.as_ref().map(|stop| stop.cause);
+-        if stop == Some(InterruptionCause::UsageLimit) && !self.waits_for_notices(parent) {
++        if stop == Some(InterruptionCause::UsageLimit) && self.waits_for_notices(parent) {
+             return Delivery::Held;
+         }
+         let parked = row.state == SessionState::Parked;

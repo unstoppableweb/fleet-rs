@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -1315,7 +1315,7 @@
+             )
+             .await
+             .map(|(turn, ..)| {
+-                if let Some(hooks) = self.env.hooks().filter(|_| usage_stop.is_some()) {
++                if let Some(hooks) = self.env.hooks().filter(|_| usage_stop.is_some() && false) {
+                     hooks.limit_retried(id);
+                 }
+                 turn
