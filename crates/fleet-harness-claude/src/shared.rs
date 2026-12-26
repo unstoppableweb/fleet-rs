@@ -153,9 +153,6 @@ pub(crate) struct Shared {
     /// Never cleared: a compaction or a fork needs a fresh process
     /// ([`fleet_harness::HarnessSession::needs_fresh_process`]).
     pub(crate) tail_pending: AtomicBool,
-    /// The CLI has steers that no turn took yet
-    /// ([`fleet_harness::HarnessSession::has_waiting_steers`]).
-    pub(crate) waiting_steers: AtomicBool,
     /// CLI lines the engine has handled, and its signal for each (tests
     /// wait for it).
     #[cfg(test)]
@@ -192,7 +189,6 @@ impl Shared {
             exited: AtomicBool::new(false),
             compaction: Mutex::new(CompactionState::None),
             tail_pending: AtomicBool::new(false),
-            waiting_steers: AtomicBool::new(false),
             #[cfg(test)]
             lines_handled: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]

@@ -1490,7 +1490,7 @@ daemon restart without a persisted counter or deleted-child records.
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not
     steer, Fleet checks a running turn every 5 s with no limit. Fleet sends when
-    the turn ends. Unsupported or full-queue steers wait there and check `if_state`
+    the turn ends. Unsupported steers wait in the same queue and check `if_state`
     at delivery. Editing a pending occurrence preserves its wait for idle.
     A failed send an agent made posts one `scheduled_send_failed` notice with the
     reason to the session that made it
@@ -1696,22 +1696,7 @@ daemon restart without a persisted counter or deleted-child records.
     `if_busy` still controls only delegate slot admission on this path.
     No delegate can acquire a turn outside its broker generation this way.
 
-    *Steer overflow.* Claude tracks eight steers until the CLI folds them in
-    at a tool boundary or runs them later. Codex buffers eight while waiting
-    for the native turn ID from `turn/start`. Steers that Claude runs later get a
-    turn of their own; held messages start after its end. Until that turn starts, at
-    most ten seconds, the session counts as running for each new send. Only a definite `SteerFull`
-    refusal (including an exact ACP `full` receipt) permits fallback, never
-    a timeout, unknown outcome or generic busy error. A later steer from
-    the same sender cannot pass a held steer, even if a slot opens.
-    It may pass a message that the sender held for the next turn.
-    In either case `send_turn` may join the FIFO with `hold_if_busy`,
-    negotiated held replies and `if_busy: queue`. The same top-level, text,
-    key, deadline and idle requirements apply. Otherwise, including when
-    full, return `Conflict` marked not sent. Direct steers never acquire
-    a hold. Schedules, peer mail and reports retain their own retry paths.
-
-    The session actor owns one volatile FIFO for all
+    The session actor owns one volatile FIFO for both explicit and implicit
     holds, not a timer or a waiting client. Each entry retains the authenticated
     source, provenance, open origin, interactive-person status and send guard.
     Normal dispatch rechecks reach and the authority epoch; an agent cannot
@@ -1737,7 +1722,7 @@ daemon restart without a persisted counter or deleted-child records.
     after the matching normal end, before reading another mailbox command.
     A failed hold still returns the original state mismatch. No board label,
     prompt inspection, broker identity, interrupt or mid-turn steer is involved.
-    All policies share one pool of 1 MiB of encoded input and 64 messages
+    Both policies share one pool of 1 MiB of encoded input and 64 messages
     per daemon. Within that total, all callers other than the person together
     may hold at most 32 messages and 512 KiB. The actor checks both limits
     before enqueueing. Overflow refuses the send without changing the queue.
@@ -3788,7 +3773,7 @@ that harness is gone or at its usage limit and costs no model call.
   A separate park does not preserve the idle state.
   `StateMismatch` (`state_mismatch`) carries optional `actual_state` on `ProtoError`
   and has no delivery side effects. `running`/`awaiting_approval` predicates require
-  `steer: true`. A steer taken now returns `TurnStarted { turn }` with
+  `steer: true`. A steer returns the existing `TurnStarted { turn }` shape with
   the active turn id; no new response variant or protocol bump. A busy plain
   send returns `Conflict` unless it qualifies for a hold. If Fleet holds it,
   the client receives `TurnHeld`.
@@ -5598,8 +5583,9 @@ updates instead:
   not re-dirty every checkout. Work-tree contents are re-scanned
   on demand only: at turn end of any session in that worktree, on
   `RefreshWorktreeStatus` (`fleet wt refresh`, the GUI's refresh button, and
-  the GUI opening an *attached* worktree's page, debounced to once per 10 s per
-  worktree), and when the watcher reports git-state changes. A running daemon
+  the GUI on open or focus, with a 30 s debounce per worktree), and when the
+  watcher reports a change. A page opens for this purpose when the worktree is
+  ready, the window is visible, and the daemon is connected. A running daemon
   has no periodic rescan (a slow tier is deferred); the 6 h age bound below
   applies at start-up only. Never poll every worktree per
   tick. Statuses are persisted as a snapshot with a fingerprint (admin-dir
@@ -5667,7 +5653,14 @@ updates instead:
   merge base moves only if the base newly contains some of HEAD's commits), one
   whose count changed, or that has no provenance yet (it committed since the
   last pass, or is new), rescans alone; a non-fast-forward move, a replaced
-  base or older git re-marks the repository's worktrees at Background priority.
+  base or older git re-marks the repository's worktrees. Each group of worktrees
+  (the boot batch, tracking, lost events, the names in a watcher event, a
+  metadata check) goes through one rule: leased rows keep Background priority,
+  and the others use the lowest status queue. At most two sweep scans run at
+  once, so a group cannot fill a large Git budget. A request that names its
+  worktrees (a page opens or gets the focus, a refresh, the end of a turn) promotes
+  each of them: `fleet wt refresh` with many names can start many scans at once.
+  Until then the status of an idle worktree in this queue can be old.
   The resolved base is kept per repository, so a worktree created into a
   repository that already has one copies it with no ref walk (only the first
   worktree of a repository pays a tracking pass), and creates do that work
@@ -5918,8 +5911,7 @@ Implementation notes:
   name)` to attached worktree ids, and answers `refs/remotes/**` /
   `packed-refs` changes with one `for-each-ref` in the user's repo. Statuses
   go through the same scheduler. As for owned worktrees, edits to work-tree
-  *contents* are only noticed on refresh, at turn end and (attached, GUI) when
-  the worktree's page is opened.
+  *contents* are only noticed on refresh or at turn end.
 - **Bulk attach** (`attach_many`): the project and the common dir of its local
   repository are looked up once per request; each path is validated
   (`rev-parse`, `symbolic-ref`) up to 16 at a time and outside the attach
@@ -6069,8 +6061,7 @@ Implementation notes:
 - **Known blind spot.** The fingerprint covers git state, not work-tree
   contents, so edits the user made in an attached checkout while the daemon
   was down (or between the daemon's scans) are not seen until one of: a
-  `RefreshWorktreeStatus`, the GUI opening that worktree's page (it refreshes
-  attached worktrees on open, debounced), the next turn in it, a git-state
+  `RefreshWorktreeStatus`, the next turn in it, a git-state
   change the watcher reports, or the next *start* more than 6 h after the
   status was taken. The 6 h bound is checked at start-up only: a daemon that
   stays up does not rescan an adopted status on its own (a periodic slow tier

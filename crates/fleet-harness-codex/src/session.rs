@@ -1716,7 +1716,15 @@ impl Actor {
             return;
         }
         if self.steers.len() >= MAX_PENDING_STEERS {
-            let _ = steer.accepted.send(Err(HarnessError::SteerFull));
+            self.out.push(notice(
+                Severity::Warning,
+                "steer_dropped",
+                "too many steering messages while the turn was starting".to_owned(),
+            ));
+            let _ = steer.accepted.send(Err(HarnessError::Unavailable(
+                "not sent; too many messages wait for this turn; send it again later".to_owned(),
+            )
+            .not_dispatched()));
             return;
         }
         self.steers.push(steer);

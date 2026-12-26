@@ -2,12 +2,10 @@ use std::collections::VecDeque;
 use std::io::{Result as IoResult, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use fleet_core::event::{Item, ItemBody, Notice, Provenance, Severity, TurnInput};
 use fleet_core::{ItemId, TurnId};
 use fleet_protocol::request::SendOptions;
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{Actor, CallError, TurnAdditions, UnsentCause};
@@ -96,30 +94,15 @@ struct Entry {
     options: SendOptions,
     charge: Charge,
     applied: Applied,
-    steer: bool,
 }
 
 pub(super) struct Queue {
     predecessor: TurnId,
     completed: Option<bool>,
-    ended: Instant,
     entries: VecDeque<Entry>,
 }
 
-/// How long the queue waits for an agent that does not run its last steers.
-const STEERS_WAIT: Duration = Duration::from_secs(10);
-
 impl Queue {
-    pub(super) fn has_steer_from(&self, sender: &Provenance) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.steer && entry.sender.provenance == *sender)
-    }
-
-    pub(super) fn predecessor(&self) -> TurnId {
-        self.predecessor
-    }
-
     pub(super) fn waits_for(&self, turn: TurnId) -> bool {
         self.predecessor == turn && self.completed.is_none()
     }
@@ -132,7 +115,6 @@ impl Actor {
         mut input: TurnInput,
         options: &SendOptions,
         sender: Sender,
-        steer: bool,
     ) -> bool {
         if let Some(settings) = self.live.handle.held_settings() {
             input.meta.set_held_settings(settings);
@@ -149,7 +131,6 @@ impl Actor {
                 Box::new(Queue {
                     predecessor,
                     completed: None,
-                    ended: Instant::now(),
                     entries: VecDeque::new(),
                 })
             })
@@ -161,7 +142,6 @@ impl Actor {
                 options: options.clone(),
                 charge,
                 applied,
-                steer,
             });
         true
     }
@@ -171,26 +151,7 @@ impl Actor {
             && queue.waits_for(turn)
         {
             queue.completed.get_or_insert(completed);
-            queue.ended = Instant::now();
         }
-    }
-
-    /// The agent ran its last steers as a turn of its own before the queue
-    /// could start: the queue waits for the end of that turn.
-    pub(super) fn note_held_input_start(&mut self, turn: TurnId) {
-        if let Some(queue) = &mut self.held_input
-            && queue.completed == Some(true)
-        {
-            queue.predecessor = turn;
-            queue.completed = None;
-        }
-    }
-
-    /// The turn is over, but the agent still has steers and runs them next.
-    pub(super) fn held_input_waits(&self) -> bool {
-        let waits =
-            |queue: &Queue| queue.completed == Some(true) && queue.ended.elapsed() < STEERS_WAIT;
-        self.held_input.as_deref().is_some_and(waits) && self.live.handle.has_waiting_steers()
     }
 
     pub(super) fn held_input_end(&self) -> Option<bool> {
