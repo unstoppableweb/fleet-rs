@@ -116,7 +116,7 @@ impl State {
         {
             if now >= deadline {
                 self.ended = Some(End::TimeLimit);
-            } else if now.saturating_duration_since(self.checked) >= CHECK_LIMIT * 1024 {
+            } else if now.saturating_duration_since(self.checked) >= CHECK_LIMIT {
                 self.ended = Some(End::Unsupervised);
             }
         }
@@ -125,8 +125,11 @@ impl State {
 
     /// Stores a good check. The gap before it is judged first, and stays judged.
     fn check(&mut self, now: Instant) -> Option<End> {
-        self.checked = now;
-        self.judge(now)
+        let cause = self.judge(now);
+        if cause.is_none() {
+            self.checked = now;
+        }
+        cause
     }
 }
 
@@ -194,7 +197,7 @@ fn watch(shared: Arc<Shared>, sample: Sample, ready: &mpsc::Sender<()>) {
     let shared = Arc::clone(&guard.0);
     let cause = loop {
         match sample(&shared.child) {
-            Some(Ok(bytes)) if bytes < MAX_PROCESS_MEMORY * 1024 => {}
+            Some(Ok(bytes)) if bytes < MAX_PROCESS_MEMORY => {}
             Some(Ok(_)) => break End::MemoryLimit,
             Some(Err(_)) => {
                 // An ending child can give an error before its exit is confirmed.
@@ -265,7 +268,7 @@ impl ExtWorkers {
             return Err(ended(End::Stopped));
         }
         if self.supervisor.orphan_registry().is_some_and(|registry| {
-            registry.has_unproven_inherited_matching(|record| record.label.is_empty())
+            registry.has_unproven_inherited_matching(|record| record.label == WORKER)
         }) {
             return Err(WorkerError::EarlierWorker);
         }
@@ -334,10 +337,7 @@ fn launch(
     let mut guard = EndOnDrop(Arc::clone(&shared), Some(End::Unsupervised));
     // From here on, each return ends the child through the guard.
     #[cfg(target_os = "linux")]
-    shared
-        .child
-        .limit_address_space(MAX_PROCESS_MEMORY * 1024)?
-        .ok()?;
+    shared.child.limit_address_space(MAX_PROCESS_MEMORY)?.ok()?;
     let (stdin, stdout) = pipes?;
     let (ready, checked) = mpsc::channel();
     let watched = Arc::clone(&shared);
@@ -346,7 +346,9 @@ fn launch(
         .spawn(move || watch(watched, sample, &ready))
         .ok()?;
     // No worker leaves this function before its watchdog made a good check.
-    let _ = checked.recv_timeout(Duration::ZERO);
+    checked
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?;
     guard.1 = None;
     Some(Worker {
         shared,
@@ -402,7 +404,7 @@ impl Worker {
 
     async fn request(&mut self, request: &Value) -> Result<Value, WorkerError> {
         let shared = Arc::clone(&self.shared);
-        let mut guard = EndOnDrop(Arc::clone(&shared), None);
+        let mut guard = EndOnDrop(Arc::clone(&shared), Some(End::Stopped));
         let mut sent = 0;
         let error = |cause, sent| WorkerError::Ended {
             cause,
@@ -428,7 +430,7 @@ impl Worker {
     async fn transfer(&mut self, request: &Value, sent: &mut usize) -> Result<Value, End> {
         // A byte that waits here belongs to no request.
         let waiting = rustix::io::ioctl_fionread(&self.stdout).map_err(|_| End::WorkerEnded)?;
-        if waiting == u64::MAX {
+        if waiting > 0 || !self.input.is_empty() {
             return Err(End::Protocol);
         }
         let mut codec = FrameCodec::with_max_frame_len(MAX_FRAME);
