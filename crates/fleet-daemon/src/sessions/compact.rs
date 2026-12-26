@@ -790,6 +790,7 @@ impl Env {
                 instructions,
                 provenance,
                 origin,
+                local_person: ctx.is_direct_person(),
                 confirm,
                 guard,
                 reply,

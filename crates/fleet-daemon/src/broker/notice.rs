@@ -1819,7 +1819,10 @@ impl Inner {
         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
         if let Some(idle) = worker.finish(retry, sent_by) {
             if let Err(e) = &sent
-                && e.unsent_cause == Some(UnsentCause::SlackLevelEnded)
+                && matches!(
+                    e.unsent_cause,
+                    Some(UnsentCause::SlackLevelEnded | UnsentCause::SlackLevelUnreadable)
+                )
                 && mail.from != session
             {
                 let message = format!("Message to session {session} was not sent: {}", e.message);

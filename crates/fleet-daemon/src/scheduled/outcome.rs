@@ -54,6 +54,7 @@ pub(crate) fn classify_scheduled_send(evidence: DeliveryEvidence<'_>) -> Deliver
                 | UnsentCause::ReopenStopped
                 | UnsentCause::HeldSenderRefused
                 | UnsentCause::SlackLevelEnded
+                | UnsentCause::SlackLevelUnreadable
                 | UnsentCause::WakeOpenRefused
                 | UnsentCause::OpeningInProgress
                 | UnsentCause::EarlierTurn(_),

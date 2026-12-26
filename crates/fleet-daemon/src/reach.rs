@@ -206,7 +206,7 @@ impl Reach {
             return plan(session);
         };
         let mut auth = CallerAuthority {
-            floor: Some(self.sessions.autonomy(session, row.permission_mode).floor),
+            floor: Some(self.session_floor(session, &row).await),
             tree: vec![session],
             process: None,
             own: OwnSessions {
@@ -263,10 +263,7 @@ impl Reach {
             let Ok(row) = self.sessions.get(sender).await else {
                 return PermissionMode::Plan;
             };
-            floor = lower(
-                floor,
-                self.sessions.autonomy(sender, row.permission_mode).floor,
-            );
+            floor = lower(floor, self.session_floor(sender, &row).await);
         }
         if auth.processes.unresolved {
             return PermissionMode::Plan;
@@ -409,6 +406,18 @@ impl Reach {
         }
     }
 
+    async fn session_floor(
+        &self,
+        session: SessionId,
+        row: &fleet_core::model::Session,
+    ) -> PermissionMode {
+        let floor = self.sessions.autonomy(session, row.permission_mode).floor;
+        match self.sessions.slack_root_limit(row.root).await {
+            Some(limit) => lower(floor, limit),
+            None => floor,
+        }
+    }
+
     /// Rechecks a scheduled send's recorded authority against current floors.
     pub async fn creator_floor(
         &self,
@@ -419,7 +428,7 @@ impl Reach {
         let mut floor = recorded;
         for &session in tree {
             let current = match self.sessions.get(session).await {
-                Ok(row) => self.sessions.autonomy(session, row.permission_mode).floor,
+                Ok(row) => self.session_floor(session, &row).await,
                 Err(_) => PermissionMode::Plan,
             };
             floor = lower(floor, current);

@@ -22,6 +22,7 @@ pub(crate) enum UnsentCause {
     ReopenStopped,
     HeldSenderRefused,
     SlackLevelEnded,
+    SlackLevelUnreadable,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
     /// A reopen found an earlier turn that is not settled.

@@ -278,6 +278,46 @@ struct StoredMessaging {
     slack_account: Option<String>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct SlackLevel {
+    account: Option<String>,
+    mode: MessagingMode,
+    storage_unavailable: bool,
+}
+
+impl SlackLevel {
+    fn limit_for(&self, account: &str) -> fleet_core::model::PermissionMode {
+        if !self.storage_unavailable && self.account.as_deref() == Some(account) {
+            self.mode.session_mode()
+        } else {
+            fleet_core::model::PermissionMode::Ask
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SlackGate {
+    pub(crate) gate: CommitGate,
+    unreadable: Arc<AtomicBool>,
+}
+
+impl SlackGate {
+    fn fixed(unreadable: bool) -> Self {
+        Self {
+            gate: Arc::new(|_| false),
+            unreadable: Arc::new(AtomicBool::new(unreadable)),
+        }
+    }
+
+    pub(crate) fn check(&self) -> bool {
+        (self.gate)(&mut || {})
+    }
+
+    pub(crate) fn is_unreadable(&self) -> bool {
+        self.unreadable.load(Ordering::Acquire)
+    }
+}
+
 impl Inner {
     fn account(&self) -> Option<&str> {
         let id = self.auth.as_ref()?.account.as_str();
@@ -288,6 +328,14 @@ impl Inner {
         let owner = self.messaging.slack_account.as_deref();
         if owner.is_some() && self.account() == owner {
             self.messaging.settings.channels["slack"].mode()
+        } else {
+            MessagingMode::Ask
+        }
+    }
+
+    fn active_slack_mode(&self) -> MessagingMode {
+        if !self.stopped && self.settings.enabled && self.messaging.settings.active(Slack) {
+            self.slack_mode()
         } else {
             MessagingMode::Ask
         }
@@ -327,6 +375,7 @@ struct Inner {
     pairing_window: Option<PairingWindow>,
     sessions: HashMap<String, LiveSession>,
     auth: Option<RemoteAuth>,
+    auth_storage_unavailable: bool,
     suspended_auth: Option<u64>,
     disable_revision: u64,
     generation: u64,
@@ -347,7 +396,7 @@ pub struct RemoteService {
     slack_imported: tokio::sync::Mutex<bool>,
     tasks: TaskTracker,
     inner: Mutex<Inner>,
-    slack_level: Mutex<(Option<String>, MessagingMode)>,
+    slack_level: Mutex<SlackLevel>,
     run: watch::Sender<Option<RemoteRun>>,
     name: watch::Sender<String>,
 }
@@ -427,6 +476,7 @@ impl RemoteService {
                 pairing_window: None,
                 sessions: HashMap::new(),
                 auth: None,
+                auth_storage_unavailable: false,
                 suspended_auth: None,
                 disable_revision: 0,
                 generation: 0,
@@ -465,7 +515,7 @@ impl RemoteService {
     }
 
     pub(super) async fn shutdown(&self) {
-        self.sync_auth(None, true);
+        self.sync_auth(None, false, true);
         {
             let _inner = self.inner.lock();
             self.tasks.close();
@@ -586,7 +636,7 @@ impl RemoteService {
         root: SessionId,
         binding: &mut Option<(String, String)>,
         mode: fleet_core::model::PermissionMode,
-    ) -> Option<CommitGate> {
+    ) -> Option<SlackGate> {
         if mode.within(fleet_core::model::PermissionMode::Ask) {
             return None;
         }
@@ -594,24 +644,48 @@ impl RemoteService {
             match load(&self.store, format!("remote.slack-owner/{root}")).await {
                 Ok(None) => return None,
                 Ok(Some(record)) => *binding = Some(record),
-                Err(_) => return Some(Arc::new(|_| false)),
+                Err(_) => return Some(SlackGate::fixed(true)),
             }
         }
         let Some((_, account)) = binding
             .as_ref()
             .filter(|(o, _)| o.as_str() == self.origin.key())
         else {
-            return Some(Arc::new(|_| false));
+            return Some(SlackGate::fixed(false));
         };
         let (remote, account) = (self.clone(), account.clone());
-        Some(Arc::new(move |submit| {
+        let unreadable = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&unreadable);
+        let gate: CommitGate = Arc::new(move |submit| {
             let level = remote.slack_level.lock();
-            if level.0.as_ref() != Some(&account) || !mode.within(level.1.session_mode()) {
+            if !mode.within(level.limit_for(&account)) {
+                flag.store(level.storage_unavailable, Ordering::Release);
                 return false;
             }
             submit();
             true
-        }))
+        });
+        Some(SlackGate { gate, unreadable })
+    }
+
+    pub(crate) async fn slack_root_limit(
+        &self,
+        root: SessionId,
+    ) -> Option<fleet_core::model::PermissionMode> {
+        match load::<(String, String)>(&self.store, format!("remote.slack-owner/{root}")).await {
+            Ok(None) => None,
+            Ok(Some((origin, account))) if origin == self.origin.key() => {
+                Some(self.slack_level.lock().limit_for(&account))
+            }
+            _ => Some(fleet_core::model::PermissionMode::Ask),
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_auth_storage_unavailable(&self, unavailable: bool) {
+        let mut inner = self.inner.lock();
+        inner.auth_storage_unavailable = unavailable;
+        self.publish_level(&inner);
     }
 
     pub(crate) async fn is_external_root(&self, id: SessionId) -> ServiceResult<bool> {
@@ -1336,29 +1410,50 @@ impl RemoteService {
 
     pub(super) fn suspend_auth(&self, epoch: u64) {
         self.inner.lock().suspended_auth = Some(epoch);
-        self.sync_auth(None, false);
+        self.sync_auth(None, false, false);
     }
 
     fn publish_level(&self, inner: &Inner) {
-        *self.slack_level.lock() = (inner.account().map(str::to_owned), inner.slack_mode());
+        let next = SlackLevel {
+            account: inner.account().map(str::to_owned),
+            mode: inner.active_slack_mode(),
+            storage_unavailable: inner.auth_storage_unavailable,
+        };
+        let prev = std::mem::replace(&mut *self.slack_level.lock(), next.clone());
+        let dropped = (!prev.storage_unavailable && next.storage_unavailable)
+            || (prev.account.is_some() && prev.account != next.account)
+            || !prev.mode.session_mode().within(next.mode.session_mode());
+        if dropped && let Some(sessions) = self.sessions.get().and_then(Weak::upgrade) {
+            sessions.note_authority_lowered();
+        }
     }
 
-    pub(super) fn sync_auth(&self, auth: Option<RemoteAuth>, shutdown: bool) {
+    pub(super) fn sync_auth(
+        &self,
+        auth: Option<RemoteAuth>,
+        storage_unavailable: bool,
+        shutdown: bool,
+    ) {
         let mut inner = self.inner.lock();
         let auth = auth.filter(|auth| inner.suspended_auth != Some(auth.epoch));
-        let changed = inner.auth != auth || (!inner.stopped && shutdown);
+        let changed = inner.auth != auth
+            || inner.auth_storage_unavailable != storage_unavailable
+            || (!inner.stopped && shutdown);
         if inner.auth != auth {
             if inner.auth.as_ref().map(|old| &old.account) != auth.as_ref().map(|to| &to.account) {
                 inner.slack.last = None;
             }
             inner.auth = auth;
-            self.publish_level(&inner);
             inner.pairing_window = None;
             self.run.send_replace(None);
             Self::end_sessions(&mut inner, LeaseEnd::Disabled);
             Self::cancel_pending(&mut inner);
         }
+        inner.auth_storage_unavailable = storage_unavailable;
         inner.stopped |= shutdown;
+        if changed {
+            self.publish_level(&inner);
+        }
         self.sync_run(&mut inner);
         // While Remote Control is off its public state stays `off` whatever
         // the sign-in does, so there is nothing to announce.
@@ -1580,6 +1675,7 @@ impl RemoteService {
             inner.disable_revision = inner.disable_revision.wrapping_add(1);
             inner.settings.enabled = false;
             inner.storage_failed = false;
+            self.publish_level(&inner);
             Self::cancel_pending(&mut inner);
             Self::end_sessions(&mut inner, LeaseEnd::Disabled);
             self.sync_run(&mut inner);
@@ -1608,6 +1704,7 @@ impl RemoteService {
                 settings.enabled = false;
             }
             inner.settings = settings;
+            self.publish_level(&inner);
             self.name.send_if_modified(|name| {
                 if *name == inner.settings.name {
                     false

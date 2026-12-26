@@ -15596,6 +15596,11 @@ mod leases {
         let (rig, provider) = slack_rig().await;
         let kernel = &rig.kernel;
         sign_in(&kernel.deps.canopy).await;
+        kernel
+            .remote_control()
+            .set_remote_control(Some(true), None)
+            .await
+            .unwrap();
         slack_settings(kernel, rig.worktree, true, true).await;
         set_slack_mode(kernel, "full_access").await;
         let remote = kernel.remote_control();
@@ -16073,6 +16078,492 @@ mod leases {
         assert_eq!(notice.severity, fleet_core::event::Severity::Warning);
         assert!(notice.message.contains("Ask"));
         assert!(notice.message.contains("Fleet app"));
+        let page = kernel
+            .sessions
+            .transcript(with_slack.id, PageRequest::default())
+            .await
+            .unwrap();
+        let retained: Vec<_> = page
+            .items
+            .into_iter()
+            .filter_map(|item| match item.body {
+                ItemBody::Notice(n) if n.code == "slack_caller_unknown" => Some(n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].severity, fleet_core::event::Severity::Warning);
+        assert!(retained[0].message.contains("Ask"));
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_refused_report_steer_posts_notice() {
+        use fleet_protocol::handshake::ClientKind::Cli;
+        let (rig, _provider, id) = raised_slack("ready").await;
+        let kernel = &rig.kernel;
+        let sessions = &kernel.sessions;
+        let broker = &kernel.broker;
+        let pause = broker.pause_notice_claim_for_test().await;
+        let mut person = hold_person();
+        person.client.kind = Cli;
+        let prompt = r#"!tool fleet_delegate {"harness":"fake","worktree":"none","permission_mode":"ask","prompt":"go"}"#;
+        let first = sessions
+            .send_turn(&person, id, TurnInput::text(prompt))
+            .await
+            .unwrap();
+        wait::turn_ended(kernel, id, first).await;
+        wait_for("report", || async {
+            broker.has_pending_report_for_test(id).then_some(())
+        })
+        .await;
+        set_slack_mode(kernel, "ask").await;
+        let turn = sessions
+            .send_turn(&person, id, TurnInput::text("!wait"))
+            .await
+            .unwrap();
+        wait_for("wait", || async {
+            sessions.in_native_wait(id).then_some(())
+        })
+        .await;
+        let count_notices = || async {
+            sessions
+                .transcript(id, PageRequest::default())
+                .await
+                .unwrap()
+                .items
+                .into_iter()
+                .filter(|item| {
+                    matches!(&item.body, ItemBody::Notice(n) if n.code == "slack_level_ended")
+                })
+                .count()
+        };
+        assert_eq!(count_notices().await, 0);
+        assert!(!broker.deliver_report_for_test(id).await);
+        assert!(broker.has_pending_report_for_test(id));
+        assert_eq!(count_notices().await, 1);
+        set_slack_mode(kernel, "full_access").await;
+        assert!(broker.deliver_report_for_test(id).await);
+        drop(pause);
+        wait::turn_ended(kernel, id, turn).await;
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_recovery_read_failure_keeps_interruption() {
+        use fleet_store::WriteCmd::PutKv;
+        let (rig, _provider, id) = raised_slack("!wait").await;
+        let key = format!("remote.slack-owner/{id}");
+        let read_key = key.clone();
+        let saved = rig
+            .kernel
+            .deps
+            .store
+            .read(move |db| fleet_store::kv::get(db, &read_key))
+            .await
+            .unwrap()
+            .expect("owner record");
+        let kernel = reopen_slack(&rig.kernel, slack_drivers()).await;
+        let ctx = RequestCtx::internal();
+        let (sessions, broker) = (&kernel.sessions, &kernel.broker);
+        let recover = || sessions.resume_interrupted(&ctx, broker, vec![], true, true, true);
+        kernel
+            .deps
+            .store
+            .write(PutKv {
+                key: key.clone(),
+                value: b"corrupt".to_vec(),
+            })
+            .await
+            .unwrap();
+        let result = recover().await.unwrap();
+        assert_eq!(result.continued.len(), 0);
+        assert_eq!(result.failed[0].session, id);
+        assert!(result.failed[0].reason.contains("Slack"));
+        assert!(sessions.get(id).await.unwrap().interrupted.is_some());
+        kernel
+            .deps
+            .store
+            .write(PutKv { key, value: saved })
+            .await
+            .unwrap();
+        kernel.remote_control().set_auth_storage_unavailable(true);
+        let result = recover().await.unwrap();
+        assert_eq!(result.continued.len(), 0);
+        assert_eq!(result.failed[0].session, id);
+        assert!(result.failed[0].reason.contains("Slack"));
+        assert!(sessions.get(id).await.unwrap().interrupted.is_some());
+        kernel.remote_control().set_auth_storage_unavailable(false);
+        let result = recover().await.unwrap();
+        assert_eq!(result.continued, vec![id]);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_local_compaction_and_plan_approval_work_after_drop() {
+        use fleet_core::Change::Keep;
+        use fleet_daemon::ctx::{Evidence, SessionCaller};
+        use fleet_protocol::handshake::ClientKind::{Cli, McpStdio};
+        let (rig, _provider, id) = raised_slack("ready").await;
+        let kernel = &rig.kernel;
+        let mut agent = RequestCtx::internal();
+        agent.caller = Caller::Session(SessionCaller {
+            session: Some(id),
+            harness: None,
+            evidence: Evidence::Tree,
+        });
+        agent.client.kind = Cli;
+        let mut person = hold_person();
+        person.client.kind = Cli;
+        let mut mcp = hold_person();
+        mcp.client.kind = McpStdio;
+
+        let mut compact_req = rig.create_in_worktree(None);
+        compact_req.harness = HarnessRef::new(HarnessKind::Fake);
+        compact_req.permission_mode = Some(PermissionMode::FullAccess);
+        let compact_chat = kernel.sessions.create(&agent, compact_req).await.unwrap();
+
+        let mut plan_req = rig.create_in_worktree(None);
+        plan_req.harness = HarnessRef {
+            kind: HarnessKind::Fake,
+            agent: Some("fake:plan=1,sticky_mode=1".into()),
+        };
+        plan_req.permission_mode = Some(PermissionMode::FullAccess);
+        let plan_chat = kernel.sessions.create(&agent, plan_req).await.unwrap();
+        kernel
+            .sessions
+            .update_settings(plan_chat.id, Keep, Keep, Some(PermissionMode::Plan), None)
+            .await
+            .unwrap();
+        let propose = kernel
+            .sessions
+            .send_turn(
+                &RequestCtx::internal(),
+                plan_chat.id,
+                TurnInput::text("plan\n!plan \"# P\""),
+            )
+            .await
+            .unwrap();
+        let plan_request = wait_for("proposed plan", || async {
+            let detail = kernel.sessions.detail(plan_chat.id).await.ok()?;
+            detail
+                .pending_approvals
+                .iter()
+                .find(|r| r.subject.plan().is_some())
+                .map(|r| r.id)
+        })
+        .await;
+        wait::turn_ended(kernel, plan_chat.id, propose).await;
+
+        set_slack_mode(kernel, "ask").await;
+
+        let compact = RequestBody::CompactSession {
+            id: compact_chat.id,
+            instructions: None,
+            confirm: false,
+            observe: false,
+        };
+        let error = Box::pin(kernel.handle(&mcp, compact.clone()))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("Slack"));
+        let ResponseBody::CompactStarted { turn, .. } =
+            Box::pin(kernel.handle(&person, compact)).await.unwrap()
+        else {
+            panic!("expected CompactStarted");
+        };
+        wait::turn_ended(kernel, compact_chat.id, turn).await;
+
+        let decision = Decision::Selected {
+            option: fleet_core::plan::IMPLEMENT.into(),
+            effect: DecisionEffect::AllowOnce,
+            message: None,
+        };
+        let respond = RequestBody::RespondApproval {
+            session: plan_chat.id,
+            request: plan_request,
+            decision,
+        };
+        Box::pin(kernel.handle(&person, respond)).await.unwrap();
+        wait_for("plan implemented", || async {
+            let page = kernel
+                .sessions
+                .transcript(plan_chat.id, PageRequest::default())
+                .await
+                .ok()?;
+            let ran = blocks_of(&page.items, Role::User)
+                .into_iter()
+                .flatten()
+                .any(|text| text == fleet_core::plan::IMPLEMENT_PROMPT);
+            ran.then_some(())
+        })
+        .await;
+        assert_eq!(
+            kernel
+                .sessions
+                .get(plan_chat.id)
+                .await
+                .unwrap()
+                .permission_mode,
+            PermissionMode::FullAccess
+        );
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_off_switches_end_raise_at_once() {
+        let (rig, _provider, id) = raised_slack("ready").await;
+        let kernel = &rig.kernel;
+        let remote = kernel.remote_control();
+        let ctx = RequestCtx::internal();
+        let ok = kernel
+            .sessions
+            .send_turn(&ctx, id, TurnInput::text("while on"))
+            .await
+            .unwrap();
+        wait::turn_ended(kernel, id, ok).await;
+
+        remote.set_remote_control(Some(false), None).await.unwrap();
+        let err = kernel
+            .sessions
+            .send_turn(&ctx, id, TurnInput::text("rc off"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Slack"));
+        remote.set_remote_control(Some(true), None).await.unwrap();
+
+        slack_settings(kernel, rig.worktree, false, true).await;
+        let err = kernel
+            .sessions
+            .send_turn(&ctx, id, TurnInput::text("channel off"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Slack"));
+        slack_settings(kernel, rig.worktree, true, true).await;
+
+        slack_settings(kernel, rig.worktree, true, false).await;
+        let err = kernel
+            .sessions
+            .send_turn(&ctx, id, TurnInput::text("master off"))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("Slack"));
+        slack_settings(kernel, rig.worktree, true, true).await;
+
+        let ok = kernel
+            .sessions
+            .send_turn(&ctx, id, TurnInput::text("back on"))
+            .await
+            .unwrap();
+        wait::turn_ended(kernel, id, ok).await;
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_sender_root_limits_scheduled_and_queued_messages() {
+        use fleet_core::{Timestamp, scheduled::ScheduledState};
+        use fleet_daemon::ctx::{Evidence, ProcessIdentity, SessionCaller};
+        use fleet_protocol::handshake::ClientKind::Cli;
+        let (rig, _provider, id) = raised_slack("ready").await;
+        let kernel = &rig.kernel;
+        let mut req = rig.create_in_worktree(None);
+        req.harness = HarnessRef::new(HarnessKind::Codex);
+        req.permission_mode = Some(PermissionMode::FullAccess);
+        let local = kernel
+            .sessions
+            .create(&RequestCtx::internal(), req)
+            .await
+            .unwrap();
+
+        let mut person = hold_person();
+        person.client.kind = Cli;
+        let wait_turn = kernel
+            .sessions
+            .send_turn(&person, local.id, TurnInput::text("!wait"))
+            .await
+            .unwrap();
+        wait_for("local busy", || async {
+            kernel.sessions.in_native_wait(local.id).then_some(())
+        })
+        .await;
+        let args = serde_json::json!({
+            "to": local.id,
+            "message": "from raised chat",
+            "next_turn": true,
+        });
+        let out = kernel
+            .broker
+            .tool_host(id)
+            .call(
+                fleet_harness::ToolCallCtx::default(),
+                "fleet_send_message",
+                args,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.text);
+        let reply: serde_json::Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(reply["delivery"], "queued");
+
+        set_slack_mode(kernel, "ask").await;
+        let finish = RequestBody::Steer {
+            session: local.id,
+            input: TurnInput::text("done"),
+            source_label: None,
+        };
+        Box::pin(kernel.handle(&person, finish)).await.unwrap();
+        wait::turn_ended(kernel, local.id, wait_turn).await;
+        let flush = kernel
+            .sessions
+            .send_turn(&person, local.id, TurnInput::text("after"))
+            .await
+            .unwrap();
+        wait::turn_ended(kernel, local.id, flush).await;
+        let page = kernel
+            .sessions
+            .transcript(local.id, PageRequest::default())
+            .await
+            .unwrap();
+        let texts: Vec<_> = blocks_of(&page.items, Role::User)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert!(!texts.iter().any(|text| text.contains("from raised chat")));
+
+        set_slack_mode(kernel, "full_access").await;
+        let pid = std::process::id();
+        let start_time = fleet_proc::process_start_time(pid).unwrap();
+        let _binding =
+            kernel
+                .deps
+                .credentials
+                .bind_process(pid, start_time, id, PermissionMode::FullAccess);
+        let mut agent = RequestCtx::internal();
+        agent.caller = Caller::Session(SessionCaller {
+            session: Some(id),
+            harness: Some(ProcessIdentity { pid, start_time }),
+            evidence: Evidence::Tree,
+        });
+        agent.client.kind = Cli;
+        let ResponseBody::ScheduledSend(send) = Box::pin(kernel.handle(
+            &agent,
+            RequestBody::ScheduleSend {
+                session: local.id,
+                input: TurnInput::text("repeating from slack"),
+                options: SendOptions::default(),
+                due_at: Timestamp(Timestamp::now().0 + 500),
+                every_s: Some(60),
+            },
+        ))
+        .await
+        .unwrap() else {
+            panic!("expected ScheduledSend");
+        };
+
+        set_slack_mode(kernel, "ask").await;
+        kernel.start_scheduled_sends();
+        let occurrence = wait_for("scheduled occurrence", || async {
+            kernel.scheduled.get(send.id).await.ok()?.last_occurrence
+        })
+        .await;
+        assert_eq!(occurrence.state, ScheduledState::Failed);
+        let page = kernel
+            .sessions
+            .transcript(local.id, PageRequest::default())
+            .await
+            .unwrap();
+        let texts: Vec<_> = blocks_of(&page.items, Role::User)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("repeating from slack"))
+        );
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_removed_agent_mail_is_not_lost() {
+        use fleet_protocol::handshake::ClientKind::Cli;
+        let (rig, _provider, id) = raised_slack("ready").await;
+        let kernel = &rig.kernel;
+        let mut req = rig.create_in_worktree(None);
+        req.harness = HarnessRef::new(HarnessKind::Codex);
+        req.permission_mode = Some(PermissionMode::FullAccess);
+        let sender = kernel
+            .sessions
+            .create(&RequestCtx::internal(), req)
+            .await
+            .unwrap();
+        kernel.sessions.park(id).await.unwrap();
+        let args = serde_json::json!({
+            "to": id,
+            "message": "held agent mail",
+            "wake": false,
+        });
+        let out = kernel
+            .broker
+            .tool_host(sender.id)
+            .call(
+                fleet_harness::ToolCallCtx::default(),
+                "fleet_send_message",
+                args,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.text);
+        let reply: serde_json::Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(reply["delivery"], "held_until_next_turn");
+
+        set_slack_mode(kernel, "ask").await;
+        let mut person = hold_person();
+        person.client.kind = Cli;
+        let turn = kernel
+            .sessions
+            .send_turn(&person, id, TurnInput::text("!wait"))
+            .await
+            .unwrap();
+        wait_for("person turn waiting", || async {
+            kernel.sessions.in_native_wait(id).then_some(())
+        })
+        .await;
+        // The store gets the person item after the wait starts.
+        let texts = wait_for("the person text in the transcript", || async {
+            let page = kernel
+                .sessions
+                .transcript(id, PageRequest::default())
+                .await
+                .ok()?;
+            let texts: Vec<_> = blocks_of(&page.items, Role::User)
+                .into_iter()
+                .flatten()
+                .collect();
+            texts.iter().any(|text| text == "!wait").then_some(texts)
+        })
+        .await;
+        assert!(!texts.iter().any(|text| text.contains("held agent mail")));
+
+        set_slack_mode(kernel, "full_access").await;
+        let finish = RequestBody::Steer {
+            session: id,
+            input: TurnInput::text("finish"),
+            source_label: None,
+        };
+        Box::pin(kernel.handle(&person, finish)).await.unwrap();
+        wait::turn_ended(kernel, id, turn).await;
+        wait_for("restored mail delivered", || async {
+            let page = kernel
+                .sessions
+                .transcript(id, PageRequest::default())
+                .await
+                .ok()?;
+            let delivered = blocks_of(&page.items, Role::User)
+                .into_iter()
+                .flatten()
+                .any(|text| text.contains("held agent mail"));
+            delivered.then_some(())
+        })
+        .await;
         kernel.shutdown().await;
     }
 
