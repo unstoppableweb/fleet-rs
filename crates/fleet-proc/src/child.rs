@@ -318,6 +318,13 @@ impl Child {
         self.shared.kill_tree()
     }
 
+    /// [`Self::kill_tree`] that never waits: if another call holds the gate, it
+    /// sends nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn try_kill_tree(&self) {
+        self.shared.gate.try_kill();
+    }
+
     /// The highest memory use of the child since its start, in bytes. `None` once
     /// it exited or its gate is closed. A value that cannot be read is an error, also
     /// for a short time while the child ends.

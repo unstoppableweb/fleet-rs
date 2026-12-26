@@ -11385,8 +11385,12 @@ worker does not start on a platform without this check.
 
 Private stdio uses `FrameCodec` with the JSON tag. The 1 MiB limit includes
 the tag, not the four-byte length. Both directions enforce it. A bad frame
-ends the stream. Each request has one reply in order. The worker takes no
-paths, precompiled code or plugin consent decisions. Its inputs are:
+ends the stream. Each request has one reply in order. A request is
+`{"id": <number>, "request": {...}}`, and its reply is
+`{"id": <the same number>, "reply": {...}}`. Both are JSON objects: an array
+or another codec is refused. A request frame without this shape also ends the
+stream, because it can have no reply. The worker takes no paths, precompiled
+code or plugin consent decisions. Its inputs are:
 
 1. `begin` with `size` (1 byte through 16 MiB) and lowercase hex `sha256`,
    then one or more `chunk` frames with base64 `data`, then `compile`.
@@ -11415,8 +11419,8 @@ argument, an empty environment, `/` as its directory and no stderr.
   successful compile. A lost exit status keeps the slot until the daemon stops.
 - **Watchdog.** One thread per worker checks the limits every 20 ms. The worker
   gets no input before the first good check. If no check was possible for two
-  seconds during an exchange, the worker ends, and a later good check does not
-  change that.
+  seconds during a start or an exchange, the worker ends, and a later good
+  check does not change that.
 - **Memory.** The limit is 1 GiB. On Linux the kernel also limits the address
   space. On macOS only the watchdog enforces the limit.
 - **Time.** A start has 10 seconds, with the upload and the compile. Each `open`,
@@ -11424,14 +11428,22 @@ argument, an empty environment, `/` as its directory and no stderr.
   stay smaller than these 3 seconds, so that a guest loop ends one store and not
   the worker.
 - **End.** The first cause stays. The daemon answers without a wait for the
-  signal gate, then kills the process group through the gate until the process
-  is gone. A dropped exchange also ends the worker, because replies have no
-  request id. A daemon stop ends each worker at once.
+  signal gate. Each worker has one kill thread, which starts before the
+  process: without it, no process starts. It kills the process group through
+  the gate until the process is gone, with pauses that grow from 20 ms to 1
+  second. When the pauses add up to 30 seconds, the process is logged once with
+  its pid. Its slot stays taken until its exit is confirmed. A dropped start or
+  exchange also ends the worker. A daemon stop ends each worker at once.
+- **Order of end and reply.** One place decides, and always in this order. Is
+  the worker still good? If not, the end wins, also over a complete reply that
+  waits. Only then is the reply looked at. It counts if it has the id of its
+  request and a shape that fits the request, and if the output is open and
+  holds nothing more. A reply that was taken before the end stays valid.
 - **Result.** If no byte of an `invoke` was written, the call did not run. If a
-  byte was written and no complete reply came, the call may have run. Fleet never
-  sends such a call again. A complete reply is kept. An error reply is a reply:
-  it has `error`, and for a reply that is too large also `message` and
-  `invalidated`.
+  byte was written and no reply was taken, the call may have run. Fleet never
+  sends such a call again. An error reply is a reply: it has `error`, and for a
+  reply that is too large also `message` and `invalidated`. After the code
+  `protocol` the worker ends, but the caller still gets that reply.
 - **Earlier run.** A start is refused while a recorded worker of an earlier
   daemon run is not proven gone.
 
