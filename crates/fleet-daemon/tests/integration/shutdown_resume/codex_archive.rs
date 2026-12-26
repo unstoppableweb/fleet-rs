@@ -57,6 +57,7 @@ const LATE_GOAL: Duration = Duration::from_secs(6);
 struct ServerFactory {
     rollouts: TempDir,
     archive: Archive,
+    archive_seen: Arc<tokio::sync::Notify>,
     stop_error: bool,
     close_connection_on_close: bool,
     stop_gate: Arc<StopGate>,
@@ -135,6 +136,7 @@ impl Connector for ServerFactory {
         let fake = FakeServer {
             home: self.rollouts.path().to_owned(),
             archive: self.archive,
+            archive_seen: Arc::clone(&self.archive_seen),
             turn_gate: Arc::clone(&self.turn_gate),
             start_pending: Arc::clone(&self.start_pending),
             process,
@@ -160,6 +162,7 @@ impl Connector for ServerFactory {
 struct FakeServer {
     home: PathBuf,
     archive: Archive,
+    archive_seen: Arc<tokio::sync::Notify>,
     turn_gate: Arc<tokio::sync::Semaphore>,
     start_pending: Arc<tokio::sync::Notify>,
     process: usize,
@@ -177,6 +180,7 @@ async fn serve(io: tokio::io::DuplexStream, fake: FakeServer, mut next_thread: u
     let FakeServer {
         home,
         archive,
+        archive_seen,
         turn_gate,
         start_pending,
         process,
@@ -279,7 +283,10 @@ async fn serve(io: tokio::io::DuplexStream, fake: FakeServer, mut next_thread: u
                 continue;
             }
             "thread/archive" => match archive {
-                Archive::Hang => continue,
+                Archive::Hang => {
+                    archive_seen.notify_one();
+                    continue;
+                }
                 Archive::LostReply => {
                     std::fs::write(home.join(format!("{id}.archived")), "").unwrap();
                     continue;
@@ -422,6 +429,7 @@ fn factory(archive: Archive) -> Arc<ServerFactory> {
     Arc::new(ServerFactory {
         rollouts: TempDir::new().unwrap(),
         archive,
+        archive_seen: Arc::default(),
         stop_error: false,
         close_connection_on_close: false,
         stop_gate: Arc::new(StopGate::new()),
@@ -1116,11 +1124,18 @@ async fn stop_with_unconfirmed_interrupt_and_unload_retires_the_process() {
         }
         let mut events = rig.subscribe();
         let kernel = Arc::clone(&rig.kernel);
+        let was = rig.state(stubborn.id).await;
         let stop = tokio::spawn(async move { kernel.sessions.stop(stubborn.id).await });
         // Nothing else can end that turn: the process is stopped, and the
         // stop does not finish before the old process is gone.
+        let seen = factory.archive_seen.notified();
+        tokio::time::timeout(CODEX_EXIT_GRACE, seen).await.unwrap();
+        tokio::time::pause();
         factory.stop_gate.wait_started(1).await;
+        tokio::time::resume();
         assert!(!stop.is_finished());
+        let now = rig.state(stubborn.id).await;
+        assert!(now == was || text == SILENT_START && matches!(now, SessionState::Running { .. }));
         factory.stop_gate.finish(1);
         tokio::time::timeout(CODEX_EXIT_GRACE, stop)
             .await
@@ -1160,6 +1175,23 @@ async fn turn_end_during_the_archive_wait_quarantines_instead_of_retiring() {
         .expect("stop exceeded the Codex exit grace")
         .unwrap();
     assert_eq!(rig.state(late.id).await, SessionState::Stopped);
+    // That late end is proof only: the turn is recorded one time.
+    let id = late.id;
+    let turn = rig.kernel.sessions.get(id).await.unwrap().last_turn;
+    let turn = turn.unwrap().turn;
+    let record = rig
+        .kernel
+        .deps
+        .store
+        .read(move |conn| fleet_store::turns::get(conn, id, turn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.started_at < record.ended_at.unwrap());
+    let page = fleet_protocol::page::PageRequest::default();
+    let page = rig.kernel.sessions.transcript(id, page).await.unwrap();
+    let is_end = |item: &&fleet_core::event::Item| matches!(item.body, ItemBody::TurnEnd(_));
+    assert_eq!(page.items.iter().filter(is_end).count(), 1);
     assert_eq!(factory.stops.load(Ordering::SeqCst), 0);
     assert!(matches!(
         rig.state(busy.id).await,
