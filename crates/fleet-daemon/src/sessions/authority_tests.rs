@@ -141,7 +141,7 @@ fn refused_by_the_rerun(
 
 #[tokio::test]
 async fn cutover_idle_control_stale_park_stays_on_the_old_actor() {
-    use super::actor::{CallError, ClosePolicy, Command};
+    use super::actor::{CallError, CloseCmd, ClosePolicy, Command};
     use fleet_core::model::SessionState;
     use fleet_harness::CloseMode;
     use fleet_protocol::StopScope;
@@ -162,14 +162,16 @@ async fn cutover_idle_control_stale_park_stays_on_the_old_actor() {
         .unwrap();
     let park = claim
         .live()
-        .call(|reply| Command::Close {
-            mode: CloseMode::Park,
-            policy: ClosePolicy::IdleTimeout,
-            reply,
-            ancestor: false,
-            tree_stop: None,
-            accepted: None,
-            guard: None,
+        .call(|reply| {
+            Command::Close(Box::new(CloseCmd {
+                mode: CloseMode::Park,
+                policy: ClosePolicy::IdleTimeout,
+                reply,
+                ancestor: false,
+                tree_stop: None,
+                accepted: None,
+                guard: None,
+            }))
         })
         .await;
     assert!(matches!(park, Err(CallError::Gone)));

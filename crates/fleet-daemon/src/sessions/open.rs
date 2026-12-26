@@ -34,8 +34,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::actor::{
-    Actor, ActorParts, COMMAND_CAPACITY, CallError, ClosePolicy, Command, Emitter, FirstTurn,
-    FirstTurnFailed, Startup, initial_prompt_failed,
+    Actor, ActorParts, COMMAND_CAPACITY, CallError, CloseCmd, ClosePolicy, Command, Emitter,
+    FirstTurn, FirstTurnFailed, Startup, initial_prompt_failed,
 };
 use super::admission::Wait;
 use super::endpoint;
@@ -1565,14 +1565,16 @@ async fn open_session_inner(
                 },
             )
         };
-        let close = live.call(|reply| Command::Close {
-            mode,
-            policy,
-            reply,
-            ancestor: false,
-            tree_stop: None,
-            accepted: None,
-            guard: None,
+        let close = live.call(|reply| {
+            Command::Close(Box::new(CloseCmd {
+                mode,
+                policy,
+                reply,
+                ancestor: false,
+                tree_stop: None,
+                accepted: None,
+                guard: None,
+            }))
         });
         if is_fork {
             let _ = tokio::time::timeout(Duration::from_secs(30), close).await;
