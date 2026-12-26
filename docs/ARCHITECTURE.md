@@ -11447,7 +11447,9 @@ argument, an empty environment, `/` as its directory and no stderr.
   check does not change that.
 - **Memory.** The limit is 1 GiB. On Linux the kernel also limits the address
   space. On macOS only the watchdog enforces the limit.
-- **Time.** A start has 10 seconds, with the upload and the compile. Each `open`,
+- **Time.** A start has 10 seconds, with the upload and the compile. The daemon
+  checks cancellation and the deadline before each spawn attempt, including
+  retries when the executable is busy. Each `open`,
   `invoke` and `close` has 3 seconds. The two-second limit of the worker must
   stay smaller than these 3 seconds, so that a guest loop ends one store and not
   the worker.
@@ -11455,8 +11457,9 @@ argument, an empty environment, `/` as its directory and no stderr.
   signal gate. Each worker has one kill thread, which starts before the
   process: without it, no process starts. It kills the process group through
   the gate until the process is gone, with pauses that grow from 20 ms to 1
-  second. When the pauses add up to 30 seconds, the process is logged once with
-  its pid. Its slot stays taken until its exit is confirmed. A dropped start or
+  second. At the first attempt after 30 seconds of elapsed time, the kill thread
+  logs the pid once. This includes time spent waiting for the signal gate.
+  Its slot stays taken until its exit is confirmed. A dropped start or
   exchange also ends the worker. A daemon stop ends each worker at once.
 - **Order of end and reply.** One place decides, and always in this order. Is
   the worker still good? If not, the end wins, also over a complete reply that

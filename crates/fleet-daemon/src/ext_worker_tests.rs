@@ -872,22 +872,22 @@ fn the_kill_slows_down_and_logs_a_worker_once() {
         .finish();
     let log = || std::fs::read_to_string(&path).unwrap();
     tracing::subscriber::with_default(subscriber, || {
-        let mut state = Duration::ZERO;
+        let mut reported = false;
         let mut elapsed = Duration::ZERO;
         let mut last = Duration::ZERO;
         while elapsed < KILL_PAUSE * 2 {
-            let pause = pace(123, &mut state, elapsed);
+            let pause = pace(123, &mut reported, elapsed);
             assert!(pause >= last && pause >= WATCH_INTERVAL && pause <= KILL_PAUSE);
             elapsed += pause;
             last = pause;
         }
         assert_eq!(last, KILL_PAUSE);
         let limit = Duration::from_secs(30);
-        pace(123, &mut state, Duration::new(29, 999_999_999));
+        pace(123, &mut reported, Duration::new(29, 999_999_999));
         assert_eq!(log(), "");
-        pace(123, &mut state, limit);
+        pace(123, &mut reported, limit);
         assert!(log().contains("extension worker does not end"));
-        pace(123, &mut state, limit * 2);
+        pace(123, &mut reported, limit * 2);
         let output = log();
         assert_eq!(output.lines().count(), 1);
         assert!(output.contains("pid=123"));
