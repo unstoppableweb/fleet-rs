@@ -5668,8 +5668,9 @@ updates instead:
   (the boot batch, tracking, lost events, the names in a watcher event, a
   metadata check) goes through one rule: leased rows keep Background priority,
   and the others use the lowest status queue. At most two sweep scans run at
-  once, so a group cannot fill a large Git budget. A request for one worktree
-  (its page opens or gets the focus, a refresh, the end of a turn) promotes it.
+  once, so a group cannot fill a large Git budget. A request that names its
+  worktrees (a page opens or gets the focus, a refresh, the end of a turn) promotes
+  each of them: `fleet wt refresh` with many names can start many scans at once.
   Until then the status of an idle worktree in this queue can be old.
   The resolved base is kept per repository, so a worktree created into a
   repository that already has one copies it with no ref walk (only the first

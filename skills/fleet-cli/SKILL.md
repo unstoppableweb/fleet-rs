@@ -1050,7 +1050,8 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
-  `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh;
+  `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh.
+  Name only the worktrees that you need: Fleet scans all of them at once;
   concurrent refresh requests are coalesced, and a branch looked up in the last 30 seconds
   is skipped. The PR refresh is a best-effort hint: the command does not wait for GitHub,
   and a full poller queue drops the hint. Normal polling continues.

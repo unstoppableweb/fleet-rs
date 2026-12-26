@@ -108,6 +108,7 @@ async fn open(
         DaemonConfig {
             fetch_interval: Duration::from_hours(24),
             git_bin: Some(log.wrapper.clone()),
+            git_budget: 8,
             ..DaemonConfig::default()
         },
         DriverRegistry::new(),
@@ -2000,77 +2001,66 @@ async fn attached_main_commit_refreshes_the_local_fallback_base() -> TestResult 
     Ok(())
 }
 
+/// Both places of the slow queue are taken. A group then starts only the
+/// worktree in use: neither the overflow nor the names right after it lift an
+/// idle one.
 #[tokio::test]
 async fn overflow_sweeps_idle_checkouts_and_prioritizes_the_lease() -> TestResult {
     let env = Env::new().await?;
     let source = env.source_path("overflow");
     init_source(&source)?;
     let project = env.add_project(&source).await?;
-    let mut ids = Vec::new();
+    let service = &env.kernel.worktrees;
+    let (mut ids, mut paths) = (Vec::new(), Vec::new());
     for branch in ["one", "two", "three", "four", "live"] {
         let id = env.create_branch(project.id, branch).await?;
         wait_status(&env.kernel, id).await?;
         ids.push(id);
+        paths.push(service.get(id).await?.path);
     }
-    let service = &env.kernel.worktrees;
-    let live = ids[4];
-    let live_path = service.get(live).await?.path;
-    let lease = service.lease(live)?;
+    let lease = service.lease(ids[4])?;
     tokio::time::timeout(WAIT, service.wait_for_status_idle()).await?;
-    let before = env.log.dirs_of("status");
     let calls = env.log.entries().len();
-    let log = env.root.join("waves");
-    let _trace = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(std::fs::File::create(&log)?))
-            .finish(),
-    );
-    let mut sub = env.subscribe()?;
-    let mut idle_events = env.subscribe()?;
-    std::fs::write(service.get(ids[0]).await?.path.join("root.txt"), "edit")?;
-    std::fs::write(live_path.join("root.txt"), "new")?;
+    let started = || -> Vec<PathBuf> {
+        let entries = env.log.entries().into_iter().skip(calls);
+        let scans = entries.filter(|(_, name)| name == "status");
+        scans.map(|(dir, _)| dir).collect()
+    };
+    let names = async |of: &[PathBuf]| {
+        let names = of.iter().filter_map(|path| path.file_name());
+        let names = names.map(|name| name.to_string_lossy().into()).collect();
+        let event = fleet_git::WatchEvent::WorktreesDirty(names);
+        env.watch.emit(&project.mirror_path, event).await;
+    };
+    std::fs::write(&env.log.hold, "")?;
+    for n in 1..=2 {
+        names(&paths[n - 1..n]).await;
+        crate::wait::wait_for("a scan that waits", || async {
+            (started().len() == n).then_some(())
+        })
+        .await;
+    }
+    let mut events = env.subscribe()?;
+    std::fs::write(paths[2].join("root.txt"), "edit")?;
     env.watch
         .emit(&project.mirror_path, fleet_git::WatchEvent::Overflow)
         .await;
-    wait_status_event(&mut sub, live, "leased checkout").await?;
-    let changed = wait_status_event(&mut idle_events, ids[0], "idle checkout").await?;
-    assert_eq!(changed.unstaged, 1);
-    tokio::time::timeout(WAIT, service.wait_for_status_idle()).await?;
-    // It does not wait behind the idle checkouts: at most two of them start first.
-    let entries = env.log.entries();
-    let mut scans = entries[calls..].iter().filter(|(_, name)| name == "status");
-    let place = scans.position(|(dir, _)| *dir == live_path);
-    assert!(place.is_some_and(|place| place <= 2), "{place:?}");
-    let after = env.log.dirs_of("status");
-    assert_eq!(before.len(), ids.len());
-    for (path, count) in before {
-        assert_eq!(after[&path], count + 1);
-    }
-    // Changes that the watcher names take the same way, also beside an overflow.
-    let mut names = Vec::new();
-    for id in ids {
-        let path = service.get(id).await?.path;
-        names.push(path.file_name().ok_or("name")?.to_string_lossy().into());
-    }
-    env.watch
-        .emit(
-            &project.mirror_path,
-            fleet_git::WatchEvent::WorktreesDirty(names),
-        )
-        .await;
-    crate::wait::wait_for("the group of names", || async {
-        let waves = std::fs::read_to_string(&log).ok()?;
-        waves
-            .contains("cause=\"names\" background=1 sweep=4")
-            .then_some(())
+    names(&paths).await;
+    crate::wait::wait_for("the worktree in use", || async {
+        started().contains(&paths[4]).then_some(())
     })
     .await;
-    let waves = std::fs::read_to_string(log)?;
-    assert!(
-        waves.contains("cause=\"overflow\" background=1 sweep=4"),
-        "{waves}"
-    );
+    // Time for the names: an idle worktree that they lift starts at once.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let first = [&paths[0], &paths[1], &paths[4]].map(Clone::clone);
+    assert_eq!(started(), first);
+
+    std::fs::remove_file(&env.log.hold)?;
+    let changed = wait_status_event(&mut events, ids[2], "idle checkout").await?;
+    assert_eq!(changed.unstaged, 1);
+    tokio::time::timeout(WAIT, service.wait_for_status_idle()).await?;
+    let scans = started();
+    assert!(paths.iter().all(|path| scans.contains(path)), "{scans:?}");
     drop(lease);
     env.kernel.shutdown().await;
     Ok(())
