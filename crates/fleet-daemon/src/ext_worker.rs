@@ -142,8 +142,7 @@ impl State {
 
     /// Takes a reply: an end that is due wins, and only then `valid` decides.
     fn take<T>(&mut self, valid: impl FnOnce() -> Result<T, End>) -> Result<T, End> {
-        let _ = self.checked;
-        valid()
+        self.judge(Instant::now()).map_or_else(valid, Err)
     }
 }
 
