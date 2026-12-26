@@ -1290,7 +1290,7 @@ impl Inner {
                 if cancelled.is_some() {
                     self.tell_held(child);
                 } else {
-                    self.fail_unsent(&followups);
+                    self.fail_unsent(child, &followups);
                 }
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(error.clone()));
@@ -1371,7 +1371,7 @@ impl Inner {
                     )
                     .silent(waiting),
                 );
-                self.fail_unsent(&followups);
+                self.fail_unsent(child, &followups);
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(error));
                 }
@@ -1887,7 +1887,7 @@ impl Inner {
                     return;
                 }
                 if let Some(authority) = &authority {
-                    self.fail_unsent(&authority.followups);
+                    self.fail_unsent(child, &authority.followups);
                 }
                 let error = launch_error(&e);
                 self.settle_locked(
@@ -1951,7 +1951,7 @@ impl Inner {
                 .is_some_and(|run| attempt.can_send(run) && run.pending_end.is_none())
             {
                 if let Some((_, authority)) = &st.runs[&child].retry_sender {
-                    self.fail_unsent(&authority.followups);
+                    self.fail_unsent(child, &authority.followups);
                 }
                 self.settle_locked(
                     st,

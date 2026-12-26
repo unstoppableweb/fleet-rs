@@ -13053,6 +13053,46 @@ async fn cutover_followup_reopen_failure_tells_sender_once() {
     .unwrap();
 }
 
+/// A stop with a slow exit still lists a follow-up whose send gave up first.
+#[tokio::test]
+async fn cutover_stop_lists_followup_when_send_gives_up_before_exit() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(quiet()).await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let agent = "fake:chunks=9000,interval_ms=100,close_without_exit=1";
+        let child = rig.delegate(root, agent, &"x".repeat(400)).await;
+        rig.finish(root, child).await;
+        rig.actor_idle(child).await;
+        let (sending, send) = rig.inner().gates.resume_sending.arm(child);
+        let message = json!({"delegate": child, "message": "too late"});
+        let sent = rig.tool(root, "fleet_delegate_message", message).await;
+        let id: uuid::Uuid = sent["followup_id"].as_str().unwrap().parse().unwrap();
+        sending.await.unwrap();
+        let (closing, release_close) = rig.probe.close_without_exit.arm(child);
+        let stop = Box::pin(rig.tool(root, "fleet_delegate_stop", json!({"delegate": child})));
+        let (stopped, ()) = tokio::join!(stop, async {
+            closing.await.unwrap();
+            release_close.send(()).unwrap();
+            send.send(()).unwrap();
+            wait_for("the failed follow-up before exit", || async {
+                let out = followup_outcome(&rig, id).await;
+                (out == "requires_new_request").then_some(())
+            })
+            .await;
+            let exited = HarnessEvent::Exited { error: None };
+            rig.probe.sink(child).send(exited).await.unwrap();
+        });
+        assert_eq!(stopped["unsent_followups"], json!([sent["followup_id"]]));
+        wait_for_unsent(&rig, root, 1).await;
+        let texts = rig.user_texts(child).await.concat();
+        assert!(!texts.contains("too late"));
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
 /// A reopen retry of the first turn preserves the merged follow-up IDs until commit.
 #[tokio::test]
 async fn cutover_reopen_of_first_turn_keeps_merged_followup_ids() {
