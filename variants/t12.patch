@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -2070,7 +2070,7 @@
+ 
+ impl Drop for MailWorker {
+     fn drop(&mut self) {
+-        if let Some(idle) = self.finish(!self.may_send, Some(self.may_send), None) {
++        if let Some(idle) = self.finish(!self.may_send, Some(true), None) {
+             if self.may_send {
+                 tracing::warn!(session = %self.session, "queued mail delivery is unknown");
+             }

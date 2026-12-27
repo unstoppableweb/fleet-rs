@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1918,7 +1918,7 @@
+         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
+         let lost = sent.is_err().then_some(false);
+         if let Some(idle) = worker.finish(retry, lost, sent_by)
+-            && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
++            && (!retry || idle)
+         {
+             self.spawn_mail(session, idle);
+         }

@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1916,7 +1916,8 @@
+             .pause_with(session, sent.as_ref().err().map(|error| error.code))
+             .await;
+         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
+-        let lost = sent.is_err().then_some(false);
++        let lost = sent.as_ref().err();
++        let lost = lost.map(|e| !e.not_sent && e.code != ErrorCode::Unauthorized);
+         if let Some(idle) = worker.finish(retry, lost, sent_by)
+             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
+         {

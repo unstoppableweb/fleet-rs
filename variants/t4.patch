@@ -1,0 +1,13 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2375,7 +2375,9 @@
+             return false;
+         }
+         if matches!(evidence, MailEvidence::Bind) {
+-            if !matches!(claim.phase, MailPhase::Held) {
++            if !matches!(claim.phase, MailPhase::Held)
++                || claim.actor.as_ref().is_some_and(|bound| bound != actor)
++            {
+                 return false;
+             }
+             claim.actor = Some(actor.clone());

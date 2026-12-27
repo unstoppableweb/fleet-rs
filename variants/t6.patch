@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5121,7 +5121,7 @@
+             if (outcome == StartOutcome::Ambiguous || started)
+                 && let Some(claim) = legacy_claim.take()
+             {
+-                claim.retire_unknown_mail(true);
++                claim.retire_unknown_mail(false);
+             }
+             let held_unknown = held && outcome == StartOutcome::Ambiguous;
+             let uncharged_unknown = (!held || held_unknown)

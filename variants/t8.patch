@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2452,7 +2452,7 @@
+     pub(super) fn claim_was_sent(&self, to: SessionId, token: Life) -> Option<bool> {
+         let claim = self.mail_claims.get(&to).filter(|c| c.token == token)?;
+         let refused = Some(MailVerdict::Refused);
+-        Some(matches!(claim.phase, MailPhase::Submitting { outcome, .. } if outcome != refused))
++        Some(matches!(claim.phase, MailPhase::Submitting { outcome, .. } if outcome != refused || outcome == refused))
+     }
+ 
+     /// Transfers the prefix to the receipt owner and fences the old worker.
