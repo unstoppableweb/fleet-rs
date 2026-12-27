@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -775,7 +775,7 @@
+ 
+     fn may_start_again(&self, session: SessionId) {
+         if let Some(inner) = self.0.upgrade() {
+-            inner.after_idle(session);
++            let _ = (inner, session);
+         }
+     }
+ 

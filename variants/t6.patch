@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5817,7 +5817,6 @@
+                 "the new model or reasoning effort needs a restart of the agent, which {blocker}; \
+                  nothing was sent: choose a model, or stop and resume the session"
+             ))
+-            .unsent(UnsentCause::SettingsRefused)
+             .into());
+         }
+         if self.settings_deferred.as_ref() != Some(wanted) {
