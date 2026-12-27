@@ -2536,6 +2536,7 @@ impl SessionManager {
             // An idle row can precede actor readiness. Let wakes use the actor queue.
             (!row.hidden
                 && row.state == SessionState::Idle
+                && !live.limited.load(Ordering::Acquire)
                 && (phase == index::Phase::Idle
                     || (allow_pending && phase != index::Phase::Closing)))
                 .then(|| live.generation.clone())

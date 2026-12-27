@@ -286,8 +286,9 @@ Fleet never retries permanent conflicts. All attempts, including validation, sha
 Fleet does not use the provider capacity schedule for a restore.
 It waits for the result of a write that already started.
 During the wait, Fleet reports plain peer messages as accepted and queued.
-These messages and all previously queued peer mail stay queued after the wait ends.
-Fleet delivers them at the next event that wakes the session, not at the end of the wait. Fleet gives no delivery time.
+These messages and all previously queued peer mail stay queued until the retry turn ends.
+If the run of the delegate is still open then, they start a turn in it as soon as the tree has a free slot.
+If the run is over, they start an ordinary turn after it, but not at a usage limit. A restart of Fleet loses them.
 
 An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A stop of the delegate or a daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
@@ -348,8 +349,11 @@ before the follow-up is committed, or when Fleet shuts down, the next start writ
 `fleet_send_message`: `to`* (aliases `session`, `target`), `message`*, `wake` (default
 `true`), `next_turn` (default `false`). Except for a Claude session, set `next_turn: true` to skip steering
 and queue behind a busy recipient (`delivery: "queued"`).
-This uses the same bounded peer mail and sender checks, not a delegate slot
-or a dedicated turn. Idle recipients start immediately; `wake` still governs
+This uses the same bounded peer mail and sender checks. A delegate that is idle while its own
+delegates, a job or a report are open gets a turn for the message when the tree has a free slot.
+The last answer of its run goes to its parent, and the turn tells it so. If that turn fails, the run ends
+`failed`. The reason says that the message failed and not the task: send a follow-up to continue.
+Idle recipients start immediately; `wake` still governs
 parked recipients. For peers; to hand work to a subordinate use `fleet_delegate`. Returns a receipt,
 never the reply. `delivery`: `started_turn`, `steered`, `queued` (behind its current turn)
 or `held_until_next_turn`. A peer message wakes an eligible parked top-level session by default.
