@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1303,7 +1303,7 @@
+         let last = row.last_turn?;
+         (last.outcome == TurnOutcome::Completed).then_some(())?;
+         let (item, answer) = rows.iter().rev().map(|row| &row.item).find_map(|item| {
+-            let own = item.turn == Some(last.turn) && item.parent.is_none();
++            let own = item.turn == Some(last.turn);
+             Some((item.id, message_text(item).filter(|_| own)?))
+         })?;
+         let open = last.turn == start || !row.background.is_empty();
