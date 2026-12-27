@@ -5470,7 +5470,7 @@ impl Actor {
                 return if known && reaped && self.can_restart_for_plugins() {
                     Err(CallError::Reopen)
                 } else {
-                    Err(ServiceError::conflict(MANAGED_RESTART).into())
+                    Err(resolve_restart_required(false, MANAGED_RESTART))
                 };
             }
             super::plugins::Prepared::RestartRequired { notices, reason } => {
@@ -5584,7 +5584,7 @@ impl Actor {
         } else {
             "This session cannot resume. Stop it and start a new session."
         };
-        ServiceError::conflict(format!("The loaded plugin set is unknown. {action}")).into()
+        resolve_restart_required(false, format!("The loaded plugin set is unknown. {action}"))
     }
 
     fn can_restart_for_plugins(&self) -> bool {
@@ -5595,11 +5595,12 @@ impl Actor {
     }
 }
 
-fn resolve_restart_required(can_restart: bool, reason: &'static str) -> CallError {
+fn resolve_restart_required(can_restart: bool, reason: impl Into<String>) -> CallError {
     if can_restart {
         CallError::Reopen
     } else {
-        ServiceError::conflict(reason).into()
+        let refused = ServiceError::conflict(reason);
+        refused.unsent(UnsentCause::SettingsRefused).into()
     }
 }
 
@@ -5788,6 +5789,7 @@ impl Actor {
                 mode_name(applied.mode),
                 mode_name(wanted.mode)
             ))
+            .unsent(UnsentCause::SettingsRefused)
             .into());
         }
         Ok(true)
@@ -5811,7 +5813,7 @@ impl Actor {
         if wanted.speed != applied.speed {
             return Err(ServiceError::conflict(format!(
                 "the speed needs the selected model, which cannot be applied because the agent {blocker}; stop and resume the session"
-            )).into());
+            )).unsent(UnsentCause::SettingsRefused).into());
         }
         // A harness that confirms its model must not run a prompt on a model
         // the row no longer names: the send is refused, with the reason.
@@ -5820,6 +5822,7 @@ impl Actor {
                 "the new model or reasoning effort needs a restart of the agent, which {blocker}; \
                  nothing was sent: choose a model, or stop and resume the session"
             ))
+            .unsent(UnsentCause::SettingsRefused)
             .into());
         }
         if self.settings_deferred.as_ref() != Some(wanted) {
@@ -7961,6 +7964,9 @@ impl Actor {
                 // Kept: the daemon still ends this session (the drivers shut
                 // down next), and `transition` records it when it parks or stops.
                 self.sync_phase();
+                if let Some(hooks) = self.env.hooks() {
+                    hooks.may_start_again(self.id);
+                }
                 let error = ServiceError::from(e);
                 if let Some(close) = self.live.acp_close.lock().take() {
                     close.result.send_replace(Some(Err(error.clone())));
@@ -10683,6 +10689,9 @@ impl Actor {
                 tracing::warn!(%error, "could not mark lost jobs as told");
             }
         }
+        let limited = harness_limit.is_some() || routed_limit.is_some() || bare_429;
+        let limited = delegate && limited && matches!(outcome, TurnOutcome::Failed { .. });
+        self.live.limited.store(limited, Ordering::Release);
         if known && !compacting {
             if let Some((_, true)) = self.accepted_start.take_if(|(started, _)| *started == turn) {
                 Box::pin(self.settle_held_start(turn)).await;
