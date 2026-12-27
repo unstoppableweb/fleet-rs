@@ -17,6 +17,7 @@ pub(crate) enum UnsentCause {
     HistoryUnavailable,
     OpeningInProgress,
     StartupEffortRefused,
+    SettingsRefused,
     WaitExpiryCheck,
     /// A stop of the session ended its reopen.
     ReopenStopped,

@@ -395,6 +395,7 @@ pub(crate) struct Run {
     pub(super) retries: u8,
     pub(super) capacity_progress: Option<TurnStamp>,
     pub(super) retry_sender: Option<RetrySender>,
+    pub(super) mail_slot: Option<ReservationId>,
     pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>, Option<RetrySender>)>,
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
@@ -540,6 +541,7 @@ impl Run {
             retries: 0,
             capacity_progress: None,
             retry_sender: None,
+            mail_slot: None,
             pending_retry: None,
             retry_wait: None,
             submitting: None,
@@ -1490,6 +1492,8 @@ pub(crate) struct State {
     // A refusal holds the prefix through idle wakes until new mail or a person turn.
     pub(super) mail_refused: HashSet<SessionId>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
+    /// How many times the first mail did not start its turn. Its timer waits longer each time.
+    pub(super) mail_tries: HashMap<SessionId, u32>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
     /// The last [`Life`] handed out.
@@ -1776,10 +1780,13 @@ impl State {
         u64::try_from(held.saturating_add(extra)).is_ok_and(|n| n <= limit)
     }
 
+    /// A wake holds no text, and a delegate has one at most: it takes no place.
     pub(super) fn queue_full(&self, root: SessionId, cap: usize, replacing: bool) -> bool {
-        self.trees
-            .get(&root)
-            .is_some_and(|tree| tree.queue.len().saturating_sub(usize::from(replacing)) >= cap)
+        self.trees.get(&root).is_some_and(|tree| {
+            let full = |jobs: usize| jobs.saturating_sub(usize::from(replacing)) >= cap;
+            let other = |job: &&Job| !matches!(job, Job::Wake { .. });
+            full(tree.queue.len()) && full(tree.queue.iter().filter(other).count())
+        })
     }
 
     /// The refusal for work that would exceed the daemon-wide budget.
@@ -2507,6 +2514,7 @@ impl State {
         self.queued_bytes += mail.text.len();
         queue.push_back(mail);
         self.mail_refused.remove(&to);
+        self.mail_tries.remove(&to);
         Ok(())
     }
 
