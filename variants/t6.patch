@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/worktrees/lifecycle.rs
++++ b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+@@ -73,7 +73,8 @@
+         let (tx, rx) = tokio::sync::oneshot::channel();
+         let run = move || drop((tx.send(look()), turn));
+         let thread = std::thread::Builder::new().name("fleet-look".into());
+-        thread.spawn(run).ok()?;
++        let _ = thread;
++        tokio::task::spawn_blocking(run);
+         rx.await.ok()
+     };
+     tokio::time::timeout(limit, answer).await.ok().flatten()

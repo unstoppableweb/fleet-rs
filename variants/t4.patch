@@ -1,0 +1,49 @@
+--- a/crates/fleet-daemon/src/worktrees/lifecycle.rs
++++ b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+@@ -928,13 +928,18 @@
+     /// signals none: a saved pid is not its child. A later start is not seen.
+     async fn programs_in(&self, row: &Worktree, force: bool) -> ServiceResult<Option<String>> {
+         let (slug, path) = (&row.slug, row.path.clone());
+-        let mut found = match look_within(move || fleet_proc::holders::look(&path)).await {
++        let mut found = match look_within(move || {
++            let _ = path;
++            Err::<Vec<ProcessIdentity>, _>(fleet_proc::ProcError::Unsupported("trial"))
++        })
++        .await
++        {
+             Some(Ok(found)) if found.is_empty() => return Ok(None),
+             Some(Ok(found)) => found,
+             failed => {
+                 tracing::warn!(worktree = %row.id, ?failed, "could not look for programs");
+                 let text = "Fleet could not check if programs still work in the folder of";
+-                return Ok(Some(format!("{text} {slug}.")));
++                return Err(ServiceError::conflict(format!("{text} {slug}.")));
+             }
+         };
+         let children = self.deps.supervisor.orphan_registry();
+--- a/crates/fleet-daemon/tests/integration/projects_worktrees.rs
++++ b/crates/fleet-daemon/tests/integration/projects_worktrees.rs
+@@ -2343,6 +2343,23 @@
+     person.answers()
+ }
+ 
++/// Trial only.
++#[tokio::test]
++async fn trial_a_failed_look_does_not_stop_a_removal() -> TestResult {
++    let env = Env::new().await?;
++    let project = env.add_project(&env.source("repo", 2)?).await?;
++    for force in [false, true] {
++        let wt = env.create_wt(project.id).await?.worktree;
++        let said = env.kernel.worktrees.remove(wt.id, force).await?;
++        let said = said.unwrap_or_default();
++        let text = format!("still work in the folder of {}. The folder is now", wt.slug);
++        assert!(said.starts_with("Fleet could not check"), "{said}");
++        assert!(said.contains(&text), "{said}");
++        assert!(!wt.path.exists());
++    }
++    Ok(())
++}
++
+ #[tokio::test]
+ async fn remove_dirty_worktree_needs_force() -> TestResult {
+     let env = Env::new().await?;

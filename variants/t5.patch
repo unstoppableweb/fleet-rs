@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/worktrees/lifecycle.rs
++++ b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+@@ -76,7 +76,8 @@
+         thread.spawn(run).ok()?;
+         rx.await.ok()
+     };
+-    tokio::time::timeout(limit, answer).await.ok().flatten()
++    let _ = limit;
++    answer.await
+ }
+ 
+ /// At most five programs by name and pid. An earlier fleetd started the first `ours`.
