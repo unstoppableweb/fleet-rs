@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/worktrees/reuse.rs
++++ b/crates/fleet-daemon/src/worktrees/reuse.rs
+@@ -84,6 +84,7 @@
+     let swept = super::lifecycle::look_within(seconds, sweep).await;
+     Err(ServiceError::conflict(match swept {
+         Some(Ok(())) => return Ok(()),
++        None if seconds > 0 => return Ok(()),
+         Some(Err(e)) => format!("checkout holders: {e}"),
+         None => format!(
+             "Fleet could not find out in time which programs work in {}. It stopped before the \

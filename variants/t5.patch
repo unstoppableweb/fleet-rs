@@ -1,0 +1,11 @@
+--- a/crates/fleet-proc/src/holders.rs
++++ b/crates/fleet-proc/src/holders.rs
+@@ -340,7 +340,7 @@
+         poll_holders(&scan, TERM_GRACE, TERM_POLL_INTERVAL)?
+     };
+     for process in &survivors {
+-        signal_if_same(process, Sig::Kill, wanted)?;
++        sys::kill_pid(process.pid, Sig::Kill)?;
+     }
+ 
+     let remaining = if survivors.is_empty() {

@@ -1,0 +1,11 @@
+--- a/crates/fleet-proc/src/holders.rs
++++ b/crates/fleet-proc/src/holders.rs
+@@ -329,7 +329,7 @@
+ ) -> crate::Result<()> {
+     let initial = scan()?;
+     for process in &initial {
+-        signal_if_same(process, Sig::Term, wanted)?;
++        sys::kill_pid(process.pid, Sig::Term)?;
+     }
+ 
+     // A fresh scan catches holders that survived TERM as well as processes

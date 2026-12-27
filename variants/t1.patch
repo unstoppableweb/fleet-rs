@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/worktrees/reuse.rs
++++ b/crates/fleet-daemon/src/worktrees/reuse.rs
+@@ -81,7 +81,7 @@
+     #[cfg(not(windows))]
+     let (_may_signal, sweep) = fleet_proc::holders::sweep(path.to_path_buf());
+     #[cfg(not(windows))]
+-    let swept = super::lifecycle::look_within(seconds, sweep).await;
++    let swept = (seconds > 0).then_some(tokio::task::spawn_blocking(sweep).await.unwrap());
+     Err(ServiceError::conflict(match swept {
+         Some(Ok(())) => return Ok(()),
+         Some(Err(e)) => format!("checkout holders: {e}"),

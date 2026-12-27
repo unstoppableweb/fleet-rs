@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/worktrees/reuse.rs
++++ b/crates/fleet-daemon/src/worktrees/reuse.rs
+@@ -860,6 +860,7 @@
+ 
+     async fn fail_reuse(&self, row: &Worktree, op: &mut Operation, error: &ServiceError) {
+         op.state = OperationState::Failed;
++        op.data = serde_json::Value::Null;
+         op.updated_at = Timestamp::now();
+         let mut row = Worktree {
+             state: WorktreeState::Failed {

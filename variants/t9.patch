@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/worktrees/reuse.rs
++++ b/crates/fleet-daemon/src/worktrees/reuse.rs
+@@ -79,7 +79,7 @@
+     #[cfg(windows)] // It has its own limit.
+     let (_, swept) = (seconds, Some(fleet_proc::holders::sweep(path).await));
+     #[cfg(not(windows))]
+-    let (_may_signal, sweep) = fleet_proc::holders::sweep(path.to_path_buf());
++    let (_, sweep) = fleet_proc::holders::sweep(path.to_path_buf());
+     #[cfg(not(windows))]
+     let swept = super::lifecycle::look_within(seconds, sweep).await;
+     Err(ServiceError::conflict(match swept {

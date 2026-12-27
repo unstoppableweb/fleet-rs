@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/worktrees/reuse.rs
++++ b/crates/fleet-daemon/src/worktrees/reuse.rs
+@@ -865,7 +865,7 @@
+             state: WorktreeState::Failed {
+                 reason: error.message.clone(),
+             },
+-            recyclable_since: Some(op.updated_at),
++            recyclable_since: None,
+             ..row.clone()
+         };
+         let _order = self.order_lock(row.project_id).await;

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/worktrees/reuse.rs
++++ b/crates/fleet-daemon/src/worktrees/reuse.rs
+@@ -987,7 +987,7 @@
+             checked.await.map_err(|e| reset_failed(&row.path, e))?;
+             // A restart is a busy time, and a person must repair a wrong refusal here.
+             #[cfg(not(windows))]
+-            sweep_holders(&row.path, 30).await?;
++            let _ = sweep_holders(&row.path, 30).await;
+             self.reset_reuse(project, row.clone(), &intent, &mut op)
+                 .await?;
+             Ok::<_, ServiceError>(())
