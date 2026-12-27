@@ -11502,6 +11502,22 @@ the root digest, manifest grants and tool name against that same map and takes
 the component bytes from it. Arguments must be a JSON object. Admission does
 not start a worker or authorize a later write. There is no panel caller.
 
+**Extension queue.** One daemon service owns the worker pool. Before a read,
+reserve one of 32 waiting places and one of 16 for the extension across all
+versions. Reserve 17 MiB of 128 MiB for the component and encoded arguments.
+The arguments can use at most 1 MiB. Reject excess work as `Busy` without a
+start. A blocking read keeps its reservation even if the caller leaves.
+After the read, charge only the component and argument bytes. Return the
+place at handoff, but keep the byte charge until the job ends. A refusal
+returns both.
+
+Serve admitted calls in submission order. Only the head can reserve dispatch.
+The head gives up its turn at handoff, not at reply. A call cannot pass the
+head even if another worker is free. Each caller waits at most 30 seconds
+from submission, or less if its deadline is earlier. Expiry returns `Busy`
+without a start. A caller that leaves gives up its turn. Shutdown wakes all
+waiters. These limits do not change the deadline of a sent exchange.
+
 **Extension dispatch (2026-12-26).** Before starting a worker or sending data,
 the daemon checks that the encoded tool request fits one frame, including the
 tag and space for the largest request ID. A worker runs one exchange at a time.
@@ -11534,7 +11550,8 @@ An end notice clears the worker and its stores from dispatch, even when idle.
 Dispatch also checks for an end before reuse and after each call. A late notice
 cannot remove a live replacement. A `protocol` reply ends the worker even if
 the caller receives that reply. A worker reservation records the first failure
-of that start or worker. A call waiting on that attempt keeps the reason even
+of that start or worker. Calls for the same ID and digest share the attempt
+at queue entry, before a worker permit is taken. A waiter keeps the reason even
 if the reaper returns the permit first. A call for the same ID and digest
 also gets that reason while the failed worker still holds its permit. These
 unsent calls did not run. Only a new call can request another start.
@@ -11546,6 +11563,8 @@ the caller again before the new start. A slot reserves the extension ID across
 all versions until the reaper confirms exit, even after dispatch removes the
 worker. A free second slot does not permit overlap. A new version before release gets
 `Busy` without running. A warning names the extension that still holds its slot.
+During replacement, dispatch keeps the extension ID even when it has no
+worker. Another extension gets `Busy` there until the replacement starts.
 Withdrawal does not interrupt a start in progress. The compile can serve
 another session, but the retired scope cannot open a store.
 

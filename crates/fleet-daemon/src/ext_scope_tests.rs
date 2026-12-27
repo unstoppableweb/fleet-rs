@@ -890,6 +890,12 @@ async fn a_waiting_head_blocks_a_free_worker_but_not_the_second_call_deadline() 
     let rig = approved().await;
     let calls = Calls::new();
     let other = Dispatch::default();
+    rig.kernel
+        .queue()
+        .workers
+        .set(calls.workers.clone())
+        .unwrap();
+    let workers = rig.kernel.extension_workers().await.unwrap();
     let entry = Fixture::install(&rig.kernel, rig.dir.path(), "another").await;
     rig.enable(&entry).await;
     let ctx = rig.ctx();
@@ -902,8 +908,8 @@ async fn a_waiting_head_blocks_a_free_worker_but_not_the_second_call_deadline() 
     let occupied = calls.dispatch.0.lock().await;
     pause();
     let dispatch = &calls.dispatch;
-    let mut head = Box::pin(dispatch.invoke(&calls.workers, &rig.kernel, &ctx, first));
-    let mut behind = Box::pin(other.invoke(&calls.workers, &rig.kernel, &ctx, second));
+    let mut head = Box::pin(dispatch.invoke(workers, &rig.kernel, &ctx, first));
+    let mut behind = Box::pin(other.invoke(workers, &rig.kernel, &ctx, second));
     assert!(futures::poll!(head.as_mut()).is_pending());
     assert!(futures::poll!(behind.as_mut()).is_pending());
     assert!(
@@ -957,9 +963,10 @@ async fn an_earlier_deadline_wins_even_if_the_worker_is_free_at_the_next_poll() 
     let dispatch = &calls.dispatch;
     let occupied = dispatch.0.lock().await;
     pause();
+    advance(Duration::from_millis(200)).await;
     let mut waiting = Box::pin(dispatch.invoke(&calls.workers, &rig.kernel, &ctx, call));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
-    advance(Duration::from_millis(251)).await;
+    advance(Duration::from_millis(51)).await;
     drop(occupied);
     assert_eq!(
         futures::poll!(waiting.as_mut()),

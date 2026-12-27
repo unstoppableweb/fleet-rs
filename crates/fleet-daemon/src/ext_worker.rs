@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 use std::{io, thread};
 
@@ -308,6 +308,7 @@ pub struct ExtWorkers {
     supervisor: Supervisor,
     program: PathBuf,
     slots: Slots,
+    pending: Arc<Mutex<Vec<Weak<Attempt>>>>,
     stop: CancellationToken,
     start_limit: Duration,
     sample: Sample,
@@ -330,6 +331,7 @@ impl ExtWorkers {
             pause_start: None,
             supervisor,
             program,
+            pending: Arc::default(),
             slots: Slots {
                 workers: Arc::new(Semaphore::new(MAX_WORKERS)),
                 compiles: Arc::new(Semaphore::new(MAX_COMPILES)),
@@ -352,13 +354,30 @@ impl ExtWorkers {
         self.start_for(None, component).await
     }
 
-    pub(crate) fn attempt(&self, id: &str, digest: &str) -> Option<Arc<Attempt>> {
-        self.slots
+    pub(crate) fn attempt(&self, id: &str, digest: &str) -> Arc<Attempt> {
+        let mut pending = self.pending.lock();
+        if let Some(held) = self
+            .slots
             .extensions
             .lock()
             .iter()
             .find(|held| held.id == id && held.digest == digest)
-            .cloned()
+        {
+            return Arc::clone(held);
+        }
+        pending.retain(|entry| entry.strong_count() != 0);
+        if let Some(attempt) = pending.iter().filter_map(Weak::upgrade).find(|entry| {
+            entry.id == id && entry.digest == digest && entry.failure.get().is_none()
+        }) {
+            return attempt;
+        }
+        let attempt = Arc::new(Attempt {
+            id: id.into(),
+            digest: digest.to_owned(),
+            failure: OnceLock::new(),
+        });
+        pending.push(Arc::downgrade(&attempt));
+        attempt
     }
 
     pub(crate) async fn start_for(
