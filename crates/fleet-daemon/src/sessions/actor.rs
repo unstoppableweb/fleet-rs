@@ -13085,7 +13085,7 @@ async fn names_done(
 }
 
 /// Sleeps until `deadline`, or forever when there is none.
-pub(super) async fn sleep_until_opt(deadline: Option<Instant>) {
+async fn sleep_until_opt(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,

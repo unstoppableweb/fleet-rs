@@ -1051,10 +1051,8 @@ impl SessionManager {
         &self.env.restart_turns
     }
 
-    pub(crate) async fn wait_restart_turn(&self, id: SessionId) -> ServiceResult<()> {
-        let until = Some(tokio::time::Instant::now() + ops::RESTART_SEND_WAIT);
-        let (env, caller) = (&self.env, &self.env.deps.shutdown);
-        Box::pin(env.wait_restart_turn(id, None, caller, until)).await
+    pub(crate) fn restart_refusal(&self, id: SessionId) -> Option<ServiceError> {
+        self.env.restart_refusal(id)
     }
 
     pub(crate) fn tab_closed(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
@@ -2772,6 +2770,9 @@ impl SessionManager {
     }
 }
 
+/// The refusal of a message that is not the person's before that turn.
+pub(crate) const RESTART_REFUSAL: &str = "Fleet first continues this session after a restart. \
+    Nothing was sent. Send again in a minute.";
 /// The single turn sent after a daemon restart interrupts work.
 pub(crate) const RESTART_CONTINUATION: &str = "The fleet daemon restarted and interrupted your last turn. \
     Continue where you left off. If all of that work was already complete, do not do it again: \

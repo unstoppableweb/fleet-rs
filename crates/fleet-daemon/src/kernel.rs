@@ -3657,11 +3657,16 @@ impl Kernel {
         if policy.on_restart != fleet_core::model::OnRestart::AutoResume {
             return;
         }
-        *self.sessions.restart_turns().0.lock() = None;
-        let (sessions, ended) = (Arc::clone(&self.sessions), self.recovered.clone());
+        *self.sessions.restart_turns().lock() = None;
+        let ended = self.recovered.clone().cancelled_owned();
+        let ended = tokio::time::timeout(RECOVERY_TURN_LIMIT, ended);
+        let sessions = Arc::clone(&self.sessions);
         tokio::spawn(async move {
-            let _ = tokio::time::timeout(RECOVERY_TURN_LIMIT, ended.cancelled()).await;
-            *sessions.restart_turns().0.lock() = Some(HashSet::new());
+            let ended = ended.await;
+            let left = sessions.restart_turns().lock().replace(HashSet::new());
+            if ended.is_err() {
+                tracing::warn!(sessions = ?left, held = ?RECOVERY_TURN_LIMIT, "restart recovery still runs: Fleet holds messages back no longer, and did not finish these cut turns by now");
+            }
         });
         let kernel = Arc::clone(self);
         tokio::spawn(async move {

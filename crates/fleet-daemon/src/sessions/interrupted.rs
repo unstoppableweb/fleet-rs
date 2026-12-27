@@ -34,17 +34,9 @@ use crate::{
 /// Limits outstanding reopens as well as tasks waiting on admission.
 const CONCURRENCY: usize = 8;
 
-/// The cut turns that automatic recovery must still continue. `None`: it did not read them yet.
-pub(crate) struct RestartTurns(pub(crate) parking_lot::Mutex<Option<HashSet<SessionId>>>);
+pub(crate) type RestartTurns = parking_lot::Mutex<Option<HashSet<SessionId>>>;
 
-impl RestartTurns {
-    /// Whether recovery owes `id` a turn (`None`: not known yet). A "no" is final.
-    pub(crate) fn owed(&self, id: SessionId) -> Option<bool> {
-        Some(self.0.lock().as_ref()?.contains(&id))
-    }
-}
-
-pub(super) fn owes_restart_turn(row: &Session) -> bool {
+fn owes_restart_turn(row: &Session) -> bool {
     row.interrupted.as_deref().is_some_and(|record| {
         record.mid_turn && !record.continued && record.cause != InterruptionCause::UsageLimit
     })
@@ -62,6 +54,17 @@ pub(super) static INTERRUPTION_CLEAR_PAUSE: std::sync::LazyLock<super::env::Test
     std::sync::LazyLock::new(super::env::TestPause::default);
 
 impl Env {
+    /// Refuses a message that is not the person's while recovery owes `id` a turn, or does
+    /// not know it yet. A live row without the record proves that it owes none.
+    pub(super) fn restart_refusal(&self, id: SessionId) -> Option<ServiceError> {
+        if (self.restart_turns.lock().as_ref()).is_some_and(|ids| !ids.contains(&id))
+            || (self.index.live(id)).is_some_and(|live| !live.with_shown_row(owes_restart_turn))
+        {
+            return None;
+        }
+        Some(ServiceError::conflict(super::RESTART_REFUSAL).not_sent())
+    }
+
     fn check_automatic_resume(&self, row: &Session) -> ServiceResult<()> {
         if self.deps.config.antigravity_auto_resume || row.harness.kind != HarnessKind::Acp {
             return Ok(());
@@ -665,7 +668,7 @@ impl SessionManager {
         }
         if automatic {
             let owed = rows.values().filter(|row| owes_restart_turn(row));
-            let mut turns = self.env.restart_turns.0.lock();
+            let mut turns = self.env.restart_turns.lock();
             turns.get_or_insert_with(|| owed.map(|row| row.id).collect());
         }
 
@@ -1134,7 +1137,7 @@ impl SessionManager {
                                 .await
                                 .map(|_| ());
                         }
-                        if automatic && let Some(ids) = env.restart_turns.0.lock().as_mut() {
+                        if automatic && let Some(ids) = env.restart_turns.lock().as_mut() {
                             ids.remove(&id);
                         }
                         Ok::<_, ServiceError>((id, result))
