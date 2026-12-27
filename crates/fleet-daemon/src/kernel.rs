@@ -2490,9 +2490,13 @@ impl Kernel {
                 .await
                 .map(S::SessionUsage),
             R::GetSession { id } => self.sessions.get(id).await.map(S::Session),
-            R::GetSessionDetail { id } => self.sessions.detail(id).await.map(|detail| {
-                S::SessionDetail(Box::new(SessionDetail {
+            R::GetSessionDetail { id } => {
+                let rest = ctx.meta.include_rest.then(|| self.broker.rest(id));
+                let rest = futures::future::OptionFuture::from(rest).await;
+                let detail = self.sessions.detail(id).await?;
+                Ok(S::SessionDetail(Box::new(SessionDetail {
                     session: detail.session,
+                    rest: rest.map(Into::into),
                     pending_approvals: detail.pending_approvals,
                     capabilities: detail.capabilities,
                     plugins: detail.plugins,
@@ -2505,8 +2509,8 @@ impl Kernel {
                     last_turn_hosted_message_id: detail.last_turn_hosted_message_id,
                     running_turn_user_item: detail.running_turn_user_item,
                     running_turn_hosted_message_id: detail.running_turn_hosted_message_id,
-                }))
-            }),
+                })))
+            }
             R::ListHarnesses => Ok(S::Harnesses(self.harnesses().await)),
             R::CreateSession(req)
             | R::CreateSessionWithTurn(req)

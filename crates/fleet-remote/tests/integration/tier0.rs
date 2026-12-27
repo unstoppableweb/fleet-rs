@@ -246,6 +246,7 @@ fn detail_of(data: &Data, id: SessionId, index: usize) -> SessionDetail {
         pending_approvals: data.approvals.get(&id).cloned().unwrap_or_default(),
         session,
         capabilities: None,
+        rest: None,
         plugins: None,
         stale_legacy_owner: false,
         fork_commit_unconfirmed: false,

@@ -3420,6 +3420,9 @@ fn meta_round_trips_and_validates() {
         ..RequestMeta::default()
     };
     round_trip(&req);
+    req.meta = serde_json::from_str(r#"{"include_rest":true}"#).unwrap();
+    assert!(req.meta.include_rest);
+    round_trip(&req);
     round_trip(&ResponseBody::RemovalWarning("check Git".into()));
     assert!(RequestMeta::default().validate().is_ok());
     for bad in [

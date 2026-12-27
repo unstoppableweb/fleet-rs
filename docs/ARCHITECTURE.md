@@ -10600,6 +10600,25 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     - A person's held message is not refused for a line.
     - Lines are in memory only. A stop or a restart loses the ones that no turn
       took; the notices stay in the transcript.
+  - *A session at rest.* `get_session_detail` with `meta.include_rest` also says
+    whether a session and its delegates work (`SessionDetail::rest`,
+    `Broker::rest`). `fleet session wait` reads it every 2 seconds. It is a read:
+    Fleet keeps no request and no timer for a client that waits.
+    - The answer is one word. `at_rest`, `usage_limit` and `person` mean that
+      nothing goes on without a person or a new message. Each other word is the
+      first reason why the session works. A client takes a word that it does not
+      know as such a reason. A missing field means that the daemon is older.
+    - *One moment.* Fleet reads the time of the last activity, and asks the actor,
+      which starts a held message before it answers. Then it looks: at the
+      process, and under the lock of the broker at the delegates, the reports,
+      the mail and the open run. At the end it reads the time again. A turn that
+      starts or ends moves the time, and only a turn starts a delegate. So the
+      look counts only when the time did not move. Else the answer is `turn`, and
+      the next read decides.
+    - The end of a delegate and its report join in one step under that lock, so
+      a look sees one of the two.
+    - A turn that recovery still owes after a restart is work (`restart`), and so
+      is a fleetd that stops.
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked
