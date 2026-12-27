@@ -15687,7 +15687,7 @@ mod leases {
         assert!(
             result.failed[0]
                 .reason
-                .contains("Slack permission level ended")
+                .contains("Slack permission level does not allow this turn")
         );
         assert!(sessions.get(id).await.unwrap().interrupted.is_none());
         assert_eq!(recover().await.unwrap().failed.len(), 0);
@@ -16012,7 +16012,7 @@ mod leases {
         .await;
         assert_eq!(notices.len(), 1);
         assert!(notices[0].contains(&id.to_string()));
-        assert!(notices[0].contains("The Slack permission level ended."));
+        assert!(notices[0].contains("The Slack permission level does not allow this turn."));
         let target = kernel
             .sessions
             .transcript(id, PageRequest::default())

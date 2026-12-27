@@ -994,7 +994,20 @@ impl SessionManager {
                                         context.cancel.clone(),
                                     )
                                 });
-                        let result = async {
+                        let clear = |before| {
+                            let guard = continuation_authority.as_ref().map(|(reach, authority, caller)| {
+                                interruption_clear_authority_guard(
+                                    Arc::clone(&env),
+                                    Arc::clone(reach),
+                                    authority.clone(),
+                                    caller.clone(),
+                                    key,
+                                    "resume",
+                                )
+                            });
+                            env.clear_interruption_at_before_guarded_inner(id, at, before, guard)
+                        };
+                        let mut result = async {
                             let current = env.get_session(id).await?;
                             if current
                                 .interrupted
@@ -1062,26 +1075,7 @@ impl SessionManager {
                                     .await?;
                                 env.check_recovery_harness(&reopened.session, Some(reopened.live))?;
                                 if selected_ids.contains(&id) {
-                                    let clear_guard = continuation_authority.as_ref().map(
-                                        |(reach, authority, caller)| {
-                                            interruption_clear_authority_guard(
-                                                Arc::clone(&env),
-                                                Arc::clone(reach),
-                                                authority.clone(),
-                                                caller.clone(),
-                                                key,
-                                                "resume",
-                                            )
-                                        },
-                                    );
-                                    let current = env
-                                        .clear_interruption_at_before_guarded_inner(
-                                            id,
-                                            at,
-                                            before,
-                                            clear_guard,
-                                        )
-                                        .await?;
+                                    let current = clear(before).await?;
                                     if current.interrupted.is_some() {
                                         return Err(ServiceError::conflict(
                                             "interruption changed while the session reopened",
@@ -1095,25 +1089,19 @@ impl SessionManager {
                         }
                         .await
                         .map_err(ServiceError::for_resume);
-                        if let Err(error) = &result
+                        if let Err(error) = &mut result
                             && error.unsent_cause
                                 != Some(crate::error::UnsentCause::WaitExpiryCheck)
                         {
-                            let ended = Some(crate::error::UnsentCause::SlackLevelEnded);
-                            let clear = (error.unsent_cause == ended).then_some(InterruptionEdit::ClearAt(at));
-                            let _ = env
-                                .edit_row(
-                                    id,
-                                    &RowPatch {
-                                        interruption: clear.or_else(|| Some(InterruptionEdit::ResumeError {
-                                            at,
-                                            error: error.message.clone(),
-                                        })),
-                                        ..RowPatch::default()
-                                    },
-                                )
-                                .await
-                                .map(|_| ());
+                            if error.unsent_cause == Some(crate::error::UnsentCause::SlackLevelEnded) {
+                                match clear(None).await {
+                                    Err(refused) if continuation_authority.is_some() => {
+                                        *error = refused.for_resume();
+                                    }
+                                    _ => return Ok((id, result)),
+                                }
+                            }
+                            let _ = self.interruption_error(id, at, error.message.clone()).await;
                         }
                         Ok::<_, ServiceError>((id, result))
                     })
