@@ -63,11 +63,14 @@ pub(super) enum Teardown {
     Force,
 }
 
-/// Asks `look` on its own thread, four at a time, for at most 5 seconds. One that hangs keeps its
+/// Asks `look` on its own thread, four at a time, for at most `seconds`. One that hangs keeps its
 /// place. Not `spawn_blocking`: the end of the runtime waits for such a task without a limit.
-async fn look_within<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(super) async fn look_within<T: Send + 'static>(
+    seconds: u64,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     static LOOKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let limit = std::time::Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
+    let limit = std::time::Duration::from_secs(if cfg!(test) { seconds.min(4) } else { seconds });
     let answer = async {
         let turn = LOOKS.acquire().await.ok()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -928,7 +931,7 @@ impl Inner {
     /// signals none: a saved pid is not its child. A later start is not seen.
     async fn programs_in(&self, row: &Worktree, force: bool) -> ServiceResult<Option<String>> {
         let (slug, path) = (&row.slug, row.path.clone());
-        let mut found = match look_within(move || fleet_proc::holders::look(&path)).await {
+        let mut found = match look_within(5, move || fleet_proc::holders::look(&path)).await {
             Some(Ok(found)) if found.is_empty() => return Ok(None),
             Some(Ok(found)) => found,
             failed => {
@@ -1564,6 +1567,8 @@ fn pick_auto_slug(_: &std::path::Path) -> ServiceResult<Slug> {
 
 #[cfg(all(test, unix))]
 mod look_tests {
+    #![allow(clippy::unwrap_used, reason = "test setup and assertions")]
+
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -1576,16 +1581,22 @@ mod look_tests {
         (hold, move || wait.recv().is_ok())
     }
 
+    fn git(at: &std::path::Path, args: &str) -> String {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=test", "-c", "user.email=test"]);
+        git.env("GIT_CONFIG_GLOBAL", "/dev/null").current_dir(at);
+        let ran = git.args(args.split(' ')).output().unwrap();
+        assert!(ran.status.success(), "{args}: {ran:?}");
+        String::from_utf8(ran.stdout).unwrap()
+    }
+
     #[tokio::test]
-    async fn looks_that_hang_stop_no_removal_and_no_runtime() {
+    async fn looks_that_hang_stop_a_reuse_but_no_removal_and_no_runtime() {
         let dir = crate::test_tempdir::tempdir().unwrap();
         let path = dir.path().join("source");
         std::fs::create_dir(&path).unwrap();
         for args in ["init -qb main", "commit --allow-empty -qm initial"] {
-            let mut git = std::process::Command::new("git");
-            git.args(["-c", "user.name=test", "-c", "user.email=test"]);
-            git.env("GIT_CONFIG_GLOBAL", "/dev/null").current_dir(&path);
-            assert!(git.args(args.split(' ')).status().unwrap().success());
+            git(&path, args);
         }
         let kernel = crate::test_support::open(
             crate::Paths::new(dir.path().join("fleet")),
@@ -1601,14 +1612,60 @@ mod look_tests {
         let service = &kernel.worktrees;
         let created = service.create(&ctx, project.id, None, None, None).await;
         let row = created.unwrap().worktree;
+        let idle = service.create(&ctx, project.id, None, None, None).await;
+        let idle = idle.unwrap().worktree.id;
+        let idle = service.recycle(idle, true, false).await.unwrap().worktree;
+        let origin = serde_json::json!({"via": "cli", "kind": "reuse"});
+        let origin: WorktreeCreation = serde_json::from_value(origin).unwrap();
+        let reuse = || {
+            let req = crate::worktrees::ReuseRequest {
+                project: project.id,
+                worktree: Some(idle.id),
+                base_ref: None,
+                branch: None,
+                label: None,
+                create_if_none: false,
+                force: false,
+            };
+            service.reuse(&ctx, origin.clone(), req)
+        };
+        // All branches, with a mark at the one of the folder.
+        let refs = "for-each-ref --format=%(HEAD)%(refname)%(objectname) refs/heads";
+        let before = git(&idle.path, refs);
         let mut held = Vec::new();
         let removal = async {
             // Until no place is free: another test can have one for a moment.
-            while held.len() < 4 || look_within(|| ()).await.is_some() {
+            while held.len() < 4 || look_within(1, || ()).await.is_some() {
                 let (hold, look) = hang();
                 held.push(hold);
-                assert_eq!(look_within(look).await, None);
+                assert_eq!(look_within(0, look).await, None);
             }
+            let refused = reuse().await.unwrap_err().message;
+            assert!(refused.contains("in time"), "{refused}");
+            assert_eq!(service.get(idle.id).await.unwrap(), idle);
+            // After a restart the recovery finds an open reuse, and its sweep hangs, too.
+            let op = OperationId::new();
+            let mut open = idle.clone();
+            open.state = WorktreeState::Creating { op };
+            open.created_by = Some(origin.clone());
+            let admin = worktree::admin_for_path(&project.mirror_path, &idle.path).await;
+            let head = git(&idle.path, "rev-parse HEAD");
+            let data = serde_json::json!({
+                "old": WorktreeId::new(), "new": idle.id, "path": idle.path, "branch": idle.branch,
+                "base_oid": head.trim(), "keep": ["target"], "admin": admin.unwrap(),
+            });
+            let (kind, running) = (crate::worktrees::reuse::KIND, OperationState::Running);
+            let record = ledger::operation(op, kind, None, running, data, Timestamp::now());
+            let store = &kernel.deps.store;
+            let write = store.write(WriteCmd::UpsertOperation(record.clone()));
+            write.await.unwrap();
+            service.inner.state.write().set_row(open);
+            Box::pin(service.inner.settle_interrupted(idle.id)).await;
+            let kept = store.read(move |conn| fleet_store::operations::get(conn, op));
+            assert_eq!(kept.await.unwrap().unwrap().data, record.data);
+            let state = format!("{:?}", service.get(idle.id).await.unwrap().state);
+            assert!(state.contains("in time"), "{state}");
+            assert_eq!(git(&idle.path, refs), before);
             service.remove(row.id, false).await
         };
         let said = tokio::time::timeout(WAIT, removal).await;
@@ -1617,16 +1674,24 @@ mod look_tests {
         assert!(said.starts_with("Fleet could not check if"), "{said}");
         assert!(!row.path.exists());
         drop(held);
-        let free = async { while look_within(|| ()).await.is_none() {} };
+        let free = async { while look_within(1, || ()).await.is_none() {} };
         let free = tokio::time::timeout(WAIT, free).await;
         free.expect("an ended look keeps its place");
+        // A slow machine can need more than one try.
+        let again = async {
+            while let Err(error) = reuse().await {
+                assert!(error.message.contains("in time"), "{error}");
+            }
+        };
+        let again = tokio::time::timeout(WAIT, again).await;
+        again.expect("no reuse after the hang");
         // The end of a runtime does not wait for a look, so a stop of fleetd does not.
         let (hold, look) = hang();
         let (done, ended) = mpsc::channel();
         std::thread::spawn(move || {
             let mut runtime = tokio::runtime::Builder::new_current_thread();
             let runtime = runtime.enable_time().build().unwrap();
-            assert_eq!(runtime.block_on(look_within(look)), None);
+            assert_eq!(runtime.block_on(look_within(1, look)), None);
             drop(runtime);
             done.send(())
         });

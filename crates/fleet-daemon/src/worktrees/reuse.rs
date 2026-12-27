@@ -73,6 +73,28 @@ fn reset_failed(path: &Path, error: GitError) -> ServiceError {
     error
 }
 
+/// Clears the checkout of programs before a reset. No answer in time stops the reuse: then
+/// nobody knows if a program works in the folder.
+async fn sweep_holders(path: &Path, seconds: u64) -> ServiceResult<()> {
+    #[cfg(windows)] // It has its own limit.
+    let (_, swept) = (seconds, Some(fleet_proc::holders::sweep(path).await));
+    #[cfg(not(windows))]
+    let (_may_signal, sweep) = fleet_proc::holders::sweep(path.to_path_buf());
+    #[cfg(not(windows))]
+    let swept = super::lifecycle::look_within(seconds, sweep).await;
+    Err(ServiceError::conflict(match swept {
+        Some(Ok(())) => return Ok(()),
+        Some(Err(e)) => format!("checkout holders: {e}"),
+        None => format!(
+            "Fleet could not find out in time which programs work in {}. It stopped before the \
+             reset, and this try deleted nothing. Programs in the folder can have got the signal \
+             to end. A network disk that does not answer can be the cause. To try again, reuse \
+             this worktree by its name",
+            path.display()
+        ),
+    }))
+}
+
 struct Claim {
     inner: Arc<Inner>,
     id: WorktreeId,
@@ -481,9 +503,8 @@ impl Inner {
             let checked = check_reset(&self.deps.git, &old.path, &keep, reset).await;
             checked.map_err(|e| reset_failed(&old.path, e))?;
         }
-        fleet_proc::holders::sweep(&old.path)
-            .await
-            .map_err(|e| ServiceError::conflict(format!("checkout holders: {e}")))?;
+        // A good sweep waits up to 2.5 seconds for programs to end. The rest is for its scans.
+        sweep_holders(&old.path, 10).await?;
         let mut branch = req.branch.clone().unwrap_or_default();
         let mut reserved = false;
         for _ in 0..8 {
@@ -964,10 +985,9 @@ impl Inner {
             // Before a process is stopped.
             let checked = check_reset(&self.deps.git, &row.path, &intent.keep, intent.reset);
             checked.await.map_err(|e| reset_failed(&row.path, e))?;
+            // A restart is a busy time, and a person must repair a wrong refusal here.
             #[cfg(not(windows))]
-            fleet_proc::holders::sweep(&row.path)
-                .await
-                .map_err(|e| ServiceError::conflict(e.to_string()))?;
+            sweep_holders(&row.path, 30).await?;
             self.reset_reuse(project, row.clone(), &intent, &mut op)
                 .await?;
             Ok::<_, ServiceError>(())
