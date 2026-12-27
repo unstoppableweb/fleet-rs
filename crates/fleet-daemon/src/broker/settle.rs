@@ -1322,7 +1322,8 @@ impl Inner {
     }
 
     /// The agent ended a turn that it started itself in `run`. If no turn follows in the quiet
-    /// time and nothing is open, the answer of that turn closes the run.
+    /// time and nothing is open, the answer of that turn closes the run. If a job is still listed,
+    /// the hour starts again.
     pub(super) fn own_turn_ended(self: &Arc<Self>, child: SessionId, run: &mut super::state::Run) {
         let ended = Uuid::now_v7();
         run.own_turn = ended;
@@ -1336,14 +1337,18 @@ impl Inner {
                 && inner.waking_mail(&st, child).is_none()
                 && let Some(run) = st.runs.get_mut(&child).filter(|run| run.own_turn == ended)
                 && row.state == SessionState::Idle
-                && row.background.is_empty()
                 && row.last_turn.map(|last| last.turn) != run.turn.map(|stamp| stamp.turn)
                 && let Some((_, saved)) = &mut run.wait_completion
                 && saved.status == DelegationStatus::Completed
             {
                 (saved.item, saved.excerpt) = (Some(item), text);
                 let timer = (run.background_wait).take_if(|wait| wait.phase == ExpiryPhase::Armed);
-                inner.reconcile_parent_wait_locked(&mut st, child);
+                if row.background.is_empty() {
+                    inner.reconcile_parent_wait_locked(&mut st, child);
+                } else if timer.is_some() {
+                    // The delegate still works: its hour starts again.
+                    inner.wait_for_background(child, run);
+                }
                 // Something else is open: the hour goes on.
                 if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
                     run.background_wait = run.background_wait.take().or(timer);
