@@ -675,21 +675,30 @@ daemon restart without a persisted counter or deleted-child records.
 
     *The continuation goes before other messages.* Each accepted turn clears the
     record, and recovery then has nothing to continue. So recovery keeps, in
-    memory, the set of sessions whose cut turn it must still continue
-    (`Env::restart_turns`; empty means "not known yet": recovery started and did
-    not read the rows). `Env::restart_refusal` asks one question without a wait:
-    does recovery owe this session a turn, or does it not know yet? A live
-    session whose row has no such record is not held.
-    - The person's message and explicit resume always go. After a turn of the
-      person the session takes other messages, too.
+    memory, the sessions whose cut turn it must still continue
+    (`Env::restart_turns`). `None` means "not known yet": recovery started and did
+    not read the rows. An empty set holds nothing. `Env::restart_refusal` asks one
+    question without a wait: does recovery owe this session a turn, or does it not
+    know yet? Exception: a live session whose row has no such record is not held. If
+    it parks before recovery came to it, it is held again.
+    - The person's message and explicit resume are not held. The ordinary admission
+      applies to them. An accepted turn of the person clears the record.
     - A direct message of an agent (CLI, MCP, `fleet_send_message`,
-      `fleet_delegate_message`), of Slack or of a hosted chat is refused at once
-      with a `Conflict`. Nothing was sent or queued: the sender must send it again.
-      A delegate that has its run again takes a follow-up behind that run.
-      `fleet_send_message` with `wake: false`, or to a parked delegate, is held as
-      before, and the continuation takes it.
-    - Queued mail for a live session stays in its queue. The next try of the
-      continuation can take it; else the mail timer looks each 250 ms.
+      `fleet_delegate_message`), of Slack or of a hosted chat is refused at once.
+      Nothing was sent or queued, and the sender must send it again. CLI and MCP get
+      a `Conflict`, the message tools a retryable `conflict`, and Slack and hosted
+      chats a text of their own. If the recipient parks between the first question
+      of `fleet_send_message` and its send, the tool gives that refusal back, too.
+    - A follow-up to a delegate that has a run again follows the rules of that run. If
+      the run still waits for a slot of its tree, another `conflict` refuses it.
+    - `fleet_send_message` to a parked session with `wake: false`, or to a parked
+      delegate, is held in memory for the next turn, as before. That can be the
+      continuation.
+    - Queued mail for a live session stays in its queue. The mail timer looks each
+      250 ms. A later try of the continuation can take the mail. If that try is
+      refused for good, the mail goes back and keeps its wake: it goes alone when
+      recovery owes no turn and the session is idle. Mail for a parked session waits
+      for its next turn.
     - A scheduled send stays `pending`. The scheduler asks before it reserves the
       send, and the time limit of a settling session does not apply.
     - A delegate report has its own hold (`release_startup_wakes`, at most 2 minutes
@@ -698,14 +707,14 @@ daemon restart without a persisted counter or deleted-child records.
     Automatic recovery takes a session out of the set when its continuation is
     accepted or fails; a manual recovery does not. A parked session with a dismissed
     record stays in the set until recovery comes to it. The set ends with recovery,
-    or 5 minutes after its start (`RECOVERY_TURN_LIMIT`). Then queued mail and
-    scheduled sends go to the ordinary admission, without a notice to their senders,
-    and one log line names the sessions that recovery did not finish by then (none
-    if it did not read the rows). Mail for a parked session waits for its next turn,
-    as always. Recovery
-    itself goes on: a late continuation can still win. If the message wins, it clears
-    the record, and the cut turn is not continued. Manual mode, a `continued` record
-    and a `usage_limit` record hold nothing back after recovery read the rows.
+    or 5 minutes after its start (`RECOVERY_TURN_LIMIT`). Then queued mail for a live
+    session and scheduled sends go to the ordinary admission, which can still make
+    them wait or refuse them. Their senders get no notice that the hold ended. When
+    it ends by its limit, one log line names the sessions that recovery did not
+    finish by then (none if it did not read the rows). Recovery itself goes on: a
+    late continuation can still win. If the message wins, it clears the record, and
+    the cut turn is not continued. Manual mode holds nothing. A `continued` record
+    and a `usage_limit` record hold nothing after recovery read the rows.
   - *Resume* (`resume_session`, `fleet session resume`, `fleet_session_resume`,
     the GUI's **Resume**) brings a `Stopped` (or `Parked`) session back: its
     row is reopened and its harness is started on the native conversation

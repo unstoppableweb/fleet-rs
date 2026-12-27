@@ -29782,12 +29782,28 @@ async fn an_agent_message_goes_at_once_when_recovery_owes_no_turn() {
 /// try of the continuation takes it. When the continuation fails, it goes alone.
 #[tokio::test]
 async fn queued_mail_does_not_go_before_the_restart_continuation() {
-    for fails in [false, true] {
-        Box::pin(queued_mail_goes_once(fails)).await;
+    for error in [
+        HarnessError::Busy,
+        HarnessError::Unsupported("continuation"),
+    ] {
+        Box::pin(queued_mail_goes_once(vec![error])).await;
     }
 }
 
-async fn queued_mail_goes_once(fails: bool) {
+/// The second try of the continuation takes the mail, and the harness refuses it
+/// for good. The mail then goes alone, without a new event for the idle session.
+#[tokio::test]
+async fn mail_goes_alone_after_a_failed_restart_continuation_took_it() {
+    let errors = vec![
+        HarnessError::Busy,
+        HarnessError::Unsupported("continuation"),
+    ];
+    Box::pin(queued_mail_goes_once(errors)).await;
+}
+
+/// `errors`: the answers to the tries of the continuation. The next try is accepted.
+async fn queued_mail_goes_once(errors: Vec<HarnessError>) {
+    let fails = matches!(errors.last(), Some(HarnessError::Unsupported(_)));
     let has = |attempt: &DispatchAttempt, text: &str| {
         let content = serde_json::to_string(&attempt.input.content).unwrap();
         content.contains(text)
@@ -29801,8 +29817,7 @@ async fn queued_mail_goes_once(fails: bool) {
     *rig.probe.dispatch.lock() = Some(dispatch);
     rig.restart().await;
     rig.kernel.start_restart_recovery();
-    let attempt = retry_dispatch(&mut attempts).await;
-    assert!(has(&attempt, continuation));
+    let mut attempt = retry_dispatch(&mut attempts).await;
 
     let inner = rig.inner();
     let (mut taken, go) = inner.gates.mail_taken.arm(cut);
@@ -29813,17 +29828,16 @@ async fn queued_mail_goes_once(fails: bool) {
     assert!(taken.try_recv().is_err(), "a worker claimed the mail");
     drop(go);
 
-    let error = if fails {
-        HarnessError::Unsupported("continuation")
-    } else {
-        HarnessError::Busy
-    };
-    attempt.reply.send(Err(error)).unwrap();
-    let mail = retry_dispatch(&mut attempts).await;
-    assert!(has(&mail, "queued mail"));
-    assert_eq!(has(&mail, continuation), !fails);
-    mail.reply.send(Ok(())).unwrap();
-    rig.turn_ended(cut, mail.turn).await;
+    for (tries, error) in errors.into_iter().enumerate() {
+        assert!(has(&attempt, continuation));
+        assert_eq!(has(&attempt, "queued mail"), tries > 0);
+        attempt.reply.send(Err(error)).unwrap();
+        attempt = retry_dispatch(&mut attempts).await;
+    }
+    assert!(has(&attempt, "queued mail"));
+    assert_eq!(has(&attempt, continuation), !fails);
+    attempt.reply.send(Ok(())).unwrap();
+    rig.turn_ended(cut, attempt.turn).await;
     let texts = texts_with(&rig, cut, "queued mail").await;
     assert_eq!(texts.len(), 2, "{texts:?}");
     assert_eq!(mail_queue(&rig, cut), Vec::<String>::new());
@@ -30097,6 +30111,65 @@ async fn each_message_of_an_agent_is_refused_while_recovery_owes_a_turn() {
     assert_eq!(rig.user_texts(delegate).await, before);
     assert!(!rig.inner().state.lock().runs.contains_key(&delegate));
     rig.kernel.sessions.show_replay_row(live, None);
+    rig.kernel.shutdown().await;
+}
+
+/// The session parks between the first look of the tool and the send, before
+/// recovery comes to it. The tool gives the refusal back and holds nothing.
+#[tokio::test]
+async fn a_peer_message_is_refused_when_its_session_parks_before_the_send() {
+    let rig = Box::pin(Rig::new()).await;
+    let (peer, root) = (rig.root().await, rig.root().await);
+    owe_turns(&rig, Some(&[root]));
+    assert!(!refused_now(&rig, root), "its live row has no cut turn");
+    let (sending, send) = rig.inner().gates.peer_sending.arm(root);
+    let args = json!({"to": root, "message": "refused"});
+    let call = call_tool(&rig, peer, "fleet_send_message", args);
+    let park = async {
+        sending.await.unwrap();
+        rig.kernel.sessions.park(root).await.unwrap();
+        assert!(refused_now(&rig, root));
+        send.send(()).unwrap();
+    };
+    let ((refused, answer), ()) = tokio::join!(call, park);
+    assert_refusal(refused, &answer);
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    assert_eq!(rig.user_texts(root).await, Vec::<String>::new());
+    rig.kernel.shutdown().await;
+}
+
+/// A hosted chat hears why its message did not go, and when to try again.
+#[tokio::test]
+async fn a_hosted_message_says_when_to_send_again_after_a_restart() {
+    use crate::canopy::remote::{HostedError, HostedSend};
+
+    let rig = Box::pin(Rig::new()).await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    rig.kernel.sessions.park(root).await.unwrap();
+    owe_turns(&rig, Some(&[root]));
+    let row = rig.kernel.sessions.get(root).await.unwrap();
+    let request = HostedSend {
+        project: row.project_id.unwrap(),
+        worktree: rig.worktree,
+        chat: root,
+        command: "command".into(),
+        message: "MESSAGE_ID".into(),
+        text: "hosted".into(),
+    };
+    let sender = ("origin".into(), "account".into());
+    let guard: crate::reach::SendGuard = Arc::new(|| Box::pin(async { Ok(()) }));
+    let commit: crate::reach::CommitCheck = Arc::new(|action: &mut dyn FnMut()| {
+        action();
+        true
+    });
+    let broker = &rig.kernel.broker;
+    let send = Box::pin(broker.hosted_send(&request, sender, guard, commit));
+    let error = send.await.unwrap_err();
+    assert_eq!(error, HostedError::Continuing);
+    let text = "Fleet is continuing this chat. No message was sent. Send it again in a minute.";
+    assert_eq!(error.to_string(), text);
+    assert_eq!(rig.user_texts(root).await, Vec::<String>::new());
     rig.kernel.shutdown().await;
 }
 

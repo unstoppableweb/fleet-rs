@@ -88,6 +88,8 @@ pub enum HostedError {
     Mismatch,
     #[error("This message was already sent in this chat.")]
     MessageIdInUse,
+    #[error("Fleet is continuing this chat. No message was sent. Send it again in a minute.")]
+    Continuing,
     #[error("Fleet refused this message.")]
     Refused,
     #[error("Fleet does not know yet if this was sent. Look at the chat first.")]

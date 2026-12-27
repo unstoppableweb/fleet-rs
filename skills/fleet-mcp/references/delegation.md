@@ -71,8 +71,9 @@ cannot grant consent or change an extension mode.
    still shows the delegate as stopped, or when the notice tells you to,
    `fleet_delegate_message` continues it where it stopped.
    While Fleet itself must still continue the delegate, the message is refused with a `conflict`
-   that sent nothing: send it again in a minute. When the delegate works again, the usual rules
-   for a working delegate apply.
+   that sent nothing: send it again in a minute. When the delegate has its run again, the usual
+   rules for a run apply. If that run still waits in the queue of the tree, a `conflict` refuses
+   the message: send it again when the run starts.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
@@ -341,8 +342,8 @@ With `wake: false`, or when the recipient is a parked delegate, the tool holds t
 for the recipient’s next turn. If a wake is in progress and the recipient still shows as
 parked, the tool holds the message and gives the reason in `note`. If the recipient shows as
 starting, the tool can return `queued` without a `note`. While Fleet must still
-continue the recipient after a daemon restart, a message that would wake or reach it now is
-refused with a `conflict` and is not held: send it again in a minute.
+continue the recipient after a daemon restart, a message is refused with a `conflict` and is not
+held: send it again in a minute. Exceptions: `wake: false` to a parked session, and a parked delegate.
 For a definite unsent refusal unrelated to
 policy, the tool can hold the message for an eligible parked recipient. The `note` gives the
 error code. The tool returns an error and holds nothing if the recipient is stopped, failed,

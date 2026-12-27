@@ -1215,6 +1215,9 @@ impl Inner {
                     {
                         return Err(e.into());
                     }
+                    Err(e) if e.message == crate::sessions::RESTART_REFUSAL => {
+                        return Err(ToolError::from(e).retryable());
+                    }
                     // A definite refusal follows the state read again, not the first read.
                     Err(e) => {
                         #[cfg(test)]
