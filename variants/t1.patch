@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1711,7 +1711,7 @@
+             (entries, life, mail, mail_life, kids, mail_turn)
+         };
+         // A message turn takes its message here, or it does not start.
+-        let refused = mail_turn && mail_life.is_none();
++        let refused = false && mail_turn && mail_life.is_none();
+         if !refused && entries.is_empty() && mail_life.is_none() {
+             return PreparedTurn::unchanged(input);
+         }
