@@ -10452,6 +10452,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     its parent's "delegates still running" footer. Clearing the task set alone
     does not settle the run: the harness may be about to start its follow-up
     turn, whose end settles it only when no background work or delegates remain.
+    A follow-up that the agent starts itself has no slot and no owned end. When it
+    ends, Fleet waits five seconds (`OWN_TURN_QUIET`), because a next one can start
+    at once and nothing tells Fleet before. Then its answer closes the run, if the
+    turn completed with one, no later turn ran and nothing else is open. A stop, a
+    message of the person and a message of an agent go first. Else the hour goes on:
+    also after a turn that failed or gave no answer. At a usage limit the turn
+    failed, so the run stays open and queued mail waits (`Live::limited`).
+    If the store refuses the end, because a next own turn started, the repeated end
+    takes the answer of the last complete turn.
+    Limit: a turn that the agent starts after the close belongs to no run. Its text
+    is in the transcript of the delegate only, and the parent hears nothing of it.
     The deadline for each idle wait for a background follow-up is one hour.
     An owned follow-up cancels the timer. A native turn can delay expiry.
     The session actor keeps a delegate awaiting this follow-up non-parkable
