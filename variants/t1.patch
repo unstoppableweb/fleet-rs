@@ -1,0 +1,14 @@
+--- a/crates/fleet-harness-claude/src/session.rs
++++ b/crates/fleet-harness-claude/src/session.rs
+@@ -184,10 +184,7 @@
+                 .unwrap_or(Err(HarnessError::Timeout("start_turn")))
+         };
+         // The engine queues the line only after it answered `Ok`.
+-        answer.map_err(|error| match error {
+-            HarnessError::Closed | HarnessError::Timeout(_) => error.not_dispatched(),
+-            error => error,
+-        })
++        answer
+     }
+ 
+     fn message_parts<'input>(&self, input: &'input TurnInput) -> (Vec<Cow<'input, str>>, usize) {
