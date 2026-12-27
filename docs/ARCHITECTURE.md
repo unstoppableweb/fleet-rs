@@ -5525,10 +5525,11 @@ updates instead:
   group and its direct children. A program that starts after the look is not
   seen. If a person replaced the checkout by a link, a forced removal can name
   programs of the folder that the link shows (names and pids only).
-  At most four looks run at a time. The wait for a place and the look have one
-  limit of 5 seconds. After it, or if the look fails, the removal goes on and
-  says that Fleet could not check. A look that hangs (a network disk that does
-  not answer) keeps its place until it ends. It has its own thread: the end of
+  At most four looks run at a time. The sweeps of a reuse have four places of
+  their own. The wait for a place and the look have one limit of 5 seconds.
+  After it, or if the look fails, the removal goes on and says that Fleet could
+  not check. A look that hangs (a network disk that does not answer) keeps its
+  place until it ends. It has its own thread: the end of
   the runtime waits for each blocking task without a limit, so there it could
   hold a stop of `fleetd`. Windows does not look: its agents end with `fleetd`.
   Deletion and repair traverse relative to open directory handles with
@@ -5643,7 +5644,23 @@ updates instead:
      inside the checkout. If either points inside, reuse stops because
      the sweep cannot verify the process identity. Unexpected probe
      errors, other enumeration failures, and surviving holders also
-     stop reuse and leave the old row unchanged. On Windows, the sweep checks
+     stop reuse and leave the old row unchanged. On Linux and macOS the sweep
+     has its own thread and one of four places. A path that does not answer (a
+     dead network disk) can hold it. So the wait for a place and the sweep have
+     one limit: 10 seconds, of which a good sweep waits up to 2.5 for programs
+     to end. No answer in time never counts as "nobody is in the folder": the
+     reuse stops with a conflict, and the folder, the row and the branches stay
+     as they are. Programs can have got SIGTERM or SIGKILL by then. The sweep
+     compares the time with this limit and signals under one lock. A task that
+     ends early (the end of the runtime) moves the limit to that moment. A
+     sweep that wakes up later signals nothing.
+     Fleet opens the folder, without following a link, before the ownership
+     proof, and keeps it open. After each scan, so right before the SIGTERMs
+     and right before the SIGKILLs, the sweep opens the path again in the same
+     way and compares device and inode. The path is not resolved again. For
+     another folder or a link the sweep signals nothing more, and the reuse
+     stops.
+     On Windows, the sweep checks
      executable and live working-directory holders (matching Linux and macOS;
      processes holding only open file handles or non-cwd directory handles are
      outside the sweep scope and, when `git` hits a held file during reset,
@@ -5708,7 +5725,10 @@ updates instead:
   kept. Recovery of a `Creating` reuse row never adopts it on `.git` alone
   and never deletes it: it re-proves ownership, checks that the branch
   still points at the recorded commit, and resets again, or settles
-  `Failed`. A retry by name needs the mark of a failed reuse
+  `Failed`. On Linux and macOS its sweep (only the sweep) has a limit of 30
+  seconds, because a restart is a busy time. After it the row is `Failed`, the
+  record keeps its data, and a reuse
+  by name tries again. A retry by name needs the mark of a failed reuse
   (`recyclable_since`); a failed or interrupted removal ends it. Any
   other `Failed` row needs force. Nobody can tell the rest of an interrupted
   reset from new work, so recovery and retry refuse each changed, untracked or

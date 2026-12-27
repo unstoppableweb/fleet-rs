@@ -100,6 +100,9 @@ pub enum ProcError {
         /// Pids whose cwd or executable remains inside the checkout.
         pids: Vec<u32>,
     },
+    /// The checkout is not the folder that the caller proved.
+    #[error("the folder was replaced. Look at it, then try the reuse again by its name")]
+    FolderReplaced,
     /// Processes with a working directory, executable, or unverified state inside
     /// a checkout were detected and not terminated.
     #[error("worktree has active process holders: {}", format_holders(holders))]

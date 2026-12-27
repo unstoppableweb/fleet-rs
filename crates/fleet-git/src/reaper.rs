@@ -735,7 +735,7 @@ impl DirectoryPin {
         tokio::task::spawn_blocking(move || Self::read(&path)).await?
     }
 
-    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+    pub fn read(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         let file = fleet_core::attachment::paths::open_directory(path)?;
         #[cfg(windows)]

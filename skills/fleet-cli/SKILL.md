@@ -1230,7 +1230,11 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   cannot be combined with `--reuse`.
 - On Unix, every process whose working directory or executable is inside the checkout is stopped
   (TERM, then KILL) before the reset: a shell `cd`'d there, a dev server, or an older `fleetd`
-  from `target/`. On Windows, reuse detects active or unverifiable same-user checkout holders,
+  from `target/`. When Fleet cannot find out in 10 seconds which programs work in it (for example
+  because a network disk does not answer), the reuse is refused (`conflict`) and nothing is reset or
+  deleted, but programs can have got TERM or KILL. Try again later, by name. `--force` does not
+  help. When the folder was replaced meanwhile, the reuse is refused, too: look at the folder first.
+  On Windows, reuse detects active or unverifiable same-user checkout holders,
   reports each PID and executable image name, and returns conflict without terminating
   processes. Leave the directory before recycling.
 - The reset discards tracked changes and deletes untracked and ignored files, except `target/`
