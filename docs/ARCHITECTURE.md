@@ -10227,11 +10227,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
   it may have it. This holds for a refusal, an unknown dispatch, a stop or
   failure of the recipient, a report wait that ends without a confirmation,
-  and a forced worktree removal. A message goes back into the queue only with a
-  proof that the agent did not get it. After an unknown result it never goes a
-  second time: it leaves the queue, and its sender is told. The agent of the
-  sender reads the same text (see "Fleet's own lines"). The notice is posted
-  once, without a second try. Queued mail is
+  and a forced worktree removal. The claim of a message decides if it may go
+  again: only when it was never submitted, or when the harness refused it. This
+  holds also when the save of the refusal fails: the message then waits until the
+  session is free. After an unknown result Fleet does not send it again, also not
+  under a new turn ID. It leaves the queue, and Fleet tells its sender. The agent
+  of the sender reads the same text (see "Fleet's own lines"). The notice is
+  posted once, without a second try. If its write fails and the sender is a
+  delegate with an open run, only the log has a line. Queued mail is
   in memory only: a crash or a restart loses it, and at a shutdown the notice
   can be missing. So `fleet_send_message` looks at the shutdown mark
   (`Kernel::shutdown`) again under the lock of the queue. When it sees the mark,

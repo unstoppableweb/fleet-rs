@@ -1916,9 +1916,7 @@ impl Inner {
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
-        let failed = sent.as_ref().err();
-        let unsent = |e: &ServiceError| e.not_sent || e.harness_open;
-        let lost = failed.map(|e| !unsent(e) && e.code != ErrorCode::Unauthorized);
+        let lost = sent.is_err().then_some(false);
         if let Some(idle) = worker.finish(retry, lost, sent_by)
             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
@@ -1953,6 +1951,12 @@ pub struct MailAttempt {
 }
 
 impl MailClaimHandle {
+    /// Whether this mail may not go again: the agent may have it, or the claim is over.
+    pub(crate) fn is_spent(&self) -> bool {
+        let state = self.inner.state.lock();
+        state.claim_was_sent(self.session, self.token) != Some(false)
+    }
+
     pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> MailAttempt {
         let attempt = MailAttempt {
             claim: self,
@@ -2017,8 +2021,8 @@ struct MailWorker {
 }
 
 impl MailWorker {
-    /// `lost`: the send had no success; `true` when the agent may have the mail.
-    /// Such mail never stays, also with `keep`.
+    /// `lost`: the send had no success. The claim says whether the agent may have the
+    /// mail, or `true` when nobody saw the end. Such mail never stays, also with `keep`.
     fn finish(&mut self, keep: bool, lost: Option<bool>, by: Option<ActorLife>) -> Option<bool> {
         let token = self.token.take()?;
         let mut st = self.inner.state.lock();

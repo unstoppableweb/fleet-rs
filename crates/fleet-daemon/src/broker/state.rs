@@ -2375,9 +2375,7 @@ impl State {
             return false;
         }
         if matches!(evidence, MailEvidence::Bind) {
-            if !matches!(claim.phase, MailPhase::Held)
-                || claim.actor.as_ref().is_some_and(|bound| bound != actor)
-            {
+            if !matches!(claim.phase, MailPhase::Held) {
                 return false;
             }
             claim.actor = Some(actor.clone());
@@ -2450,6 +2448,7 @@ impl State {
     }
 
     /// Whether the agent may have the mail of this claim. `None`: an old claim.
+    /// Only this decides if mail may go again.
     pub(super) fn claim_was_sent(&self, to: SessionId, token: Life) -> Option<bool> {
         let claim = self.mail_claims.get(&to).filter(|c| c.token == token)?;
         let refused = Some(MailVerdict::Refused);
