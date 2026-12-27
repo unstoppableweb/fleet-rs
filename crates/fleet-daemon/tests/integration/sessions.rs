@@ -15661,7 +15661,10 @@ mod leases {
             "during_dispatch",
             "owner",
             "origin",
+            "fixed_ask",
             "threads",
+            "unscoped",
+            "empty_maps",
             "unreadable",
         ] {
             let (rig, provider) = slack_rig().await;
@@ -15725,6 +15728,26 @@ mod leases {
                     )
                     .await;
                 }
+                "fixed_ask" => {
+                    write_fixture_kv(&kernel, format!("remote.slack-owner/{other}"), vec![]).await;
+                }
+                "empty_maps" => {
+                    write_fixture_kv(&kernel, "remote.slack/earlier".into(), b"{}".to_vec()).await;
+                    write_fixture_kv(
+                        &kernel,
+                        format!("remote.slack/{origin}"),
+                        br#"{"other":{}}"#.to_vec(),
+                    )
+                    .await;
+                }
+                "unscoped" => {
+                    write_fixture_kv(
+                        &kernel,
+                        format!("remote.slack/{origin}"),
+                        serde_json::to_vec(&serde_json::json!({"thread":other})).unwrap(),
+                    )
+                    .await;
+                }
                 "threads" => {
                     write_fixture_kv(
                         &kernel,
@@ -15784,7 +15807,7 @@ mod leases {
                 recover.await
             }
             .unwrap();
-            if matches!(case, "never_raised" | "full_access") {
+            if matches!(case, "never_raised" | "full_access" | "empty_maps") {
                 assert_eq!(result.continued, vec![id]);
                 kernel.shutdown().await;
                 continue;
@@ -15796,9 +15819,15 @@ mod leases {
                 .await
                 .unwrap()
                 .items;
+            let expected = match case {
+                "owner" | "origin" | "fixed_ask" | "threads" | "unscoped" => {
+                    format!("{AUTOMATIC_SLACK_NOTICE} Slack link: {other}.")
+                }
+                _ => AUTOMATIC_SLACK_NOTICE.to_owned(),
+            };
             let notice = items.iter().any(|item| {
                 matches!(&item.body, ItemBody::Notice(n) if n.code == "slack_level_ended"
-                    && n.message == AUTOMATIC_SLACK_NOTICE)
+                    && n.message == expected)
             });
             assert!(notice, "{case}");
             kernel.shutdown().await;
@@ -15843,6 +15872,15 @@ mod leases {
         assert_eq!(result.continued.len(), 0);
         assert_eq!(result.failed[0].session, id);
         assert_eq!(result.failed[0].reason, AUTOMATIC_SLACK_NOTICE);
+        let items = sessions
+            .transcript(id, PageRequest::default())
+            .await
+            .unwrap()
+            .items;
+        assert!(items.iter().any(|item| {
+            matches!(&item.body, ItemBody::Notice(n) if n.code == "slack_level_ended"
+                && n.message.contains(&id.to_string()))
+        }));
         assert!(sessions.get(id).await.unwrap().interrupted.is_none());
         assert_eq!(recover().await.unwrap().failed.len(), 0);
         kernel.shutdown().await;

@@ -668,6 +668,8 @@ pub(crate) enum MessagingCommand {
         /// Sign in to Canopy before you raise the mode. The raise applies only to that account.
         /// After you raise this level, Fleet continues interrupted work by itself on this computer
         /// only while the Slack level is Full Access. Else you send a message to go on.
+        /// An old Slack link of an earlier account can stop automatic continues on this computer,
+        /// and today there is no way to remove it.
         /// With --json, a successful raise prints the warning on stderr and the settings on stdout.
         ///
         /// ask: A Slack message can read files. Edits and untrusted commands need approval.

@@ -2450,7 +2450,8 @@ Sign in with the same account to use the raise again. A new raise replaces it. S
 With `full_access`, a Slack message that reaches this computer can run any command with your account without approval.
 Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
 After the first raise on this computer, automatic restart continuations, usage retries and delegate retries require active Slack Full Access in all chats, even those without Slack. All Slack links must belong to the current account and origin. If Fleet cannot confirm this, it leaves a notice in the chat. Send a message to go on.
-The CLI explains this rule in the help for `--permission-mode` and before it sends a request to raise the level, even if Fleet refuses the request.
+Fleet ignores thread maps with no threads. An unreadable map prevents automatic continuation. The notice gives the chat ID if Fleet can identify the link.
+The CLI explains this rule in the help for `--permission-mode` and before it sends a request to raise the level, even if Fleet refuses the request. It warns that a link from an earlier account can prevent automatic continuation. Fleet has no command to remove that link.
 When the Slack limit drops, Fleet refuses new Fleet-started turns above it in the chat, its delegates, and chats or forks made by its agents, including recovery, retries and scheduled messages.
 If Fleet drops a queued agent message because of this limit, the sender gets one `held_turn_not_sent` notice with the reason. If an earlier attempt may have delivered it, the notice is `delivery_unknown` instead.
 If Slack is set up and Fleet cannot identify the calling agent's session, the new chat runs at Ask. Fleet retains a `slack_caller_unknown` warning in that chat.

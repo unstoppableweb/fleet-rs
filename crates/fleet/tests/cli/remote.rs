@@ -96,7 +96,7 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
 }
 
 const RUNNING: &str = "Work that already runs goes on. Stop it by hand if you do not want that.";
-const PRICE: &str = "After you raise this level, Fleet continues interrupted work by itself on this computer only while the Slack level is Full Access. Else you send a message to go on.";
+const PRICE: &str = "After you raise this level, Fleet continues interrupted work by itself on this computer only while the Slack level is Full Access. Else you send a message to go on. An old Slack link of an earlier account can stop automatic continues on this computer, and today there is no way to remove it.";
 
 #[test]
 fn messaging_at_ask_omits_the_running_work_notice() {

@@ -424,13 +424,15 @@ impl SlackLevel {
 #[derive(Clone)]
 pub(crate) struct SlackGate {
     pub(crate) gate: CommitGate,
+    pub(crate) blocking_chat: Option<SessionId>,
     unreadable: Arc<AtomicBool>,
 }
 
 impl SlackGate {
-    fn fixed(unreadable: bool) -> Self {
+    fn fixed(unreadable: bool, blocking_chat: Option<SessionId>) -> Self {
         Self {
             gate: Arc::new(|_| false),
+            blocking_chat,
             unreadable: Arc::new(AtomicBool::new(unreadable)),
         }
     }
@@ -797,12 +799,14 @@ impl RemoteService {
                 .await
             {
                 Ok(None) => return Ok(None),
-                Ok(Some(bytes)) if bytes.is_empty() => return Err(SlackGate::fixed(false)),
+                Ok(Some(bytes)) if bytes.is_empty() => {
+                    return Err(SlackGate::fixed(false, Some(root)));
+                }
                 Ok(Some(bytes)) => bytes,
-                Err(_) => return Err(SlackGate::fixed(true)),
+                Err(_) => return Err(SlackGate::fixed(true, None)),
             };
             let Ok(record) = serde_json::from_slice(&bytes) else {
-                return Err(SlackGate::fixed(true));
+                return Err(SlackGate::fixed(true, Some(root)));
             };
             *binding = Some(record);
         }
@@ -810,7 +814,7 @@ impl RemoteService {
             .as_ref()
             .filter(|(o, _)| o.as_str() == self.origin.key())
         else {
-            return Err(SlackGate::fixed(false));
+            return Err(SlackGate::fixed(false, Some(root)));
         };
         Ok(Some(account.clone()))
     }
@@ -832,33 +836,44 @@ impl RemoteService {
             let active = level.account.clone().unwrap_or_default();
             let full = level.mode == MessagingMode::FullAccess;
             if !full || active.is_empty() || level.storage_unavailable {
-                return Some(SlackGate::fixed(level.storage_unavailable));
+                return Some(SlackGate::fixed(level.storage_unavailable, None));
             }
             let expected = (self.origin.key().to_owned(), active);
             revision = Some(*self.slack_links.read().await);
-            let valid = self
+            let blocker = self
                 .store
                 .read(move |db| {
-                    for (_, bytes) in kv::entries_with_prefix(db, "remote.slack-owner/")? {
-                        if bytes.is_empty()
-                            || serde_json::from_slice::<(String, String)>(&bytes)? != expected
-                        {
-                            return Ok(false);
+                    let prefix = "remote.slack-owner/";
+                    for (key, bytes) in kv::entries_with_prefix(db, prefix)? {
+                        let owner = serde_json::from_slice::<(String, String)>(&bytes);
+                        if owner.as_ref().ok() != Some(&expected) {
+                            let chat = key.strip_prefix(prefix).and_then(|id| id.parse().ok());
+                            return Ok(Some((chat, !bytes.is_empty() && owner.is_err())));
                         }
                     }
                     for (key, bytes) in kv::entries_with_prefix(db, "remote.slack/")? {
-                        let map: SlackThreads = serde_json::from_slice(&bytes)?;
-                        if key != format!("remote.slack/{}", expected.0)
-                            || map.keys().any(|a| a != &expected.1)
-                        {
-                            return Ok(false);
+                        let map = match serde_json::from_slice(&bytes)? {
+                            SlackIndex::Accounts(map) => map,
+                            SlackIndex::Unscoped { _chats: chats } => {
+                                return Ok(Some((chats.into_values().next(), true)));
+                            }
+                        };
+                        let foreign = key != format!("remote.slack/{}", expected.0);
+                        for (account, threads) in map {
+                            if (foreign || account != expected.1)
+                                && let Some(chat) = threads.into_values().next()
+                            {
+                                return Ok(Some((Some(chat), false)));
+                            }
                         }
                     }
-                    Ok(true)
+                    Ok(None)
                 })
                 .await;
-            if !matches!(valid, Ok(true)) {
-                return Some(SlackGate::fixed(valid.is_err()));
+            match blocker {
+                Ok(None) => {}
+                Ok(Some((chat, unreadable))) => return Some(SlackGate::fixed(unreadable, chat)),
+                Err(_) => return Some(SlackGate::fixed(true, None)),
             }
         } else if account.is_none() {
             return None;
@@ -879,7 +894,11 @@ impl RemoteService {
             submit();
             true
         });
-        Some(SlackGate { gate, unreadable })
+        Some(SlackGate {
+            gate,
+            unreadable,
+            blocking_chat: None,
+        })
     }
 
     pub(crate) async fn slack_root_limit(
