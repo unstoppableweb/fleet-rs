@@ -2795,6 +2795,7 @@ async fn open_emits_three_fixed_step_events() {
         .without_time()
         .with_writer(log.reopen().unwrap())
         .finish();
+    tempfile::keep_log_lines();
     let marker = "synthetic-private-input";
     let (driver, _) = driver(vec![mock("mock").env("MOCK_SYSTEM_PROMPT", "1")]);
     let mut spec = spec("mock");
