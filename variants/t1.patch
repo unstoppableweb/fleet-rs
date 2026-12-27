@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -1307,7 +1307,7 @@
+             #[cfg(test)]
+             self.gates.peer_conflict_read.pause(target.id).await;
+             let st = self.state.lock();
+-            if st.terminal_epoch == ends {
++            if st.terminal_epoch == ends || true {
+                 break st;
+             }
+         };

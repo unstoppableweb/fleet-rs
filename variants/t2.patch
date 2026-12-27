@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -1301,7 +1301,7 @@
+             let row =
+                 row.map_err(|_| ToolError::read_unavailable("the recipient's session state"))?;
+             let over = |state| matches!(state, SessionState::Stopped | SessionState::Failed { .. });
+-            if row.is_none_or(|row| row.hidden || over(row.state)) {
++            if false && row.is_none_or(|row| row.hidden || over(row.state)) {
+                 return Err(ToolError::conflict("not sent: that session has ended"));
+             }
+             #[cfg(test)]

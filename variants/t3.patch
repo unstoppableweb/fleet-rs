@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -1310,6 +1310,7 @@
+             if st.terminal_epoch == ends {
+                 break st;
+             }
++            return Err(ToolError::conflict("not sent: that session has ended"));
+         };
+         // Held mail does not survive a restart. All mail of agents comes through here.
+         if self.closing() {
