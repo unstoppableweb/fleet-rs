@@ -681,6 +681,9 @@ impl Worker {
         if request["request"]["op"] != "close"
             && let Some(id) = self.pause.take()
         {
+            tests::INVOKE_SENT
+                .pause_with(id, Arc::clone(&self.shared))
+                .await;
             crate::ext_scope::tests::AFTER_WRITE.pause(id).await;
         }
         loop {

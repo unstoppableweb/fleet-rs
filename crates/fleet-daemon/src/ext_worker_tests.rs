@@ -173,6 +173,50 @@ impl Script {
 const SILENT: &str = "exec /bin/sleep 60";
 const READY: &str = ": > \"$0.ready\"\n";
 
+pub(super) static INVOKE_SENT: std::sync::LazyLock<crate::test_gate::Gate<Arc<Shared>>> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+pub(crate) struct SilentInvoke {
+    shared: Arc<Shared>,
+    deadline: Instant,
+    release: oneshot::Sender<()>,
+    script: Script,
+}
+
+impl SilentInvoke {
+    pub(crate) async fn check(self) {
+        self.release.send(()).unwrap();
+        tokio::time::timeout(LONG, self.shared.stop.cancelled())
+            .await
+            .unwrap();
+        let state = self.shared.state.lock();
+        assert_eq!(state.ended, Some(End::TimeLimit));
+        assert_eq!(state.deadline, Some(self.deadline));
+        drop(state);
+        let input = std::fs::read(self.script.program().with_extension("in")).unwrap();
+        let frames = String::from_utf8_lossy(&input);
+        assert_eq!(frames.matches("\"invoke\"").count(), 1);
+    }
+}
+
+pub(crate) fn silent_invoke(
+    id: fleet_core::SessionId,
+) -> (ExtWorkers, impl Future<Output = SilentInvoke>) {
+    let open = answer(r#"{"id":4,"reply":{"ok":true}}"#, "");
+    let script = Script::new(&(open + "exec /bin/cat >> \"$0.in\""));
+    let (sent, release) = INVOKE_SENT.arm(id);
+    (workers(&script.program()), async move {
+        let shared = sent.await.unwrap();
+        let deadline = shared.state.lock().deadline.unwrap();
+        SilentInvoke {
+            shared,
+            deadline,
+            release,
+            script,
+        }
+    })
+}
+
 fn invoke() -> Value {
     json!({"op": "invoke", "scope": {"session": 1, "activation": 1},
         "operation": {"op": "call-tool", "name": "read", "arguments_json": "{}"}})

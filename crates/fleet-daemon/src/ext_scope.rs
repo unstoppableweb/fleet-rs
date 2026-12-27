@@ -222,7 +222,13 @@ impl Kernel {
         let store = self.deps.plugins.store().clone();
         let name = extension.to_owned();
         let requested = tool.to_owned();
+        #[cfg(test)]
+        let reader = ctx.caller.session().copied();
         let (component, tool, approved) = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(id) = reader {
+                tokio::runtime::Handle::current().block_on(tests::DURING_READ.pause(id));
+            }
             let (plugin, scope) = &approved;
             let component =
                 store.extension_tool(plugin, &name, &scope.approval.grants, &requested)?;

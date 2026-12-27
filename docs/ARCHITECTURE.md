@@ -11524,6 +11524,12 @@ A sent `open` drains without a later `invoke` for that caller. A sent `invoke`
 drains within its original deadline. Caller loss alone retires no store.
 The caller checks its rights again when it takes the job's reply.
 
+Before connecting the first client, limit each session to fewer than all 16
+waiting places for an extension. Return `Busy` at that limit. Do not queue a
+hidden retry. A second session must still be able to take a place when only
+the first session has waiting calls. This limit belongs to caller admission,
+not to the worker queue.
+
 An end notice clears the worker and its stores from dispatch, even when idle.
 Dispatch also checks for an end before reuse and after each call. A late notice
 cannot remove a live replacement. A `protocol` reply ends the worker even if
