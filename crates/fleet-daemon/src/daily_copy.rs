@@ -53,17 +53,17 @@ mod tests {
         time.to_zoned(zone).unwrap()
     }
 
-    fn stamp(time: &Zoned) -> Option<Timestamp> {
-        Some(Timestamp(time.timestamp().as_millisecond()))
+    fn stamp(time: &Zoned) -> Timestamp {
+        Timestamp(time.timestamp().as_millisecond())
     }
 
     /// The copies that a daemon makes which is awake from `now` to `end`.
     fn copies(at: Time, last: &Zoned, mut now: Zoned, end: &Zoned) -> Vec<String> {
-        let (mut taken, mut made) = (stamp(last), Vec::new());
+        let (mut taken, mut made) = (Some(stamp(last)), Vec::new());
         while now <= *end {
             if due(&now, at, [taken, None]) {
                 made.push(now.strftime("%d %H:%M").to_string());
-                taken = stamp(&now);
+                taken = Some(stamp(&now));
             }
             now = now.checked_add(jiff::Span::new().minutes(1)).unwrap();
         }
@@ -93,10 +93,13 @@ mod tests {
         let at = read("daily_copy = \"02:30\"").unwrap().daily_copy.unwrap();
         let made = copies(at, &clock(24, 2, 30), clock(24, 2, 31), &clock(26, 2, 30));
         assert_eq!(made, ["25 02:30", "26 02:30"]);
-        let (now, later) = (clock(24, 12, 0), stamp(&clock(26, 0, 0)));
+        let (now, later) = (clock(24, 12, 0), Some(stamp(&clock(26, 0, 0))));
         assert!(due(&now, at, [None, None]), "the first one");
         assert!(due(&now, at, [later, None]), "a file from a wrong clock");
-        assert!(!due(&now, at, [later, stamp(&now)]), "it hides no try");
+        assert!(
+            !due(&now, at, [later, Some(stamp(&now))]),
+            "it hides no try"
+        );
     }
 
     #[tokio::test(start_paused = true)]
