@@ -578,6 +578,12 @@ impl Inner {
                 |ended| Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent),
             );
         }
+        if mail && outcome.status == DelegationStatus::Failed {
+            let kids = st.kids_of(child);
+            let list = format!("{kids} of its delegates still run: fleet_delegates, under {child}");
+            let text = outcome.reason.unwrap_or_default();
+            outcome.reason = Some(reason_text(&format!("{AT_MAIL} ({list}): {text}")));
+        }
         let waiting = outcome.status == DelegationStatus::Completed
             && matches!(proof.evidence, EndEvidence::Confirmed(_))
             && (ev.background
@@ -585,11 +591,10 @@ impl Inner {
                 || Self::report_work(&st, child)
                 || st.has_waiting_person_send(root, child));
         if !waiting && !retry_turn && ev.source != TurnEndSource::ReportPark {
-            let last = eligible && capacity.is_some();
-            if last || (mail && outcome.status == DelegationStatus::Failed) {
-                outcome.capacity_exhausted = last;
+            if eligible && capacity.is_some() {
+                outcome.capacity_exhausted = true;
                 if let Some(reason) = &mut outcome.reason {
-                    let mut suffix = format!(" ({})", [AT_MAIL, CAPACITY_COUNT][usize::from(last)]);
+                    let mut suffix = format!(" ({CAPACITY_COUNT})");
                     let mut active = st
                         .kids
                         .get(&child)

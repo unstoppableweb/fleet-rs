@@ -1775,10 +1775,13 @@ impl State {
         u64::try_from(held.saturating_add(extra)).is_ok_and(|n| n <= limit)
     }
 
+    /// A wake holds no text, and a delegate has one at most: it takes no place.
     pub(super) fn queue_full(&self, root: SessionId, cap: usize, replacing: bool) -> bool {
-        self.trees
-            .get(&root)
-            .is_some_and(|tree| tree.queue.len().saturating_sub(usize::from(replacing)) >= cap)
+        self.trees.get(&root).is_some_and(|tree| {
+            let full = |jobs: usize| jobs.saturating_sub(usize::from(replacing)) >= cap;
+            let other = |job: &&Job| !matches!(job, Job::Wake { .. });
+            full(tree.queue.len()) && full(tree.queue.iter().filter(other).count())
+        })
     }
 
     /// The refusal for work that would exceed the daemon-wide budget.

@@ -10439,13 +10439,19 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   goes to the agent that waits for it. If something is still open after the
   turn, the delegate waits again, and its parent gets nothing yet. If nothing
   is open, the answer of this turn is the result. A stop in progress, a retry
-  wait and a usage limit hold the mail, and mail opens no parked delegate. If
-  the turn cannot start, the mail, the slot and the wait go back, and the run
-  stays open. If the agent refuses the stored input, or the turn fails later,
-  the run fails, as with each turn of a delegate. The reason then says that
-  the turn for a message failed and not the task, and names the delegates that
-  still run (`AT_MAIL`). The run keeps the slot ID of its message turn for
-  this (`mail_slot`). Each turn has its own slot, so no later turn matches.
+  wait and a usage limit hold the mail, and mail opens no parked delegate.
+  Fleet looks again (`mail_may_start`) before each try, before an open, and in
+  the actor just before the store takes the input. A message of the person or
+  a stop that comes until then goes first. If the turn must restart the
+  session for a changed setting or plugin, the session parks, and the mail
+  waits until the delegate has its next turn. If the turn cannot start, the
+  mail, the slot and the wait go back, and the run stays open. If the agent
+  refuses the stored input, or the turn fails later, the run fails, as with
+  each turn of a delegate. The reason then says first that the turn for a
+  message failed and not the task (`AT_MAIL`), then how many delegates still
+  run and where to list them, then the error of the provider. The outcome
+  keeps it through a retry wait. The run keeps the slot ID of its message turn
+  for this (`mail_slot`). Each turn has its own slot, so no later turn matches.
   Mail that is still queued when the run settles
   starts an ordinary turn after it, but not at a usage limit. A run that fails
   at a limit writes no stop record (`SessionHooks::in_delegation_run`), so the
@@ -10715,7 +10721,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     daemon-wide by `max_queued_bytes` (64 MiB, see "Limits"); work beyond it is
     refused with a retryable `capacity_exceeded`. That bound and the tree's
     `max_tree_queue` stay refusal points on purpose: they bound the memory a
-    flood of accepted work can hold, which waiting longer cannot.
+    flood of accepted work can hold, which waiting longer cannot. A wake holds
+    no text and each delegate has one at most, so a message of the person and
+    a capacity retry do not count wakes.
 
     A successful queued mail send arms one timer for the next waiting message
     on that actor life. An active timer takes priority over idle wakes, and
