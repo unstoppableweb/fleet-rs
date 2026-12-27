@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-store/src/readpool.rs b/crates/fleet-store/src/readpool.rs
+index 1e5915e22..f80994acf 100644
+--- a/crates/fleet-store/src/readpool.rs
++++ b/crates/fleet-store/src/readpool.rs
+@@ -64,7 +64,6 @@ impl ReadPool {
+         let asked = Arc::new(ask.0);
+         {
+             let mut waits = self.waits.lock();
+-            waits.retain(|wait| wait.strong_count() > 0);
+             waits.push(Arc::downgrade(&asked));
+         }
+         let permit = Arc::clone(&self.permits)

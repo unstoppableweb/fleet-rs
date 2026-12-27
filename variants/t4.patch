@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/readpool.rs b/crates/fleet-store/src/readpool.rs
+index 1e5915e22..002e1dc55 100644
+--- a/crates/fleet-store/src/readpool.rs
++++ b/crates/fleet-store/src/readpool.rs
+@@ -108,7 +108,7 @@ impl ReadPool {
+         drop(waits);
+         let full = self.permits.available_permits() == 0;
+         let (waiting, oldest) = (asked.len(), asked.iter().map(|asked| **asked).min());
+-        let oldest = oldest.filter(|asked| full && now.duration_since(*asked) >= LIMIT);
++        let oldest = oldest.filter(|asked| full && now >= *asked);
+         if oldest.is_some() == logged.is_some() {
+             return None;
+         }

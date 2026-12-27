@@ -1,0 +1,18 @@
+diff --git a/crates/fleet-store/src/readpool.rs b/crates/fleet-store/src/readpool.rs
+index 1e5915e22..b65a84487 100644
+--- a/crates/fleet-store/src/readpool.rs
++++ b/crates/fleet-store/src/readpool.rs
+@@ -107,7 +107,12 @@ impl ReadPool {
+         let asked: Vec<_> = waits.iter().filter_map(Weak::upgrade).collect();
+         drop(waits);
+         let full = self.permits.available_permits() == 0;
+-        let (waiting, oldest) = (asked.len(), asked.iter().map(|asked| **asked).min());
++        let (waiting, oldest) = (
++            asked.len(),
++            (!asked.is_empty())
++                .then(|| self.conns.lock().1.iter().map(|((at, _), ..)| *at).min())
++                .flatten(),
++        );
+         let oldest = oldest.filter(|asked| full && now.duration_since(*asked) >= LIMIT);
+         if oldest.is_some() == logged.is_some() {
+             return None;
