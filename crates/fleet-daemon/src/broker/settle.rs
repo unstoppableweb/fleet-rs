@@ -69,6 +69,7 @@ const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
+pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CutoverSeed {
@@ -552,6 +553,7 @@ impl Inner {
         let root = run.rec.root;
         let parent = run.rec.parent;
         let retries = u32::from(run.retries);
+        let mail = !ev.closing && run.mail_slot.is_some() && run.mail_slot == stamp.reservation;
         let pending = run.pending_retry.as_ref().filter(|(id, ..)| *id == stamp);
         let capacity = pending.and_then(|(_, settings, _)| settings.clone());
         let enabled = if capacity.is_some() {
@@ -583,10 +585,11 @@ impl Inner {
                 || Self::report_work(&st, child)
                 || st.has_waiting_person_send(root, child));
         if !waiting && !retry_turn && ev.source != TurnEndSource::ReportPark {
-            if eligible && capacity.is_some() {
-                outcome.capacity_exhausted = true;
+            let last = eligible && capacity.is_some();
+            if last || (mail && outcome.status == DelegationStatus::Failed) {
+                outcome.capacity_exhausted = last;
                 if let Some(reason) = &mut outcome.reason {
-                    let mut suffix = format!(" ({CAPACITY_COUNT})");
+                    let mut suffix = format!(" ({})", [AT_MAIL, CAPACITY_COUNT][usize::from(last)]);
                     let mut active = st
                         .kids
                         .get(&child)
@@ -1928,6 +1931,10 @@ impl Inner {
                 return;
             };
             inner.follow(settled);
+            // Mail that no turn of the run took. A follow-up takes it.
+            if !inner.state.lock().runs.contains_key(&child) {
+                inner.spawn_mail(child, true);
+            }
             for waiter in waiters {
                 let _ = waiter.send(confirmed);
             }

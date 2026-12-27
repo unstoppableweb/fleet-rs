@@ -10647,6 +10647,9 @@ impl Actor {
         } else {
             outcome
         };
+        let limited = harness_limit.is_some() || routed_limit.is_some() || bare_429;
+        let limited = delegate && limited && matches!(outcome, TurnOutcome::Failed { .. });
+        self.live.limited.store(limited, Ordering::Release);
         if known && !compacting {
             if let Some((_, true)) = self.accepted_start.take_if(|(started, _)| *started == turn) {
                 Box::pin(self.settle_held_start(turn)).await;
