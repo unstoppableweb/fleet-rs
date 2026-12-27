@@ -1061,7 +1061,10 @@ async fn discovery_errors_name_the_server_url_and_initialize_probe_steps() {
     let provider = ProviderStub::start(3600).await;
     provider.stats.slack_shape.store(true, Ordering::SeqCst);
     let rig = Rig::new().await;
-    let closed = free_port().await;
+    // Bound, but it does not listen: it refuses, and nobody else gets the port.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = socket.local_addr().unwrap().port();
     let cases = [
         (
             "public-http",
