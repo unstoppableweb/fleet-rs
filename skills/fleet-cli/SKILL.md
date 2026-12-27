@@ -741,6 +741,14 @@ stopped. `--if-state` takes a comma-separated list: `starting`, `idle`, `parked`
 operation; it does not make a starting or failed session sendable. An empty list
 is invalid. A pending accepted turn counts as running even before its first event.
 
+After a daemon restart, Fleet first continues the turn that the restart cut. Until then it
+refuses an agent's `fleet session send` to that session at once (`Conflict`, exit 1). In the first
+moments it refuses this for each parked session, because it does not know the cut turns yet.
+Nothing was sent, and Fleet does not send it later: send it again in a minute. The hold ends 5
+minutes after the start of the recovery at the latest. After that, or when the session works
+again, the usual rules for a send apply. A scheduled send stays `pending` during the hold and then
+goes by its usual rules, without a notice about the hold. A person's send is not held.
+
 Steering is opt-in. Unless it qualifies for holding, a plain send refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
 that turn and reports `status: "steered"` when accepted. Claude and Codex support steering.
@@ -822,7 +830,8 @@ due time through the same path as `fleet session send`: a parked session is resu
   `--at` or `--in` sets the first due time. For daily UTC, use a UTC `--at` and `--every 24h`.
 - At most 366 days ahead, at most 64 text blocks and 1 MiB of text. Attachments must be
   absolute paths of files on disk that exist; a folder or a pasted upload is refused
-  (fleet removes uploads after a day). On Windows, scheduled sends with non-empty
+  (fleet removes uploads after a day). An agent needs full access to schedule a file, and
+  again when the send is due. On Windows, scheduled sends with non-empty
   attachments are refused with `Unsupported`.
 - Fleet allows at most 100 open sends per session and 10 000 in all. The 64 MiB
   open-queue budget includes text, attachment paths, and creator trees.
@@ -845,8 +854,11 @@ A stop of the session ends a due send that waits for it as `failed`; a repeating
 its next date.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
-When a send that an agent made ends `failed`, Fleet posts one `scheduled_send_failed` notice with the send ID and
-the reason to the session that made it, if known. Consecutive recurring failures post one notice.
+When a send that an agent made ends `failed`, Fleet posts one `scheduled_send_failed` notice with the send ID,
+the target and the reason to the session that made it, if known. An agent that waits idle can get a turn for it.
+The notice has no words of the message, because another session can have changed them: look at `fleet scheduled show <sch>`.
+After a person changed the text, the agent gets no notice of a failure.
+Consecutive recurring failures post one notice.
 Deleting the target ends the series and reports the terminal failure separately.
 A send that fleetd's shutdown cut off before anything reached the session goes back to
 `pending` and is sent once at the next start. One that was being sent when fleetd stopped
@@ -1363,6 +1375,10 @@ The first prompt and later sends use the same file checks. Protected stores cann
 attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
 File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
 This includes configured credential files and stores. A protected-source refusal does not identify the file or say whether it exists.
+Without full access, a caller cannot attach a file by path. Write the path into the text, or
+the person can attach the file in the app or with the CLI.
+This applies to an agent whose session, or the root of its work, has less than full access. Such an agent can attach
+again only a copy that Fleet stored for the receiving session. The refusal is the same if the file does not exist.
 
 Without `--wait`, a replay prints the turn ID and status (already running, already ended with outcome, or end not known) and exits 0.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.

@@ -828,6 +828,8 @@ pub(crate) struct NoticeEntry {
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).
     pub(crate) hold: Hold,
+    /// A line of Fleet's own, not a report: the store does not have it.
+    pub(super) told: Option<String>,
 }
 
 /// Read-only timing for a report, independent of delivery ownership.
@@ -882,6 +884,10 @@ pub(crate) enum Hold {
     /// restart): it waits for the person's next turn, or rides along with
     /// news.
     ForPerson,
+    /// A line about a lost message: news if the tab may take it (see [`State::line_may_wake`]).
+    Lost,
+    /// A restart cut it: news if recovery gave up on it, else as [`Hold::ForPerson`].
+    UntilRecovered,
     /// Settled while the parent was being reopened, or a wait that a daemon
     /// restart ended: news once the reopen is over, unless the turn the reopen
     /// carries took it.
@@ -916,7 +922,7 @@ struct Steered {
 /// and all of this runs under the broker's lock.
 #[derive(Debug)]
 pub(crate) struct Notices {
-    entries: Vec<NoticeEntry>,
+    pub(super) entries: Vec<NoticeEntry>,
     /// The keys of `entries`.
     keys: HashSet<Key>,
     /// Owed report times, including reports taken out of `entries` for a send.
@@ -1073,13 +1079,19 @@ impl Notices {
         self.entries.is_empty()
     }
 
+    pub(super) fn has_reports(&self) -> bool {
+        self.entries.iter().any(|e| e.told.is_none())
+    }
+
     /// Takes every queued report (for a delivery or a turn).
     pub(crate) fn take(&mut self) -> Vec<NoticeEntry> {
         self.keys.clear();
         std::mem::take(&mut self.entries)
     }
 
-    pub(crate) fn take_for_delivery(&mut self, quiet: Duration) -> Vec<NoticeEntry> {
+    /// Takes the reports, and lines of Fleet's own after them, up to `max` entries: first
+    /// those that start this turn.
+    pub(crate) fn take_for_delivery(&mut self, quiet: Duration, max: usize) -> Vec<NoticeEntry> {
         let claimed = self.queued_report_timing(quiet);
         let mut entries = self.take();
         for entry in &mut entries {
@@ -1090,6 +1102,9 @@ impl Notices {
                 entry.timing = *timing;
             }
         }
+        entries.sort_by_key(|e| e.told.as_ref().map(|_| e.hold != Hold::No));
+        let reports = entries.partition_point(|entry| entry.told.is_none());
+        self.restore(entries.split_off(reports.max(max).min(entries.len())));
         entries
     }
 
@@ -1251,14 +1266,20 @@ impl Notices {
     /// Whether any entry may be delivered as a notice turn of its own (it
     /// carries the held ones with it).
     pub(crate) fn has_news(&self) -> bool {
-        self.entries.iter().any(|e| e.hold == Hold::No)
+        self.wakes(true)
+    }
+
+    /// [`Notices::has_news`], and whether [`Hold::Lost`] counts.
+    pub(super) fn wakes(&self, lost: bool) -> bool {
+        let news = |e: &NoticeEntry| e.hold == Hold::No || (lost && e.hold == Hold::Lost);
+        self.entries.iter().any(news)
     }
 
     /// Holds every queued news entry for the parent's next turn from a
     /// person (it is being reopened without a turn of its own).
     pub(crate) fn hold_all(&mut self) {
         for e in &mut self.entries {
-            if e.hold == Hold::No {
+            if matches!(e.hold, Hold::No | Hold::Lost) {
                 e.hold = Hold::ForPerson;
             }
         }
@@ -1357,6 +1378,8 @@ pub(crate) struct Mail {
     pub(crate) from: SessionId,
     pub(crate) text: String,
     pub(crate) authority: Option<QueuedAuthority>,
+    /// The agent may have it from an earlier send. Never taken back.
+    pub(crate) may_have: bool,
 }
 
 struct MailClaim {
@@ -1454,7 +1477,11 @@ pub(crate) struct State {
     pub(super) released_waits: VecDeque<(SessionId, SessionId, u32)>,
     pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
+    pub(super) told: u32,
+    /// The last turn that Fleet started with a line of its own.
+    pub(super) told_turns: HashMap<SessionId, TurnId>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
+    pub(super) late_results: bool,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
@@ -1705,6 +1732,18 @@ impl State {
             })
     }
 
+    /// Whether a line about a lost message may start a turn of the idle tab `row`: not after
+    /// such a turn, and not while the person is to act. Else lost messages could go in a circle.
+    pub(super) fn line_may_wake(&self, row: &fleet_core::model::Session) -> bool {
+        let last = |told: &TurnId| row.last_turn.as_ref().is_some_and(|l| l.turn == *told);
+        row.parent.is_none()
+            && row.interrupted.is_none()
+            && row.permission_mode != PermissionMode::Plan
+            && row.pending_plan.is_none()
+            && row.open_questions == 0
+            && !self.told_turns.get(&row.id).is_some_and(last)
+    }
+
     pub(super) fn insert_run(&mut self, run: Run) -> Option<Run> {
         let child = run.rec.child;
         let previous = self.remove_run(child);
@@ -1857,7 +1896,7 @@ impl State {
                 }
                 Job::Resume(j) if j.restart.is_some() => {
                     return Err(ToolError::conflict(
-                        "delegate is queued for restart recovery; retry the follow-up once it starts",
+                        "delegate is queued for restart recovery; nothing was sent: retry the follow-up once it starts",
                     ));
                 }
                 Job::Resume(j) => &mut j.text,
@@ -2306,14 +2345,15 @@ impl State {
         if count == 0 {
             return None;
         }
-        self.mail_waits.remove(&to);
+        // A turn that gives the mail back also gives back the wake of its timer.
+        let idle_pending = self.mail_waits.remove(&to).is_some();
         let token = self.new_life();
         self.mail_claims.insert(
             to,
             MailClaim {
                 token,
                 count,
-                idle_pending: false,
+                idle_pending,
                 actor,
                 attempt: None,
                 phase: MailPhase::Held,
@@ -2411,6 +2451,13 @@ impl State {
             .is_some_and(|claim| claim.token == token)
     }
 
+    /// Whether the agent may have the mail of this claim. `None`: an old claim.
+    pub(super) fn claim_was_sent(&self, to: SessionId, token: Life) -> Option<bool> {
+        let claim = self.mail_claims.get(&to).filter(|c| c.token == token)?;
+        let refused = Some(MailVerdict::Refused);
+        Some(matches!(claim.phase, MailPhase::Submitting { outcome, .. } if outcome != refused))
+    }
+
     /// Transfers the prefix to the receipt owner and fences the old worker.
     pub(super) fn transfer_mail(&mut self, to: SessionId, token: Life) -> Option<Life> {
         if !self.mail_claim_is_current(to, token) {
@@ -2477,15 +2524,17 @@ impl State {
         mail
     }
 
-    /// Every message waiting for `to`, oldest first.
-    pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
-        self.mail_claims.remove(&to);
+    /// Every message waiting for `to`, oldest first, and whether its agent may
+    /// have it: a claimed one can be on its way.
+    pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<(Mail, bool)> {
+        let claimed = self.mail_claims.remove(&to).map_or(0, |claim| claim.count);
         self.mail_refused.remove(&to);
         self.mail_waits.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
         self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
-        taken
+        let taken = taken.into_iter().enumerate();
+        taken.map(|(at, mail)| (mail, at < claimed)).collect()
     }
 
     /// Reinserts messages that were already accepted, in their original order.
@@ -2872,6 +2921,7 @@ mod tests {
                 authority: None,
                 from: d,
                 text: "mail".into(),
+                may_have: false,
             },
             Caps::UNBOUNDED,
         )
@@ -2888,7 +2938,8 @@ mod tests {
                 Mail {
                     authority: None,
                     from: d,
-                    text: "z".into()
+                    text: "z".into(),
+                    may_have: false,
                 },
                 Caps::budget(14)
             )
@@ -2910,11 +2961,13 @@ mod tests {
                     authority: None,
                     from: d,
                     text: "a".into(),
+                    may_have: false,
                 },
                 Mail {
                     authority: None,
                     from: d,
                     text: "b".into(),
+                    may_have: false,
                 },
             ],
         );
@@ -2973,6 +3026,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
+            told: None,
         };
         st.notices_of(d, now).add(entry(Hold::No), now);
         assert_eq!(st.pin_of(d), 0, "its notice resumes it instead");
@@ -3083,6 +3137,7 @@ mod tests {
             authority: None,
             from: d,
             text: text.into(),
+            may_have: false,
         };
         st.push_mail(me, mail("one"), small).unwrap();
         let err = st.push_mail(me, mail("two"), small).unwrap_err();
@@ -3145,6 +3200,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
+            told: None,
         };
         st.notices_of(tab, Instant::now())
             .steer_out(TurnId::new(), "x".into(), vec![entry]);
@@ -3176,6 +3232,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
+            told: None,
         };
         let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
         let (t1, t2) = (TurnId::new(), TurnId::new());
@@ -3210,6 +3267,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
+            told: None,
         };
         n.add(entry(1), t0);
         let quiet = Duration::from_millis(750);
@@ -3246,6 +3304,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
+            told: None,
         };
         let mut st = State::default();
         let parent = SessionId::new();
@@ -3265,6 +3324,7 @@ mod tests {
         // kept once, held if either copy is.
         let taken = vec![NoticeEntry {
             hold: Hold::No,
+            told: None,
             ..fresh.clone()
         }];
         n.restore(taken);
@@ -3312,6 +3372,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::ForPerson,
+            told: None,
         };
         let mut st = State::default();
         let parent = SessionId::new();

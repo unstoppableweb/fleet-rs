@@ -51,6 +51,7 @@ const SLACK_OFF: &str = "This computer isn't listening for Slack mentions yet.";
 const MISSING: &str = "Slack target worktree is not available on this computer.";
 const RATE: &str = "Slack message rate limit reached. Try again shortly.";
 const REFUSED: &str = "Slack message could not be delivered.";
+const LATER: &str = "Slack message could not be delivered. Fleet is continuing this session. Send it again in a minute.";
 type SlackReply = Result<serde_json::Value, &'static str>;
 type SlackThreads = HashMap<String, HashMap<String, fleet_core::SessionId>>;
 type SlackTurns = std::collections::VecDeque<(String, SessionId, TurnId, String)>;
@@ -87,6 +88,8 @@ pub enum HostedError {
     Mismatch,
     #[error("This message was already sent in this chat.")]
     MessageIdInUse,
+    #[error("Fleet is continuing this chat. No message was sent. Send it again in a minute.")]
+    Continuing,
     #[error("Fleet refused this message.")]
     Refused,
     #[error("Fleet does not know yet if this was sent. Look at the chat first.")]
@@ -1163,6 +1166,8 @@ impl RemoteService {
                 SLACK_OFF
             } else if trees.verify_checkout(worktree).await.is_none() {
                 MISSING
+            } else if error.message == crate::sessions::RESTART_REFUSAL {
+                LATER
             } else {
                 REFUSED
             });

@@ -9,6 +9,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 
+mod log_capture;
+pub use log_capture::keep_log_lines;
 pub use tempfile::NamedTempFile;
 
 #[cfg(unix)]

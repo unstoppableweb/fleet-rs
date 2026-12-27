@@ -169,10 +169,29 @@ pub(crate) struct FollowupDispatch {
 
 impl FollowupDispatch {
     pub(crate) fn check(&self) -> ServiceResult<()> {
+        self.check_current()?;
         self.owner
             .upgrade()
             .ok_or_else(|| ServiceError::unavailable("the delegation broker is closing"))?
-            .check_resume(self.attempt, self.deadline)
+            .check_resume_owner(self.attempt)
+    }
+
+    /// The part of [`Self::check`] that takes no lock, for a decision under the row lock.
+    pub(crate) fn check_current(&self) -> ServiceResult<()> {
+        if self
+            .retry_cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Err(ServiceError::conflict("the follow-up retry was cancelled").not_sent());
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Err(ServiceError::conflict("the follow-up retry deadline expired").not_sent());
+        }
+        Ok(())
     }
 }
 
@@ -273,6 +292,8 @@ pub(crate) struct Gates {
     pub(crate) retry_reopen_checks: std::sync::atomic::AtomicUsize,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,
+    /// The same, before it reads the row of the parent.
+    pub(crate) load_row: crate::test_gate::Gate,
     /// A reopen, after reading an unread page but before applying it.
     pub(crate) load_read: crate::test_gate::Gate,
     pub(crate) seed_tail_read: crate::test_gate::Gate,
@@ -364,6 +385,7 @@ pub(crate) struct Gates {
     /// `run_spawn` of a child of this parent, after its launch and before it
     /// takes the spawn off the registry (where a late stop lands).
     pub(crate) launched: crate::test_gate::Gate,
+    pub(crate) delegation_answer: crate::test_gate::Gate,
 }
 
 /// The set of sessions the broker holds something for (see [`Inner`]).
@@ -494,6 +516,12 @@ impl Inner {
 struct Hooks(Weak<Inner>);
 
 impl SessionHooks for Hooks {
+    fn told(&self, session: SessionId, text: String) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.told(session, text, true);
+        }
+    }
+
     fn has_recovered_charge(&self, session: SessionId) -> bool {
         self.0
             .upgrade()
@@ -888,7 +916,7 @@ impl SessionHooks for Hooks {
             }
             st.away.insert(session, state::Away::Stopped);
             st.drop_batch(session);
-            st.take_mail(session);
+            inner.tell_senders(session, st.take_mail(session));
             inner.interest_changed(&st, session);
         }
     }
@@ -1067,9 +1095,11 @@ impl Broker {
         let mut state = self.inner.state.lock();
         for (id, title) in recipients {
             if force {
-                for mail in state.take_mail(id) {
+                let gone = state.take_mail(id);
+                for (mail, _) in &gone {
                     tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail for forced worktree removal");
                 }
+                self.inner.tell_senders(id, gone);
                 self.inner.interest_changed(&state, id);
             } else if state.mail.contains_key(&id) {
                 return Err(ServiceError::conflict(format!(
@@ -1175,11 +1205,21 @@ impl Broker {
         Ok(())
     }
 
-    pub(crate) fn release_startup_wakes(&self) {
+    pub(crate) fn release_startup_wakes(&self, gave_up: &HashSet<SessionId>) {
         let mut state = self.inner.state.lock();
         if let Some(parents) = state.startup_wakes.take() {
+            if std::mem::take(&mut state.late_results) {
+                tracing::info!("loaded results from before the restart that can wake an idle tab");
+            }
+            for e in state.notices.values_mut().flat_map(|n| &mut n.entries) {
+                if e.hold == state::Hold::UntilRecovered && gave_up.contains(&e.child) {
+                    e.hold = state::Hold::No;
+                }
+            }
+            drop(state);
             for parent in parents {
-                self.inner.arm_notice_locked(&mut state, parent);
+                self.inner.arm_notice(parent);
+                self.inner.repin(parent);
             }
         }
     }

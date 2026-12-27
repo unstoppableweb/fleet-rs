@@ -67,7 +67,11 @@ impl ToolError {
     }
 
     pub(crate) fn shutting_down() -> Self {
-        Self::new("runtime_error", "the daemon is shutting down").retryable()
+        Self::new(
+            "runtime_error",
+            "the daemon is shutting down; nothing was sent: try again later",
+        )
+        .retryable()
     }
 
     pub(crate) fn render(&self) -> String {

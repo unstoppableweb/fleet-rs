@@ -20,6 +20,10 @@ pub const PARENT_CHECK_MS: u64 = 20;
 // The daemon enforces these from outside the worker.
 pub const MAX_WORKERS: usize = 2;
 pub const MAX_COMPILES: usize = 1;
+pub const MAX_WAITING_PER_EXTENSION: usize = 16;
+pub const MAX_WAITING: usize = 32;
+pub const MAX_CALL_BYTES: usize = 128 * 1024 * 1024;
+pub const QUEUE_LIMIT: Duration = Duration::from_secs(30);
 pub const MAX_PROCESS_MEMORY: u64 = 1024 * 1024 * 1024;
 pub const START_LIMIT: Duration = Duration::from_secs(10);
 /// Longer than `DEADLINE_MS`, so that a guest loop ends one store and not the worker.

@@ -458,6 +458,15 @@ impl Env {
         let restart_continuation = plan.restart_continuation;
         let continuation = options.is_some() && plan.dispatch_fence.is_some();
         self.check_open().map_err(ServiceError::not_sent)?;
+        // Only the person goes before the continuation. Reports have their own hold, and
+        // the scheduler holds a send before it reserves it.
+        if restart_continuation.is_none()
+            && !plan.scheduled
+            && matches!(provenance, Provenance::Agent { .. } | Provenance::System)
+            && let Some(refusal) = self.restart_refusal(id)
+        {
+            return Err(refusal);
+        }
         let files = Some(input.attachments.clone());
         let staged = self.attachments.staged_uploads(id, files).await;
         let _staged = staged.map_err(ServiceError::not_sent)?;
@@ -645,7 +654,7 @@ impl Env {
                                         Command::HandoffPark(Box::new(HandoffParkCmd {
                                             pending,
                                             attachments: !input.attachments.is_empty(),
-                                            guard: plan.guard.clone(),
+                                            guard: plan.restart_guard(),
                                             reply,
                                         }))
                                     })
@@ -676,10 +685,7 @@ impl Env {
                             };
                             match parked {
                                 Ok(()) => {}
-                                Err(e)
-                                    if continuation
-                                        && e.unsent_cause == Some(UnsentCause::Superseded) =>
-                                {
+                                Err(e) if e.unsent_cause == Some(UnsentCause::Superseded) => {
                                     return Err(e);
                                 }
                                 Err(e) if e.code == fleet_protocol::error::ErrorCode::Conflict => {
@@ -1344,6 +1350,11 @@ impl Env {
         id: SessionId,
         notice: Notice,
     ) -> ServiceResult<()> {
+        if let "held_turn_not_sent" | "delivery_unknown" | "scheduled_send_failed" = &*notice.code
+            && let Some(hooks) = self.hooks()
+        {
+            hooks.told(id, notice.message.clone());
+        }
         loop {
             let changed = self.index.slot_changed();
             tokio::pin!(changed);

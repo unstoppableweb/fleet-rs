@@ -2299,6 +2299,7 @@ async fn mint_maps_success_refusals_server_failure_and_expiry_without_public_tok
         .with_max_level(tracing::Level::TRACE)
         .with_writer(capture.clone())
         .finish();
+    tempfile::keep_log_lines();
     let _tracing = tracing::subscriber::set_default(subscriber);
     let provider = Provider::new().await;
     let rig = Rig::new(provider.origin.clone()).await;
@@ -2328,7 +2329,9 @@ async fn mint_maps_success_refusals_server_failure_and_expiry_without_public_tok
         rig.remote.get_remote_control().state,
         RemoteState::SignedOut
     );
-    assert!(!String::from_utf8_lossy(&capture.0.lock()).contains(minted.token.as_str()));
+    let log = String::from_utf8_lossy(&capture.0.lock()).into_owned();
+    assert!(log.contains("applied schema migration"), "no log capture");
+    assert!(!log.contains(minted.token.as_str()));
     rig.canopy.shutdown().await;
 }
 
@@ -2988,6 +2991,7 @@ async fn pairing_link_stays_out_of_kv_events_logs_errors_and_public_state() {
         .with_max_level(tracing::Level::TRACE)
         .with_writer(capture.clone())
         .finish();
+    tempfile::keep_log_lines();
     let _tracing = tracing::subscriber::set_default(subscriber);
     let provider = Provider::new().await;
     let rig = Rig::new(provider.origin.clone()).await;
@@ -3040,7 +3044,9 @@ async fn pairing_link_stays_out_of_kv_events_logs_errors_and_public_state() {
     while let Some(Some(Delivery::Event(event))) = events.next().now_or_never() {
         public.push(serde_json::to_string(&event.body).unwrap());
     }
-    public.push(String::from_utf8_lossy(&capture.0.lock()).into_owned());
+    let log = String::from_utf8_lossy(&capture.0.lock()).into_owned();
+    assert!(log.contains("applied schema migration"), "no log capture");
+    public.push(log);
     for text in public {
         assert!(!text.contains(&link.link));
         assert!(!text.contains(secret));
