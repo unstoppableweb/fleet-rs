@@ -1210,7 +1210,8 @@ impl Inner {
             // A parked top-level session is resumed as an explicit send resumes
             // it (same guard) unless `wake: false`; a parked delegate is held.
             SessionState::Parked if !wake => {
-                self.hold_for_parked(&target, me.id, &text, &authority)?
+                self.hold_for_parked(&target, me.id, &text, &authority)
+                    .await?
             }
             SessionState::Idle | SessionState::Parked => {
                 #[cfg(test)]
@@ -1275,7 +1276,8 @@ impl Inner {
                                     )
                                 }
                             });
-                            self.hold_for_parked(&target, me.id, &text, &authority)?
+                            self.hold_for_parked(&target, me.id, &text, &authority)
+                                .await?
                         } else if current.state.is_live() && e.code == ErrorCode::Conflict {
                             self.deliver_to_busy(
                                 &target,
@@ -1312,14 +1314,34 @@ impl Inner {
     }
 
     /// Holds a message for a parked recipient until its next turn starts.
-    fn hold_for_parked(
+    async fn hold_for_parked(
         &self,
         target: &fleet_core::model::Session,
         from: SessionId,
         text: &str,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
-        let mut st = self.state.lock();
+        // A session that ends empties its queue one time. After that no message may come in.
+        let mut looks = 0..8;
+        let mut st = loop {
+            if looks.next().is_none() {
+                return Err(ToolError::conflict("not sent: busy, try again").retryable());
+            }
+            let ends = self.state.lock().terminal_epoch;
+            let row = self.sessions.get_optional(target.id).await;
+            let row =
+                row.map_err(|_| ToolError::read_unavailable("the recipient's session state"))?;
+            let over = |state| matches!(state, SessionState::Stopped | SessionState::Failed { .. });
+            if row.is_none_or(|row| row.hidden || over(row.state)) {
+                return Err(ToolError::conflict("not sent: that session has ended"));
+            }
+            #[cfg(test)]
+            self.gates.peer_conflict_read.pause(target.id).await;
+            let st = self.state.lock();
+            if st.terminal_epoch == ends {
+                break st;
+            }
+        };
         // Held mail does not survive a restart. All mail of agents comes through here.
         if self.closing() {
             return Err(ToolError::shutting_down());
@@ -1350,6 +1372,8 @@ impl Inner {
         guard: &crate::reach::SendGuard,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
+        #[cfg(test)]
+        self.gates.peer_sending.pause(target.id).await;
         if !next_turn
             && self.drivers.get(target.harness.kind).is_some_and(|driver| {
                 driver
@@ -1374,7 +1398,7 @@ impl Inner {
                 Err(_) => return Err(unknown_peer_outcome()),
             }
         }
-        self.hold_for_parked(target, from, text, authority)?;
+        self.hold_for_parked(target, from, text, authority).await?;
         // It may have gone idle while we queued.
         self.after_idle(target.id);
         Ok("queued")
