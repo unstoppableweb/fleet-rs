@@ -13974,11 +13974,8 @@ async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
     let delegate = Box::pin(rig.idle_waiting_delegate(root)).await;
     let other = Box::pin(rig.root()).await;
     lose_message(&rig, delegate, other, "lost").await;
-    assert_eq!(
-        rig.queued(delegate).len(),
-        0,
-        "the transcript has the notice"
-    );
+    let delivery = Box::pin(inner.deliver_now(delegate)).await;
+    assert_eq!(delivery, Some(Delivery::Held), "the line waits");
 
     inner.told(delegate, "Delegate x did not start.".into(), false);
     let tomorrow = Timestamp(Timestamp::now().0 + 86_400_000);
@@ -14728,6 +14725,10 @@ async fn stop_with_a_queued_message(stop: QueuedStop) {
         assert_eq!(end.status, DelegationStatus::Stopped, "{stop:?}");
         assert_eq!((end.generation, end.results.len()), (1, 1), "{stop:?}");
         wait_for_unsent(&rig, root, 1).await;
+        drain_broker_events(rig.inner()).await;
+        let lines = rig.queued(root).iter().filter(|id| **id == root).count();
+        let own = matches!(stop, QueuedStop::Parent | QueuedStop::FirstSlot);
+        assert_eq!(lines, usize::from(!own), "{stop:?}");
         if stop != QueuedStop::FirstSlot {
             let texts = rig.user_texts(child).await.concat();
             assert!(!texts.contains("too late"), "{stop:?}");
@@ -27510,6 +27511,50 @@ async fn a_message_of_an_agent_goes_before_the_close() {
     assert_eq!(results.len(), 1);
     assert!(results[0].excerpt.contains("from a peer"));
     assert_eq!(rig.user_texts(child).await.len(), 2);
+    rig.kernel.shutdown().await;
+}
+
+/// A sender with an open run gets no turn for the line. It is in front of its next turn.
+#[tokio::test]
+async fn a_sender_reads_one_time_that_its_follow_up_was_not_sent() {
+    let (rig, root, delegate) = job_over(4).await;
+    for sender in [root, delegate] {
+        let helper = start_background(&rig, sender).await;
+        let (sending, _go) = rig.inner().gates.resume_sending.arm(helper);
+        let sent = follow_up(&rig, sender, helper, "too late").await;
+        sending.await.unwrap();
+        let id = sent["followup_id"].as_str().unwrap().parse().unwrap();
+        rig.inner().fail_unsent(helper, &[id]);
+        wait_for_unsent(&rig, sender, 1).await;
+        rig.inner().fail_unsent(helper, &[id]);
+        drain_broker_events(rig.inner()).await;
+        let mut line = format!("Follow-up to {helper} (too late) was not sent. You can resend it.");
+        let delivery = rig.inner().deliver_now(sender).await;
+        if sender == delegate {
+            assert_eq!(delivery, Some(Delivery::Held));
+            assert_eq!(rig.user_texts(delegate).await.len(), 1);
+            follow_up(&rig, root, delegate, "go on").await;
+            line.insert_str(0, "[delegate update]\n");
+        }
+        let read = || async { rig.user_texts(sender).await.pop() };
+        let new = || async { read().await.filter(|text| text.starts_with(&line)) };
+        let text = wait_for("the line", new).await;
+        assert_eq!(text.matches("was not sent").count(), 1);
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_line_that_waits_does_not_hold_the_run() {
+    let (rig, root, _) = job_over(4).await;
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    rig.set_notice_quiet(0).await;
+    rig.inner().told(child, "a line.".into(), true);
+    release_retry_holder(&rig, child).await;
+    let results = settled_record(&rig, root, child).await.results;
+    assert!(results[0].excerpt.starts_with("echo: !wait"));
+    wait_for("no pin", || async { lines_wait(&rig, child).then_some(()) }).await;
+    assert!(!rig.user_texts(child).await.concat().contains("a line."));
     rig.kernel.shutdown().await;
 }
 

@@ -220,6 +220,8 @@ enum HookEvent {
         shutting_down: bool,
     },
     Barrier(oneshot::Sender<()>),
+    /// Follow-ups that their target does not get.
+    Unsent(Vec<uuid::Uuid>),
     /// A follow-up observed a terminal session before it could start.
     RunEnded {
         attempt: state::ResumeAttempt,

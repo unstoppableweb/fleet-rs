@@ -10,6 +10,7 @@ use fleet_core::model::{
     Delegation, DelegationPhase, DelegationStatus, DelegationWait, PermissionMode, Session,
     SessionState,
 };
+use fleet_core::session_credential::cut_end;
 use fleet_core::{Change, SessionId};
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::StopScope;
@@ -259,6 +260,13 @@ impl Inner {
                 })))
                 .await?;
             authority.followups.push(id);
+            let words = &text[..cut_end(&text, 80)];
+            let line = format!("Follow-up to {child} ({words}) was not sent. You can resend it.");
+            let lines = &mut self.state.lock().followup_lines;
+            lines.insert(id, (caller, child, line));
+            if lines.len() > 4096 {
+                lines.pop_first();
+            }
             Some(id)
         } else {
             None
@@ -615,6 +623,8 @@ impl Inner {
         if let Some(answer) = st.stop_answers.get(&child).and_then(Weak::upgrade) {
             answer.lock().extend(followups);
         }
+        let lost = super::HookEvent::Unsent(followups.to_vec());
+        let _ = self.events.send(lost);
         tokio::spawn(fail_held(self.deps.store.clone(), followups.to_vec()));
     }
 
@@ -656,6 +666,7 @@ impl Inner {
         if let Some(answer) = answer {
             answer.lock().extend(&held);
         }
+        let _ = self.events.send(super::HookEvent::Unsent(held.clone()));
         fail_held(store, held).await;
     }
 
@@ -979,6 +990,8 @@ impl Inner {
             let st = &mut *self.state.lock();
             st.stop_answers
                 .retain(|_, answer| answer.strong_count() > 0);
+            let own = (me.id, child); // The answer of this call names them.
+            st.followup_lines.retain(|_, line| (line.0, line.1) != own);
             let answer = st.stop_answers.entry(child).or_default();
             unsent = answer.upgrade().unwrap_or_default();
             *answer = Arc::downgrade(&unsent);
