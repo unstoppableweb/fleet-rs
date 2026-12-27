@@ -305,6 +305,14 @@ async fn remote_proof_overrides_in_process_identity_and_every_mutation_is_refuse
         );
         let error = wire.call(body).await.expect_err(method);
         assert_eq!(error.code, ErrorCode::Unauthorized, "{method}");
+        if method == "run_extension" {
+            assert_eq!(
+                error.message,
+                "Remote Control may not call `run_extension`."
+            );
+            assert_eq!(error.message, kernel_error.message);
+            continue;
+        }
         match category {
             Authority::Person(reason) => {
                 let guidance = if reason == PersonOnly::DispatchRepair {

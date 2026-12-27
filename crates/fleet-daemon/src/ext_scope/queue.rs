@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use compact_str::CompactString;
+use fleet_core::SessionId;
 use fleet_protocol::ErrorCode;
 use fleet_protocol::extension::{
     MAX_CALL_BYTES, MAX_COMPONENT, MAX_FRAME, MAX_WAITING, MAX_WAITING_PER_EXTENSION, QUEUE_LIMIT,
@@ -21,13 +22,13 @@ pub(crate) struct Queue {
 
 #[derive(Debug, Default)]
 struct Usage {
-    waiting: Vec<CompactString>,
+    waiting: Vec<(CompactString, SessionId)>,
     bytes: usize,
 }
 
 pub(super) struct Charge {
     queue: Arc<Queue>,
-    place: Option<CompactString>,
+    place: Option<(CompactString, SessionId)>,
     bytes: usize,
 }
 
@@ -93,20 +94,28 @@ impl Queue {
         }
     }
 
-    pub(super) fn reserve(self: &Arc<Self>, id: &str) -> ServiceResult<Charge> {
+    pub(super) fn reserve(self: &Arc<Self>, id: &str, session: SessionId) -> ServiceResult<Charge> {
         let bytes = MAX_COMPONENT + MAX_FRAME;
+        let place = (CompactString::from(id), session);
         let mut usage = self.usage.lock();
+        if usage.waiting.iter().filter(|held| **held == place).count() >= 2 {
+            return Err(ServiceError::new(
+                ErrorCode::ResourceExhausted,
+                "This session has two waiting calls.",
+            )
+            .unsent(crate::error::UnsentCause::Busy));
+        }
         if usage.bytes + bytes > MAX_CALL_BYTES
             || usage.waiting.len() >= MAX_WAITING
-            || usage.waiting.iter().filter(|held| **held == id).count() >= MAX_WAITING_PER_EXTENSION
+            || usage.waiting.iter().filter(|held| held.0 == id).count() >= MAX_WAITING_PER_EXTENSION
         {
             return Err(busy());
         }
-        usage.waiting.push(id.into());
+        usage.waiting.push(place.clone());
         usage.bytes += bytes;
         Ok(Charge {
             queue: Arc::clone(self),
-            place: Some(id.into()),
+            place: Some(place),
             bytes,
         })
     }

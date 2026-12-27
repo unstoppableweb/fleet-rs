@@ -3537,7 +3537,8 @@ that harness is gone or at its usage limit and costs no model call.
   - *Extension requests.* The protocol catalog includes `run_extension`.
     The daemon omits it from every `Welcome`, even with `ext-host`.
     Clients must check the manifest on their connection before use.
-    The kernel returns `Unauthorized` for direct requests and socket requests.
+    If a valid `run_extension` request reaches kernel dispatch while the
+    daemon accepts work, the kernel returns `Unauthorized`.
     It does not consult consent, reserve a place or start a worker.
     This separates wire compatibility from permission to run code.
 
@@ -11795,14 +11796,22 @@ It checks the session's own selection under the selection lock. The plugin must
 be on. The approval must be current, settled and valid for tools (§10, Extension
 consent). A project default cannot substitute for a session approval.
 
-The daemon reads the complete stored root into a bounded file map. It checks
-the root digest, manifest grants and tool name against that same map and takes
-the component bytes from it. Arguments must be a JSON object. Admission does
-not start a worker or authorize a later write. There is no panel caller.
+Admission accepts only `probe` with the pinned root of `examples/extensions/probe`.
+Consent to a different root cannot replace the pin. The daemon reads the
+complete stored root into a bounded file map. It verifies the digest before
+it reads tool metadata or takes component bytes from that map. Both operations
+require the approved grants. A call also requires a declared tool and a JSON
+object. After the read, the same plugin and activation must still have approval.
+Admission does not start a worker or authorize a later write. There is no
+panel caller.
 
 **Extension queue.** One daemon service owns the worker pool. Before a read,
 reserve one of 32 waiting places and one of 16 for the extension across all
-versions. Reserve 17 MiB of 128 MiB for the component and encoded arguments.
+versions. A session can hold at most two places per extension across versions.
+Check all three limits and reserve 17 MiB of 128 MiB for the component and
+encoded arguments under one lock. Refuse a third call without a retry. Mark
+the session limit separately from other capacity limits. A second session
+can still take a place if the other limits permit it.
 The arguments can use at most 1 MiB. Reject excess work as `Busy` without a
 start. A blocking read keeps its reservation even if the caller leaves.
 After the read, charge only the component and argument bytes. Return the
@@ -11864,12 +11873,6 @@ prevents a decision, do not report a permission failure. Before the first
 byte of `invoke`, return `Busy, try again`. At the reply check, discard the
 reply and report that the check was busy and the call may have run. Do the
 same if that check times out. Do not send the call again.
-
-Before connecting the first client, limit each session to fewer than all 16
-waiting places for an extension. Return `Busy` at that limit. Do not queue a
-hidden retry. A second session must still be able to take a place when only
-the first session has waiting calls. This limit belongs to caller admission,
-not to the worker queue.
 
 An end notice clears the worker and its stores from dispatch, even when idle.
 Dispatch also checks for an end before reuse and after each call. A late notice
