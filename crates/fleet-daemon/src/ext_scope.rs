@@ -8,7 +8,8 @@ use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use crate::credentials::ToolRetry;
@@ -26,20 +27,27 @@ struct Admission {
     tool: String,
     arguments: String,
     charge: queue::Charge,
-    deadline: Option<tokio::time::Instant>,
+    deadline: Option<Instant>,
 }
 
 pub(crate) struct Scope {
     activation: u64,
     approval: ExtensionConsent,
     gate: Mutex<()>,
+    released: Notify,
     retired: CancellationToken,
 }
 
 impl Scope {
     fn retire(&self) {
-        let _gate = self.gate.lock();
-        self.retired.cancel();
+        self.cancel(&self.retired);
+    }
+
+    fn cancel(&self, token: &CancellationToken) {
+        let gate = self.gate.lock();
+        token.cancel();
+        drop(gate);
+        self.released.notify_waiters();
     }
 
     fn matches(&self, next: &ExtensionConsent) -> bool {
@@ -69,6 +77,7 @@ impl Scopes {
             activation: activation?,
             approval: approval.clone(),
             gate: Mutex::new(()),
+            released: Notify::new(),
             retired: CancellationToken::new(),
         });
         scopes.push(Arc::clone(&scope));
@@ -283,6 +292,18 @@ pub(crate) struct CallerCheck<'a> {
 }
 
 impl CallerCheck<'_> {
+    async fn before_start(&self, deadline: Instant) -> Result<(), WorkerError> {
+        let checked = timeout_at(deadline, self.run(|_| Poll::Ready(())))
+            .await
+            .map_err(|_| WorkerError::Busy)?;
+        if Instant::now() >= deadline {
+            return Err(WorkerError::Busy);
+        }
+        checked.ok_or(WorkerError::Denied {
+            may_have_run: false,
+        })
+    }
+
     pub(crate) async fn run<T>(
         &self,
         mut action: impl FnMut(&mut Context<'_>) -> Poll<T>,
@@ -296,6 +317,7 @@ impl CallerCheck<'_> {
             .await
             .ok()?;
         let mut retry = ToolRetry::default();
+        let mut released = std::pin::pin!(self.scope.released.notified());
         std::future::poll_fn(|cx| {
             let checked = retry.poll(cx, refused, |retry, cx| {
                 let Some(recheck) = ctx.list_peer.and_then(|peer| peer.sample(&ctx.caller)) else {
@@ -308,12 +330,21 @@ impl CallerCheck<'_> {
                     epoch,
                     false,
                     |_, _, grant| {
-                        let _gate = self.scope.gate.try_lock()?;
-                        (grant
+                        let Some(gate) = self.scope.gate.try_lock() else {
+                            if released.as_mut().poll(cx).is_ready() {
+                                released.set(self.scope.released.notified());
+                                cx.waker().wake_by_ref();
+                            }
+                            return Some(Poll::Pending);
+                        };
+                        let result = (grant
                             && !ctx.cancel.is_cancelled()
                             && !self.scope.retired.is_cancelled()
                             && recheck())
-                        .then(|| action(cx))
+                        .then(|| action(cx));
+                        drop(gate);
+                        self.scope.released.notify_waiters();
+                        result
                     },
                 )
             });
@@ -340,17 +371,20 @@ struct Job {
     ctx: RequestCtx,
     call: Admission,
     attempt: Arc<Attempt>,
+    deadline: Instant,
 }
 
 struct CallerGone {
     scope: Arc<Scope>,
     cancel: CancellationToken,
+    finished: bool,
 }
 
 impl Drop for CallerGone {
     fn drop(&mut self) {
-        let _gate = self.scope.gate.lock();
-        self.cancel.cancel();
+        if !self.finished {
+            self.scope.cancel(&self.cancel);
+        }
     }
 }
 
@@ -447,11 +481,12 @@ impl Dispatch {
     ) -> Result<Value, WorkerError> {
         let approval = &call.scope.approval;
         let attempt = workers.attempt(&approval.id, &approval.digest);
-        let slot = kernel.queue().wait(kernel, ctx, &call, self).await?;
+        let (slot, deadline) = kernel.queue().wait(kernel, ctx, &call, self).await?;
         call.charge.leave();
-        let caller = CallerGone {
+        let mut caller = CallerGone {
             scope: Arc::clone(&call.scope),
             cancel: ctx.cancel.child_token(),
+            finished: false,
         };
         let job = Job {
             workers: workers.clone(),
@@ -462,13 +497,14 @@ impl Dispatch {
             },
             call,
             attempt,
+            deadline,
         };
-        let reply = tokio::spawn(self.clone().run(slot, job))
-            .await
-            .map_err(|_| WorkerError::Ended {
-                cause: End::Unsupervised,
-                may_have_run: true,
-            })??;
+        let reply = tokio::spawn(self.clone().run(slot, job)).await;
+        caller.finished = true;
+        let reply = reply.map_err(|_| WorkerError::Ended {
+            cause: End::Unsupervised,
+            may_have_run: true,
+        })??;
         CallerCheck {
             kernel,
             ctx,
@@ -501,11 +537,10 @@ impl Dispatch {
             ctx: &job.ctx,
             scope: &call.scope,
         };
-        if job.ctx.tool_credential_generation != Some(call.session)
-            || caller.run(|_| Poll::Ready(())).await.is_none()
-        {
+        if job.ctx.tool_credential_generation != Some(call.session) {
             return Err(denied);
         }
+        caller.before_start(job.deadline).await?;
         Self::remove_ended(&mut slot);
         let attempt = job.attempt;
         if let Some(reason) = attempt.failure.get() {
@@ -525,9 +560,7 @@ impl Dispatch {
             *self.1.lock() = Some(approval.id.clone());
             drop(old.stores);
             old.worker.stop().await;
-            if caller.run(|_| Poll::Ready(())).await.is_none() {
-                return Err(denied);
-            }
+            caller.before_start(job.deadline).await?;
         }
         let running = if let Some(running) = slot.as_mut() {
             running

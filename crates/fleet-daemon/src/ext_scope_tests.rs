@@ -992,11 +992,13 @@ async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
         let leaving = CallerGone {
             scope: Arc::clone(&scope),
             cancel: ctx.cancel.child_token(),
+            finished: false,
         };
         let mut check = Box::pin(caller.run(|_| Poll::Ready(())));
         let first = {
             let _gate = scope.gate.lock();
-            check.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop()))
+            let mut context = Context::from_waker(std::task::Waker::noop());
+            check.as_mut().poll(&mut context)
         };
         drop(leaving);
         assert_eq!(first, Poll::Pending);
@@ -1006,6 +1008,32 @@ async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
         }
         assert_eq!(check.await, (!withdraw).then_some(()));
     }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_scope_gate_that_opens_at_the_deadline_gives_busy() {
+    use tokio::time::{Duration, advance, pause, resume};
+
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        ctx: &ctx,
+        scope: &scope,
+    };
+    pause();
+    let budget = Duration::from_millis(250);
+    let mut check = Box::pin(caller.before_start(Instant::now() + budget));
+    {
+        let _gate = scope.gate.lock();
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        assert!(check.as_mut().poll(&mut context).is_pending());
+    }
+    advance(budget).await;
+    assert_eq!(check.await, Err(WorkerError::Busy));
+    resume();
     rig.kernel.shutdown().await;
 }
 
@@ -1046,7 +1074,8 @@ async fn a_stalled_caller_read_releases_dispatch_at_the_same_deadline_after_drai
             timeout(Duration::from_secs(1), call).await.unwrap(),
             Err(WorkerError::Busy)
         );
-        assert!(calls.dispatch.0.try_lock().unwrap().is_none());
+        let free = timeout(Duration::from_secs(1), calls.dispatch.0.lock()).await;
+        assert!(free.unwrap().is_none());
         assert_eq!(spawned(&calls.workers), u64::from(replace));
         resume();
         rig.kernel.shutdown().await;
@@ -1580,7 +1609,12 @@ async fn a_withdrawal_returns_while_the_call_runs() {
     let rig = approved().await;
     let calls = Calls::new();
     let result = calls
-        .paused(&rig, &AFTER_WRITE, async || rig.withdraw().await)
+        .paused(&rig, &AFTER_WRITE, async || {
+            tokio::time::pause();
+            tokio::time::advance(fleet_protocol::extension::QUEUE_LIMIT).await;
+            tokio::time::resume();
+            rig.withdraw().await;
+        })
         .await;
     assert_eq!(result, denied(true));
     rig.kernel.shutdown().await;

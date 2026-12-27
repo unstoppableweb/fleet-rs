@@ -76,7 +76,7 @@ impl Queue {
         ctx: &RequestCtx,
         call: &Admission,
         dispatch: &Dispatch,
-    ) -> Result<OwnedMutexGuard<Option<Running>>, WorkerError> {
+    ) -> Result<(OwnedMutexGuard<Option<Running>>, Instant), WorkerError> {
         let limit = Instant::now() + QUEUE_LIMIT;
         let deadline = call.deadline.unwrap_or(limit).min(limit);
         let denied = WorkerError::Denied {
@@ -98,7 +98,7 @@ impl Queue {
         if Instant::now() >= deadline {
             return Err(WorkerError::Busy);
         }
-        Ok(slot)
+        Ok((slot, deadline))
     }
 }
 
