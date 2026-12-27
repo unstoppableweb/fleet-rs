@@ -26,14 +26,14 @@ use fleet_store::broker_delivery::{
     EndDisposition, EndEvidence, EndOwner, Generation, GenerationId, OwnerPhase, Write,
     owner_snapshot, settlement_receipt, steer, unread, unread_generation, unread_wake_parents,
 };
-use fleet_store::delegations;
+use fleet_store::{delegations, items};
 use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use super::notice::{left_by_restart, restarted};
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
-use super::read::{message_text, truncate_bytes};
+use super::read::{PROGRESS_SCAN, message_text, truncate_bytes};
 use super::state::{
     Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life, Mail,
     NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
@@ -68,6 +68,7 @@ const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
+const WAIT_OVER: &str = "The one-hour wait was over. This is the delegate's last complete answer.";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
 pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
 
@@ -1274,6 +1275,10 @@ impl Inner {
             }
             refusal = None;
         };
+        let reason = Some("background_wait_timeout".into());
+        let mut outcome = Outcome::new(DelegationStatus::Failed, reason);
+        let (item, text) = self.waiting_answer(child, expired.turn.turn).await.unzip();
+        (outcome.item, outcome.excerpt) = (item, text.unwrap_or_default());
         let mut state = self.state.lock();
         if let Some(run) = state.runs.get_mut(&child).filter(|run| {
             Some(run.rec.generation) == expired.key.generation && run.background_epoch == epoch
@@ -1282,16 +1287,29 @@ impl Inner {
                 run.pending_expiry = Some(expired);
                 return;
             }
-            self.begin_durable_settlement_with(
-                &mut state,
-                child,
-                Outcome::new(
-                    DelegationStatus::Failed,
-                    Some("background_wait_timeout".into()),
-                ),
-                Some(expired),
-            );
+            self.begin_durable_settlement_with(&mut state, child, outcome, Some(expired));
         }
+    }
+
+    /// The answer of the last turn of `child`, if that turn completed, after a line of Fleet.
+    /// `start` is the turn that opened the wait: a job was open at its end.
+    async fn waiting_answer(&self, child: SessionId, start: TurnId) -> Option<(ItemId, String)> {
+        let store = &self.deps.store;
+        let page = store.read(move |conn| items::page_before(conn, child, None, PROGRESS_SCAN));
+        let page = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, page).await;
+        let rows = page.ok()?.ok()?.rows;
+        // Read after the items: a turn that ended in between has no item here.
+        let row = self.sessions.get(child).await.ok()?;
+        let last = row.last_turn?;
+        (last.outcome == TurnOutcome::Completed).then_some(())?;
+        let (item, answer) = rows.iter().rev().map(|row| &row.item).find_map(|item| {
+            let own = item.turn == Some(last.turn) && item.parent.is_none();
+            Some((item.id, message_text(item).filter(|_| own)?))
+        })?;
+        let open = last.turn == start || !row.background.is_empty();
+        let mark = ["", " It may be not final: a job was still open."][usize::from(open)];
+        let text = format!("{WAIT_OVER}{mark}\n\n{answer}");
+        Some((item, truncate_bytes(&text, MAX_RESULT_EXCERPT).to_owned()))
     }
 
     fn retire_expiry_probe(
