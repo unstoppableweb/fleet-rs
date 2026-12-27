@@ -34,6 +34,40 @@ pub(crate) fn built() -> ExtWorkers {
 static KILLS: Mutex<Vec<(u32, thread::ThreadId)>> = Mutex::new(Vec::new());
 static PANICS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static ATTEMPTS: Mutex<Vec<(u32, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
+static RELEASES: Mutex<Vec<(u32, oneshot::Receiver<()>)>> = Mutex::new(Vec::new());
+
+pub(crate) fn hold_release(worker: &Worker) -> oneshot::Sender<()> {
+    let (release, wait) = oneshot::channel();
+    RELEASES.lock().push((worker.shared.child.pid(), wait));
+    release
+}
+
+pub(super) async fn before_release(pid: u32) {
+    let wait = {
+        let mut releases = RELEASES.lock();
+        let Some(index) = releases.iter().position(|entry| entry.0 == pid) else {
+            return;
+        };
+        releases.swap_remove(index).1
+    };
+    let _ = wait.await;
+}
+
+pub(super) fn attempted(pid: u32) {
+    let mut attempts = ATTEMPTS.lock();
+    if let Some(index) = attempts.iter().position(|entry| entry.0 == pid) {
+        let _ = attempts.swap_remove(index).1.send(());
+    }
+}
+
+pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
+    workers.supervisor.spawned_total()
+}
+
+pub(crate) fn end_idle(worker: &Worker) {
+    worker.shared.end(End::WorkerEnded);
+}
 
 #[cfg(target_os = "linux")]
 thread_local! {
@@ -747,7 +781,7 @@ async fn a_launch_that_is_cancelled_or_late_spawns_nothing() {
         if !late {
             stop.cancel();
         }
-        let slots = workers.slots.take().unwrap();
+        let slots = workers.slots.take(None).unwrap();
         assert!(launch(&workers, &spec, slots, stop, deadline).is_none());
         assert_eq!(workers.supervisor.spawned_total(), 0, "late: {late}");
         assert_eq!(free(&workers), (MAX_WORKERS, MAX_COMPILES));
@@ -761,7 +795,7 @@ async fn a_cancel_before_the_spawn_retry_starts_no_process() {
     let workers = workers(&script.program());
     let spec = SpawnSpec::new(&workers.program);
     let stop = CancellationToken::new();
-    let slots = workers.slots.take().unwrap();
+    let slots = workers.slots.take(None).unwrap();
     let busy = std::fs::OpenOptions::new()
         .write(true)
         .open(script.program())
@@ -892,4 +926,47 @@ fn the_kill_slows_down_and_logs_a_worker_once() {
         assert_eq!(output.lines().count(), 1);
         assert!(output.contains("pid=123"));
     });
+}
+
+#[tokio::test]
+async fn stop_requests_a_kill_at_one_second_when_the_worker_ignores_eof() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let shared = Arc::clone(&worker.shared);
+    tokio::time::pause();
+    let mut stop = Box::pin(worker.stop());
+    assert!(futures::poll!(&mut stop).is_pending());
+    tokio::time::advance(Duration::from_millis(999)).await;
+    assert!(futures::poll!(&mut stop).is_pending());
+    assert_eq!(shared.judge(), None);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert!(futures::poll!(&mut stop).is_ready());
+    assert_eq!(shared.judge(), Some(End::Stopped));
+    tokio::time::resume();
+    let status = tokio::time::timeout(LONG, shared.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.signal(), Some(9));
+    all_slots_return(&workers).await;
+}
+
+#[tokio::test]
+async fn a_locked_signal_gate_does_not_stop_the_kill_report_clock() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let (attempt, observed) = mpsc::channel();
+    ATTEMPTS.lock().push((worker.shared.child.pid(), attempt));
+    let mut advanced = false;
+    worker.shared.child.hold_gate(|| {
+        worker.shared.end(End::Stopped);
+        advanced = observed.recv_timeout(Duration::from_secs(5)).is_ok();
+        assert_eq!(free(&workers), (1, 1));
+    });
+    all_slots_return(&workers).await;
+    assert!(advanced, "the kill thread waited for the signal gate");
 }
