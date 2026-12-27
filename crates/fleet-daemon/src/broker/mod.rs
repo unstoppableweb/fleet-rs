@@ -756,6 +756,7 @@ impl SessionHooks for Hooks {
             if inner.state.lock().mail.contains_key(&session) {
                 inner.spawn_mail(session, true);
             }
+            inner.resume_held(session);
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 run.answer = answer;
                 run.notify_wake_undo();
@@ -783,6 +784,7 @@ impl SessionHooks for Hooks {
 
     fn may_start_again(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
+            inner.resume_held(session);
             inner.after_idle(session);
         }
     }
