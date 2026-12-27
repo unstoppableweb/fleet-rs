@@ -848,6 +848,7 @@ async fn a_wake_recorded_before_a_dispatch_does_not_resend_at_once_after_an_ambi
 }
 
 async fn check_mail_receipt(case: &str) {
+    use super::MailVerdict::{Sent, Unknown};
     use fleet_core::Change::{Keep, Set};
     let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
     let sender = Box::pin(rig.root()).await;
@@ -888,7 +889,9 @@ async fn check_mail_receipt(case: &str) {
     assert!(
         matches!(attempt.input.content.as_slice(), [ContentBlock::Text { text }] if text.ends_with("queued mail"))
     );
-    Box::pin(accept_mail_input(&rig, root, attempt.input.echo_id())).await;
+    let taken = case != "timeout";
+    let receipt = mail_receipt(attempt.input.echo_id(), taken);
+    Box::pin(acp_mail_event(&rig, root, receipt)).await;
     let sessions = &rig.kernel.sessions;
     let answer = |error| attempt.reply.send(Err(error)).unwrap();
     match case {
@@ -905,8 +908,8 @@ async fn check_mail_receipt(case: &str) {
         _ => answer(HarnessError::Closed),
     }
     mail_step("mail verdict", exiting).await.unwrap();
-    let sent = Some(super::MailVerdict::Sent);
-    assert_eq!(sample(), pending.map(|(id, at, _)| (id, at, sent)));
+    let verdict = Some(if taken { Sent } else { Unknown });
+    assert_eq!(sample(), pending.map(|(id, at, _)| (id, at, verdict)));
 
     guarded_mail(&rig, root, sender, "tail");
     let (mut next, _signal) = inner.gates.mail_spawned.arm(root);
@@ -914,6 +917,7 @@ async fn check_mail_receipt(case: &str) {
     finish.send(()).unwrap();
     mail_step("the worker exits", finished).await.unwrap();
     assert!(next.try_recv().is_err(), "{case}: the tail waits");
+    assert!(!has_mail_timer(&rig, root), "{case}: a timer");
     assert_eq!(mail_queue(&rig, root), ["tail"], "{case}: the head is gone");
     inner.after_idle(root);
     let tail = retry_dispatch(&mut attempts).await;
@@ -1983,6 +1987,7 @@ async fn a_store_write_failure_after_a_carrier_ack_consumes_the_claim() {
         if case == "refused" {
             // The refusal is not saved, so the turn is not free before the exit.
             let (finished, _signal) = rig.inner().gates.mail_finished.arm(alone);
+            rig.inner().state.lock().mail_waits.remove(&alone);
             rig.inner().after_idle(alone);
             mail_step("the wake ends", finished).await.unwrap();
             assert!(attempts.try_recv().is_err(), "sent before the exit");
@@ -1993,17 +1998,73 @@ async fn a_store_write_failure_after_a_carrier_ack_consumes_the_claim() {
             let exit = HarnessEvent::Exited { error: None };
             rig.probe.sink(alone).send(exit).await.unwrap();
             mail_step("the exit", sessions.mail_actor_ended(alone, &life)).await;
+            // The actor cannot save this submission: it answers `Ok`, and nothing goes.
+            let (finished, _signal) = rig.inner().gates.mail_finished.arm(alone);
+            sessions.lose_next_submission_ack();
             Box::pin(rig.resume(alone)).await;
-            for reply in [refused(), Ok(())] {
+            rig.inner().spawn_mail(alone, false);
+            mail_step("the lost save ends", finished).await.unwrap();
+            let late = Err(HarnessError::Timeout("start_turn").not_dispatched());
+            let closed = Err(HarnessError::Closed.not_dispatched());
+            let last = super::notice::MAX_RESUME_RETRIES;
+            for (tries, reply) in [(2, late), (3, closed), (last, refused())] {
                 assert_eq!(mail_queue(&rig, alone), [case]);
-                rig.inner().spawn_mail(alone, false);
+                rig.inner().state.lock().mail_tries.insert(alone, tries);
+                end_mail_timer(&rig, alone).await;
                 send_mail_once(&rig, alone, &mut attempts, reply).await;
             }
+            let (mut spawned, _signal) = rig.inner().gates.mail_spawned.arm(alone);
+            end_mail_timer(&rig, alone).await;
+            assert!(spawned.try_recv().is_err(), "no end");
+            // A new process starts the tries again.
+            Box::pin(sessions.park(alone)).await.unwrap();
+            Box::pin(rig.resume(alone)).await;
+            let asks = rig.inner().state.lock().mail_tries.get(&alone).copied();
+            assert_eq!(asks, Some(0));
+            rig.inner().spawn_mail(alone, false);
+            send_mail_once(&rig, alone, &mut attempts, Ok(())).await;
         }
         assert_eq!(mail_queue(&rig, alone), Vec::<String>::new());
         assert_eq!(all_mail_notices(&rig, sender).await.len(), 1);
     }
     Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// After two refusals the actor ends the turn and answers `Ok`, but the mail did not go.
+#[tokio::test]
+async fn mail_beside_a_saved_notice_stays_after_two_refusals() {
+    let rig = Box::pin(Rig::new()).await;
+    let (_, child, mut attempts) = Box::pin(live_followup_fixture(&rig)).await;
+    let inner = rig.inner();
+    let sender = Box::pin(rig.root()).await;
+    commit_test_report(inner, child, sender).await;
+    rig.report(child, sender);
+    guarded_mail(&rig, child, sender, "a question");
+    let (finished, _signal) = inner.gates.mail_finished.arm(child);
+    inner.spawn_mail(child, false);
+    for _ in 0..2 {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_eq!(attempt.input.content.len(), 2, "the notice and the mail");
+        let late = HarnessError::Timeout("start_turn").not_dispatched();
+        attempt.reply.send(Err(late)).unwrap();
+    }
+    mail_step("the first worker exits", finished).await.unwrap();
+    assert_eq!(mail_queue(&rig, child), ["a question"]);
+    end_mail_timer(&rig, child).await;
+    send_mail_once(&rig, child, &mut attempts, Ok(())).await;
+    assert_eq!(mail_queue(&rig, child).len(), 0);
+    assert_eq!(all_mail_notices(&rig, sender).await.len(), 0);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Moves the clock of the test until the timer wakes the mail.
+async fn end_mail_timer(rig: &Rig, root: SessionId) {
+    assert!(has_mail_timer(rig, root), "a try without its wait");
+    wait_for("the mail timer ends", || async {
+        advance_retry_time(Duration::from_millis(250)).await;
+        (!has_mail_timer(rig, root)).then_some(())
+    })
+    .await;
 }
 
 async fn send_mail_once(
@@ -2014,6 +2075,11 @@ async fn send_mail_once(
 ) {
     let (finished, _signal) = rig.inner().gates.mail_finished.arm(root);
     let attempt = retry_dispatch(attempts).await;
+    if reply.is_ok() {
+        // The agent cancels the prompt, but it took it.
+        let cancelled = mail_receipt(attempt.input.echo_id(), false);
+        Box::pin(acp_mail_event(rig, root, cancelled)).await;
+    }
     attempt.reply.send(reply).unwrap();
     mail_step("the worker exits", finished).await.unwrap();
     assert!(attempts.try_recv().is_err(), "a second send");
@@ -24445,7 +24511,16 @@ async fn a_message_to_a_tab_waits_while_its_setting_is_refused() {
     let sessions = &rig.kernel.sessions;
     let edit = |id, model| sessions.update_settings(id, model, Keep, None, None);
     edit(tab, Set("fake-deep".into())).await.unwrap();
+    let inner = rig.inner();
+    let (taken, go) = inner.gates.mail_taken.arm(tab);
+    let (waiting, _read) = inner.gates.mail_timer_read.arm(tab);
     send_mail(&rig, peer, tab, "from a peer").await;
+    mail_step("the first try", taken).await.unwrap();
+    assert_eq!(inner.state.lock().mail_tries.get(&tab), Some(&0));
+    go.send(()).unwrap();
+    mail_step("the timer of the refused try", waiting)
+        .await
+        .unwrap();
     // Mail that only waits: a change of the settings gives it no turn.
     let waits = rig.root_with("fake:dispatch_gate=1").await;
     Box::pin(sessions.park(waits)).await.unwrap();
@@ -24456,6 +24531,7 @@ async fn a_message_to_a_tab_waits_while_its_setting_is_refused() {
     let (mut woken, _go) = rig.inner().gates.mail_spawned.arm(waits);
     edit(waits, Set("fake-deep".into())).await.unwrap();
     edit(tab, Reset).await.unwrap();
+    assert!(!has_mail_timer(&rig, tab), "the person goes first");
     assert!((next_turn(&rig, tab, &mut attempts).await).ends_with("from a peer"));
     assert!(woken.try_recv().is_err(), "it asked for no turn");
     assert_eq!(mail_queue(&rig, waits), ["it can wait"]);
@@ -24532,6 +24608,7 @@ async fn mail_wakes_a_delegate_after_its_run() {
         let child = rig.delegate(root, "fake:chunks=1,steer=1", prompt).await;
         send_mail(&rig, peer, child, "!limit 100\n!fail limit").await;
         send_mail(&rig, peer, child, "from a peer").await;
+        rig.inner().state.lock().mail_tries.insert(child, 9);
         let (timer, _timer) = rig.inner().gates.mail_timer_exited.arm(child);
         let (settled, go) = rig.inner().gates.settlement_published.arm(child);
         let (mut spawned, _go) = rig.inner().gates.mail_spawned.arm(child);
@@ -24544,6 +24621,8 @@ async fn mail_wakes_a_delegate_after_its_run() {
             timer.await.unwrap();
         }
         assert!(spawned.try_recv().is_err(), "a second message at the limit");
+        let tries = rig.inner().state.lock().mail_tries.get(&child).copied();
+        assert_eq!(tries, Some(0), "it still asks for a turn");
         assert_eq!(mail_queue(&rig, child).last().unwrap(), "from a peer");
         rig.kernel.shutdown().await;
     }

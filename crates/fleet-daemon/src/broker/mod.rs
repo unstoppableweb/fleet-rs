@@ -783,7 +783,11 @@ impl SessionHooks for Hooks {
 
     fn may_start_again(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
-            let asked = (inner.state.lock().mail_tries.get_mut(&session)).map(|n| *n = 0);
+            let asked = (inner.state.lock().mail_tries.get_mut(&session)).map(std::mem::take);
+            // The timer of a refused try could end before the person writes.
+            if asked > Some(0) {
+                inner.state.lock().mail_waits.remove(&session);
+            }
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 inner.arm_notice(session);
