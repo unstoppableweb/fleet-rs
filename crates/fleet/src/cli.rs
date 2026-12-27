@@ -1027,8 +1027,9 @@ pub(crate) enum RunCommand {
     /// Start a command that goes on after your turn, read its result, or stop it.
     ///
     /// For a local top-level session with full access, on Linux and macOS. The command runs in
-    /// this folder, which must be in the checkout of the session, with this PATH. It takes argv,
-    /// not a shell: use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
+    /// this folder, which must be in the checkout of the session. Fleet keeps only the absolute
+    /// entries of a supplied PATH. The command takes argv, not a shell: use
+    /// `-- env FOO=1 make test`, not `-- FOO=1 make test`.
     /// No message comes at its end: read the status with --get. A restart of Fleet stops it.
     /// If Fleet says that the job may have started, do not retry. Inspect the worktree.
     BackgroundCmd {
@@ -1039,8 +1040,8 @@ pub(crate) enum RunCommand {
         #[arg(long, value_name = "ID", conflicts_with_all = ["get", "argv", "timeout"])]
         stop: Option<String>,
         /// Stop the command after this time (at most 4h).
-        #[arg(long, value_name = "DURATION", default_value = "30m")]
-        timeout: String,
+        #[arg(long, value_name = "DURATION", default_value = "30m", value_parser = job_timeout)]
+        timeout: std::time::Duration,
         #[arg(last = true, required_unless_present_any = ["get", "stop"])]
         argv: Vec<String>,
     },
@@ -1052,6 +1053,15 @@ pub(crate) enum RunCommand {
         #[arg(default_value = "{}")]
         arguments: String,
     },
+}
+
+fn job_timeout(text: &str) -> Result<std::time::Duration, String> {
+    let end = fleet_client::when::after(text, fleet_core::Timestamp(0))?;
+    let limit = std::time::Duration::from_millis(end.as_millis().unsigned_abs());
+    if limit > std::time::Duration::from_hours(4) {
+        return Err("the longest time is 4h".into());
+    }
+    Ok(limit)
 }
 
 impl std::fmt::Debug for RunCommand {
