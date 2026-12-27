@@ -1,0 +1,16 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -95,10 +95,10 @@
+             return Err(StoreError::CopyRuns);
+         };
+         let made = copy();
+-        *self.failed.lock() = made.as_ref().err().map(|error| {
++        if let Err(error) = &made {
+             warn!(%error, "no new copy of the store");
+-            (error.to_string(), Timestamp::now())
+-        });
++            *self.failed.lock() = Some((error.to_string(), Timestamp::now()));
++        }
+         made
+     }
+ 

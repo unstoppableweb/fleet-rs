@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/daily_copy.rs
++++ b/crates/fleet-daemon/src/daily_copy.rs
+@@ -23,7 +23,7 @@
+         if due(&Zoned::now(), at, [store.copier().status().taken_at, tried]) {
+             let store = store.clone();
+             match tokio::task::spawn_blocking(move || store.copier().copy(|| ())).await {
+-                Ok(Err(StoreError::CopyRuns)) => {}
++                Ok(Err(StoreError::CopyRuns)) => wait = RETRY,
+                 Ok(Err(StoreError::Refused(_) | StoreError::DiskFull(_))) => wait = RETRY,
+                 _ => tried = Some(Timestamp::now()),
+             }
