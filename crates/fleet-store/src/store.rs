@@ -427,7 +427,7 @@ impl Store {
             Some((authority.clone(), Arc::clone(&issuer_lock))),
         )?;
         // Under the issuer lock: no other daemon makes a copy now.
-        store.inner.copier.clean();
+        let _ = store.inner.copier.clean();
         Ok((store, ReservationIssuer::new(authority, issuer_lock)))
     }
 

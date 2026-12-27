@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail};
 use fleet_client::resolve_fleetd;
 use fleet_client::{BuildMatch, Client};
 use fleet_protocol::{
-    CallerKind, DaemonStatus, GithubAuth, GithubStatus, LeftoverReason, RateLimit,
+    CallerKind, DaemonStatus, GithubAuth, GithubStatus, LeftoverReason, RateLimit, RequestBody,
 };
 use serde::Serialize;
 
@@ -38,6 +38,15 @@ pub(crate) async fn run(ctx: &Ctx, command: DaemonCommand) -> Result<ExitCode> {
         DaemonCommand::Restart { timeout } => restart(ctx, Duration::from_secs(timeout))
             .await
             .map_err(|error| restart_error(error, &ctx.paths.home)),
+        DaemonCommand::CopyStore => {
+            ctx.client().await?.request(RequestBody::CopyStore).await?;
+            if ctx.json {
+                json(&serde_json::json!({ "status": "started" }))?;
+            } else {
+                line("started; `fleet daemon status` shows the result")?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         DaemonCommand::Limits { command } => super::limits::run(ctx, command).await,
         DaemonCommand::Settings { command } => super::settings::run(ctx, command).await,
     }

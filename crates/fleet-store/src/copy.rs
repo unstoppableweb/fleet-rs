@@ -64,16 +64,31 @@ impl Copier {
         drop(self.counters.copying.lock());
     }
 
-    /// Removes what is left of a copy that did not finish.
-    pub(crate) fn clean(&self) {
+    /// Removes what is left of a copy that did not finish. Refuses a `copies`
+    /// that is not a private folder, and leaves it as it is.
+    pub(crate) fn clean(&self) -> Result<()> {
+        let folder = self.db.with_file_name("copies");
+        if fs::symlink_metadata(&folder).is_err() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        crate::backup::private_folder(&folder).map_err(|error| {
+            let must = "must be a folder of this user with mode 0700, and no link";
+            StoreError::Refused(format!("`copies` in the data folder {must} ({error})"))
+        })?;
         for end in ["db.part", "db.part-journal"] {
             let _ = fs::remove_file(self.path().with_extension(end));
         }
+        Ok(())
     }
 
     /// Makes a copy. This takes minutes: call it from `spawn_blocking`.
-    pub fn copy(&self) -> Result<()> {
-        self.write(FREE, LOG, || (), File::sync_all)
+    /// `look` runs again and again in that time.
+    pub fn copy(&self, look: impl FnMut() + Send + 'static) -> Result<()> {
+        if self.counters.copying.is_locked() {
+            return Err(StoreError::Refused("a copy of the store runs".into())); // no failure
+        }
+        self.write(FREE, LOG, look, File::sync_all)
             .inspect_err(|error| {
                 warn!(%error, "no new copy of the store");
                 *self.failed.lock() = Some((error.to_string(), Timestamp::now()));
@@ -94,7 +109,7 @@ impl Copier {
         if self.stop.load(Relaxed) {
             return Err(StoreError::Closed);
         }
-        self.clean(); // before the look at the free disk
+        self.clean()?; // before the look at the free disk
         let db = self.db.display().to_string();
         let size = mb(&db);
         room(&db, size + size / 5 + min_free, LOG_START)?;
@@ -132,7 +147,7 @@ impl Copier {
             Ok(fs::rename(&part, &done)?)
         });
         if let Err(error) = made {
-            self.clean();
+            let _ = self.clean();
             return Err(reason.lock().take().unwrap_or(error));
         }
         let seconds = clock.elapsed().as_secs();
@@ -202,6 +217,13 @@ mod tests {
         (live, Copier { db, ..rest })
     }
 
+    fn folder(dir: &Path, name: &str, mode: u32) -> PathBuf {
+        let folder = dir.join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+        folder
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let files = fs::read_dir(dir.join("copies")).unwrap();
         let name = |file: io::Result<fs::DirEntry>| file.unwrap().file_name();
@@ -225,11 +247,9 @@ mod tests {
             let sql = "DELETE FROM t WHERE k > 9000; UPDATE t SET v = 'new'; \
                  PRAGMA wal_checkpoint(PASSIVE);";
             live.execute_batch(sql).unwrap();
-            let second = copier
-                .write(0, LOG, || (), File::sync_all)
-                .unwrap_err()
-                .to_string();
+            let second = copier.copy(|| ()).unwrap_err().to_string();
             assert_eq!(second, "refused: a copy of the store runs");
+            assert_eq!(copier.status().failed, None, "no failure to show");
             drop(go);
             copy.join().unwrap().unwrap();
             at
@@ -314,10 +334,38 @@ mod tests {
         assert_eq!(names(dir.path()), ["fleet.db"], "gone before the look");
     }
 
+    #[test]
+    fn a_link_in_place_of_the_folder_is_refused_and_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_live, copier) = fill(dir.path());
+        let other = folder(dir.path(), "other", 0o700);
+        fs::write(other.join("fleet.db.part"), "mine").unwrap();
+        std::os::unix::fs::symlink(&other, dir.path().join("copies")).unwrap();
+        let refused = copier.copy(|| ()).unwrap_err().to_string();
+        assert!(refused.contains("mode 0700, and no link"), "{refused}");
+        assert_eq!(copier.status().failed, Some(refused));
+        assert!(dir.path().join("copies").is_symlink());
+        assert_eq!(names(dir.path()), ["fleet.db.part"], "nothing deleted");
+    }
+
+    #[test]
+    fn a_folder_with_a_wider_mode_is_refused_and_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_live, copier) = fill(dir.path());
+        let copies = folder(dir.path(), "copies", 0o755);
+        fs::write(copies.join("fleet.db.part"), "mine").unwrap();
+        let refused = copier.copy(|| ()).unwrap_err().to_string();
+        assert!(refused.contains("mode 0700, and no link"), "{refused}");
+        assert_eq!(copier.status().failed, Some(refused));
+        let mode = fs::metadata(&copies).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "not changed");
+        assert_eq!(names(dir.path()), ["fleet.db.part"], "nothing deleted");
+    }
+
     #[tokio::test]
     async fn a_start_and_the_close_of_the_store_leave_no_half_copy() {
         let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("copies")).unwrap();
+        folder(dir.path(), "copies", 0o700);
         for left in ["fleet.db", "fleet.db.part", "fleet.db.part-journal"] {
             fs::write(dir.path().join("copies").join(left), "left").unwrap();
         }
@@ -342,7 +390,7 @@ mod tests {
         assert!(!open.copier().counters.copying.is_locked());
         assert!(copy.join().unwrap().is_err());
         assert_eq!(names(dir.path()), ["fleet.db"], "after the close");
-        assert!(matches!(open.copier().copy(), Err(StoreError::Closed)));
+        assert!(matches!(open.copier().copy(|| ()), Err(StoreError::Closed)));
         assert!(open.copier().status().failed.is_some());
     }
 }
