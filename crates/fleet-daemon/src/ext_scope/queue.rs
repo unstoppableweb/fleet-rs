@@ -52,6 +52,43 @@ impl Kernel {
 }
 
 impl Queue {
+    async fn choose(
+        workers: &ExtWorkers,
+        id: &str,
+    ) -> (Dispatch, OwnedMutexGuard<Option<Running>>) {
+        'choose: loop {
+            let mut choice = None;
+            for place in workers.dispatch.iter() {
+                if let Ok(mut slot) = Arc::clone(&place.0).try_lock_owned() {
+                    Dispatch::remove_ended(&mut slot);
+                    let other = slot.as_ref().is_none_or(|held| held.attempt.id != id);
+                    let rank = (other, slot.as_ref().map(|held| held.last));
+                    if choice.as_ref().is_none_or(|(best, _, _)| rank < *best) {
+                        choice = Some((rank, place, slot));
+                    }
+                } else if place.1.lock().iter().any(|held| held == id) {
+                    drop(choice);
+                    drop(place.0.lock().await);
+                    continue 'choose;
+                }
+            }
+            if let Some((_, place, slot)) = choice {
+                let mut claims = place.1.lock();
+                claims.clear();
+                claims.push(id.into());
+                if let Some(old) = slot.as_ref().filter(|held| held.attempt.id != id) {
+                    claims.push(old.attempt.id.clone());
+                }
+                return (place.clone(), slot);
+            }
+            let [first, second] = workers.dispatch.as_ref();
+            tokio::select! {
+                _ = first.0.lock() => {}
+                _ = second.0.lock() => {}
+            }
+        }
+    }
+
     pub(super) fn reserve(self: &Arc<Self>, id: &str) -> ServiceResult<Charge> {
         let bytes = MAX_COMPONENT + MAX_FRAME;
         let mut usage = self.usage.lock();
@@ -75,14 +112,14 @@ impl Queue {
         kernel: &Kernel,
         ctx: &RequestCtx,
         call: &Admission,
-        dispatch: &Dispatch,
-    ) -> Result<(OwnedMutexGuard<Option<Running>>, Instant), WorkerError> {
+        workers: &ExtWorkers,
+    ) -> Result<(Dispatch, OwnedMutexGuard<Option<Running>>, Instant), WorkerError> {
         let limit = Instant::now() + QUEUE_LIMIT;
         let deadline = call.deadline.unwrap_or(limit).min(limit);
         let denied = WorkerError::Denied {
             may_have_run: false,
         };
-        let slot = tokio::select! {
+        let (dispatch, slot) = tokio::select! {
             biased;
             () = kernel.deps.shutdown.cancelled() => return Err(WorkerError::Ended {
                 cause: End::Stopped, may_have_run: false,
@@ -92,13 +129,13 @@ impl Queue {
             () = tokio::time::sleep_until(deadline) => return Err(WorkerError::Busy),
             slot = async {
                 let _head = self.head.lock().await;
-                Arc::clone(&dispatch.0).lock_owned().await
+                Self::choose(workers, &call.scope.approval.id).await
             } => slot,
         };
         if Instant::now() >= deadline {
             return Err(WorkerError::Busy);
         }
-        Ok((slot, deadline))
+        Ok((dispatch, slot, deadline))
     }
 }
 

@@ -11631,6 +11631,13 @@ from submission, or less if its deadline is earlier. Expiry returns `Busy`
 without a start. A caller that leaves gives up its turn. Shutdown wakes all
 waiters. These limits do not change the deadline of a sent exchange.
 
+The pool has two dispatch places. Reserve the place for the same extension
+ID, even if it is busy. For a different ID, use an empty place first. If
+neither place is empty, replace the least recently used idle worker.
+If both places are busy, wait for either one. Check again after each wake.
+Keep the selected place locked from the choice through the job. Thus another
+job cannot use a worker between the idle check and replacement.
+
 The same deadline applies to the caller check after handoff and to the
 second check after a version change stops the old worker. Neither check
 gets a new time allowance. On expiry, release dispatch and return `Busy`
@@ -11649,6 +11656,12 @@ The daemon checks the caller and the scope when it writes the first byte of
 `open` or `invoke` and again when it accepts the tool reply. A lower permission
 mode blocks the reply but does not close the store. The daemon never repeats
 a sent call.
+
+Keep up to four stores per worker in order of last use. Close retired stores
+first. For a fifth session, close the least recently used store under the
+same exclusive lock. Wait for a successful close before opening a new store.
+If the close fails, end the worker without sending the new call. A session
+that returns after replacement starts with an empty store.
 
 The caller waits for exclusive dispatch. If it leaves while waiting, no job
 starts. After handoff, a daemon task owns the lock, the start and the exchange.
@@ -11681,10 +11694,12 @@ calls. The daemon removes the old stores and closes the input. It waits up to
 one second for the worker permit, then requests a kill if necessary. It checks
 the caller again before the new start. A slot reserves the extension ID across
 all versions until the reaper confirms exit, even after dispatch removes the
-worker. A free second slot does not permit overlap. A new version before release gets
-`Busy` without running. A warning names the extension that still holds its slot.
-During replacement, dispatch keeps the extension ID even when it has no
-worker. Another extension gets `Busy` there until the replacement starts.
+worker. A free second slot does not permit overlap. A warning names the
+extension that still holds its slot. Wait for a worker or compile permit
+only until the original queue deadline. Check the caller again after each
+wake. On expiry return `Busy` without running. If the caller loses permission
+or the start fails, release the empty dispatch place for any extension.
+This does not release a process permit or repeat a failed start.
 Withdrawal does not interrupt a start in progress. The compile can serve
 another session, but the retired scope cannot open a store.
 
@@ -11736,10 +11751,11 @@ macOS). The program is the regular file `fleet-ext-host` beside the daemon
 binary. There is no `PATH` search. The worker gets its parent's pid as the only
 argument, an empty environment, `/` as its directory and no stderr.
 
-- **Slots.** At most two workers and one compile. A start without a free slot is
-  refused. A worker slot comes back only on the confirmed exit of the process,
-  or when no process was started. A compile slot also comes back after a
-  successful compile. A lost exit status keeps the slot until the daemon stops.
+- **Slots.** At most two workers and one compile. A direct start outside the
+  queue returns `Busy` if no slot is free. A worker slot comes back only on
+  confirmed exit or proof that no process started. A compile slot also
+  comes back after a successful compile. A lost exit status keeps the slot
+  until the daemon stops.
 - **Watchdog.** One thread per worker checks the limits every 20 ms. The worker
   gets no input before the first good check. If no check was possible for two
   seconds during a start or an exchange, the worker ends, and a later good

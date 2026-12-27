@@ -721,23 +721,23 @@ struct Calls {
 
 impl Calls {
     fn new() -> Self {
+        let workers = crate::ext_worker::tests::built();
         Self {
-            workers: crate::ext_worker::tests::built(),
-            dispatch: Dispatch::default(),
+            dispatch: workers.dispatch[0].clone(),
+            workers,
         }
+    }
+
+    async fn hold_notes(&self) -> OwnedMutexGuard<Option<Running>> {
+        let slot = Arc::clone(&self.dispatch.0).lock_owned().await;
+        self.dispatch.1.lock().push("notes".into());
+        slot
     }
 
     async fn invoke(&self, rig: &Fixture) -> Result<Value, WorkerError> {
         let ctx = rig.ctx();
         let call = rig.call(&ctx).await.unwrap();
-        self.dispatch
-            .invoke(&self.workers, &rig.kernel, &ctx, call)
-            .await
-    }
-
-    async fn count(&self, rig: &Fixture, expected: &str) {
-        let reply = self.invoke(rig).await.unwrap();
-        assert_eq!(reply["output"]["tool"]["Ok"], expected, "{reply}");
+        self.workers.invoke(&rig.kernel, &ctx, call).await
     }
 
     async fn another(&self, rig: &Fixture, name: &str) -> Result<Value, WorkerError> {
@@ -747,9 +747,12 @@ impl Calls {
             .admit_extension(&ctx, name, "add", &json!({}))
             .await
             .unwrap();
-        self.dispatch
-            .invoke(&self.workers, &rig.kernel, &ctx, call)
-            .await
+        self.workers.invoke(&rig.kernel, &ctx, call).await
+    }
+
+    async fn count(&self, rig: &Fixture, expected: &str) {
+        let reply = self.invoke(rig).await.unwrap();
+        assert_eq!(reply["output"]["tool"]["Ok"], expected, "{reply}");
     }
 
     async fn leave_at(&self, rig: &Fixture, gate: &Gate) {
@@ -776,11 +779,7 @@ impl Calls {
         let replacement = rig.call(&ctx).await.unwrap();
         assert!(first.retired.is_cancelled());
         assert_ne!(first.activation, replacement.scope.activation);
-        let mut next =
-            Box::pin(
-                self.dispatch
-                    .invoke(&self.workers, &rig.kernel, &ctx, replacement),
-            );
+        let mut next = Box::pin(self.workers.invoke(&rig.kernel, &ctx, replacement));
         assert!(futures::poll!(next.as_mut()).is_pending());
         release.send(()).unwrap();
         assert_eq!(old.await, denied(true));
@@ -902,7 +901,7 @@ async fn a_waiting_head_blocks_a_free_worker_but_not_the_second_call_deadline() 
 
     let rig = approved().await;
     let calls = Calls::new();
-    let other = Dispatch::default();
+    let other = &calls.workers.dispatch[1];
     rig.kernel
         .queue()
         .workers
@@ -918,11 +917,10 @@ async fn a_waiting_head_blocks_a_free_worker_but_not_the_second_call_deadline() 
         .admit_extension(&ctx, &entry.name, "add", &json!({}))
         .await
         .unwrap();
-    let occupied = calls.dispatch.0.lock().await;
+    let occupied = calls.hold_notes().await;
     pause();
-    let dispatch = &calls.dispatch;
-    let mut head = Box::pin(dispatch.invoke(workers, &rig.kernel, &ctx, first));
-    let mut behind = Box::pin(other.invoke(workers, &rig.kernel, &ctx, second));
+    let mut head = Box::pin(workers.invoke(&rig.kernel, &ctx, first));
+    let mut behind = Box::pin(workers.invoke(&rig.kernel, &ctx, second));
     assert!(futures::poll!(head.as_mut()).is_pending());
     assert!(futures::poll!(behind.as_mut()).is_pending());
     assert!(
@@ -946,9 +944,8 @@ async fn shutdown_wakes_the_head_and_the_call_behind_it_without_a_start() {
     let rig = approved().await;
     let calls = Calls::new();
     let ctx = rig.ctx();
-    let dispatch = &calls.dispatch;
-    let _occupied = dispatch.0.lock().await;
-    let invoke = |call| dispatch.invoke(&calls.workers, &rig.kernel, &ctx, call);
+    let _occupied = calls.hold_notes().await;
+    let invoke = |call| calls.workers.invoke(&rig.kernel, &ctx, call);
     let mut head = Box::pin(invoke(rig.call(&ctx).await.unwrap()));
     let mut next = Box::pin(invoke(rig.call(&ctx).await.unwrap()));
     assert!(futures::poll!(head.as_mut()).is_pending());
@@ -973,11 +970,10 @@ async fn an_earlier_deadline_wins_even_if_the_worker_is_free_at_the_next_poll() 
     let mut ctx = rig.ctx();
     ctx.meta.deadline_ms = Some(250);
     let call = rig.call(&ctx).await.unwrap();
-    let dispatch = &calls.dispatch;
-    let occupied = dispatch.0.lock().await;
+    let occupied = calls.hold_notes().await;
     pause();
     advance(Duration::from_millis(200)).await;
-    let mut waiting = Box::pin(dispatch.invoke(&calls.workers, &rig.kernel, &ctx, call));
+    let mut waiting = Box::pin(calls.workers.invoke(&rig.kernel, &ctx, call));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     advance(Duration::from_millis(51)).await;
     drop(occupied);
@@ -1163,8 +1159,7 @@ async fn a_waiter_gets_the_worker_end_reason_but_never_ran() {
             ready = sent => ready.unwrap(),
             result = &mut first => panic!("invoke ended before the pause: {result:?}"),
         }
-        let dispatch = &calls.dispatch;
-        let mut waiting = Box::pin(dispatch.invoke(&calls.workers, &other.kernel, &ctx, next));
+        let mut waiting = Box::pin(calls.workers.invoke(&other.kernel, &ctx, next));
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         end(cause);
         let ended = |may_have_run| {
@@ -1241,6 +1236,17 @@ async fn a_fifth_session_closes_only_the_least_recently_used_store() {
     calls.count(&fourth, "2").await;
     calls.count(&second, "1").await;
     assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+    {
+        let mut slot = calls.dispatch.0.lock().await;
+        let running = slot.as_mut().unwrap();
+        let close = json!({"op":"close", "scope":running.stores[0].key});
+        assert_eq!(running.worker.exchange(&close).await.unwrap()["ok"], true);
+    }
+    assert_eq!(
+        calls.invoke(&fifth).await,
+        Err(WorkerError::Refused(json!({"error":"scope"})))
+    );
+    assert!(calls.dispatch.0.lock().await.is_none());
     for rig in [first, second, third, fourth, fifth] {
         rig.kernel.shutdown().await;
     }
@@ -1272,11 +1278,8 @@ async fn a_waiting_extension_can_use_the_place_of_a_failed_worker() {
             ready = sent => ready.unwrap(),
             result = &mut first => panic!("invoke ended before the pause: {result:?}"),
         }
-        let mut next = Box::pin(
-            calls
-                .dispatch
-                .invoke(&calls.workers, &rig.kernel, &ctx, other),
-        );
+        let _busy = calls.workers.dispatch[1].0.lock().await;
+        let mut next = Box::pin(calls.workers.invoke(&rig.kernel, &ctx, other));
         assert!(futures::poll!(next.as_mut()).is_pending());
         end(cause);
         assert_eq!(
@@ -1303,12 +1306,10 @@ async fn a_failed_update_leaves_the_empty_place_free_for_another_extension() {
     let mut update = rig.call(&ctx).await.unwrap();
     update.component = Bytes::from_static(b"not a component");
     assert_eq!(
-        calls
-            .dispatch
-            .invoke(&calls.workers, &rig.kernel, &ctx, update)
-            .await,
+        calls.workers.invoke(&rig.kernel, &ctx, update).await,
         Err(WorkerError::Refused(json!({"error":"compile"})))
     );
+    let _busy = calls.workers.dispatch[1].0.lock().await;
     let reply = calls.another(&rig, &entry.name).await.unwrap();
     assert_eq!(reply["output"]["tool"]["Ok"], "1");
     rig.kernel.shutdown().await;
@@ -1339,6 +1340,7 @@ async fn a_lower_mode_during_drain_prevents_the_replacement_start() {
     let other = approved().await;
     let entry = Fixture::install(&other.kernel, other.dir.path(), "another").await;
     other.enable(&entry).await;
+    let _busy = calls.workers.dispatch[1].0.lock().await;
     let reply = calls.another(&other, &entry.name).await.unwrap();
     assert_eq!(reply["output"]["tool"]["Ok"], "1");
     other.kernel.shutdown().await;
@@ -1346,59 +1348,101 @@ async fn a_lower_mode_during_drain_prevents_the_replacement_start() {
 }
 
 #[tokio::test]
+async fn the_second_worker_waits_for_the_compile_permit() {
+    use crate::ext_worker::tests::{built, spawned};
+
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        ctx: &ctx,
+        scope: &scope,
+    };
+    let mut workers = built();
+    workers.pause_start = Some(rig.id);
+    let (reached, release) = DURING_START.arm(rig.id);
+    let mut first = Box::pin(workers.start(&COMPONENT));
+    tokio::select! {
+        ready = reached => ready.unwrap(),
+        result = &mut first => panic!("start ended before the pause: {result:?}"),
+    }
+    let deadline = Instant::now() + fleet_protocol::extension::QUEUE_LIMIT;
+    let attempt = workers.attempt(&scope.approval.id, &scope.approval.digest);
+    let mut next =
+        Box::pin(workers.start_for(Some(&attempt), &COMPONENT, Some((&caller, deadline))));
+    assert!(futures::poll!(next.as_mut()).is_pending());
+    assert_eq!(spawned(&workers), 1);
+    release.send(()).unwrap();
+    let _first = first.await.unwrap();
+    let _second = next.await.unwrap();
+    assert_eq!(spawned(&workers), 2);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_free_second_slot_cannot_start_another_version_before_release() {
     use crate::ext_worker::tests::{all_slots_return, hold_release, spawned};
+    use tokio::time::{Duration, advance, pause, resume};
 
     let rig = approved().await;
     let calls = Calls::new();
     calls.count(&rig, "1").await;
-    let release = {
+    let (notice, release) = {
         let slot = calls.dispatch.0.lock().await;
-        hold_release(&slot.as_ref().unwrap().worker)
+        let worker = &slot.as_ref().unwrap().worker;
+        (worker.end_notice(), hold_release(worker))
     };
     rig.update_and_approve().await;
-    for _ in 0..2 {
-        assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
+    let ctx = rig.ctx();
+    let first = rig.call(&ctx).await.unwrap();
+    let mut next = Box::pin(calls.workers.invoke(&rig.kernel, &ctx, first));
+    tokio::select! {
+        () = notice => {}
+        result = &mut next => panic!("update ended before drain: {result:?}"),
+    }
+    let call = rig.call(&ctx).await.unwrap();
+    pause();
+    let second = Box::pin(calls.workers.invoke(&rig.kernel, &ctx, call));
+    for mut waiting in [next, second] {
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        advance(Duration::from_secs(31)).await;
+        assert_eq!(waiting.await, Err(WorkerError::Busy));
         assert_eq!(spawned(&calls.workers), 1);
     }
+    resume();
     release.send(()).unwrap();
     all_slots_return(&calls.workers).await;
-    calls.count(&rig, "1").await;
-    assert_eq!(spawned(&calls.workers), 2);
     rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_busy_update_does_not_lose_its_place_to_another_extension() {
-    use crate::ext_worker::tests::{all_slots_return, hold_release, spawned};
+    use crate::ext_worker::tests::{hold_release, spawned};
 
     let rig = approved().await;
     let calls = Calls::new();
     calls.count(&rig, "1").await;
-    let release = {
+    let (notice, release) = {
         let slot = calls.dispatch.0.lock().await;
-        hold_release(&slot.as_ref().unwrap().worker)
+        let worker = &slot.as_ref().unwrap().worker;
+        (worker.end_notice(), hold_release(worker))
     };
     rig.update_and_approve().await;
-    assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
     let entry = Fixture::install(&rig.kernel, rig.dir.path(), "another").await;
     rig.enable(&entry).await;
-    let ctx = rig.ctx();
-    let other = rig
-        .kernel
-        .admit_extension(&ctx, &entry.name, "add", &json!({}))
-        .await
-        .unwrap();
-    let result = calls
-        .dispatch
-        .invoke(&calls.workers, &rig.kernel, &ctx, other)
-        .await;
-    assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
-    assert_eq!(result, Err(WorkerError::Busy));
-    assert_eq!(spawned(&calls.workers), 1);
+    let mut update = Box::pin(calls.invoke(&rig));
+    tokio::select! {
+        () = notice => {}
+        result = &mut update => panic!("update ended before drain: {result:?}"),
+    }
+    let result = calls.another(&rig, &entry.name).await.unwrap();
+    assert_eq!(result["output"]["tool"]["Ok"], "1");
+    assert!(futures::poll!(update.as_mut()).is_pending());
+    assert_eq!(spawned(&calls.workers), 2);
     release.send(()).unwrap();
-    all_slots_return(&calls.workers).await;
-    calls.count(&rig, "1").await;
+    assert_eq!(update.await.unwrap()["output"]["tool"]["Ok"], "1");
+    assert_eq!(spawned(&calls.workers), 3);
     rig.kernel.shutdown().await;
 }
 
@@ -1410,10 +1454,7 @@ async fn a_failed_start_returns_its_reason_once_per_call() {
         let ctx = rig.ctx();
         let mut call = rig.call(&ctx).await.unwrap();
         call.component = Bytes::from_static(b"not a component");
-        let result = calls
-            .dispatch
-            .invoke(&calls.workers, &rig.kernel, &ctx, call)
-            .await;
+        let result = calls.workers.invoke(&rig.kernel, &ctx, call).await;
         assert_eq!(
             result,
             Err(WorkerError::Refused(json!({"error":"compile"})))
@@ -1431,12 +1472,11 @@ async fn a_waiter_before_the_start_reservation_does_not_retry_a_failed_start() {
     let rig = approved().await;
     let calls = Calls::new();
     let ctx = rig.ctx();
-    let dispatch = &calls.dispatch;
     let invoke = |mut call: Admission| {
         call.component = Bytes::from_static(b"not a component");
-        dispatch.invoke(&calls.workers, &rig.kernel, &ctx, call)
+        calls.workers.invoke(&rig.kernel, &ctx, call)
     };
-    let occupied = dispatch.0.lock().await;
+    let occupied = calls.hold_notes().await;
     let mut first = Box::pin(invoke(rig.call(&ctx).await.unwrap()));
     let mut second = Box::pin(invoke(rig.call(&ctx).await.unwrap()));
     assert!(futures::poll!(first.as_mut()).is_pending());
@@ -1465,7 +1505,7 @@ async fn a_departing_waiter_returns_its_turn_without_an_invoke() {
             ..ctx.clone()
         };
         let call = rig.call(&ctx).await.unwrap();
-        let mut waiting = Box::pin(dispatch.invoke(&calls.workers, &rig.kernel, &ctx, call));
+        let mut waiting = Box::pin(calls.workers.invoke(&rig.kernel, &ctx, call));
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         if cancel {
             ctx.cancel.cancel();
@@ -1487,8 +1527,7 @@ async fn a_dropped_call_without_a_reply_ends_at_its_first_deadline_after_one_inv
     let mut call = rig.call(&ctx).await.unwrap();
     call.component = Bytes::from_static(b"x");
     let (workers, sent) = silent_invoke(rig.id);
-    let dispatch = Dispatch::default();
-    let mut invoke = Box::pin(dispatch.invoke(&workers, &rig.kernel, &ctx, call));
+    let mut invoke = Box::pin(workers.invoke(&rig.kernel, &ctx, call));
     let observed = tokio::select! {
         observed = sent => observed,
         result = &mut invoke => panic!("call ended before invoke: {result:?}"),
@@ -1497,7 +1536,7 @@ async fn a_dropped_call_without_a_reply_ends_at_its_first_deadline_after_one_inv
     observed.check().await;
     all_slots_return(&workers).await;
     assert_eq!(spawned(&workers), 1);
-    assert!(dispatch.0.lock().await.is_none());
+    assert!(workers.dispatch[0].0.lock().await.is_none());
     rig.kernel.shutdown().await;
 }
 
@@ -1516,11 +1555,7 @@ async fn a_tool_error_keeps_both_stores_but_a_trap_resets_only_one() {
             .admit_extension(&ctx, "notes", "add", &args)
             .await
             .unwrap();
-        calls
-            .dispatch
-            .invoke(&calls.workers, &rig.kernel, &ctx, call)
-            .await
-            .unwrap()
+        calls.workers.invoke(&rig.kernel, &ctx, call).await.unwrap()
     };
     assert_eq!(invoke("error").await["output"]["tool"]["Err"], "2");
     calls.count(&rig, "3").await;
@@ -1545,13 +1580,12 @@ async fn a_second_session_waiting_for_the_same_start_gets_its_failure() {
     first.component = Bytes::from_static(b"not a component");
     next.component = first.component.clone();
     let (reached, release) = DURING_START.arm(rig.id);
-    let dispatch = &calls.dispatch;
-    let mut start = Box::pin(dispatch.invoke(&calls.workers, &rig.kernel, &first_ctx, first));
+    let mut start = Box::pin(calls.workers.invoke(&rig.kernel, &first_ctx, first));
     tokio::select! {
         ready = reached => ready.unwrap(),
         result = &mut start => panic!("start ended before the pause: {result:?}"),
     }
-    let mut waiting = Box::pin(dispatch.invoke(&calls.workers, &other.kernel, &next_ctx, next));
+    let mut waiting = Box::pin(calls.workers.invoke(&other.kernel, &next_ctx, next));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     release.send(()).unwrap();
     let failure = Err(WorkerError::Refused(json!({"error":"compile"})));
@@ -1574,10 +1608,7 @@ async fn a_large_argument_starts_nothing() {
         .admit_extension(&ctx, "notes", "add", &args)
         .await
         .unwrap();
-    let result = calls
-        .dispatch
-        .invoke(&calls.workers, &rig.kernel, &ctx, call)
-        .await;
+    let result = calls.workers.invoke(&rig.kernel, &ctx, call).await;
     assert_eq!(result, denied(false));
     assert!(calls.dispatch.0.lock().await.is_none());
     rig.kernel.shutdown().await;

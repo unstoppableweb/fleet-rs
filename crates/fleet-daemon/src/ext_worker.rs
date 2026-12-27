@@ -82,6 +82,7 @@ pub(crate) struct Attempt {
 /// back only on proof, so a cancelled or panicked task returns nothing.
 #[derive(Debug, Clone)]
 struct Slots {
+    changed: Arc<tokio::sync::Notify>,
     workers: Arc<Semaphore>,
     compiles: Arc<Semaphore>,
     compiled: Arc<AtomicBool>,
@@ -121,6 +122,7 @@ impl Slots {
     fn compile_ended(&self) {
         if !self.compiled.swap(true, Ordering::AcqRel) {
             self.compiles.add_permits(1);
+            self.changed.notify_waiters();
         }
     }
 
@@ -131,6 +133,8 @@ impl Slots {
         if let Some(attempt) = &self.extension {
             extensions.retain(|held| !Arc::ptr_eq(held, attempt));
         }
+        drop(extensions);
+        self.changed.notify_waiters();
     }
 }
 
@@ -303,6 +307,7 @@ fn watch(shared: Arc<Shared>, sample: Sample, ready: &mpsc::Sender<()>) {
 /// Starts workers. One per daemon, because it owns the slots.
 #[derive(Debug, Clone)]
 pub struct ExtWorkers {
+    pub(crate) dispatch: Arc<[crate::ext_scope::Dispatch; MAX_WORKERS]>,
     #[cfg(test)]
     pub(crate) pause_start: Option<fleet_core::SessionId>,
     supervisor: Supervisor,
@@ -332,7 +337,9 @@ impl ExtWorkers {
             supervisor,
             program,
             pending: Arc::default(),
+            dispatch: Arc::default(),
             slots: Slots {
+                changed: Arc::default(),
                 workers: Arc::new(Semaphore::new(MAX_WORKERS)),
                 compiles: Arc::new(Semaphore::new(MAX_COMPILES)),
                 compiled: Arc::default(),
@@ -351,7 +358,7 @@ impl ExtWorkers {
 
     /// Starts a worker and compiles `component` in it, in at most [`START_LIMIT`].
     pub async fn start(&self, component: &[u8]) -> Result<Worker, WorkerError> {
-        self.start_for(None, component).await
+        self.start_for(None, component, None).await
     }
 
     pub(crate) fn attempt(&self, id: &str, digest: &str) -> Arc<Attempt> {
@@ -386,8 +393,8 @@ impl ExtWorkers {
         &self,
         extension: Option<&Arc<Attempt>>,
         component: &[u8],
+        check: Option<(&crate::ext_scope::CallerCheck<'_>, tokio::time::Instant)>,
     ) -> Result<Worker, WorkerError> {
-        let deadline = Instant::now() + self.start_limit;
         let ended = |cause| WorkerError::Ended {
             cause,
             may_have_run: false,
@@ -400,7 +407,27 @@ impl ExtWorkers {
         }) {
             return Err(WorkerError::EarlierWorker);
         }
-        let slots = self.slots.take(extension)?;
+        let slots = loop {
+            let changed = self.slots.changed.notified();
+            if self.stop.is_cancelled() {
+                return Err(ended(End::Stopped));
+            }
+            if check.is_some_and(|(_, limit)| tokio::time::Instant::now() >= limit) {
+                return Err(WorkerError::Busy);
+            }
+            match (self.slots.take(extension), check) {
+                (Err(WorkerError::Busy), Some((caller, limit))) => {
+                    tokio::select! {
+                        () = self.stop.cancelled() => return Err(ended(End::Stopped)),
+                        () = caller.withdrawn() => return Err(WorkerError::Denied { may_have_run: false }),
+                        () = tokio::time::sleep_until(limit) => return Err(WorkerError::Busy),
+                        () = changed => caller.before_start(limit).await?,
+                    }
+                }
+                (result, _) => break result?,
+            }
+        };
+        let deadline = Instant::now() + self.start_limit;
         let taken = slots.clone();
         // A start that ends early cancels the launch and ends the worker.
         let (workers, stop) = (self.clone(), self.stop.child_token());
@@ -561,6 +588,10 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    pub(crate) fn stop_after_refusal(&self) {
+        self.shared.end(End::Stopped);
+    }
+
     pub(crate) fn end_cause(&self) -> Option<End> {
         self.shared.judge().or_else(|| {
             self.shared
