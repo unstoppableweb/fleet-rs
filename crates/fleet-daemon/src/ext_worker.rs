@@ -51,6 +51,8 @@ pub enum End {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum WorkerError {
+    #[error("extension request too large")]
+    InvalidInput,
     #[error("extension busy, try again")]
     Busy,
     #[error("extension reply check busy (call may have run)")]

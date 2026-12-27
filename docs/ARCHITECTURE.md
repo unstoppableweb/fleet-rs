@@ -11863,9 +11863,10 @@ in `fleetd`. With `--install`, the script installs the worker before the daemon
 so the new daemon can find it at startup. A default install does not remove a
 worker from an earlier install or enable its use.
 
-**Extension admission.** On Linux and macOS, the same feature adds an admission
-check for a tool call. No request uses it yet. Each call binds one caller
-kind to one session ID, process identity and live generation.
+**Extension admission.** On Linux and macOS, the same feature adds a daemon
+service for discovery and tool calls. The socket does not advertise or accept
+`run_extension`. Direct kernel requests also remain closed. The service binds
+one caller kind to one session ID, process identity and live generation.
 
 | Check | Rule |
 | --- | --- |
@@ -11897,6 +11898,12 @@ object. After the read, the same plugin and activation must still have approval.
 Admission does not start a worker or authorize a later write. There is no
 panel caller.
 
+Discovery uses the same caller and selection checks. It starts no worker.
+An eligible caller can get an empty list if no approved probe is available.
+Read tool names, descriptions and object schemas only from the verified
+manifest. Allow up to 32 tools and 16 KiB per schema. Check the activation
+again before returning the metadata. A list grants no right to call a tool.
+
 **Extension queue.** One daemon service owns the worker pool. Before a read,
 reserve one of 32 waiting places and one of 16 for the extension across all
 versions. A session can hold at most two places per extension across versions.
@@ -11904,8 +11911,9 @@ Check all three limits and reserve 17 MiB of 128 MiB for the component and
 encoded arguments under one lock. Refuse a third call without a retry. Mark
 the session limit separately from other capacity limits. A second session
 can still take a place if the other limits permit it.
-The arguments can use at most 1 MiB. Reject excess work as `Busy` without a
-start. A blocking read keeps its reservation even if the caller leaves.
+The arguments can use at most 1 MiB. Reject an oversized object or escaped
+worker frame as `InvalidInput` before starting a worker. A blocking read keeps
+its reservation even if the caller leaves or the request expires.
 After the read, charge only the component and argument bytes. Return the
 place at handoff, but keep the byte charge until the job ends. A refusal
 returns both.
@@ -11913,6 +11921,7 @@ returns both.
 Use the receipt time for the request deadline. Allow up to 5 seconds for
 discovery or 60 seconds for a call. Use a shorter client limit if present.
 The target lookup, package read and all waits use this same deadline.
+Check it before submitting the read and before returning the admission.
 Check it again at the first byte of each `open` and `invoke`. An expired
 request cannot start another action. Let a sent exchange finish and
 discard a late reply. Never repeat the call.
@@ -11950,6 +11959,13 @@ The daemon checks the caller and the scope when it writes the first byte of
 `open` or `invoke` and again when it accepts the tool reply. A lower permission
 mode blocks the reply but does not close the store. The daemon never repeats
 a sent call.
+
+Return tool text with a flag for a tool error. Use fixed text for a trap or
+an oversized reply. Mark data as temporary. After the first `invoke` byte,
+report an unknown result if the caller loses permission or the reply is
+missing or invalid. Distinguish a busy reply check from a busy admission.
+Audit the caller kind, session, phase and result. Do not log input, output,
+credentials or unchecked names.
 
 Keep up to four stores per worker in order of last use. Close retired stores
 first. For a fifth session, close the least recently used store under the
