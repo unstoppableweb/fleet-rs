@@ -37,6 +37,19 @@ fn run_extension_rejects_bad_arguments_without_echoing_them() {
         let error = frame.decode_message::<ResponseBody>().unwrap_err();
         assert!(error.to_string().contains("invalid extension payload"));
         assert!(!error.to_string().contains("private-value"));
+
+        let malformed = json!({"type":"request","data":{"id":41,"body":{
+            "method":"run_extension","params":{"action":{"kind":"private-action"}}
+        }}});
+        let frame = Frame::encode_message(codec, &malformed).unwrap();
+        let failure = failure_of(ServerCodec::new(codec), codec, &frame.payload);
+        assert!(!failure.detail.contains("private-action"));
+        let response = failure.error_response().unwrap();
+        assert_eq!(response.id, 41);
+        let error = response.result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(error.message.contains("invalid extension payload"));
+        assert!(!error.message.contains("private-action"));
     }
 }
 
@@ -61,8 +74,16 @@ fn run_extension_frames_hide_payloads() {
         json!({"kind":"result","text":"private-result","is_error":true,"temporary":true}),
         json!({"kind":"invalid_input"}),
         json!({"kind":"unavailable"}),
+        json!({"kind":"busy"}),
+        json!({"kind":"session_busy"}),
+        json!({"kind":"earlier_worker"}),
+        json!({"kind":"start_failed"}),
+        json!({"kind":"component_refused"}),
         json!({"kind":"refused"}),
+        json!({"kind":"missing_session"}),
+        json!({"kind":"session_override"}),
         json!({"kind":"unknown"}),
+        json!({"kind":"reply_busy"}),
     ] {
         let raw = json!({"type":"response","data":{"id":7,"result":{"ok":{
             "type":"extension_outcome","data":outcome}}}});

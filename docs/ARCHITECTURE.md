@@ -11791,9 +11791,19 @@ so the new daemon can find it at startup. A default install does not remove a
 worker from an earlier install or enable its use.
 
 **Extension admission.** On Linux and macOS, the same feature adds an admission
-check for a tool call. No request uses it yet. The daemon verifies the local
-peer, the credential and a live full-access session with a dedicated process
-and a Fleet tool grant. The check reads but does not change stored approvals.
+check for a tool call. No request uses it yet. Each call binds one caller
+kind to one session ID, process identity and live generation.
+
+| Check | Rule |
+| --- | --- |
+| Local person | Only `Caller::Person` can select a target. Require an explicit session. Read its live generation from the daemon. Do not issue or accept an agent credential as proof for the person. |
+| Agent | Require the peer process tree and the current credential to identify the same session. Refuse any explicit target, even the agent's own ID. |
+| Claude only | Require a live Claude session for both caller kinds. A single process binding does not qualify another harness. |
+| Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse internal, remote and unverified callers. |
+
+Recheck the original binding after the package read, at dispatch and when
+accepting the reply. A reopened session cannot take over an earlier call.
+The check reads but does not change stored approvals.
 It can create a scope in the live session. Only the scope number, not a new
 number for each call, identifies the activation in the worker.
 It checks the session's own selection under the selection lock. The plugin must
