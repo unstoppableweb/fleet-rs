@@ -1259,6 +1259,8 @@ impl Inner {
                                 &authority,
                             )
                             .await?
+                        } else if e.unsent_cause == Some(UnsentCause::Shutdown) {
+                            return Err(ToolError::shutting_down());
                         } else {
                             return Err(e.into());
                         }
@@ -1291,6 +1293,10 @@ impl Inner {
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
         let mut st = self.state.lock();
+        // Held mail does not survive a restart. All mail of agents comes through here.
+        if self.closing() {
+            return Err(ToolError::shutting_down());
+        }
         self.check_caller_live(from)?;
         self.worktrees.check_mail_target(target)?;
         st.push_mail(

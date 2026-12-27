@@ -324,6 +324,9 @@ impl PreparedTurn {
 
 /// See the [module docs](self).
 pub trait SessionHooks: Send + Sync + 'static {
+    /// The agent of `session` is to read `text`: a message it sent is lost.
+    fn told(&self, _session: SessionId, _text: String) {}
+
     fn has_recovered_charge(&self, _session: SessionId) -> bool {
         false
     }

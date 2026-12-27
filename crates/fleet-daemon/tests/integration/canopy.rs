@@ -657,6 +657,7 @@ impl Rig {
             .with_ansi(false)
             .with_writer(capture.clone())
             .finish();
+        tempfile::keep_log_lines();
         let tracing = tracing::subscriber::set_default(subscriber);
         let db = Store::open(temp.path().join("fleet.db"), StoreConfig::default()).unwrap();
         let bus = EventBus::new(Epoch(1), BusConfig::default());
@@ -771,6 +772,8 @@ impl Rig {
             credentials.push(url.clone());
             credentials.extend(query(url).into_values());
         }
+        let log = String::from_utf8_lossy(&self.capture.0.lock()).into_owned();
+        assert!(log.contains("applied schema migration"), "no log capture");
         for token in credentials {
             for row in &rows {
                 assert_lacks(row, &token);
@@ -1525,6 +1528,7 @@ async fn kernel_dispatch_and_restart_use_one_shared_sealed_vault() {
         .with_ansi(false)
         .with_writer(capture.clone())
         .finish();
+    tempfile::keep_log_lines();
     let _tracing = tracing::subscriber::set_default(subscriber);
     let provider = Provider::new().await;
     let temp = tempfile::tempdir().unwrap();
@@ -1584,6 +1588,7 @@ async fn kernel_dispatch_and_restart_use_one_shared_sealed_vault() {
     for token in provider.tokens() {
         scan_files(temp.path(), &token);
     }
+    until(|| String::from_utf8_lossy(&capture.0.lock()).contains("worktree index ready")).await;
     kernel.shutdown().await;
     drop(kernel);
     let kernel = open().await.unwrap();
@@ -4858,6 +4863,7 @@ async fn canopy_turn_signal_fake_sessions_send_only_published_human_turns_includ
         .with_ansi(false)
         .with_writer(capture.clone())
         .finish();
+    tempfile::keep_log_lines();
     let _tracing = tracing::subscriber::set_default(subscriber);
     let kernel = fleet_daemon::test_support::open(
         Paths::new(temp.path().join("fleet")),
@@ -5073,6 +5079,7 @@ async fn canopy_turn_signal_fake_sessions_send_only_published_human_turns_includ
         .await
         .unwrap();
     until(|| kernel.deps.canopy.signal_counters().sent == 3).await;
+    until(|| String::from_utf8_lossy(&capture.0.lock()).contains("worktree index ready")).await;
     let status = kernel.status(0, 0).await.unwrap();
     assert_eq!(status.counters.canopy_signals_sent, 3);
     assert_eq!(status.counters.canopy_signals_failed, 0);

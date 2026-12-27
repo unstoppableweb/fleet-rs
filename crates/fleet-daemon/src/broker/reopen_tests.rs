@@ -1820,7 +1820,7 @@ async fn mail_beside_a_saved_report_follows_the_dispatch_verdict() {
         assert!(accepted.is_some(), "{case}: the report keeps its way");
         if unknown {
             let text = format!(
-                "Message to {root} ({case}): The agent may have it. Fleet will not send it again."
+                "Message to {root} ({case}): The agent may have it. No answer came. Look at its chat first."
             );
             want.push((UNKNOWN.to_owned(), text));
         } else if case != "sent" {
@@ -1888,8 +1888,9 @@ async fn mail_in_a_submission_that_panics_is_not_called_unsent() {
     assert_eq!(mail_queue(&rig, root), ["rider"], "the mail is not lost");
     super::Hooks(Arc::downgrade(inner)).session_ended(stopped(root));
     assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
-    let text =
-        format!("Message to {root} (rider): The agent may have it. Fleet will not send it again.");
+    let text = format!(
+        "Message to {root} (rider): The agent may have it. No answer came. Look at its chat first."
+    );
     assert_eq!(
         all_mail_notices(&rig, sender).await,
         [("delivery_unknown".to_owned(), text)]
@@ -2100,6 +2101,7 @@ async fn a_dropped_worker_on_each_side_of_may_send_settles_the_claim() {
             .with_writer(std::fs::File::create(&output).unwrap())
             .with_ansi(false)
             .finish();
+        tempfile::keep_log_lines();
         tracing::subscriber::with_default(subscriber, || drop(worker));
 
         assert!(!inner.state.lock().mail_claim_is_current(root, token));
@@ -2144,12 +2146,11 @@ async fn the_sender_of_lost_mail_is_told_once() {
             let text = format!("{case} {part} {}", "x".repeat(90));
             if let Some(code) = code {
                 let end = if code == LOST {
-                    "The agent did not get it."
+                    "The agent did not get it. It ended or was refused. You can send it again."
                 } else {
-                    "The agent may have it."
+                    "The agent may have it. No answer came. Look at its chat first."
                 };
                 let words = &text[..80];
-                let end = format!("{end} Fleet will not send it again.");
                 want.push((
                     code.to_owned(),
                     format!("Message to {root} ({words}): {end}"),
@@ -2310,13 +2311,19 @@ async fn mail_that_the_agent_may_have_is_never_called_unsent_later() {
         }
         assert_eq!(mail_queue(&rig, root), Vec::<String>::new(), "{case}");
         let (code, end) = if case == "never sent" {
-            ("held_turn_not_sent", "The agent did not get it.")
+            (
+                "held_turn_not_sent",
+                "The agent did not get it. It ended or was refused. You can send it again.",
+            )
         } else {
-            ("delivery_unknown", "The agent may have it.")
+            (
+                "delivery_unknown",
+                "The agent may have it. No answer came. Look at its chat first.",
+            )
         };
         want.push((
             code.to_owned(),
-            format!("Message to {root} ({case}): {end} Fleet will not send it again."),
+            format!("Message to {root} ({case}): {end}"),
         ));
     }
     assert_eq!(all_mail_notices(&rig, sender).await, want);
@@ -7646,7 +7653,7 @@ impl OverdueReport {
         let limits = inner.limits();
         let mut state = inner.state.lock();
         let batch = state.notices.get_mut(&self.receiver).unwrap();
-        let entries = batch.take_for_delivery(limits.notice_quiet);
+        let entries = batch.take_for_delivery(limits.notice_quiet, 32);
         batch.steer_out(TurnId::new(), text.into(), entries);
         text
     }
@@ -7724,7 +7731,7 @@ async fn notice_overdue_reports_a_lost_wake_and_a_held_send() {
         batch.hold_all();
         batch.delivering = true;
         let limits = report.rig.inner().limits();
-        batch.take_for_delivery(limits.notice_quiet)
+        batch.take_for_delivery(limits.notice_quiet, 32)
     };
     let before = report.rig.kernel.broker.tree_stats(report.root);
     let status = report.row().await["status"].clone();
@@ -13577,6 +13584,674 @@ async fn stored_notices(rig: &Rig, session: SessionId, codes: &[&str]) -> Vec<(S
     notices.collect()
 }
 
+/// Loses a message that the agent of `from` sent to `to`, and waits for its
+/// notice: the text that the agent is to read.
+async fn lose_message(rig: &Rig, from: SessionId, to: SessionId, text: &str) -> String {
+    let mail = super::state::Mail {
+        from,
+        text: text.into(),
+        authority: None,
+        may_have: false,
+    };
+    rig.inner().tell_senders(to, vec![(mail, false)]);
+    let end = "The agent did not get it. It ended or was refused. You can send it again.";
+    let line = format!("Message to {to} ({text}): {end}");
+    Box::pin(wait_for("the notice of the lost message", || async {
+        let told = stored_notices(rig, from, &["held_turn_not_sent"]).await;
+        told.iter().any(|(_, told)| *told == line).then_some(())
+    }))
+    .await;
+    line
+}
+
+/// Whether `session` has lines that wait and start no turn.
+fn lines_wait(rig: &Rig, session: SessionId) -> bool {
+    let state = rig.inner().state.lock();
+    let batch = state.notices.get(&session);
+    batch.is_some_and(|batch| !batch.is_empty() && !batch.has_news())
+}
+
+/// The texts of the turns of `session`, when `count` are over and the broker
+/// has handled the end of the last one.
+async fn texts_of_turns(rig: &Rig, session: SessionId, count: usize) -> Vec<String> {
+    let texts = Box::pin(wait_for("the turns are over", || async {
+        let texts = rig.user_texts(session).await;
+        let idle = rig.state(session).await == SessionState::Idle;
+        (texts.len() == count && idle).then_some(texts)
+    }))
+    .await;
+    rig.actor_idle(session).await;
+    drain_broker_events(rig.inner()).await;
+    Box::pin(wait_for("no delivery runs", || async {
+        let state = rig.inner().state.lock();
+        let batch = state.notices.get(&session);
+        batch.is_none_or(|batch| !batch.delivering).then_some(())
+    }))
+    .await;
+    texts
+}
+
+/// Two agents each lose messages to the other. All that comes together makes
+/// one turn. What is lost during that turn or after it waits for the person.
+#[tokio::test]
+async fn lost_messages_start_one_turn_until_somebody_else_starts_one() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let one = Box::pin(rig.root()).await;
+    let two = Box::pin(rig.root()).await;
+    for (from, to) in [(one, two), (two, one)] {
+        let mut lines = Vec::new();
+        for text in ["first", "second", "third"] {
+            lines.push(lose_message(&rig, from, to, text).await);
+        }
+        let (sending, release) = inner.gates.send.arm(from);
+        let broker = Arc::clone(inner);
+        let delivery = tokio::spawn(async move { broker.deliver_now(from).await });
+        mail_step("the turn has its lines", sending).await.unwrap();
+        lines.push(lose_message(&rig, from, to, "sent again").await);
+        release.send(()).unwrap();
+        assert_eq!(delivery.await.unwrap(), Some(Delivery::Delivered));
+        let texts = texts_of_turns(&rig, from, 1).await;
+        let list = lines[..3].join("\n- ");
+        assert_eq!(texts, [format!("3 updates from Fleet:\n- {list}")]);
+        assert_eq!(inner.deliver_now(from).await, Some(Delivery::Held));
+        assert!(lines_wait(&rig, from), "lost during the turn");
+
+        lines.push(lose_message(&rig, from, to, "and again").await);
+        assert_eq!(inner.deliver_now(from).await, Some(Delivery::Held));
+        assert!(lines_wait(&rig, from), "lost after the turn");
+        assert_eq!(rig.user_texts(from).await, texts);
+
+        rig.person_writes(from, "go on").await;
+        let texts = texts_of_turns(&rig, from, 2).await;
+        let list = lines[3..].join("\n- ");
+        let want = format!("[delegate update]\n2 updates from Fleet:\n- {list}\n\ngo on");
+        assert_eq!(texts[1], want);
+        // One notice for each message in the transcript, not more.
+        let told = stored_notices(&rig, from, &["held_turn_not_sent"]).await;
+        let told: Vec<_> = told.into_iter().map(|(_, text)| text).collect();
+        assert_eq!(told, lines);
+    }
+    // The person started a turn, so the next one starts a turn by itself.
+    rig.set_notice_quiet(0).await;
+    let line = lose_message(&rig, one, two, "new").await;
+    let texts = texts_of_turns(&rig, one, 3).await;
+    assert_eq!(texts[2], line);
+    assert_eq!(rig.user_texts(two).await.len(), 2);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The agent of `from` sends a message that `to` holds until its turn ends.
+/// With the answer set, the last check of the sender refuses it.
+async fn hold_message(
+    rig: &Rig,
+    from: SessionId,
+    to: SessionId,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
+    use crate::error::ServiceError;
+
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let check = Arc::clone(&refuse);
+    let guard: crate::reach::SendGuard = Arc::new(move || {
+        let refused = check.load(Ordering::Relaxed);
+        Box::pin(async move {
+            if refused {
+                return Err(ServiceError::conflict("refused in the test").not_sent());
+            }
+            Ok(())
+        })
+    });
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Session(SessionCaller {
+        session: Some(from),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    let input = TurnInput::text("again\n!wait\n");
+    let options = fleet_protocol::request::SendOptions::default();
+    let policy = (HoldPolicy::NextTurn, None);
+    let sessions = &rig.kernel.sessions;
+    let sent = sessions.submit_send(&ctx, to, input, options, Some(guard), policy);
+    assert!(Box::pin(sent).await.unwrap().1, "the message waits");
+    refuse
+}
+
+/// Two agents hold a message for each other in each of their turns, and the
+/// last check refuses each one. The message is prepared for a turn before, and
+/// that is no turn: each agent gets one turn of Fleet, and then all is quiet.
+#[tokio::test]
+async fn two_agents_that_refuse_each_other_get_one_turn_each() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let one = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    let two = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    for tab in [one, two] {
+        Box::pin(rig.send_into_wait(tab, "!wait")).await;
+    }
+    for (round, want) in [(1, Delivery::Delivered), (2, Delivery::Held)] {
+        let first = Box::pin(hold_message(&rig, one, two)).await;
+        let second = Box::pin(hold_message(&rig, two, one)).await;
+        first.store(true, Ordering::Relaxed);
+        second.store(true, Ordering::Relaxed);
+        for tab in [two, one] {
+            let steer = TurnInput::text("finish the turn");
+            rig.kernel.sessions.steer(tab, steer).await.unwrap();
+        }
+        for tab in [one, two] {
+            // One notice as the sender, one as the receiver.
+            Box::pin(wait_for("the notices of the refusals", || async {
+                let notices = stored_notices(&rig, tab, &["held_turn_not_sent"]).await;
+                (notices.len() == 2 * round).then_some(())
+            }))
+            .await;
+            rig.wait_state(tab, &SessionState::Idle).await;
+            rig.actor_idle(tab).await;
+        }
+        drain_broker_events(inner).await;
+        for tab in [one, two] {
+            let delivery = Box::pin(inner.deliver_now(tab)).await;
+            assert_eq!(delivery, Some(want), "round {round}");
+        }
+        if want == Delivery::Delivered {
+            for tab in [one, two] {
+                Box::pin(wait_for("the agent is in its turn", || async {
+                    rig.kernel.sessions.in_native_wait(tab).then_some(())
+                }))
+                .await;
+            }
+        }
+    }
+    for tab in [one, two] {
+        let texts = rig.user_texts(tab).await;
+        let by_fleet = texts.iter().filter(|text| text.starts_with("Message to "));
+        assert_eq!(by_fleet.count(), 1, "{texts:?}");
+        assert!(lines_wait(&rig, tab), "the second loss waits");
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// After a turn that a line started, only a turn that ran lets the next line
+/// start one. A start that the harness refuses is none. A compaction is one.
+/// A delegate that did not start is news at each time, as a report is.
+#[tokio::test]
+async fn only_a_turn_that_ran_lets_the_next_line_start_one() {
+    use fleet_core::event::Provenance;
+
+    let (rig, mut attempts) = Box::pin(retry_rig(8)).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    let ctx = RequestCtx::internal();
+    let other = Box::pin(rig.root()).await;
+
+    let gated = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
+    lose_message(&rig, gated, other, "first").await;
+    let (delivery, turn) = tokio::join!(Box::pin(inner.deliver_now(gated)), async {
+        let attempt = retry_dispatch(&mut attempts).await;
+        attempt.reply.send(Ok(())).unwrap();
+        attempt.turn
+    });
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    rig.turn_ended(gated, turn).await;
+    let send = Box::pin(sessions.send_turn(&ctx, gated, TurnInput::text("refused")));
+    let (sent, ()) = tokio::join!(send, async {
+        let attempt = retry_dispatch(&mut attempts).await;
+        let refused = Err(HarnessError::Unsupported("start"));
+        attempt.reply.send(refused).unwrap();
+    });
+    assert!(sent.is_err(), "the start is refused");
+    rig.actor_idle(gated).await;
+    let row = sessions.get(gated).await.unwrap();
+    assert_eq!(row.last_turn.map(|last| last.turn), Some(turn));
+    lose_message(&rig, gated, other, "second").await;
+    let held = tokio::time::timeout(WAIT, Box::pin(inner.deliver_now(gated))).await;
+    assert_eq!(held.expect("no start"), Some(Delivery::Held));
+
+    let tab = Box::pin(rig.root()).await;
+    for (case, want) in [
+        ("first", Delivery::Delivered),
+        ("second", Delivery::Held),
+        ("no start of a delegate", Delivery::Delivered),
+        ("third", Delivery::Held),
+        ("compaction", Delivery::Delivered),
+        ("fourth", Delivery::Held),
+        ("agent", Delivery::Delivered),
+    ] {
+        let provenance = Provenance::Agent { from: other };
+        if case == "compaction" {
+            let request = crate::sessions::CompactRequest {
+                instructions: None,
+                confirm: false,
+                provenance,
+                guard: None,
+            };
+            let compact = Box::pin(sessions.compact(tab, request)).await;
+            rig.turn_ended(tab, compact.unwrap().0).await;
+        } else if case == "agent" {
+            let input = TurnInput::text("a message that arrives");
+            let sent = Box::pin(sessions.send_turn_as(&ctx, tab, input, provenance)).await;
+            rig.turn_ended(tab, sent.unwrap()).await;
+        }
+        rig.actor_idle(tab).await;
+        if case == "no start of a delegate" {
+            inner.told(tab, "Delegate x did not start.".into(), false);
+        } else {
+            lose_message(&rig, tab, other, case).await;
+        }
+        let before = rig.user_texts(tab).await.len();
+        let delivery = Box::pin(inner.deliver_now(tab)).await;
+        assert_eq!(delivery, Some(want), "{case}");
+        let after = before + usize::from(want == Delivery::Delivered);
+        texts_of_turns(&rig, tab, after).await;
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The person changes to plan mode after Fleet took the line and before the
+/// store accepts the turn. The turn does not start, and the line stays.
+#[tokio::test]
+async fn plan_mode_before_the_acceptance_keeps_the_line() {
+    use fleet_core::Change::Keep;
+
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let agent = "fake:chunks=1,plan=1";
+    let tab = Box::pin(rig.root_with_mode(HarnessKind::Fake, agent, None)).await;
+    let other = Box::pin(rig.root()).await;
+    rig.person_writes(tab, "hello").await;
+    rig.actor_idle(tab).await;
+    let line = lose_message(&rig, tab, other, "lost").await;
+    let (sending, release) = inner.gates.send.arm(tab);
+    let broker = Arc::clone(inner);
+    let delivery = tokio::spawn(async move { broker.deliver_now(tab).await });
+    mail_step("the turn has its line", sending).await.unwrap();
+    let plan = Some(PermissionMode::Plan);
+    let change = rig
+        .kernel
+        .sessions
+        .update_settings(tab, Keep, Keep, plan, None);
+    Box::pin(change).await.unwrap();
+    release.send(()).unwrap();
+    // Refused before it was sent: Fleet looks one more time, and then it waits.
+    assert_eq!(delivery.await.unwrap(), Some(Delivery::Retry));
+    assert_eq!(rig.queued(tab).len(), 1);
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Held));
+    assert!(lines_wait(&rig, tab));
+    assert_eq!(rig.user_texts(tab).await, ["hello"]);
+    rig.person_writes(tab, "go on").await;
+    let texts = rig.user_texts(tab).await;
+    assert_eq!(texts[1], format!("[delegate update]\n{line}\n\ngo on"));
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The text lists 32 entries, reports first. A line that it does not list is
+/// not told, and comes later. A steer names only reports, so it leaves lines.
+#[tokio::test]
+async fn a_report_comes_before_forty_lines_and_each_line_comes_one_time() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let store = &inner.deps.store;
+    let tab = Box::pin(rig.root()).await;
+    let child = Box::pin(rig.root()).await;
+    let report = Box::pin(commit_test_report(inner, tab, child)).await;
+    for n in 1..=40 {
+        inner.told(tab, format!("line {n}."), true);
+    }
+    rig.report(tab, child);
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let texts = texts_of_turns(&rig, tab, 1).await;
+    let start = format!("32 updates from Fleet:\n- delegate late ({child}) finished");
+    assert!(texts[0].starts_with(&start), "{texts:?}");
+    assert!(accepted_test_report(store, report).await.is_some());
+    assert_eq!(rig.queued(tab).len(), 9);
+
+    rig.person_writes(tab, "go on").await;
+    let texts = texts_of_turns(&rig, tab, 2).await.concat();
+    for n in 1..=40 {
+        let line = format!("- line {n}.");
+        assert_eq!(texts.matches(&line).count(), 1, "{line} {texts}");
+    }
+    assert_eq!(rig.queued(tab).len(), 0);
+
+    let child = Box::pin(rig.root()).await;
+    let waiting = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    Box::pin(rig.send_into_wait(waiting, "!wait")).await;
+    Box::pin(commit_test_report(inner, waiting, child)).await;
+    rig.report(waiting, child);
+    inner.told(waiting, "a line.".into(), true);
+    let (sending, release) = inner.gates.send.arm(waiting);
+    let broker = Arc::clone(inner);
+    let steer = tokio::spawn(async move { broker.deliver_now(waiting).await });
+    mail_step("the steer has its reports", sending)
+        .await
+        .unwrap();
+    assert_eq!(rig.queued(waiting), [waiting], "the line stays");
+    release.send(()).unwrap();
+    mail_step("the steer is over", steer).await.unwrap();
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// 32 lost messages wait in plan mode when a delegate does not start. That line
+/// may start a turn, so it comes first, and the turn is not refused.
+#[tokio::test]
+async fn a_delegate_that_did_not_start_comes_before_lines_that_wait() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let (agent, plan) = ("fake:chunks=1,plan=1", Some(PermissionMode::Plan));
+    let tab = Box::pin(rig.root_with_mode(HarnessKind::Fake, agent, plan)).await;
+    for n in 1..=32 {
+        inner.told(tab, format!("line {n}."), true);
+    }
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Held));
+    inner.told(tab, "Delegate x did not start.".into(), false);
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let texts = texts_of_turns(&rig, tab, 1).await;
+    let start = "32 updates from Fleet:\n- Delegate x did not start.\n- line 1.\n";
+    assert!(texts[0].starts_with(start), "{texts:?}");
+    assert_eq!(rig.queued(tab).len(), 1, "line 32 waits");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A delegate with an open run gets no turn for a lost message: its answer
+/// would replace the answer that the parent waits for. It gets one for its own
+/// delegate that did not start. Such a line is no report that comes too late.
+#[tokio::test]
+async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let root = Box::pin(rig.root()).await;
+    let delegate = Box::pin(rig.idle_waiting_delegate(root)).await;
+    let other = Box::pin(rig.root()).await;
+    lose_message(&rig, delegate, other, "lost").await;
+    assert_eq!(
+        rig.queued(delegate).len(),
+        0,
+        "the transcript has the notice"
+    );
+
+    inner.told(delegate, "Delegate x did not start.".into(), false);
+    let tomorrow = Timestamp(Timestamp::now().0 + 86_400_000);
+    let late = {
+        let state = inner.state.lock();
+        let run = state.runs[&delegate].rec.generation;
+        let (short, grace) = (Duration::from_secs(1), Duration::from_mins(1));
+        state.notices[&delegate].has_overdue(run, tomorrow, short, short, grace)
+    };
+    assert!(!late, "a line is no report");
+    let delivery = Box::pin(inner.deliver_now(delegate)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    Box::pin(wait_for("the turn with the line is over", || async {
+        let texts = rig.user_texts(delegate).await;
+        let idle = rig.state(delegate).await == SessionState::Idle;
+        (idle && texts.last()?.contains("did not start.")).then_some(())
+    }))
+    .await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A tab in which the person is to act, or that a usage limit stopped, gets no
+/// turn for the line. At a limit a report waits, too: the person's turn has both.
+/// A tab that recovery continues gets no turn for a line before that, either.
+#[tokio::test]
+async fn a_lost_message_waits_while_the_person_is_to_act_or_a_limit_holds() {
+    let ask = r#"!ask-async [{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let other = Box::pin(rig.root()).await;
+    for (case, mode, first) in [
+        ("usage limit", None, "!limit 100\n!fail limit"),
+        ("plan mode", Some(PermissionMode::Plan), "think"),
+        ("open plan", None, "!plan \"Do it\""),
+        ("open question", None, ask),
+    ] {
+        let agent = "fake:chunks=1,plan=1";
+        let tab = Box::pin(rig.root_with_mode(HarnessKind::Fake, agent, mode)).await;
+        rig.person_writes(tab, first).await;
+        Box::pin(wait_for(case, || async {
+            let row = rig.kernel.sessions.get(tab).await.unwrap();
+            let there = match case {
+                "usage limit" => row.interrupted.is_some(),
+                "plan mode" => row.permission_mode == PermissionMode::Plan,
+                "open plan" => row.pending_plan.is_some(),
+                _ => row.open_questions > 0,
+            };
+            (there && row.state == SessionState::Idle).then_some(())
+        }))
+        .await;
+        let line = lose_message(&rig, tab, other, case).await;
+        assert_eq!(inner.deliver_now(tab).await, Some(Delivery::Held), "{case}");
+        let mut child = None;
+        if case == "usage limit" {
+            let report = Box::pin(rig.root()).await;
+            Box::pin(commit_test_report(inner, tab, report)).await;
+            rig.report(tab, report);
+            assert_eq!(inner.deliver_now(tab).await, Some(Delivery::Held));
+            child = Some(report.to_string());
+        } else {
+            assert!(lines_wait(&rig, tab), "{case}");
+        }
+        assert_eq!(rig.user_texts(tab).await.len(), 1, "{case}");
+        rig.person_writes(tab, "go on").await;
+        let texts = rig.user_texts(tab).await;
+        let last = texts.last().unwrap();
+        assert!(last.contains("[delegate update]\n"), "{case}: {texts:?}");
+        assert_eq!(last.matches(&line).count(), 1, "{case}: {texts:?}");
+        assert!(child.is_none_or(|id| last.contains(&id)), "{texts:?}");
+    }
+
+    // Recovery is about to continue this tab: a turn for a line would come before.
+    let tab = Box::pin(rig.root()).await;
+    rig.person_writes(tab, "hello").await;
+    rig.actor_idle(tab).await;
+    let mut row = rig.kernel.sessions.get(tab).await.unwrap();
+    row.interrupted = Some(Box::new(fleet_core::model::Interruption {
+        at: Timestamp::now(),
+        cause: fleet_core::model::InterruptionCause::Crash,
+        mid_turn: true,
+        cancelled_approvals: 0,
+        continued: false,
+        resume_error: None,
+        limit: None,
+    }));
+    let sessions = &rig.kernel.sessions;
+    sessions.show_replay_row(tab, Some(Box::new(row)));
+    let line = lose_message(&rig, tab, other, "during recovery").await;
+    assert_eq!(inner.deliver_now(tab).await, Some(Delivery::Held));
+    assert!(lines_wait(&rig, tab), "during recovery");
+    sessions.show_replay_row(tab, None);
+    rig.person_writes(tab, "go on").await;
+    let texts = rig.user_texts(tab).await;
+    assert_eq!(texts[1], format!("[delegate update]\n{line}\n\ngo on"));
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A sender that is away gets no turn, and nothing opens it again.
+#[tokio::test]
+async fn a_lost_message_opens_no_stopped_parked_closed_or_deleted_sender() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let sessions = &rig.kernel.sessions;
+    let other = Box::pin(rig.root()).await;
+    for case in ["stopped", "parked", "closed", "deleted"] {
+        let tab = Box::pin(rig.root()).await;
+        rig.person_writes(tab, "hello").await;
+        match case {
+            "parked" => Box::pin(sessions.park(tab)).await.unwrap(),
+            "closed" => {
+                let close = RequestBody::UpdateSession {
+                    id: tab,
+                    title: None,
+                    hidden: Some(true),
+                    tab_order: None,
+                    pinned: None,
+                    focus: None,
+                };
+                let ctx = RequestCtx::internal();
+                Box::pin(rig.kernel.handle(&ctx, close)).await.unwrap();
+            }
+            _ => Box::pin(sessions.stop(tab)).await.unwrap(),
+        }
+        if case == "deleted" {
+            let delete = fleet_store::WriteCmd::DeleteSession(tab);
+            inner.deps.store.write(delete).await.unwrap();
+            let notice = fleet_core::event::Notice {
+                severity: fleet_core::event::Severity::Warning,
+                code: "held_turn_not_sent".into(),
+                message: "lost".into(),
+                limit: None,
+                compaction: None,
+            };
+            let posted = Box::pin(sessions.post_notice(tab, notice)).await;
+            posted.unwrap_err();
+            let delivery = inner.deliver_now(tab).await;
+            assert_eq!(delivery, Some(Delivery::Undeliverable));
+            assert!(sessions.get_optional(tab).await.unwrap().is_none());
+            continue;
+        }
+        let before = sessions.get(tab).await.unwrap();
+        lose_message(&rig, tab, other, case).await;
+        let parked = case == "parked";
+        let want = if parked {
+            Delivery::Held
+        } else {
+            Delivery::Undeliverable
+        };
+        assert_eq!(inner.deliver_now(tab).await, Some(want), "{case}");
+        let after = sessions.get(tab).await.unwrap();
+        assert_eq!(
+            (&after.state, after.hidden),
+            (&before.state, before.hidden),
+            "{case}"
+        );
+        assert_eq!(rig.user_texts(tab).await, ["hello"], "{case}");
+        assert_eq!(rig.queued(tab).len(), usize::from(parked), "{case}");
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A lost message of the person shows only its notice in the chat. The agent
+/// that also sent one is told, and that line stops no held message of a person.
+#[tokio::test]
+async fn a_lost_message_of_the_person_starts_no_turn() {
+    use crate::ctx::{Caller, Evidence, HoldPolicy, SessionCaller};
+    use crate::sessions::TurnFrom;
+
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let sender = Box::pin(rig.root()).await;
+    let busy = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    Box::pin(rig.send_into_wait(busy, "!wait")).await;
+    let agent = Caller::Session(SessionCaller {
+        session: Some(sender),
+        harness: None,
+        evidence: Evidence::Credential,
+    });
+    for (caller, text) in [
+        (Caller::Person, "from the person"),
+        (agent, "from an agent"),
+    ] {
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = caller;
+        let input = TurnInput::text(text);
+        let options = fleet_protocol::request::SendOptions::default();
+        let policy = (HoldPolicy::NextTurn, None);
+        let sent = rig
+            .kernel
+            .sessions
+            .submit_send(&ctx, busy, input, options, None, policy);
+        assert!(Box::pin(sent).await.unwrap().1, "{text} waits");
+    }
+    rig.kernel.sessions.interrupt(busy).await.unwrap();
+    let codes = ["held_turn_not_sent"];
+    Box::pin(wait_for("the notices", || async {
+        let chat = stored_notices(&rig, busy, &codes).await.len();
+        let told = stored_notices(&rig, sender, &codes).await.len();
+        ((chat, told) == (2, 1)).then_some(())
+    }))
+    .await;
+    assert_eq!(rig.queued(busy).len(), 0, "the person has the notice");
+    assert_eq!(rig.queued(sender).len(), 1);
+
+    let held = TurnInput::text("held for the next turn");
+    let prepared = inner.prepare_turn(sender, held, TurnFrom::HeldPerson, PermissionMode::Ask);
+    assert!(!prepared.refused_for_reports && prepared.claim.is_none());
+    let delivery = Box::pin(inner.deliver_now(sender)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let texts = texts_of_turns(&rig, sender, 1).await;
+    assert!(texts[0].contains("(from an agent)"), "{texts:?}");
+    assert!(texts[0].ends_with(" You can send it again."), "{texts:?}");
+    assert_eq!(rig.user_texts(busy).await.len(), 1);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The last child of a waiting delegate fails before it has a session. The
+/// delegate gets a turn that says so, and ends with the answer of that turn.
+#[tokio::test]
+async fn a_waiting_delegate_goes_on_when_its_last_child_never_started() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let inner = rig.inner();
+        let waiting = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        rig.long_delegate(root).await;
+        let args = json!({"prompt": "never", "agent": LONG});
+        let queued = rig.tool(waiting, "fleet_delegate", args).await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+        let child: SessionId = queued["delegate"].as_str().unwrap().parse().unwrap();
+        let (granted, release) = inner.gates.launch_granted.arm(waiting);
+        rig.end_person_send_wait(waiting).await;
+        assert_eq!(granted.await.unwrap(), child);
+        {
+            let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TRIGGER refuse_launch BEFORE INSERT ON sessions WHEN NEW.id = x'{}'
+                 BEGIN SELECT RAISE(ABORT, 'synthetic session creation refusal'); END;",
+                child.as_uuid().simple()
+            ))
+            .unwrap();
+        }
+        release.send(()).unwrap();
+        let told = wait_for("the notice of the failed start", || async {
+            stored_notices(&rig, waiting, &["delegate_not_started"])
+                .await
+                .pop()
+        })
+        .await;
+        assert!(!rig.delegation_settled(root, waiting).await);
+        assert_eq!(rig.queued(waiting), [waiting]);
+        let delivery = inner.deliver_now(waiting).await;
+        assert_eq!(delivery, Some(Delivery::Delivered));
+        let end = settled_record(&rig, root, waiting).await;
+        assert_eq!(end.status, DelegationStatus::Completed);
+        let start = format!("Delegate {child} did not start: failed (");
+        assert!(told.1.starts_with(&start), "{told:?}");
+        assert_eq!(rig.user_texts(waiting).await.last(), Some(&told.1));
+        let answer = &end.latest_result().unwrap().excerpt;
+        assert!(answer.contains("did not start"), "{answer}");
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
 /// Start fails before the child session row exists: one notice at once, still one after restart.
 /// The parent, which has the answer of its call already, also hears why once.
 #[tokio::test]
@@ -13627,7 +14302,8 @@ async fn cutover_rowless_launch_failure_tells_merged_followup_sender_once() {
         assert_eq!(out["status"], "failed", "{out}");
         assert_eq!(out["result_available"], false, "{out}");
         let reason = out["reason"].as_str().expect("the output has the reason");
-        let text = format!("Delegate {child} did not start: failed ({reason}).");
+        let text =
+            format!("Delegate {child} did not start: failed ({reason}). You can start it again.");
         assert_eq!(told, [(codes[0].to_owned(), text)]);
         rig.restart().await;
         wait_for_unsent(&rig, root, 1).await;
@@ -14238,6 +14914,7 @@ async fn cutover_person_restore_outlives_the_caller() {
             .with_writer(std::fs::File::create(&output).unwrap())
             .with_ansi(false)
             .finish();
+        tempfile::keep_log_lines();
         let capture = tracing::subscriber::set_default(subscriber);
         proceed.send(()).unwrap();
         waiting.await.unwrap();
@@ -21557,6 +22234,7 @@ impl Rig {
                     limits.notice_cap,
                 ),
                 hold: super::state::Hold::No,
+                told: None,
             },
             at,
         );
@@ -25097,6 +25775,7 @@ async fn cutover_idle_wait_cap_is_shared_and_reuses_grants() {
         .with_writer(std::fs::File::create(&output).unwrap())
         .json()
         .finish();
+    tempfile::keep_log_lines();
     let capture = tracing::subscriber::set_default(subscriber);
     assert_eq!(sessions.run_idle_park().await, 1);
     let mut protected = Vec::new();
@@ -29209,6 +29888,7 @@ async fn tabs_that_stay_quiet(crash: bool) {
             .with_writer(std::fs::File::create(&output).unwrap())
             .with_ansi(false)
             .finish();
+        tempfile::keep_log_lines();
         let capture = tracing::subscriber::set_default(subscriber);
         rig.kernel.release_startup_wakes().await;
         drop(capture);
@@ -29460,6 +30140,187 @@ async fn a_dropped_open_leaves_no_load_behind() {
         assert_eq!(texts[0].matches(&result).count(), 1, "{texts:?}");
     }
     Box::pin(rig.kernel.shutdown()).await;
+}
+
+const CUT_AND_KEPT: &str = "was interrupted before it finished: the daemon restarted; \
+    its session is kept: call fleet_delegate_message to continue it, \
+    or fleet_delegate_output to see how far it got";
+
+/// Recovery cannot start a run for the 40 cut delegates of an idle tab. The tab gets
+/// one turn with all reports, and nothing after the next restart, which fails too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_tab_hears_once_that_recovery_gave_up_on_its_delegates() {
+    for crash in [false, true] {
+        Box::pin(gave_up_on_many(crash)).await;
+    }
+}
+
+async fn gave_up_on_many(crash: bool) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let mut cut = Vec::new();
+    for _ in 0..40 {
+        cut.push(rig.delegate(tab, ENDLESS, "work").await);
+    }
+    rig.limits.max_tree_queue = 0;
+    short_notices(&mut rig);
+    let mut copies = Vec::new();
+    for round in 1..=2 {
+        copies.push(crash.then(|| TempDir::new().unwrap()));
+        let copy = copies.last().unwrap().as_ref();
+        Box::pin(next_daemon(&mut rig, copy)).await;
+        rig.kernel.release_startup_wakes().await;
+        let texts = turn_texts(&rig, tab, 1).await;
+        let case = format!("round {round}, crash={crash}: {texts:?}");
+        // The text names 32 of them.
+        assert_eq!(texts[0].matches(CUT_AND_KEPT).count(), 32, "{case}");
+        assert!(texts[0].contains("and 8 more"), "{case}");
+        assert_eq!(rig.queued(tab), Vec::<SessionId>::new(), "{case}");
+        for delegate in &cut {
+            let run = record(&rig, tab, *delegate).await;
+            assert_eq!((run.generation, run.notified), (1, true), "{case}");
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
+/// Recovery gives up on a delegate, but its tab gets no turn for it: it took the
+/// report in its own turn, it is at its usage limit, or the person took over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tab_gets_no_extra_turn_when_recovery_gives_up() {
+    for case in ["in a turn", "at a limit", "the person goes on"] {
+        Box::pin(gave_up_without_a_turn(case)).await;
+    }
+}
+
+async fn gave_up_without_a_turn(case: &str) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root_with("fake:chunks=1,steer=1").await;
+    let other = rig.root().await;
+    let delegate = rig.delegate(tab, ENDLESS, "work").await;
+    if case == "in a turn" {
+        rig.send(tab, "!wait").await;
+        wait_for("the tab waits in its turn", || async {
+            rig.kernel.sessions.in_native_wait(tab).then_some(())
+        })
+        .await;
+    }
+    rig.limits.max_tree_queue = 0;
+    Box::pin(next_daemon(&mut rig, None)).await;
+    wait_for("recovery gave up", || async {
+        let row = rig.kernel.sessions.get(delegate).await.unwrap();
+        row.interrupted?.resume_error.map(|_| ())
+    })
+    .await;
+    match case {
+        "at a limit" => agent_turn_hits_limit(&rig, other, tab).await,
+        "the person goes on" => {
+            rig.send(delegate, "do it in this way").await;
+        }
+        _ => {}
+    }
+    rig.kernel.release_startup_wakes().await;
+    // News pins the tab at once.
+    let pinned = rig.kernel.sessions.active_delegates(tab);
+
+    let turns = match case {
+        "in a turn" => 2,
+        "at a limit" => 1,
+        _ => 0,
+    };
+    if turns > 0 {
+        turn_texts(&rig, tab, turns).await;
+    }
+    let delivery = rig.inner().deliver_now(tab).await;
+    let texts = rig.user_texts(tab).await;
+    assert_eq!(texts.len(), turns, "{case}: {texts:?}");
+    if case == "in a turn" {
+        assert_eq!(delivery, None, "nothing waits");
+        let named = texts.concat().matches(&delegate.to_string()).count();
+        assert_eq!(named, 1, "{texts:?}");
+    } else {
+        assert_eq!(delivery, Some(Delivery::Held), "{case}");
+        assert_eq!(rig.queued(tab), [delegate], "{case}");
+        let news = case == "at a limit";
+        assert_eq!(only_waits(&rig, tab), !news, "{case}");
+        assert_eq!(pinned, Some(u32::from(news)), "{case}");
+        rig.person_writes(tab, "go on").await;
+        let texts = rig.user_texts(tab).await;
+        let named = texts[turns].matches(&delegate.to_string()).count();
+        assert_eq!(named, 1, "{case}: {texts:?}");
+    }
+    rig.kernel.shutdown().await;
+}
+
+/// The agent of a cut delegate is busy at the first try of recovery, and takes the
+/// second one. The idle tab gets no turn for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegate_that_goes_on_at_the_second_try_wakes_nobody() {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let tab = rig.root().await;
+    let agent = format!("{ENDLESS},dispatch_gate=1");
+    let (delegate, ()) = tokio::join!(rig.delegate(tab, &agent, "work"), async {
+        let first = retry_dispatch(&mut attempts).await;
+        first.reply.send(Ok(())).unwrap();
+    });
+    Box::pin(next_daemon(&mut rig, None)).await;
+    for answer in [Err(HarnessError::Busy), Ok(())] {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_eq!(attempt.session, delegate);
+        attempt.reply.send(answer).unwrap();
+    }
+    rig.kernel.release_startup_wakes().await;
+    assert_eq!(record(&rig, tab, delegate).await.generation, 2);
+    assert_eq!(rig.queued(tab), [delegate]);
+    assert!(only_waits(&rig, tab));
+    assert_eq!(rig.user_texts(tab).await, Vec::<String>::new());
+    rig.kernel.shutdown().await;
+}
+
+/// The hold of the start ends. The report of a cut delegate wakes its tab only when
+/// recovery tried to continue the delegate and failed, and not when it is two days old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_delegate_wakes_its_tab_only_after_a_failed_try_and_within_a_day() {
+    for case in ["no failed try", "old", "failed"] {
+        Box::pin(cut_report_at_the_end_of_the_hold(case)).await;
+    }
+}
+
+async fn cut_report_at_the_end_of_the_hold(case: &str) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let delegate = rig.delegate(tab, ENDLESS, "work").await;
+    // Without a recovery task: the test says what it did.
+    rig.restart().await;
+    if case == "old" {
+        let then = Timestamp::now().0 - 48 * 60 * 60 * 1000;
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        let old = db.execute(
+            "UPDATE broker_delivery_generations
+             SET data = json_set(data, '$.results[0].finished_at', ?2) WHERE child_id = ?1",
+            rusqlite::params![delegate.as_bytes(), then],
+        );
+        assert_eq!(old.unwrap(), 1);
+    }
+    rig.resume(tab).await;
+    assert_eq!(rig.queued(tab), [delegate], "{case}");
+    if case != "no failed try" {
+        let sessions = &rig.kernel.sessions;
+        let record = sessions.get(delegate).await.unwrap().interrupted.unwrap();
+        let error = "no agent".to_owned();
+        let stored = sessions.interruption_error(delegate, record.at, error);
+        stored.await.unwrap();
+    }
+    rig.kernel.release_startup_wakes().await;
+    assert_eq!(only_waits(&rig, tab), case != "failed", "{case}");
+    rig.kernel.shutdown().await;
 }
 
 /// While Fleet holds the wake of a tab, a person's message that waits behind a
@@ -30138,6 +30999,60 @@ async fn a_peer_message_is_refused_when_its_session_parks_before_the_send() {
     rig.kernel.shutdown().await;
 }
 
+/// The restart loses held mail. So a message that is on its way when the shutdown
+/// begins is refused in each way, and nothing is held. Before that, all go as usual.
+#[tokio::test]
+async fn a_peer_message_on_its_way_is_refused_when_the_shutdown_begins() {
+    use super::error::ToolError;
+
+    let rig = Box::pin(Rig::new()).await;
+    let peer = rig.root().await;
+    for closing in [false, true] {
+        let (woken, passive) = (rig.root().await, rig.root().await);
+        let (busy, idle) = (rig.root_with(LONG).await, rig.root().await);
+        for id in [woken, passive] {
+            rig.kernel.sessions.park(id).await.unwrap();
+        }
+        let turn = rig.send(busy, "stay busy").await;
+        rig.wait_state(busy, &SessionState::Running { turn }).await;
+        if closing {
+            rig.kernel.deps.shutdown.cancel();
+        }
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for (name, to, wake, delivery) in [
+            ("parked, wake", woken, true, "started_turn"),
+            ("parked, no wake", passive, false, "held_until_next_turn"),
+            ("busy, queued", busy, true, "queued"),
+            ("idle", idle, true, "started_turn"),
+        ] {
+            // Not through the host: its first check was before the shutdown.
+            let args = json!({"to": to, "message": "note", "wake": wake, "next_turn": true});
+            let send = rig
+                .inner()
+                .tool_send(peer, serde_json::from_value(args).unwrap());
+            let answer = Box::pin(send).await.map(|out| out["delivery"].clone());
+            got.push((name, answer, mail_queue(&rig, to)));
+            want.push(if closing {
+                (name, Err(ToolError::shutting_down()), Vec::new())
+            } else if delivery == "started_turn" {
+                (name, Ok(json!(delivery)), Vec::new())
+            } else {
+                (name, Ok(json!(delivery)), vec!["note".to_owned()])
+            });
+        }
+        assert_eq!(got, want, "closing: {closing}");
+    }
+
+    // A call that comes after the start of the shutdown gets the same answer.
+    let args = json!({"to": peer, "message": "note"});
+    let (refused, answer) = call_tool(&rig, peer, "fleet_send_message", args).await;
+    assert!(refused, "{answer}");
+    let message = "the daemon is shutting down; nothing was sent: try again later";
+    let error = json!({"code": "runtime_error", "message": message, "retryable": true});
+    assert_eq!(answer["error"], error);
+    rig.kernel.shutdown().await;
+}
+
 /// A hosted chat hears why its message did not go, and when to try again.
 #[tokio::test]
 async fn a_hosted_message_says_when_to_send_again_after_a_restart() {
@@ -30319,6 +31234,7 @@ async fn the_hold_ends_after_five_minutes_when_recovery_hangs() {
         .with_writer(std::fs::File::create(&output).unwrap())
         .with_ansi(false)
         .finish();
+    tempfile::keep_log_lines();
     let capture = tracing::subscriber::set_default(subscriber);
 
     // The timer of the mail looks at a live and idle session, and does not send.

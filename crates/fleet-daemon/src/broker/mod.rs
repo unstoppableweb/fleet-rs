@@ -516,6 +516,12 @@ impl Inner {
 struct Hooks(Weak<Inner>);
 
 impl SessionHooks for Hooks {
+    fn told(&self, session: SessionId, text: String) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.told(session, text, true);
+        }
+    }
+
     fn has_recovered_charge(&self, session: SessionId) -> bool {
         self.0
             .upgrade()
@@ -1199,14 +1205,21 @@ impl Broker {
         Ok(())
     }
 
-    pub(crate) fn release_startup_wakes(&self) {
+    pub(crate) fn release_startup_wakes(&self, gave_up: &HashSet<SessionId>) {
         let mut state = self.inner.state.lock();
         if let Some(parents) = state.startup_wakes.take() {
             if std::mem::take(&mut state.late_results) {
                 tracing::info!("loaded results from before the restart that can wake an idle tab");
             }
+            for e in state.notices.values_mut().flat_map(|n| &mut n.entries) {
+                if e.hold == state::Hold::UntilRecovered && gave_up.contains(&e.child) {
+                    e.hold = state::Hold::No;
+                }
+            }
+            drop(state);
             for parent in parents {
-                self.inner.arm_notice_locked(&mut state, parent);
+                self.inner.arm_notice(parent);
+                self.inner.repin(parent);
             }
         }
     }
