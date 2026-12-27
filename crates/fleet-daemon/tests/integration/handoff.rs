@@ -2094,9 +2094,7 @@ async fn acp_deferred_plan_uses_fixed_text_for_a_malformed_routed_restore() {
 
 #[tokio::test]
 async fn acp_restore_fence_records_a_failure_class_without_provider_detail() {
-    // With one live subscriber, `tracing` turns a line off for the process when
-    // a thread without a subscriber reaches it first. With more, it asks all.
-    let _others = [(); 2].map(|()| tracing::Dispatch::new(tracing_subscriber::registry()));
+    tempfile::keep_log_lines();
     let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
     let mut ctx = RequestCtx::internal();
     let id = parked_acp_fixture(&rig).await;
