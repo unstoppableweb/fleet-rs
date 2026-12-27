@@ -10499,7 +10499,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   hold the message for an eligible parked recipient.
   The `note` gives the error code. The tool returns an error and holds
   nothing if the recipient is stopped, failed, or removed, if authority or
-  launch policy blocks the request, or if the outcome is unknown. Each
+  launch policy blocks the request, or if the outcome is unknown. A session
+  that ends empties its queue one time and raises `State::terminal_epoch` under
+  the same lock. So the tool notes this number, reads the recipient, and queues
+  only if the number is still the same; else it looks again. After 8 looks the
+  message is not sent, and the sender can try again. Each
   sender may send a burst of `send_message_burst` (10) messages and then one per
   `send_message_interval` (3 s; see "Limits"). There is no per-recipient wake
   rate: each wake by `fleet_send_message` is a cold start, bounded by the

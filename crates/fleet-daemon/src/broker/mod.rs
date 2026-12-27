@@ -930,6 +930,7 @@ impl SessionHooks for Hooks {
                 return;
             }
             st.away.insert(session, state::Away::Stopped);
+            st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
             st.drop_batch(session);
             inner.tell_senders(session, st.take_mail(session));
             inner.interest_changed(&st, session);
