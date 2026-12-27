@@ -3565,7 +3565,7 @@ that harness is gone or at its usage limit and costs no model call.
     from the first page. Earlier daemons use the extension ID as the string
     and read the database again for each page. Without the snapshot feature,
     clients accept only a first page with no continuation. Otherwise they
-    show no rows and ask the owner to restart Fleet.
+    show no rows and say that it works after the person restarts Fleet.
   - *Opt-in: agent MCP sign-in.* `[mcp_servers] agent_sign_in = true` in
     `config.toml` (off by default) lets a local agent session
     with a verified process root and session ID through the four methods on
@@ -3931,7 +3931,7 @@ that harness is gone or at its usage limit and costs no model call.
   connection. A client compares it with its own (`Client::build_match`): a different id, or
   none at all (a daemon from before the field), means the daemon is not the
   build the client shipped with. The CLI prints a one-line warning on stderr
-  from `fleet status` / `fleet daemon status` and offers `fleet daemon restart`;
+  from `fleet status` / `fleet daemon status` and says that the person restarts Fleet;
   the GUI shows a persistent notice with **Restart daemon** (on Unix this
   supports pre-proof upgrades; on Windows it applies from initial proof-enabled
   `fleetd` builds onward, while any earlier pre-proof build is stopped with its
@@ -12160,7 +12160,7 @@ include `session_copies` for the extension. The CLI omits all three counts
 if the daemon cannot list switched-off session copies.
 Without `extensions.copies`, the CLI reports: “The running Fleet daemon is
 older than this command and cannot list switched-off copies. They show after
-the owner restarts Fleet.” The earlier CLI can report “The list changed while
+the person restarts Fleet.” The earlier CLI can report “The list changed while
 it was read. Run it again.” A successful snapshot needs no such warning.
 
 Marking a row seen changes only the new count. Disable removes that approval

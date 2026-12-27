@@ -23,7 +23,9 @@ pub(crate) async fn run(ctx: &Ctx, command: Option<SettingsCommand>) -> Result<E
         ),
         SettingsCommand::Set(set) => {
             if set.auto_resume_usage_limit.is_some() && !usage {
-                bail!("this fleetd has no usage-limit auto-resume; upgrade fleetd");
+                bail!(
+                    "this older fleetd has no usage-limit auto-resume; it works after the person restarts Fleet"
+                );
             }
             let on_restart = match set.on_restart {
                 Some(choice) => client

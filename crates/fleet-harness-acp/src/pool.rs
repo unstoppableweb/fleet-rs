@@ -2273,7 +2273,7 @@ mod tests {
             matches!(
                 replaced,
                 Some(HarnessError::Unavailable(ref msg))
-                    if msg.contains("Check [ri].binary and restart fleetd")
+                    if msg.contains("Check [ri].binary; ri works after the person restarts Fleet")
             ),
             "replaced executable must fail identity check; got {replaced:?}"
         );

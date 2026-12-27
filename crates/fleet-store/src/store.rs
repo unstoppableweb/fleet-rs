@@ -283,7 +283,7 @@ fn verify_database_file_owner(file: &std::fs::File, path: &Path) -> io::Result<(
     };
     res.map_err(|err| {
         let remedy = if err.kind() == io::ErrorKind::PermissionDenied {
-            "; stop fleet processes and take ownership of fleet.db and -wal/-shm as the current user, or move the data folder to a user-owned directory"
+            "; the person must stop Fleet and take ownership of fleet.db and -wal/-shm as the current user, or move the data folder to a user-owned directory"
         } else {
             ""
         };

@@ -73,7 +73,7 @@ fn earlier_turn_message(turn: EarlierTurn) -> String {
              Check the transcript first."
         }
         EarlierTurn::NotSubmitted => {
-            return format!("{RETRY} If that fails, restart the Fleet daemon and try again.");
+            return format!("{RETRY} If that fails, it works after the person restarts Fleet.");
         }
         EarlierTurn::Settling => return RETRY.into(),
     };
