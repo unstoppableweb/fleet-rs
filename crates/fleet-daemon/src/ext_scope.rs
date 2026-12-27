@@ -288,6 +288,10 @@ impl CallerCheck<'_> {
         mut action: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> Option<T> {
         let ctx = self.ctx;
+        #[cfg(test)]
+        if let Some(&id) = ctx.caller.session() {
+            tests::CALLER_READ.pause(id).await;
+        }
         let epoch = Kernel::full_access_authority(&self.kernel.reach, &ctx.caller)
             .await
             .ok()?;

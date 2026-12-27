@@ -35,6 +35,7 @@ pub(super) static AFTER_REPLY: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static DURING_READ: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static BEFORE_RECHECK: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static AFTER_REFUSAL: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static CALLER_READ: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::default);
 
 struct Driver(HarnessKind, FakeDriver);
@@ -975,6 +976,81 @@ async fn an_earlier_deadline_wins_even_if_the_worker_is_free_at_the_next_poll() 
     assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 0);
     resume();
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        ctx: &ctx,
+        scope: &scope,
+    };
+    for withdraw in [false, true] {
+        let leaving = CallerGone {
+            scope: Arc::clone(&scope),
+            cancel: ctx.cancel.child_token(),
+        };
+        let mut check = Box::pin(caller.run(|_| Poll::Ready(())));
+        let first = {
+            let _gate = scope.gate.lock();
+            check.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop()))
+        };
+        drop(leaving);
+        assert_eq!(first, Poll::Pending);
+        rig.kernel.sessions.check_tool_locks_free(rig.id);
+        if withdraw {
+            rig.withdraw().await;
+        }
+        assert_eq!(check.await, (!withdraw).then_some(()));
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stalled_caller_read_releases_dispatch_at_the_same_deadline_after_drain() {
+    use crate::ext_worker::tests::spawned;
+    use tokio::time::{Duration, advance, pause, resume, timeout};
+
+    for replace in [false, true] {
+        let rig = approved().await;
+        let calls = Calls::new();
+        if replace {
+            calls.count(&rig, "1").await;
+            rig.update_and_approve().await;
+        }
+        let (reached, release) = CALLER_READ.arm(rig.id);
+        let mut call = Box::pin(calls.invoke(&rig));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut call => panic!("no caller read: {result:?}"),
+        }
+        pause();
+        advance(Duration::from_secs(20)).await;
+        let _held = if replace {
+            let (second, hold) = CALLER_READ.arm(rig.id);
+            release.send(()).unwrap();
+            tokio::select! {
+                ready = second => ready.unwrap(),
+                result = &mut call => panic!("no second read: {result:?}"),
+            }
+            hold
+        } else {
+            release
+        };
+        assert!(calls.dispatch.0.try_lock().is_err());
+        advance(Duration::from_secs(11)).await;
+        assert_eq!(
+            timeout(Duration::from_secs(1), call).await.unwrap(),
+            Err(WorkerError::Busy)
+        );
+        assert!(calls.dispatch.0.try_lock().unwrap().is_none());
+        assert_eq!(spawned(&calls.workers), u64::from(replace));
+        resume();
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]
