@@ -29,6 +29,7 @@ use fleet_store::broker_delivery::{
 use fleet_store::delegations;
 use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::notice::{left_by_restart, restarted};
@@ -69,6 +70,9 @@ const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 /// The reason of an end that a refusal of the store takes back: an event came after all.
 pub(super) const NO_EVENT: &str = "nothing was open and no event came for one hour";
+/// Fleet looks at all idle runs this often. The first quiet look starts the hour of a run.
+const LOOK_EVERY: Duration = Duration::from_mins(5);
+pub(super) const QUIET_LOOKS: u8 = 13;
 /// An own turn of the agent can follow the last one at once: a close waits this long for it.
 pub(super) const OWN_TURN_QUIET: Duration = Duration::from_secs(5);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
@@ -163,6 +167,17 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
                 inner.run_ended(attempt, life, reopen_revision, outcome, retry);
             }
         }
+    }
+}
+
+/// Looks at the idle runs until Fleet stops. It waits for no session and for no end.
+pub(super) async fn watch_idle_runs(inner: Weak<Inner>, shutdown: CancellationToken) {
+    let mut looks = tokio::time::interval(LOOK_EVERY);
+    looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    while shutdown.run_until_cancelled(looks.tick()).await.is_some()
+        && let Some(inner) = inner.upgrade()
+    {
+        inner.look_at_idle_runs().await;
     }
 }
 
@@ -1419,6 +1434,104 @@ impl Inner {
             run.background_wait = None;
         }
         next
+    }
+
+    // ---- idle runs -------------------------------------------------------------
+
+    /// Whether something in the run of `child` is open, so that no hour runs. The list is in
+    /// ARCHITECTURE. A report that rests is not open.
+    fn something_open(&self, st: &State, child: SessionId, row: Option<&Session>) -> bool {
+        let Some(run) = st.runs.get(&child) else {
+            return true;
+        };
+        let retry = run.retry_wait.as_ref();
+        let batch = st.notices.get(&child);
+        run.person_waits
+            || retry.is_some_and(|retry| !retry.cancel.is_cancelled())
+            || st.retry_blocked(run.rec.root, child)
+            || st.kids_of(child) > 0
+            || batch.is_some_and(|batch| batch.timer.is_some() || batch.delivering)
+            || self.waking_mail(st, child).is_some()
+            || row.is_some_and(|row| {
+                row.state.is_busy() || row.open_questions > 0 || !row.background.is_empty()
+            })
+    }
+
+    /// One look at all runs. It starts no session and writes nothing.
+    pub(super) async fn look_at_idle_runs(self: &Arc<Self>) {
+        let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
+        for child in runs {
+            self.look_at_run(child);
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn look_at_run(self: &Arc<Self>, child: SessionId) {
+        let st = &mut *self.state.lock();
+        let row = self.sessions.live_row(child);
+        let open = self.something_open(st, child, row.as_ref());
+        let run = st.runs.get_mut(&child);
+        let Some(run) = run.filter(|run| run.rec.phase == DelegationPhase::Idle) else {
+            return;
+        };
+        run.quiet_looks = if open { 0 } else { run.quiet_looks + 1 };
+        // An event can be lost, so the look compares. Without a session there is no turn.
+        if let Some(row) = row.filter(|row| row.state == SessionState::Idle) {
+            let turn = row.last_turn.map(|last| last.turn);
+            if std::mem::replace(&mut run.seen_turn, turn) != turn {
+                run.quiet_looks = run.quiet_looks.min(1);
+            }
+        }
+        if run.quiet_looks == QUIET_LOOKS {
+            run.quiet_looks = 0;
+            tokio::spawn(Arc::clone(self).end_quiet_run(child));
+        }
+    }
+
+    /// The last look asks the store, too. Then the store alone ends the run, without its session.
+    /// A turn, a start, a reopen or another end goes first.
+    async fn end_quiet_run(self: Arc<Self>, child: SessionId) {
+        let sends = self.sessions.has_scheduled_send(child).await;
+        let row = self.sessions.get(child).await.ok();
+        let read = self
+            .deps
+            .store
+            .read(move |conn| owner_snapshot(conn, child));
+        let owner = read.await.ok().flatten();
+        let owner = owner.filter(|owner| {
+            owner.phase == OwnerPhase::Waiting
+                && !(sends || owner.reopening || owner.provider_fence.is_some())
+        });
+        let mut outcome = Outcome::new(DelegationStatus::Failed, Some(NO_EVENT.into()));
+        if let Some(TurnOutcome::Failed { message, .. }) =
+            row.and_then(|row| row.last_turn).map(|last| last.outcome)
+        {
+            outcome.excerpt = format!("The last turn failed: {}", reason_text(&message));
+        }
+        {
+            let mut st = self.state.lock();
+            let row = self.sessions.live_row(child);
+            let open = self.something_open(&st, child, row.as_ref());
+            if let Some(owner) = owner.filter(|_| !open)
+                && let Some((turn, wait)) = owner.turn.zip(owner.wait)
+                && let Some(run) = st.runs.get_mut(&child)
+                && !run.settling
+                && run.pending_end.is_none()
+                && run.background_wait.is_none()
+                && owner.key.generation == Some(run.rec.generation)
+            {
+                let (key, evidence) = (owner.key, EndEvidence::Waiting(wait));
+                let proof = Some(OwnedEnd {
+                    key,
+                    turn,
+                    evidence,
+                });
+                run.owned_wait = proof;
+                self.begin_durable_settlement_with(&mut st, child, outcome, proof);
+            }
+        }
+        #[cfg(test)]
+        self.gates.quiet_run_checked.signal(child);
     }
 
     /// The start of the answer item `item` of `session`, bounded.
