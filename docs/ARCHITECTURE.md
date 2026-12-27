@@ -4622,8 +4622,8 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   - *Who starts it.* `[daemon] daily_copy = "HH:MM"` (local time, off by
     default, read at start), or the person with `fleet daemon copy-store`. Its
     request `copy_store` is person-only (`Person(Lifecycle)`, §4 "Callers"):
-    an agent session, MCP, Remote Control and a caller that fleetd cannot
-    place are refused. There is no tool for it. It takes no path and answers
+    an agent session, the HTTP MCP bridge, Remote Control and a caller that
+    fleetd cannot place are refused. There is no tool for it. It takes no path and answers
     `Ok` when the copy runs, else the reason. It uses the same code and
     limits, and none starts in the first 30 minutes after a start of fleetd.
     The 6 hours below are only for the daily copy: the person can ask again at
@@ -4635,23 +4635,27 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
     then each minute. So a time that passed while the computer slept or fleetd
     was off gives one copy later on the same local date. A time that was missed
     on an earlier date is not made up. After a full disk, a large log or a
-    folder that is refused, or when a copy of the person runs, the next try is
-    6 hours later. After another failure it is at the next daily time.
+    folder that is refused, the next try is 6 hours later. After another
+    failure it is at the next daily time. When a copy runs already, fleetd
+    looks again after a minute: it then sees a copy from after `HH:MM`, or
+    makes its own.
   - *One lock* (`Counters::copying`) means that a copy runs. No second one
     starts, the checkpointer runs `PASSIVE` only (a `RESTART` cannot end
     before the copy lets go of its view, and would only stop the writer), and
     the close of the store waits for it. The close sets a stop mark first,
     which the copy reads at every 1,000 SQLite steps (a few milliseconds).
     Only a sync of the file to the disk cannot be cut short. After that, the
-    final checkpoint moves the whole log of that time to the database, 4 GB at
-    most. This can take longer than the 30 s that `fleet daemon stop` waits;
-    no data is lost.
+    final checkpoint moves the whole log of that time to the database, about
+    4 GB if the copy came to its limit. This can take longer than the 30 s
+    that `fleet daemon stop` waits; no data is lost.
   - *A power loss.* While a copy runs, no checkpoint syncs the log. So a power
     loss can lose more of the last commits than at other times, at most those
     since the start of the copy. The end of the process loses none.
   - *Limits.* Before the start: free disk of 1.2 times the database plus
     20 GB, and a log of at most 128 MB. While it runs, one look each second:
-    20 GB free, and a log of at most 4 GB, which grows in that time.
+    the copy ends when less than 20 GB are free or the log, which grows in that
+    time, is over 4 GB. The log can be larger than that: there is no look
+    between two seconds, and none in the last sync.
   - *The file.* `copies/fleet.db` in the data folder. It is written as
     `fleet.db.part`, created empty with mode 0600 in a folder with mode 0700,
     and renamed when it is complete. So one finished copy exists, and it stays
@@ -4660,13 +4664,15 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
     `-journal`, by these names only. The file date is the time of the view.
     When the setting is taken out, the last copy stays; the person deletes it.
     A `copies` that exists must be a folder of this user with mode 0700 (and on
-    macOS no extended ACL), and no link. If not, each copy is refused with this
-    reason, and nothing in it is changed or deleted. This is the check of the
-    backup namespace, with the same limit: it does not hold against a program
-    of the same user that changes the folder on purpose in that moment.
+    macOS no extended ACL, which `chmod -N` removes and `chmod 700` does not),
+    and no link. If not, each copy is refused with this reason, and nothing in
+    it is changed or deleted. fleetd looks at the folder before the copy and
+    again before the rename. This is the check of the backup namespace, with
+    the same limit: it does not hold against a program of the same user that
+    changes the folder on purpose between a look and the next step.
   - *Status.* `DaemonStatus.store_copy` (additive): `path`, `taken_at`,
     `bytes`, `failed`, `failed_at`. The first three come from the file, the
-    last two are in memory only.
+    last two are in memory only, and a good copy clears them.
   - The copy holds everything that `fleet.db` holds, transcripts too. Windows
     makes no copy: each try is refused and the status says why.
 - Tables: `projects`, `worktrees`, `sessions`, `turns`, `items` (upsert by
