@@ -167,6 +167,13 @@ fn private(file: &File, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether `path` is a private folder of this user, and no link.
+pub(crate) fn private_folder(path: &Path) -> io::Result<()> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let folder = rustix::fs::open(path, flags, Mode::empty())?;
+    private(&folder.into(), true)
+}
+
 #[expect(
     clippy::useless_conversion,
     reason = "stat device/inode widths vary between Linux and macOS"
