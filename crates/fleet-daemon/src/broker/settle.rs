@@ -3016,8 +3016,11 @@ impl Inner {
             if !(durable && (reopen.was_stopped || pending)) {
                 st.ends.remove(&parent);
                 if let Some(run) = st.runs.get_mut(&parent) {
-                    run.reset_turns(run.pending_end.is_none());
-                    run.pending_end = None;
+                    run.reset_turns(true);
+                    // The end of a cut turn still ends the run, but not under a start.
+                    if run.reservation.is_some() {
+                        run.pending_end = None;
+                    }
                 }
             }
             st.reopen_dropped_reports(parent);
