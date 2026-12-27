@@ -1715,6 +1715,10 @@ impl Kernel {
             tuning.blob_gc_min_age,
             deps.shutdown.clone(),
         );
+        if let Some(at) = deps.config.daily_copy {
+            let (store, shutdown) = (deps.store.clone(), deps.shutdown.clone());
+            tokio::spawn(crate::daily_copy::run(store, at, shutdown));
+        }
         let imports = Arc::new(ImportService::new(
             deps.clone(),
             Arc::clone(&projects),
@@ -2059,6 +2063,7 @@ impl Kernel {
                 crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
                 _ => None,
             },
+            store_copy: Some(Box::new(self.deps.store.copier().status())),
         })
     }
 

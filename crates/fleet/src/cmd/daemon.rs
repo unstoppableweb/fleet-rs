@@ -575,6 +575,19 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
     if let Some(error) = &status.agent_build_error {
         out::line(&format!("{:<width$}  {error}", "agent builds"))?;
     }
+    if let Some(copy) = &status.store_copy {
+        let utc = fleet_core::Timestamp::utc;
+        if let Some(path) = &copy.path {
+            let at = copy.taken_at.map(utc).unwrap_or_default();
+            let size = mib(copy.bytes.unwrap_or_default());
+            let shown = format!("{path} (store of {at}, {size:.1} MiB)");
+            out::line(&format!("{:<width$}  {shown}", "store copy"))?;
+        }
+        if let Some(reason) = &copy.failed {
+            let at = copy.failed_at.map(utc).unwrap_or_default();
+            out::line(&format!("{:<width$}  {at}: {reason}", "no new copy"))?;
+        }
+    }
     Ok(())
 }
 

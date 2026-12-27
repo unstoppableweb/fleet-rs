@@ -25,6 +25,7 @@ pub mod catalog_events;
 pub mod config;
 pub mod credentials;
 pub mod ctx;
+mod daily_copy;
 pub mod endpoints;
 pub mod error;
 #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
