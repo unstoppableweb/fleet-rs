@@ -413,6 +413,8 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     fn provider_turn_ended(&self, _session: SessionId, _life: Option<(i64, i64)>, _: Answer) {}
 
+    fn may_start_again(&self, _session: SessionId) {}
+
     fn start_refused(&self, _turn: TurnId) {}
 
     /// A turn without committed input was refused before submission.

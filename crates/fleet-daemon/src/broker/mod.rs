@@ -750,6 +750,7 @@ impl SessionHooks for Hooks {
     fn provider_turn_ended(&self, session: SessionId, life: Option<(i64, i64)>, answer: Answer) {
         if let Some(inner) = self.0.upgrade() {
             inner.arm_notice(session);
+            (inner.state.lock().mail_tries.entry(session)).and_modify(|n| *n = 0);
             if inner.state.lock().mail.contains_key(&session) {
                 inner.spawn_mail(session, true);
             }
@@ -771,6 +772,12 @@ impl SessionHooks for Hooks {
             if let Some((proof, epoch)) = check {
                 inner.spawn_due(session, epoch, Some(proof));
             }
+        }
+    }
+
+    fn may_start_again(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.after_idle(session);
         }
     }
 
