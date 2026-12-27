@@ -11557,6 +11557,90 @@ async fn fork_checkpoint_scheduled_supersession_respects_the_final_cutoff() {
     }
 }
 
+#[tokio::test]
+async fn a_lost_job_is_told_until_a_turn_with_the_line_completes() {
+    use fleet_core::model::InterruptionCause;
+
+    let (observer, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let probe = || {
+        Arc::new(Probe {
+            start_observer: Some(observer.clone()),
+            ..Probe::default()
+        })
+    };
+    let first = probe();
+    let rig = rig_with(limits(4, 4), probe_registry(&first, true)).await;
+    let id = rig.create(None, None).await.id;
+    // The second job belongs to this run of Fleet, so only the next run has lost it.
+    let now = fleet_core::Timestamp::now();
+    for (job, since) in [("old", fleet_core::Timestamp(0)), ("new", now)] {
+        let data = serde_json::json!({"state": "intent", "since": since});
+        let write = fleet_store::WriteCmd::AgentJob(id, job.into(), data);
+        rig.kernel.deps.store.write(write).await.unwrap();
+    }
+    let mut next = move || {
+        let (turn, input) = starts.try_recv().expect("the agent has a start");
+        let text = format!("{:?}", input.content);
+        let lines = |job| {
+            text.matches(&format!("command (job {job}) was lost"))
+                .count()
+        };
+        (turn, lines("old"), lines("new"))
+    };
+
+    first.definite_start_refusal.store(true, Ordering::Release);
+    rig.send(id, "refused").await.unwrap_err();
+    let (_, old, new) = next();
+    assert_eq!((old, new), (1, 0));
+    first.definite_start_refusal.store(false, Ordering::Release);
+
+    let limited = rig.send(id, "a limit stops it").await.unwrap();
+    assert_eq!(next(), (limited, 1, 0));
+    let notice = fleet_core::event::Notice {
+        severity: fleet_core::event::Severity::Error,
+        code: "rate_limited".into(),
+        message: "limit".into(),
+        limit: Some(fleet_core::event::LimitNotice {
+            window: "five_hour".into(),
+            percent: Some(100),
+            resets_at: None,
+            change: None,
+            kind: None,
+        }),
+        compaction: None,
+    };
+    let sink = first.sink(id);
+    sink.emit(EventKind::Notice { notice }).await.unwrap();
+    let failed = TurnOutcome::Failed {
+        message: "limit".into(),
+        retryable: false,
+    };
+    hold_end(&first, id, limited, failed).await;
+    rig.wait_state(id, "the stop", |s| *s == SessionState::Idle)
+        .await;
+    let stop = rig.kernel.sessions.get(id).await.unwrap().interrupted;
+    assert_eq!(stop.unwrap().cause, InterruptionCause::UsageLimit);
+
+    let crashed = rig.send(id, "a crash cuts it").await.unwrap();
+    assert_eq!(next(), (crashed, 1, 0));
+    let image = fork_crash_image(&rig);
+    let second = probe();
+    let kernel = open_kernel(image.path(), limits(4, 4), probe_registry(&second, true)).await;
+    let rig = Rig {
+        kernel,
+        home: image,
+        cwd: rig.cwd,
+    };
+    for lines in [1, 0] {
+        let turn = rig.send(id, "it completes").await.unwrap();
+        assert_eq!(next(), (turn, lines, lines));
+        hold_end(&second, id, turn, TurnOutcome::Completed).await;
+        rig.wait_state(id, "the end", |s| *s == SessionState::Idle)
+            .await;
+    }
+    rig.kernel.shutdown().await;
+}
+
 fn fork_crash_image(rig: &Rig) -> TempDir {
     let home = TempDir::new().unwrap();
     let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
@@ -18527,8 +18611,10 @@ mod leases {
                 let read = &texts(&rig, owner).await[n];
                 assert!(read.contains("go on"), "{read}");
                 for part in [
-                    &*format!("/bin/cat (job {job}) are lost. Fleet stopped it for a restart."),
-                    "make (job crashed) are lost. It can still run",
+                    &*format!("The command cat (job {job}) was lost at a restart of Fleet"),
+                    "Fleet stopped it for a restart.",
+                    "The command make (job crashed) was lost at a restart of Fleet",
+                    "It can still run",
                     "Fleet does not start it again.",
                 ] {
                     assert_eq!(read.contains(part), n == 0, "{part}: {read}");
