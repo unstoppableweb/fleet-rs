@@ -200,6 +200,7 @@ jobs:
           if 'fleet-ext-host' in Path('scripts/build.sh').read_text():
               raise SystemExit('scripts/build.sh must not package fleet-ext-host')
           PY
+          bash scripts/test-build.sh
       - name: Check workspace formatting
         shell: bash
         run: |
