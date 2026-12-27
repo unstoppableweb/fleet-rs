@@ -63,8 +63,8 @@ pub enum TurnEndSource {
     DefinitelyUnsent,
 }
 
-/// The answer of a turn that completed with one, and whether background tasks were live then.
-pub(crate) type Answer = Option<(ItemId, bool)>;
+/// The answer of a turn that completed with one.
+pub(crate) type Answer = Option<ItemId>;
 
 /// A turn that ended.
 #[derive(Debug, Clone)]
