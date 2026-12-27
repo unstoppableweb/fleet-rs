@@ -172,6 +172,7 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
             line(RAISE)?;
         }
     }
+    let show = change.is_none();
     let settings = match change {
         Some(change) => client.set_remote_messaging(change).await?,
         None => client.get_remote_messaging().await?,
@@ -187,9 +188,25 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
         }
         return json(&settings).map_err(Into::into);
     }
+    if show {
+        let saved = settings.channels["slack"].mode();
+        let mut level = Ask;
+        if saved != Ask && settings.active(Slack) {
+            let remote = client.get_remote_control().await?;
+            if remote.enabled && !matches!(remote.state, RemoteState::SignedOut | RemoteState::Off)
+            {
+                let current = client.get_remote_messaging().await?;
+                if !current.active(Slack) || current.channels["slack"].mode() != saved {
+                    bail!("The Slack settings changed. Run fleet remote messaging again.");
+                }
+                level = saved;
+            }
+        }
+        line(&format!("Slack level in force: {}", level.as_str()))?;
+    }
     let switch = |enabled| if enabled { "on" } else { "off" };
     line(&format!("master: {}", switch(settings.master)))?;
-    let mut table = Table::new(&["CHANNEL", "ENABLED", "WORKTREE", "MODEL", "PERMISSION_MODE"]);
+    let mut table = Table::new(&["CHANNEL", "ENABLED", "WORKTREE", "MODEL", "SAVED_MODE"]);
     for channel in [Slack, Telegram, Discord] {
         let name = channel.as_str();
         let Some(target) = settings.channels.get(name) else {

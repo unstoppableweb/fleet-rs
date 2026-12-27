@@ -749,7 +749,9 @@ fn catalog_changed(cursor: u64, catalog: Catalog) -> String {
         Catalog::McpServers => Cow::Borrowed("fleet mcp-server list"),
         Catalog::OnRestart | Catalog::UsageResume => Cow::Borrowed("fleet daemon settings"),
         Catalog::Canopy => Cow::Borrowed("fleet canopy status"),
-        Catalog::RemoteControl => Cow::Borrowed("fleet remote status"),
+        Catalog::RemoteControl => {
+            Cow::Borrowed("fleet remote status; Slack level: fleet remote messaging")
+        }
         Catalog::ProjectPlugins { project } => {
             Cow::Owned(format!("fleet project plugins {project}"))
         }
@@ -1210,6 +1212,7 @@ mod tests {
             line(Catalog::Limits),
             "#42 catalog changed: limits (read it again: fleet daemon limits)"
         );
+        assert!(line(Catalog::RemoteControl).contains("Slack level: fleet remote messaging"));
         let project = ProjectId::new();
         assert_eq!(
             line(Catalog::ProjectPlugins { project }),
