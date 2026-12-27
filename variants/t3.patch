@@ -1,0 +1,24 @@
+diff --git a/crates/fleet-daemon/tests/account_proxy.rs b/crates/fleet-daemon/tests/account_proxy.rs
+index cb8681b0b..26442f9ac 100644
+--- a/crates/fleet-daemon/tests/account_proxy.rs
++++ b/crates/fleet-daemon/tests/account_proxy.rs
+@@ -676,6 +676,7 @@ async fn a_closed_port_is_refused() {
+     let socket = tokio::net::TcpSocket::new_v4().unwrap();
+     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+     let port = socket.local_addr().unwrap().port();
++    assert!(TcpListener::bind(("127.0.0.1", port)).await.is_err(), "another test can take the port");
+     assert_refused(
+         &rig,
+         &format!("http://127.0.0.1:{port}"),
+diff --git a/crates/fleet-daemon/tests/mcp/auth.rs b/crates/fleet-daemon/tests/mcp/auth.rs
+index 64e77e9c8..5cfc500d9 100644
+--- a/crates/fleet-daemon/tests/mcp/auth.rs
++++ b/crates/fleet-daemon/tests/mcp/auth.rs
+@@ -1065,6 +1065,7 @@ async fn discovery_errors_name_the_server_url_and_initialize_probe_steps() {
+     let socket = tokio::net::TcpSocket::new_v4().unwrap();
+     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+     let closed = socket.local_addr().unwrap().port();
++    assert!(TcpListener::bind(("127.0.0.1", closed)).await.is_err(), "another test can take the port");
+     let cases = [
+         (
+             "public-http",

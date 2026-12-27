@@ -1,0 +1,37 @@
+diff --git a/crates/fleet-daemon/tests/account_proxy.rs b/crates/fleet-daemon/tests/account_proxy.rs
+index cb8681b0b..85dceee0f 100644
+--- a/crates/fleet-daemon/tests/account_proxy.rs
++++ b/crates/fleet-daemon/tests/account_proxy.rs
+@@ -672,10 +672,11 @@ async fn an_unresolvable_host_is_dns() {
+ #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+ async fn a_closed_port_is_refused() {
+     let rig = rig(RoutingConfig::default()).await;
+-    // Bound, but it does not listen: it refuses, and nobody else gets the port.
+-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+-    let port = socket.local_addr().unwrap().port();
++    let port = {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        listener.local_addr().unwrap().port()
++    };
++    assert!(TcpListener::bind(("127.0.0.1", port)).await.is_err(), "another test can take the port");
+     assert_refused(
+         &rig,
+         &format!("http://127.0.0.1:{port}"),
+diff --git a/crates/fleet-daemon/tests/mcp/auth.rs b/crates/fleet-daemon/tests/mcp/auth.rs
+index 64e77e9c8..819477844 100644
+--- a/crates/fleet-daemon/tests/mcp/auth.rs
++++ b/crates/fleet-daemon/tests/mcp/auth.rs
+@@ -1061,10 +1061,8 @@ async fn discovery_errors_name_the_server_url_and_initialize_probe_steps() {
+     let provider = ProviderStub::start(3600).await;
+     provider.stats.slack_shape.store(true, Ordering::SeqCst);
+     let rig = Rig::new().await;
+-    // Bound, but it does not listen: it refuses, and nobody else gets the port.
+-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+-    let closed = socket.local_addr().unwrap().port();
++    let closed = free_port().await;
++    assert!(TcpListener::bind(("127.0.0.1", closed)).await.is_err(), "another test can take the port");
+     let cases = [
+         (
+             "public-http",

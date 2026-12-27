@@ -1,0 +1,66 @@
+diff --git a/crates/fleet-gateway/tests/common/mod.rs b/crates/fleet-gateway/tests/common/mod.rs
+index 74fece1d7..864172ee9 100644
+--- a/crates/fleet-gateway/tests/common/mod.rs
++++ b/crates/fleet-gateway/tests/common/mod.rs
+@@ -29,7 +29,7 @@ use hyper_util::client::legacy::Client;
+ use hyper_util::client::legacy::connect::HttpConnector;
+ use hyper_util::rt::{TokioExecutor, TokioIo};
+ use parking_lot::Mutex;
+-use tokio::net::{TcpListener, TcpSocket};
++use tokio::net::TcpListener;
+ use tokio::task::JoinHandle;
+ use tokio_rustls::TlsAcceptor;
+ 
+@@ -199,13 +199,10 @@ pub async fn spawn_upstream_with(tls: Option<TlsAcceptor>) -> TestUpstream {
+     TestUpstream { addr, seen, task }
+ }
+ 
+-/// An address that refuses connections. The socket holds the port without a listener, so no
+-/// other server of the test program gets it.
+-pub fn dead_addr() -> (TcpSocket, SocketAddr) {
+-    let socket = TcpSocket::new_v4().unwrap();
+-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+-    let addr = socket.local_addr().unwrap();
+-    (socket, addr)
++/// A TCP port nothing is listening on.
++pub async fn dead_addr() -> SocketAddr {
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    listener.local_addr().unwrap()
+ }
+ 
+ pub fn test_config() -> GatewayConfig {
+diff --git a/crates/fleet-gateway/tests/integration/canopy_parity.rs b/crates/fleet-gateway/tests/integration/canopy_parity.rs
+index ed0bd7628..90ec99dbd 100644
+--- a/crates/fleet-gateway/tests/integration/canopy_parity.rs
++++ b/crates/fleet-gateway/tests/integration/canopy_parity.rs
+@@ -184,7 +184,16 @@ async fn client_errors_are_never_replayed_and_routes_without_a_policy_try_once()
+ 
+ #[tokio::test]
+ async fn refused_connections_are_retried_then_reported_as_bad_gateway() {
+-    let (_port, dead) = dead_addr();
++    let dead = dead_addr().await;
++    let taken = std::net::TcpListener::bind(dead).unwrap();
++    std::thread::spawn(move || {
++        use std::io::{Read as _, Write as _};
++        for stream in taken.incoming() {
++            let mut stream = stream.unwrap();
++            let _ = stream.read(&mut [0; 4096]);
++            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
++        }
++    });
+     let gw = gateway().await;
+     let mut spec = bearer_spec(format!("http://{dead}"), REAL);
+     spec.retry = Some(fast_retry());
+diff --git a/crates/fleet-gateway/tests/integration/gateway.rs b/crates/fleet-gateway/tests/integration/gateway.rs
+index 93d020adf..544e4c134 100644
+--- a/crates/fleet-gateway/tests/integration/gateway.rs
++++ b/crates/fleet-gateway/tests/integration/gateway.rs
+@@ -592,7 +592,7 @@ async fn dropped_handle_and_unregister_remove_the_route() {
+ 
+ #[tokio::test]
+ async fn upstream_down_is_502_json() {
+-    let (_port, dead) = dead_addr();
++    let dead = dead_addr().await;
+     let gw = gateway().await;
+     let route = gw
+         .register(bearer_spec(format!("http://{dead}"), REAL))
