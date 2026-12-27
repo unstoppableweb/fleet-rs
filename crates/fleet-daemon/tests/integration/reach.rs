@@ -399,6 +399,7 @@ async fn reach_refusal_logs_caller_evidence_and_modes() {
         .json()
         .with_writer(move || WarningWriter(Arc::clone(&capture)))
         .finish();
+    tempfile::keep_log_lines();
     tracing::subscriber::with_default(subscriber, || {
         Reach::check_mode(&auth, PermissionMode::FullAccess, "create").expect_err("cap");
     });

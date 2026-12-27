@@ -3164,6 +3164,7 @@ mod tests {
             outside_callers_limited: false,
             earlier_registry_problem: None,
             agent_build_error: None,
+            store_copy: None,
             rss_bytes: Some(rss),
             counters: fleet_protocol::DaemonCounters {
                 child_processes: procs,

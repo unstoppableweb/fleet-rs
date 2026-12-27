@@ -70,12 +70,18 @@ cannot grant consent or change an extension mode.
    message can start one more run. Look at `fleet_delegates` before you end your turn. When it
    still shows the delegate as stopped, or when the notice tells you to,
    `fleet_delegate_message` continues it where it stopped.
+   While Fleet itself must still continue the delegate, the message is refused with a `conflict`
+   that sent nothing: send it again in a minute. When the delegate has its run again, the usual
+   rules for a run apply. If that run still waits in the queue of the tree, a `conflict` refuses
+   the message: send it again when the run starts.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
    continue it. When a restarted delegate's session has ended (for example, an agent that
    cannot resume), the notice says so and you cannot continue it with
-   `fleet_delegate_message`.
+   `fleet_delegate_message`. If you were idle and Fleet could not continue a delegate, its
+   notice starts your turn. `fleet_sessions {"scope": "children", "interrupted": true}` shows
+   the reason as `resume_error`.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:
@@ -175,8 +181,8 @@ If `answer.truncated` is true, call again with `offset` = `next_offset`. Each ge
 its own result. A failed or stopped run includes `reason` and any partial answer.
 Retired queued work is shown as `stopped` in both the list and the output.
 If it never ran, there is no result and no completion notice to wait for.
-When a queued delegate cannot start, the output shows `failed` and the `reason`, and your
-transcript gets a notice. That notice does not start a turn.
+When a queued delegate cannot start, the output shows `failed` and the `reason`. You also get
+one line that says so, in the same way as a completion notice: you can end your turn and wait.
 
 `fleet_delegates`: `under` (list a descendant's delegates), `status` (`all`, `active`, or `delivery`),
 `limit` (1-50, default 20), `cursor` (the previous `next_cursor`). To inspect outcomes,
@@ -305,9 +311,22 @@ When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop
 a forced worktree removal, your transcript gets one notice with its first words.
 If the Slack permission limit caused the refusal, this notice gives the reason.
 `held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
-it, so do not repeat it blindly. The notice starts no turn. Not every loss has a notice: a
-restart of Fleet loses held mail, and a stored turn that the agent refuses can lose it too. No
-notice is no proof of a delivery.
+it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet loses
+mail that was held before the shutdown began, and a stored turn that the agent refuses can lose it
+too. No notice is no proof of a delivery.
+
+**Lost messages.** You also read such a notice as one line. Lines that come close together make one
+turn if you are idle. There is no such turn after a turn that already began with a line, in plan
+mode, with an open plan or question, at a usage limit, or when your session is parked or stopped.
+Then the line comes with the next turn from the person or with the next report. A stop or a restart
+of Fleet can lose it.
+
+**If you are a delegate with an open run, you do not hear of a lost message.** Only your transcript has
+the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
+
+A line about a delegate that did not start comes as a completion notice does.
+
+With more than 32 waiting reports and lines, a line can wait for a later turn, or start one turn more.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level
@@ -339,7 +358,12 @@ or `held_until_next_turn`. A peer message wakes an eligible parked top-level ses
 With `wake: false`, or when the recipient is a parked delegate, the tool holds the message
 for the recipient’s next turn. If a wake is in progress and the recipient still shows as
 parked, the tool holds the message and gives the reason in `note`. If the recipient shows as
-starting, the tool can return `queued` without a `note`. For a definite unsent refusal unrelated to
+starting, the tool can return `queued` without a `note`. While Fleet must still
+continue the recipient after a daemon restart, a message is refused with a `conflict` and is not
+held: send it again in a minute. Exceptions: `wake: false` to a parked session, and a parked delegate.
+When the tool sees that Fleet shuts down, it holds no message. It returns a `runtime_error` with
+`retryable: true` that says that nothing was sent: send it again after the restart.
+For a definite unsent refusal unrelated to
 policy, the tool can hold the message for an eligible parked recipient. The `note` gives the
 error code. The tool returns an error and holds nothing if the recipient is stopped, failed,
 or removed, if authority or launch policy blocks the request, or if the outcome is unknown.

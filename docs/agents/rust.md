@@ -130,6 +130,10 @@ The daemon publishes a sealed plugin during startup. A plain
 `tempfile::TempDir` cannot remove its read-only directories. Keep the guard
 until the test finishes. Stop and reap child processes before the guard drops.
 
+A test that captures the log with a subscriber of its thread first calls
+`keep_log_lines()` of the same crate. A test that says that a text is not in
+the log also expects one line that must be there.
+
 For assertions about a completed turn's idle transcript, wait for its committed
 session row to be `Idle` with `last_turn.turn` matching the turn under test.
 A committed turn record covers earlier message writes, but its final lifecycle
