@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -1915,8 +1915,6 @@
+     pub(super) async fn run(mut self: Box<Self>) {
+         Box::pin(self.begin()).await;
+         while !self.finished {
+-            // Also after a refused close.
+-            self.tell_own_end(self.closing.is_none());
+             // Questions are asked and settled on many paths; recount before
+             // each message (so also after `begin`, a fault stop and a queued
+             // compaction), and publish the row only when the set moved. The
