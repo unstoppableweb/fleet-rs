@@ -1625,6 +1625,8 @@ impl Inner {
         }
         if st.runs[&parent].mail_slot == Some(id) {
             *st.mail_tries.entry(parent).or_default() += 1;
+            // A report that came due during this start looks again.
+            self.arm_notice_locked(st, parent);
         }
         if let Some(actor) = self.sessions.mail_actor(parent) {
             self.arm_mail_wait(st, parent, actor);

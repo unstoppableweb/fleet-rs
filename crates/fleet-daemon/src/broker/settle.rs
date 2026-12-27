@@ -2283,6 +2283,7 @@ impl Inner {
                     NoticeEntry::busy_deadline(now, limits.notice_quiet, limits.notice_cap);
             }
             st.notices_of(parent, now).add_late(entry, now);
+            st.mail_tries.remove(&parent);
             self.arm_notice_locked(st, parent);
         } else if st.notices.get(&parent).is_some_and(|batch| {
             batch.is_idle() && !batch.delivering && !batch.loading() && batch.timer.is_none()
@@ -2533,7 +2534,6 @@ impl Inner {
                 },
                 quiet_start,
             );
-            st.mail_tries.remove(&parent);
             self.interest_changed(st, parent);
         }
         let recheck = st

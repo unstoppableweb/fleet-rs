@@ -10455,12 +10455,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   the timer of the mail, which looks again when the session is idle.
   `State::mail_tries` counts the starts that did not happen, for each reason.
   The timer waits longer each time (0.5 to 5 s). After the first try and 8
-  more (`MAX_RESUME_RETRIES`) the mail rests. The count starts again with a
-  turn of the delegate, a report, new mail, a change of the settings or a
-  refused close, never with the timer. If the turn must restart the session
-  for a changed setting or plugin and the session can restart, it parks, and
-  the mail waits until the delegate has its next turn. If it cannot restart,
-  some changes wait and the turn goes on. An agent that must confirm its model
+  more (`MAX_RESUME_RETRIES`) the mail rests. The undo of a mail turn also
+  arms the timer of the reports, because a report that came due during the try
+  found no slot. The undo of a report turn does not, so mail and reports
+  cannot start each other without end. The count starts again with a turn of
+  the delegate, a report, new mail, a change of the settings or a refused
+  close, never with the timer. If the turn must restart the session for a
+  changed setting or plugin and the session can restart, it parks, and the
+  mail waits until the delegate has its next turn. If it cannot restart, some
+  changes wait and the turn goes on. An agent that must confirm its model
   refuses the turn, and the tries above apply. The sender still reads
   `queued`. A conflict of the settings or plugins comes before the store takes
   the input and before anything goes to the agent, so it is marked as not sent

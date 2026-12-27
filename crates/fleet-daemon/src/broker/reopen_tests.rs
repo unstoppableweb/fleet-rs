@@ -24225,6 +24225,7 @@ async fn a_message_rests_after_its_tries_until_something_changes() {
     let (out, _) = tokio::join!(rig.tool(root, "fleet_delegate", args), start);
     let child = out["delegate"].as_str().unwrap().parse().unwrap();
     let helper = rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+    rig.long_delegate(child).await;
     release_retry_holder(&rig, child).await;
     owned_wait(&rig, child).await;
     commit_test_report(inner, child, peer).await;
@@ -24236,22 +24237,53 @@ async fn a_message_rests_after_its_tries_until_something_changes() {
     edit(Reset).await.unwrap();
     inner.state.lock().mail_tries.insert(child, 9);
     send_mail(&rig, peer, child, "from a peer").await;
+    let tries = || inner.state.lock().mail_tries.get(&child).copied();
     for count in 1..=9 {
-        let tried = || inner.state.lock().mail_tries.get(&child) == Some(&count);
+        let tried = || tries() == Some(count);
         wait_for("a refused try", async || tried().then_some(())).await;
         advance_retry_time(Duration::from_secs(5)).await;
     }
     let rests = || !has_mail_timer(&rig, child);
     wait_for("the rest", async || rests().then_some(())).await;
-    assert_eq!(rig.kernel.broker.tree_stats(root).running, 1, "no end");
+    assert_eq!(rig.kernel.broker.tree_stats(root).running, 2, "no end");
     let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
     rig.set_notice_quiet(0).await;
     release_retry_holder(&rig, helper).await;
     mail_step("the report wakes it", claimed).await.unwrap();
     assert_eq!(inner.state.lock().notices[&child].retries, 0);
-    inner.state.lock().mail_tries.insert(child, 9);
-    edit(Set("fake-deep".into())).await.unwrap();
+    // The last try holds the slot when the report looks. Both are refused, and nothing goes round.
+    inner.state.lock().mail_tries.insert(child, 8);
+    let (looks, refuse) = inner.gates.send.arm(child);
+    let (restored, undo) = inner.gates.wake_restored.arm(child);
     send.send(()).unwrap();
+    mail_step("the last try ends", restored).await.unwrap();
+    let missed = || {
+        let st = inner.state.lock();
+        st.notices[&child].timer.is_none() && !st.notices[&child].delivering
+    };
+    wait_for("the report has no slot", async || missed().then_some(())).await;
+    undo.send(()).unwrap();
+    mail_step("the report looks again", looks).await.unwrap();
+    let (mut again, start) = inner.gates.send.arm(child);
+    refuse.send(()).unwrap();
+    owned_wait(&rig, child).await;
+    advance_retry_time(Duration::from_secs(5)).await;
+    wait_for("the rest", async || rests().then_some(())).await;
+    assert!(again.try_recv().is_err(), "the two go round");
+    assert_eq!(tries(), Some(9));
+    // The same once more, but the settings are good when the report starts.
+    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
+    inner.state.lock().mail_tries.insert(child, 8);
+    inner.spawn_mail(child, true);
+    mail_step("one more try", claimed).await.unwrap();
+    send.send(()).unwrap();
+    mail_step("the report looks after it", again).await.unwrap();
+    edit(Set("fake-deep".into())).await.unwrap();
+    assert_eq!(tries(), None);
+    inner.state.lock().mail_tries.insert(child, 9);
+    start.send(()).unwrap();
+    let report = next_turn(&rig, child, &mut attempts).await;
+    assert!(report.contains(&helper.to_string()), "{report}");
     assert!((next_turn(&rig, child, &mut attempts).await).contains("from a peer"));
     rig.kernel.shutdown().await;
 }
