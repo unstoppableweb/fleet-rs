@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{LazyLock, Weak};
 
 use fleet_proc::{OrphanRecord, OrphanRegistry, SupervisorConfig};
 
@@ -173,8 +174,8 @@ impl Script {
 const SILENT: &str = "exec /bin/sleep 60";
 const READY: &str = ": > \"$0.ready\"\n";
 
-pub(super) static INVOKE_SENT: std::sync::LazyLock<crate::test_gate::Gate<Arc<Shared>>> =
-    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+pub(super) static INVOKE_SENT: LazyLock<crate::test_gate::Gate<Weak<Shared>>> =
+    LazyLock::new(crate::test_gate::Gate::default);
 
 pub(crate) struct SilentInvoke {
     shared: Arc<Shared>,
@@ -206,7 +207,7 @@ pub(crate) fn silent_invoke(
     let script = Script::new(&(open + "exec /bin/cat >> \"$0.in\""));
     let (sent, release) = INVOKE_SENT.arm(id);
     (workers(&script.program()), async move {
-        let shared = sent.await.unwrap();
+        let shared = sent.await.unwrap().upgrade().unwrap();
         let deadline = shared.state.lock().deadline.unwrap();
         SilentInvoke {
             shared,

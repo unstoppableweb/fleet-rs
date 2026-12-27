@@ -682,7 +682,7 @@ impl Worker {
             && let Some(id) = self.pause.take()
         {
             tests::INVOKE_SENT
-                .pause_with(id, Arc::clone(&self.shared))
+                .pause_with(id, Arc::downgrade(&self.shared))
                 .await;
             crate::ext_scope::tests::AFTER_WRITE.pause(id).await;
         }
