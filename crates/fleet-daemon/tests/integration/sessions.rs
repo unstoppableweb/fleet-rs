@@ -18459,6 +18459,88 @@ mod leases {
             kernel.shutdown().await;
         }
 
+        async fn texts(rig: &WtRig, owner: SessionId) -> Vec<String> {
+            let page = PageRequest::first(50);
+            let page = rig.kernel.sessions.transcript(owner, page).await.unwrap();
+            let text = |item: fleet_core::event::Item| match item.body {
+                ItemBody::Message {
+                    role: Role::User,
+                    content,
+                } => Some(format!("{content:?}")),
+                _ => None,
+            };
+            page.items.into_iter().filter_map(text).collect()
+        }
+
+        #[tokio::test]
+        async fn a_session_reads_once_at_its_next_turn_which_jobs_a_restart_took() {
+            let (_home, mut rig, owner) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let credentials = &rig.kernel.deps.credentials;
+            let _binding =
+                credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
+            let mut agent = RequestCtx::internal();
+            agent.caller = Caller::Session(SessionCaller {
+                session: Some(owner),
+                harness: Some(ProcessIdentity { pid, start_time }),
+                evidence: Evidence::Tree,
+            });
+            let mut fifo = Command::new("/usr/bin/mkfifo");
+            assert!(fifo.arg(rig.path.join("gate")).status().unwrap().success());
+            let start = BackgroundCommand::Start {
+                argv: ["env", "TOKEN=hidden", "/bin/cat", "gate"]
+                    .map(String::from)
+                    .into(),
+                cwd: rig.path.clone(),
+                path: None,
+                timeout: None,
+            };
+            let job = rig.kernel.run_background_command(&agent, start).await;
+            let job = job.unwrap().id;
+            let store = rig.kernel.deps.store.clone();
+            let ended = serde_json::json!({"state": "finished", "cause": "exit"});
+            for (id, end) in [("crashed", None), ("ended", Some(ended))] {
+                let intent = serde_json::json!({"state": "intent", "program": "make"});
+                for data in std::iter::once(intent).chain(end) {
+                    let write = fleet_store::WriteCmd::AgentJob(owner, id.into(), data);
+                    store.write(write).await.unwrap();
+                }
+            }
+            drop(store);
+
+            // The line waits for a turn over two restarts, and is not repeated by a third one.
+            for (n, restarts) in [2, 0, 1].into_iter().enumerate() {
+                for _ in 0..restarts {
+                    rig.kernel = reopen_slack(&rig.kernel, fake(FakeConfig::default())).await;
+                    // Returns when the worktrees are loaded.
+                    rig.kernel.worktrees.refresh(Vec::new()).await.unwrap();
+                    assert_eq!(texts(&rig, owner).await.len(), n);
+                }
+                let mut events = (rig.kernel.bus())
+                    .subscribe(SubscriptionFilter::default(), None)
+                    .unwrap();
+                let (sessions, person) = (&rig.kernel.sessions, hold_person());
+                let turn = sessions.send_turn(&person, owner, TurnInput::text("go on"));
+                turn.await.unwrap();
+                collect_until(&mut events, |label| label == "turn_ended:completed").await;
+                let read = &texts(&rig, owner).await[n];
+                assert!(read.contains("go on"), "{read}");
+                for part in [
+                    &*format!("/bin/cat (job {job}) are lost. Fleet stopped it for a restart."),
+                    "make (job crashed) are lost. It can still run",
+                    "Fleet does not start it again.",
+                ] {
+                    assert_eq!(read.contains(part), n == 0, "{part}: {read}");
+                }
+                assert!(
+                    !read.contains("(job ended)") && !read.contains("hidden"),
+                    "{read}"
+                );
+            }
+            rig.kernel.shutdown().await;
+        }
+
         #[tokio::test]
         async fn job_park_check_survives_harness_updates_and_ends_before_record_expiry() {
             Box::pin(exercise(Race::Retention)).await;
