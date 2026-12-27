@@ -10769,6 +10769,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     | A reopen without a turn | None: the park before it looked already | None: it goes with the next turn or new mail | `reopen_ended` |
 
     If the run ends while a follow-up waits for a slot, its sender gets the notice.
+    What a close keeps for the exit is given out when the close is refused, after the
+    answer to the one who asked: the end of a turn with its proof, the end of a turn
+    without a slot, and the end of an own turn (`Actor::tell_kept_ends`).
   - *The daemon's queue for live sessions.* A turn that needs a session that
     is not live (a spawn's first, a follow-up or notice turn of a parked
     delegate) also needs one of the daemon's `max_live_sessions`. When none is
