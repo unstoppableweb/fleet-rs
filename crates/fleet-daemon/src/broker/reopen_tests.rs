@@ -9092,6 +9092,7 @@ async fn cutover_resume_exhaustion_keeps_unread_reports_through_exact_wait_settl
         assert_eq!(record.record.status, DelegationStatus::Failed);
         assert_eq!(record.record.reason.as_deref(), Some("resume_failed"));
         assert_eq!(record.record.results.len(), 1);
+        assert!(record.record.results[0].item.is_some());
         assert_eq!(accepted_test_report(store, report).await, None);
         assert_eq!(rig.queued(root), [receiver]);
         finish.send(()).unwrap();
@@ -15383,6 +15384,7 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
             let stopped = rig.tool(root, "fleet_delegate_stop", args).await;
             assert_eq!(stopped["unsent_followups"], json!([held["followup_id"]]));
         } else {
+            say(&rig, parent, turn, &TEXTS[..1]).await;
             native_end(&rig, parent, turn).await;
             rig.actor_idle(parent).await;
         }
@@ -15402,6 +15404,7 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
         let result = retry_generation(&rig, root, parent).await;
         if expire {
             check_timeout(&rig, root, parent).await;
+            assert!(result.record.results[0].item.is_some());
         } else {
             assert_eq!(result.record.status, status);
         }
@@ -27873,6 +27876,88 @@ async fn an_own_turn_that_ends_in_a_close_gives_its_answer() {
         }
         rig.kernel.shutdown().await;
     }
+}
+
+/// A failed end names the answer of the last turn that ended, also of one before the turn that
+/// broke. A stop does not.
+#[tokio::test]
+async fn a_failed_run_names_the_last_complete_answer() {
+    use DelegationStatus::{Failed, Stopped};
+    let first = "echo: !background shell build";
+    for (end, status, answer) in [
+        ("the session dies", Failed, first),
+        ("the next turn is cut", Failed, first),
+        ("the next turn does not start", Failed, first),
+        ("a report is lost", Failed, "own answer"),
+        ("the person stops it", Stopped, ""),
+    ] {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let resume = u8::from(end == "the next turn does not start");
+        let agent = format!("fake:chunks=1,steer=1,resume={resume}");
+        let child = start_background_with(&rig, root, &agent).await;
+        clear_background(&rig, child).await;
+        match end {
+            "the next turn does not start" => {
+                let sessions = &rig.kernel.sessions;
+                sessions.release_wait_install(child).await.unwrap();
+                sessions.park(child).await.unwrap();
+                *rig.probe.fail_open.lock() = Some(child);
+                follow_up(&rig, root, child, "next").await;
+            }
+            "a report is lost" => {
+                {
+                    let mut state = rig.inner().state.lock();
+                    let run = state.runs.get_mut(&child).unwrap();
+                    run.failed_reports.insert((root, 1));
+                }
+                own_turn(&rig, child, answer).await;
+                assert!(quiet_time_ends_run(&rig, child).await);
+            }
+            "the person stops it" => rig.kernel.sessions.stop(child).await.unwrap(),
+            _ => {
+                if end == "the next turn is cut" {
+                    follow_up(&rig, root, child, "!wait").await;
+                    let texts = || async { (rig.user_texts(child).await.len() == 2).then_some(()) };
+                    wait_for("the next turn", texts).await;
+                }
+                let error = Some("gone".into());
+                let sink = rig.probe.sink(child);
+                sink.send(HarnessEvent::Exited { error }).await.unwrap();
+            }
+        }
+        let record = settled_record(&rig, root, child).await;
+        assert_eq!(record.status, status, "{end}");
+        let note = record.results[0].item.map(|id| {
+            let later = "The run failed after it: a later turn can be without an answer.";
+            format!("The delegate's last complete answer is {id}. {later}")
+        });
+        let args = json!({"delegate": child});
+        let out = rig.tool(root, "fleet_delegate_output", args).await;
+        let got = (&out["note"], &out["answer"]["text"]);
+        assert_eq!(got, (&json!(note), &json!(answer)), "{end}");
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn the_next_run_does_not_keep_the_answer() {
+    let (rig, root, _) = job_over(2).await;
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    let sent = follow_up(&rig, root, child, "next").await;
+    assert_eq!(sent["delivery"], "queued_behind_current_run");
+    let (sending, go) = rig.inner().gates.resume_sending.arm(child);
+    release_retry_holder(&rig, child).await;
+    sending.await.unwrap();
+    let kept = || {
+        let state = rig.inner().state.lock();
+        let run = &state.runs[&child];
+        (run.rec.generation, run.answer)
+    };
+    assert_eq!(kept(), (2, None));
+    go.send(()).unwrap();
+    rig.kernel.shutdown().await;
 }
 
 /// If only a subagent wrote in the turn, the result has no answer. In plan mode its text is a
