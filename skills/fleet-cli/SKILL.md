@@ -97,8 +97,9 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - **`fleet run background-cmd`** (Linux and macOS) starts a command that goes on after
   your turn: `fleet run background-cmd [--timeout 2h] -- <program> [args...]`. Only a local
   top-level session with full access can use it. Run it in the folder of your own checkout.
-  - The command gets this folder, the absolute entries of this `PATH`, no input and no shell.
-    Fleet drops empty and relative entries. The command has no Fleet credential, so `fleet` does not work in it. Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
+  - The command gets this folder, no input and no shell. Fleet keeps only the absolute entries of
+    a supplied `PATH`. The command has no Fleet credential, so `fleet` does not work in it.
+    Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
   - Keep the ID. `--get <id>` prints the status and, after the end, the last 4 KiB of each
     stream. `--stop <id>` asks for the stop. Default limit 30 minutes, at most 4 hours.
     A wrong time value exits 2.
@@ -1076,9 +1077,11 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   **Ignored files in folders are deleted without a question, also without `--force`:** build output,
   logs, notes. Before you remove a worktree that you did not make, look with
   `git status --porcelain --ignored` in it, and save what somebody needs.
-  A program that Fleet started before its last restart (a `fleet bg` job after a crash) and that still
-  works in the folder refuses a removal, too. The message names it with its pid. Wait until it ends, or
-  tell the person. Do not stop it by its pid, and do not add `--force` on your own.
+  A removal without `--force` also refuses with proof that a program of an earlier Fleet (a `fleet bg`
+  job after a crash) still works in the folder. The proof needs Fleet's record of the process, the same
+  pid and start time, and a look at the running programs that succeeds. The message names at most five
+  such programs with their pids and counts the others. Wait until they end, or tell the person. Do not
+  stop them by their pids, and do not add `--force` on your own.
   No removal stops such a program or one of the person. When the removal goes on, its answer names up to
   five programs that still work in the folder, and the folder's new place in Fleet's trash. Fleet deletes
   the folder there, so the place is no backup. When the trash is on another disk, Fleet deletes the folder

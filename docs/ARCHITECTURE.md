@@ -6950,7 +6950,8 @@ still works in the checkout. For this, `children.json` must have the record of t
 process, its PID and start time must both match a running program, and the look at
 the running programs must succeed (`programs_in`). If the look does not succeed, the
 removal goes on and says that Fleet could not check. A program without a matching
-record, for example a child of the job, does not stop the removal. The answer names it.
+record, for example a child of the job, does not stop the removal. The answer names at
+most five programs and counts the others.
 
 **Agent job retention.** The pool tracks jobs by session, not harness open.
 The idle scan, eviction and agent park check the same live jobs. The actor

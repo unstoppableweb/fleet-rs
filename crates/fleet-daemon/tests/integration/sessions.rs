@@ -18739,7 +18739,7 @@ mod leases {
             assert!(
                 error
                     .message
-                    .contains("permission mode of this session was lowered")
+                    .contains("Full access of this session was lowered or withdrawn")
             );
             rig.kernel.shutdown().await;
         }

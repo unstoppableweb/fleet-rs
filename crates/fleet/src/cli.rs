@@ -1027,9 +1027,9 @@ pub(crate) enum RunCommand {
     /// Start a command that goes on after your turn, read its result, or stop it.
     ///
     /// For a local top-level session with full access, on Linux and macOS. The command runs in
-    /// this folder, which must be in the checkout of the session. It gets the absolute entries
-    /// of this PATH. It takes argv,
-    /// not a shell: use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
+    /// this folder, which must be in the checkout of the session. Fleet keeps only the absolute
+    /// entries of a supplied PATH. The command takes argv, not a shell: use
+    /// `-- env FOO=1 make test`, not `-- FOO=1 make test`.
     /// No message comes at its end: read the status with --get. A restart of Fleet stops it.
     /// If Fleet says that the job may have started, do not retry. Inspect the worktree.
     BackgroundCmd {

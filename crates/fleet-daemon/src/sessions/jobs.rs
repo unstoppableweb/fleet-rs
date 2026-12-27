@@ -603,7 +603,7 @@ impl SessionManager {
         if let Ok(id) = started.await {
             return Err(start_error(&id));
         }
-        // A lower mode cancels a start that waits.
+        // A session that loses full access cancels a start that waits.
         match live {
             Some(live) if *error == stopped() || *error == access_changed() => {
                 Err(lowered(&live, error.clone()))
@@ -650,13 +650,13 @@ fn stopped() -> ServiceError {
     ServiceError::unavailable("Background job request unavailable.")
 }
 
-/// The true reason of a start on `live` that ended with `error`, if its mode was lowered.
+/// The refusal of a start on `live` that ended with `error`: another one if Fleet took its jobs.
 fn lowered(live: &super::index::Live, error: ServiceError) -> ServiceError {
     let open = matches!(live.phase(), Phase::Idle | Phase::Busy);
     if open && live.jobs_revoked.load(Ordering::Acquire) {
         return ServiceError::new(
             ErrorCode::Unauthorized,
-            "The permission mode of this session was lowered, so the command did not start. \
+            "Full access of this session was lowered or withdrawn, so the command did not start. \
              Background commands need full access.",
         );
     }
