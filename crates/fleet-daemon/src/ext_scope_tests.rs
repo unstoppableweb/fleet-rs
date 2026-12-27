@@ -1014,7 +1014,14 @@ async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
         if withdraw {
             rig.withdraw().await;
         }
-        assert_eq!(check.await, (!withdraw).then_some(()));
+        let expected = if withdraw {
+            Err(WorkerError::Denied {
+                may_have_run: false,
+            })
+        } else {
+            Ok(())
+        };
+        assert_eq!(check.await, expected);
     }
     rig.kernel.shutdown().await;
 }
@@ -1033,7 +1040,7 @@ async fn busy_answer_when_a_caller_lock_outlasts_its_budget() {
     };
     pause();
     let deadline = Instant::now() + fleet_protocol::extension::QUEUE_LIMIT;
-    let mut check = Box::pin(caller.before_start(deadline));
+    let mut check = Box::pin(caller.check_until(deadline));
     let mut context = Context::from_waker(std::task::Waker::noop());
     {
         let _gate = scope.gate.lock();
@@ -1059,7 +1066,7 @@ async fn busy_answer_when_authority_moves_while_waiting_for_the_scope() {
         scope: &scope,
     };
     let deadline = Instant::now() + fleet_protocol::extension::QUEUE_LIMIT;
-    let mut check = Box::pin(caller.before_start(deadline));
+    let mut check = Box::pin(caller.check_until(deadline));
     {
         let _gate = scope.gate.lock();
         let mut context = Context::from_waker(std::task::Waker::noop());
@@ -1084,7 +1091,7 @@ async fn a_scope_gate_that_opens_at_the_deadline_gives_busy() {
     };
     pause();
     let budget = Duration::from_millis(250);
-    let mut check = Box::pin(caller.before_start(Instant::now() + budget));
+    let mut check = Box::pin(caller.check_until(Instant::now() + budget));
     {
         let _gate = scope.gate.lock();
         let mut context = Context::from_waker(std::task::Waker::noop());
@@ -1790,8 +1797,7 @@ async fn busy_answer_bounds_the_reply_check_while_a_parallel_call_runs() {
     let Poll::Ready(Err(reason)) = futures::poll!(first) else {
         panic!("the stalled reply check did not return an error at the deadline");
     };
-    assert!(reason.to_string().contains("busy"));
-    assert!(reason.to_string().contains("may have run"));
+    assert_eq!(reason, WorkerError::ReplyBusy);
     resume();
     rig.kernel.shutdown().await;
 }
