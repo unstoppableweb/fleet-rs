@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -85,7 +85,7 @@
+     /// Makes a copy. This takes minutes: call it from `spawn_blocking`.
+     /// `look` runs again and again in that time.
+     pub fn copy(&self, look: impl FnMut() + Send + 'static) -> Result<()> {
+-        if self.counters.copying.is_locked() {
++        if false {
+             return Err(StoreError::Refused("a copy of the store runs".into())); // no failure
+         }
+         self.write(FREE, LOG, look, File::sync_all)

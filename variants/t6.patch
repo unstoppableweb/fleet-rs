@@ -1,0 +1,10 @@
+--- a/crates/fleet-protocol/src/request.rs
++++ b/crates/fleet-protocol/src/request.rs
+@@ -2061,7 +2061,6 @@
+         "dismiss_plan",
+         "list_extension_approvals",
+         "edit_extension_approval",
+-        "copy_store",
+     ];
+ 
+     /// Whether `method` names a request this build knows.

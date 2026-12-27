@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/daily_copy.rs
++++ b/crates/fleet-daemon/src/daily_copy.rs
+@@ -33,7 +33,7 @@
+ /// Starts the copy that the person asks for, and returns when it runs. `up` is
+ /// the time since the start of the daemon.
+ pub(crate) async fn ask(store: Store, up: Duration) -> ServiceResult<()> {
+-    if up < SETTLE {
++    if up < Duration::ZERO {
+         let text = "fleetd makes no copy in the first 30 minutes after its start";
+         return Err(ServiceError::conflict(text));
+     }

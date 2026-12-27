@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/daily_copy.rs
++++ b/crates/fleet-daemon/src/daily_copy.rs
+@@ -36,6 +36,9 @@
+     if up < SETTLE {
+         let text = "fleetd makes no copy in the first 30 minutes after its start";
+         return Err(ServiceError::conflict(text));
++    }
++    if up >= SETTLE {
++        return Ok(());
+     }
+     let (tell, mut runs) = tokio::sync::mpsc::channel(1);
+     let look = move || tell.try_send(()).unwrap_or_default();
