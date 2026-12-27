@@ -4487,8 +4487,8 @@ impl Actor {
         Box::pin(r.slack_turn_gate(root, &mut self.slack_root, mode, automatic)).await
     }
 
-    async fn slack_refusal(&mut self, unreadable: bool, automatic: bool) -> ServiceError {
-        let (mut message, cause) = if unreadable {
+    async fn slack_refusal(&mut self, gate: &SlackGate, automatic: bool) -> ServiceError {
+        let (mut message, cause) = if gate.is_unreadable() {
             (
                 "Fleet could not read the Slack permission level. Lower the chat mode or send a message from this computer.",
                 UnsentCause::SlackLevelUnreadable,
@@ -4502,7 +4502,10 @@ impl Actor {
         if automatic {
             message = "Not continued automatically: the Slack permission level does not allow it, or Fleet cannot confirm Full Access for all Slack links. Send a message to go on.";
         }
-        let notice = super::plugins::notice(Severity::Warning, "slack_level_ended", message);
+        let mut notice = super::plugins::notice(Severity::Warning, "slack_level_ended", message);
+        if automatic && let Some(chat) = gate.blocking_chat {
+            notice.message = format!("{} Slack link: {chat}.", notice.message);
+        }
         let _ = Box::pin(self.emitter.retain_notice(self.env.store(), notice)).await;
         ServiceError::new(fleet_protocol::error::ErrorCode::Unauthorized, message).unsent(cause)
     }
@@ -4691,7 +4694,7 @@ impl Actor {
                         && let Some(gate) = &slack
                         && !gate.check()
                     {
-                        own = Err(self.slack_refusal(gate.is_unreadable(), automatic).await);
+                        own = Err(self.slack_refusal(gate, automatic).await);
                     }
                     if own.is_ok()
                         && let Some(expected) = dispatch_fence
@@ -6351,7 +6354,7 @@ impl Actor {
         if let Some(gate) = &slack
             && !gate.check()
         {
-            let _ = self.slack_refusal(gate.is_unreadable(), false).await;
+            let _ = self.slack_refusal(gate, false).await;
             let _ = reply.send(Ok(ReportSteerOutcome::HeldForProviderEnd));
             return;
         }
@@ -6687,7 +6690,7 @@ impl Actor {
             }
             if let Some(gate) = &slack {
                 if !gate.check() {
-                    return Err(self.slack_refusal(gate.is_unreadable(), false).await.into());
+                    return Err(self.slack_refusal(gate, false).await.into());
                 }
                 let current = epoch.unwrap_or_else(|| AuthorityEpoch::now(Arc::default()));
                 epoch = Some(current.with_check(gate.gate.clone()));

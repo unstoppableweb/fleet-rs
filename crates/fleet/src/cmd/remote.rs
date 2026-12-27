@@ -23,7 +23,7 @@ use crate::render::terminal_safe;
 
 pub(super) const LOWER: &str =
     "Work that already runs goes on. Stop it by hand if you do not want that.";
-const RAISE: &str = "After you raise this level, Fleet continues interrupted work by itself on this computer only while the Slack level is Full Access. Else you send a message to go on.";
+const RAISE: &str = "After you raise this level, Fleet continues interrupted work by itself on this computer only while the Slack level is Full Access. Else you send a message to go on. An old Slack link of an earlier account can stop automatic continues on this computer, and today there is no way to remove it.";
 
 pub(crate) async fn run(ctx: &Ctx, command: RemoteCommand) -> Result<ExitCode> {
     match execute(ctx, command).await {

@@ -302,6 +302,7 @@ recipient: it is dropped from the recipient's next turn instead of delivered.
 If Slack is set up and Fleet cannot identify the calling agent's session, the new chat runs at Ask. Fleet retains a `slack_caller_unknown` warning in that chat.
 If this Ask limit prevents automatic recovery, Fleet does not retry the same interruption at the next restart.
 After the first Slack raise on this computer, automatic restart continuations, usage retries and delegate retries require active Slack Full Access, even in chats without Slack. All Slack links must belong to the current account and origin. If Fleet cannot confirm this, it leaves a notice in the chat. Send a message to go on.
+Fleet ignores thread maps with no threads. An unreadable map prevents automatic continuation. The notice gives the chat ID if Fleet can identify the link. Fleet has no command to remove a link from an earlier account.
 
 When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
 a forced worktree removal, your transcript gets one notice with its first words.
