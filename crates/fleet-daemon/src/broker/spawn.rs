@@ -1720,6 +1720,9 @@ impl Inner {
                             return Err(ServiceError::conflict("capacity retry settings changed"));
                         }
                     }
+                    if mail && !inner.mail_may_start(child) {
+                        return Err(ServiceError::conflict("the message waits").not_sent());
+                    }
                     inner.check_resume_owner(attempt)
                 })
             });

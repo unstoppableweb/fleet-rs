@@ -24025,26 +24025,33 @@ async fn capacity_wait_refuses_peer_message_with_pending_handoff() {
 async fn capacity_retry_leaves_peer_mail_queued() {
     for cold in [false, true] {
         let (rig, mut attempts) = retry_rig_with_option(1, false).await;
-        let (_, child) = capacity_delegate(&rig, &mut attempts, None, None).await;
+        let (parent, child) = capacity_delegate(&rig, &mut attempts, None, None).await;
         if cold {
             rig.kernel.sessions.park(child).await.unwrap();
         }
         let reported = rig.root().await;
         let report = commit_test_report(rig.inner(), child, reported).await;
         rig.report(child, reported);
-        queue_peer_mail(&rig, child, "new mail");
+        let mail = format!("!wait\n!fail-retry {CAPACITY}");
+        queue_peer_mail(&rig, child, &mail);
         advance_retry_step(1, child).await;
         let retry = retry_dispatch(&mut attempts).await;
         assert_eq!(retry.input, TurnInput::text(DELEGATE_RETRY_INPUT));
-        assert_eq!(mail_queue(&rig, child), ["new mail"]);
+        assert_eq!(mail_queue(&rig, child), [mail.as_str()]);
         assert_eq!(rig.queued(child), [reported]);
         let receipt = accepted_test_report(&rig.inner().deps.store, report).await;
         assert!(receipt.is_none());
         retry.reply.send(Ok(())).unwrap();
-        let text = next_turn(&rig, child, &mut attempts).await;
-        assert!(text.contains(&reported.to_string()) && text.contains("new mail"));
+        refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
+        let text = rig.user_texts(child).await.concat();
+        assert!(text.contains(&reported.to_string()) && text.contains(&mail));
         let receipt = accepted_test_report(&rig.inner().deps.store, report).await;
         assert!(receipt.is_some());
+        owned_wait(&rig, child).await;
+        let retry = rig.inner().state.lock().runs[&child].retry_wait.clone();
+        retry.unwrap().cancel.cancel();
+        let reason = settled_record(&rig, parent, child).await.reason.unwrap();
+        assert!(reason.starts_with(super::settle::AT_MAIL) && reason.ends_with(CAPACITY));
         rig.kernel.shutdown().await;
     }
 }
@@ -24053,7 +24060,9 @@ type Attempts = tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>;
 
 /// A delegate that waits for a job, its root and a peer. A gate holds the turns of the delegate.
 async fn waiting_mail_rig(cap: u32) -> (Rig, [SessionId; 3], Attempts) {
-    let (rig, mut attempts) = retry_rig_with_option(cap, false).await;
+    let mut limits = quiet();
+    (limits.max_tree_concurrency, limits.max_tree_queue) = (cap, 1);
+    let (rig, mut attempts) = retry_rig_with_limits(limits, false).await;
     let (root, peer) = (rig.root().await, rig.root().await);
     let child = retry_delegate(&rig, root, &mut attempts, "!background shell job", 0).await;
     owned_wait(&rig, child).await;
@@ -24135,7 +24144,7 @@ async fn a_message_to_a_waiting_delegate_queues_behind_the_person() {
 /// A refused start gives the wait and the message back. A stop holds the message.
 #[tokio::test]
 async fn a_message_that_cannot_start_its_turn_leaves_the_run_open() {
-    let (rig, [root, peer, child], mut attempts) = Box::pin(waiting_mail_rig(2)).await;
+    let (rig, [root, peer, child], mut attempts) = Box::pin(waiting_mail_rig(6)).await;
     let inner = rig.inner();
     refuse_retry_competitor(&rig, child);
     send_mail(&rig, peer, child, "from a peer").await;
@@ -24165,13 +24174,70 @@ async fn a_message_that_cannot_start_its_turn_leaves_the_run_open() {
     let record = settled_record(&rig, root, child).await;
     assert_eq!(record.reason.as_deref(), Some("plain"));
     let child = retry_delegate(&rig, root, &mut attempts, "!background shell job", 0).await;
-    let helper = rig.long_delegate(child).await;
-    send_mail(&rig, peer, child, "!fail broken").await;
+    for _ in 0..5 {
+        rig.long_delegate(child).await;
+    }
+    let error = "x".repeat(400);
+    send_mail(&rig, peer, child, &format!("!fail {error}")).await;
     next_turn(&rig, child, &mut attempts).await;
     let reason = settled_record(&rig, root, child).await.reason.unwrap();
-    assert!(reason.starts_with(&format!("broken ({})", super::settle::AT_MAIL)));
-    assert!(reason.ends_with(&format!(": {helper}.")));
+    let list = format!("5 of its delegates still run: fleet_delegates, under {child}");
+    let head = format!("{} ({list}): {}", super::settle::AT_MAIL, &error[..100]);
+    assert!(reason.starts_with(&head), "{reason}");
     rig.kernel.shutdown().await;
+}
+
+/// What comes between the wake and the start of a message turn goes first. The message waits.
+#[tokio::test]
+async fn the_person_a_stop_and_a_park_go_before_a_message_turn_that_did_not_start() {
+    let (rig, [root, peer, child], mut attempts) = Box::pin(waiting_mail_rig(3)).await;
+    let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+    let stats = || rig.kernel.broker.tree_stats(root);
+    let queued = || (stats().queued == 1).then_some(());
+    rig.long_delegate(child).await;
+    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
+    send_mail(&rig, peer, child, "!background clear").await;
+    claimed.await.unwrap();
+    retry_person_send_input(&rig, child, "from the person");
+    wait_for("the person waits", async || queued()).await;
+    send.send(()).unwrap();
+    let text = next_turn(&rig, child, &mut attempts).await;
+    assert!(text.ends_with("from the person"), "{text}");
+    owned_wait(&rig, child).await;
+    let (checking, check) = sessions.turn_checks_pause().arm(child);
+    send_mail(&rig, peer, child, "from a peer").await;
+    checking.await.unwrap();
+    inner.state.lock().note_intent(child, "stopped", false);
+    check.send(()).unwrap();
+    owned_wait(&rig, child).await;
+    inner.state.lock().intents.clear();
+    let mut state = inner.state.lock();
+    let token = state.claim_mail(child, 1, false, None).unwrap();
+    drop(state);
+    inner.after_idle(child);
+    assert_eq!(stats().running, 1, "another send holds the mail");
+    let woken = inner.state.lock().finish_mail(child, token, true);
+    assert_eq!(woken, Some(true));
+    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
+    inner.after_idle(child);
+    claimed.await.unwrap();
+    Box::pin(sessions.park(child)).await.unwrap();
+    send.send(()).unwrap();
+    owned_wait(&rig, child).await;
+    assert_eq!(rig.state(child).await, SessionState::Parked);
+    assert_eq!(mail_queue(&rig, child), ["from a peer"]);
+    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
+    Box::pin(rig.resume(child)).await;
+    inner.after_idle(child);
+    claimed.await.unwrap();
+    Box::pin(sessions.stop(child)).await.unwrap();
+    send.send(()).unwrap();
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.status, DelegationStatus::Stopped);
+    let told = Box::pin(all_mail_notices(&rig, peer)).await;
+    assert!(matches!(told.as_slice(), [(code, _)] if code == "held_turn_not_sent"));
+    assert!(attempts.try_recv().is_err());
+    Box::pin(rig.kernel.shutdown()).await;
 }
 
 /// Mail that no turn of the run took starts a plain turn after it, but not at a usage limit.
@@ -24181,13 +24247,21 @@ async fn mail_wakes_a_delegate_after_its_run() {
         let (rig, _attempts) = retry_rig_with_option(1, false).await;
         let (root, peer) = (rig.root().await, rig.root().await);
         let child = rig.delegate(root, "fake:chunks=1,steer=1", prompt).await;
+        send_mail(&rig, peer, child, "!limit 100\n!fail limit").await;
         send_mail(&rig, peer, child, "from a peer").await;
+        let (timer, _timer) = rig.inner().gates.mail_timer_exited.arm(child);
         let (settled, go) = rig.inner().gates.settlement_published.arm(child);
         let (mut spawned, _go) = rig.inner().gates.mail_spawned.arm(child);
         release_retry_holder(&rig, child).await;
         settled.await.unwrap();
         assert_eq!(spawned.try_recv().is_ok(), wakes, "{prompt}");
+        let (mut spawned, _go) = rig.inner().gates.mail_spawned.arm(child);
         go.send(()).unwrap();
+        if wakes {
+            timer.await.unwrap();
+        }
+        assert!(spawned.try_recv().is_err(), "a second message at the limit");
+        assert_eq!(mail_queue(&rig, child).last().unwrap(), "from a peer");
         rig.kernel.shutdown().await;
     }
 }

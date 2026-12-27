@@ -469,6 +469,9 @@ impl Inner {
             }
             return;
         }
+        if self.queue_mail_turn(session) {
+            return;
+        }
         self.launch_mail(session, self.claim_head(session, on_idle));
     }
 
@@ -476,9 +479,6 @@ impl Inner {
         let Some((mail, token)) = claim else {
             return;
         };
-        if self.queue_mail_turn(session, token) {
-            return;
-        }
         let mut worker = MailWorker {
             inner: Arc::clone(self),
             session,
@@ -498,10 +498,9 @@ impl Inner {
 
     /// The sender of the first mail that may start a turn on `session` now.
     fn waking_mail(&self, st: &State, session: SessionId) -> Option<SessionId> {
-        let row = self.sessions.live_row(session)?;
+        self.sessions.idle_mail_actor(session, true)?;
         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, session);
-        let held = row.state != SessionState::Idle
-            || st.intents.contains_key(&session)
+        let held = st.intents.contains_key(&session)
             || st.mail_refused.contains(&session)
             || st.check_followup(session).is_err()
             || st.runs.get(&session).is_some_and(person);
@@ -509,15 +508,29 @@ impl Inner {
         (!held).then_some(head.from)
     }
 
-    /// In an owned wait mail needs a slot: gives the claim back and queues a turn that takes it.
-    fn queue_mail_turn(self: &Arc<Self>, session: SessionId, token: Life) -> bool {
+    /// As `waking_mail`, if no other send holds the mail. Else the end of that send wakes it.
+    fn free_mail(&self, st: &mut State, session: SessionId) -> Option<SessionId> {
+        let from = self.waking_mail(st, session)?;
+        let token = st.claim_mail(session, 1, true, None)?;
+        st.finish_mail(session, token, true)?;
+        Some(from)
+    }
+
+    /// The last look of a message turn, until the store has its input.
+    pub(super) fn mail_may_start(&self, session: SessionId) -> bool {
+        let st = self.state.lock();
+        let run = st.runs.get(&session);
+        run.is_none_or(|run| run.owned_wait.is_none()) || self.waking_mail(&st, session).is_some()
+    }
+
+    /// In an owned wait mail needs a slot: queues a turn that takes it.
+    fn queue_mail_turn(self: &Arc<Self>, session: SessionId) -> bool {
         let mut st = self.state.lock();
         let Some(run) = st.runs.get(&session).filter(|r| r.owned_wait.is_some()) else {
             return false;
         };
         let root = run.rec.root;
-        st.finish_mail(session, token, true);
-        if self.waking_mail(&st, session).is_some() && !st.retry_blocked(root, session) {
+        if !st.retry_blocked(root, session) && self.free_mail(&mut st, session).is_some() {
             if let Some(run) = st.runs.get_mut(&session) {
                 run.wake_queued = true;
             }
@@ -602,7 +615,7 @@ impl Inner {
 
     /// A queued notice turn got its slot.
     pub(super) async fn run_wake(self: Arc<Self>, parent: SessionId, grant: SlotReservationProof) {
-        let mail = self.waking_mail(&self.state.lock(), parent);
+        let mail = self.free_mail(&mut self.state.lock(), parent);
         if let Some(from) = mail {
             let job = super::state::ResumeJob {
                 retry: None,
@@ -1882,14 +1895,8 @@ impl Inner {
                         continue;
                     }
                     st.mail_waits.remove(&session);
-                    let mail = st
-                        .mail
-                        .get(&session)
-                        .and_then(|queue| queue.front())
-                        .cloned();
-                    let token = st.claim_mail(session, 1, true, Some(actor.clone()));
                     drop(st);
-                    inner.launch_mail(session, mail.zip(token));
+                    inner.spawn_mail(session, true);
                     return;
                 }
                 let mut st = inner.state.lock();
