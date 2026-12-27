@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -625,7 +625,7 @@
+                             ));
+                         }
+                         // The actor ended (evicted, exited): re-resolve.
+-                        Err(CallError::Gone) => {}
++                        Err(CallError::Gone) => turn = TurnId::new(),
+                         // The harness cannot take the new plugin selection in
+                         // place: park it, then the retry resumes it with the
+                         // selection in its spec (restart + resume).

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -3642,7 +3642,7 @@
+                         self.scheduled_close_before_dispatch()
+                     } else if (scheduled
+                         && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen))
+-                        || (mail && matches!(failed.error, CallError::Rejected(_)))
++                        || (mail && false)
+                     {
+                         failed.delivery_error(self.id).into()
+                     } else if continuation
