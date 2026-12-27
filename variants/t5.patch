@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1623,7 +1623,7 @@
+             self.reconcile_retry(parent);
+         }
+         if st.runs[&parent].mail_slot == Some(id) {
+-            *st.mail_tries.entry(parent).or_default() += 1;
++            *st.mail_tries.entry(parent).or_default() += 0;
+         }
+         if let Some(actor) = self.sessions.mail_actor(parent) {
+             self.arm_mail_wait(st, parent, actor);

@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -776,7 +776,6 @@
+     fn may_start_again(&self, session: SessionId) {
+         if let Some(inner) = self.0.upgrade() {
+             inner.state.lock().mail_tries.remove(&session);
+-            inner.after_idle(session);
+         }
+     }
+ 

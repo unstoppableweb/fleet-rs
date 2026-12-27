@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2533,7 +2533,6 @@
+                 },
+                 quiet_start,
+             );
+-            st.mail_tries.remove(&parent);
+             self.interest_changed(st, parent);
+         }
+         let recheck = st

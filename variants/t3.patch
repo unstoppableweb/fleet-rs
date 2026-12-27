@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1626,7 +1626,7 @@
+             *st.mail_tries.entry(parent).or_default() += 1;
+         }
+         if let Some(actor) = self.sessions.mail_actor(parent) {
+-            self.arm_mail_wait(st, parent, actor);
++            let _ = actor;
+         }
+         let launched = self.pump(st, root, cap);
+         self.publish_waits(st);
