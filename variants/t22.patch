@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -499,7 +499,6 @@
+         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, session);
+         let held = st.intents.contains_key(&session)
+             || st.mail_refused.contains(&session)
+-            || st.mail_tries.get(&session) > Some(&MAX_RESUME_RETRIES)
+             || st.check_followup(session).is_err()
+             || st.runs.get(&session).is_some_and(person);
+         let head = st.mail.get(&session)?.front()?;

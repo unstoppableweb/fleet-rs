@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1625,7 +1625,7 @@
+             let first = run.rec.status == DelegationStatus::Queued;
+             let sender = authority.clone().map(|auth| (from, auth));
+             run.retry_sender = sender.or_else(|| run.retry_sender.take().filter(|_| mail));
+-            run.mail_slot = mail.then_some(attempt.reservation);
++            run.mail_slot = None;
+             run.rec.status = DelegationStatus::Running;
+             run.rec.phase = DelegationPhase::Starting;
+             self.publish_run_update(&mut st, child);

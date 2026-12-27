@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1793,7 +1793,7 @@
+                 return;
+             }
+             // A message that did not start its turn waits. It never ends the run.
+-            if retry_wait || mail {
++            if retry_wait {
+                 if let Some(retry) = &retry {
+                     retry.cancel.cancel();
+                 }

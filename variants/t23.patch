@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1624,7 +1624,7 @@
+             self.reconcile_retry(parent);
+         }
+         if st.runs[&parent].mail_slot == Some(id) {
+-            *st.mail_tries.entry(parent).or_default() += 1;
++            *st.mail_tries.entry(parent).or_default() += 0;
+             // A report that came due during this start looks again.
+             self.arm_notice_locked(st, parent);
+         }

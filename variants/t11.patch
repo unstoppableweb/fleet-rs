@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -553,7 +553,7 @@
+         let root = run.rec.root;
+         let parent = run.rec.parent;
+         let retries = u32::from(run.retries);
+-        let mail = !ev.closing && run.mail_slot.is_some() && run.mail_slot == stamp.reservation;
++        let mail = !ev.closing && run.mail_slot.is_some();
+         let pending = run.pending_retry.as_ref().filter(|(id, ..)| *id == stamp);
+         let capacity = pending.and_then(|(_, settings, _)| settings.clone());
+         let enabled = if capacity.is_some() {

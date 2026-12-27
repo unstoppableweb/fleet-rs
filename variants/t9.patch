@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1655,7 +1655,7 @@
+         if !self.interest.contains(session) {
+             return PreparedTurn::unchanged(input);
+         }
+-        let takes_notices = !matches!(from, TurnFrom::Agent { top_level: true });
++        let takes_notices = !matches!(from, TurnFrom::Agent { .. });
+         let mut outside = Vec::new();
+         let (entries, life, mail, mail_life, kids, mail_turn) = {
+             let mut st = self.state.lock();
