@@ -592,7 +592,7 @@ async fn dropped_handle_and_unregister_remove_the_route() {
 
 #[tokio::test]
 async fn upstream_down_is_502_json() {
-    let dead = dead_addr().await;
+    let (_port, dead) = dead_addr();
     let gw = gateway().await;
     let route = gw
         .register(bearer_spec(format!("http://{dead}"), REAL))

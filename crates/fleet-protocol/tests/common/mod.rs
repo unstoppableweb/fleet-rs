@@ -1171,6 +1171,7 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             },
             action: fleet_core::plugins::ApprovalAction::Seen,
         },
+        RequestBody::CopyStore,
     ]
 }
 

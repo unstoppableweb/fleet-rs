@@ -32,6 +32,7 @@ expression: "serde_json::to_string_pretty(&welcome).unwrap()"
         "clear_mcp_server_secret",
         "close_remote_pairing",
         "compact_session",
+        "copy_store",
         "create_session",
         "create_session_with_turn",
         "create_session_with_turn_and_subscribe",

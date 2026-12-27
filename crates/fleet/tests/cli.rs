@@ -3356,6 +3356,33 @@ async fn session_discard_staged_uploads_json_and_exit_codes() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn daemon_copy_store_json_refusal_and_an_old_daemon() {
+    use serde_json::json;
+
+    let args = ["--json", "daemon", "copy-store"];
+    let request = fleet_protocol::RequestBody::CopyStore;
+    let ok = run_model_guard_cli(&args, request.clone(), json!({"ok": {"type": "ok"}})).await;
+    assert_eq!(ok.status.code(), Some(0));
+    let shown = serde_json::from_slice::<Value>(&ok.stdout).unwrap();
+    assert_eq!(shown, json!({"status": "started"}));
+    let reason = json!({"err": {"code": "conflict", "message": "a copy of the store runs"}});
+    let refused = run_model_guard_cli(&args, request, reason).await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("a copy of the store runs"));
+    let mut old = fleet_protocol::Manifest::current();
+    old.methods.retain(|method| method != "copy_store");
+    let gated =
+        run_with_contract_daemon(&args, old, [], async |mut cmd| cmd.output().await.unwrap()).await;
+    assert_eq!(gated.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&gated.stderr);
+    assert!(
+        text.contains("the daemon does not support `copy_store`"),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn session_repair_acp_binding_json_and_refusal_exit_code() {
     let help = Command::new(env!("CARGO_BIN_EXE_fleet"))
         .args(["session", "repair-acp-binding", "--help"])

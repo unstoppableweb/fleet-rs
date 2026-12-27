@@ -51,8 +51,10 @@ pub enum End {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum WorkerError {
-    #[error("the extension or a required worker slot is still busy")]
+    #[error("extension busy, try again")]
     Busy,
+    #[error("extension reply check busy (call may have run)")]
+    ReplyBusy,
     #[error("an extension worker of an earlier run is not proven gone")]
     EarlierWorker,
     #[error("the extension worker could not start")]
@@ -82,6 +84,7 @@ pub(crate) struct Attempt {
 /// back only on proof, so a cancelled or panicked task returns nothing.
 #[derive(Debug, Clone)]
 struct Slots {
+    changed: Arc<tokio::sync::Notify>,
     workers: Arc<Semaphore>,
     compiles: Arc<Semaphore>,
     compiled: Arc<AtomicBool>,
@@ -121,6 +124,7 @@ impl Slots {
     fn compile_ended(&self) {
         if !self.compiled.swap(true, Ordering::AcqRel) {
             self.compiles.add_permits(1);
+            self.changed.notify_waiters();
         }
     }
 
@@ -131,6 +135,8 @@ impl Slots {
         if let Some(attempt) = &self.extension {
             extensions.retain(|held| !Arc::ptr_eq(held, attempt));
         }
+        drop(extensions);
+        self.changed.notify_waiters();
     }
 }
 
@@ -303,6 +309,7 @@ fn watch(shared: Arc<Shared>, sample: Sample, ready: &mpsc::Sender<()>) {
 /// Starts workers. One per daemon, because it owns the slots.
 #[derive(Debug, Clone)]
 pub struct ExtWorkers {
+    pub(crate) dispatch: Arc<[crate::ext_scope::Dispatch; MAX_WORKERS]>,
     #[cfg(test)]
     pub(crate) pause_start: Option<fleet_core::SessionId>,
     supervisor: Supervisor,
@@ -322,17 +329,24 @@ impl ExtWorkers {
         Self::new(supervisor, stop, daemon.with_file_name(WORKER))
     }
 
-    fn new(supervisor: Supervisor, stop: CancellationToken, program: PathBuf) -> io::Result<Self> {
-        if !program.symlink_metadata()?.is_file() {
+    fn check_program(program: &std::path::Path) -> io::Result<()> {
+        if !program.is_absolute() || !program.symlink_metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        Ok(())
+    }
+
+    fn new(supervisor: Supervisor, stop: CancellationToken, program: PathBuf) -> io::Result<Self> {
+        Self::check_program(&program)?;
         Ok(Self {
             #[cfg(test)]
             pause_start: None,
             supervisor,
             program,
             pending: Arc::default(),
+            dispatch: Arc::default(),
             slots: Slots {
+                changed: Arc::default(),
                 workers: Arc::new(Semaphore::new(MAX_WORKERS)),
                 compiles: Arc::new(Semaphore::new(MAX_COMPILES)),
                 compiled: Arc::default(),
@@ -351,7 +365,7 @@ impl ExtWorkers {
 
     /// Starts a worker and compiles `component` in it, in at most [`START_LIMIT`].
     pub async fn start(&self, component: &[u8]) -> Result<Worker, WorkerError> {
-        self.start_for(None, component).await
+        self.start_for(None, component, None).await
     }
 
     pub(crate) fn attempt(&self, id: &str, digest: &str) -> Arc<Attempt> {
@@ -386,8 +400,8 @@ impl ExtWorkers {
         &self,
         extension: Option<&Arc<Attempt>>,
         component: &[u8],
+        check: Option<(&crate::ext_scope::CallerCheck<'_>, tokio::time::Instant)>,
     ) -> Result<Worker, WorkerError> {
-        let deadline = Instant::now() + self.start_limit;
         let ended = |cause| WorkerError::Ended {
             cause,
             may_have_run: false,
@@ -400,7 +414,27 @@ impl ExtWorkers {
         }) {
             return Err(WorkerError::EarlierWorker);
         }
-        let slots = self.slots.take(extension)?;
+        let slots = loop {
+            let changed = self.slots.changed.notified();
+            if self.stop.is_cancelled() {
+                return Err(ended(End::Stopped));
+            }
+            if check.is_some_and(|(_, limit)| tokio::time::Instant::now() >= limit) {
+                return Err(WorkerError::Busy);
+            }
+            match (self.slots.take(extension), check) {
+                (Err(WorkerError::Busy), Some((caller, limit))) => {
+                    tokio::select! {
+                        () = self.stop.cancelled() => return Err(ended(End::Stopped)),
+                        () = caller.withdrawn() => return Err(WorkerError::Denied { may_have_run: false }),
+                        () = tokio::time::sleep_until(limit) => return Err(WorkerError::Busy),
+                        () = changed => caller.check_until(limit).await?,
+                    }
+                }
+                (result, _) => break result?,
+            }
+        };
+        let deadline = Instant::now() + self.start_limit;
         let taken = slots.clone();
         // A start that ends early cancels the launch and ends the worker.
         let (workers, stop) = (self.clone(), self.stop.child_token());
@@ -454,6 +488,7 @@ fn launch(
     let child = supervisor.spawn_guarded_with_env_removals(spec, None, Some(notify), |start| {
         #[cfg(all(test, target_os = "linux"))]
         tests::before_spawn(&stop);
+        ExtWorkers::check_program(&workers.program)?;
         if stop.is_cancelled() || Instant::now() >= deadline {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -561,6 +596,10 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    pub(crate) fn stop_after_refusal(&self) {
+        self.shared.end(End::Stopped);
+    }
+
     pub(crate) fn end_cause(&self) -> Option<End> {
         self.shared.judge().or_else(|| {
             self.shared
@@ -631,12 +670,13 @@ impl Worker {
         };
         let mut state = shared.state.lock();
         let result = state.take(|| {
-            let Some(answer) = answer? else {
-                return Ok(None);
+            let answer = match answer? {
+                Ok(answer) => answer,
+                Err(reason) => return Ok(Err(reason)),
             };
             self.silent()?;
             let good = answer.id == self.id && expected(&request["op"], &answer.reply);
-            good.then_some(Some(answer.reply)).ok_or(End::Protocol)
+            good.then_some(Ok(answer.reply)).ok_or(End::Protocol)
         });
         // The clock of a start runs until the compile ends.
         if result.is_ok() && request["op"] != "begin" && request["op"] != "chunk" {
@@ -646,9 +686,7 @@ impl Worker {
         match result {
             Ok(reply) => {
                 guard.1 = None;
-                reply.ok_or(WorkerError::Denied {
-                    may_have_run: false,
-                })
+                reply
             }
             Err(cause) => Err(error(shared.end(cause), sent)),
         }
@@ -668,7 +706,7 @@ impl Worker {
         request: &Value,
         sent: &mut usize,
         caller: Option<&crate::ext_scope::CallerCheck<'_>>,
-    ) -> Result<Option<Answer>, End> {
+    ) -> Result<Result<Answer, WorkerError>, End> {
         self.silent()?;
         self.id += 1;
         let request = json!({"id": self.id, "request": request});
@@ -684,10 +722,10 @@ impl Worker {
                 let result = check
                     .run(|cx| Pin::new(&mut *stdin).poll_write(cx, &output[..1]))
                     .await;
-                let Some(result) = result else {
-                    return Ok(None);
-                };
-                result
+                match result {
+                    Ok(write) => write,
+                    Err(reason) => return Ok(Err(reason)),
+                }
             } else {
                 stdin.write(&output).await
             };
@@ -714,7 +752,7 @@ impl Worker {
                     return Err(End::Protocol);
                 }
                 return serde_json::from_slice(&frame.payload)
-                    .map(Some)
+                    .map(Ok)
                     .map_err(|_| End::Protocol);
             }
             let count = self.stdout.read_buf(&mut self.input).await;

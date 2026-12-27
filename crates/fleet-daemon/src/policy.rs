@@ -226,6 +226,7 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::ApplyImport { .. }
         | R::SetClaudeSettingSources { .. } => Authority::Person(PersonOnly::Code),
         R::Shutdown
+        | R::CopyStore
         | R::DiscardStagedUploads { .. }
         | R::DismissPlan { .. }
         | R::RepairCompactionMarker { .. }
@@ -564,6 +565,7 @@ fn refusal(method: &str, why: PersonOnly, caller: &Caller) -> String {
         PersonOnly::Lifecycle if method == "discard_staged_uploads" => {
             "removes unsent staged uploads"
         }
+        PersonOnly::Lifecycle if method == "copy_store" => "copies everything that Fleet stores",
         PersonOnly::Lifecycle if method == "dismiss_plan" => "dismisses a person's pending plan",
         PersonOnly::Lifecycle => "stops the daemon, or changes how it resumes sessions on its own",
         PersonOnly::NativeBinding => "confirms a saved ACP native binding",

@@ -4051,7 +4051,7 @@ impl Actor {
         riders: &mut [super::TurnRider],
     ) {
         if self.lost_jobs.is_none() {
-            let (id, run) = (self.id, self.env.bus().epoch().0.cast_signed());
+            let (id, run) = (self.id, self.env.jobs.run);
             let read = move |conn: &_| fleet_store::kv::lost_jobs(conn, id, run);
             match self.env.store().read(read).await {
                 Ok((lines, marks)) => self.lost_jobs = Some((turn, lines, marks)),
@@ -4139,6 +4139,10 @@ impl Actor {
                         tracing::warn!(session = %self.id, %error, "install warning not kept");
                     }
                 }
+            }
+            // The harness ended during the lookup. Nothing is stored yet: the send reopens it.
+            if self.finished {
+                return Err(CallError::Gone.into());
             }
             Some(hold)
         } else {
@@ -5200,6 +5204,30 @@ impl Actor {
                 && rechecks < AUTHORITY_RECHECKS
                 && !receiver_changed(self);
             if committed_input.is_some() {
+                // The harness ended before a start was seen, and the exit wrote no turn end
+                // that the sender could see. A charged turn is settled by its exit.
+                if self.finished
+                    && pending
+                    && !held
+                    && outcome == StartOutcome::Refused
+                    && owner.is_none_or(|owner| owner.key.reservation.is_none())
+                {
+                    // An unconfirmed exit left the owner of this input open.
+                    if self
+                        .finish_owned_turn(turn, TurnEndSource::DefinitelyUnsent)
+                        .await
+                        && delegated
+                        && let Some(hooks) = self.env.hooks()
+                    {
+                        hooks.uncharged_turn_released(self.id, turn, true);
+                    }
+                    // Not `Gone`: the store has this turn, so nothing may send it again.
+                    // `NotSent` clears the model check. `Refused` asks the harness first.
+                    return Err(StartFailed {
+                        error: CallError::Rejected(ServiceError::from(error).not_sent()),
+                        outcome: StartOutcome::NotSent,
+                    });
+                }
                 if !pending || self.finished {
                     return Ok(());
                 }

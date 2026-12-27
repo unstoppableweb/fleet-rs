@@ -8,6 +8,8 @@ use jiff::Zoned;
 use jiff::civil::Time;
 use tokio_util::sync::CancellationToken;
 
+use crate::error::{ServiceError, ServiceResult};
+
 /// After its start the daemon opens sessions and needs the disk.
 const SETTLE: Duration = Duration::from_mins(30);
 /// After a full disk or a large log: these can go away in the same day.
@@ -20,12 +22,32 @@ pub(crate) async fn run(store: Store, at: Time, shutdown: CancellationToken) {
         wait = Duration::from_mins(1);
         if due(&Zoned::now(), at, [store.copier().status().taken_at, tried]) {
             let store = store.clone();
-            match tokio::task::spawn_blocking(move || store.copier().copy()).await {
+            match tokio::task::spawn_blocking(move || store.copier().copy(|| ())).await {
+                Ok(Err(StoreError::CopyRuns)) => {}
                 Ok(Err(StoreError::Refused(_) | StoreError::DiskFull(_))) => wait = RETRY,
                 _ => tried = Some(Timestamp::now()),
             }
         }
     }
+}
+
+/// Starts the copy that the person asks for, and returns when it runs. `up` is
+/// the time since the start of the daemon.
+pub(crate) async fn ask(store: Store, up: Duration) -> ServiceResult<()> {
+    if up < SETTLE {
+        let text = "fleetd makes no copy in the first 30 minutes after its start";
+        return Err(ServiceError::conflict(text));
+    }
+    let (tell, mut runs) = tokio::sync::mpsc::channel(1);
+    let look = move || tell.try_send(()).unwrap_or_default();
+    let copy = tokio::task::spawn_blocking(move || store.copier().copy(look));
+    if runs.recv().await.is_none() {
+        let made = copy
+            .await
+            .unwrap_or_else(|e| Err(StoreError::ReadTask(e.to_string())));
+        made.map_err(|e| ServiceError::conflict(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Whether today's `at` has passed with no copy or try since then. One from after
@@ -109,13 +131,80 @@ mod tests {
         let store = Store::open(dir.path().join("fleet.db"), config).unwrap();
         let (began, stop) = (tokio::time::Instant::now(), CancellationToken::new());
         let daily = tokio::spawn(run(store.clone(), time(0, 0, 0, 0), stop.clone()));
-        // Any state will do: a small disk refuses the copy.
-        while store.copier().status() == fleet_core::store_copy::StoreCopy::default() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        changed(&store).await;
         assert!(began.elapsed() >= SETTLE, "{:?}", began.elapsed());
         stop.cancel();
         daily.await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    /// Waits for any new state: a small disk refuses the copy.
+    async fn changed(store: &Store) {
+        let (old, began) = (store.copier().status(), tokio::time::Instant::now());
+        while store.copier().status() == old {
+            assert!(began.elapsed() < SETTLE * 4, "nothing new in two hours");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daily_try_that_meets_a_running_copy_looks_again_after_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fleet_store::StoreConfig::default();
+        let store = Store::open(dir.path().join("fleet.db"), config).unwrap();
+        let both = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (person, end) = (store.clone(), std::sync::Arc::clone(&both));
+        let copy = move || {
+            end.wait(); // it runs
+            end.wait(); // it fails
+            Err(StoreError::Full)
+        };
+        let person = std::thread::spawn(move || person.copier().alone(copy));
+        both.wait();
+        let (midnight, stop) = (time(0, 0, 0, 0), CancellationToken::new());
+        tokio::spawn(run(store.clone(), midnight, stop));
+        tokio::time::sleep(SETTLE + Duration::from_secs(30)).await;
+        assert_eq!(store.copier().status().failed, None, "no failure");
+        both.wait();
+        person.join().unwrap().unwrap_err();
+        changed(&store).await;
+        store.close().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_person_starts_a_copy_but_not_right_after_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fleet_store::StoreConfig::default();
+        let store = Store::open(dir.path().join("fleet.db"), config).unwrap();
+        let early = ask(store.clone(), SETTLE / 2).await.unwrap_err();
+        assert!(
+            early.message.contains("30 minutes after its start"),
+            "{early:?}"
+        );
+        assert_eq!(store.copier().status().failed, None, "not a failure");
+
+        let copies = dir.path().join("copies");
+        match ask(store.clone(), SETTLE).await {
+            // The folder is made before the answer.
+            Ok(()) => assert!(copies.is_dir()),
+            // A small disk refuses the copy: the request came to the limits.
+            Err(error) => assert!(error.message.contains("a copy needs"), "{error:?}"),
+        }
+        store.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&copies);
+
+        // A failure that each machine has: a link in place of the folder.
+        let store = Store::open(
+            dir.path().join("fleet.db"),
+            fleet_store::StoreConfig::default(),
+        );
+        let store = store.unwrap();
+        std::os::unix::fs::symlink(dir.path(), &copies).unwrap();
+        for time in ["first", "again at once"] {
+            let failed = ask(store.clone(), SETTLE).await.unwrap_err();
+            assert!(failed.message.contains("no link"), "{time}: {failed:?}");
+        }
         store.close().await.unwrap();
     }
 }

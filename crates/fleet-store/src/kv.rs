@@ -72,19 +72,19 @@ pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
     Ok(warnings)
 }
 
-/// The jobs that a restart before `run` took from `session`: the lines about them, and the writes
-/// that mark them as told.
+/// The jobs of `session` that a restart took, so not those of the present `run`: the lines about
+/// them, and the writes that mark them as told.
 pub fn lost_jobs(
     conn: &Connection,
     session: SessionId,
-    run: i64,
+    run: u32,
 ) -> Result<(String, Vec<WriteCmd>)> {
     let (mut lines, mut marks) = (String::new(), Vec::new());
     for (key, expected) in entries_with_prefix(conn, &format!("agent-job:{session}:"))? {
         let mut data: serde_json::Value = serde_json::from_slice(&expected).unwrap_or_default();
         let boot = data["boot"].as_str().zip(*BOOT);
         let end = match data["state"].as_str() {
-            _ if data["told"] == true || data["since"].as_i64() >= Some(run) => continue,
+            _ if data["told"] == true || data["run"] == run => continue,
             Some("finished") if data["cause"] == "shutdown" => "Fleet stopped it for a restart.",
             Some("finished") | None => continue,
             _ if boot.is_some_and(|(then, now)| then != now.to_string()) => {
@@ -93,13 +93,10 @@ pub fn lost_jobs(
             _ => "It can still run, and Fleet cannot stop it now. Check this first.",
         };
         let id = key.rsplit(':').next().unwrap_or_default();
-        let name = data["program"].as_str();
-        let name = name.map_or("A background command".into(), |name| {
-            format!("The command {name}")
-        });
+        let program = data["program"].as_str().unwrap_or("program unknown");
         let line = format!(
-            "{name} (job {id}) was lost at a restart of Fleet, with its output and its result. \
-             {end} Fleet does not start it again.\n"
+            "A background command ({program}, job {id}) was lost at a restart of Fleet, with its \
+             output and its result. {end} Fleet does not start it again.\n"
         );
         lines.push_str(&line);
         data["told"] = true.into();
@@ -109,6 +106,13 @@ pub fn lost_jobs(
             expected,
             value,
         });
+    }
+    let count = marks.len();
+    if count > 100 {
+        lines = format!(
+            "{count} background commands were lost at a restart of Fleet, with their results. Some \
+             can still run. Check this first. Fleet does not start them again.\n"
+        );
     }
     Ok((lines, marks))
 }

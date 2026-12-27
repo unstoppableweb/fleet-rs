@@ -1422,6 +1422,9 @@ pub enum RequestBody {
     DiscardStagedUploads {
         session: SessionId,
     },
+    /// Starts one copy of the daemon's store. Answered with `Ok` when it runs;
+    /// `DaemonStatus` has the result. Person-only and manifest-gated.
+    CopyStore,
     /// Where Claude Code sessions read settings, memory (`CLAUDE.md`) and
     /// skills from (`--setting-sources`): the sources in force, where they
     /// come from, and what `config.toml` says. Read-only. Answered with
@@ -2062,6 +2065,7 @@ impl RequestBody {
         "dismiss_plan",
         "list_extension_approvals",
         "edit_extension_approval",
+        "copy_store",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2165,6 +2169,7 @@ impl RequestBody {
             Self::RepairCompactionMarker { .. } => "repair_compaction_marker",
             Self::UpdateWorktree { .. } => "update_worktree",
             Self::StageAttachment { .. } => "stage_attachment",
+            Self::CopyStore => "copy_store",
             Self::DiscardStagedUploads { .. } => "discard_staged_uploads",
             Self::GetClaudeSettingSources => "get_claude_setting_sources",
             Self::SetClaudeSettingSources { .. } => "set_claude_setting_sources",

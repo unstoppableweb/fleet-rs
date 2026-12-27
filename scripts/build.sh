@@ -6,22 +6,25 @@
 #   scripts/build.sh --install          # ...and copy into ~/.local/bin
 #   scripts/build.sh --install /opt/bin # ...or into a directory of your choice
 #   scripts/build.sh --debug --no-gui   # quick debug build, no desktop app
+#   scripts/build.sh --ext-host         # include the extension worker (Linux and macOS)
 #
 # The three binaries are kept side by side because `fleet` and `fleet-gui`
 # start `fleetd` from their own directory when it is not already running.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
 
 profile=release
 gui=auto
+ext_host=no
 install_dir=
 while [ $# -gt 0 ]; do
   case "$1" in
     --debug) profile=debug ;;
     --no-gui) gui=no ;;
     --gui) gui=yes ;;
+    --ext-host) ext_host=yes ;;
     --install)
       install_dir="$HOME/.local/bin"
       if [ $# -gt 1 ] && [ "${2#-}" = "$2" ]; then install_dir="$2"; shift; fi
@@ -54,6 +57,19 @@ fi
 
 flags=(--locked)
 [ "$profile" = release ] && flags+=(--release)
+target_dir="${CARGO_TARGET_DIR:-target}/$profile"
+if [ "$ext_host" = yes ]; then
+  case "$(uname -s)" in
+    Darwin|Linux) ;;
+    *) echo 'build.sh: --ext-host requires Linux or macOS' >&2; exit 1 ;;
+  esac
+  if [ -L "$target_dir/fleet-ext-host" ]; then
+    echo 'build.sh: the extension worker must not be a symlink' >&2
+    exit 1
+  fi
+  bins=(fleet-ext-host "${bins[@]}")
+  packages+=(-p fleet-ext-host --features fleetd/ext-host)
+fi
 
 echo "==> building ${bins[*]} ($profile)"
 # The build id (commit, and whether the tree is dirty) is computed by
@@ -63,9 +79,18 @@ echo "==> building ${bins[*]} ($profile)"
 touch scripts/build-id.rs
 cargo build "${flags[@]}" "${packages[@]}"
 
-target_dir="${CARGO_TARGET_DIR:-target}/$profile"
 for bin in "${bins[@]}"; do
   [ -x "$target_dir/$bin" ] || { echo "build.sh: $target_dir/$bin was not produced" >&2; exit 1; }
+  if [ "$ext_host" = yes ]; then
+    if [ ! -f "$target_dir/$bin" ] || [ -L "$target_dir/$bin" ]; then
+      echo "build.sh: $target_dir/$bin must be a regular file" >&2
+      exit 1
+    fi
+    if [ -n "$install_dir" ] && { [ -L "$install_dir/$bin" ] || [ -d "$install_dir/$bin" ]; }; then
+      echo "build.sh: refusing to replace a link or directory at $install_dir/$bin" >&2
+      exit 1
+    fi
+  fi
 done
 
 # A daemon keeps running the binary it was started from, so installing new
@@ -89,10 +114,11 @@ note_stale_daemon() {
 
 if [ -n "$install_dir" ]; then
   mkdir -p "$install_dir"
+  stage=$(mktemp -d "$install_dir/.fleet.XXXXXXXX")
+  trap 'rm -rf "$stage"' EXIT
   for bin in "${bins[@]}"; do
-    # Copy to a temp name and rename, so a running binary is never half-written.
-    cp "$target_dir/$bin" "$install_dir/.$bin.tmp"
-    mv -f "$install_dir/.$bin.tmp" "$install_dir/$bin"
+    cp "$target_dir/$bin" "$stage/$bin"
+    mv -f "$stage/$bin" "$install_dir/$bin"
   done
   echo "==> installed ${bins[*]} into $install_dir"
   case ":$PATH:" in

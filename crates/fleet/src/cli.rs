@@ -1291,6 +1291,9 @@ pub(crate) enum DaemonCommand {
         #[arg(long, value_name = "SECS", default_value_t = 90)]
         timeout: u64,
     },
+    /// Copy fleet's database to `copies/fleet.db` in the data folder, while
+    /// fleetd works on. Returns when the copy runs. Only for the person.
+    CopyStore,
     /// Show or change the daemon's agent limits: delegation depth and
     /// concurrency, prompt sizes, agent messaging, session caps. With no
     /// subcommand, `show`.
