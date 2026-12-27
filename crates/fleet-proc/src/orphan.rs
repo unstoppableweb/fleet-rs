@@ -846,8 +846,7 @@ mod tests {
 
     fn logged(run: impl FnOnce()) -> Vec<tracing::Level> {
         let lines = Lines::default();
-        // With one subscriber, another thread's test can turn a line off.
-        let _second = tracing::Dispatch::new(Lines::default());
+        tempfile::keep_log_lines();
         tracing::subscriber::with_default(lines.clone(), run);
         std::mem::take(&mut *lines.0.lock())
     }

@@ -957,6 +957,7 @@ fn the_kill_slows_down_and_logs_a_worker_once() {
         .with_ansi(false)
         .finish();
     let log = || std::fs::read_to_string(&path).unwrap();
+    tempfile::keep_log_lines();
     tracing::subscriber::with_default(subscriber, || {
         let mut reported = false;
         let mut elapsed = Duration::ZERO;
