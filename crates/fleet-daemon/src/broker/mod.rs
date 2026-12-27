@@ -749,7 +749,7 @@ impl SessionHooks for Hooks {
     fn provider_turn_ended(&self, session: SessionId, life: Option<(i64, i64)>) {
         if let Some(inner) = self.0.upgrade() {
             inner.arm_notice(session);
-            inner.state.lock().mail_tries.remove(&session);
+            (inner.state.lock().mail_tries.entry(session)).and_modify(|n| *n = 0);
             if inner.state.lock().mail.contains_key(&session) {
                 inner.spawn_mail(session, true);
             }
@@ -775,8 +775,14 @@ impl SessionHooks for Hooks {
 
     fn may_start_again(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
-            inner.state.lock().mail_tries.remove(&session);
-            inner.after_idle(session);
+            let asked = (inner.state.lock().mail_tries.get_mut(&session)).map(|n| *n = 0);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                inner.arm_notice(session);
+                if asked.is_some() {
+                    inner.spawn_mail(session, true);
+                }
+            });
         }
     }
 

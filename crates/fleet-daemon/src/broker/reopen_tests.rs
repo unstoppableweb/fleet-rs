@@ -2551,6 +2551,7 @@ async fn the_mail_timer_keeps_its_actor_during_a_refused_close() {
     let check = async {
         mail_step("the close starts", closing).await.unwrap();
         queue_peer_mail(&rig, root, "from a peer");
+        rig.inner().state.lock().mail_tries.insert(root, 0);
         rig.inner().after_idle(root);
         assert!(woken.try_recv().is_err(), "a closing session takes no mail");
         let same = sessions.mail_actor(root).as_ref() == Some(&actor);
@@ -24279,7 +24280,7 @@ async fn a_message_rests_after_its_tries_until_something_changes() {
     send.send(()).unwrap();
     mail_step("the report looks after it", again).await.unwrap();
     edit(Set("fake-deep".into())).await.unwrap();
-    assert_eq!(tries(), None);
+    assert_eq!(tries(), Some(0));
     inner.state.lock().mail_tries.insert(child, 9);
     start.send(()).unwrap();
     let report = next_turn(&rig, child, &mut attempts).await;
@@ -24294,11 +24295,23 @@ async fn a_message_to_a_tab_waits_while_its_setting_is_refused() {
     let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
     let agent = "fake:dispatch_gate=1,resume=0,confirms_settings=1,restart_settings=1";
     let (tab, peer) = (rig.root_with(agent).await, rig.root().await);
-    let edit = |model| (rig.kernel.sessions).update_settings(tab, model, Keep, None, None);
-    edit(Set("fake-deep".into())).await.unwrap();
+    let sessions = &rig.kernel.sessions;
+    let edit = |id, model| sessions.update_settings(id, model, Keep, None, None);
+    edit(tab, Set("fake-deep".into())).await.unwrap();
     send_mail(&rig, peer, tab, "from a peer").await;
-    edit(Reset).await.unwrap();
+    // Mail that only waits: a change of the settings gives it no turn.
+    let waits = rig.root_with("fake:dispatch_gate=1").await;
+    Box::pin(sessions.park(waits)).await.unwrap();
+    let args = json!({"to": waits, "message": "it can wait", "wake": false});
+    let out = rig.tool(peer, "fleet_send_message", args).await;
+    assert_eq!(out["delivery"], "held_until_next_turn");
+    Box::pin(rig.resume(waits)).await;
+    let (mut woken, _go) = rig.inner().gates.mail_spawned.arm(waits);
+    edit(waits, Set("fake-deep".into())).await.unwrap();
+    edit(tab, Reset).await.unwrap();
     assert!((next_turn(&rig, tab, &mut attempts).await).ends_with("from a peer"));
+    assert!(woken.try_recv().is_err(), "it asked for no turn");
+    assert_eq!(mail_queue(&rig, waits), ["it can wait"]);
     rig.kernel.shutdown().await;
 }
 

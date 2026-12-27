@@ -1348,6 +1348,7 @@ impl Inner {
             }
         }
         self.hold_for_parked(target, from, text, authority)?;
+        self.state.lock().mail_tries.entry(target.id).or_default();
         // It may have gone idle while we queued.
         self.after_idle(target.id);
         Ok("queued")

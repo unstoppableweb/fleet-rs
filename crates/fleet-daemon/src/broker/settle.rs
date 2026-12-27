@@ -762,7 +762,7 @@ impl Inner {
                 run.rec.updated_at = Timestamp::now();
                 inner.persist.upsert(run.rec.clone());
                 st.release_slot(child);
-                st.mail_tries.remove(&child);
+                st.mail_tries.entry(child).and_modify(|n| *n = 0);
                 if retry_turn && let Some((_, _, Some(authority))) = st.take_followup(child) {
                     inner.report_unsent(&st, child, &authority.followups);
                 }
@@ -2283,7 +2283,7 @@ impl Inner {
                     NoticeEntry::busy_deadline(now, limits.notice_quiet, limits.notice_cap);
             }
             st.notices_of(parent, now).add_late(entry, now);
-            st.mail_tries.remove(&parent);
+            st.mail_tries.entry(parent).and_modify(|n| *n = 0);
             self.arm_notice_locked(st, parent);
         } else if st.notices.get(&parent).is_some_and(|batch| {
             batch.is_idle() && !batch.delivering && !batch.loading() && batch.timer.is_none()
