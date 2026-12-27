@@ -110,7 +110,7 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
             let command = match (get, stop) {
                 (Some(id), _) => BackgroundCommand::Get(id),
                 (_, Some(id)) => BackgroundCommand::Stop(id),
-                _ => start_command(argv, &timeout)?,
+                _ => start_command(argv, timeout)?,
             };
             return background(ctx, command).await;
         }
@@ -143,14 +143,12 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     })
 }
 
-fn start_command(argv: Vec<String>, timeout: &str) -> Result<BackgroundCommand> {
-    let end = fleet_client::when::after(timeout, fleet_core::Timestamp(0));
-    let limit = end.map_err(anyhow::Error::msg)?.as_millis().unsigned_abs();
+fn start_command(argv: Vec<String>, timeout: std::time::Duration) -> Result<BackgroundCommand> {
     Ok(BackgroundCommand::Start {
         argv,
         cwd: std::env::current_dir().context("read the working directory")?,
         path: std::env::var("PATH").ok(),
-        timeout: Some(std::time::Duration::from_millis(limit)),
+        timeout: Some(timeout),
     })
 }
 
