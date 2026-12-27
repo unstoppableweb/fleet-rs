@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3021,7 +3021,7 @@
+                     in_line || run.reservation.is_some() || run.owned_wait.is_none()
+                 });
+                 if let Some(run) = st.runs.get_mut(&parent) {
+-                    run.reset_turns(true);
++                    run.reset_turns(run.pending_end.is_none());
+                     run.pending_end.take_if(|_| goes_on);
+                 }
+             }
