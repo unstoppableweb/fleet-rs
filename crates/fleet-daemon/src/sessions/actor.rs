@@ -3642,10 +3642,7 @@ impl Actor {
                         self.scheduled_close_before_dispatch()
                     } else if (scheduled
                         && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen))
-                        // `Gone` with an unknown result would send the mail again.
-                        || (mail
-                            && (failed.outcome == StartOutcome::Ambiguous
-                                || matches!(failed.error, CallError::Rejected(_))))
+                        || (mail && matches!(failed.error, CallError::Rejected(_)))
                     {
                         failed.delivery_error(self.id).into()
                     } else if continuation

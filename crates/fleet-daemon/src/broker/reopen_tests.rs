@@ -1993,14 +1993,18 @@ async fn a_store_write_failure_after_a_carrier_ack_consumes_the_claim() {
     let queue = mail_queue(&rig, root);
     assert!(queue.is_empty(), "the acknowledged rider left the queue");
 
-    let alone = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
-    queue_peer_mail(&rig, alone, "alone");
-    let (finished, _signal) = rig.inner().gates.mail_finished.arm(alone);
-    rig.inner().spawn_mail(alone, false);
-    let attempt = retry_dispatch(&mut attempts).await;
-    attempt.reply.send(Ok(())).unwrap();
-    mail_step("the worker exits", finished).await.unwrap();
-    assert_eq!(mail_queue(&rig, alone), Vec::<String>::new());
+    // After `Closed` the send tries again, and the store refuses the used turn ID.
+    for (case, reply) in [("not saved", Ok(())), ("closed", Err(HarnessError::Closed))] {
+        let alone = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
+        queue_peer_mail(&rig, alone, case);
+        let (finished, _signal) = rig.inner().gates.mail_finished.arm(alone);
+        rig.inner().spawn_mail(alone, false);
+        let attempt = retry_dispatch(&mut attempts).await;
+        attempt.reply.send(reply).unwrap();
+        mail_step("the worker exits", finished).await.unwrap();
+        assert_eq!(mail_queue(&rig, alone), Vec::<String>::new(), "{case}");
+        assert!(attempts.try_recv().is_err(), "{case}: a second send");
+    }
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -2184,7 +2188,6 @@ async fn the_sender_of_lost_mail_is_told_once() {
         ("taken", None, None),
         ("refused", Some(LOST), None),
         ("ambiguous", Some(UNKNOWN), None),
-        ("closed", Some(UNKNOWN), None),
         ("outside reach", Some(LOST), None),
         ("report wait", Some(UNKNOWN), Some(LOST)),
         ("stop", Some(UNKNOWN), Some(LOST)),
@@ -2250,7 +2253,6 @@ async fn the_sender_of_lost_mail_is_told_once() {
             "taken" => Some(Ok(())),
             "refused" => Some(Err(HarnessError::Unsupported("mail").not_dispatched())),
             "ambiguous" => Some(Err(HarnessError::Protocol("reply lost".into()))),
-            "closed" => Some(Err(HarnessError::Closed)),
             _ => None,
         };
         if let Some(reply) = reply {
