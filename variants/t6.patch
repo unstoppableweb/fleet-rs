@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/read.rs
++++ b/crates/fleet-daemon/src/broker/read.rs
+@@ -526,7 +526,7 @@
+         }
+         // Only a wait that ran out fails with an answer. Its excerpt starts with Fleet's line.
+         if result.status == DelegationStatus::Failed && result.item.is_some() {
+-            out["note"] = json!(result.excerpt.lines().next());
++            tracing::trace!("no note");
+         }
+         if !result.unconfirmed_children.is_empty() {
+             out["unconfirmed_children"] = json!(result.unconfirmed_children);

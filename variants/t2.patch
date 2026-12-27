@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1306,7 +1306,7 @@
+             let own = item.turn == Some(last.turn) && item.parent.is_none();
+             Some((item.id, message_text(item).filter(|_| own)?))
+         })?;
+-        let open = last.turn == start || !row.background.is_empty();
++        let open = last.turn == start;
+         let mark = ["", " It may be not final: a job was still open."][usize::from(open)];
+         let text = format!("{WAIT_OVER}{mark}\n\n{answer}");
+         Some((item, truncate_bytes(&text, MAX_RESULT_EXCERPT).to_owned()))
