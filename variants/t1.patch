@@ -1,0 +1,26 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5129,7 +5129,11 @@
+             if (outcome == StartOutcome::Ambiguous || started)
+                 && let Some(claim) = legacy_claim.take()
+             {
+-                claim.retire_unknown_mail(true);
++                if reports_committed {
++                    claim.retire_unknown_mail(true);
++                } else {
++                    claim.undo();
++                }
+             }
+             let held_unknown = held && outcome == StartOutcome::Ambiguous;
+             let uncharged_unknown = (!held || held_unknown)
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -2227,7 +2227,7 @@
+             }
+             // True also when a panic ends the actor in the submission.
+             let was_sent = mail_life.and_then(|token| st.claim_was_sent(self.session, token));
+-            let unknown = unknown || (!delivered && was_sent == Some(true));
++            let _ = was_sent;
+             let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
+             let mut mail = Vec::new();
+             for (rider, refused) in riders {

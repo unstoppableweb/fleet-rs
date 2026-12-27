@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -3644,8 +3644,7 @@
+                         && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen))
+                         // `Gone` with an unknown result would send the mail again.
+                         || (mail
+-                            && (failed.outcome == StartOutcome::Ambiguous
+-                                || matches!(failed.error, CallError::Rejected(_))))
++                            && failed.outcome == StartOutcome::Ambiguous)
+                     {
+                         failed.delivery_error(self.id).into()
+                     } else if continuation

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -2227,7 +2227,7 @@
+             }
+             // True also when a panic ends the actor in the submission.
+             let was_sent = mail_life.and_then(|token| st.claim_was_sent(self.session, token));
+-            let unknown = unknown || (!delivered && was_sent == Some(true));
++            let _ = was_sent;
+             let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
+             let mut mail = Vec::new();
+             for (rider, refused) in riders {

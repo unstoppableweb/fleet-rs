@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1920,7 +1920,7 @@
+         let unsent = |e: &ServiceError| e.not_sent || e.harness_open;
+         let lost = failed.map(|e| !unsent(e) && e.code != ErrorCode::Unauthorized);
+         if let Some(idle) = worker.finish(retry, lost, sent_by)
+-            && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
++            && (!retry || idle)
+         {
+             self.spawn_mail(session, idle);
+         }

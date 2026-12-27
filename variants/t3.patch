@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -2023,7 +2023,6 @@
+         let token = self.token.take()?;
+         let mut st = self.inner.state.lock();
+         let may_have = st.claim_was_sent(self.session, token)? || lost == Some(true);
+-        let keep = keep && !may_have;
+         let head = st.mail.get(&self.session)?.front()?;
+         let lost = lost.filter(|_| !keep).map(|_| (head.clone(), may_have));
+         let idle = st.finish_mail(self.session, token, keep)?;
