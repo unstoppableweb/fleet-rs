@@ -21308,8 +21308,70 @@ async fn reserved_reopen_clears_the_previous_turn() {
     }
     rig.resume(parent).await;
     assert!(inner.state.lock().runs[&parent].pending_end.is_none());
-    assert!(inner.state.lock().runs[&parent].observed_turn().is_none());
+    assert!(inner.state.lock().runs[&parent].owned_wait.is_some());
     rig.kernel.shutdown().await;
+}
+
+/// The agent dies in a turn that it started itself, and its session is open again before the
+/// broker reads the end. That end still ends the run, in each kind of wait. A follow-up that comes
+/// before it is held, and its sender is told. If a follow-up stood in line before, the run goes on.
+#[tokio::test]
+async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
+    for case in ["a retry", "a job", "a delegate", "in line", "a new run"] {
+        let (rig, mut attempts) = retry_rig(2).await;
+        let (root, agent) = (rig.root().await, "fake:chunks=1,steer=1");
+        let child = match case {
+            "a retry" => retry_delegate(&rig, root, &mut attempts, "!fail-retry 503", 0).await,
+            "a delegate" => rig.idle_waiting_delegate(root).await,
+            _ => start_background_with(&rig, root, agent).await,
+        };
+        let send = async |text| {
+            let args = json!({"delegate": child, "message": text});
+            rig.tool(root, "fleet_delegate_message", args).await;
+        };
+        if case == "a new run" {
+            send("answer").await;
+            settled_record(&rig, root, child).await;
+        }
+        retry_record(&rig, root, child).await; // It waits, or it is over.
+        let slots = |used| {
+            let mut state = rig.inner().state.lock();
+            state.trees.get_mut(&root).unwrap().running = used;
+        };
+        let goes_on = ["in line", "a new run"].contains(&case);
+        if goes_on {
+            slots(2);
+            send("!wait").await;
+        }
+        native_start(&rig, child).await;
+        let (seen, handle) = rig.inner().gates.end.arm(child);
+        let exit = HarnessEvent::Exited { error: None };
+        rig.probe.sink(child).send(exit).await.unwrap();
+        tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
+        let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
+        wait_for("the exit", gone).await;
+        rig.resume(child).await;
+        if goes_on {
+            slots(0);
+            rig.inner().admit_waiting();
+            let busy = || async { rig.state(child).await.is_busy().then_some(()) };
+            wait_for("the follow-up", busy).await;
+        } else if case != "a retry" {
+            send("too late").await;
+        }
+        handle.send(()).unwrap();
+        drain_broker_events(rig.inner()).await;
+        if goes_on {
+            release_retry_holder(&rig, child).await;
+        }
+        let record = settled_record(&rig, root, child).await;
+        let ended = (!goes_on).then_some("interrupted");
+        assert_eq!(record.reason.as_deref(), ended, "{case}");
+        assert_eq!(record.generation, 1 + u32::from(case == "a new run"));
+        let unsent = usize::from(["a job", "a delegate"].contains(&case));
+        wait_for_unsent(&rig, root, unsent).await;
+        rig.kernel.shutdown().await;
+    }
 }
 
 async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str) {
