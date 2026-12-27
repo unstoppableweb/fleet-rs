@@ -63,6 +63,22 @@ pub(super) enum Teardown {
     Force,
 }
 
+/// Asks `look` on its own thread, four at a time, for at most 5 seconds. One that hangs keeps its
+/// place. Not `spawn_blocking`: the end of the runtime waits for such a task without a limit.
+async fn look_within<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    static LOOKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let limit = std::time::Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
+    let answer = async {
+        let turn = LOOKS.acquire().await.ok()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let run = move || drop((tx.send(look()), turn));
+        let thread = std::thread::Builder::new().name("fleet-look".into());
+        thread.spawn(run).ok()?;
+        rx.await.ok()
+    };
+    tokio::time::timeout(limit, answer).await.ok().flatten()
+}
+
 /// At most five programs by name and pid. An earlier fleetd started the first `ours`.
 fn name_programs(programs: &[ProcessIdentity], ours: usize) -> String {
     let name = |(at, found): (usize, &ProcessIdentity)| {
@@ -911,15 +927,10 @@ impl Inner {
     /// fleetd started (recorded pid and start time) refuses without `force`. Fleet
     /// signals none: a saved pid is not its child. A later start is not seen.
     async fn programs_in(&self, row: &Worktree, force: bool) -> ServiceResult<Option<String>> {
-        // One look reads every process, so many removals at once take turns.
-        static LOOKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-        let turn = LOOKS.acquire().await;
         let (slug, path) = (&row.slug, row.path.clone());
-        let look = tokio::task::spawn_blocking(move || fleet_proc::holders::look(&path)).await;
-        drop(turn);
-        let mut found = match look {
-            Ok(Ok(found)) if found.is_empty() => return Ok(None),
-            Ok(Ok(found)) => found,
+        let mut found = match look_within(move || fleet_proc::holders::look(&path)).await {
+            Some(Ok(found)) if found.is_empty() => return Ok(None),
+            Some(Ok(found)) => found,
             failed => {
                 tracing::warn!(worktree = %row.id, ?failed, "could not look for programs");
                 let text = "Fleet could not check if programs still work in the folder of";
@@ -1549,6 +1560,80 @@ fn pick_auto_slug(parent: &std::path::Path) -> ServiceResult<Slug> {
 #[allow(clippy::unnecessary_wraps, reason = "fallible on Windows")]
 fn pick_auto_slug(_: &std::path::Path) -> ServiceResult<Slug> {
     Ok(Slug::generate())
+}
+
+#[cfg(all(test, unix))]
+mod look_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// A look that hangs until its sender is gone.
+    fn hang() -> (mpsc::Sender<()>, impl FnOnce() -> bool + Send + 'static) {
+        let (hold, wait) = mpsc::channel();
+        (hold, move || wait.recv().is_ok())
+    }
+
+    #[tokio::test]
+    async fn looks_that_hang_stop_no_removal_and_no_runtime() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let path = dir.path().join("source");
+        std::fs::create_dir(&path).unwrap();
+        for args in ["init -qb main", "commit --allow-empty -qm initial"] {
+            let mut git = std::process::Command::new("git");
+            git.args(["-c", "user.name=test", "-c", "user.email=test"]);
+            git.env("GIT_CONFIG_GLOBAL", "/dev/null").current_dir(&path);
+            assert!(git.args(args.split(' ')).status().unwrap().success());
+        }
+        let kernel = crate::test_support::open(
+            crate::Paths::new(dir.path().join("fleet")),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::default(),
+        )
+        .await
+        .unwrap();
+        let ctx = crate::ctx::RequestCtx::internal();
+        let source = fleet_core::model::ProjectSource::Local { path };
+        let project = kernel.projects.add(&ctx, None, source, None).await.unwrap();
+        let service = &kernel.worktrees;
+        let created = service.create(&ctx, project.id, None, None, None).await;
+        let row = created.unwrap().worktree;
+        let mut held = Vec::new();
+        let removal = async {
+            // Until no place is free: another test can have one for a moment.
+            while held.len() < 4 || look_within(|| ()).await.is_some() {
+                let (hold, look) = hang();
+                held.push(hold);
+                assert_eq!(look_within(look).await, None);
+            }
+            service.remove(row.id, false).await
+        };
+        let said = tokio::time::timeout(WAIT, removal).await;
+        let said = said.expect("a look has no limit or no place").unwrap();
+        let said = said.unwrap_or_default();
+        assert!(said.starts_with("Fleet could not check if"), "{said}");
+        assert!(!row.path.exists());
+        drop(held);
+        let free = async { while look_within(|| ()).await.is_none() {} };
+        let free = tokio::time::timeout(WAIT, free).await;
+        free.expect("an ended look keeps its place");
+        // The end of a runtime does not wait for a look, so a stop of fleetd does not.
+        let (hold, look) = hang();
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = runtime.enable_time().build().unwrap();
+            assert_eq!(runtime.block_on(look_within(look)), None);
+            drop(runtime);
+            done.send(())
+        });
+        let ended = ended.recv_timeout(WAIT);
+        drop(hold);
+        ended.expect("the runtime waits for the look");
+    }
 }
 
 #[cfg(all(test, windows))]

@@ -4239,8 +4239,8 @@ that harness is gone or at its usage limit and costs no model call.
     person or lead and stops nothing. fleet never signals a saved pid. No
     recheck re-reads the registry file: removing it only clears what the
     next start reads.
-  - A worktree removal reads the records, too (`holders::look`): a leftover
-    that works in the checkout refuses it. It signals nothing, also with force.
+  - A worktree removal reads the records, too. Without force, a leftover that
+    works in the checkout refuses it. It signals nothing, also with force.
   - Outside this model (an open follow-up): `holders::sweep`.
   - Kept from the caller checks: the parent walk and the daemon-session test
     that keep agents agents; the shared-session record of earlier terminal
@@ -5457,12 +5457,20 @@ updates instead:
   refuses the removal, before the row or the folder changes. With force, and
   for each other program (a shell of the person, a command that an agent
   started, a record that does not match), the removal goes on, and its answer
-  names the program, its pid and the new place of the folder. The look runs on
-  a blocking thread, at most four at a time, without the project's order lock,
+  names the program and its pid. It gives the new place of the folder, too,
+  except when the trash is on another disk: then Fleet deletes the folder at
+  once and keeps nothing. A child of a background job is only named when the
+  recorded leader has ended. The look does not hold the project's order lock,
   so other requests go on. It leaves out `fleetd`, its ancestors, its process
-  group and its direct children. If the whole look fails, the removal goes on
-  and says so. A program that starts after the look is not seen. Windows does
-  not look: its agents end with `fleetd`.
+  group and its direct children. A program that starts after the look is not
+  seen. If a person replaced the checkout by a link, a forced removal can name
+  programs of the folder that the link shows (names and pids only).
+  At most four looks run at a time. The wait for a place and the look have one
+  limit of 5 seconds. After it, or if the look fails, the removal goes on and
+  says that Fleet could not check. A look that hangs (a network disk that does
+  not answer) keeps its place until it ends. It has its own thread: the end of
+  the runtime waits for each blocking task without a limit, so there it could
+  hold a stop of `fleetd`. Windows does not look: its agents end with `fleetd`.
   Deletion and repair traverse relative to open directory handles with
   `FILE_OPEN_REPARSE_POINT` (at most 128 open directories, releasing suspended
   sibling batches on descent during deletion and streaming single entries
