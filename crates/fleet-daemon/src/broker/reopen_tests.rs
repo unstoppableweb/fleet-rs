@@ -4798,6 +4798,11 @@ impl HarnessSession for GatedHarness {
         self.open_model_report.lock().take()
     }
 
+    async fn install_changed(&self) -> bool {
+        self.close_pause.pause(self.session).await;
+        false
+    }
+
     async fn start_turn(&self, turn: TurnId, mut input: TurnInput) -> Result<(), HarnessError> {
         if let Some(dispatch) = &self.dispatch {
             let (reply, verdict) = tokio::sync::oneshot::channel();
@@ -31309,5 +31314,110 @@ async fn a_failed_manual_recovery_does_not_end_the_hold() {
     let texts = texts_with(&rig, cut, "from an agent").await;
     assert_eq!(texts.len(), 3, "{texts:?}");
     assert!(continues(&texts[1]), "{texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// Refuses a start after its harness ended. The broker hears of the end after the answer.
+async fn exit_in_start<T>(
+    rig: &Rig,
+    attempts: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+    exit: HarnessEvent,
+    send: impl Future<Output = T>,
+) -> T {
+    let exiting = async {
+        let attempt = retry_dispatch(attempts).await;
+        let (id, sessions) = (attempt.session, &rig.kernel.sessions);
+        let life = sessions.mail_actor(id).unwrap();
+        let (ended, settle) = rig.inner().gates.end.arm(id);
+        rig.probe.sink(id).send(exit).await.unwrap();
+        ended.await.unwrap();
+        let refused = Err(HarnessError::Closed.not_dispatched());
+        attempt.reply.send(refused).unwrap();
+        sessions.mail_actor_ended(id, &life).await;
+        settle
+    };
+    let both = async { tokio::join!(send, exiting) };
+    let (answer, settle) = mail_step("one start and one answer", both).await;
+    settle.send(()).unwrap();
+    assert!(attempts.try_recv().is_err(), "a second start");
+    answer
+}
+
+#[tokio::test]
+async fn an_exit_in_a_start_tells_the_sender_and_the_session_goes_on() {
+    let exited = || HarnessEvent::Exited { error: None };
+    let unconfirmed = || HarnessEvent::UnconfirmedExit { error: None };
+    let (mut rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let agent = "fake:plan=1,dispatch_gate=1,confirms_settings=1";
+    let plan = Some(PermissionMode::Plan);
+    let root = Box::pin(rig.root_with_mode(HarnessKind::Fake, agent, plan)).await;
+    let mut ctx = RequestCtx::internal();
+    for (exit, restart) in [(exited(), false), (unconfirmed(), false), (exited(), true)] {
+        let input = TurnInput::text("from the person");
+        let send = rig.kernel.sessions.send_turn(&ctx, root, input);
+        let answer = Box::pin(exit_in_start(&rig, &mut attempts, exit, send)).await;
+        let row = rig.kernel.sessions.get(root).await.unwrap();
+        assert!(answer.unwrap_err().not_sent && row.model_hold.is_none());
+        if restart {
+            Box::pin(rig.restart()).await;
+            rig.kernel.start_restart_recovery();
+        }
+        rig.resume(root).await;
+    }
+    let from = rig.root().await;
+    ctx.caller = crate::ctx::Caller::Session(crate::ctx::SessionCaller {
+        session: Some(from),
+        harness: None,
+        evidence: crate::ctx::Evidence::Credential,
+    });
+    let options = fleet_protocol::request::SendOptions::default();
+    let due = Timestamp(Timestamp::now().0 + 1_000);
+    let (input, scheduled) = (TurnInput::text("scheduled"), &rig.kernel.scheduled);
+    let send = scheduled.schedule(&ctx, root, input, options, due, None);
+    let id = send.await.unwrap().id.to_string();
+    rig.kernel.start_scheduled_sends();
+    let told = wait_for("the writer of the scheduled send is told", async || {
+        let told = stored_notices(&rig, from, &["scheduled_send_failed"]).await;
+        told.iter().find(|(_, text)| text.contains(&id)).map(|_| ())
+    });
+    Box::pin(exit_in_start(&rig, &mut attempts, exited(), told)).await;
+    rig.resume(root).await;
+    guarded_mail(&rig, root, from, "queued mail");
+    let (finished, _) = rig.inner().gates.mail_finished.arm(root);
+    rig.inner().spawn_mail(root, false);
+    let finished = exit_in_start(&rig, &mut attempts, exited(), finished);
+    Box::pin(finished).await.unwrap();
+    assert_eq!(mail_queue(&rig, root), ["queued mail"]);
+    rig.resume(root).await;
+    rig.inner().spawn_mail(root, false);
+    let attempt = retry_dispatch(&mut attempts).await;
+    attempt.reply.send(Ok(())).unwrap();
+    rig.turn_ended(root, attempt.turn).await;
+    assert_eq!(all_mail_notices(&rig, from).await.len(), 0);
+    let (checking, go) = rig.probe.close_without_exit.arm(root);
+    let (ended, _) = rig.inner().gates.end.arm(root);
+    let exit = async {
+        checking.await.unwrap();
+        rig.probe.sink(root).send(exited()).await.unwrap();
+        ended.await.unwrap();
+        go.send(()).unwrap();
+        let attempt = retry_dispatch(&mut attempts).await;
+        attempt.reply.send(Ok(())).unwrap();
+    };
+    let (turn, ()) = Box::pin(async { tokio::join!(rig.send(root, "hello"), exit) }).await;
+    rig.turn_ended(root, turn).await;
+    assert_eq!(rig.user_texts(root).await[1..], ["hello"]);
+    let child = Box::pin(retry_delegate(&rig, from, &mut attempts, "first", 0)).await;
+    settled_record(&rig, from, child).await;
+    let (finished, _) = rig.inner().gates.resume_finished.arm(child);
+    let args = json!({"delegate": child, "message": "second"});
+    let send = async {
+        rig.tool(from, "fleet_delegate_message", args).await;
+        finished.await.unwrap();
+    };
+    Box::pin(exit_in_start(&rig, &mut attempts, exited(), send)).await;
+    let results = settled_record(&rig, from, child).await.results;
+    let ends: Vec<_> = results.iter().map(|r| (r.generation, r.status)).collect();
+    assert_eq!(ends[1..], [(2, DelegationStatus::Stopped)]);
     rig.kernel.shutdown().await;
 }
