@@ -1259,7 +1259,7 @@ impl Inner {
                                 &authority,
                             )
                             .await?
-                        } else if self.closing() {
+                        } else if e.unsent_cause == Some(UnsentCause::Shutdown) {
                             return Err(ToolError::shutting_down());
                         } else {
                             return Err(e.into());

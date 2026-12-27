@@ -5009,6 +5009,13 @@ async fn tree_queued_rowless_messages_check_planned_mode_and_a_narrowed_spawn_ne
     let start = format!("Delegate {full_access} did not start: failed (policy_blocked: ");
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].starts_with(&start), "{told:?}");
+    // Its agent reads the same line one time.
+    let texts = wait_for("the turn that names the refused start", || async {
+        let texts = rig.user_texts(parent.id).await.concat();
+        texts.contains(&told[0]).then_some(texts)
+    })
+    .await;
+    assert_eq!(texts.matches(&told[0]).count(), 1, "{texts}");
     let ask_row = rig.session(*ask).await;
     assert_eq!(ask_row.permission_mode, PermissionMode::Ask);
     assert_eq!(ask_row.model.as_deref(), Some("fake-deep"));

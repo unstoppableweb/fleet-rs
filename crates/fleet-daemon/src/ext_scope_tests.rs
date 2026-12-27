@@ -21,7 +21,9 @@ static COMPONENT: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let guest = include_str!("../../fleet-ext-host/fixtures/guest.wat");
     wat::parse_str(guest.replace(
         "      i32.const 0)",
-        "      (i32.store8 (i32.const 64) (i32.add (i32.load8_u (i32.const 64)) (i32.const 1)))
+        "      (if (i32.eq (local.get 3) (i32.const 13)) (then unreachable))
+        (i32.store8 (i32.const 0) (i32.eq (local.get 3) (i32.const 14)))
+        (i32.store8 (i32.const 64) (i32.add (i32.load8_u (i32.const 64)) (i32.const 1)))
         i32.const 0)",
     ))
     .unwrap()
@@ -30,6 +32,7 @@ pub(crate) static DURING_START: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static BEFORE_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(crate) static AFTER_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static AFTER_REPLY: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static DURING_READ: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static BEFORE_RECHECK: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static AFTER_REFUSAL: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::default);
@@ -805,6 +808,175 @@ fn denied(may_have_run: bool) -> Result<Value, WorkerError> {
     Err(WorkerError::Denied { may_have_run })
 }
 
+fn busy(result: &ServiceResult<Admission>) -> bool {
+    matches!(result, Err(error) if error.code == ErrorCode::ResourceExhausted && error.not_sent)
+}
+
+#[tokio::test]
+async fn queue_limits_share_one_last_place_across_versions_and_extensions() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let mut held = Vec::new();
+    for _ in 0..15 {
+        held.push(rig.call(&ctx).await.unwrap());
+    }
+    rig.update_and_approve().await;
+    let (left, right) = tokio::join!(rig.call(&ctx), rig.call(&ctx));
+    assert_ne!(busy(&left), busy(&right));
+    held.push(left.or(right).unwrap());
+    for name in ["second", "third"] {
+        rig.enable(&Fixture::install(&rig.kernel, rig.dir.path(), name).await)
+            .await;
+    }
+    let admit = async |name: &str| {
+        rig.kernel
+            .admit_extension(&ctx, name, "add", &json!({}))
+            .await
+    };
+    for _ in 0..15 {
+        held.push(admit("second").await.unwrap());
+    }
+    let (left, right) = tokio::join!(admit("second"), admit("third"));
+    assert_ne!(busy(&left), busy(&right));
+    held.push(left.or(right).unwrap());
+    assert!(busy(&admit("third").await));
+    held.pop();
+    assert!(admit("third").await.is_ok());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn queue_limits_charge_pending_reads_before_the_component_size_is_known() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let mut reads = Vec::new();
+    for _ in 0..7 {
+        let (reached, release) = DURING_READ.arm(rig.id);
+        let mut read = Box::pin(rig.call(&ctx));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            _ = &mut read => panic!("the read did not reach the blocking task"),
+        }
+        reads.push((read, release));
+    }
+    let (cancelled, hold) = reads.pop().unwrap();
+    drop(cancelled);
+    assert!(busy(&rig.call(&ctx).await));
+    let (read, release) = reads.pop().unwrap();
+    release.send(()).unwrap();
+    let _small = read.await.unwrap();
+    assert!(rig.call(&ctx).await.is_ok());
+    hold.send(()).unwrap();
+    drop(reads);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn queue_limits_count_escaped_argument_bytes() {
+    let rig = approved().await;
+    let args = json!({"text":"\"".repeat(512 * 1024)});
+    let result = rig
+        .kernel
+        .admit_extension(&rig.ctx(), "notes", "add", &args)
+        .await;
+    assert!(busy(&result));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_waiting_head_blocks_a_free_worker_but_not_the_second_call_deadline() {
+    use tokio::time::{Duration, advance, pause, resume};
+
+    let rig = approved().await;
+    let calls = Calls::new();
+    let other = Dispatch::default();
+    rig.kernel
+        .queue()
+        .workers
+        .set(calls.workers.clone())
+        .unwrap();
+    let workers = rig.kernel.extension_workers().await.unwrap();
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "another").await;
+    rig.enable(&entry).await;
+    let ctx = rig.ctx();
+    let first = rig.call(&ctx).await.unwrap();
+    let second = rig
+        .kernel
+        .admit_extension(&ctx, &entry.name, "add", &json!({}))
+        .await
+        .unwrap();
+    let occupied = calls.dispatch.0.lock().await;
+    pause();
+    let dispatch = &calls.dispatch;
+    let mut head = Box::pin(dispatch.invoke(workers, &rig.kernel, &ctx, first));
+    let mut behind = Box::pin(other.invoke(workers, &rig.kernel, &ctx, second));
+    assert!(futures::poll!(head.as_mut()).is_pending());
+    assert!(futures::poll!(behind.as_mut()).is_pending());
+    assert!(
+        other.0.try_lock().is_ok(),
+        "the second call bypassed the head"
+    );
+    advance(Duration::from_millis(29_999)).await;
+    assert!(futures::poll!(behind.as_mut()).is_pending());
+    advance(Duration::from_millis(2)).await;
+    let expired = Poll::Ready(Err(WorkerError::Busy));
+    assert_eq!(futures::poll!(behind.as_mut()), expired);
+    drop(occupied);
+    assert_eq!(futures::poll!(head.as_mut()), expired);
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 0);
+    resume();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_wakes_the_head_and_the_call_behind_it_without_a_start() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    let ctx = rig.ctx();
+    let dispatch = &calls.dispatch;
+    let _occupied = dispatch.0.lock().await;
+    let invoke = |call| dispatch.invoke(&calls.workers, &rig.kernel, &ctx, call);
+    let mut head = Box::pin(invoke(rig.call(&ctx).await.unwrap()));
+    let mut next = Box::pin(invoke(rig.call(&ctx).await.unwrap()));
+    assert!(futures::poll!(head.as_mut()).is_pending());
+    assert!(futures::poll!(next.as_mut()).is_pending());
+    rig.kernel.deps.shutdown.cancel();
+    let stopped = Poll::Ready(Err(WorkerError::Ended {
+        cause: End::Stopped,
+        may_have_run: false,
+    }));
+    assert_eq!(futures::poll!(next.as_mut()), stopped);
+    assert_eq!(futures::poll!(head.as_mut()), stopped);
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 0);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_earlier_deadline_wins_even_if_the_worker_is_free_at_the_next_poll() {
+    use tokio::time::{Duration, advance, pause, resume};
+
+    let rig = approved().await;
+    let calls = Calls::new();
+    let mut ctx = rig.ctx();
+    ctx.meta.deadline_ms = Some(250);
+    let call = rig.call(&ctx).await.unwrap();
+    let dispatch = &calls.dispatch;
+    let occupied = dispatch.0.lock().await;
+    pause();
+    advance(Duration::from_millis(200)).await;
+    let mut waiting = Box::pin(dispatch.invoke(&calls.workers, &rig.kernel, &ctx, call));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    advance(Duration::from_millis(51)).await;
+    drop(occupied);
+    assert_eq!(
+        futures::poll!(waiting.as_mut()),
+        Poll::Ready(Err(WorkerError::Busy))
+    );
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 0);
+    resume();
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test]
 async fn an_idle_end_releases_the_store_before_the_next_call() {
     use crate::ext_worker::tests::{all_slots_return, end_idle, hold_release};
@@ -982,6 +1154,40 @@ async fn a_free_second_slot_cannot_start_another_version_before_release() {
 }
 
 #[tokio::test]
+async fn a_busy_update_does_not_lose_its_place_to_another_extension() {
+    use crate::ext_worker::tests::{all_slots_return, hold_release, spawned};
+
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let release = {
+        let slot = calls.dispatch.0.lock().await;
+        hold_release(&slot.as_ref().unwrap().worker)
+    };
+    rig.update_and_approve().await;
+    assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "another").await;
+    rig.enable(&entry).await;
+    let ctx = rig.ctx();
+    let other = rig
+        .kernel
+        .admit_extension(&ctx, &entry.name, "add", &json!({}))
+        .await
+        .unwrap();
+    let result = calls
+        .dispatch
+        .invoke(&calls.workers, &rig.kernel, &ctx, other)
+        .await;
+    assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
+    assert_eq!(result, Err(WorkerError::Busy));
+    assert_eq!(spawned(&calls.workers), 1);
+    release.send(()).unwrap();
+    all_slots_return(&calls.workers).await;
+    calls.count(&rig, "1").await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_failed_start_returns_its_reason_once_per_call() {
     let rig = approved().await;
     let calls = Calls::new();
@@ -1001,6 +1207,114 @@ async fn a_failed_start_returns_its_reason_once_per_call() {
         assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), attempts);
     }
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_waiter_before_the_start_reservation_does_not_retry_a_failed_start() {
+    use crate::ext_worker::tests::{all_slots_return, spawned};
+
+    let rig = approved().await;
+    let calls = Calls::new();
+    let ctx = rig.ctx();
+    let dispatch = &calls.dispatch;
+    let invoke = |mut call: Admission| {
+        call.component = Bytes::from_static(b"not a component");
+        dispatch.invoke(&calls.workers, &rig.kernel, &ctx, call)
+    };
+    let occupied = dispatch.0.lock().await;
+    let mut first = Box::pin(invoke(rig.call(&ctx).await.unwrap()));
+    let mut second = Box::pin(invoke(rig.call(&ctx).await.unwrap()));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    assert_eq!(spawned(&calls.workers), 0);
+    drop(occupied);
+    let failure = Err(WorkerError::Refused(json!({"error":"compile"})));
+    assert_eq!(first.await, failure);
+    all_slots_return(&calls.workers).await;
+    assert_eq!(second.await, failure);
+    assert_eq!(spawned(&calls.workers), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_departing_waiter_returns_its_turn_without_an_invoke() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let ctx = rig.ctx();
+    let dispatch = &calls.dispatch;
+    let occupied = dispatch.0.lock().await;
+    for cancel in [true, false] {
+        let ctx = RequestCtx {
+            cancel: ctx.cancel.child_token(),
+            ..ctx.clone()
+        };
+        let call = rig.call(&ctx).await.unwrap();
+        let mut waiting = Box::pin(dispatch.invoke(&calls.workers, &rig.kernel, &ctx, call));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        if cancel {
+            ctx.cancel.cancel();
+            assert_eq!(waiting.await, denied(false));
+        }
+    }
+    drop(occupied);
+    calls.count(&rig, "2").await;
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_dropped_call_without_a_reply_ends_at_its_first_deadline_after_one_invoke() {
+    use crate::ext_worker::tests::{all_slots_return, silent_invoke, spawned};
+
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let mut call = rig.call(&ctx).await.unwrap();
+    call.component = Bytes::from_static(b"x");
+    let (workers, sent) = silent_invoke(rig.id);
+    let dispatch = Dispatch::default();
+    let mut invoke = Box::pin(dispatch.invoke(&workers, &rig.kernel, &ctx, call));
+    let observed = tokio::select! {
+        observed = sent => observed,
+        result = &mut invoke => panic!("call ended before invoke: {result:?}"),
+    };
+    drop(invoke);
+    observed.check().await;
+    all_slots_return(&workers).await;
+    assert_eq!(spawned(&workers), 1);
+    assert!(dispatch.0.lock().await.is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_tool_error_keeps_both_stores_but_a_trap_resets_only_one() {
+    let rig = approved().await;
+    let other = approved().await;
+    let calls = Calls::new();
+    calls.count(&other, "1").await;
+    calls.count(&rig, "1").await;
+    let ctx = rig.ctx();
+    let invoke = async |mode: &str| {
+        let args = json!({"op":mode});
+        let call = rig
+            .kernel
+            .admit_extension(&ctx, "notes", "add", &args)
+            .await
+            .unwrap();
+        calls
+            .dispatch
+            .invoke(&calls.workers, &rig.kernel, &ctx, call)
+            .await
+            .unwrap()
+    };
+    assert_eq!(invoke("error").await["output"]["tool"]["Err"], "2");
+    calls.count(&rig, "3").await;
+    assert_eq!(invoke("trap").await["error"], "trap");
+    calls.count(&rig, "1").await;
+    calls.count(&other, "2").await;
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+    rig.kernel.shutdown().await;
+    other.kernel.shutdown().await;
 }
 
 #[tokio::test]

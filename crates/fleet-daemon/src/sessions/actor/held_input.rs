@@ -246,7 +246,9 @@ impl Actor {
     /// Also tells the session that sent the message, one time.
     pub(super) async fn held_input_notice(&mut self, turn: TurnId, code: &str, message: &str) {
         if let Some((from, words)) = self.held_sent.remove(&turn) {
-            let told = format!("Message to {}, turn {turn} ({words}): {message}", self.id);
+            let next = crate::scheduled::NEXT_STEP[usize::from(code == "delivery_unknown")];
+            let end = format!("{message} {next}");
+            let told = format!("Message to {}, turn {turn} ({words}): {end}", self.id);
             let notice = super::super::plugins::notice(Severity::Warning, code, told);
             let env = Arc::clone(&self.env);
             tokio::spawn(async move { env.post_notice(from, notice).await });
