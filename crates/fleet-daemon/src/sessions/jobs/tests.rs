@@ -639,6 +639,21 @@ async fn recorded(store: &fleet_store::Store) -> bool {
         .unwrap()
 }
 
+#[test]
+fn a_record_names_only_a_program_that_is_certain() {
+    for (argv, name) in [
+        (&["./tools/make", "test"][..], Some("make")),
+        (&["/usr/bin/env", "A=1", "/opt/make", "test"], Some("make")),
+        (&["/usr/bin/env", "-u", "LANG", "make"], None),
+        (&["/usr/bin/env", "--unset=LANG", "make"], None),
+        // A program of the project can have this name.
+        (&["./env", "make"], Some("env")),
+        (&["env", "A=1", "make"], None),
+    ] {
+        assert_eq!(program_name(&args(argv)).as_deref(), name, "{argv:?}");
+    }
+}
+
 #[tokio::test]
 async fn completed_child_keeps_its_result_and_record() {
     let rig = Rig::new();

@@ -11571,31 +11571,25 @@ async fn a_lost_job_is_told_until_a_turn_with_the_line_completes() {
     let first = probe();
     let rig = rig_with(limits(4, 4), probe_registry(&first, true)).await;
     let id = rig.create(None, None).await.id;
-    // The second job belongs to this run of Fleet, so only the next run has lost it.
-    let now = fleet_core::Timestamp::now();
-    for (job, since) in [("old", fleet_core::Timestamp(0)), ("new", now)] {
-        let data = serde_json::json!({"state": "intent", "since": since});
-        let write = fleet_store::WriteCmd::AgentJob(id, job.into(), data);
-        rig.kernel.deps.store.write(write).await.unwrap();
-    }
+    let data = serde_json::json!({"state": "intent", "since": 0});
+    let write = fleet_store::WriteCmd::AgentJob(id, "old".into(), data);
+    rig.kernel.deps.store.write(write).await.unwrap();
     let mut next = move || {
         let (turn, input) = starts.try_recv().expect("the agent has a start");
         let text = format!("{:?}", input.content);
-        let lines = |job| {
-            text.matches(&format!("command (job {job}) was lost"))
-                .count()
-        };
-        (turn, lines("old"), lines("new"))
+        let lines = text
+            .matches("A background command (program unknown, job old) was lost")
+            .count();
+        (turn, lines)
     };
 
     first.definite_start_refusal.store(true, Ordering::Release);
     rig.send(id, "refused").await.unwrap_err();
-    let (_, old, new) = next();
-    assert_eq!((old, new), (1, 0));
+    assert_eq!(next().1, 1);
     first.definite_start_refusal.store(false, Ordering::Release);
 
     let limited = rig.send(id, "a limit stops it").await.unwrap();
-    assert_eq!(next(), (limited, 1, 0));
+    assert_eq!(next(), (limited, 1));
     let notice = fleet_core::event::Notice {
         severity: fleet_core::event::Severity::Error,
         code: "rate_limited".into(),
@@ -11621,8 +11615,11 @@ async fn a_lost_job_is_told_until_a_turn_with_the_line_completes() {
     let stop = rig.kernel.sessions.get(id).await.unwrap().interrupted;
     assert_eq!(stop.unwrap().cause, InterruptionCause::UsageLimit);
 
+    let mut events = rig.subscribe();
     let crashed = rig.send(id, "a crash cuts it").await.unwrap();
-    assert_eq!(next(), (crashed, 1, 0));
+    assert_eq!(next(), (crashed, 1));
+    hold_start_event(&first, id, crashed).await;
+    collect_until(&mut events, |label| label.starts_with("turn_started")).await;
     let image = fork_crash_image(&rig);
     let second = probe();
     let kernel = open_probe_checkpoint_image(image.path(), &second).await;
@@ -11633,7 +11630,7 @@ async fn a_lost_job_is_told_until_a_turn_with_the_line_completes() {
     };
     for lines in [1, 0] {
         let turn = rig.send(id, "it completes").await.unwrap();
-        assert_eq!(next(), (turn, lines, lines));
+        assert_eq!(next(), (turn, lines));
         hold_start_event(&second, id, turn).await;
         hold_end(&second, id, turn, TurnOutcome::Completed).await;
         wait::turn_ended(&rig.kernel, id, turn).await;
@@ -18573,7 +18570,7 @@ mod leases {
             let mut fifo = Command::new("/usr/bin/mkfifo");
             assert!(fifo.arg(rig.path.join("gate")).status().unwrap().success());
             let start = BackgroundCommand::Start {
-                argv: ["env", "TOKEN=hidden", "/bin/cat", "gate"]
+                argv: ["/usr/bin/env", "TOKEN=hidden", "/bin/cat", "gate"]
                     .map(String::from)
                     .into(),
                 cwd: rig.path.clone(),
@@ -18611,20 +18608,66 @@ mod leases {
                 let read = &texts(&rig, owner).await[n];
                 assert!(read.contains("go on"), "{read}");
                 for part in [
-                    &*format!("The command cat (job {job}) was lost at a restart of Fleet"),
+                    &*format!(
+                        "A background command (cat, job {job}) was lost at a restart of Fleet"
+                    ),
                     "Fleet stopped it for a restart.",
-                    "The command make (job crashed) was lost at a restart of Fleet",
+                    "A background command (make, job crashed) was lost at a restart of Fleet",
                     "It can still run",
                     "Fleet does not start it again.",
                 ] {
                     assert_eq!(read.contains(part), n == 0, "{part}: {read}");
                 }
                 assert!(
-                    !read.contains("(job ended)") && !read.contains("hidden"),
+                    !read.contains("job ended") && !read.contains("hidden"),
                     "{read}"
                 );
             }
             rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_job_of_the_present_run_is_not_lost_after_the_clock_went_back() {
+            let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let (kernel, person) = (&rig.kernel, hold_person());
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let mode = PermissionMode::FullAccess;
+            let credentials = &kernel.deps.credentials;
+            let _binding = credentials.bind_process(pid, start_time, owner, mode);
+            let mut agent = RequestCtx::internal();
+            agent.caller = Caller::Session(SessionCaller {
+                session: Some(owner),
+                harness: Some(ProcessIdentity { pid, start_time }),
+                evidence: Evidence::Tree,
+            });
+            let mut fifo = Command::new("/usr/bin/mkfifo");
+            assert!(fifo.arg(rig.path.join("gate")).status().unwrap().success());
+            let start = BackgroundCommand::Start {
+                argv: vec!["/bin/cat".into(), "gate".into()],
+                cwd: rig.path.clone(),
+                path: None,
+                timeout: None,
+            };
+            let job = kernel.run_background_command(&agent, start).await.unwrap();
+            // A clock that went back gives the job a time before the start of Fleet.
+            let since = serde_json::json!({"since": 0});
+            let write = fleet_store::WriteCmd::AgentJob(owner, job.id, since);
+            assert_eq!(kernel.deps.store.write(write).await.unwrap().rows, 1);
+            let park = RequestBody::ParkSession { id: owner };
+            kernel.handle(&person, park).await.unwrap();
+            let mut events = (kernel.bus())
+                .subscribe(SubscriptionFilter::default(), None)
+                .unwrap();
+            let turn = (kernel.sessions).send_turn(&person, owner, TurnInput::text("go on"));
+            turn.await.unwrap();
+            collect_until(&mut events, |label| label == "turn_ended:completed").await;
+            let read = texts(&rig, owner).await;
+            assert!(
+                read[0].contains("go on") && !read[0].contains("was lost"),
+                "{read:?}"
+            );
+            kernel.shutdown().await;
         }
 
         #[tokio::test]
