@@ -1994,7 +1994,9 @@ async fn a_store_write_failure_after_a_carrier_ack_consumes_the_claim() {
             rig.probe.sink(alone).send(exit).await.unwrap();
             mail_step("the exit", sessions.mail_actor_ended(alone, &life)).await;
             Box::pin(rig.resume(alone)).await;
-            for reply in [refused(), Ok(())] {
+            let late = Err(HarnessError::Timeout("start_turn").not_dispatched());
+            let closed = Err(HarnessError::Closed.not_dispatched());
+            for reply in [refused(), late, closed, Ok(())] {
                 assert_eq!(mail_queue(&rig, alone), [case]);
                 rig.inner().spawn_mail(alone, false);
                 send_mail_once(&rig, alone, &mut attempts, reply).await;
