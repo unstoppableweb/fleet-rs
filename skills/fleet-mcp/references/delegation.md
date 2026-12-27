@@ -225,6 +225,9 @@ the delegation record that the CLI's `--json` and the app see says
 stays `running` in the same generation after a completed turn. No finished notice
 is sent until a follow-up turn ends without background work or active delegates.
 An empty task set alone does not settle it: the follow-up may be about to start.
+A follow-up that the agent starts itself closes the run five seconds after its end, if it gave an
+answer, no other turn started and nothing else is open. After the close, such a turn is in the
+transcript of the delegate only: you get no notice of it.
 The deadline for the background wait is one hour. Stop can end the wait sooner.
 An owned follow-up cancels the timer. A native turn can delay expiry.
 The periodic idle scan protects up to eight timed waits across the

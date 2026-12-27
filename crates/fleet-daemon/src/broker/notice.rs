@@ -497,7 +497,7 @@ impl Inner {
     }
 
     /// The sender of the first mail that may start a turn on `session` now.
-    fn waking_mail(&self, st: &State, session: SessionId) -> Option<SessionId> {
+    pub(super) fn waking_mail(&self, st: &State, session: SessionId) -> Option<SessionId> {
         let row = self.sessions.live_row(session)?;
         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, session);
         let held = row.state != SessionState::Idle
