@@ -13261,7 +13261,7 @@ controller code over the stub relay.
   Every remote command accepts `--json`.
   `fleet remote status` and Remote Control changes return the full `RemoteControl` object.
   All `fleet remote messaging` commands return the full `RemoteMessaging` object.
-  The CLI explains automatic continuation on a raise. Before a decrease, switch-off, Remote Control disable or Canopy sign-out, it reads the saved Slack mode for the current account. Only a mode above `ask` gives the warning about running work after a successful change. If the read fails, the CLI omits this warning. With `--json`, warnings go to stderr only.
+  The CLI explains automatic continuation in the help for `--permission-mode` and before it sends a request to raise the level. Before a decrease, switch-off, Remote Control disable or Canopy sign-out, it reads the saved Slack mode for the current account. Only a mode above `ask` gives the warning about running work after a successful change. If the read fails, the CLI omits this warning. With `--json`, warnings go to stderr only.
   Stdout contains one settings object.
   Devices returns an array.
   Pair first returns `{link, expires_at}` as one JSON line.

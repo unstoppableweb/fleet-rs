@@ -96,6 +96,7 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
 }
 
 const RUNNING: &str = "Work that already runs goes on. Stop it by hand if you do not want that.";
+const PRICE: &str = "After you raise this level, Fleet continues interrupted work by itself on this computer only while the Slack level is Full Access. Else you send a message to go on.";
 
 #[test]
 fn messaging_at_ask_omits_the_running_work_notice() {
@@ -140,10 +141,9 @@ fn messaging_raise_names_who_gets_the_level() {
     let slack = ["remote", "messaging", "channel", "slack"];
     let warning = "Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
     let mut expected = fleet.json(&["remote", "messaging"]);
-    let price = "After you raise this level, Fleet continues interrupted work by itself on this computer only while the Slack level is Full Access. Else you send a message to go on.";
     for (mode, advice) in [
-        ("accept_edits", price),
-        ("full_access", price),
+        ("accept_edits", PRICE),
+        ("full_access", PRICE),
         ("accept_edits", RUNNING),
         ("ask", RUNNING),
     ] {
@@ -156,8 +156,10 @@ fn messaging_raise_names_who_gets_the_level() {
         let stderr = String::from_utf8(result.stderr).unwrap();
         let message = if mode == "ask" {
             format!("{advice}\n")
+        } else if advice == PRICE {
+            format!("{PRICE}\n{warning}\n")
         } else {
-            format!("{warning}\n{advice}\n")
+            format!("{PRICE}\n{warning}\n{advice}\n")
         };
         assert_eq!(stderr, message, "JSON warning: {mode}");
     }
@@ -165,12 +167,13 @@ fn messaging_raise_names_who_gets_the_level() {
     assert!(at_ask.status.success() && at_ask.stderr.is_empty());
     let output = fleet.ok(&[&slack[..], &["--permission-mode", "full_access"]].concat());
     assert!(output.contains(warning), "Slack raise warning");
-    assert!(output.contains(price));
+    assert!(output.starts_with(PRICE));
     let edit = fleet.output(&[&slack[..], &["--model", "small", "--json"]].concat());
     assert!(edit.status.success() && edit.stderr.is_empty());
     let help = fleet.ok(&[&slack[..], &["--help"]].concat());
     let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(words.matches(warning).count(), 2);
+    assert!(words.contains(PRICE));
     check_switch_off_notice(&fleet, true);
 }
 
@@ -181,12 +184,13 @@ fn messaging_refuses_a_raise_without_sign_in() {
     let change = |mode| [&slack[..], &["--permission-mode", mode]].concat();
     let result = fleet.output(&change("full_access"));
     assert_eq!(result.status.code(), Some(1), "Signed-out raise");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), PRICE);
     assert!(String::from_utf8_lossy(&result.stderr).contains("Sign in to Canopy"));
     let mut args = change("full_access");
     args.push("--json");
     let refused = fleet.output(&args);
     assert_eq!(refused.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&refused.stderr), "");
+    assert_eq!(String::from_utf8_lossy(&refused.stderr).trim(), PRICE);
     let settings = fleet.json(&change("ask"));
     assert_eq!(settings["channels"]["slack"]["permission_mode"], "ask");
 }

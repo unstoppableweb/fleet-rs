@@ -15747,7 +15747,32 @@ mod leases {
                 true,
                 true,
             ));
-            let result = if case == "during_dispatch" {
+            let result = if case == "never_raised" {
+                let credentials = &kernel.deps.credentials;
+                let pid = std::process::id();
+                let start_time = fleet_proc::process_start_time(pid).unwrap();
+                let _binding =
+                    credentials.bind_process(pid, start_time, other, PermissionMode::Ask);
+                let (mut verdict, proceed) = sessions.verdicts_pause().arm(id);
+                proceed.send(()).unwrap();
+                let (ready, release) = sessions.dispatch_pause().arm(id);
+                let lower = async {
+                    tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+                    let before = credentials.authority_generation();
+                    credentials.lower_floor(
+                        fleet_daemon::ctx::ProcessIdentity { pid, start_time },
+                        PermissionMode::Plan,
+                    );
+                    assert!(!credentials.authority_settled(before));
+                    release.send(()).unwrap();
+                };
+                let (result, ()) = tokio::join!(recover, lower);
+                assert!(
+                    verdict.try_recv().is_err(),
+                    "local continuation needs no guard"
+                );
+                result
+            } else if case == "during_dispatch" {
                 let (checked, release) = sessions.dispatch_pause().arm(id);
                 let lower = async {
                     tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();

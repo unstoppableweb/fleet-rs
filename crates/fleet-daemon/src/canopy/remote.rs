@@ -823,7 +823,6 @@ impl RemoteService {
         automatic: bool,
     ) -> Option<SlackGate> {
         let account = match self.turn_account(root, binding, mode).await {
-            Ok(None) if !automatic => return None,
             Ok(account) => account,
             Err(gate) => return Some(gate),
         };
@@ -861,6 +860,8 @@ impl RemoteService {
             if !matches!(valid, Ok(true)) {
                 return Some(SlackGate::fixed(valid.is_err()));
             }
+        } else if account.is_none() {
+            return None;
         }
         let remote = self.clone();
         let unreadable = Arc::new(AtomicBool::new(false));

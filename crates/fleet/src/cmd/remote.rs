@@ -165,11 +165,18 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
         }
         _ => false,
     };
+    if raise {
+        if ctx.json {
+            note(RAISE);
+        } else {
+            line(RAISE)?;
+        }
+    }
     let settings = match change {
         Some(change) => client.set_remote_messaging(change).await?,
         None => client.get_remote_messaging().await?,
     };
-    let advice = lower.then_some(LOWER).or(raise.then_some(RAISE));
+    let advice = lower.then_some(LOWER);
     if ctx.json {
         if raise {
             let warning = "Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
