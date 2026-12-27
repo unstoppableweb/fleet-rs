@@ -666,6 +666,8 @@ pub(crate) enum MessagingCommand {
         channel: MessagingChannel,
         /// Set the mode for new Slack chats and the limit for each send. Use this option alone.
         /// Sign in to Canopy before you raise the mode. The raise applies only to that account.
+        /// After you raise this level, Fleet continues interrupted work by itself on this computer
+        /// only while the Slack level is Full Access. Else you send a message to go on.
         /// With --json, a successful raise prints the warning on stderr and the settings on stdout.
         ///
         /// ask: A Slack message can read files. Edits and untrusted commands need approval.

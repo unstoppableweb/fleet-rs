@@ -135,6 +135,7 @@ pub(super) const MODEL_CHOICE_REQUIRED: &str =
 use super::{EndedTurn, IngestProvider, IngestStatus, TurnSignalTap, clip_model};
 use crate::broker::{MailEvidence, MailVerdict};
 use crate::bus::EventBus;
+use crate::canopy::remote::SlackGate;
 use crate::ctx::{HoldPolicy, OpenOrigin};
 use crate::endpoints::RouteEvent;
 use crate::endpoints::quota::{QuotaAccount, QuotaNotices};
@@ -4476,18 +4477,18 @@ impl Actor {
         }
     }
 
-    async fn slack_gate(&mut self, exempt: bool) -> Option<crate::canopy::remote::SlackGate> {
+    async fn slack_gate(&mut self, exempt: bool, automatic: bool) -> Option<SlackGate> {
         if exempt {
             return None;
         }
         let root = self.live.row.lock().root;
         let mode = self.live.autonomy().ceiling;
         let r = self.env.deps.canopy.remote_control();
-        Box::pin(r.slack_turn_gate(root, &mut self.slack_root, mode)).await
+        Box::pin(r.slack_turn_gate(root, &mut self.slack_root, mode, automatic)).await
     }
 
-    async fn slack_refusal(&mut self, unreadable: bool) -> ServiceError {
-        let (message, cause) = if unreadable {
+    async fn slack_refusal(&mut self, unreadable: bool, automatic: bool) -> ServiceError {
+        let (mut message, cause) = if unreadable {
             (
                 "Fleet could not read the Slack permission level. Lower the chat mode or send a message from this computer.",
                 UnsentCause::SlackLevelUnreadable,
@@ -4498,6 +4499,9 @@ impl Actor {
                 UnsentCause::SlackLevelEnded,
             )
         };
+        if automatic {
+            message = "Not continued automatically: the Slack permission level does not allow it, or Fleet cannot confirm Full Access for all Slack links. Send a message to go on.";
+        }
         let notice = super::plugins::notice(Severity::Warning, "slack_level_ended", message);
         let _ = Box::pin(self.emitter.retain_notice(self.env.store(), notice)).await;
         ServiceError::new(fleet_protocol::error::ErrorCode::Unauthorized, message).unsent(cause)
@@ -4529,7 +4533,9 @@ impl Actor {
         let held = |origin: &InputOrigin| matches!(origin, InputOrigin::Mail | InputOrigin::Report);
         let local_only = person && !input.meta.origins().iter().any(held);
         let direct_slack = commit_check.as_ref().is_some_and(|own| own.direct_slack);
-        let mut slack = self.slack_gate(local_only || direct_slack).await;
+        let retry = matches!(&dispatch_fence, Some(fence) if fence.retry_cancel.is_some());
+        let automatic = input.meta.automatic_continue() || retry;
+        let mut slack = self.slack_gate(local_only || direct_slack, automatic).await;
         if person && delivery.is_some() && slack.as_ref().is_some_and(|gate| !gate.check()) {
             for index in (0..input.meta.origins().len()).rev() {
                 if held(&input.meta.origins()[index]) {
@@ -4685,7 +4691,7 @@ impl Actor {
                         && let Some(gate) = &slack
                         && !gate.check()
                     {
-                        own = Err(self.slack_refusal(gate.is_unreadable()).await);
+                        own = Err(self.slack_refusal(gate.is_unreadable(), automatic).await);
                     }
                     if own.is_ok()
                         && let Some(expected) = dispatch_fence
@@ -6341,11 +6347,11 @@ impl Actor {
             let _ = reply.send(Ok(ReportSteerOutcome::HeldForProviderEnd));
             return;
         }
-        let slack = self.slack_gate(false).await;
+        let slack = self.slack_gate(false, false).await;
         if let Some(gate) = &slack
             && !gate.check()
         {
-            let _ = self.slack_refusal(gate.is_unreadable()).await;
+            let _ = self.slack_refusal(gate.is_unreadable(), false).await;
             let _ = reply.send(Ok(ReportSteerOutcome::HeldForProviderEnd));
             return;
         }
@@ -6664,7 +6670,7 @@ impl Actor {
         // polls the steer.
         // A floor lowered after the guard settled, before the adapter sent
         // the steer, sent nothing: the guard runs again.
-        let slack = self.slack_gate(person).await;
+        let slack = self.slack_gate(person, false).await;
         let mut rechecks = 0;
         loop {
             let mut epoch = None;
@@ -6681,7 +6687,7 @@ impl Actor {
             }
             if let Some(gate) = &slack {
                 if !gate.check() {
-                    return Err(self.slack_refusal(gate.is_unreadable()).await.into());
+                    return Err(self.slack_refusal(gate.is_unreadable(), false).await.into());
                 }
                 let current = epoch.unwrap_or_else(|| AuthorityEpoch::now(Arc::default()));
                 epoch = Some(current.with_check(gate.gate.clone()));

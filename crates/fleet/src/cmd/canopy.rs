@@ -473,10 +473,14 @@ async fn logout(ctx: &Ctx, client: &Client, force: bool) -> Result<()> {
             _ => None,
         }
     };
+    let raised = super::remote::slack_above(client, fleet_core::remote::MessagingMode::Ask).await;
     let result = client
         .canopy_sign_out(force)
         .await
         .context("sign out of Canopy")?;
+    if raised {
+        crate::out::note(super::remote::LOWER);
+    }
     if ctx.json {
         json(&result)?;
     } else if result.revoked {

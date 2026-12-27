@@ -173,6 +173,37 @@ async fn messaging_permission_is_local_to_one_service_and_origin() {
 }
 
 #[tokio::test]
+async fn slack_raise_and_settings_commit_together() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("fleet"));
+    let provider = Provider::new().await;
+    let kernel = messaging_kernel(&paths, provider.origin.clone()).await;
+    sign_in(&kernel.deps.canopy).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    let initial = kernel.remote_control().get_remote_messaging();
+    rusqlite::Connection::open(&paths.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER watch_raise BEFORE INSERT ON kv WHEN NEW.key = 'remote.slack-raised'
+         BEGIN SELECT RAISE(ABORT, 'keep the current level'); END;",
+        )
+        .unwrap();
+    assert!(
+        kernel
+            .handle(&ctx, slack_mode("accept_edits"))
+            .await
+            .is_err()
+    );
+    assert_eq!(kernel.remote_control().get_remote_messaging(), initial);
+    kernel.shutdown().await;
+    assert_eq!(
+        signed(&paths, &provider, RequestBody::GetRemoteMessaging).await,
+        initial
+    );
+}
+
+#[tokio::test]
 async fn slack_off_reports_the_active_level() {
     let temp = tempfile::tempdir().unwrap();
     let paths = Paths::new(temp.path().join("fleet"));

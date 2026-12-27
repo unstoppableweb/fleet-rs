@@ -9,6 +9,7 @@ use anyhow::Context as _;
 use anyhow::{Result, bail};
 use fleet_client::{Client, ClientError};
 use fleet_core::Change;
+use fleet_core::remote::MessagingMode::{self, Ask};
 use fleet_core::remote::{
     MessagingChange, MessagingChannel, PermissionChannel, RemoteControl, RemoteDevice, RemoteKind,
     RemoteState,
@@ -19,6 +20,10 @@ use crate::cli::{MESSAGING_NOTE, MessagingCommand, MessagingSwitch, RemoteComman
 use crate::ctx::Ctx;
 use crate::out::{Table, json, line, note};
 use crate::render::terminal_safe;
+
+pub(super) const LOWER: &str =
+    "Work that already runs goes on. Stop it by hand if you do not want that.";
+const RAISE: &str = "After you raise this level, Fleet continues interrupted work by itself on this computer only while the Slack level is Full Access. Else you send a message to go on.";
 
 pub(crate) async fn run(ctx: &Ctx, command: RemoteCommand) -> Result<ExitCode> {
     match execute(ctx, command).await {
@@ -58,8 +63,15 @@ pub(crate) async fn run(ctx: &Ctx, command: RemoteCommand) -> Result<ExitCode> {
     }
 }
 
+pub(super) async fn slack_above(client: &Client, mode: MessagingMode) -> bool {
+    let settings = client.get_remote_messaging().await.unwrap_or_default();
+    let saved = settings.channels["slack"].mode();
+    !saved.session_mode().within(mode.session_mode())
+}
+
 async fn execute(ctx: &Ctx, command: RemoteCommand) -> Result<()> {
     let client = ctx.client().await?;
+    let warn = matches!(command, RemoteCommand::Disable) && slack_above(&client, Ask).await;
     let remote = match command {
         RemoteCommand::Status => client.get_remote_control().await?,
         RemoteCommand::Messaging { command } => {
@@ -79,6 +91,9 @@ async fn execute(ctx: &Ctx, command: RemoteCommand) -> Result<()> {
         }
         RemoteCommand::Pair => return pair(ctx, &client).await,
     };
+    if warn {
+        note(LOWER);
+    }
     if ctx.json {
         json(&remote)?;
     } else {
@@ -96,6 +111,7 @@ fn setting<T>(value: Option<T>, clear: bool) -> Change<T> {
 }
 
 async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Result<()> {
+    use MessagingChange::{Channel, Master, PermissionMode};
     use MessagingChannel::{Discord, Slack, Telegram};
 
     let mut raise = false;
@@ -112,7 +128,7 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
             if channel != Slack {
                 bail!("Only Slack accepts --permission-mode.");
             }
-            raise = permission_mode != fleet_core::remote::MessagingMode::Ask;
+            raise = permission_mode != Ask;
             Some(MessagingChange::PermissionMode {
                 channel: PermissionChannel::Slack,
                 permission_mode,
@@ -133,14 +149,41 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
             model: setting(model, clear_model),
         }),
     };
+    let lower = match &change {
+        Some(PermissionMode {
+            permission_mode, ..
+        }) => slack_above(client, *permission_mode).await,
+        Some(Master { enabled: false }) => slack_above(client, Ask).await,
+        Some(Channel {
+            channel: Slack,
+            enabled,
+            worktree,
+            ..
+        }) => {
+            (*enabled == Some(false) || matches!(worktree, Change::Reset))
+                && slack_above(client, Ask).await
+        }
+        _ => false,
+    };
+    if raise {
+        if ctx.json {
+            note(RAISE);
+        } else {
+            line(RAISE)?;
+        }
+    }
     let settings = match change {
         Some(change) => client.set_remote_messaging(change).await?,
         None => client.get_remote_messaging().await?,
     };
+    let advice = lower.then_some(LOWER);
     if ctx.json {
         if raise {
             let warning = "Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
             note(warning);
+        }
+        if let Some(text) = advice {
+            note(text);
         }
         return json(&settings).map_err(Into::into);
     }
@@ -167,6 +210,7 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
     }
     table.print("No messaging channels.")?;
     line(MESSAGING_NOTE)?;
+    advice.map_or(Ok(()), line)?;
     Ok(())
 }
 
