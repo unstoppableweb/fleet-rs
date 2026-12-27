@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -754,7 +754,7 @@
+                 inner.spawn_mail(session, true);
+             }
+             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+-                run.answer = answer;
++                tracing::trace!(?answer);
+                 run.notify_wake_undo();
+                 let proof = run.owned_wait?;
+                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
