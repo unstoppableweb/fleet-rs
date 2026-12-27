@@ -242,7 +242,7 @@ enum Command {
 
 struct Claim {
     agent: bool,
-    program: String,
+    program: Option<String>,
     deadline: Instant,
     pid: Option<u32>,
     failed: bool,
@@ -267,7 +267,10 @@ impl Pool {
             .iter()
             .filter(|(_, job)| job.agent)
             .find(|(_, job)| now < job.deadline + REAP_GRACE)
-            .map(|(key, job)| format!("{} ({})", key.id, job.program))
+            .map(|(key, job)| match &job.program {
+                Some(name) => format!("{} ({name})", key.id),
+                None => key.id.clone(),
+            })
     }
 
     fn advance(&self, session: SessionId, ending: Option<&Key>) {
@@ -1198,21 +1201,22 @@ fn clip(text: &mut String) -> bool {
     excess > 0
 }
 
-/// The program of a command, without `env`, its options and its values.
-fn program_name(argv: &[String]) -> String {
-    let skip = |arg: &str| arg == "env" || arg.starts_with('-') || arg.contains('=');
-    let program = argv.iter().find(|arg| !skip(arg));
-    let mut name = program.unwrap_or(&argv[0]).clone();
+/// The file name of the program that `/usr/bin/env` runs. None when an option makes it unclear.
+fn program_name(argv: &[String]) -> Option<String> {
+    let name = |arg: &String| Some(std::path::Path::new(arg).file_name()?.to_str()?.to_owned());
+    let env = |arg: &&String| arg.contains('=') || name(arg).as_deref() == Some("env");
+    let program = argv.iter().find(|arg| arg.starts_with('-') || !env(arg))?;
+    let mut name = name(program).filter(|_| !program.starts_with('-'))?;
     name.truncate(cut_end(&name, 80));
     redact(&mut name);
-    name
+    Some(name)
 }
 
 struct Record {
     proof: OnceLock<ExitKind>,
     cause: OnceLock<(&'static str, Option<Status>)>,
     key: Key,
-    program: String,
+    program: Option<String>,
     store: fleet_store::Store,
     pool: Pool,
     changed: Arc<tokio::sync::Notify>,

@@ -112,7 +112,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
     In Claude Code you can use Bash with `run_in_background`: your parent then waits for it.
   - A chat with input from outside this computer (Slack, web) cannot start one either.
     A command that runs already goes on, and `--get` and `--stop` still work.
-- If an agent job blocks `fleet session park <ses>`, Fleet returns the job ID and the program.
+- If an agent job blocks `fleet session park <ses>`, Fleet returns the job ID, and the program if its name is certain.
   Wait for the job to exit, then retry. At the time limit, Fleet tries to
   stop the job. A person can park the session without stopping the job.
   To stop the whole session and request that its jobs stop, use
