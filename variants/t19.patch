@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 09d921195..debcb8027 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -1144,7 +1144,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
+     }
+     let session = create_with_route_notice(request, warning.as_deref(), note, async |request| {
+         let meta = RequestMeta {
+-            notify_at_rest: args.notify,
++            notify_at_rest: args.wait,
+             ..RequestMeta::default()
+         };
+         client

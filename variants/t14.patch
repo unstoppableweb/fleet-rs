@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/kernel.rs b/crates/fleet-daemon/src/kernel.rs
+index b83317ccc..88c86efd0 100644
+--- a/crates/fleet-daemon/src/kernel.rs
++++ b/crates/fleet-daemon/src/kernel.rs
+@@ -2133,7 +2133,7 @@ impl Kernel {
+             let asker = ctx.caller.session().copied().filter(|_| notify);
+             let row = asker.and_then(|id| self.sessions.live_row(id));
+             // The turn with the line would replace the answer of a delegate.
+-            if notify && (asker == target || row.is_none_or(|row| row.parent.is_some())) {
++            if notify && (asker == target || row.is_some_and(|row| row.parent.is_some())) {
+                 let why = "--notify is for a session that is no delegate, about another session";
+                 return Err(ServiceError::invalid(format!("{why}; nothing was sent")).not_sent());
+             }

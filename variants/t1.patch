@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/sessions/mod.rs b/crates/fleet-daemon/src/sessions/mod.rs
+index ba9773849..6476c7d7e 100644
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -2529,7 +2529,8 @@ impl SessionManager {
+         let scope = actor::FlushScope::Accounts;
+         let answer = live.call(|reply| Command::Flush { reply, scope });
+         let answer = tokio::time::timeout(std::time::Duration::from_secs(1), answer);
+-        live.idle_without_input() && matches!(answer.await, Ok(Ok(_))) && live.idle_without_input()
++        drop(answer);
++        live.idle_without_input()
+     }
+ 
+     /// Whether Fleet plans to try `id` again after a usage limit.

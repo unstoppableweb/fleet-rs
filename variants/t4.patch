@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/rest.rs b/crates/fleet-daemon/src/broker/rest.rs
+index d55bb3fc2..adc4ada39 100644
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -68,7 +68,7 @@ impl Inner {
+             let wakes = row.filter(|row| !limited(row));
+             let wakes = wakes.map(|row| st.line_may_wake(&row));
+             let news = st.notices.get(&id).is_some_and(|batch| {
+-                batch.delivering || wakes.is_some_and(|lost| batch.wakes(lost))
++                batch.delivering && wakes.is_some_and(|lost| batch.wakes(lost))
+             });
+             let mail = live && st.mail.contains_key(&id) && !st.mail_refused.contains(&id);
+             (news || mail || st.runs.contains_key(&id) || st.kids_of(id) > 0)

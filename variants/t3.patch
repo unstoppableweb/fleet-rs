@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/rest.rs b/crates/fleet-daemon/src/broker/rest.rs
+index d55bb3fc2..faf8fbe73 100644
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -71,7 +71,7 @@ impl Inner {
+                 batch.delivering || wakes.is_some_and(|lost| batch.wakes(lost))
+             });
+             let mail = live && st.mail.contains_key(&id) && !st.mail_refused.contains(&id);
+-            (news || mail || st.runs.contains_key(&id) || st.kids_of(id) > 0)
++            (news || mail || st.kids_of(id) > 0)
+                 && st.away.get(&id) != Some(&Away::Stopped)
+         };
+         waits || !self.sessions.at_rest(id).await

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/rest.rs b/crates/fleet-daemon/src/broker/rest.rs
+index d55bb3fc2..22ec6b498 100644
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -96,7 +96,7 @@ impl Inner {
+             };
+             line = format!("Session {title} ({target}) came to rest: {state:?}{limit}");
+         }
+-        let open = self.state.lock().asked.remove(&(target, asker));
++        let open = self.state.lock().asked.contains(&(target, asker));
+         if open && !self.closing() {
+             self.told(asker, line, false);
+         }

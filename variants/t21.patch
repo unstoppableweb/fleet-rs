@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-protocol/src/request.rs b/crates/fleet-protocol/src/request.rs
+index 7a8f040bd..9b54bdbc4 100644
+--- a/crates/fleet-protocol/src/request.rs
++++ b/crates/fleet-protocol/src/request.rs
+@@ -80,7 +80,6 @@ pub struct RequestMeta {
+     pub include_removal_warning: bool,
+     /// Tell the calling agent session one time when the receiver of `send_turn`, or the
+     /// session of `create_session`, is at rest.
+-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+     pub notify_at_rest: bool,
+ }
+ 

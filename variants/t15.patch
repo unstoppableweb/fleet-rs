@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/kernel.rs b/crates/fleet-daemon/src/kernel.rs
+index b83317ccc..27794b9a9 100644
+--- a/crates/fleet-daemon/src/kernel.rs
++++ b/crates/fleet-daemon/src/kernel.rs
+@@ -2144,7 +2144,7 @@ impl Kernel {
+                 ResponseBody::SessionCreated(receipt) => target = Some(receipt.session.id),
+                 _ => {}
+             }
+-            if let (Some(target), Some(asker)) = (target, asker) {
++            if let (Some(target), Some(asker), false) = (target, asker, matches!(reply, ResponseBody::TurnStarted { .. })) {
+                 self.broker.notify_at_rest(target, asker);
+             }
+             Ok(reply)

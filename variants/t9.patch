@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/rest.rs b/crates/fleet-daemon/src/broker/rest.rs
+index d55bb3fc2..d118c9fdd 100644
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -92,7 +92,7 @@ impl Inner {
+             let limit = match (limited(&row), self.sessions.tries_again(target)) {
+                 (false, _) => ".",
+                 (true, false) => ", at a usage limit.",
+-                (true, true) => ", at a usage limit. Fleet tries again by itself.",
++                (true, true) => ", at a usage limit.",
+             };
+             line = format!("Session {title} ({target}) came to rest: {state:?}{limit}");
+         }

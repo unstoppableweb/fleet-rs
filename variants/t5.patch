@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 5e21efd87..8ae4a7b52 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1739,7 +1739,6 @@ impl State {
+             + self.notices.get(&id).map_or(0, |n| {
+                 u32::from(n.delivering || n.has_news() || !n.steered.is_empty())
+             })
+-            + u32::from(self.asked.iter().any(|(_, asker)| *asker == id))
+     }
+ 
+     /// Whether a line about a lost message may start a turn of the idle tab `row`: not after

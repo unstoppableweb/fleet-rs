@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/kernel.rs b/crates/fleet-daemon/src/kernel.rs
+index b83317ccc..ea4ae086f 100644
+--- a/crates/fleet-daemon/src/kernel.rs
++++ b/crates/fleet-daemon/src/kernel.rs
+@@ -2140,7 +2140,6 @@ impl Kernel {
+             let work = self.dispatch(ctx, body, create_id, lifecycle_caller, list);
+             let reply = Box::pin(work).await?;
+             match &reply {
+-                ResponseBody::Session(session) => target = Some(session.id),
+                 ResponseBody::SessionCreated(receipt) => target = Some(receipt.session.id),
+                 _ => {}
+             }

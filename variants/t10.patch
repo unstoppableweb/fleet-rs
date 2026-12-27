@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/sessions/mod.rs b/crates/fleet-daemon/src/sessions/mod.rs
+index fca07a46c..673c7e70a 100644
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -2535,8 +2535,8 @@ impl SessionManager {
+     /// Whether Fleet plans to try `id` again after a usage limit.
+     pub(crate) fn tries_again(&self, id: SessionId) -> bool {
+         let mark = self.env.usage_mark(id);
+-        self.env.deps.usage_resume.enabled()
+-            && mark.is_some_and(crate::scheduled::UsageMark::is_set)
++        !self.env.deps.usage_resume.enabled()
++            || mark.is_some_and(crate::scheduled::UsageMark::is_set)
+     }
+ 
+     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {

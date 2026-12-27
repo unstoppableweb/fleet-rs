@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/rest.rs b/crates/fleet-daemon/src/broker/rest.rs
+index d55bb3fc2..a9955d294 100644
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -54,7 +54,7 @@ impl Inner {
+             }
+         }
+         let mut st = self.state.lock();
+-        st.looking = !self.closing() && !st.asked.is_empty();
++        st.looking = !self.closing();
+         st.looking
+     }
+ 

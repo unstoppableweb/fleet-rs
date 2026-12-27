@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 09d921195..a6795aee7 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -365,7 +365,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode>
+             let mut meta =
+                 idempotency_key.map_or_else(RequestMeta::default, RequestMeta::idempotent);
+             meta.next_turn = next_turn;
+-            meta.notify_at_rest = notify;
++            let _ = notify;
+             let if_busy = if_busy.into();
+             if wait {
+                 return follow::run_turn(
