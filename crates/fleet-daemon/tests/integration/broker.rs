@@ -7278,7 +7278,7 @@ async fn a_follow_up_starts_a_new_generation_with_its_own_result_and_notice() {
         .await;
     assert_eq!(out["ok"], true, "{out}");
     assert_eq!(out["generation"], 2, "{out}");
-    assert_eq!(out["delivery"], "started");
+    assert_eq!(out["delivery"], "starting");
     wait_for("generation 2 notified", || async {
         let d = rig.delegation(root.id, child).await;
         (d.generation == 2 && d.status == DelegationStatus::Completed && d.notified).then_some(())

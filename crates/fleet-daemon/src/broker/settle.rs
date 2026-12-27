@@ -2580,6 +2580,9 @@ impl Inner {
                 st.enqueue_resume(root, child, from, text, true, authority);
             }
         } else {
+            if let Some(job) = st.take_queued_message(child) {
+                self.report_unsent(st, child, job.followups());
+            }
             if let Some(run) = st.remove_run(child)
                 && away == Some(Away::Stopped)
                 && record.reason.as_deref() == Some("background_wait_timeout")
