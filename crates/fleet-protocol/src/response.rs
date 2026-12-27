@@ -1442,6 +1442,11 @@ pub struct SessionOpened {
 pub struct SessionDetail {
     /// The session row (live state if it has a running actor).
     pub session: Session,
+    /// With `meta.include_rest`: `at_rest`, `usage_limit` or `person` when the session and its
+    /// delegates do not work. Else the first reason why they do: `turn`, `message`, `delegate`,
+    /// `report` (or mail), `background`, `restart`. A client reads a new word as a reason, too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<CompactString>,
     /// Approval requests the session is blocked on, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_approvals: Vec<ApprovalRequest>,

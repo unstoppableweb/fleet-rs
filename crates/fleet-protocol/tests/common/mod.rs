@@ -1549,6 +1549,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
         }),
         ResponseBody::SessionDetail(Box::new(SessionDetail {
             session: session(),
+            rest: Some("delegate".into()),
             pending_approvals: vec![approval_request()],
             capabilities: Some(Capabilities::default()),
             plugins: Some(session_plugins_info()),

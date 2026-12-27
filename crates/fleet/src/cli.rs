@@ -2500,6 +2500,15 @@ pub(crate) enum SessionCommand {
         #[arg(long, conflicts_with = "tree")]
         delivery: bool,
     },
+    /// Wait until the first of the sessions is at rest with its delegates, or needs a person.
+    Wait {
+        /// Session ids.
+        #[arg(required = true)]
+        sessions: Vec<String>,
+        /// Give up after this time and say why each session still works.
+        #[arg(long, value_name = "DURATION", default_value = "25m")]
+        timeout: String,
+    },
     /// Show a session's delegation tree: its delegates, theirs, and so on.
     Tree {
         /// Session id (the root of the view).

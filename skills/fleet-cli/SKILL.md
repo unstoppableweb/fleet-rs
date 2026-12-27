@@ -669,6 +669,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Switch a local project to its upstream URL | `fleet project set <project> --source <url>` |
 | Switch to a new history without rebasing worktrees (person only) | `fleet project set <project> --source <url> --allow-unrelated-history` |
 | Track checkouts I already have | `fleet project set-repo <p> <path>`, `fleet wt scan <p>`, `fleet wt attach <p> --all` |
+| Hear when a session is at rest with its delegates | `fleet session wait <ses>... [--timeout 25m]` (as a background command; see "Waiting for rest") |
 | Start an agent and wait | `fleet session new --harness claude --worktree app/fix-x --prompt "..." --wait` Fleet checks local file references before it starts the first turn. |
 | Start without a prompt | `fleet session new --harness codex --worktree app/fix-x` |
 | Steer a running turn | `fleet session steer <ses> "text"` (`-` reads stdin; `--attach PATH`, `--json`) |
@@ -1306,6 +1307,47 @@ fleet session new --harness claude --worktree app/fix-x \
   `--disable-skill PLUGIN:SKILL`. Routing: `--endpoint PROFILE`, `--no-endpoint`.
   A projectless `--cwd` inside a fleet-owned checkout inherits its project plugin
   and disabled-skill defaults, not project membership or managed MCP defaults.
+
+### Waiting for rest
+
+`fleet session wait <ses>...` ends when the FIRST of the sessions is at rest with all its delegates,
+needs a person, or is gone. If one is at rest already, it ends at once. In Claude Code, run it with
+`run_in_background`: the harness wakes you when it ends.
+
+```bash
+fleet session send <ses> "Also check the timeout" && fleet session wait <ses> --timeout 90m
+```
+
+- **Start the wait after the send, with `&&`.** A wait beside the send can end before the message
+  arrives. The last line names the last turn and its outcome. If that is not the turn of your send,
+  the message did not run.
+- The last line is `<reason>: <JSON>` (with `--json`: `{"reason": ..., "about": ...}`):
+
+| Exit | Reason | Meaning |
+|---|---|---|
+| 0 | `at_rest` | no turn, message, delegate, report, mail or background work goes on |
+| 6 | `usage_limit` | it stopped at a usage limit; Fleet may try again by itself |
+| 7 | `person` | an approval, a question or a plan waits for the person |
+| 8 | `not_found` | the session was deleted, or the ID is wrong |
+| 9 | `no_fleetd` | the connection is lost or fleetd stops. It does not mean rest: look, and wait again |
+| 10 | `timeout` | the time is over (default `25m`); the line says why each session still works |
+| 1 | on stderr | all other errors, for example a fleetd that is too old |
+
+- **"At rest" is about one moment, and it does not mean that the task is done.** The session can get new
+  work right after it. Read its transcript.
+- The reasons at a timeout: `turn`, `message`, `delegate`, `report` (or mail), `background`, `restart`.
+  Take a word that you do not know as "it works".
+- A delegate that waits for a person does not end the wait: the reason is `delegate`. Wait for that
+  delegate too if you want to know it.
+- Do not wait for your own session or a parent of it. The command is work of that session, so it ends
+  only at the timeout. The same is true for two sessions that wait for each other.
+- Keep `--timeout` below the time that your harness gives a background command. Else the harness ends
+  the wait without a reason. The default is below the 30 minutes that Claude Code gives by default.
+- **Codex and ACP agents:** Fleet does not see their background commands and can park the session, so
+  the end of the command may wake nobody. Use a short wait inside a turn, or send yourself a later
+  message with `fleet session schedule`.
+- **After a restart of fleetd nobody wakes you:** your process ends, and the wait with it. Keep a
+  regular look at your sessions as the safety net.
 
 ### Turns, waiting and approvals
 

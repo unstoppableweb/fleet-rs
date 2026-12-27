@@ -2515,6 +2515,18 @@ impl SessionManager {
         }
     }
 
+    /// Asks the actor of `id`, if any. Before it answers, it starts a message that it holds.
+    pub(crate) async fn ask_actor(&self, id: SessionId) -> bool {
+        let answer = self.env.flush_transcript(id, actor::FlushScope::Accounts);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(1), answer);
+        matches!(answer.await, Ok(Ok(_)))
+    }
+
+    pub(crate) fn takes_input(&self, id: SessionId) -> bool {
+        let idle = |slot| matches!(slot, index::Slot::Live(live) if live.idle_without_input());
+        self.env.index.get(id).is_some_and(|slot| !idle(slot))
+    }
+
     pub(crate) fn live_row(&self, id: SessionId) -> Option<Session> {
         self.env.index.live(id).map(|live| live.shown_row())
     }

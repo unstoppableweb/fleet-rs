@@ -905,6 +905,7 @@ impl Client {
             Err(ClientError::Unsupported { .. }) => Ok((
                 SessionDetail {
                     session: self.get_session(id).await?,
+                    rest: None,
                     pending_approvals: Vec::new(),
                     capabilities: None,
                     plugins: None,

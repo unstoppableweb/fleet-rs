@@ -413,6 +413,7 @@ mod legacy_session_detail {
                 ResponseBody::SessionDetail(detail) => Some(*detail),
                 _ => None,
             })?;
+        detail.rest = None; // Only a client that knows it can ask for it.
         detail.stale_legacy_owner = true;
         detail.fork_commit_unconfirmed = true;
         detail.dispatch_blocked = Some("checking a checkpoint".into());
@@ -3419,6 +3420,9 @@ fn meta_round_trips_and_validates() {
         include_removal_warning: true,
         ..RequestMeta::default()
     };
+    round_trip(&req);
+    req.meta = serde_json::from_str(r#"{"include_rest":true}"#).unwrap();
+    assert!(req.meta.include_rest);
     round_trip(&req);
     round_trip(&ResponseBody::RemovalWarning("check Git".into()));
     assert!(RequestMeta::default().validate().is_ok());

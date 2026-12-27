@@ -30044,6 +30044,100 @@ async fn reports_that_come_after_the_reopen_are_news_like_other_reports() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+async fn rest(rig: &Rig, id: SessionId) -> &'static str {
+    Box::pin(rig.kernel.broker.rest(id)).await
+}
+
+async fn rests(rig: &Rig, id: SessionId, word: &str) {
+    let ends = || async { (rest(rig, id).await == word).then_some(()) };
+    Box::pin(wait_for(word, ends)).await;
+}
+
+async fn end_wait(rig: &Rig, id: SessionId) {
+    let steer = TurnInput::text("finish the turn");
+    rig.kernel.sessions.steer(id, steer).await.unwrap();
+    rig.wait_state(id, &SessionState::Idle).await;
+    rig.actor_idle(id).await;
+}
+
+/// Each reason has its word, and the last report ends the work of the tree.
+#[tokio::test]
+async fn a_session_is_at_rest_when_nothing_of_its_tree_works() {
+    let mut limits = quiet();
+    limits.max_tree_concurrency = 1;
+    let rig = Box::pin(Rig::with(limits)).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let root = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    assert_eq!(rest(&rig, root).await, "at_rest");
+    Box::pin(rig.send_into_wait(root, "!wait")).await;
+    assert_eq!(rest(&rig, root).await, "turn");
+    let args = json!({"prompt": "short", "agent": "fake:chunks=1"});
+    let quick = Box::pin(rig.tool(root, "fleet_delegate", args)).await;
+    let quick: SessionId = quick["delegate"].as_str().unwrap().parse().unwrap();
+    Box::pin(settled_record(&rig, root, quick)).await;
+    let long = Box::pin(rig.long_delegate(root)).await;
+    let args = json!({"delegate": quick, "message": "again"});
+    Box::pin(rig.tool(root, "fleet_delegate_message", args)).await;
+    assert_eq!(rest(&rig, quick).await, "message", "it waits for a slot");
+    end_wait(&rig, root).await;
+    assert_eq!(rest(&rig, root).await, "delegate");
+    rig.finish(root, long).await;
+    rests(&rig, quick, "at_rest").await;
+    assert_eq!(rest(&rig, root).await, "report");
+    Box::pin(rig.inner().deliver_now(root)).await;
+    rests(&rig, root, "at_rest").await;
+    let ask = r#"[{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
+    let limit = "!limit 100\n!fail limit".to_owned();
+    for (text, word, then) in [
+        (limit, "usage_limit", "usage_limit"),
+        ("!background shell build".into(), "background", "background"),
+        (format!("!ask-async {ask}"), "person", "report"),
+        (format!("!ask {ask}"), "person", "person"),
+    ] {
+        let tab = Box::pin(rig.root()).await;
+        rig.send(tab, &text).await;
+        rests(&rig, tab, word).await;
+        rig.report(tab, root);
+        assert_eq!(rest(&rig, tab).await, then, "{text}");
+    }
+    let tab = Box::pin(rig.root()).await;
+    queue_peer_mail(&rig, tab, "mail");
+    assert_eq!(rest(&rig, tab).await, "report");
+    rig.kernel.sessions.park(root).await.unwrap();
+    owe_turns(&rig, None);
+    assert_eq!(rest(&rig, root).await, "restart");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The question starts a held message. Its turn moves the clock and can start a delegate.
+#[tokio::test]
+async fn a_turn_between_the_question_and_the_look_is_not_rest() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let sessions = &rig.kernel.sessions;
+    let other = Box::pin(rig.root()).await;
+    for word in ["turn", "delegate"] {
+        let root = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+        Box::pin(rig.send_into_wait(root, "!wait")).await;
+        Box::pin(hold_message(&rig, other, root)).await;
+        let (idle, go) = sessions.turn_idle_pause().arm(root);
+        let steer = TurnInput::text("finish the turn");
+        sessions.steer(root, steer).await.unwrap();
+        mail_step("the first turn is over", idle).await.unwrap();
+        let mut look = Box::pin(rig.kernel.broker.rest(root));
+        assert!(futures::poll!(&mut look).is_pending(), "it asks first");
+        go.send(()).unwrap();
+        let waits = || async { sessions.in_native_wait(root).then_some(()) };
+        Box::pin(wait_for("the held message runs", waits)).await;
+        if word == "delegate" {
+            Box::pin(rig.long_delegate(root)).await;
+        }
+        end_wait(&rig, root).await;
+        assert_eq!(look.await, word);
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// The read of the row of a tab hangs. The open goes on after the limit, for a
 /// message and for recovery. Only the automatic wake is lost: the report stays
 /// unread, and the next message of the person has it.

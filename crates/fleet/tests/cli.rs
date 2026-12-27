@@ -3572,6 +3572,55 @@ async fn session_send_held_json_and_wait() {
     }
 }
 
+/// Each reason has its code. A new word is work, and a lost connection is never rest.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_wait_says_why_it_ends() {
+    use fleet_protocol::{ClientMessage, Manifest, ProtoError, Response, ServerMessage};
+    use futures::{SinkExt as _, StreamExt as _};
+    let ids = [(); 2].map(|()| fleet_core::SessionId::new().to_string());
+    let args = ["session", "wait", &ids[0], &ids[1], "--timeout", "1s"];
+    for (first, second, code, text) in [
+        ("at_rest", "turn", 0, "at_rest: "),
+        ("turn", "at_rest", 0, "at_rest: "),
+        ("usage_limit", "turn", 6, "usage_limit: "),
+        ("person", "turn", 7, "person: "),
+        ("not found", "turn", 8, "not_found: "),
+        ("stops", "turn", 9, "no_fleetd: "),
+        ("lost", "turn", 9, "no_fleetd: "),
+        ("a_new_word", "turn", 10, "a_new_word"),
+        ("old fleetd", "turn", 1, ""),
+    ] {
+        let run = async |mut command: tokio::process::Command| command.output().await.unwrap();
+        let out = run_with_scripted_daemon(&args, Manifest::current(), run, async |mut peer, _| {
+            for word in [first, second].into_iter().cycle() {
+                let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await else {
+                    return;
+                };
+                assert!(request.meta.include_rest);
+                let rest = (word != "old fleetd").then_some(word);
+                let detail = serde_json::json!({"type": "session_detail", "data": {"rest": rest, "session": {
+                    "id": ids[0], "root": ids[0], "depth": 0, "cwd": ".", "harness": {"kind": "fake"},
+                    "permission_mode": "ask", "title": "T", "state": {"state": "idle"},
+                    "native": {}, "created_at": 0, "last_active_at": 0
+                }}});
+                let reply = match word {
+                    "not found" => Response::err(request.id, ProtoError::not_found("gone")),
+                    "stops" => Response::err(request.id, ProtoError::unavailable("it stops")),
+                    "lost" => return,
+                    _ => Response::ok(request.id, serde_json::from_value(detail).unwrap()),
+                };
+                peer.send(ServerMessage::Response(reply)).await.unwrap();
+            }
+        });
+        let output = out.await;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(code), "{first}: {stdout}");
+        assert!(stdout.contains(text), "{first}: {stdout}");
+        assert_eq!(stdout.contains(&ids[1]), second == "at_rest" || code == 10);
+    }
+}
+
 #[tokio::test]
 async fn session_send_replayed_turn() {
     use fleet_protocol::{ClientMessage, Manifest, RequestBody, encode_message_into};
@@ -4945,6 +4994,7 @@ fn delegates_and_tree_show_what_an_agent_delegated() {
             "delegations did not settle"
         );
     };
+    fleet.ok(&["session", "wait", &root, "--timeout", "1m"]);
 
     let direct = fleet.json(&["session", "delegates", &root]);
     assert_eq!(direct[0]["description"], "mid");

@@ -127,6 +127,7 @@ pub(crate) use person_send::PersonSendResponse;
 mod read;
 #[cfg(test)]
 mod reopen_tests;
+mod rest;
 mod routes;
 mod settle;
 mod spawn;

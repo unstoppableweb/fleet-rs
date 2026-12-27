@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use fleet_client::{Client, SubscriptionItem, TurnSubmission};
+use fleet_client::{Client, ClientError, SubscriptionItem, TurnSubmission};
 use fleet_core::attachment::AttachmentRequest;
 use fleet_core::background::BackgroundTask;
 use fleet_core::commands::{CommandKind, SessionCommands};
@@ -731,6 +731,9 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
         SessionCommand::Tree { session } => {
             delegation_tree(ctx, &client, session_id(&session)?).await?;
         }
+        SessionCommand::Wait { sessions, timeout } => {
+            return wait(ctx, &client, &sessions, &timeout).await;
+        }
         SessionCommand::Attach {
             session,
             tail,
@@ -747,6 +750,52 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Ends with the first of `sessions` that does not work, and says why.
+async fn wait(ctx: &Ctx, client: &Client, sessions: &[String], limit: &str) -> Result<ExitCode> {
+    let now = fleet_core::Timestamp::now;
+    let end = fleet_client::when::after(limit, now()).map_err(anyhow::Error::msg)?;
+    let codes = [("at_rest", 0), ("usage_limit", 6), ("person", 7)];
+    let meta = RequestMeta {
+        include_rest: true,
+        ..RequestMeta::default()
+    };
+    let (code, reason, about) = 'wait: loop {
+        let mut works = serde_json::Map::new();
+        for text in sessions {
+            let id = session_id(text)?;
+            let look = client.request_with(meta.clone(), RequestBody::GetSessionDetail { id });
+            let (code, reason, turn) = match look.await {
+                Ok(ResponseBody::SessionDetail(detail)) => {
+                    let rest = detail.rest.context("this fleetd is too old")?;
+                    let Some(&(_, code)) = codes.iter().find(|(word, _)| *word == rest) else {
+                        works.insert(id.to_string(), rest.as_str().into());
+                        continue;
+                    };
+                    (code, rest, detail.session.last_turn)
+                }
+                Err(ClientError::Daemon(e)) if e.code == fleet_protocol::ErrorCode::NotFound => {
+                    (8, "not_found".into(), None)
+                }
+                Err(e) if e.is_disconnected() || e.is_transient() => (9, "no_fleetd".into(), None),
+                Err(error) => return Err(error).context("look at the session"),
+                Ok(_) => bail!("unexpected reply to get_session_detail"),
+            };
+            let about = serde_json::json!({"session": id, "last_turn": turn});
+            break 'wait (code, reason, about);
+        }
+        if now() >= end {
+            break (10, "timeout".into(), works.into());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    if ctx.json {
+        json(&serde_json::json!({"reason": reason, "about": about}))?;
+    } else {
+        line(&format!("{reason}: {about}"))?;
+    }
+    Ok(ExitCode::from(code))
 }
 
 const fn scope_of(tree: bool) -> StopScope {
