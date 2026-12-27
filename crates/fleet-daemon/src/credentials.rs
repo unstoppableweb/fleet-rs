@@ -896,6 +896,7 @@ impl Credentials {
         self.with_bound_probe(retry, session, root, generation, check)
     }
 
+    /// Proves the target only. The caller must be verified first.
     pub(crate) fn with_bound_probe<T>(
         &self,
         retry: &mut ToolRetry,

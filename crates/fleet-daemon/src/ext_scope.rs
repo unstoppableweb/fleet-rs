@@ -28,6 +28,8 @@ const PROBE_ROOT: &str = "67fd3f8b225031ddc3b66a70776ded14b7aaf9a0359958fbf46a7c
 #[derive(Clone, Copy)]
 struct Target {
     id: SessionId,
+    root: SessionId,
+    deadline: Instant,
     process: ProcessIdentity,
     generation: u64,
     person: bool,
@@ -41,7 +43,7 @@ impl Target {
         retry: &mut ToolRetry,
         epoch: u64,
         action: impl FnOnce(bool) -> Option<T>,
-    ) -> Result<Option<T>, ToolBusy> {
+    ) -> Result<Option<ServiceResult<T>>, ToolBusy> {
         let peer = match &ctx.caller {
             Caller::Person if self.person && ctx.tool_credential_generation.is_none() => None,
             Caller::Session(agent)
@@ -52,22 +54,32 @@ impl Target {
                     && ctx.tool_credential_generation == Some(self.generation) =>
             {
                 let Some(check) = ctx.list_peer.and_then(|peer| peer.sample(&ctx.caller)) else {
-                    return Ok(None);
+                    return Ok(Some(Err(refused())));
                 };
                 Some(check)
             }
-            _ => return Ok(None),
+            _ => return Ok(Some(Err(refused()))),
         };
         let binding = (&self.id, &self.process, self.generation);
-        kernel
-            .sessions
-            .with_full_access_target(retry, binding, epoch, false, |_, _, granted, row| {
-                if row.harness.kind != HarnessKind::Claude || peer.is_some_and(|check| !check()) {
-                    return None;
+        kernel.sessions.with_full_access_target(
+            retry,
+            binding,
+            epoch,
+            false,
+            |_, _, granted, row| {
+                if row.root != self.root
+                    || row.harness.kind != HarnessKind::Claude
+                    || peer.is_some_and(|check| !check())
+                    || ctx.cancel.is_cancelled()
+                {
+                    return Err(refused());
                 }
-                action(granted)
-            })
-            .map(Option::flatten)
+                if kernel.is_shutting_down() || Instant::now() >= self.deadline {
+                    return Err(queue::busy());
+                }
+                action(granted).ok_or_else(refused)
+            },
+        )
     }
 }
 
@@ -78,7 +90,6 @@ struct Admission {
     tool: String,
     arguments: String,
     charge: queue::Charge,
-    deadline: Option<Instant>,
 }
 
 pub(crate) struct Scope {
@@ -169,10 +180,12 @@ fn refused() -> ServiceError {
 }
 
 impl Kernel {
-    fn extension_target(
+    async fn extension_target_at(
         &self,
         ctx: &RequestCtx,
         requested: Option<SessionId>,
+        received: Instant,
+        discovery: bool,
     ) -> Result<Target, ExtensionOutcome> {
         let (id, person) = match (&ctx.caller, requested) {
             (Caller::Person, Some(id)) => (id, true),
@@ -183,12 +196,27 @@ impl Kernel {
             }
             _ => return Err(ExtensionOutcome::Refused),
         };
-        let (process, generation) = self
-            .sessions
-            .extension_binding(id)
-            .ok_or(ExtensionOutcome::Refused)?;
+        let limit = if discovery { 5_000 } else { 60_000 };
+        let ms = ctx.meta.deadline_ms.unwrap_or(limit).min(limit);
+        let deadline = received + std::time::Duration::from_millis(ms);
+        let mut retry = ToolRetry::default();
+        let lookup = std::future::poll_fn(|cx| {
+            retry.poll(cx, refused, |_, _| self.sessions.extension_binding(id))
+        });
+        let (process, generation, root) = timeout_at(deadline, lookup)
+            .await
+            .map_err(|_| ExtensionOutcome::Busy)?
+            .map_err(|error| match error.code {
+                ErrorCode::Unavailable => ExtensionOutcome::Busy,
+                _ => ExtensionOutcome::Refused,
+            })?;
+        if Instant::now() >= deadline {
+            return Err(ExtensionOutcome::Busy);
+        }
         Ok(Target {
             id,
+            root,
+            deadline,
             process,
             generation,
             person,
@@ -271,8 +299,13 @@ impl Kernel {
                 approval.id == extension && approval.allows(ExtensionOperation::Tool)
             })
             .ok_or_else(refused)?;
+        let mut origin = Self::root_check(self.remote_control(), target.root);
         let mut retry = ToolRetry::default();
         let caller = std::future::poll_fn(|cx| {
+            let (_lock, marked) = ready!(origin(cx));
+            if !matches!(marked, Ok(false)) {
+                return Poll::Ready(Err(refused()));
+            }
             retry.poll(cx, refused, |retry, _| {
                 target.check(self, ctx, retry, epoch, Some).map(Some)
             })
@@ -282,7 +315,7 @@ impl Kernel {
             ErrorCode::Unavailable => queue::busy(),
             _ => error,
         })?;
-        let Some(granted) = caller else {
+        let Some(granted) = caller.transpose()? else {
             return Ok(None);
         };
         #[cfg(test)]
@@ -324,10 +357,26 @@ impl Kernel {
         arguments: &Value,
         pinned: fn(&ExtensionConsent) -> bool,
     ) -> ServiceResult<Admission> {
+        let read = self.read_package(ctx, target, extension, tool, arguments, pinned);
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => Err(refused()),
+            () = self.deps.shutdown.cancelled() => Err(queue::busy()),
+            () = tokio::time::sleep_until(target.deadline) => Err(queue::busy()),
+            result = read => result,
+        }
+    }
+
+    async fn read_package(
+        &self,
+        ctx: &RequestCtx,
+        target: Target,
+        extension: &str,
+        tool: &str,
+        arguments: &Value,
+        pinned: fn(&ExtensionConsent) -> bool,
+    ) -> ServiceResult<Admission> {
         static NEXT_ACTIVATION: AtomicU64 = AtomicU64::new(1);
-        let deadline = ctx.meta.deadline_ms.and_then(|ms| {
-            tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(ms))
-        });
         if !arguments.is_object() {
             return Err(refused());
         }
@@ -384,7 +433,6 @@ impl Kernel {
             tool,
             arguments,
             charge,
-            deadline,
         })
     }
 }
@@ -416,6 +464,19 @@ impl CallerCheck<'_> {
 
     pub(crate) async fn run<T>(
         &self,
+        action: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> Result<T, WorkerError> {
+        tokio::select! {
+            biased;
+            () = self.withdrawn() => Err(WorkerError::Denied { may_have_run: false }),
+            () = self.kernel.deps.shutdown.cancelled() => Err(WorkerError::Busy),
+            () = tokio::time::sleep_until(self.target.deadline) => Err(WorkerError::Busy),
+            result = self.guarded(action) => result,
+        }
+    }
+
+    async fn guarded<T>(
+        &self,
         mut action: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> Result<T, WorkerError> {
         let ctx = self.ctx;
@@ -432,8 +493,15 @@ impl CallerCheck<'_> {
             Err(_) => return Err(denied),
         };
         let mut retry = ToolRetry::default();
+        let mut origin = Kernel::root_check(self.kernel.remote_control(), self.target.root);
         let mut released = std::pin::pin!(self.scope.released.notified());
         std::future::poll_fn(|cx| {
+            let (_lock, marked) = ready!(origin(cx));
+            if !matches!(marked, Ok(false)) {
+                return Poll::Ready(Err(denied.clone()));
+            }
+            #[cfg(test)]
+            tests::ROOT_CHECKED.signal(self.target.id);
             let checked = retry.poll(cx, refused, |retry, cx| {
                 self.target.check(self.kernel, ctx, retry, epoch, |grant| {
                     let Some(gate) = self.scope.gate.try_lock() else {
@@ -452,7 +520,13 @@ impl CallerCheck<'_> {
                 })
             });
             match ready!(checked) {
-                Ok(poll) => poll.map(Ok),
+                Ok(Ok(poll)) => poll.map(Ok),
+                Ok(Err(error)) if error.code == ErrorCode::ResourceExhausted => {
+                    Poll::Ready(Err(WorkerError::Busy))
+                }
+                Err(_) if self.scope.retired.is_cancelled() || ctx.cancel.is_cancelled() => {
+                    Poll::Ready(Err(denied.clone()))
+                }
                 Err(error)
                     if error.code == ErrorCode::Unavailable
                         || !self.kernel.reach.authority_settled(epoch) =>
@@ -632,7 +706,11 @@ impl ExtWorkers {
             target,
             scope: &caller.scope,
         }
-        .check_until(Instant::now() + fleet_protocol::extension::EXCHANGE_LIMIT)
+        .check_until(
+            target
+                .deadline
+                .min(Instant::now() + fleet_protocol::extension::EXCHANGE_LIMIT),
+        )
         .await
         .map_err(|error| match error {
             WorkerError::Busy => WorkerError::ReplyBusy,
@@ -735,7 +813,8 @@ impl Dispatch {
             running.stores.push(self.watch(key.clone(), caller.scope));
         }
         #[cfg(test)]
-        if let Some(&id) = caller.ctx.caller.session() {
+        {
+            let id = caller.target.id;
             tests::BEFORE_WRITE.pause(id).await;
             running.worker.pause = Some(id);
         }
@@ -744,9 +823,7 @@ impl Dispatch {
             running.stores.retain(|store| store.key != key);
         }
         #[cfg(test)]
-        if let Some(&id) = caller.ctx.caller.session() {
-            tests::AFTER_REPLY.pause(id).await;
-        }
+        tests::AFTER_REPLY.pause(caller.target.id).await;
         Ok(reply)
     }
 }
