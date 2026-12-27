@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2010,7 +2010,6 @@
+             // Mail that no turn of the run took. A follow-up takes it.
+             if !inner.state.lock().runs.contains_key(&child) {
+                 inner.spawn_mail(child, true);
+-                inner.arm_notice(child);
+             }
+             for waiter in waiters {
+                 let _ = waiter.send(confirmed);

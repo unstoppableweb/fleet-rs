@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -260,7 +260,7 @@
+                 })))
+                 .await?;
+             authority.followups.push(id);
+-            let words = &text[..cut_end(&text, 80)];
++            let words = &text[..cut_end(&text, 0)];
+             let line = format!("Follow-up to {child} ({words}) was not sent. You can resend it.");
+             let lines = &mut self.state.lock().followup_lines;
+             lines.insert(id, (caller, child, line));

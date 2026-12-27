@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -908,7 +908,7 @@
+             }
+             let run = st.runs.contains_key(&parent);
+             let batch = st.notices_in(parent, life);
+-            let Some(batch) = batch.filter(|batch| !run || batch.holds_run()) else {
++            let Some(batch) = batch.filter(|batch| !run || !batch.is_empty()) else {
+                 return Delivery::Held;
+             };
+             if fallback_only
