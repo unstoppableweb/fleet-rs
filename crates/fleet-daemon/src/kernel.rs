@@ -2728,6 +2728,9 @@ impl Kernel {
                 .background_job(&self.reach, ctx, session, action)
                 .await
                 .map(S::BackgroundJob),
+            R::BackgroundCommand(command) => Box::pin(self.run_background_command(ctx, command))
+                .await
+                .map(S::BackgroundJob),
             R::ParkSession { id } => self
                 .sessions
                 .close_from_request(

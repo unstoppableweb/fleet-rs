@@ -716,7 +716,7 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
     tokio::time::advance(before_cutoff - Instant::now()).await;
     assert!(output.expires < Instant::now());
     let owner = rig.owner.0;
-    assert_eq!(rig.pool.blocking_job(owner).as_deref(), Some("test"));
+    assert_eq!(rig.pool.blocking_job(owner).as_deref(), Some("test (test)"));
     tokio::time::advance(Duration::from_millis(1)).await;
     assert!(rig.pool.blocking_job(owner).is_none());
     assert_eq!(rig.pool.slots.available_permits(), 63);
@@ -733,6 +733,7 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
             key,
             Claim {
                 agent: true,
+                program: "test".into(),
                 deadline: cutoff + LIFETIME,
                 pid: None,
                 failed: false,

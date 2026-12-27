@@ -1142,6 +1142,12 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
                 argv: vec!["true".into()],
             },
         },
+        RequestBody::BackgroundCommand(fleet_protocol::request::BackgroundCommand::Start {
+            argv: vec!["true".into()],
+            cwd: "/work".into(),
+            path: Some("/bin".into()),
+            timeout: Some(std::time::Duration::from_mins(30)),
+        }),
         RequestBody::CallSessionMcpTool(CallSessionMcpTool {
             server: "docs".parse().unwrap(),
             tool: "search".into(),

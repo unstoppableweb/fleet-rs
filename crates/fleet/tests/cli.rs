@@ -189,6 +189,52 @@ async fn run_gh_pr_view_output() {
 }
 
 #[tokio::test]
+async fn run_background_cmd_output() {
+    use fleet_protocol::{RequestBody, request::BackgroundCommand};
+    use serde_json::json;
+
+    let start = BackgroundCommand::Start {
+        argv: vec!["make".into(), "test".into()],
+        cwd: std::env::current_dir().unwrap(),
+        path: std::env::var("PATH").ok(),
+        timeout: Some(std::time::Duration::from_hours(2)),
+    };
+    let (get, stop) = (BackgroundCommand::Get, BackgroundCommand::Stop);
+    for (args, request) in [
+        ("--timeout 2h -- make test", start),
+        ("--get j1", get("j1".into())),
+        ("--stop j1", stop("j1".into())),
+    ] {
+        let job = json!({"id": "j1", "status": {"exited": 7}, "stdout": "done", "stderr": "",
+            "stdout_cut": false, "stderr_cut": false});
+        let reply = json!({"ok": {"type": "background_job", "data": job}});
+        let request = RequestBody::BackgroundCommand(request);
+        let args: Vec<_> = ["run", "background-cmd"]
+            .into_iter()
+            .chain(args.split(' '))
+            .collect();
+        let output = run_scripted_cli(&args, [(request, reply)]).await;
+        assert_eq!(output.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.starts_with("j1 ") && text.contains("stdout: \"done\""),
+            "{text}"
+        );
+    }
+    // The daemon takes the request and goes away without an answer.
+    let lost = run_with_scripted_daemon(
+        &["run", "background-cmd", "--", "true"],
+        fleet_protocol::Manifest::current(),
+        async |mut command| command.output().await.unwrap(),
+        async |mut peer, _| drop(futures::StreamExt::next(&mut peer).await),
+    );
+    let lost = lost.await;
+    assert_eq!(lost.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&lost.stderr);
+    assert!(text.contains("may have started. Do not retry"), "{text}");
+}
+
+#[tokio::test]
 async fn run_mcp_call_io() {
     use fleet_protocol::{ErrorCode, Manifest, ProtoError, RequestBody};
     use serde_json::json;

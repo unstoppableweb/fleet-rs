@@ -17826,7 +17826,7 @@ mod leases {
         }
 
         #[tokio::test]
-        async fn settings_restart_keeps_the_job_and_parent_stop_ends_it() {
+        async fn settings_restart_keeps_the_job_and_stop_ends_it() {
             Box::pin(exercise(Race::Restart)).await;
         }
 
@@ -18059,11 +18059,7 @@ mod leases {
                 first
             } else if matches!(race, Race::Restart) {
                 req.model = Some("fake-deep".into());
-                kernel
-                    .sessions
-                    .create_child(&person, other, req)
-                    .await
-                    .unwrap()
+                kernel.sessions.create(&person, req).await.unwrap()
             } else {
                 kernel.sessions.create(&person, req).await.unwrap()
             }
@@ -18097,7 +18093,7 @@ mod leases {
                     .is_err()
             );
             assert!(run(start(&cwd)).await.is_err());
-            let binding =
+            let _binding =
                 credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
             if let Race::Handoff(kind) = race {
                 let (queued, release) = kernel.sessions.close_pauses().job_reply.arm(owner);
@@ -18182,7 +18178,7 @@ mod leases {
                     let refusal = kernel.handle(&agent, park()).await.unwrap_err().message;
                     assert!(!refusal.contains("--stop"), "{refusal}");
                     for part in [
-                        &job.id[..],
+                        &format!("{} (/bin/cat)", job.id)[..],
                         "retry",
                         "time limit, Fleet tries to stop the job",
                         "whole session",
@@ -18232,21 +18228,9 @@ mod leases {
                             .message
                             .contains(&job.id)
                     );
-                    drop(binding);
-                    let _parent = credentials.bind_process(
-                        pid,
-                        start_time,
-                        other,
-                        PermissionMode::FullAccess,
-                    );
-                    agent.caller = Caller::Session(SessionCaller {
-                        session: Some(other),
-                        harness: Some(root),
-                        evidence: Evidence::Tree,
-                    });
                     kernel
                         .handle(
-                            &agent,
+                            &person,
                             RequestBody::StopSession {
                                 id: owner,
                                 scope: StopScope::Session,
@@ -18538,6 +18522,95 @@ mod leases {
                     "{read}"
                 );
             }
+            rig.kernel.shutdown().await;
+        }
+
+        fn agent_of(kernel: &Kernel, id: SessionId) -> (impl Sized + use<>, RequestCtx) {
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let mut ctx = RequestCtx::internal();
+            ctx.caller = Caller::Session(SessionCaller {
+                session: Some(id),
+                harness: Some(ProcessIdentity { pid, start_time }),
+                evidence: Evidence::Tree,
+            });
+            let (credentials, mode) = (&kernel.deps.credentials, PermissionMode::FullAccess);
+            (credentials.bind_process(pid, start_time, id, mode), ctx)
+        }
+
+        fn start_true(cwd: &Path) -> BackgroundCommand {
+            BackgroundCommand::Start {
+                argv: vec!["/usr/bin/true".into()],
+                cwd: cwd.into(),
+                path: None,
+                timeout: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn only_a_top_level_session_without_outside_input_starts_a_job() {
+            let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let kernel = &rig.kernel;
+            let mut req = rig.create_in_worktree(None);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let sessions = &kernel.sessions;
+            let person = RequestCtx::internal();
+            let child = sessions.create_child(&person, owner, req);
+            let child = child.await.unwrap().id;
+            let command = || RequestBody::BackgroundCommand(start_true(&rig.path));
+            let legacy = |session| {
+                let argv = vec!["/usr/bin/true".into()];
+                let action = Start { argv };
+                RequestBody::BackgroundJob { session, action }
+            };
+            let refused = async |ctx: &RequestCtx, body, part: &str| {
+                let error = kernel.handle(ctx, body).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Unauthorized);
+                assert!(error.message.contains(part), "{error}");
+            };
+            let binding = agent_of(kernel, child);
+            refused(&binding.1, command(), "A delegate cannot").await;
+            refused(&binding.1, legacy(child), "A delegate cannot").await;
+            kernel.handle(&person, legacy(child)).await.unwrap();
+            drop(binding);
+            let (_binding, ctx) = agent_of(kernel, owner);
+            kernel.handle(&ctx, command()).await.unwrap();
+
+            // Input from outside arrives after the first check of a start.
+            let (checked, go_on) = sessions.close_pauses().job_check.arm(owner);
+            let mark = async {
+                checked.await.unwrap();
+                mark_fixture_external_root(kernel, owner).await;
+                go_on.send(()).unwrap();
+            };
+            tokio::join!(refused(&ctx, command(), "input from outside"), mark);
+            refused(&ctx, command(), "input from outside").await;
+            refused(&ctx, legacy(owner), "input from outside").await;
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_supervisor_error_keeps_the_record_and_the_hold_until_the_exit() {
+            let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::FailRegistration).await;
+            let sessions = &rig.kernel.sessions;
+            let (_binding, agent) = agent_of(&rig.kernel, owner);
+            let release = sessions.delay_next_job_reap();
+            let start = rig
+                .kernel
+                .run_background_command(&agent, start_true(&rig.path));
+            let error = start.await;
+            assert_eq!(error.unwrap_err().code, ErrorCode::StartedCleanupPending);
+            let refusal = sessions.park(owner).await.unwrap_err().message;
+            assert!(
+                refusal.contains("(/usr/bin/true) prevents park"),
+                "{refusal}"
+            );
+            let store = &rig.kernel.deps.store;
+            let warnings = || store.read(|conn| fleet_store::kv::job_warnings(conn, "agent-job:*"));
+            assert_eq!(warnings().await.unwrap().len(), 1);
+            release.send(()).unwrap();
+            rig.wait_leases(0).await;
+            sessions.park(owner).await.unwrap();
             rig.kernel.shutdown().await;
         }
 

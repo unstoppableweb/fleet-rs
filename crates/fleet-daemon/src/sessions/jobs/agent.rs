@@ -1,14 +1,16 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use fleet_core::SessionId;
 use fleet_core::session_credential::BACKGROUND_JOB_ENV;
 use fleet_harness::endpoint::GatewayEnvNames;
 use fleet_proc::EnvPolicy;
 use fleet_protocol::ErrorCode;
 use fleet_protocol::response::BackgroundJob;
 
-use super::{Action, BackgroundCommand, JobAccess, LIFETIME};
-use crate::ctx::RequestCtx;
+use super::{Action, BackgroundCommand, JobAccess, LIFETIME, SessionManager};
+use crate::ctx::{Caller, RequestCtx};
+use crate::worktrees::ledger::KeyGuard;
 use crate::{DaemonConfig, Kernel, ServiceError, ServiceResult};
 
 impl Kernel {
@@ -47,8 +49,26 @@ impl Kernel {
     }
 }
 
+impl SessionManager {
+    /// Input from outside waits for the lock until the process runs.
+    pub(super) async fn job_origin(
+        &self,
+        caller: &Caller,
+        session: SessionId,
+    ) -> ServiceResult<Option<KeyGuard>> {
+        if caller.is_person() {
+            return Ok(None);
+        }
+        let row = self.get(session).await?;
+        let remote = self.env.deps.canopy.remote_control();
+        let lock = remote.root_lock(row.root).await;
+        Ok(Some(lock))
+    }
+}
+
 pub(super) struct Launch {
     pub(super) checkout: Option<std::sync::Arc<super::super::env::Hold>>,
+    pub(super) origin: Option<KeyGuard>,
     pub(super) cwd: PathBuf,
     pub(super) env: EnvPolicy,
     pub(super) removals: Option<GatewayEnvNames>,
@@ -66,6 +86,7 @@ impl Launch {
     pub(super) fn legacy(cwd: PathBuf) -> Self {
         Self {
             checkout: None,
+            origin: None,
             cwd,
             env: EnvPolicy::clean().set("PATH", "/usr/bin:/bin"),
             removals: None,

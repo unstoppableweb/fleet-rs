@@ -423,6 +423,8 @@ pub enum RequestBody {
         session: SessionId,
         action: BackgroundAction,
     },
+    /// A job of the calling session. Answered with `BackgroundJob`.
+    BackgroundCommand(BackgroundCommand),
     // -- daemon ------------------------------------------------------------
     /// Liveness probe. Answered with `Pong`.
     Ping,
@@ -2054,6 +2056,7 @@ impl RequestBody {
         "get_remote_messaging",
         "set_remote_messaging",
         "background_job",
+        "background_command",
         "call_session_mcp_tool",
         "github_pr_view",
         "dismiss_plan",
@@ -2214,6 +2217,7 @@ impl RequestBody {
             Self::GetRemoteMessaging => "get_remote_messaging",
             Self::SetRemoteMessaging(_) => "set_remote_messaging",
             Self::BackgroundJob { .. } => "background_job",
+            Self::BackgroundCommand(_) => "background_command",
             Self::SetRemoteControl { .. } => "set_remote_control",
             Self::DecideRemotePairing { .. } => "decide_remote_pairing",
             Self::RemoveRemoteDevice { .. } => "remove_remote_device",

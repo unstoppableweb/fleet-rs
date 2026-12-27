@@ -242,6 +242,7 @@ enum Command {
 
 struct Claim {
     agent: bool,
+    program: String,
     deadline: Instant,
     pid: Option<u32>,
     failed: bool,
@@ -265,7 +266,8 @@ impl Pool {
             .jobs
             .iter()
             .filter(|(_, job)| job.agent)
-            .find_map(|(key, job)| (now < job.deadline + REAP_GRACE).then(|| key.id.clone()))
+            .find(|(_, job)| now < job.deadline + REAP_GRACE)
+            .map(|(key, job)| format!("{} ({})", key.id, job.program))
     }
 
     fn advance(&self, session: SessionId, ending: Option<&Key>) {
@@ -474,6 +476,7 @@ impl SessionManager {
                         "background jobs require full_access",
                     ));
                 }
+                drop(self.job_origin(caller, session).await?);
                 let checkout = live.worktree;
                 let (cwd, project, harness) =
                     live.with_shown_row(|row| (row.cwd.clone(), row.project_id, row.harness.kind));
@@ -527,15 +530,21 @@ impl SessionManager {
                     prepared.pause = Some((session, Arc::clone(&self.env.close_pauses.job_start)));
                 }
                 hold.set_project(project);
-                let reach = Arc::clone(reach);
+                let (reach, sessions) = (Arc::clone(reach), Arc::clone(self));
                 let caller = caller.clone();
                 let check = move |token: CancellationToken| {
+                    let verdict = async {
+                        #[cfg(feature = "test-support")]
+                        sessions.env.close_pauses.job_check.pause(session).await;
+                        let check = || authorize(&reach, &caller, session, agent);
+                        reach.settled_check(check).await?;
+                        prepared.origin = sessions.job_origin(&caller, session).await?;
+                        Ok(prepared)
+                    };
                     tokio::runtime::Handle::current().block_on(async {
                         tokio::select! {
                             () = token.cancelled() => Err(stopped()),
-                            verdict = reach.settled_check(|| authorize(&reach, &caller, session, agent)) => {
-                                verdict.map(|_| prepared)
-                            },
+                            verdict = verdict => verdict,
                         }
                     })
                 };
@@ -879,6 +888,7 @@ impl Registry {
             let supervisor = pool.supervisor.clone();
             let Launch {
                 checkout,
+                origin,
                 cwd,
                 env,
                 limit,
@@ -957,6 +967,7 @@ impl Registry {
             };
             let tracking = record.clone();
             let spawned = tokio::task::spawn_blocking(move || {
+                let _origin = origin;
                 let spec = SpawnSpec::new("/usr/bin/env")
                     .label("background job")
                     .stdin(StdioMode::Null)
@@ -1278,6 +1289,7 @@ impl Record {
                 .entry(self.key.clone())
                 .or_insert_with(|| Claim {
                     agent,
+                    program: self.program.clone(),
                     deadline: Instant::now() + limit,
                     pid: None,
                     failed: false,
