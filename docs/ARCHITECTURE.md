@@ -3534,6 +3534,21 @@ that harness is gone or at its usage limit and costs no model call.
     refusal is logged at `warn` (`fleet::audit`). The person and the daemon
     itself pass. The contract tests hold the table to the plan's list for
     every method, and send every person-only method over a real socket.
+  - *Extension requests.* The protocol catalog includes `run_extension`.
+    The daemon omits it from every `Welcome`, even with `ext-host`.
+    Clients must check the manifest on their connection before use.
+    The kernel returns `Unauthorized` for direct requests and socket requests.
+    It does not consult consent, reserve a place or start a worker.
+    This separates wire compatibility from permission to run code.
+
+    The request has an optional target `session` and one `action`.
+    `list` and `tools` are reads. `tools` names an extension.
+    `call` is a change and requires an extension, a tool and an arguments object.
+    Neither policy category grants remote access. Debug output and decode
+    errors omit payloads. The `extension_outcome` response distinguishes
+    discovery, tool results, invalid input, unavailability, refusal and an
+    unknown outcome. Discovery and tool results include `temporary`.
+    `unknown` and `reply_busy` mean the tool may have run. Do not retry.
   - *Extension consent.* `update_session_plugins` normally requires `Change`.
     A nonempty `patch.extensions` makes the entire request `Person(Code)`.
     Both project writes remain `Person(Code)`. Explicit consent requires a
@@ -6907,17 +6922,42 @@ and PID once if exit is still unconfirmed. The observer keeps the checkout
 lease and both permits. A person can still park or restart the harness.
 The worker commits a `kv` record before spawn. Its key is
 `agent-job:<session ID>:<job ID>`. Version 1 JSON stores the start time in
-Unix milliseconds, worktree, system boot ID and available process identity.
-It contains no command, environment or output. Only a definite non-start
+Unix milliseconds, worktree, system boot ID, available process identity and the
+file name of the program. Behind `/usr/bin/env` this is the program that it starts.
+There is no name if it is not certain: with an option of `/usr/bin/env`, behind an
+`env` that PATH finds (it can be a program of the project), or above 80 bytes.
+It contains no arguments, environment or output. Only a definite non-start
 removes the intent. Proof of exit and the first cause give the final result.
 Owner stops stay silent but keep a record so that a late stop cannot erase
 an exit. End writes retry independently for at most five seconds, not during
 daemon shutdown. Restart warns about possible survivors without taking a lease.
 Keep 100 records per session, removing the oldest finished jobs first. Never
-trim unresolved jobs. Session deletion removes its records atomically and
+trim unresolved jobs, or jobs that a restart ended and that the session was not told. Session deletion removes its records atomically and
 requires exit proof or a different system boot ID for each job. Missing IDs, including
-old eight-byte timestamps, cannot prove a reboot. This adds no notices and
-does not change delegate waits or park for legacy `fleet bg` jobs.
+old eight-byte timestamps, cannot prove a reboot. This does not change delegate
+waits or park for legacy `fleet bg` jobs.
+
+**Agent jobs after a restart.** The session reads at its next turn which jobs it
+lost. At the first turn after an open, the actor reads the records of the session
+(`kv::lost_jobs`). Each record names the run of fleetd that made it, and a record of
+the present run is not lost. The clock has no part in this. There is one line for each job
+that the stop of Fleet ended (cause `shutdown`) or that has no proven end. The line
+names the program and the job, and says that the output and the result are lost and
+that Fleet does not start the job again. Without a proven end it says that the
+program can still run, or that it ended with a restart of the computer. A job that
+ended by itself before the restart gets no line, although its result is gone too.
+For more than 100 lost jobs there is one line with their number.
+Records in the first format (eight bytes) get no line. Only tests wrote them.
+- The lines start no turn. They stand in front of the next turn of each kind, also
+  one from a message of another agent. A compaction does not have them. The broker
+  is not used, so they also come when delegation is off.
+- **Told at least once.** Each turn has the lines until one with them completes.
+  Only then Fleet writes `told` into the records. A refused turn, a failure, an
+  interrupt, a stop at a usage limit or a crash before the end brings them again.
+- The write changes only a record that is still the same. If the write queue is
+  full, the lines come again after the next open.
+- If the read fails, the turn goes on without the lines, and the next turn reads again.
+- The records of a session that nobody opens again stay until the session is removed.
 
 *Not wired (deferred):* `stop_task` (a control request that stops one task) and
 `get_task_output` (the last 8 KiB of a shell task's output) would give the drawer a

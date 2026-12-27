@@ -1775,7 +1775,7 @@ async fn busy_answer_before_the_first_byte_preserves_the_store() {
 
 #[tokio::test]
 async fn busy_answer_bounds_the_reply_check_while_a_parallel_call_runs() {
-    use tokio::time::{advance, pause, resume};
+    use tokio::time::{pause, resume, timeout};
 
     let rig = approved().await;
     let calls = Calls::new();
@@ -1793,11 +1793,10 @@ async fn busy_answer_bounds_the_reply_check_while_a_parallel_call_runs() {
     }
     calls.count(&rig, "2").await;
     pause();
-    advance(fleet_protocol::extension::EXCHANGE_LIMIT).await;
-    let Poll::Ready(Err(reason)) = futures::poll!(first) else {
-        panic!("the stalled reply check did not return an error at the deadline");
-    };
-    assert_eq!(reason, WorkerError::ReplyBusy);
+    let result = timeout(fleet_protocol::extension::EXCHANGE_LIMIT, first)
+        .await
+        .expect("the stalled reply check exceeded its deadline");
+    assert_eq!(result, Err(WorkerError::ReplyBusy));
     resume();
     rig.kernel.shutdown().await;
 }
@@ -2005,6 +2004,23 @@ async fn each_missing_condition_refuses() {
     }
     rig.kernel.shutdown().await;
     assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[tokio::test]
+async fn raw_run_extension_cannot_start_a_worker_even_with_consent() {
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let before = rig.kernel.deps.supervisor.spawned_total();
+    for ctx in [rig.ctx(), RequestCtx::internal()] {
+        let body = from_value(json!({"method":"run_extension","params":{"action":{
+            "kind":"call","extension":"notes","tool":"add","arguments":{}
+        }}}))
+        .unwrap();
+        let error = rig.kernel.handle(&ctx, body).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+    }
+    assert!(rig.kernel.extension_queue.get().is_none());
+    assert_eq!(rig.kernel.deps.supervisor.spawned_total(), before);
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
