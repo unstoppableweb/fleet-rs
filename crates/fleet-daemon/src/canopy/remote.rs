@@ -54,6 +54,7 @@ const SLACK_RAISED: &str = "remote.slack-raised";
 const MISSING: &str = "Slack target worktree is not available on this computer.";
 const RATE: &str = "Slack message rate limit reached. Try again shortly.";
 const REFUSED: &str = "Slack message could not be delivered.";
+const LATER: &str = "Slack message could not be delivered. Fleet is continuing this session. Send it again in a minute.";
 type SlackReply = Result<serde_json::Value, &'static str>;
 type SlackThreads = HashMap<String, HashMap<String, fleet_core::SessionId>>;
 type SlackTurns = std::collections::VecDeque<(String, SessionId, TurnId, String)>;
@@ -90,6 +91,8 @@ pub enum HostedError {
     Mismatch,
     #[error("This message was already sent in this chat.")]
     MessageIdInUse,
+    #[error("Fleet is continuing this chat. No message was sent. Send it again in a minute.")]
+    Continuing,
     #[error("Fleet refused this message.")]
     Refused,
     #[error("Fleet does not know yet if this was sent. Look at the chat first.")]
@@ -1445,6 +1448,8 @@ impl RemoteService {
                 SLACK_OFF
             } else if trees.verify_checkout(worktree).await.is_none() {
                 MISSING
+            } else if error.message == crate::sessions::RESTART_REFUSAL {
+                LATER
             } else {
                 REFUSED
             });
@@ -1689,6 +1694,7 @@ impl RemoteService {
         let changed = inner.auth != auth
             || inner.auth_storage_unavailable != storage_unavailable
             || (!inner.stopped && shutdown);
+        let previous_mode = inner.slack_mode();
         if inner.auth != auth {
             if inner.auth.as_ref().map(|old| &old.account) != auth.as_ref().map(|to| &to.account) {
                 inner.slack.last = None;
@@ -1700,14 +1706,16 @@ impl RemoteService {
             Self::cancel_pending(&mut inner);
         }
         inner.auth_storage_unavailable = storage_unavailable;
+        let mode_changed = inner.slack_mode() != previous_mode;
         inner.stopped |= shutdown;
         if changed {
             self.publish_level(&inner);
         }
         self.sync_run(&mut inner);
         // While Remote Control is off its public state stays `off` whatever
-        // the sign-in does, so there is nothing to announce.
-        if changed && inner.settings.enabled {
+        // the sign-in does, except a sign-in change can still change the
+        // effective Slack permission mode.
+        if (changed && inner.settings.enabled) || mode_changed {
             self.announce();
         }
     }

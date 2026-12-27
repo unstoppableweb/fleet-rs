@@ -21,6 +21,7 @@ pub mod canopy_outbox;
 mod checkpoint;
 pub mod codec;
 pub mod config;
+mod copy;
 pub mod delegations;
 pub mod dispatch_repair;
 pub mod endpoint_profiles;
@@ -50,6 +51,7 @@ pub mod worktrees;
 mod writer;
 
 pub use config::{StoreConfig, StoreStats};
+pub use copy::Copier;
 pub use error::{Result, StoreError};
 pub use migrate::SCHEMA_VERSION;
 pub use ops::{
