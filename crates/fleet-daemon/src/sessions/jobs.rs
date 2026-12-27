@@ -95,6 +95,8 @@ pub(super) enum Event {
 
 #[derive(Clone)]
 pub(super) struct Pool {
+    /// Names this run of Fleet in the records of its jobs.
+    pub(super) run: u32,
     // Scans take index -> owners. Close takes row -> job claim -> owners;
     // start takes credentials -> job claim -> owners. Owners is always last.
     // No store, process operation or wait under this lock.
@@ -112,6 +114,7 @@ pub(super) struct Pool {
 impl Pool {
     pub(super) fn new(supervisor: Supervisor, shutdown: &CancellationToken) -> Self {
         Self {
+            run: rand::random(),
             owners: Arc::default(),
             supervisor,
             slots: Arc::new(Semaphore::new(64)),
@@ -844,6 +847,7 @@ impl Registry {
                 proof: OnceLock::new(),
                 cause: OnceLock::new(),
                 key: key.clone(),
+                program: program_name(&argv),
                 store: store.clone(),
                 pool: pool.clone(),
                 changed: Arc::clone(&self.changed),
@@ -1186,10 +1190,23 @@ fn clip(text: &mut String) -> bool {
     excess > 0
 }
 
+/// The file name of the program that runs. None when it is not certain: after an option of
+/// `/usr/bin/env`, or behind an `env` that PATH finds, which can be a program of the project.
+fn program_name(argv: &[String]) -> Option<String> {
+    let wrapper = |arg: &str| arg == "/usr/bin/env" || arg.contains('=') && !arg.starts_with('-');
+    let program = argv.iter().find(|arg| !wrapper(arg))?;
+    let name = std::path::Path::new(program).file_name()?.to_str()?;
+    let certain = program != "env" && !program.starts_with('-') && name.len() <= 80;
+    let mut name = certain.then(|| name.to_owned())?;
+    redact(&mut name);
+    Some(name)
+}
+
 struct Record {
     proof: OnceLock<ExitKind>,
     cause: OnceLock<(&'static str, Option<Status>)>,
     key: Key,
+    program: Option<String>,
     store: fleet_store::Store,
     pool: Pool,
     changed: Arc<tokio::sync::Notify>,
@@ -1213,8 +1230,8 @@ impl Record {
     async fn write(&self) -> ServiceResult<()> {
         let worktree = self.update(|seat| seat.worktree).ok_or_else(stopped)?;
         let intent = json!({
-            "version": 1, "state": "intent", "worktree": worktree,
-            "since": fleet_core::Timestamp::now(), "epoch": self.key.owner.1
+            "version": 1, "state": "intent", "worktree": worktree, "program": self.program,
+            "since": fleet_core::Timestamp::now(), "epoch": self.key.owner.1, "run": self.pool.run,
         });
         self.store.write(self.apply(intent)).await?;
         Ok(())

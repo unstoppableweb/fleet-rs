@@ -74,6 +74,35 @@ async fn session_deletion_needs_proof_for_each_unfinished_job() {
 }
 
 #[tokio::test]
+async fn a_lost_job_stays_until_it_is_told() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = open(&temp);
+    let row = session();
+    let id = row.id;
+    store.write(WriteCmd::UpsertSession(row)).await.unwrap();
+    let job = |name: String, data| store.write(WriteCmd::AgentJob(id, name, data));
+    let lost = serde_json::json!({"state": "finished", "cause": "shutdown"});
+    for n in 0..=100 {
+        let intent = serde_json::json!({"state": "intent"});
+        job(format!("{n:03}"), intent).await.unwrap();
+        job(format!("{n:03}"), lost.clone()).await.unwrap();
+    }
+    let read = || store.read(move |conn| kv::lost_jobs(conn, id, 1));
+    let (lines, marks) = read().await.unwrap();
+    assert_eq!((marks.len(), lines.lines().count()), (101, 1), "{lines}");
+    assert!(
+        lines.starts_with("101 background commands were lost"),
+        "{lines}"
+    );
+
+    store.write(WriteCmd::Batch(marks)).await.unwrap();
+    let intent = serde_json::json!({"state": "intent"});
+    job("new".into(), intent).await.unwrap();
+    let keys = store.read(|conn| kv::entries_with_prefix(conn, "agent-job:"));
+    assert_eq!(keys.await.unwrap().len(), 100);
+}
+
+#[tokio::test]
 async fn turnless_exit_requires_both_pid_and_start_time() {
     let temp = tempfile::tempdir().unwrap();
     let store = open(&temp);
