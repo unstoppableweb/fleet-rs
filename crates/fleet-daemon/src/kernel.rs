@@ -66,6 +66,8 @@ const REAPER_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROJECT_COUNT_WAIT: Duration = Duration::from_millis(250);
 /// The longest time that the startup wakes wait for restart recovery to end.
 const RECOVERY_WAKE_LIMIT: Duration = Duration::from_mins(2);
+/// The longest time that restart recovery holds other messages back.
+const RECOVERY_TURN_LIMIT: Duration = Duration::from_mins(5);
 
 #[cfg(any(windows, test))]
 async fn open_shared_reaper_with<F>(probe: F, timeout: Duration) -> ServiceResult<fleet_git::Reaper>
@@ -3661,6 +3663,17 @@ impl Kernel {
         if policy.on_restart != fleet_core::model::OnRestart::AutoResume {
             return;
         }
+        *self.sessions.restart_turns().lock() = None;
+        let ended = self.recovered.clone().cancelled_owned();
+        let ended = tokio::time::timeout(RECOVERY_TURN_LIMIT, ended);
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            let ended = ended.await;
+            let left = sessions.restart_turns().lock().replace(HashSet::new());
+            if ended.is_err() {
+                tracing::warn!(sessions = ?left, held = ?RECOVERY_TURN_LIMIT, "restart recovery still runs: Fleet holds messages back no longer, and did not finish these cut turns by now");
+            }
+        });
         let kernel = Arc::clone(self);
         tokio::spawn(async move {
             let _recovered = recovered;

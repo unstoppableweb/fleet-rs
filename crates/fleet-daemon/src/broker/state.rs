@@ -2309,14 +2309,15 @@ impl State {
         if count == 0 {
             return None;
         }
-        self.mail_waits.remove(&to);
+        // A turn that gives the mail back also gives back the wake of its timer.
+        let idle_pending = self.mail_waits.remove(&to).is_some();
         let token = self.new_life();
         self.mail_claims.insert(
             to,
             MailClaim {
                 token,
                 count,
-                idle_pending: false,
+                idle_pending,
                 actor,
                 attempt: None,
                 phase: MailPhase::Held,
