@@ -65,8 +65,15 @@ pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
     workers.supervisor.spawned_total()
 }
 
-pub(crate) fn end_idle(worker: &Worker) {
-    worker.shared.end(End::WorkerEnded);
+pub(crate) fn end_idle(worker: &mut Worker) {
+    worker.stdin = None;
+}
+
+pub(crate) fn end_during_call(worker: &Worker) -> impl FnOnce(End) + use<> {
+    let shared = Arc::clone(&worker.shared);
+    move |cause| {
+        shared.end(cause);
+    }
 }
 
 #[cfg(target_os = "linux")]

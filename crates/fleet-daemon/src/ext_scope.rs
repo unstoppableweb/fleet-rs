@@ -3,18 +3,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
-use compact_str::CompactString;
 use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use crate::credentials::ToolRetry;
 use crate::ctx::RequestCtx;
-use crate::ext_worker::{ExtWorkers, Worker, WorkerError};
+use crate::ext_worker::{Attempt, End, ExtWorkers, Worker, WorkerError};
 use crate::{Kernel, ServiceError, ServiceResult};
 
 struct Admission {
@@ -298,12 +297,31 @@ impl CallerCheck<'_> {
 
 /// Let a sent call finish only while the guest cannot affect files, the network,
 /// processes, secrets or other sessions. Revisit before adding such a host call.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Dispatch(Arc<AsyncMutex<Option<Running>>>);
 
+struct Job {
+    workers: ExtWorkers,
+    kernel: Arc<Kernel>,
+    ctx: RequestCtx,
+    call: Admission,
+    waiting_for: Option<Arc<Attempt>>,
+}
+
+struct CallerGone {
+    scope: Arc<Scope>,
+    cancel: CancellationToken,
+}
+
+impl Drop for CallerGone {
+    fn drop(&mut self) {
+        let _gate = self.scope.gate.lock();
+        self.cancel.cancel();
+    }
+}
+
 struct Running {
-    extension: CompactString,
-    digest: String,
+    attempt: Arc<Attempt>,
     worker: Worker,
     stores: Vec<Store>,
 }
@@ -339,7 +357,15 @@ impl Running {
 
 impl Dispatch {
     fn remove_ended(slot: &mut Option<Running>) {
-        slot.take_if(|running| running.worker.ended());
+        if let Some(running) = slot
+            && let Some(cause) = running.worker.end_cause()
+        {
+            let _ = running.attempt.failure.set(WorkerError::Ended {
+                cause,
+                may_have_run: false,
+            });
+            *slot = None;
+        }
     }
 
     fn watch_end(&self, worker: &Worker) {
@@ -381,10 +407,54 @@ impl Dispatch {
     async fn invoke(
         &self,
         workers: &ExtWorkers,
-        kernel: &Kernel,
+        kernel: &Arc<Kernel>,
         ctx: &RequestCtx,
         call: Admission,
     ) -> Result<Value, WorkerError> {
+        let approval = &call.scope.approval;
+        let waiting_for = workers.attempt(&approval.id, &approval.digest);
+        let slot = tokio::select! {
+            slot = Arc::clone(&self.0).lock_owned() => slot,
+            () = ctx.cancel.cancelled() => return Err(WorkerError::Denied { may_have_run: false }),
+            () = call.scope.retired.cancelled() => return Err(WorkerError::Denied { may_have_run: false }),
+        };
+        let caller = CallerGone {
+            scope: Arc::clone(&call.scope),
+            cancel: ctx.cancel.child_token(),
+        };
+        let job = Job {
+            workers: workers.clone(),
+            kernel: Arc::clone(kernel),
+            ctx: RequestCtx {
+                cancel: caller.cancel.clone(),
+                ..ctx.clone()
+            },
+            call,
+            waiting_for,
+        };
+        let reply = tokio::spawn(self.clone().run(slot, job))
+            .await
+            .map_err(|_| WorkerError::Ended {
+                cause: End::Unsupervised,
+                may_have_run: true,
+            })??;
+        CallerCheck {
+            kernel,
+            ctx,
+            scope: &caller.scope,
+        }
+        .run(|_| Poll::Ready(()))
+        .await
+        .ok_or(WorkerError::Denied { may_have_run: true })?;
+        Ok(reply)
+    }
+
+    async fn run(
+        self,
+        mut slot: OwnedMutexGuard<Option<Running>>,
+        job: Job,
+    ) -> Result<Value, WorkerError> {
+        let call = job.call;
         let denied = WorkerError::Denied {
             may_have_run: false,
         };
@@ -396,25 +466,29 @@ impl Dispatch {
             return Err(denied);
         }
         let caller = CallerCheck {
-            kernel,
-            ctx,
+            kernel: &job.kernel,
+            ctx: &job.ctx,
             scope: &call.scope,
         };
-        let mut slot = self.0.lock().await;
-        if ctx.tool_credential_generation != Some(call.session)
+        if job.ctx.tool_credential_generation != Some(call.session)
             || caller.run(|_| Poll::Ready(())).await.is_none()
         {
             return Err(denied);
         }
         Self::remove_ended(&mut slot);
+        if let Some(attempt) = job.waiting_for
+            && let Some(reason) = attempt.failure.get()
+        {
+            return Err(reason.clone());
+        }
         let approval = &call.scope.approval;
         if slot
             .as_ref()
-            .is_some_and(|old| old.extension != approval.id)
+            .is_some_and(|old| old.attempt.id != approval.id)
         {
             return Err(denied);
         }
-        if let Some(old) = slot.take_if(|old| old.digest != approval.digest) {
+        if let Some(old) = slot.take_if(|old| old.attempt.digest != approval.digest) {
             drop(old.stores);
             old.worker.stop().await;
             if caller.run(|_| Poll::Ready(())).await.is_none() {
@@ -424,13 +498,21 @@ impl Dispatch {
         let running = if let Some(running) = slot.as_mut() {
             running
         } else {
-            let worker = workers
-                .start_for(Some(&approval.id), &call.component)
-                .await?;
+            let attempt = Arc::new(Attempt {
+                id: approval.id.clone(),
+                digest: approval.digest.clone(),
+                failure: std::sync::OnceLock::new(),
+            });
+            let worker = job
+                .workers
+                .start_for(Some(&attempt), &call.component)
+                .await
+                .inspect_err(|reason| {
+                    let _ = attempt.failure.set(reason.clone());
+                })?;
             self.watch_end(&worker);
             slot.insert(Running {
-                extension: approval.id.clone(),
-                digest: approval.digest.clone(),
+                attempt,
                 worker,
                 stores: Vec::new(),
             })
@@ -469,10 +551,6 @@ impl Dispatch {
         if let Some(&id) = caller.ctx.caller.session() {
             tests::AFTER_REPLY.pause(id).await;
         }
-        caller
-            .run(|_| Poll::Ready(()))
-            .await
-            .ok_or(WorkerError::Denied { may_have_run: true })?;
         Ok(reply)
     }
 }

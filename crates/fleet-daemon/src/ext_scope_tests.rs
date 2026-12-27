@@ -78,11 +78,21 @@ impl Fixture {
         )
         .await
         .unwrap();
-        let path = dir.path().join("notes");
+        let entry = Self::install(&kernel, dir.path(), "notes").await;
+        Self {
+            kernel,
+            id: SessionId::new(),
+            entry,
+            dir,
+        }
+    }
+
+    async fn install(kernel: &Kernel, dir: &std::path::Path, name: &str) -> PluginEntry {
+        let path = dir.join(name);
         fs::create_dir_all(path.join(".claude-plugin")).unwrap();
         fs::write(
             path.join(".claude-plugin/plugin.json"),
-            r#"{"name":"notes"}"#,
+            json!({"name":name}).to_string(),
         )
         .unwrap();
         fs::write(path.join("extension.wasm"), COMPONENT.as_slice()).unwrap();
@@ -95,19 +105,13 @@ impl Fixture {
             input_schema = {type='object'}
         ";
         fs::write(path.join("fleet-extension.toml"), manifest).unwrap();
-        let entry = kernel
+        kernel
             .deps
             .plugins
             .add(PluginSource::Path { path, root: None })
             .await
             .unwrap()
-            .0;
-        Self {
-            kernel,
-            id: SessionId::new(),
-            entry,
-            dir,
-        }
+            .0
     }
 
     async fn create(&self, kind: HarnessKind, mode: PermissionMode, worktree: Option<WorktreeId>) {
@@ -230,6 +234,21 @@ impl Fixture {
             .change_plugins(self.id, SelectionChange::Patch(from_value(patch).unwrap()))
             .await
             .unwrap();
+    }
+
+    async fn enable(&self, entry: &PluginEntry) {
+        self.change(json!({"enable":[entry.name],"extensions":[{
+            "op":"enable", "id":entry.name, "mode":"declared",
+            "digest":entry.root, "grants":["tools","ui.session_panel"]
+        }]}))
+        .await;
+    }
+
+    async fn update_and_approve(&self) {
+        fs::write(self.dir.path().join("notes/README.md"), "new root").unwrap();
+        let plugins = &self.kernel.deps.plugins;
+        plugins.update("notes").await.unwrap();
+        self.enable(&plugins.get("notes").await.unwrap()).await;
     }
 
     async fn withdraw(&self) {
@@ -604,11 +623,7 @@ async fn replacing_a_wrapper_with_a_managed_server_retires_its_scope() {
         .add(PluginSource::Path { path, root: None })
         .await
         .unwrap();
-    rig.change(json!({"enable":[entry.name],"extensions":[{
-        "op":"enable", "id":entry.name, "mode":"declared",
-        "digest":entry.root, "grants":["tools","ui.session_panel"]
-    }]}))
-    .await;
+    rig.enable(&entry).await;
     let old = rig
         .kernel
         .admit_extension(&rig.ctx(), &entry.name, "add", &json!({}))
@@ -721,9 +736,20 @@ impl Calls {
         assert_eq!(reply["output"]["tool"]["Ok"], expected, "{reply}");
     }
 
-    async fn replace(&self, rig: &Fixture, edit: impl AsyncFnOnce()) {
+    async fn leave_at(&self, rig: &Fixture, gate: &Gate) {
+        let (reached, release) = gate.arm(rig.id);
+        let mut call = Box::pin(self.invoke(rig));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut call => panic!("call ended before the pause: {result:?}"),
+        }
+        drop(call);
+        let _ = release.send(());
+    }
+
+    async fn replace(&self, rig: &Fixture, gate: &Gate, edit: impl AsyncFnOnce()) {
         let first = rig.scope().await;
-        let (reached, release) = AFTER_REPLY.arm(rig.id);
+        let (reached, release) = gate.arm(rig.id);
         let mut old = Box::pin(self.invoke(rig));
         tokio::select! {
             ready = reached => ready.unwrap(),
@@ -781,37 +807,154 @@ fn denied(may_have_run: bool) -> Result<Value, WorkerError> {
 
 #[tokio::test]
 async fn an_idle_end_releases_the_store_before_the_next_call() {
+    use crate::ext_worker::tests::{all_slots_return, end_idle, hold_release};
+
     let rig = approved().await;
     let calls = Calls::new();
     calls.count(&rig, "1").await;
-    let watcher = {
+    let (watcher, release) = {
         let mut slot = calls.dispatch.0.lock().await;
         let running = slot.as_mut().unwrap();
-        crate::ext_worker::tests::end_idle(&running.worker);
-        running.stores[0].watcher.take().unwrap()
+        let release = hold_release(&running.worker);
+        end_idle(&mut running.worker);
+        (running.stores[0].watcher.take().unwrap(), release)
     };
-    crate::ext_worker::tests::all_slots_return(&calls.workers).await;
     tokio::time::timeout(std::time::Duration::from_secs(5), watcher)
         .await
         .expect("the ended worker kept its stores")
         .unwrap();
     assert!(calls.dispatch.0.lock().await.is_none());
+    assert_eq!(
+        calls.invoke(&rig).await,
+        Err(WorkerError::Ended {
+            cause: crate::ext_worker::End::WorkerEnded,
+            may_have_run: false,
+        })
+    );
+    release.send(()).unwrap();
+    all_slots_return(&calls.workers).await;
     calls.count(&rig, "1").await;
     rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
-async fn a_new_approved_root_replaces_the_old_worker() {
-    let mut rig = approved().await;
+async fn a_waiter_gets_the_worker_end_reason_but_never_ran() {
+    use crate::ext_worker::End;
+    use crate::ext_worker::tests::{all_slots_return, end_during_call, hold_release};
+
+    let rig = approved().await;
+    let other = approved().await;
+    let calls = Calls::new();
+    for cause in [
+        End::Stopped,
+        End::TimeLimit,
+        End::MemoryLimit,
+        End::Unsupervised,
+        End::WorkerEnded,
+        End::Protocol,
+    ] {
+        calls.count(&rig, "1").await;
+        let (end, release) = {
+            let slot = calls.dispatch.0.lock().await;
+            let worker = &slot.as_ref().unwrap().worker;
+            (end_during_call(worker), hold_release(worker))
+        };
+        let ctx = other.ctx();
+        let next = other.call(&ctx).await.unwrap();
+        let (sent, _hold) = AFTER_WRITE.arm(rig.id);
+        let mut first = Box::pin(calls.invoke(&rig));
+        tokio::select! {
+            ready = sent => ready.unwrap(),
+            result = &mut first => panic!("invoke ended before the pause: {result:?}"),
+        }
+        let dispatch = &calls.dispatch;
+        let mut waiting = Box::pin(dispatch.invoke(&calls.workers, &other.kernel, &ctx, next));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        end(cause);
+        let ended = |may_have_run| {
+            Err(WorkerError::Ended {
+                cause,
+                may_have_run,
+            })
+        };
+        assert_eq!(first.await, ended(true));
+        let reap = async {
+            release.send(()).unwrap();
+            all_slots_return(&calls.workers).await;
+        };
+        if cause == End::WorkerEnded {
+            reap.await;
+            assert_eq!(waiting.await, ended(false));
+        } else {
+            assert_eq!(waiting.await, ended(false));
+            reap.await;
+        }
+    }
+    rig.kernel.shutdown().await;
+    other.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_update_during_invoke_discards_the_old_reply_before_replacement() {
+    let rig = approved().await;
     let calls = Calls::new();
     calls.count(&rig, "1").await;
-    fs::write(rig.dir.path().join("notes/README.md"), "new root").unwrap();
-    rig.kernel.deps.plugins.update("notes").await.unwrap();
-    rig.entry = rig.kernel.deps.plugins.get("notes").await.unwrap();
-    approve_again(&rig).await;
-    calls.count(&rig, "1").await;
+    calls
+        .replace(&rig, &AFTER_WRITE, async || rig.update_and_approve().await)
+        .await;
     calls.count(&rig, "2").await;
     assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 2);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_second_extension_needs_its_own_dispatch_in_the_same_pool() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "another").await;
+    rig.enable(&entry).await;
+    let ctx = rig.ctx();
+    let invoke = async |dispatch: &Dispatch| {
+        let call = rig
+            .kernel
+            .admit_extension(&ctx, &entry.name, "add", &json!({}))
+            .await
+            .unwrap();
+        dispatch
+            .invoke(&calls.workers, &rig.kernel, &ctx, call)
+            .await
+    };
+    assert_eq!(invoke(&calls.dispatch).await, denied(false));
+    let reply = invoke(&Dispatch::default()).await.unwrap();
+    assert_eq!(reply["output"]["tool"]["Ok"], "1");
+    calls.count(&rig, "2").await;
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 2);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_lower_mode_during_drain_prevents_the_replacement_start() {
+    use crate::ext_worker::tests::{hold_release, spawned};
+
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let (notice, release) = {
+        let slot = calls.dispatch.0.lock().await;
+        let worker = &slot.as_ref().unwrap().worker;
+        (worker.end_notice(), hold_release(worker))
+    };
+    rig.update_and_approve().await;
+    let mut replacement = Box::pin(calls.invoke(&rig));
+    tokio::select! {
+        () = notice => {}
+        result = &mut replacement => panic!("call ended before drain: {result:?}"),
+    }
+    rig.lower().await;
+    release.send(()).unwrap();
+    assert_eq!(replacement.await, denied(false));
+    assert_eq!(spawned(&calls.workers), 1);
     rig.kernel.shutdown().await;
 }
 
@@ -819,17 +962,14 @@ async fn a_new_approved_root_replaces_the_old_worker() {
 async fn a_free_second_slot_cannot_start_another_version_before_release() {
     use crate::ext_worker::tests::{all_slots_return, hold_release, spawned};
 
-    let mut rig = approved().await;
+    let rig = approved().await;
     let calls = Calls::new();
     calls.count(&rig, "1").await;
     let release = {
         let slot = calls.dispatch.0.lock().await;
         hold_release(&slot.as_ref().unwrap().worker)
     };
-    fs::write(rig.dir.path().join("notes/README.md"), "new root").unwrap();
-    rig.kernel.deps.plugins.update("notes").await.unwrap();
-    rig.entry = rig.kernel.deps.plugins.get("notes").await.unwrap();
-    approve_again(&rig).await;
+    rig.update_and_approve().await;
     for _ in 0..2 {
         assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
         assert_eq!(spawned(&calls.workers), 1);
@@ -864,6 +1004,37 @@ async fn a_failed_start_returns_its_reason_once_per_call() {
 }
 
 #[tokio::test]
+async fn a_second_session_waiting_for_the_same_start_gets_its_failure() {
+    let rig = approved().await;
+    let other = approved().await;
+    let mut calls = Calls::new();
+    calls.workers.pause_start = Some(rig.id);
+    let first_ctx = rig.ctx();
+    let next_ctx = other.ctx();
+    let mut first = rig.call(&first_ctx).await.unwrap();
+    let mut next = other.call(&next_ctx).await.unwrap();
+    first.component = Bytes::from_static(b"not a component");
+    next.component = first.component.clone();
+    let (reached, release) = DURING_START.arm(rig.id);
+    let dispatch = &calls.dispatch;
+    let mut start = Box::pin(dispatch.invoke(&calls.workers, &rig.kernel, &first_ctx, first));
+    tokio::select! {
+        ready = reached => ready.unwrap(),
+        result = &mut start => panic!("start ended before the pause: {result:?}"),
+    }
+    let mut waiting = Box::pin(dispatch.invoke(&calls.workers, &other.kernel, &next_ctx, next));
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    release.send(()).unwrap();
+    let failure = Err(WorkerError::Refused(json!({"error":"compile"})));
+    assert_eq!(start.await, failure);
+    assert_eq!(waiting.await, failure);
+    crate::ext_worker::tests::all_slots_return(&calls.workers).await;
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+    rig.kernel.shutdown().await;
+    other.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_large_argument_starts_nothing() {
     let rig = approved().await;
     let calls = Calls::new();
@@ -881,6 +1052,36 @@ async fn a_large_argument_starts_nothing() {
     assert_eq!(result, denied(false));
     assert!(calls.dispatch.0.lock().await.is_none());
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_departure_before_invoke_preserves_the_worker_without_running_the_tool() {
+    for gate in [&DURING_START, &AFTER_WRITE] {
+        let rig = approved().await;
+        let mut calls = Calls::new();
+        calls.workers.pause_start = Some(rig.id);
+        calls.leave_at(&rig, gate).await;
+        calls.workers.pause_start = None;
+        calls.count(&rig, "1").await;
+        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_caller_preserves_both_stores_and_never_replays_an_invoke() {
+    let rig = approved().await;
+    let other = approved().await;
+    let calls = Calls::new();
+    calls.count(&other, "1").await;
+    calls.leave_at(&rig, &BEFORE_WRITE).await;
+    calls.count(&rig, "1").await;
+    calls.leave_at(&rig, &AFTER_WRITE).await;
+    calls.count(&other, "2").await;
+    calls.count(&rig, "3").await;
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+    rig.kernel.shutdown().await;
+    other.kernel.shutdown().await;
 }
 
 #[tokio::test]
@@ -1003,7 +1204,7 @@ async fn an_approval_given_again_never_uses_the_old_store() {
     approve_again(&rig).await;
     calls.count(&rig, "2").await;
     calls
-        .replace(&rig, async || {
+        .replace(&rig, &AFTER_REPLY, async || {
             rig.withdraw().await;
             approve_again(&rig).await;
         })
@@ -1016,7 +1217,7 @@ async fn a_reopened_session_never_gets_the_old_reply() {
     let rig = approved().await;
     let calls = Calls::new();
     calls
-        .replace(&rig, async || {
+        .replace(&rig, &AFTER_REPLY, async || {
             rig.kernel.sessions.park(rig.id).await.unwrap();
             rig.kernel
                 .sessions
