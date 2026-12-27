@@ -1,0 +1,14 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -758,10 +758,11 @@
+                 run.notify_wake_undo();
+                 let proof = run.owned_wait?;
+                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
++                run.background_wait.as_ref()?;
+                 if run.retry_wait.is_some() {
+                     // A retry that was cancelled in this turn could not end the run.
+                     inner.reconcile_retry(session);
+                 }
+                 let wait = run.background_wait.as_mut()?;
+                 let same_life = life == Some((proof.key.incarnation, proof.key.life?));
+                 if same_life && open {

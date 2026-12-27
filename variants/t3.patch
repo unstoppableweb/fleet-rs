@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -964,7 +964,6 @@
+                 && !retry.reopening
+                 && owner.wait == Some(retry.id)
+                 && !run.settling
+-                && !st.retry_blocked(run.rec.root, child)
+                 && let Some(proof) = run
+                     .owned_wait
+                     .filter(|proof| proof.key == owner.key && Some(proof.turn) == owner.turn)
