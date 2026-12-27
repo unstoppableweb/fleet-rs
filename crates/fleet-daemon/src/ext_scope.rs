@@ -21,6 +21,7 @@ use crate::ext_worker::{Attempt, End, ExtWorkers, Worker, WorkerError};
 use crate::{Kernel, ServiceError, ServiceResult};
 
 mod queue;
+mod run;
 pub(crate) use queue::Queue;
 
 const PROBE_ROOT: &str = "67fd3f8b225031ddc3b66a70776ded14b7aaf9a0359958fbf46a7cb107e19526";
@@ -81,6 +82,12 @@ impl Target {
             },
         )
     }
+}
+
+enum Package {
+    Absent,
+    Tools(Vec<fleet_plugins::ExtensionTool>),
+    Call(Admission),
 }
 
 struct Admission {
@@ -290,15 +297,14 @@ impl Kernel {
         let id = target.id;
         let plugins = &self.deps.plugins;
         let _guard = plugins.selection_lock().lock_owned().await;
-        let record = plugins.session_selection(id).await?.ok_or_else(refused)?;
-        let entry = plugins.get(extension).await?;
+        let record = plugins.session_selection(id).await?;
+        let entry = plugins.get(extension).await;
         let approval = record
-            .selection
-            .active_extension(&entry)
+            .as_ref()
+            .and_then(|record| record.selection.active_extension(entry.as_ref().ok()?))
             .filter(|approval| {
                 approval.id == extension && approval.allows(ExtensionOperation::Tool)
-            })
-            .ok_or_else(refused)?;
+            });
         let mut origin = Self::root_check(self.remote_control(), target.root);
         let mut retry = ToolRetry::default();
         let caller = std::future::poll_fn(|cx| {
@@ -326,6 +332,8 @@ impl Kernel {
                 "extension tools require a Fleet tool grant for this session",
             ));
         }
+        let entry = entry?;
+        let approval = approval.ok_or_else(|| ServiceError::not_found("approved extension"))?;
         let plugin = crate::plugins::plugin_ref(&entry)?;
         let scope = self
             .sessions
@@ -334,18 +342,8 @@ impl Kernel {
         Ok(Some((plugin, scope)))
     }
 
-    async fn admit_extension(
-        &self,
-        ctx: &RequestCtx,
-        target: Target,
-        extension: &str,
-        tool: &str,
-        arguments: &Value,
-    ) -> ServiceResult<Admission> {
-        self.admit_package(ctx, target, extension, tool, arguments, |approval| {
-            approval.id == "probe" && approval.digest == PROBE_ROOT
-        })
-        .await
+    fn pinned(approval: &ExtensionConsent) -> bool {
+        approval.id == "probe" && approval.digest == PROBE_ROOT
     }
 
     async fn admit_package(
@@ -353,17 +351,20 @@ impl Kernel {
         ctx: &RequestCtx,
         target: Target,
         extension: &str,
-        tool: &str,
+        tool: Option<String>,
         arguments: &Value,
         pinned: fn(&ExtensionConsent) -> bool,
-    ) -> ServiceResult<Admission> {
+    ) -> ServiceResult<Package> {
         let read = self.read_package(ctx, target, extension, tool, arguments, pinned);
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => Err(refused()),
             () = self.deps.shutdown.cancelled() => Err(queue::busy()),
             () = tokio::time::sleep_until(target.deadline) => Err(queue::busy()),
-            result = read => result,
+            result = read => result.map_err(|error| match error.code {
+                ErrorCode::NotFound => refused(),
+                _ => error,
+            }),
         }
     }
 
@@ -372,10 +373,10 @@ impl Kernel {
         ctx: &RequestCtx,
         target: Target,
         extension: &str,
-        tool: &str,
+        tool: Option<String>,
         arguments: &Value,
         pinned: fn(&ExtensionConsent) -> bool,
-    ) -> ServiceResult<Admission> {
+    ) -> ServiceResult<Package> {
         static NEXT_ACTIVATION: AtomicU64 = AtomicU64::new(1);
         if !arguments.is_object() {
             return Err(refused());
@@ -388,32 +389,50 @@ impl Kernel {
             .map_err(|_| refused())?;
         let approved = self
             .approved_extension(ctx, target, extension, epoch, Some(activation))
-            .await?;
+            .await;
+        let approved = match approved {
+            Ok(approved) if pinned(&approved.1.approval) => approved,
+            Err(error) if error.code != ErrorCode::NotFound => return Err(error),
+            _ if tool.is_none() => return Ok(Package::Absent),
+            _ => return Err(refused()),
+        };
         if self.is_shutting_down() {
             return Err(ServiceError::unavailable("daemon is stopping").not_sent());
-        }
-        if !pinned(&approved.1.approval) {
-            return Err(refused());
         }
         let owner = target.id;
         let mut charge = self.queue().reserve(extension, owner)?;
         let mut encoded = Vec::new();
         let output = (&mut encoded).limit(fleet_protocol::extension::MAX_FRAME);
-        serde_json::to_writer(output.writer(), arguments).map_err(|_| queue::busy())?;
+        serde_json::to_writer(output.writer(), arguments)
+            .map_err(|_| ServiceError::invalid("argument size"))?;
         encoded.shrink_to_fit();
         let size = encoded.len();
         let arguments = String::from_utf8(encoded).map_err(|_| refused())?;
         let store = self.deps.plugins.store().clone();
         let name = extension.to_owned();
-        let requested = tool.to_owned();
-        let (component, tool, approved, charge) = tokio::task::spawn_blocking(move || {
+        if Instant::now() >= target.deadline {
+            return Err(queue::busy());
+        }
+        let (package, approved) = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             tokio::runtime::Handle::current().block_on(tests::DURING_READ.pause(owner));
             let (plugin, scope) = &approved;
+            let Some(requested) = tool else {
+                let tools = store.extension_tools(plugin, &name, &scope.approval.grants)?;
+                return Some((Package::Tools(tools), approved));
+            };
             let component =
                 store.extension_tool(plugin, &name, &scope.approval.grants, &requested)?;
             charge.shrink(component.len() + size);
-            Some((component, requested, approved, charge))
+            let call = Admission {
+                target,
+                scope: Arc::clone(scope),
+                component,
+                tool: requested,
+                arguments,
+                charge,
+            };
+            Some((Package::Call(call), approved))
         })
         .await
         .map_err(|_| ServiceError::unavailable("extension read failed"))?
@@ -426,14 +445,10 @@ impl Kernel {
         if plugin != approved.0 || !Arc::ptr_eq(&scope, &approved.1) {
             return Err(refused());
         }
-        Ok(Admission {
-            target,
-            scope,
-            component,
-            tool,
-            arguments,
-            charge,
-        })
+        if Instant::now() >= target.deadline {
+            return Err(queue::busy());
+        }
+        Ok(package)
     }
 }
 
@@ -727,15 +742,12 @@ impl Dispatch {
         job: Job,
     ) -> Result<Value, WorkerError> {
         let call = job.call;
-        let denied = WorkerError::Denied {
-            may_have_run: false,
-        };
         let key = json!({"session": call.target.generation, "activation": call.scope.activation});
         let request = json!({"op": "invoke", "scope": key,
             "operation": {"op": "call-tool", "name": call.tool, "arguments_json": call.arguments}});
         let frame = json!({"id": u64::MAX, "request": request});
         if frame.to_string().len() >= fleet_protocol::extension::MAX_FRAME {
-            return Err(denied);
+            return Err(WorkerError::InvalidInput);
         }
         let caller = CallerCheck {
             kernel: &job.kernel,

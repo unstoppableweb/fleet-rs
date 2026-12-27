@@ -119,7 +119,7 @@ fn answer(body: &str, extra: &str) -> String {
     format!("/usr/bin/head -c 1 >/dev/null\n{}", print(body, extra))
 }
 
-/// A worker that accepts a one-byte component and then runs `then`. It copies all
+/// A worker that accepts a single chunk and then runs `then`. It copies all
 /// input to `<program>.in`.
 struct Script {
     dir: tempfile::TempDir,
@@ -127,12 +127,19 @@ struct Script {
 
 impl Script {
     fn new(then: &str) -> Self {
+        Self::for_component(then, b"x")
+    }
+
+    fn for_component(then: &str, component: &[u8]) -> Self {
         let mut codec = FrameCodec::with_max_frame_len(MAX_FRAME);
-        let digest = HEXLOWER.encode(&Sha256::digest(b"x"));
+        let digest = HEXLOWER.encode(&Sha256::digest(component));
         let mut body = String::from("#!/bin/sh\n");
         for (id, request) in [
-            (1, json!({"op": "begin", "size": 1, "sha256": digest})),
-            (2, json!({"op": "chunk", "data": "eA=="})),
+            (
+                1,
+                json!({"op": "begin", "size": component.len(), "sha256": digest}),
+            ),
+            (2, json!({"op": "chunk", "data": BASE64.encode(component)})),
             (3, json!({"op": "compile"})),
         ] {
             let request = json!({"id": id, "request": request});
@@ -204,7 +211,7 @@ pub(crate) fn silent_invoke(
     id: fleet_core::SessionId,
 ) -> (ExtWorkers, impl Future<Output = SilentInvoke>) {
     let open = answer(r#"{"id":4,"reply":{"ok":true}}"#, "");
-    let script = Script::new(&(open + "exec /bin/cat 3>&1 >> \"$0.in\""));
+    let script = Script::for_component(&(open + "exec /bin/cat 3>&1 >> \"$0.in\""), GUEST);
     let (sent, release) = INVOKE_SENT.arm(id);
     (workers(&script.program()), async move {
         let shared = sent.await.unwrap().upgrade().unwrap();
