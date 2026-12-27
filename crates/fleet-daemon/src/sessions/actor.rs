@@ -296,6 +296,8 @@ pub(super) enum ClosePolicy {
     },
 }
 
+type KeptEnd = Box<dyn FnOnce(&super::hooks::SharedHooks, Option<OwnedEnd>) + Send>;
+
 /// Start a turn.
 pub(super) struct StartTurnCmd {
     pub(super) send: Option<super::OwnedSend>,
@@ -1495,6 +1497,8 @@ pub(super) struct Actor {
     provider_unfenced: bool,
     closed_uncharged: Option<TurnId>,
     closing_owned_end: Option<Box<OwnedEnd>>,
+    /// Gives the end of a turn with its proof to the hooks, if the close that kept it is refused.
+    kept_end: Option<KeptEnd>,
     person_waits: bool,
     report_steer: Option<Box<PendingReportSteer>>,
     unresolved_report_turn: Option<TurnId>,
@@ -1801,6 +1805,7 @@ impl Actor {
             provider_unfenced: false,
             closed_uncharged: None,
             closing_owned_end: None,
+            kept_end: None,
             person_waits: false,
             report_steer: None,
             unresolved_report_turn: None,
@@ -1918,7 +1923,9 @@ impl Actor {
         Box::pin(self.begin()).await;
         while !self.finished {
             // Also after a refused close.
-            self.tell_own_end(self.closing.is_none());
+            if self.closing.is_none() {
+                self.tell_kept_ends();
+            }
             // Questions are asked and settled on many paths; recount before
             // each message (so also after `begin`, a fault stop and a queued
             // compaction), and publish the row only when the set moved. The
@@ -10795,12 +10802,9 @@ impl Actor {
             self.own_end = Some(answer);
             self.tell_own_end(self.closing.is_none());
         }
-        if !provider_end
-            && !defer_owned_end
-            && let Some(hooks) = self.env.hooks()
-        {
+        if !provider_end && let Some(hooks) = self.env.hooks() {
             let parent = self.live.row.lock().parent;
-            let closing = self.closing.is_some();
+            let closing = self.closing.is_some() && !defer_owned_end;
             self.cut_turn |= closing;
             let event = TurnEnd {
                 session: self.id,
@@ -10816,13 +10820,21 @@ impl Actor {
                 report_wait_close: self.closing_report_wait(),
                 background,
             };
-            if let Some((models, effort, settings)) = capacity {
-                let harness = self.live.row.lock().harness.clone();
-                let route = (native_sign_in, self.live.route_digest);
-                hooks.capacity_turn_ended(event, harness, models, effort, settings, route);
-            } else {
-                hooks.turn_ended(event);
+            let harness = self.live.row.lock().harness.clone();
+            let route = (native_sign_in, self.live.route_digest);
+            let tell = move |hooks: &super::hooks::SharedHooks, event| match capacity {
+                Some((models, effort, settings)) => {
+                    hooks.capacity_turn_ended(event, harness, models, effort, settings, route);
+                }
+                None => hooks.turn_ended(event),
+            };
+            if defer_owned_end {
+                self.kept_end = Some(Box::new(move |hooks, owned| {
+                    tell(hooks, TurnEnd { owned, ..event });
+                }));
+                return;
             }
+            tell(hooks, event);
             if uncharged_released {
                 hooks.uncharged_turn_released(self.id, turn, true);
             }
@@ -12285,6 +12297,20 @@ impl Actor {
         if report_wait && confirmed {
             self.reg.unregister();
         }
+    }
+
+    /// What a close kept for the exit. The close is refused, or there was none.
+    fn tell_kept_ends(&mut self) {
+        (self.cut_turn, self.person_waits) = (false, false);
+        if let Some(hooks) = self.env.hooks() {
+            if let Some(tell) = self.kept_end.take() {
+                tell(hooks, self.closing_owned_end.take().map(|end| *end));
+            }
+            if let Some(turn) = self.closed_uncharged.take() {
+                hooks.uncharged_turn_released(self.id, turn, true);
+            }
+        }
+        self.tell_own_end(true);
     }
 
     /// Gives the end of the agent's own turn to the broker, which then looks at all that waits.
