@@ -1490,7 +1490,7 @@ daemon restart without a persisted counter or deleted-child records.
     path with the creator's provenance (`Human` for a client's record), so a parked
     session resumes and a person's record reopens a stopped one; a `System`
     record lets held delegate reports lead it (`TurnPlan.held_first`, as the
-    restart continuation). A due send waits in line, still `pending` and
+    restart continuation), but not the retry of a usage-limit stop. A due send waits in line, still `pending` and
     without a delivery slot, while its session is getting another scheduled
     send (one per session at a time, so two due together go one after the
     other), is settling (starting, resuming or closing: every send waits,
@@ -10484,7 +10484,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   - *Notices* are batched `Limits.notice_quiet` (750 ms) after the latest,
     `notice_cap` (2.5 s) after the first. Idle parent: a turn with
     `Provenance::DelegateNotice{child}`; busy: normally delivered when its turn ends,
-    except while the turn sits in its harness's **native wait** for its own
+    except (not in the retry after a usage limit, see "Reports at a usage limit")
+    while the turn sits in its harness's **native wait** for its own
     sub-agents (`NATIVE_WAIT_TOOL`, Codex's `collab_wait`, which no fleet
     notice ends, so that turn end never comes): then the notice is steered
     into the running turn (headed `[delegate update]`, not as the person:
@@ -10675,8 +10676,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     tab with such a stop gets no turn for reports. Fleet looks at the start of a
     delivery and again, with the live row, when the store accepts the input. The
     reports stay in the batch as news, and the next turn that takes reports
-    carries them. That is a turn of the person or the automatic retry after the
-    limit; a retry that fails at the limit again still uses them up.
+    carries them. The automatic retry after the limit takes none, because it can
+    come to the limit again: it carries no reports, and Fleet steers none into it,
+    not even in a native wait (`Live::limit_retry`). When it ends and no limit is
+    open, all reports that wait become news, also one that loads later
+    (`on_cutover_turn_end`), and one turn brings them. After a retry that fails at
+    the limit they wait as before. A message of the person carries reports at each
+    time. A restart during the retry leaves them unread, and the continuation of
+    the cut turn takes them.
   - *Order after a restart.* The recovery task (`resume_interrupted`) holds the
     order of the continuations. It works by depth, so a parent is continued
     before its delegates. The `interrupted` record of a session says that its

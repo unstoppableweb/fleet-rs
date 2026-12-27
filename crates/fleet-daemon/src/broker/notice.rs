@@ -863,6 +863,12 @@ impl Inner {
         } else {
             None
         };
+        // The retry can come to the limit again, and a report in it would be used up.
+        if let SessionState::Running { turn } = row.state
+            && self.sessions.limit_retry(parent) == Some(turn)
+        {
+            return Delivery::Later;
+        }
         let steer = match row.state {
             // A user's tab is never resumed for a notice; a delegate that is
             // waiting for its delegates would otherwise never hear them.

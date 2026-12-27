@@ -1283,6 +1283,14 @@ impl Notices {
         }
     }
 
+    /// The reports that wait for the person are news too.
+    pub(super) fn release_reports(&mut self) {
+        let held = |e: &&mut NoticeEntry| e.hold == Hold::ForPerson && e.told.is_none();
+        for e in self.entries.iter_mut().filter(held) {
+            e.hold = Hold::No;
+        }
+    }
+
     /// The reopen is over: what settled during it is news now. Whether
     /// anything changed.
     pub(crate) fn opened(&mut self, busy_steer_at: Option<Instant>) -> bool {

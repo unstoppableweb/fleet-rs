@@ -2511,6 +2511,10 @@ impl SessionManager {
         self.env.index.live(id).map(|live| live.shown_row())
     }
 
+    pub(crate) fn limit_retry(&self, id: SessionId) -> Option<TurnId> {
+        *self.env.index.live(id)?.limit_retry.lock()
+    }
+
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             if &live.generation != actor || !live.idle_without_input() {

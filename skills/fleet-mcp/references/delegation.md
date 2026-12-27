@@ -50,7 +50,8 @@ cannot grant consent or change an extension mode.
    turn runs, a notice normally waits for it to end. Codex's native `collab_wait`
    is disabled by default and cannot wait for Fleet delegates. If an older session
    or an override leaves a turn in that wait, Fleet steers the notice into the
-   turn, headed `[delegate update]`.
+   turn, headed `[delegate update]`. The automatic retry after a usage limit gets
+   no notice: it comes when that turn has ended and the limit is over.
    If your session cannot accept steering, end your turn after launching delegates so Fleet can deliver their completion notices.
    Each notice ends with how many of your delegates are still running. If the count is
    zero, you can use `fleet_delegates` and `fleet_delegate_output` to inspect any results

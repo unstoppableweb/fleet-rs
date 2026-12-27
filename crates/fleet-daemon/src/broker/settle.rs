@@ -498,6 +498,18 @@ impl Inner {
             if self.gates.skip_mail_end_wake.take(child) {
                 return;
             }
+            let limit = fleet_core::model::InterruptionCause::UsageLimit;
+            let free = |row: Session| row.interrupted.is_none_or(|stop| stop.cause != limit);
+            // The retry after a usage limit worked: the agent can finish a turn again.
+            if self.sessions.limit_retry(child) == Some(ev.turn)
+                && self.sessions.live_row(child).is_some_and(free)
+            {
+                if let Some(batch) = self.state.lock().notices.get_mut(&child) {
+                    batch.release_reports();
+                }
+                self.arm_notice(child);
+                self.repin(child);
+            }
             self.after_idle(child);
         }
     }
@@ -3240,6 +3252,8 @@ impl Inner {
                 entry.hold = if wakes && (result || super::notice::left_by_restart(&entry)) {
                     st.hold_startup_wake(parent);
                     Hold::UntilOpen
+                } else if self.sessions.limit_retry(parent).is_some() {
+                    Hold::UntilOpen // after the retry, see `on_cutover_turn_end`
                 } else {
                     Hold::ForPerson
                 };

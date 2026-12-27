@@ -289,6 +289,8 @@ pub(super) struct Live {
     /// sub-agents ([`NATIVE_WAIT_TOOL`](fleet_core::event::NATIVE_WAIT_TOOL)).
     /// Only the actor writes it.
     pub(super) native_wait: AtomicBool,
+    /// The last automatic retry after a usage limit. Only the actor writes it.
+    pub(super) limit_retry: Mutex<Option<fleet_core::TurnId>>,
     /// Reasons the broker wants this session kept (set by the broker): a
     /// top-level session waiting for its delegates, a notice still to be
     /// delivered. While above zero it is never evicted or idle-parked. An
@@ -540,6 +542,7 @@ impl Live {
             jobs_revoked: AtomicBool::new(false),
             background_truncated: AtomicBool::new(false),
             native_wait: AtomicBool::new(false),
+            limit_retry: Mutex::default(),
             delegates: AtomicU32::new(delegates),
             row: Mutex::new(session),
             provisional: Mutex::new(None),

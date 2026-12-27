@@ -3402,6 +3402,7 @@ impl Actor {
             let row = self.live.row.lock();
             if let Some(guard) = usage_stop {
                 guard.check(&row)?;
+                *self.live.limit_retry.lock() = Some(turn);
             }
             (
                 row.hidden,
@@ -3594,7 +3595,7 @@ impl Actor {
             // can obscure a local refusal or cause a deferred restart.
             let prepared = if capacity_retry {
                 super::PreparedTurn::unchanged(input)
-            } else if held_first {
+            } else if held_first && usage_stop.is_none() {
                 self.env
                     .prepare_restart_turn(self.id, input, self.live.autonomy().ceiling)
             } else {
@@ -3945,6 +3946,7 @@ impl Actor {
         }
         if let Some(guard) = first.usage_stop {
             guard.check(&self.live.row.lock())?;
+            *self.live.limit_retry.lock() = Some(first.turn);
         }
         let guard = if let Some(epoch) = first.choice_authority {
             let original = first.guard;

@@ -30040,6 +30040,146 @@ async fn reports_that_come_after_the_reopen_are_news_like_other_reports() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Starts the automatic retry of the usage-limit stop of `tab`, as the scheduler does.
+async fn start_retry(rig: &Rig, tab: SessionId, text: &str) -> TurnId {
+    let row = rig.kernel.sessions.get(tab).await.unwrap();
+    let guard = crate::sessions::UsageStopGuard {
+        schedule: fleet_core::ScheduledSendId::new(),
+        stop_at: row.interrupted.expect("an open stop").at,
+    };
+    let turn = TurnId::new();
+    let ctx = RequestCtx::internal();
+    let options = fleet_protocol::request::SendOptions::default();
+    let sent = rig.kernel.sessions.send_turn_scheduled_guarded(
+        &ctx,
+        tab,
+        TurnInput::text(text),
+        &options,
+        fleet_core::event::Provenance::System,
+        turn,
+        (None, Some(guard)),
+        false,
+    );
+    assert_eq!(Box::pin(sent).await.unwrap(), turn);
+    turn
+}
+
+/// The automatic retry after a usage limit carries no report. When it fails at
+/// the limit again, the report still waits. When it works, one turn brings it.
+#[tokio::test]
+async fn a_report_waits_until_a_retry_after_a_usage_limit_works() {
+    for parked in [false, true] {
+        Box::pin(retry_two_times(parked)).await;
+    }
+}
+
+async fn retry_two_times(parked: bool) {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let inner = rig.inner();
+    let store = &inner.deps.store;
+    let tab = rig.root().await;
+    let child = rig.root().await;
+    rig.person_writes(tab, "!limit 100\n!fail limit").await;
+    limit_stop(&rig, tab).await;
+    if parked {
+        rig.kernel.sessions.park(tab).await.unwrap();
+    }
+    let report = commit_test_report(inner, tab, child).await;
+    rig.report(tab, child);
+
+    let failing = "!limit 100\n!fail again";
+    let turn = start_retry(&rig, tab, failing).await;
+    rig.turn_ended(tab, turn).await;
+    limit_stop(&rig, tab).await;
+    let texts = turn_texts(&rig, tab, 2).await;
+    assert_eq!(texts[1], failing, "parked={parked}");
+    assert!(accepted_test_report(store, report).await.is_none());
+    assert_eq!(rig.queued(tab), [child]);
+    assert_eq!(only_waits(&rig, tab), parked, "it waits as before");
+    assert_eq!(inner.deliver_now(tab).await, Some(Delivery::Held));
+
+    rig.set_notice_quiet(0).await;
+    let turn = start_retry(&rig, tab, "go on").await;
+    rig.turn_ended(tab, turn).await;
+    let texts = turn_texts(&rig, tab, 4).await;
+    assert_eq!(texts[2], "go on", "parked={parked}");
+    let result = format!("({child}) finished: completed");
+    assert_eq!(texts[3].matches(&result).count(), 1, "{texts:?}");
+    assert!(accepted_test_report(store, report).await.is_some());
+    assert_eq!(rig.queued(tab).len(), 0);
+    rig.kernel.shutdown().await;
+}
+
+/// A report comes while the retry waits for its own sub-agents. Fleet does not
+/// steer it into that turn, because the turn then comes to the limit again.
+#[tokio::test]
+async fn a_report_is_not_steered_into_a_retry_after_a_usage_limit() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let store = &inner.deps.store;
+    let tab = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    let child = Box::pin(rig.root()).await;
+    rig.person_writes(tab, "!limit 100\n!fail limit").await;
+    limit_stop(&rig, tab).await;
+    let text = "!wait\n!limit 100\n!fail again";
+    let turn = Box::pin(start_retry(&rig, tab, text)).await;
+    Box::pin(wait_for("the native wait", || async {
+        rig.kernel.sessions.in_native_wait(tab).then_some(())
+    }))
+    .await;
+    let report = Box::pin(commit_test_report(inner, tab, child)).await;
+    rig.report(tab, child);
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Later));
+
+    let steer = TurnInput::text("finish the turn");
+    rig.kernel.sessions.steer(tab, steer).await.unwrap();
+    rig.turn_ended(tab, turn).await;
+    limit_stop(&rig, tab).await;
+    rig.actor_idle(tab).await;
+    drain_broker_events(inner).await;
+    assert!(accepted_test_report(store, report).await.is_none());
+    assert_eq!(rig.queued(tab), [child]);
+    let texts = rig.user_texts(tab).await.concat();
+    assert!(!texts.contains(&child.to_string()), "{texts}");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The load of the reports hangs until the retry that opened the tab has worked.
+/// The report is news then, and one turn brings it.
+#[tokio::test]
+async fn a_report_that_loads_after_a_retry_that_worked_is_news() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let store = &inner.deps.store;
+    let tab = Box::pin(rig.root()).await;
+    let child = Box::pin(rig.root()).await;
+    rig.person_writes(tab, "!limit 100\n!fail limit").await;
+    limit_stop(&rig, tab).await;
+    Box::pin(rig.kernel.sessions.park(tab)).await.unwrap();
+    let report = Box::pin(commit_test_report(inner, tab, child)).await;
+    let (reached, go) = inner.gates.load_read.arm(tab);
+    let (turn, ()) = tokio::join!(Box::pin(start_retry(&rig, tab, "go on")), async {
+        reached.await.unwrap();
+        pass_the_load_limit().await;
+    });
+    rig.turn_ended(tab, turn).await;
+    Box::pin(turn_texts(&rig, tab, 2)).await;
+    assert!(loads(&rig, tab), "the load still hangs");
+    assert_eq!(rig.queued(tab).len(), 0);
+
+    rig.set_notice_quiet(0).await;
+    go.send(()).unwrap();
+    let texts = Box::pin(turn_texts(&rig, tab, 3)).await;
+    let result = format!("({child}) finished: completed");
+    assert_eq!(texts[2].matches(&result).count(), 1, "{texts:?}");
+    assert!(accepted_test_report(store, report).await.is_some());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// The read of the row of a tab hangs. The open goes on after the limit, for a
 /// message and for recovery. Only the automatic wake is lost: the report stays
 /// unread, and the next message of the person has it.
