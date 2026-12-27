@@ -10123,7 +10123,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   keeps that mark when it goes back into the queue, so a later loss is always
   `delivery_unknown`. The notice starts no turn. It is posted once, without a
   second try. Queued mail is in memory only: a crash or a restart loses it, and
-  at a shutdown the notice can be missing. A message whose turn is stored
+  at a shutdown the notice can be missing. So from the start of a shutdown
+  (`Kernel::shutdown`) `fleet_send_message` queues nothing. It refuses the message
+  with a retryable error that says that nothing was sent. The check is under the
+  lock of the queue. Mail that was queued before, also while `fleetd` waits for its
+  pre-shutdown hook, is still lost. A message whose turn is stored
   before the agent refuses it can also be lost without a notice.
   Dropped mail logs at `warn` on `fleet::audit`, without message text:
   mail outside its sender's reach logs sender, target and the floor and

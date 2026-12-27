@@ -1860,7 +1860,7 @@ impl State {
                 }
                 Job::Resume(j) if j.restart.is_some() => {
                     return Err(ToolError::conflict(
-                        "delegate is queued for restart recovery; retry the follow-up once it starts",
+                        "delegate is queued for restart recovery; nothing was sent: retry the follow-up once it starts",
                     ));
                 }
                 Job::Resume(j) => &mut j.text,
