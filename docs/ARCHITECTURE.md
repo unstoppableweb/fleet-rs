@@ -4613,6 +4613,46 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   (the full-disk drill's 8 MB image is such a volume). Durability is unchanged:
   `synchronous=NORMAL`, a commit survives a process kill, the checkpointer syncs
   before it copies. Measurements: `docs/perf/scale.md`, "Store writer".
+- **The daily copy** (`fleet-store`'s `copy`, `fleet-daemon`'s `daily_copy`).
+  A copy of the database from outside can stop fleetd for more than a minute,
+  so fleetd makes one itself: `VACUUM INTO` on a read-only connection of its
+  own, in one blocking thread. It holds one read view, from its start.
+  - *Who starts it.* Only `[daemon] daily_copy = "HH:MM"` (local time, off by
+    default, read at start). There is no request and no tool for it.
+  - *When.* When today's `HH:MM` has passed and no copy was taken since then,
+    by the date of the file. fleetd looks first 30 minutes after its start and
+    then each minute. So a time that passed while the computer slept or fleetd
+    was off gives one copy later on the same local date. A time that was missed
+    on an earlier date is not made up. After a full disk or a large log the
+    next try is 6 hours later. After another failure it is at the next daily
+    time.
+  - *One lock* (`Counters::copying`) means that a copy runs. No second one
+    starts, the checkpointer runs `PASSIVE` only (a `RESTART` cannot end
+    before the copy lets go of its view, and would only stop the writer), and
+    the close of the store waits for it. The close sets a stop mark first,
+    which the copy reads at every 1,000 SQLite steps (a few milliseconds).
+    Only a sync of the file to the disk cannot be cut short. After that, the
+    final checkpoint moves the whole log of that time to the database, 4 GB at
+    most. This can take longer than the 30 s that `fleet daemon stop` waits;
+    no data is lost.
+  - *A power loss.* While a copy runs, no checkpoint syncs the log. So a power
+    loss can lose more of the last commits than at other times, at most those
+    since the start of the copy. The end of the process loses none.
+  - *Limits.* Before the start: free disk of 1.2 times the database plus
+    20 GB, and a log of at most 128 MB. While it runs, one look each second:
+    20 GB free, and a log of at most 4 GB, which grows in that time.
+  - *The file.* `copies/fleet.db` in the data folder. It is written as
+    `fleet.db.part`, created empty with mode 0600 in a folder with mode 0700,
+    and renamed when it is complete. So one finished copy exists, and it stays
+    when a new one fails. A reader that has the old file open reads on. Each
+    failure, each new try and each start removes `fleet.db.part` and its
+    `-journal`, by these names only. The file date is the time of the view.
+    When the setting is taken out, the last copy stays; the person deletes it.
+  - *Status.* `DaemonStatus.store_copy` (additive): `path`, `taken_at`,
+    `bytes`, `failed`, `failed_at`. The first three come from the file, the
+    last two are in memory only.
+  - The copy holds everything that `fleet.db` holds, transcripts too. Windows
+    makes no copy: each try is refused and the status says why.
 - Tables: `projects`, `worktrees`, `sessions`, `turns`, `items` (upsert by
   `(session_id,item_id)`; JSON or msgpack blob + small indexed columns),
   `delegations`, `operations` (ledger of accepted work with idempotency key +

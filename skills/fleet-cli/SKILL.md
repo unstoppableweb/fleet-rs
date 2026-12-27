@@ -2101,6 +2101,40 @@ fleet daemon limits set --notice-quiet reset           # forget the stored value
   `reset` back to a looser value included, is refused with `Unauthorized` and the whole
   request changes nothing. Ask the person to raise a limit.
 
+## Daily copy of fleet's database
+
+Never copy `$FLEET_HOME/fleet.db` yourself, not even with a clone: this can stop all of
+fleet for more than a minute. fleetd can make one copy a day. Only the person turns it on,
+in `$FLEET_HOME/config.toml`; no command, request or tool starts a copy:
+
+```toml
+[daemon]
+daily_copy = "03:00"   # local time; off when absent; read when fleetd starts
+```
+
+- `fleet daemon status` shows the path, the time and the size of the finished copy
+  (`store copy`), and the time and the reason of the last failure (`no new copy`). With
+  `--json` they are in `store_copy`: `path`, `taken_at` (milliseconds since 1970; the copy
+  shows the database at this time), `bytes`, `failed`, `failed_at`. `path` is `null` while
+  there is no finished copy. Take the path from there.
+- Open the copy as `file:<path>?immutable=1`, never for writing: a `-wal` or `-journal` file
+  beside it would be read together with the next copy. A new copy replaces the file, and a
+  reader that has the old one open reads it to its end.
+- If the Mac sleeps at the set time, or fleetd starts after it, the copy comes one time at
+  the next safe moment of the same day: 30 minutes after a start of fleetd, about a minute
+  after a wake-up. A time that was missed on an earlier day is not made up. So take an early
+  time: with `23:30`, a Mac that sleeps from 23:00 to the morning never makes a copy.
+- One finished copy stays, and the new one replaces it only when it is complete. So for some
+  minutes there are two. A copy starts only with free disk of 1.2 times the database plus
+  20 GB. It ends early when less than 20 GB are free or the log of the database passes 4 GB;
+  the next try is 6 hours later.
+- fleetd ends a running copy when it stops. It then moves the log of that time to the
+  database, 4 GB at most, so the stop can take longer than the 30 seconds that
+  `fleet daemon stop` waits. No data is lost: wait, and do not kill fleetd.
+- While a copy runs, a power loss can lose more of the last changes than at other times.
+- When the setting is taken out, the last copy stays on the disk. The person deletes it.
+- The copy is as private as the database: it has all transcripts. Windows makes no copy.
+
 ## Tabs
 
 `fleet tabs <worktree>` lists a worktree's top-level sessions in order (`--closed`
