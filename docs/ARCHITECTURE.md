@@ -11877,6 +11877,9 @@ JSON object or `-` for stdin. Read at most 1 MiB plus one byte to detect
 excess input. A person adds `--session <ID>` to each form. The daemon checks
 the caller and target. Warn on stderr before use that a store can reopen
 empty. Keep results on stdout. `--json` changes the format, not the status.
+Identify `run ext` from the arguments, not the program name or usage text.
+Report syntax errors with a fixed message. If stdout fails, report the
+write failure on stderr in the selected format. Keep the known exit status.
 
 Exit 0 for success, 1 for a known tool error, 2 for invalid input, 3 for
 unavailability before execution and 4 for refusal. If the connection fails

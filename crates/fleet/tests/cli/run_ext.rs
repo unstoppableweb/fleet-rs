@@ -56,6 +56,36 @@ fn usage_is_private_and_never_starts_a_daemon() {
 }
 
 #[test]
+fn syntax_errors_do_not_depend_on_the_program_name_or_usage_text() {
+    use std::os::unix::{ffi::OsStrExt as _, process::CommandExt as _};
+
+    let fleet = Fleet::new();
+    for json in [false, true] {
+        for invalid in [b"--private".as_slice(), b"private\xff"] {
+            let mut cmd = fleet.cmd(&["--home", "run", "run", "--no-start", "ext"]);
+            cmd.arg0("renamed");
+            if json {
+                cmd.arg("--json");
+            }
+            let output = cmd
+                .arg(std::ffi::OsStr::from_bytes(invalid))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2));
+            assert_eq!(output.stdout, b"");
+            if json {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&output.stderr).unwrap(),
+                    json!({"code":2,"message":INVALID})
+                );
+            } else {
+                assert_eq!(output.stderr, format!("{INVALID}\n").as_bytes());
+            }
+        }
+    }
+}
+
+#[test]
 fn stdin_consumes_at_most_one_probe_byte() {
     let fleet = Fleet::new();
     let mut file = std::fs::File::create_new(fleet.home.path().join("input")).unwrap();
@@ -262,6 +292,50 @@ async fn typed_failures_have_fixed_diagnostics() {
 }
 
 #[tokio::test]
+async fn failed_stdout_preserves_the_tool_status() {
+    use std::os::{fd::OwnedFd, unix::net::UnixDatagram};
+
+    for (args, is_error) in [(CALL.to_vec(), true), ([&["--json"], CALL].concat(), false)] {
+        let response =
+            reply(&json!({"kind":"result","text":"private","is_error":is_error,"temporary":true}));
+        let output = run_with_contract_daemon(
+            &args,
+            Manifest::current(),
+            [(call(), response)],
+            async |mut cmd| {
+                if is_error {
+                    let (reader, writer) = std::io::pipe().unwrap();
+                    drop(reader);
+                    cmd.stdout(writer);
+                } else {
+                    cmd.stdout(OwnedFd::from(UnixDatagram::unbound().unwrap()));
+                }
+                cmd.spawn().unwrap().wait_with_output().await.unwrap()
+            },
+        )
+        .await;
+        let message = "Cannot write extension output. Do not repeat the call.";
+        assert_eq!(output.status.code(), Some(i32::from(is_error)));
+        if is_error {
+            assert_eq!(output.stderr, format!("{WARNING}\n{message}\n").as_bytes());
+        } else {
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let lines: Vec<Value> = stderr
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    json!({"code":0,"message":WARNING}),
+                    json!({"code":0,"message":message})
+                ]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_lost_answer_never_replays_the_call() {
     for (args, code, message) in [(&["run", "ext"][..], 3, UNAVAILABLE), (CALL, 5, UNKNOWN)] {
         let output = run_with_scripted_daemon(
@@ -269,9 +343,24 @@ async fn a_lost_answer_never_replays_the_call() {
             Manifest::current(),
             async |mut cmd| cmd.output().await.unwrap(),
             async |mut peer, _| {
+                use fleet_protocol::ClientMessage;
+                use futures::StreamExt as _;
+                use tokio::io::AsyncWriteExt as _;
+
+                let ClientMessage::Request(frame) = peer.next().await.unwrap().unwrap().unwrap()
+                else {
+                    panic!("expected one request");
+                };
+                let expected = if code == 5 {
+                    call()
+                } else {
+                    request(&json!({"kind":"list"}))
+                };
+                assert_eq!(frame.body, expected);
+                peer.get_mut().shutdown().await.unwrap();
                 assert!(matches!(
-                    futures::StreamExt::next(&mut peer).await,
-                    Some(Ok(Ok(fleet_protocol::ClientMessage::Request(_))))
+                    peer.next().await,
+                    None | Some(Ok(Ok(ClientMessage::Goodbye)))
                 ));
             },
         )

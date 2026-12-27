@@ -4114,7 +4114,7 @@ async fn run_with_scripted_daemon<T>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let serve = async move {
+    let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
         let mut peer = Framed::new(stream, ServerCodec::pre_auth(Codec::MessagePack));
         let ClientMessage::Hello(hello) = peer.next().await.unwrap().unwrap().unwrap() else {
@@ -4160,6 +4160,10 @@ async fn run_with_scripted_daemon<T>(
     })
     .await
     .unwrap();
+    assert_eq!(
+        listener.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     output
 }
 

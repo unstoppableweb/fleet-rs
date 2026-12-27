@@ -105,7 +105,7 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
             arguments,
         } => {
             let request = extension_input(session, extension, tool, arguments);
-            return run_extension(ctx, request).await;
+            return Ok(run_extension(ctx, request).await);
         }
         RunCommand::Gh { command } => return Ok(github(ctx, command).await),
         RunCommand::Mcp { server: None, .. } => return list_mcp(ctx).await,
@@ -171,13 +171,10 @@ fn extension_input(
         (Some(extension), None, None) => Action::Tools { extension },
         (Some(extension), Some(tool), Some(arguments)) => {
             let bytes = input_bytes(arguments, fleet_protocol::extension::MAX_FRAME).ok()?;
-            let Value::Object(arguments) = serde_json::from_slice(&bytes).ok()? else {
-                return None;
-            };
             Action::Call {
                 extension,
                 tool,
-                arguments,
+                arguments: serde_json::from_slice(&bytes).ok()?,
             }
         }
         _ => return None,
@@ -217,16 +214,25 @@ async fn extension_reply(ctx: &Ctx, request: RunExtension) -> Ext {
     }
 }
 
-async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> Result<ExitCode> {
+async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> ExitCode {
     use crate::cli::{EXT_USAGE, EXT_WARNING};
-    use crate::render::terminal_safe;
-    use serde_json::json;
 
     let Some(request) = request else {
-        return Ok(extension_note(ctx.json, 2, EXT_USAGE));
+        return extension_note(ctx.json, 2, EXT_USAGE);
     };
     extension_note(ctx.json, 0, EXT_WARNING);
     let answer = extension_reply(ctx, request).await;
+    let code = u8::from(matches!(answer, Ext::Result { is_error: true, .. }));
+    let failure = "Cannot write extension output. Do not repeat the call.";
+    extension_output(ctx.json, answer, code)
+        .unwrap_or_else(|_| extension_note(ctx.json, code, failure))
+}
+
+fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<ExitCode> {
+    use crate::cli::EXT_USAGE;
+    use crate::render::terminal_safe;
+    use serde_json::json;
+
     let (code, message) = match answer {
         Ext::InvalidInput => (2, EXT_USAGE),
         Ext::Unavailable => (3, "Extension unavailable. The tool did not run."),
@@ -247,7 +253,7 @@ async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> Result<ExitC
             extensions,
             temporary,
         } => {
-            if ctx.json {
+            if json {
                 out::json(&json!({"extensions":extensions,"temporary":temporary}))?;
             } else {
                 for name in extensions {
@@ -257,7 +263,7 @@ async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> Result<ExitC
             return Ok(ExitCode::SUCCESS);
         }
         Ext::Tools { tools, temporary } => {
-            if ctx.json {
+            if json {
                 out::json(&json!({"tools":tools,"temporary":temporary}))?;
             } else {
                 for tool in tools {
@@ -273,15 +279,15 @@ async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> Result<ExitC
             is_error,
             temporary,
         } => {
-            if ctx.json {
+            if json {
                 out::json(&json!({"text":text,"is_error":is_error,"temporary":temporary}))?;
             } else {
                 out::line(&terminal_safe(&text))?;
             }
-            return Ok(ExitCode::from(u8::from(is_error)));
+            return Ok(ExitCode::from(status));
         }
     };
-    Ok(extension_note(ctx.json, code, message))
+    Ok(extension_note(json, code, message))
 }
 
 fn start_command(argv: Vec<String>, timeout: std::time::Duration) -> Result<BackgroundCommand> {

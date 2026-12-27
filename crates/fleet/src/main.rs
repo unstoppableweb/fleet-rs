@@ -157,15 +157,21 @@ fn parse_failed(error: &clap::Error) -> ExitCode {
         let _ = error.print();
         return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1));
     }
-    if let Some(clap::error::ContextValue::StyledStr(usage)) =
-        error.get(clap::error::ContextKind::Usage)
-        && usage.to_string().contains("fleet run ext ")
-    {
-        return cmd::extension_note(
-            std::env::args_os().any(|arg| arg == "--json"),
-            2,
-            cli::EXT_USAGE,
-        );
+    let options = || std::env::args_os().skip(1).take_while(|arg| arg != "--");
+    let mut args = options();
+    let commands = std::iter::from_fn(|| {
+        loop {
+            let arg = args.next()?;
+            if arg == "--home" || arg == "--fleetd" {
+                args.next()?;
+            } else if !arg.as_encoded_bytes().starts_with(b"-") {
+                return Some(arg);
+            }
+        }
+    });
+    if commands.take(2).eq(["run", "ext"]) {
+        let json = options().any(|arg| arg == "--json");
+        return cmd::extension_note(json, 2, cli::EXT_USAGE);
     }
     out::note(&parse_error_text(error));
     ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
