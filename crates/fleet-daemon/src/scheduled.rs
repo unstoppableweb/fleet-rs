@@ -107,6 +107,10 @@ pub(crate) const RETRY_EXHAUSTED_TEXT: &str =
     "The provider kept refusing the turn; there are no more automatic tries.";
 pub(crate) const CAPACITY_RETRY_CODE: &str = "capacity_retry";
 
+/// What the sender of a lost message can do; the second when the agent may have it.
+pub(crate) const NEXT_STEP: [&str; 2] = ["You can send it again.", "Look at its chat first."];
+const SCHEDULED_NEXT_STEP: &str = "Look at the scheduled send before you send it again.";
+
 pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
     matches!(
         notice.code.as_str(),
@@ -115,6 +119,7 @@ pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
             | "held_turn_not_sent"
             | "delivery_unknown"
             | "delegate_not_started"
+            | "scheduled_send_failed"
     )
 }
 
@@ -2148,6 +2153,9 @@ impl ScheduledSendService {
         // steers) running a turn: wait here, in line, without a slot.
         let wait = if open.sending.contains(&session) {
             Some(false)
+        } else if self.sessions.restart_refusal(session).is_some() {
+            // Before the reservation, and without the limit of a settling session.
+            Some(true)
         } else {
             match self.sessions.activity(session) {
                 Activity::Settling => Some(false),
@@ -3382,6 +3390,12 @@ impl ScheduledSendService {
         if let Some(text) = change.text {
             let before = weight(&send);
             send.set_text(text);
+            // The person took the send over, so its failure is no longer the agent's.
+            if !matches!(caller, Caller::Session(_))
+                && let Some(ScheduledCreator::Session { notify, .. }) = &mut send.creator
+            {
+                *notify = None;
+            }
             check_input(&send.input)?;
             open.room_for(send.session, false, weight(&send).saturating_sub(before))?;
         }
@@ -3711,10 +3725,12 @@ impl ScheduledSendService {
             .error
             .as_ref()
             .map_or("the cause is unknown", |e| e.message.as_str());
+        // Without words of the message: somebody else can have changed them.
+        let what = format!("Scheduled message {} to {}", send.id, send.session);
         let notice = fleet_core::event::Notice {
             severity: fleet_core::event::Severity::Warning,
             code: "scheduled_send_failed".into(),
-            message: format!("scheduled send {} failed: {reason}", send.id),
+            message: format!("{what} was not sent: {reason}. {SCHEDULED_NEXT_STEP}"),
             limit: None,
             compaction: None,
         };
