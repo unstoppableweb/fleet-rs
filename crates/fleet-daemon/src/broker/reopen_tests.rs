@@ -1951,7 +1951,9 @@ async fn mail_that_the_harness_refused_stays_and_goes_later() {
     let inner = rig.inner();
     guarded_mail(&rig, root, sender, "head");
     let refused = Err(HarnessError::Unavailable("not now".into()));
-    for reply in [refused, Ok(())] {
+    let late = Err(HarnessError::Timeout("start_turn").not_dispatched());
+    let closed = Err(HarnessError::Closed.not_dispatched());
+    for reply in [refused, late, closed, Ok(())] {
         assert_eq!(mail_queue(&rig, root), ["head"]);
         let (finished, _signal) = inner.gates.mail_finished.arm(root);
         inner.spawn_mail(root, false);

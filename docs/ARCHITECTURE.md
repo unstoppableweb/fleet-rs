@@ -10178,7 +10178,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   the outbound room first, then checks and submits synchronously, and it
   answers the daemon only after that decision. Claude: the engine reserves
   room on its writer queue, then checks (after the busy check) and queues
-  the line, and emits the turn's events after it. Codex: the handle
+  the line, and emits the turn's events after it. At its time limit the
+  handle closes the reply and looks at it one last time. A start that the
+  engine took before is sent. Any other start is "not dispatched": the engine
+  queues no line after the reply is closed. Codex: the handle
   reserves room on the connection's writer, then checks and sends
   `turn/start` under its state lock; a steer that waits in the actor for
   the Codex turn id carries its epoch and is checked in its own task when
