@@ -17,7 +17,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::time::Instant;
 
 #[cfg(not(windows))]
@@ -154,11 +153,14 @@ fn canonicalize_path_or_missing_tail(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Checks for same-user processes whose cwd or executable is inside `path`.
+/// Check for or stop same-user processes whose cwd or executable is inside `path`.
 ///
-/// The caller's process and its verified ancestors are excluded. The sweep
-/// checks process working directories and executables only (open file handles
-/// and non-cwd directory handles are outside the sweep scope).
+/// The caller's process, its verified ancestors, and on Unix its process group
+/// are excluded. On all platforms, the sweep checks process working directories
+/// and executables only (open file handles and non-cwd directory handles are
+/// outside the sweep scope). On Unix, paths are canonicalized before component-wise
+/// comparison, and matching processes receive SIGTERM, up to two seconds to
+/// exit, then SIGKILL, returning [`ProcError::HoldersRemain`] if any remain.
 /// On Windows, this function detects active or unverifiable processes holding
 /// `path` by resolving validated local volume roots, pinning and re-verifying
 /// checkout root identity (dropping the pin before returning), walking
@@ -245,7 +247,7 @@ where
 
 /// The holder sweep requires process enumeration and start-time identities.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn sweep_blocking(_: &std::path::Path, _: &Mutex<bool>) -> crate::Result<()> {
+fn stop_in<S>(_: &std::path::Path, _: S, _: &Mutex<Instant>) -> crate::Result<()> {
     Err(crate::ProcError::Unsupported("worktree holder sweep"))
 }
 
@@ -292,44 +294,41 @@ fn sort_and_dedup_holders(mut holders: Vec<HolderProcess>) -> Vec<HolderProcess>
 /// Lets a [`sweep`] signal. The drop ends that: at a time-out, a cancel or the end of the runtime.
 #[cfg(not(windows))]
 #[derive(Debug)]
-pub struct MaySignal(Arc<Mutex<bool>>);
+pub struct MaySignal(Arc<Mutex<Instant>>);
 
 #[cfg(not(windows))]
 impl Drop for MaySignal {
     fn drop(&mut self) {
-        *self.0.lock() = false;
+        *self.0.lock() = Instant::now();
     }
 }
 
 /// Stops same-user processes whose cwd or executable is inside `path`: SIGTERM, up to two seconds
-/// to exit, then SIGKILL. It leaves out this process, its ancestors and its group, and gives
-/// [`crate::ProcError::HoldersRemain`] if any remain. The work blocks, and a path that does not
+/// to exit, then SIGKILL, none after `end` or when `same` refuses the canonical `path`. It leaves
+/// out this process, its ancestors and its group. The work blocks, and a path that does not
 /// answer can hold it: run it on its own thread with a limit, and keep [`MaySignal`] meanwhile.
 #[cfg(not(windows))]
-pub fn sweep(path: std::path::PathBuf) -> (MaySignal, impl FnOnce() -> crate::Result<()> + Send) {
-    let wanted = Arc::new(Mutex::new(true));
-    let may_signal = MaySignal(Arc::clone(&wanted));
-    (may_signal, move || sweep_blocking(&path, &wanted))
+pub fn sweep(
+    path: std::path::PathBuf,
+    end: Instant,
+    same: impl Fn(&std::path::Path) -> bool + Send,
+) -> (MaySignal, impl FnOnce() -> crate::Result<()> + Send) {
+    let end = Arc::new(Mutex::new(end));
+    let may_signal = MaySignal(Arc::clone(&end));
+    (may_signal, move || stop_in(&path, same, &end))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn sweep_blocking(path: &Path, wanted: &Mutex<bool>) -> crate::Result<()> {
-    let checkout = std::fs::canonicalize(path).map_err(|source| ProcError::Io {
-        context: "canonicalizing worktree checkout",
-        source: io::Error::new(source.kind(), format!("{}: {source}", path.display())),
-    })?;
+fn stop_in(path: &Path, same: impl Fn(&Path) -> bool, end: &Mutex<Instant>) -> crate::Result<()> {
     let excluded = ancestor_pids()?;
-    sweep_found(|| platform::holders(&checkout, &excluded), wanted)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn sweep_found(
-    scan: impl Fn() -> crate::Result<Vec<ProcessIdentity>>,
-    wanted: &Mutex<bool>,
-) -> crate::Result<()> {
+    // `path` is not resolved again, and the look comes after the scan: right before the signals.
+    let scan = || {
+        let found = platform::holders(path, &excluded)?;
+        same(path).then_some(found).ok_or(ProcError::FolderReplaced)
+    };
     let initial = scan()?;
     for process in &initial {
-        signal_if_same(process, Sig::Term, wanted)?;
+        signal_if_same(process, Sig::Term, end)?;
     }
 
     // A fresh scan catches holders that survived TERM as well as processes
@@ -340,7 +339,7 @@ fn sweep_found(
         poll_holders(&scan, TERM_GRACE, TERM_POLL_INTERVAL)?
     };
     for process in &survivors {
-        signal_if_same(process, Sig::Kill, wanted)?;
+        signal_if_same(process, Sig::Kill, end)?;
     }
 
     let remaining = if survivors.is_empty() {
@@ -378,14 +377,14 @@ fn poll_holders(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn signal_if_same(process: &ProcessIdentity, sig: Sig, wanted: &Mutex<bool>) -> crate::Result<()> {
+fn signal_if_same(process: &ProcessIdentity, sig: Sig, end: &Mutex<Instant>) -> crate::Result<()> {
     if identity_matches(
         process.start_time,
         identity::process_start_time(process.pid),
     ) {
         // Locked until the signal is sent, and nothing in between can hang.
-        let wanted = wanted.lock();
-        if !*wanted {
+        let end = end.lock();
+        if Instant::now() >= *end {
             let pids = vec![process.pid];
             return Err(ProcError::HoldersRemain { pids });
         }
@@ -684,46 +683,61 @@ mod platform {
 mod late_sweep_tests {
     use super::*;
     use std::io::Read as _;
+    use std::os::unix::{fs::MetadataExt as _, process::CommandExt as _};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
 
     #[test]
-    fn a_sweep_that_wakes_up_late_signals_nothing() {
-        // It hangs in the scan before TERM, then in the scan between TERM and KILL.
-        for (hangs_at, trap) in [(1, ""), (2, "trap '' TERM; ")] {
-            let mut sh = Command::new("/bin/sh");
-            sh.args(["-c", &format!("{trap}echo; read x; exit 7")]);
-            let sh = sh.stdin(Stdio::piped()).stdout(Stdio::piped());
-            let mut child = sh.spawn().unwrap();
-            let mut started = child.stdout.take().unwrap();
-            started.read_exact(&mut [0]).unwrap();
-            let found = ProcessIdentity {
-                pid: child.id(),
-                start_time: identity::process_start_time(child.id()).unwrap(),
-                parent: std::process::id(),
-                program: "sh".into(),
-            };
+    fn a_late_sweep_and_one_of_a_replaced_folder_signal_nothing() {
+        // The sweep hangs right before TERM, or (late) between TERM and KILL.
+        for event in ["drop", "late drop", "limit", "link", "late folder"] {
+            let late = usize::from(event.starts_with("late"));
+            let trap = ["", "trap '' TERM; "][late];
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let [folder, other, aside] = ["folder", "other", "aside"].map(|name| root.join(name));
+            let programs = [(&folder, trap), (&other, "")].map(|(at, trap)| {
+                std::fs::create_dir(at).unwrap();
+                let mut sh = Command::new("/bin/sh");
+                sh.args(["-c", &format!("{trap}echo; read x; exit 7")]);
+                sh.current_dir(at).process_group(0);
+                sh.stdin(Stdio::piped()).stdout(Stdio::piped());
+                let mut sh = sh.spawn().unwrap();
+                let started = sh.stdout.as_mut().unwrap();
+                started.read_exact(&mut [0]).unwrap();
+                sh
+            });
+            let proved = std::fs::symlink_metadata(&folder).unwrap().ino();
             let (hung, hangs) = mpsc::channel();
             let (wake, wait) = mpsc::channel::<()>();
-            // Each scan hangs until the test lets it go.
-            let scan = move || {
+            let same = move |now: &Path| {
                 let _ = (hung.send(()), wait.recv());
-                Ok(vec![found.clone()])
+                std::fs::symlink_metadata(now).unwrap().ino() == proved
             };
-            let wanted = Arc::new(Mutex::new(true));
-            let may_signal = MaySignal(Arc::clone(&wanted));
-            let sweep = std::thread::spawn(move || sweep_found(scan, &wanted));
-            for _ in 1..hangs_at {
+            let limit = Duration::from_secs(if event == "limit" { 0 } else { 600 });
+            let (may_signal, work) = sweep(folder.clone(), Instant::now() + limit, same);
+            if event == "link" {
+                std::fs::rename(&folder, &aside).unwrap();
+                std::os::unix::fs::symlink(&other, &folder).unwrap();
+            }
+            let sweep = std::thread::spawn(work);
+            for _ in 0..late {
                 hangs.recv().unwrap();
                 wake.send(()).unwrap();
             }
             hangs.recv().unwrap();
-            drop(may_signal);
+            let _may_signal = (!event.ends_with("drop")).then_some(may_signal);
+            if event == "late folder" {
+                std::fs::rename(&folder, &aside).unwrap();
+                std::fs::rename(&other, &folder).unwrap();
+            }
             drop(wake);
-            assert!(sweep.join().unwrap().is_err());
-            // Its input ends here. It gives 7 only if no signal came before.
-            let ended = child.wait().unwrap();
-            assert_eq!(ended.code(), Some(7), "scan {hangs_at}: {ended}");
+            assert!(sweep.join().unwrap().is_err(), "{event}");
+            for mut program in programs {
+                // Its input ends here. It gives 7 only if no signal came before.
+                let ended = program.wait().unwrap();
+                assert_eq!(ended.code(), Some(7), "{event}: {ended}");
+            }
         }
     }
 }

@@ -9,6 +9,7 @@ use fleet_core::model::{
     CreationKind, Project, Worktree, WorktreeCreation, WorktreeOrigin, WorktreeState,
 };
 use fleet_core::{OperationId, ProjectId, Slug, Timestamp, WorktreeId};
+use fleet_git::reaper::DirectoryPin;
 use fleet_git::reuse::Reset;
 use fleet_git::status::check_reset;
 use fleet_git::{GitCall, GitError, Priority};
@@ -73,25 +74,30 @@ fn reset_failed(path: &Path, error: GitError) -> ServiceError {
     error
 }
 
-/// Clears the checkout of programs before a reset. No answer in time stops the reuse: then
-/// nobody knows if a program works in the folder.
-async fn sweep_holders(path: &Path, seconds: u64) -> ServiceResult<()> {
-    #[cfg(windows)] // It has its own limit.
-    let (_, swept) = (seconds, Some(fleet_proc::holders::sweep(path).await));
+/// Clears the proved folder `pin` of programs before a reset. No answer in time stops the reuse.
+pub(super) async fn sweep(path: &Path, limit: u64, pin: Option<DirectoryPin>) -> ServiceResult<()> {
+    #[cfg(windows)] // It has its own limit and its own look at the folder.
+    let (_, _, swept) = (limit, pin, Some(fleet_proc::holders::sweep(path).await));
     #[cfg(not(windows))]
-    let (_may_signal, sweep) = fleet_proc::holders::sweep(path.to_path_buf());
-    #[cfg(not(windows))]
-    let swept = super::lifecycle::look_within(seconds, sweep).await;
+    let swept = {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(limit);
+        let same = move |now: &Path| DirectoryPin::read(now).is_ok_and(|now| Some(now) == pin);
+        let (_may_signal, work) = fleet_proc::holders::sweep(path.to_path_buf(), end, same);
+        let swept = super::lifecycle::look_within((1, limit), work).await;
+        swept.filter(|_| end.elapsed().is_zero())
+    };
     Err(ServiceError::conflict(match swept {
         Some(Ok(())) => return Ok(()),
-        Some(Err(e)) => format!("checkout holders: {e}"),
-        None => format!(
-            "Fleet could not find out in time which programs work in {}. It stopped before the \
-             reset, and this try deleted nothing. Programs in the folder can have got the signal \
-             to end. A network disk that does not answer can be the cause. To try again, reuse \
-             this worktree by its name",
-            path.display()
-        ),
+        Some(Err(e)) => format!("checkout holders in {}: {e}", path.display()),
+        None => {
+            tracing::warn!(path = %path.display(), limit, "no answer in time: programs in the folder");
+            format!(
+                "Fleet could not find out in time which programs work in {}. This try deleted \
+                 nothing, but programs can have got SIGTERM or SIGKILL. A network disk that does \
+                 not answer can be the cause. To try again, reuse this worktree by its name",
+                path.display()
+            )
+        }
     }))
 }
 
@@ -482,6 +488,7 @@ impl Inner {
             .ok_or_else(|| {
                 ServiceError::conflict("worktree has no recorded git admin directory")
             })?;
+        let pin = DirectoryPin::open(&old.path).await.ok();
         self.prove_reuse_ownership(&project, &old, &admin).await?;
         let keep = kept_roots(&project);
         fleet_git::reuse::preflight_keep(
@@ -504,7 +511,7 @@ impl Inner {
             checked.map_err(|e| reset_failed(&old.path, e))?;
         }
         // A good sweep waits up to 2.5 seconds for programs to end. The rest is for its scans.
-        sweep_holders(&old.path, 10).await?;
+        sweep(&old.path, 10, pin).await?;
         let mut branch = req.branch.clone().unwrap_or_default();
         let mut reserved = false;
         for _ in 0..8 {
@@ -955,6 +962,8 @@ impl Inner {
             if !intent.keep.iter().any(|path| path == "target") {
                 return Err(ServiceError::conflict("reuse intent does not keep target"));
             }
+            #[cfg(not(windows))]
+            let pin = DirectoryPin::open(&row.path).await.ok();
             self.prove_reuse_ownership(project, &row, &intent.admin)
                 .await?;
             let reference = format!("refs/heads/{}", intent.branch);
@@ -987,7 +996,7 @@ impl Inner {
             checked.await.map_err(|e| reset_failed(&row.path, e))?;
             // A restart is a busy time, and a person must repair a wrong refusal here.
             #[cfg(not(windows))]
-            sweep_holders(&row.path, 30).await?;
+            sweep(&row.path, 30, pin).await?;
             self.reset_reuse(project, row.clone(), &intent, &mut op)
                 .await?;
             Ok::<_, ServiceError>(())

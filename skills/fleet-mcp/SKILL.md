@@ -630,8 +630,9 @@ Destructive (confirm with the user first):
   and branch). The reset discards uncommitted and ignored files, except `target/` and the
   project's kept paths. On Unix, processes holding the checkout are stopped (TERM, then KILL)
   before the reset. When Fleet cannot find out in 10 seconds which programs work in it, the reuse
-  is refused and nothing is reset or deleted, but programs can have got TERM. Try again later with
-  `worktree`. `force` does not help. On Windows, reuse detects active or unverifiable same-user
+  is refused and nothing is reset or deleted, but programs can have got TERM or KILL. Try again
+  later with `worktree`. `force` does not help. When the folder was replaced meanwhile, the reuse is
+  refused, too: look at the folder first. On Windows, reuse detects active or unverifiable same-user
   checkout holders,
   reports each PID and executable image name, and returns conflict without terminating
   processes. A named checkout must be recycled and unchanged since, and no file that Git ignores

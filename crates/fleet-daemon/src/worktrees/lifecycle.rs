@@ -66,13 +66,14 @@ pub(super) enum Teardown {
 /// Asks `look` on its own thread, four at a time, for at most `seconds`. One that hangs keeps its
 /// place. Not `spawn_blocking`: the end of the runtime waits for such a task without a limit.
 pub(super) async fn look_within<T: Send + 'static>(
-    seconds: u64,
+    (places, seconds): (usize, u64), // Removals have the places 0, reuses the places 1.
     look: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    static LOOKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    use tokio::sync::Semaphore;
+    static PLACES: [Semaphore; 2] = [const { Semaphore::const_new(4) }; 2];
     let limit = std::time::Duration::from_secs(if cfg!(test) { seconds.min(4) } else { seconds });
     let answer = async {
-        let turn = LOOKS.acquire().await.ok()?;
+        let turn = PLACES[places].acquire().await.ok()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let run = move || drop((tx.send(look()), turn));
         let thread = std::thread::Builder::new().name("fleet-look".into());
@@ -931,7 +932,7 @@ impl Inner {
     /// signals none: a saved pid is not its child. A later start is not seen.
     async fn programs_in(&self, row: &Worktree, force: bool) -> ServiceResult<Option<String>> {
         let (slug, path) = (&row.slug, row.path.clone());
-        let mut found = match look_within(5, move || fleet_proc::holders::look(&path)).await {
+        let mut found = match look_within((0, 5), move || fleet_proc::holders::look(&path)).await {
             Some(Ok(found)) if found.is_empty() => return Ok(None),
             Some(Ok(found)) => found,
             failed => {
@@ -1632,16 +1633,19 @@ mod look_tests {
         // All branches, with a mark at the one of the folder.
         let refs = "for-each-ref --format=%(HEAD)%(refname)%(objectname) refs/heads";
         let before = git(&idle.path, refs);
+        let no_answer = "Fleet could not find out in time";
         let mut held = Vec::new();
         let removal = async {
             // Until no place is free: another test can have one for a moment.
-            while held.len() < 4 || look_within(1, || ()).await.is_some() {
-                let (hold, look) = hang();
-                held.push(hold);
-                assert_eq!(look_within(0, look).await, None);
+            for at in [0, 1] {
+                while held.len() < 4 * at + 4 || look_within((at, 1), || ()).await.is_some() {
+                    let (hold, look) = hang();
+                    held.push(hold);
+                    assert_eq!(look_within((at, 0), look).await, None);
+                }
             }
             let refused = reuse().await.unwrap_err().message;
-            assert!(refused.contains("in time"), "{refused}");
+            assert!(refused.starts_with(no_answer), "{refused}");
             assert_eq!(service.get(idle.id).await.unwrap(), idle);
             // After a restart the recovery finds an open reuse, and its sweep hangs, too.
             let op = OperationId::new();
@@ -1664,7 +1668,7 @@ mod look_tests {
             let kept = store.read(move |conn| fleet_store::operations::get(conn, op));
             assert_eq!(kept.await.unwrap().unwrap().data, record.data);
             let state = format!("{:?}", service.get(idle.id).await.unwrap().state);
-            assert!(state.contains("in time"), "{state}");
+            assert!(state.contains(no_answer), "{state}");
             assert_eq!(git(&idle.path, refs), before);
             service.remove(row.id, false).await
         };
@@ -1673,14 +1677,25 @@ mod look_tests {
         let said = said.unwrap_or_default();
         assert!(said.starts_with("Fleet could not check if"), "{said}");
         assert!(!row.path.exists());
+        // A person replaces the folder by a link while a sweep waits for its place.
+        let aside = dir.path().join("aside");
+        let pin = fleet_git::reaper::DirectoryPin::open(&idle.path).await.ok();
+        let mut sweep = Box::pin(crate::worktrees::reuse::sweep(&idle.path, 10, pin));
+        assert!(futures::poll!(&mut sweep).is_pending());
+        std::fs::rename(&idle.path, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &idle.path).unwrap();
         drop(held);
-        let free = async { while look_within(1, || ()).await.is_none() {} };
+        let refused = sweep.await.unwrap_err().message;
+        assert!(refused.contains("the folder was replaced"), "{refused}");
+        std::fs::remove_file(&idle.path).unwrap();
+        std::fs::rename(&aside, &idle.path).unwrap();
+        let free = async { while look_within((0, 1), || ()).await.is_none() {} };
         let free = tokio::time::timeout(WAIT, free).await;
         free.expect("an ended look keeps its place");
         // A slow machine can need more than one try.
         let again = async {
             while let Err(error) = reuse().await {
-                assert!(error.message.contains("in time"), "{error}");
+                assert!(error.message.starts_with(no_answer), "{error}");
             }
         };
         let again = tokio::time::timeout(WAIT, again).await;
@@ -1691,7 +1706,7 @@ mod look_tests {
         std::thread::spawn(move || {
             let mut runtime = tokio::runtime::Builder::new_current_thread();
             let runtime = runtime.enable_time().build().unwrap();
-            assert_eq!(runtime.block_on(look_within(1, look)), None);
+            assert_eq!(runtime.block_on(look_within((0, 1), look)), None);
             drop(runtime);
             done.send(())
         });
