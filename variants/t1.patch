@@ -1,0 +1,64 @@
+diff --git a/crates/fleet-daemon/tests/account_proxy.rs b/crates/fleet-daemon/tests/account_proxy.rs
+index cb8681b0b..67320790c 100644
+--- a/crates/fleet-daemon/tests/account_proxy.rs
++++ b/crates/fleet-daemon/tests/account_proxy.rs
+@@ -676,6 +676,7 @@ async fn a_closed_port_is_refused() {
+     let socket = tokio::net::TcpSocket::new_v4().unwrap();
+     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+     let port = socket.local_addr().unwrap().port();
++    assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err(), "another test can take the port");
+     assert_refused(
+         &rig,
+         &format!("http://127.0.0.1:{port}"),
+diff --git a/crates/fleet-daemon/tests/integration/endpoints.rs b/crates/fleet-daemon/tests/integration/endpoints.rs
+index 5a128d85d..f27f46db8 100644
+--- a/crates/fleet-daemon/tests/integration/endpoints.rs
++++ b/crates/fleet-daemon/tests/integration/endpoints.rs
+@@ -8075,6 +8075,7 @@ async fn test_endpoint_goes_through_the_resolved_route() {
+     let dead = tokio::net::TcpSocket::new_v4().unwrap();
+     dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+     let dead_url = format!("http://{}", dead.local_addr().unwrap());
++    assert!(std::net::TcpListener::bind(dead_url.trim_start_matches("http://")).is_err(), "another test can take the port");
+     let down = profile("down", &dead_url, EndpointVia::Gateway);
+     rig.call(RequestBody::PutEndpoint {
+         profile: down.clone(),
+@@ -8250,6 +8251,7 @@ async fn test_endpoint_classifies_failures_without_echoing_the_answer() {
+     let dead = tokio::net::TcpSocket::new_v4().unwrap();
+     dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+     let dead_addr = dead.local_addr().unwrap().to_string();
++    assert!(std::net::TcpListener::bind(&dead_addr).is_err(), "another test can take the port");
+     let down = stored_profile(&rig, "down", &format!("http://{dead_addr}")).await;
+     let t = test_of(&rig, down).await;
+     assert_eq!(
+diff --git a/crates/fleet-daemon/tests/mcp/auth.rs b/crates/fleet-daemon/tests/mcp/auth.rs
+index 64e77e9c8..bf81d93e9 100644
+--- a/crates/fleet-daemon/tests/mcp/auth.rs
++++ b/crates/fleet-daemon/tests/mcp/auth.rs
+@@ -1065,6 +1065,7 @@ async fn discovery_errors_name_the_server_url_and_initialize_probe_steps() {
+     let socket = tokio::net::TcpSocket::new_v4().unwrap();
+     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+     let closed = socket.local_addr().unwrap().port();
++    assert!(std::net::TcpListener::bind(("127.0.0.1", closed)).is_err(), "another test can take the port");
+     let cases = [
+         (
+             "public-http",
+diff --git a/crates/fleet-gateway/src/probe.rs b/crates/fleet-gateway/src/probe.rs
+index 3b482332c..8959905f3 100644
+--- a/crates/fleet-gateway/src/probe.rs
++++ b/crates/fleet-gateway/src/probe.rs
+@@ -1313,6 +1313,7 @@ mod tests {
+         let socket = tokio::net::TcpSocket::new_v4().unwrap();
+         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+         let port = socket.local_addr().unwrap().port();
++        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err(), "another test can take the port");
+         let error = probe(&format!("http://127.0.0.1:{port}/"), None, SECS, 16).await;
+         assert_eq!(error.unwrap_err(), ProbeError::Refused);
+     }
+@@ -1407,6 +1408,7 @@ mod tests {
+         let socket = tokio::net::TcpSocket::new_v4().unwrap();
+         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+         let port = socket.local_addr().unwrap().port();
++        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err(), "another test can take the port");
+         let (tls_addr, _) = fake_with("HTTP/1.1 400 Bad Request\r\n\r\n", false).await;
+         let (garbage_addr, _) = fake("not http at all\r\n\r\n").await;
+         for url in [
