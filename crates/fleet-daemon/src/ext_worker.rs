@@ -366,9 +366,11 @@ impl ExtWorkers {
             return Arc::clone(held);
         }
         pending.retain(|entry| entry.strong_count() != 0);
-        if let Some(attempt) = pending.iter().filter_map(Weak::upgrade).find(|entry| {
-            entry.id == id && entry.digest == digest && entry.failure.get().is_none()
-        }) {
+        if let Some(attempt) = pending
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|entry| entry.id == id && entry.digest == digest && entry.failure.get().is_none())
+        {
             return attempt;
         }
         let attempt = Arc::new(Attempt {
