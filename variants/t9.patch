@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -503,7 +503,7 @@
+         let row = self.sessions.live_row(session)?;
+         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, session);
+         let held = row.state != SessionState::Idle
+-            || row.interrupted.is_some_and(|stop| stop.cause == limit)
++            || row.interrupted.is_some_and(|stop| false && stop.cause == limit)
+             || st.intents.contains_key(&session)
+             || st.mail_refused.contains(&session)
+             || st.check_followup(session).is_err()

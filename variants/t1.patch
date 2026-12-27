@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -477,7 +477,7 @@
+         let Some((mail, token)) = claim else {
+             return;
+         };
+-        if self.queue_mail_turn(session, token) {
++        if false && self.queue_mail_turn(session, token) {
+             return;
+         }
+         let mut worker = MailWorker {

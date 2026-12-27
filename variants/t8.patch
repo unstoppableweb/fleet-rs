@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1931,7 +1931,7 @@
+             inner.follow(settled);
+             // Mail that no turn of the run took. A follow-up takes it.
+             let over = !inner.state.lock().runs.contains_key(&child);
+-            if over && inner.waking_mail(&inner.state.lock(), child).is_some() {
++            if false && over && inner.waking_mail(&inner.state.lock(), child).is_some() {
+                 inner.spawn_mail(child, true);
+             }
+             for waiter in waiters {
