@@ -188,6 +188,19 @@ async fn run_gh_pr_view_output() {
     }
 }
 
+#[test]
+fn run_background_cmd_wrong_timeout_is_a_usage_error() {
+    let fleet = Fleet::new();
+    for value in ["soon", "0m", "5h"] {
+        let args = ["run", "background-cmd", "--timeout", value, "--", "true"];
+        let output = fleet.output(&args);
+        assert_eq!(output.status.code(), Some(2), "{value}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--timeout"), "{error}");
+    }
+    assert!(fleet.daemon_pid().is_none());
+}
+
 #[tokio::test]
 async fn run_background_cmd_output() {
     use fleet_protocol::{RequestBody, request::BackgroundCommand};

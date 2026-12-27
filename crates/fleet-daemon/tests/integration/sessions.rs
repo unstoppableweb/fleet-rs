@@ -15800,6 +15800,10 @@ mod leases {
         async fn open(drivers: DriverRegistry) -> Self {
             let provider = Provider::new().await;
             let rig = wt_rig_at(Limits::default(), drivers, provider.origin.clone()).await;
+            Self::with(rig, provider).await
+        }
+
+        async fn with(rig: WtRig, provider: Provider) -> Self {
             let source = Self::connect(&rig.kernel).await;
             let ctx = RequestCtx::internal();
             let create = rig.kernel.sessions.create(&ctx, full_access_claude(&rig));
@@ -18671,6 +18675,71 @@ mod leases {
             tokio::join!(refused(&ctx, command(), "input from outside"), mark);
             refused(&ctx, command(), "input from outside").await;
             refused(&ctx, legacy(owner), "input from outside").await;
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_message_from_outside_waits_while_a_job_starts() {
+            let home = TempDir::new().unwrap();
+            let supervisor = Supervisor::with_config(SupervisorConfig {
+                orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+                ..SupervisorConfig::default()
+            });
+            let provider = Provider::new().await;
+            let origin = provider.origin.clone();
+            let rig = wt_rig_with(Limits::default(), slack_read_drivers(), origin, supervisor);
+            let web = Web::with(rig.await, provider).await;
+            let (kernel, chat) = (&web.rig.kernel, web.request.chat);
+            let (_binding, agent) = agent_of(kernel, chat);
+            let run = || kernel.run_background_command(&agent, start_true(&web.rig.path));
+
+            let (starting, go_on) = kernel.sessions.close_pauses().job_start.arm(chat);
+            let message = async {
+                starting.await.unwrap();
+                let mut sent = Box::pin(web.send());
+                // It comes to the lock that the start holds, and no further.
+                while !kernel.remote_control().root_lock_contended(chat) {
+                    assert!(futures::poll!(&mut sent).is_pending());
+                    tokio::task::yield_now().await;
+                }
+                assert!(!web.marked().await);
+                go_on.send(()).unwrap();
+                sent.await
+            };
+            let both = async { tokio::join!(run(), message) };
+            let (job, sent) = tokio::time::timeout(WAIT, both).await.unwrap();
+            assert_eq!(job.unwrap().status, JobStatus::Running);
+            assert!(matches!(sent, Ok(Started(_))), "{sent:?}");
+            let refusal = run().await.unwrap_err().message;
+            assert!(refusal.contains("input from outside"), "{refusal}");
+            kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_start_that_a_lower_mode_cancels_says_so() {
+            use fleet_core::Change::Keep;
+
+            let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let sessions = &rig.kernel.sessions;
+            let (_binding, agent) = agent_of(&rig.kernel, owner);
+            let (checked, go_on) = sessions.close_pauses().job_check.arm(owner);
+            let lower = async {
+                checked.await.unwrap();
+                let mode = Some(PermissionMode::Ask);
+                let change = sessions.update_settings(owner, Keep, Keep, mode, None);
+                change.await.unwrap();
+                go_on.send(()).unwrap();
+            };
+            let start = (rig.kernel).run_background_command(&agent, start_true(&rig.path));
+            let both = async { tokio::join!(start, lower) };
+            let (start, ()) = tokio::time::timeout(WAIT, both).await.unwrap();
+            let error = start.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unauthorized, "{error}");
+            assert!(
+                error
+                    .message
+                    .contains("permission mode of this session was lowered")
+            );
             rig.kernel.shutdown().await;
         }
 
