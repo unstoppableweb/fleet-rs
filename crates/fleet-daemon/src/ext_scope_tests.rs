@@ -740,6 +740,18 @@ impl Calls {
         assert_eq!(reply["output"]["tool"]["Ok"], expected, "{reply}");
     }
 
+    async fn another(&self, rig: &Fixture, name: &str) -> Result<Value, WorkerError> {
+        let ctx = rig.ctx();
+        let call = rig
+            .kernel
+            .admit_extension(&ctx, name, "add", &json!({}))
+            .await
+            .unwrap();
+        self.dispatch
+            .invoke(&self.workers, &rig.kernel, &ctx, call)
+            .await
+    }
+
     async fn leave_at(&self, rig: &Fixture, gate: &Gate) {
         let (reached, release) = gate.arm(rig.id);
         let mut call = Box::pin(self.invoke(rig));
@@ -1192,28 +1204,113 @@ async fn an_update_during_invoke_discards_the_old_reply_before_replacement() {
 }
 
 #[tokio::test]
-async fn a_second_extension_needs_its_own_dispatch_in_the_same_pool() {
+async fn a_second_extension_uses_the_free_worker_and_a_third_replaces_the_oldest() {
     let rig = approved().await;
     let calls = Calls::new();
     calls.count(&rig, "1").await;
     let entry = Fixture::install(&rig.kernel, rig.dir.path(), "another").await;
     rig.enable(&entry).await;
-    let ctx = rig.ctx();
-    let invoke = async |dispatch: &Dispatch| {
-        let call = rig
+    let reply = calls.another(&rig, &entry.name).await.unwrap();
+    assert_eq!(reply["output"]["tool"]["Ok"], "1");
+    calls.count(&rig, "2").await;
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 2);
+    let third = Fixture::install(&rig.kernel, rig.dir.path(), "third").await;
+    rig.enable(&third).await;
+    let reply = calls.another(&rig, &third.name).await.unwrap();
+    assert_eq!(reply["output"]["tool"]["Ok"], "1");
+    calls.count(&rig, "3").await;
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 3);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_fifth_session_closes_only_the_least_recently_used_store() {
+    let calls = Calls::new();
+    let first = approved().await;
+    let second = approved().await;
+    let third = approved().await;
+    let fourth = approved().await;
+    let fifth = approved().await;
+    for rig in [&first, &second, &third, &fourth] {
+        calls.count(rig, "1").await;
+    }
+    calls.count(&first, "2").await;
+    calls.count(&fifth, "1").await;
+    calls.count(&first, "3").await;
+    calls.count(&third, "2").await;
+    calls.count(&fourth, "2").await;
+    calls.count(&second, "1").await;
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+    for rig in [first, second, third, fourth, fifth] {
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_extension_can_use_the_place_of_a_failed_worker() {
+    use crate::ext_worker::tests::end_during_call;
+
+    for cause in [End::WorkerEnded, End::TimeLimit] {
+        let rig = approved().await;
+        let calls = Calls::new();
+        let entry = Fixture::install(&rig.kernel, rig.dir.path(), "another").await;
+        rig.enable(&entry).await;
+        calls.count(&rig, "1").await;
+        let end = {
+            let slot = calls.dispatch.0.lock().await;
+            end_during_call(&slot.as_ref().unwrap().worker)
+        };
+        let ctx = rig.ctx();
+        let other = rig
             .kernel
             .admit_extension(&ctx, &entry.name, "add", &json!({}))
             .await
             .unwrap();
-        dispatch
-            .invoke(&calls.workers, &rig.kernel, &ctx, call)
-            .await
-    };
-    assert_eq!(invoke(&calls.dispatch).await, denied(false));
-    let reply = invoke(&Dispatch::default()).await.unwrap();
+        let (sent, _hold) = AFTER_WRITE.arm(rig.id);
+        let mut first = Box::pin(calls.invoke(&rig));
+        tokio::select! {
+            ready = sent => ready.unwrap(),
+            result = &mut first => panic!("invoke ended before the pause: {result:?}"),
+        }
+        let mut next = Box::pin(
+            calls
+                .dispatch
+                .invoke(&calls.workers, &rig.kernel, &ctx, other),
+        );
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        end(cause);
+        assert_eq!(
+            first.await,
+            Err(WorkerError::Ended {
+                cause,
+                may_have_run: true,
+            })
+        );
+        assert_eq!(next.await.unwrap()["output"]["tool"]["Ok"], "1");
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_update_leaves_the_empty_place_free_for_another_extension() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    rig.update_and_approve().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "another").await;
+    rig.enable(&entry).await;
+    let ctx = rig.ctx();
+    let mut update = rig.call(&ctx).await.unwrap();
+    update.component = Bytes::from_static(b"not a component");
+    assert_eq!(
+        calls
+            .dispatch
+            .invoke(&calls.workers, &rig.kernel, &ctx, update)
+            .await,
+        Err(WorkerError::Refused(json!({"error":"compile"})))
+    );
+    let reply = calls.another(&rig, &entry.name).await.unwrap();
     assert_eq!(reply["output"]["tool"]["Ok"], "1");
-    calls.count(&rig, "2").await;
-    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 2);
     rig.kernel.shutdown().await;
 }
 
@@ -1239,6 +1336,12 @@ async fn a_lower_mode_during_drain_prevents_the_replacement_start() {
     release.send(()).unwrap();
     assert_eq!(replacement.await, denied(false));
     assert_eq!(spawned(&calls.workers), 1);
+    let other = approved().await;
+    let entry = Fixture::install(&other.kernel, other.dir.path(), "another").await;
+    other.enable(&entry).await;
+    let reply = calls.another(&other, &entry.name).await.unwrap();
+    assert_eq!(reply["output"]["tool"]["Ok"], "1");
+    other.kernel.shutdown().await;
     rig.kernel.shutdown().await;
 }
 
