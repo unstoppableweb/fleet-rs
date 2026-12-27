@@ -6868,27 +6868,31 @@ lease and both permits. A person can still park or restart the harness.
 The worker commits a `kv` record before spawn. Its key is
 `agent-job:<session ID>:<job ID>`. Version 1 JSON stores the start time in
 Unix milliseconds, worktree, system boot ID, available process identity and the
-file name of the program (at most 80 bytes). Behind `env` this is the program that
-`env` starts. With an option of `env` the name is not clear, and the record has none.
+file name of the program. Behind `/usr/bin/env` this is the program that it starts.
+There is no name if it is not certain: with an option of `/usr/bin/env`, behind an
+`env` that PATH finds (it can be a program of the project), or above 80 bytes.
 It contains no arguments, environment or output. Only a definite non-start
 removes the intent. Proof of exit and the first cause give the final result.
 Owner stops stay silent but keep a record so that a late stop cannot erase
 an exit. End writes retry independently for at most five seconds, not during
 daemon shutdown. Restart warns about possible survivors without taking a lease.
 Keep 100 records per session, removing the oldest finished jobs first. Never
-trim unresolved jobs. Session deletion removes its records atomically and
+trim unresolved jobs, or jobs that a restart ended and that the session was not told. Session deletion removes its records atomically and
 requires exit proof or a different system boot ID for each job. Missing IDs, including
 old eight-byte timestamps, cannot prove a reboot. This does not change delegate
 waits or park for legacy `fleet bg` jobs.
 
 **Agent jobs after a restart.** The session reads at its next turn which jobs it
 lost. At the first turn after an open, the actor reads the records of the session
-from before this start of fleetd (`kv::lost_jobs`). There is one line for each job
+(`kv::lost_jobs`). Each record names the run of fleetd that made it, and a record of
+the present run is not lost. The clock has no part in this. There is one line for each job
 that the stop of Fleet ended (cause `shutdown`) or that has no proven end. The line
 names the program and the job, and says that the output and the result are lost and
 that Fleet does not start the job again. Without a proven end it says that the
 program can still run, or that it ended with a restart of the computer. A job that
 ended by itself before the restart gets no line, although its result is gone too.
+For more than 100 lost jobs there is one line with their number.
+Records in the first format (eight bytes) get no line. Only tests wrote them.
 - The lines start no turn. They stand in front of the next turn of each kind, also
   one from a message of another agent. A compaction does not have them. The broker
   is not used, so they also come when delegation is off.

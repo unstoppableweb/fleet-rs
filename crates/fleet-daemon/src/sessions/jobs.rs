@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use fleet_core::event::{Provenance, TurnInput};
 use fleet_core::model::PermissionMode;
-use fleet_core::session_credential::{cut_end, cut_start, redact};
+use fleet_core::session_credential::{cut_start, redact};
 use fleet_core::{SessionId, WorktreeId};
 use fleet_proc::{
     Child, ExitKind, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode, Supervisor,
@@ -95,6 +95,8 @@ pub(super) enum Event {
 
 #[derive(Clone)]
 pub(super) struct Pool {
+    /// Names this run of Fleet in the records of its jobs.
+    pub(super) run: u32,
     // Scans take index -> owners. Close takes row -> job claim -> owners;
     // start takes credentials -> job claim -> owners. Owners is always last.
     // No store, process operation or wait under this lock.
@@ -112,6 +114,7 @@ pub(super) struct Pool {
 impl Pool {
     pub(super) fn new(supervisor: Supervisor, shutdown: &CancellationToken) -> Self {
         Self {
+            run: rand::random(),
             owners: Arc::default(),
             supervisor,
             slots: Arc::new(Semaphore::new(64)),
@@ -1187,13 +1190,14 @@ fn clip(text: &mut String) -> bool {
     excess > 0
 }
 
-/// The file name of the program that `/usr/bin/env` runs. None when an option makes it unclear.
+/// The file name of the program that runs. None when it is not certain: after an option of
+/// `/usr/bin/env`, or behind an `env` that PATH finds, which can be a program of the project.
 fn program_name(argv: &[String]) -> Option<String> {
-    let name = |arg: &String| Some(std::path::Path::new(arg).file_name()?.to_str()?.to_owned());
-    let env = |arg: &&String| arg.contains('=') || name(arg).as_deref() == Some("env");
-    let program = argv.iter().find(|arg| arg.starts_with('-') || !env(arg))?;
-    let mut name = name(program).filter(|_| !program.starts_with('-'))?;
-    name.truncate(cut_end(&name, 80));
+    let wrapper = |arg: &str| arg == "/usr/bin/env" || arg.contains('=') && !arg.starts_with('-');
+    let program = argv.iter().find(|arg| !wrapper(arg))?;
+    let name = std::path::Path::new(program).file_name()?.to_str()?;
+    let certain = program != "env" && !program.starts_with('-') && name.len() <= 80;
+    let mut name = certain.then(|| name.to_owned())?;
     redact(&mut name);
     Some(name)
 }
@@ -1227,7 +1231,7 @@ impl Record {
         let worktree = self.update(|seat| seat.worktree).ok_or_else(stopped)?;
         let intent = json!({
             "version": 1, "state": "intent", "worktree": worktree, "program": self.program,
-            "since": fleet_core::Timestamp::now(), "epoch": self.key.owner.1
+            "since": fleet_core::Timestamp::now(), "epoch": self.key.owner.1, "run": self.pool.run,
         });
         self.store.write(self.apply(intent)).await?;
         Ok(())

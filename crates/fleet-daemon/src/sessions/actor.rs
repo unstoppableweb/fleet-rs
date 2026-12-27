@@ -4051,7 +4051,7 @@ impl Actor {
         riders: &mut [super::TurnRider],
     ) {
         if self.lost_jobs.is_none() {
-            let (id, run) = (self.id, self.env.bus().epoch().0.cast_signed());
+            let (id, run) = (self.id, self.env.jobs.run);
             let read = move |conn: &_| fleet_store::kv::lost_jobs(conn, id, run);
             match self.env.store().read(read).await {
                 Ok((lines, marks)) => self.lost_jobs = Some((turn, lines, marks)),
