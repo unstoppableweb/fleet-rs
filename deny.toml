@@ -26,6 +26,14 @@ ignore = [
     { id = "RUSTSEC-2026-0371", reason = "zbus_names: via gpui_linux -> accesskit_unix -> atspi (Linux desktop accessibility); folded into zbus 6, which that chain does not use yet; GPUI-only" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant: via gpui_linux -> accesskit_unix -> zbus 5; folded into zbus 6, which that chain does not use yet; GPUI-only" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: via zvariant (same chain as RUSTSEC-2026-0370); GPUI-only" },
+
+    # 2026-12-27: a vulnerability, not a notice. Another program of the same
+    # user can cut a program off from D-Bus (Linux, availability only). The fix
+    # is zbus 6.9. The Linux desktop chain of GPUI (accesskit_unix, atspi) has
+    # no release on zbus 6 yet. fleet-daemon comes here through secret-service
+    # 5; version 6 uses zbus 6. Move the daemon to it, then narrow this reason
+    # to GPUI. Delete the entry when GPUI's chain is on zbus 6.9 or later.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5: local denial of service on Linux; via gpui_linux (no fixed release of its chain) and via secret-service 5 in fleet-daemon (update planned)" },
 ]
 
 [licenses]
