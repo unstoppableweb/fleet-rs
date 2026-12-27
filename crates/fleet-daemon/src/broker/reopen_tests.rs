@@ -12361,6 +12361,60 @@ async fn cutover_person_send_restores_wait_on_mailbox_close() {
     .unwrap();
 }
 
+/// A report comes due while a message of the person holds the slot of the delegate, or waits
+/// for one. The agent then refuses its settings for the message: the report gets its turn.
+#[tokio::test]
+async fn a_report_goes_after_a_refused_message_of_the_person() {
+    for queued in [false, true] {
+        let limits = Limits {
+            max_tree_concurrency: 2,
+            notice_quiet: Duration::ZERO,
+            notice_cap: Duration::ZERO,
+            ..quiet()
+        };
+        let rig = Box::pin(Rig::with(limits)).await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let delegate = Box::pin(rig.idle_waiting_delegate(root)).await;
+        let inner = rig.inner();
+        let holder = if queued {
+            Some(rig.long_delegate(root).await)
+        } else {
+            None
+        };
+        let (claimed, proceed) = inner.gates.person_wake_claimed.arm(delegate);
+        let send = retry_person_send(&rig, delegate);
+        wait_for("the message has its slot, or waits for one", || async {
+            let waits = rig.kernel.broker.tree_stats(root).queued == 1;
+            let holds = inner.state.lock().runs[&delegate].reservation.is_some();
+            (if queued { waits } else { holds }).then_some(())
+        })
+        .await;
+
+        let child = rig.root().await;
+        commit_test_report(inner, delegate, child).await;
+        let (looked, _) = inner.gates.timer_exited.arm(delegate);
+        rig.report(delegate, child);
+        inner.arm_notice(delegate);
+        looked.await.unwrap();
+        assert_eq!(rig.queued(delegate), [child]);
+
+        *rig.probe.stage_timeout.lock() = Some(delegate);
+        if let Some(holder) = holder {
+            rig.finish(root, holder).await;
+        }
+        claimed.await.unwrap();
+        proceed.send(()).unwrap();
+        send.await.unwrap().unwrap_err();
+        wait_for("the turn with the report", || async {
+            (rig.mentions(delegate, child).await == 1).then_some(())
+        })
+        .await;
+        assert!(rig.probe.stage_timeout.lock().is_none());
+        rig.kernel.shutdown().await;
+    }
+}
+
 async fn wait_for_wake_restore(inner: &Inner, receiver: SessionId) {
     wait_for("the unused wake returns its slot", || async {
         let state = inner.state.lock();
