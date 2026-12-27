@@ -6842,7 +6842,8 @@ reports survivors but does not stop them. A descendant that leaves
 the group, for example via `setsid` during a double fork, can escape
 group cleanup.
 
-**Agent command launch (internal, Linux and macOS).** The kernel shares
+**Agent command launch (Linux and macOS).** `fleet run background-cmd` uses
+`background_command` (`start` / `get` / `stop`). The kernel shares
 the daemon job pool, checkout hold, supervisor and owner limits. The caller
 cannot select a session. A live full-access tree must identify one session
 or agree with a credential for the current open. A credential alone does not
@@ -6906,9 +6907,46 @@ and system turn. Running jobs return status only. If Fleet cannot confirm
 exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
 output or notices. On exit proof, the owner can read up to 4 KiB per stream.
 Treat output as untrusted data.
-The runner does not clean output or write a log file. The agent-facing CLI
-requires shared output cleaning. This change adds no socket method or CLI
-command.
+The runner writes no log file. Session values are taken out of the output before
+a reply has it. No message comes at the end of an agent command.
+
+*Who can start a job.*
+
+| Caller | `fleet run background-cmd` | `fleet bg` |
+| --- | --- | --- |
+| Local top-level session with full access | Yes. | Yes, for itself. |
+| Session with less than full access | Refused. | Refused. |
+| Delegate | Refused: its parent would get the report while the job runs. | Refused. |
+| Chat whose root has an external root mark (Slack, web input) | Refused. | Refused. |
+| Remote Control | Refused by the policy. | Refused by the policy. |
+| Local person | Uses `fleet bg`. | Yes, for each full-access session. |
+| Credential without process evidence, or a process of a job | Refused. | Refused. |
+
+Fleet checks the mode, the delegate and the mark at the request and again before
+the start (`job_origin`). The mode is checked a third time under the authority
+lock at the start. The start holds the lock of the root until the process runs,
+so a message from outside either comes first and refuses the start, or waits for
+it. A job that runs already goes on when such a message comes. `get` and `stop`
+stay open in a marked chat.
+
+*How a job ends.*
+
+| End or event | Job | Slots and checkout | Record | Session |
+| --- | --- | --- | --- | --- |
+| Exit | The result stays for 15 minutes. | Free at the exit proof. | `finished`, exit | Can park. |
+| Time limit or `stop` | Supervised shutdown. | Free at the exit proof. | `finished`, `timed_out` or `stopped` | Can park at the exit proof. |
+| Session stop, handoff, lower mode, end of the harness | Supervised shutdown. The result is gone. | Free at the exit proof. | `finished`, first cause | As the event says. |
+| Exit without proof | `end not known`, no output | Kept until the proof, or until fleetd exits. | Open | Can park 15 minutes after the time limit. |
+| Idle park, eviction, agent park | Goes on. | Kept. | Open | Not parked. |
+| Person park, settings restart | Goes on. | Kept. | Open | Parked or open again; it can read the job. |
+| Orderly restart of fleetd | Supervised shutdown. The result is lost. | Free at the exit proof. | `finished`, `shutdown`, if the write is in time | Reads it at its next turn. |
+| Crash of fleetd | Can go on. It has no owner. | The lease is lost. | Open. The session cannot be deleted before a restart of the computer. | Reads it at its next turn. |
+
+After a crash nothing in Fleet owns the job, and Fleet never signals a saved PID.
+A worktree removal still knows it: the supervisor recorded its PID and start time
+in `children.json`, and the removal compares both (`programs_in`). Without force it
+refuses while the program works in the checkout. It does not know a child of the job
+as Fleet's own after the recorded process has ended; it only names such a program.
 
 **Agent job retention.** The pool tracks jobs by session, not harness open.
 The idle scan, eviction and agent park check the same live jobs. The actor

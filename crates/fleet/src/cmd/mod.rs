@@ -63,21 +63,7 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
                 None => BackgroundAction::Start { argv },
             };
             let job = ctx.client().await?.background_job(session, action).await?;
-            if ctx.json {
-                crate::out::json(&job)?;
-            } else {
-                crate::out::line(&format!("{} {}", job.id, job.status))?;
-                for (name, tail, cut) in [
-                    ("stdout", job.stdout, job.stdout_cut),
-                    ("stderr", job.stderr, job.stderr_cut),
-                ] {
-                    if cut || !tail.is_empty() {
-                        let suffix = if cut { " (truncated)" } else { "" };
-                        crate::out::line(&format!("{name}{suffix}: {tail:?}"))?;
-                    }
-                }
-            }
-            Ok(ExitCode::SUCCESS)
+            run::print_job(&ctx, job)
         }
         Command::Daemon { command } => daemon::run(&ctx, command).await,
         Command::Project { command } => project::run(&ctx, command).await,

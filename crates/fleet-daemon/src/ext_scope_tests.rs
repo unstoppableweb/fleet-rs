@@ -1890,7 +1890,7 @@ async fn busy_answer_before_the_first_byte_preserves_the_store() {
 
 #[tokio::test]
 async fn busy_answer_bounds_the_reply_check_while_a_parallel_call_runs() {
-    use tokio::time::{advance, pause, resume};
+    use tokio::time::{pause, resume, timeout};
 
     let rig = approved().await;
     let calls = Calls::new();
@@ -1908,11 +1908,10 @@ async fn busy_answer_bounds_the_reply_check_while_a_parallel_call_runs() {
     }
     calls.count(&rig, "2").await;
     pause();
-    advance(fleet_protocol::extension::EXCHANGE_LIMIT).await;
-    let Poll::Ready(Err(reason)) = futures::poll!(first) else {
-        panic!("the stalled reply check did not return an error at the deadline");
-    };
-    assert_eq!(reason, WorkerError::ReplyBusy);
+    let result = timeout(fleet_protocol::extension::EXCHANGE_LIMIT, first)
+        .await
+        .expect("the stalled reply check exceeded its deadline");
+    assert_eq!(result, Err(WorkerError::ReplyBusy));
     resume();
     rig.kernel.shutdown().await;
 }

@@ -3,6 +3,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 use fleet_core::mcp_servers::MAX_MANAGED_MCP_LINE;
+use fleet_protocol::request::BackgroundCommand;
+use fleet_protocol::response::BackgroundJob;
 use fleet_protocol::{CallSessionMcpTool, ErrorCode, MAX_FRAME_LEN, RequestBody, ResponseBody};
 use serde_json::Value;
 
@@ -99,6 +101,19 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
             return call_mcp(ctx, server, tool.context("missing tool name")?, arguments).await;
         }
         RunCommand::Tool { name, arguments } => (name, arguments),
+        RunCommand::BackgroundCmd {
+            get,
+            stop,
+            timeout,
+            argv,
+        } => {
+            let command = match (get, stop) {
+                (Some(id), _) => BackgroundCommand::Get(id),
+                (_, Some(id)) => BackgroundCommand::Stop(id),
+                _ => start_command(argv, &timeout)?,
+            };
+            return background(ctx, command).await;
+        }
     };
     let input = input_bytes(arguments, MAX_FRAME_LEN)?;
     let args: Value = serde_json::from_slice(&input).context("parse tool arguments")?;
@@ -126,6 +141,53 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn start_command(argv: Vec<String>, timeout: &str) -> Result<BackgroundCommand> {
+    let end = fleet_client::when::after(timeout, fleet_core::Timestamp(0));
+    let limit = end.map_err(anyhow::Error::msg)?.as_millis().unsigned_abs();
+    Ok(BackgroundCommand::Start {
+        argv,
+        cwd: std::env::current_dir().context("read the working directory")?,
+        path: std::env::var("PATH").ok(),
+        timeout: Some(std::time::Duration::from_millis(limit)),
+    })
+}
+
+async fn background(ctx: &Ctx, command: BackgroundCommand) -> Result<ExitCode> {
+    use fleet_client::ClientError::{Disconnected, Timeout};
+
+    let starts = matches!(command, BackgroundCommand::Start { .. });
+    let client = connect_tool_client(ctx).await?;
+    match client
+        .request(RequestBody::BackgroundCommand(command))
+        .await
+    {
+        Ok(ResponseBody::BackgroundJob(job)) => print_job(ctx, job),
+        Err(Disconnected(_) | Timeout { .. }) if starts => {
+            bail!("No answer. The job may have started. Do not retry. Inspect the worktree.")
+        }
+        Err(error) => Err(error.into()),
+        Ok(_) => bail!("unexpected response to background_command"),
+    }
+}
+
+pub(super) fn print_job(ctx: &Ctx, job: BackgroundJob) -> Result<ExitCode> {
+    if ctx.json {
+        out::json(&job)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    out::line(&format!("{} {}", job.id, job.status))?;
+    for (name, tail, cut) in [
+        ("stdout", job.stdout, job.stdout_cut),
+        ("stderr", job.stderr, job.stderr_cut),
+    ] {
+        if cut || !tail.is_empty() {
+            let suffix = if cut { " (truncated)" } else { "" };
+            out::line(&format!("{name}{suffix}: {tail:?}"))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn github(ctx: &Ctx, command: crate::cli::GhCommand) -> ExitCode {

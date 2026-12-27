@@ -562,6 +562,10 @@ async fn client_remote_option_proves_the_secret_and_preserves_read_subscriptions
         assert!(
             matches!(error, fleet_client::ClientError::Daemon(ref error) if error.code == ErrorCode::Unauthorized)
         );
+        let command = fleet_protocol::request::BackgroundCommand::Get("job".into());
+        let job = client.request(RequestBody::BackgroundCommand(command));
+        let refusal = job.await.unwrap_err().to_string();
+        assert!(refusal.contains("Remote Control may not"), "{refusal}");
     }
     daemon.finish().await;
 }
