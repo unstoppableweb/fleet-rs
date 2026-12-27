@@ -18594,7 +18594,7 @@ mod leases {
             let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::FailRegistration).await;
             let sessions = &rig.kernel.sessions;
             let (_binding, agent) = agent_of(&rig.kernel, owner);
-            let release = sessions.delay_next_job_reap();
+            let (release, baseline) = (sessions.delay_next_job_reap(), rig.leases());
             let start = rig
                 .kernel
                 .run_background_command(&agent, start_true(&rig.path));
@@ -18609,7 +18609,7 @@ mod leases {
             let warnings = || store.read(|conn| fleet_store::kv::job_warnings(conn, "agent-job:*"));
             assert_eq!(warnings().await.unwrap().len(), 1);
             release.send(()).unwrap();
-            rig.wait_leases(0).await;
+            rig.wait_leases(baseline).await;
             sessions.park(owner).await.unwrap();
             rig.kernel.shutdown().await;
         }

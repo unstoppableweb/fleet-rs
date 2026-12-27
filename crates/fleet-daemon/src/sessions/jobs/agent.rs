@@ -50,7 +50,8 @@ impl Kernel {
 }
 
 impl SessionManager {
-    /// Input from outside waits for the lock until the process runs.
+    /// Refuses a start by a delegate, whose parent would get its report too early, and in a
+    /// chat with input from outside. Such input waits for the lock until the process runs.
     pub(super) async fn job_origin(
         &self,
         caller: &Caller,
@@ -59,9 +60,22 @@ impl SessionManager {
         if caller.is_person() {
             return Ok(None);
         }
+        let refused = |text| Err(ServiceError::new(ErrorCode::Unauthorized, text));
         let row = self.get(session).await?;
+        if row.parent.is_some() {
+            return refused(
+                "A delegate cannot start a background command. Run the command in your turn.",
+            );
+        }
         let remote = self.env.deps.canopy.remote_control();
         let lock = remote.root_lock(row.root).await;
+        if remote.is_external_root(row.root).await? {
+            return refused(
+                "This chat has input from outside this computer, so Fleet starts no background \
+                 command here. Run the command in your turn, or ask the person to start a new \
+                 chat in the Fleet app.",
+            );
+        }
         Ok(Some(lock))
     }
 }

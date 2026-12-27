@@ -476,7 +476,7 @@ impl SessionManager {
                         "background jobs require full_access",
                     ));
                 }
-                drop(self.job_origin(caller, session).await?);
+                drop(Box::pin(self.job_origin(caller, session)).await?);
                 let checkout = live.worktree;
                 let (cwd, project, harness) =
                     live.with_shown_row(|row| (row.cwd.clone(), row.project_id, row.harness.kind));
