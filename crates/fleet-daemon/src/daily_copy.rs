@@ -5,7 +5,7 @@ use std::time::Duration;
 use fleet_core::Timestamp;
 use fleet_store::{Store, StoreError};
 use jiff::Zoned;
-use jiff::civil::{Date, Time};
+use jiff::civil::Time;
 use tokio_util::sync::CancellationToken;
 
 /// After its start the daemon opens sessions and needs the disk.
@@ -18,8 +18,7 @@ pub(crate) async fn run(store: Store, at: Time, shutdown: CancellationToken) {
     let (mut wait, mut tried) = (SETTLE, None);
     while let Some(()) = shutdown.run_until_cancelled(tokio::time::sleep(wait)).await {
         wait = Duration::from_mins(1);
-        let taken = store.copier().status().taken_at.max(tried);
-        if due(&Zoned::now(), at, taken) {
+        if due(&Zoned::now(), at, [store.copier().status().taken_at, tried]) {
             let store = store.clone();
             match tokio::task::spawn_blocking(move || store.copier().copy()).await {
                 Ok(Err(StoreError::Refused(_) | StoreError::DiskFull(_))) => wait = RETRY,
@@ -29,15 +28,13 @@ pub(crate) async fn run(store: Store, at: Time, shutdown: CancellationToken) {
     }
 }
 
-/// Whether no copy was taken since the local clock last showed `at`. One from
-/// after `now` does not count: the clock was wrong.
-fn due(now: &Zoned, at: Time, taken: Option<Timestamp>) -> bool {
-    let on = |day: Date| day.to_datetime(at).to_zoned(now.time_zone().clone()).ok();
-    let today = on(now.date()).filter(|time| time <= now);
-    let last = today.or_else(|| on(now.date().yesterday().ok()?));
+/// Whether today's `at` has passed with no copy or try since then. One from after
+/// `now` does not count: the clock was wrong.
+fn due(now: &Zoned, at: Time, made: [Option<Timestamp>; 2]) -> bool {
+    let set = now.date().to_datetime(at).to_zoned(now.time_zone().clone());
     let millis = |time: &Zoned| Timestamp(time.timestamp().as_millisecond());
-    let made = |last| taken.is_some_and(|taken| (last..=millis(now)).contains(&taken));
-    last.is_some_and(|last| !made(millis(&last)))
+    let since = |set: &Zoned| millis(set)..=millis(now);
+    set.is_ok_and(|set| set <= *now && !made.iter().flatten().any(|at| since(&set).contains(at)))
 }
 
 #[cfg(test)]
@@ -49,28 +46,57 @@ mod tests {
 
     use super::*;
 
+    /// October 2026 in a zone where 02:30 comes two times on the 25th.
+    fn clock(day: i8, hour: i8, minute: i8) -> Zoned {
+        let zone = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        let time = date(2026, 10, day).at(hour, minute, 0, 0);
+        time.to_zoned(zone).unwrap()
+    }
+
+    fn stamp(time: &Zoned) -> Option<Timestamp> {
+        Some(Timestamp(time.timestamp().as_millisecond()))
+    }
+
+    /// The copies that a daemon makes which is awake from `now` to `end`.
+    fn copies(at: Time, last: &Zoned, mut now: Zoned, end: &Zoned) -> Vec<String> {
+        let (mut taken, mut made) = (stamp(last), Vec::new());
+        while now <= *end {
+            if due(&now, at, [taken, None]) {
+                made.push(now.strftime("%d %H:%M").to_string());
+                taken = stamp(&now);
+            }
+            now = now.checked_add(jiff::Span::new().minutes(1)).unwrap();
+        }
+        made
+    }
+
     #[test]
-    fn a_daily_time_gives_one_copy_also_when_it_was_missed_or_the_clock_moved() {
+    fn a_copy_missed_yesterday_and_the_one_of_today_are_one() {
+        let (noon, last) = (time(12, 0, 0, 0), clock(20, 12, 0));
+        let made = copies(noon, &last, clock(22, 11, 31), &clock(23, 23, 59));
+        assert_eq!(made, ["22 12:00", "23 12:00"]);
+    }
+
+    #[test]
+    fn a_sleep_of_three_days_gives_one_copy() {
+        let (noon, last) = (time(12, 0, 0, 0), clock(20, 12, 0));
+        let made = copies(noon, &last, clock(23, 9, 0), &clock(24, 11, 59));
+        assert_eq!(made, ["23 12:00"], "up before the time");
+        let made = copies(noon, &last, clock(23, 13, 0), &clock(24, 11, 59));
+        assert_eq!(made, ["23 13:00"], "up after it");
+    }
+
+    #[test]
+    fn a_daily_time_holds_when_the_clock_moves() {
         let read = toml::from_str::<crate::config::DaemonConfig>;
         assert!(read("daily_copy = \"25:00\"").is_err());
         let at = read("daily_copy = \"02:30\"").unwrap().daily_copy.unwrap();
-        // Summer time ends on 25 October: 02:30 comes two times.
-        let zone = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
-        let clock = |day, hour, minute| {
-            let time = date(2026, 10, day).at(hour, minute, 0, 0);
-            time.to_zoned(zone.clone()).unwrap()
-        };
-        let taken = |time: Zoned| Some(Timestamp(time.timestamp().as_millisecond()));
-        let noon = clock(24, 12, 0);
-        assert!(due(&noon, at, None), "the first one");
-        assert!(due(&noon, at, taken(clock(24, 2, 29))), "missed");
-        assert!(!due(&noon, at, taken(clock(24, 2, 30))), "made");
-        assert!(due(&noon, at, taken(clock(26, 0, 0))), "a wrong clock");
-        let night = clock(24, 1, 0);
-        assert!(!due(&night, at, taken(clock(23, 2, 31))), "before the time");
-        assert!(due(&night, at, taken(clock(23, 2, 29))), "missed yesterday");
-        let first = taken(clock(25, 2, 30));
-        assert!(!due(&clock(25, 4, 0), at, first), "one of two 02:30");
+        let made = copies(at, &clock(24, 2, 30), clock(24, 2, 31), &clock(26, 2, 30));
+        assert_eq!(made, ["25 02:30", "26 02:30"]);
+        let (now, later) = (clock(24, 12, 0), stamp(&clock(26, 0, 0)));
+        assert!(due(&now, at, [None, None]), "the first one");
+        assert!(due(&now, at, [later, None]), "a file from a wrong clock");
+        assert!(!due(&now, at, [later, stamp(&now)]), "it hides no try");
     }
 
     #[tokio::test(start_paused = true)]

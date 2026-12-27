@@ -64,7 +64,7 @@ impl Copier {
         drop(self.counters.copying.lock());
     }
 
-    /// Removes what a crash left of a copy.
+    /// Removes what is left of a copy that did not finish.
     pub(crate) fn clean(&self) {
         for end in ["db.part", "db.part-journal"] {
             let _ = fs::remove_file(self.path().with_extension(end));
@@ -73,10 +73,11 @@ impl Copier {
 
     /// Makes a copy. This takes minutes: call it from `spawn_blocking`.
     pub fn copy(&self) -> Result<()> {
-        self.write(FREE, LOG, || ()).inspect_err(|error| {
-            warn!(%error, "no new copy of the store");
-            *self.failed.lock() = Some((error.to_string(), Timestamp::now()));
-        })
+        self.write(FREE, LOG, || (), File::sync_all)
+            .inspect_err(|error| {
+                warn!(%error, "no new copy of the store");
+                *self.failed.lock() = Some((error.to_string(), Timestamp::now()));
+            })
     }
 
     /// `look` runs before each look at the limits: tests wait in it.
@@ -85,6 +86,7 @@ impl Copier {
         min_free: u64,
         max_log: u64,
         mut look: impl FnMut() + Send + 'static,
+        sync: fn(&File) -> io::Result<()>,
     ) -> Result<()> {
         let Some(_running) = self.counters.copying.try_lock() else {
             return Err(StoreError::Refused("a copy of the store runs".into()));
@@ -92,15 +94,12 @@ impl Copier {
         if self.stop.load(Relaxed) {
             return Err(StoreError::Closed);
         }
+        self.clean(); // before the look at the free disk
         let db = self.db.display().to_string();
         let size = mb(&db);
         room(&db, size + size / 5 + min_free, LOG_START)?;
         let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let mut conn = Connection::open_with_flags(&db, read_only)?;
-        self.clean();
-        let done = self.path();
-        let part = done.with_extension("db.part");
-        make_private(&part)?;
 
         let reason = Arc::new(Mutex::new(None));
         let (stop, told) = (Arc::clone(&self.stop), Arc::clone(&reason));
@@ -118,20 +117,25 @@ impl Copier {
             told.lock().is_some()
         };
         conn.progress_handler(1000, Some(ends))?;
+        let done = self.path();
+        let part = done.with_extension("db.part");
+        make_private(&part)?;
         info!(mb = size, "copy of the store started");
         let (clock, taken_at) = (Instant::now(), SystemTime::now());
         let made = conn.execute("VACUUM INTO ?1", [part.to_str()]);
+        let log_mb = mb(self.db.with_extension("db-wal")); // it can shrink after the drop
         drop(conn);
+        let made = made.map_err(StoreError::from).and_then(|_| {
+            let file = File::open(&part)?;
+            file.set_modified(taken_at)?;
+            sync(&file)?;
+            Ok(fs::rename(&part, &done)?)
+        });
         if let Err(error) = made {
             self.clean();
-            return Err(reason.lock().take().unwrap_or_else(|| error.into()));
+            return Err(reason.lock().take().unwrap_or(error));
         }
-        let file = File::open(&part)?;
-        file.set_modified(taken_at)?;
-        file.sync_all()?;
-        fs::rename(&part, &done)?;
         let seconds = clock.elapsed().as_secs();
-        let log_mb = mb(self.db.with_extension("db-wal")); // it only grew during the copy
         info!(path = %done.display(), mb = mb(&done), log_mb, seconds, "copy of the store finished");
         Ok(())
     }
@@ -215,13 +219,16 @@ mod tests {
             let _ = paused.recv();
         };
         let looked_at = std::thread::scope(|scope| {
-            let copy = scope.spawn(|| copier.write(0, LOG, look));
+            let copy = scope.spawn(|| copier.write(0, LOG, look, File::sync_all));
             let at = inside.recv().unwrap();
             assert_eq!(copier.status().path, None, "not finished");
             let sql = "DELETE FROM t WHERE k > 9000; UPDATE t SET v = 'new'; \
                  PRAGMA wal_checkpoint(PASSIVE);";
             live.execute_batch(sql).unwrap();
-            let second = copier.write(0, LOG, || ()).unwrap_err().to_string();
+            let second = copier
+                .write(0, LOG, || (), File::sync_all)
+                .unwrap_err()
+                .to_string();
             assert_eq!(second, "refused: a copy of the store runs");
             drop(go);
             copy.join().unwrap().unwrap();
@@ -245,7 +252,7 @@ mod tests {
         let mut all = copy.prepare("SELECT v FROM t").unwrap();
         let mut old = all.query_map([], |row| row.get::<_, String>(0)).unwrap();
         assert_eq!(old.next().unwrap().unwrap(), "old");
-        copier.write(0, LOG, || ()).unwrap();
+        copier.write(0, LOG, || (), File::sync_all).unwrap();
         assert_eq!(old.filter(|v| v.as_ref().unwrap() == "old").count(), 19_999);
         assert_eq!(modes(), (0o700, 0o600));
         let copy = Connection::open(&path).unwrap();
@@ -259,20 +266,52 @@ mod tests {
     fn a_limit_refuses_or_ends_a_copy_and_the_finished_one_stays() {
         let dir = tempfile::tempdir().unwrap();
         let (_live, copier) = fill(dir.path());
-        copier.write(0, LOG, || ()).unwrap();
+        copier.write(0, LOG, || (), File::sync_all).unwrap();
         let finished = copier.status();
-        let refused = copier.write(1 << 60, LOG, || ()).unwrap_err().to_string();
+        let refused = copier
+            .write(1 << 60, LOG, || (), File::sync_all)
+            .unwrap_err()
+            .to_string();
         let need = "a copy needs 1152921504606846976 MB free on the disk, and ";
         assert!(refused.contains(need), "{refused}");
         let numbers = refused
             .split(' ')
             .filter(|word| word.parse::<u64>().is_ok());
         assert_eq!(numbers.count(), 4, "{refused}");
-        let ended = copier.write(0, 0, || ()).unwrap_err().to_string();
+        let ended = copier
+            .write(0, 0, || (), File::sync_all)
+            .unwrap_err()
+            .to_string();
         assert!(ended.contains("at most 0 MB are allowed"), "{ended}");
         assert_eq!(names(dir.path()), ["fleet.db"]);
         assert!(finished.path.is_some());
         assert_eq!(copier.status(), finished);
+    }
+
+    #[test]
+    fn a_copy_that_fails_late_leaves_no_part_file_and_the_next_one_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_live, copier) = fill(dir.path());
+        let good = || copier.write(0, LOG, || (), File::sync_all);
+        let sync = |_: &File| Err::<(), _>(io::Error::other("no sync"));
+        let failed = copier.write(0, LOG, || (), sync).unwrap_err();
+        assert_eq!(failed.to_string(), "io error: no sync");
+        assert_eq!(names(dir.path()).len(), 0, "after the sync failed");
+        good().unwrap();
+
+        // A file cannot replace a folder.
+        fs::remove_file(copier.path()).unwrap();
+        fs::create_dir(copier.path()).unwrap();
+        assert!(matches!(good(), Err(StoreError::Io(_))));
+        assert_eq!(names(dir.path()), ["fleet.db"], "after the rename failed");
+        fs::remove_dir(copier.path()).unwrap();
+        good().unwrap();
+
+        let part = copier.path().with_extension("db.part");
+        fs::write(part, "left").unwrap();
+        let refused = copier.write(1 << 60, LOG, || (), File::sync_all);
+        assert!(matches!(refused, Err(StoreError::Refused(_))));
+        assert_eq!(names(dir.path()), ["fleet.db"], "gone before the look");
     }
 
     #[tokio::test]
@@ -296,7 +335,7 @@ mod tests {
             }
         };
         let open = store.clone();
-        let copy = std::thread::spawn(move || open.copier().write(0, LOG, look));
+        let copy = std::thread::spawn(move || open.copier().write(0, LOG, look, File::sync_all));
         inside.recv().unwrap();
         let open = store.clone();
         store.close().await.unwrap();
