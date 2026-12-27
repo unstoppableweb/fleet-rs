@@ -241,6 +241,11 @@ jobs:
       - name: Build tests
         run: cargo test --workspace --exclude fleet-gui --exclude fleet-ext-host --no-run
       - name: Run tests
+        env:
+          # Unoptimized futures of large tests need most of the 2 MiB of a test
+          # thread. Local runs (`opt-level = 1`) keep the default. rustdoc runs
+          # rustc here, too: 8 MiB is its own default.
+          RUST_MIN_STACK: 8388608
         run: cargo test --workspace --exclude fleet-gui --exclude fleet-ext-host --no-fail-fast
       # The headroom left for the cache save that follows.
       - name: Disk after the build
