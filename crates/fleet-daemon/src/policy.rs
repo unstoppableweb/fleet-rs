@@ -261,6 +261,7 @@ pub fn authority(body: &RequestBody) -> Authority {
             action: fleet_protocol::request::BackgroundAction::Get { .. },
             ..
         }
+        | R::BackgroundCommand(fleet_protocol::request::BackgroundCommand::Get(_))
         | R::GetSessionUsage { .. }
         | R::GetTranscript { .. }
         | R::OpenSession { .. }
@@ -320,6 +321,7 @@ pub fn authority(body: &RequestBody) -> Authority {
             action: fleet_protocol::request::BackgroundAction::Start { .. },
             ..
         }
+        | R::BackgroundCommand(_)
         | R::UpdateSession { .. }
         | R::UpdateSessionSettings { .. }
         | R::UpdateSessionEndpoint { .. }
@@ -443,6 +445,10 @@ pub fn enforce(
 ) -> ServiceResult<Admitted> {
     if matches!(caller, Caller::Remote(_)) {
         let refused = match authority {
+            _ if method == "run_extension" => Some((
+                "refused: remote extension",
+                "Remote Control may not call `run_extension`.".to_owned(),
+            )),
             Authority::Read if !REMOTE_READS.contains(&method) => Some((
                 "refused: remote read",
                 format!(

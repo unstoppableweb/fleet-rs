@@ -3537,7 +3537,8 @@ that harness is gone or at its usage limit and costs no model call.
   - *Extension requests.* The protocol catalog includes `run_extension`.
     The daemon omits it from every `Welcome`, even with `ext-host`.
     Clients must check the manifest on their connection before use.
-    The kernel returns `Unauthorized` for direct requests and socket requests.
+    If a valid `run_extension` request reaches kernel dispatch while the
+    daemon accepts work, the kernel returns `Unauthorized`.
     It does not consult consent, reserve a place or start a worker.
     This separates wire compatibility from permission to run code.
 
@@ -6841,7 +6842,8 @@ reports survivors but does not stop them. A descendant that leaves
 the group, for example via `setsid` during a double fork, can escape
 group cleanup.
 
-**Agent command launch (internal, Linux and macOS).** The kernel shares
+**Agent command launch (Linux and macOS).** `fleet run background-cmd` uses
+`background_command` (`start` / `get` / `stop`). The kernel shares
 the daemon job pool, checkout hold, supervisor and owner limits. The caller
 cannot select a session. A live full-access tree must identify one session
 or agree with a credential for the current open. A credential alone does not
@@ -6905,9 +6907,46 @@ and system turn. Running jobs return status only. If Fleet cannot confirm
 exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
 output or notices. On exit proof, the owner can read up to 4 KiB per stream.
 Treat output as untrusted data.
-The runner does not clean output or write a log file. The agent-facing CLI
-requires shared output cleaning. This change adds no socket method or CLI
-command.
+The runner writes no log file. Session values are taken out of the output before
+a reply has it. No message comes at the end of an agent command.
+
+*Who can start a job.*
+
+| Caller | `fleet run background-cmd` | `fleet bg` |
+| --- | --- | --- |
+| Local top-level session with full access | Yes. | Yes, for itself. |
+| Session with less than full access | Refused. | Refused. |
+| Delegate | Refused: its parent would get the report while the job runs. | Refused. |
+| Chat whose root has an external root mark (Slack, web input) | Refused. | Refused. |
+| Remote Control | Refused by the policy. | Refused by the policy. |
+| Local person | Uses `fleet bg`. | Yes, for each full-access session. |
+| Credential without process evidence, or a process of a job | Refused. | Refused. |
+
+Fleet checks the mode, the delegate and the mark at the request and again before
+the start (`job_origin`). The mode is checked a third time under the authority
+lock at the start. The start holds the lock of the root until the process runs,
+so a message from outside either comes first and refuses the start, or waits for
+it. A job that runs already goes on when such a message comes. `get` and `stop`
+stay open in a marked chat.
+
+*How a job ends.*
+
+| End or event | Job | Slots and checkout | Record | Session |
+| --- | --- | --- | --- | --- |
+| Exit | The result stays for 15 minutes. | Free at the exit proof. | `finished`, exit | Can park. |
+| Time limit or `stop` | Supervised shutdown. | Free at the exit proof. | `finished`, `timed_out` or `stopped` | Can park at the exit proof. |
+| Session stop, handoff, lower mode, end of the harness | Supervised shutdown. The result is gone. | Free at the exit proof. | `finished`, first cause | As the event says. |
+| Exit without proof | `end not known`, no output | Kept until the proof, or until fleetd exits. | Open | Can park 15 minutes after the time limit. |
+| Idle park, eviction, agent park | Goes on. | Kept. | Open | Not parked. |
+| Person park, settings restart | Goes on. | Kept. | Open | Parked or open again; it can read the job. |
+| Orderly restart of fleetd | Supervised shutdown. The result is lost. | Free at the exit proof. | `finished`, `shutdown`, if the write is in time | Reads it at its next turn. |
+| Crash of fleetd | Can go on. It has no owner. | The lease is lost. | Open. The session cannot be deleted before a restart of the computer. | Reads it at its next turn. |
+
+After a crash nothing in Fleet owns the job, and Fleet never signals a saved PID.
+A worktree removal still knows it: the supervisor recorded its PID and start time
+in `children.json`, and the removal compares both (`programs_in`). Without force it
+refuses while the program works in the checkout. It does not know a child of the job
+as Fleet's own after the recorded process has ended; it only names such a program.
 
 **Agent job retention.** The pool tracks jobs by session, not harness open.
 The idle scan, eviction and agent park check the same live jobs. The actor
@@ -11783,14 +11822,22 @@ It checks the session's own selection under the selection lock. The plugin must
 be on. The approval must be current, settled and valid for tools (§10, Extension
 consent). A project default cannot substitute for a session approval.
 
-The daemon reads the complete stored root into a bounded file map. It checks
-the root digest, manifest grants and tool name against that same map and takes
-the component bytes from it. Arguments must be a JSON object. Admission does
-not start a worker or authorize a later write. There is no panel caller.
+Admission accepts only `probe` with the pinned root of `examples/extensions/probe`.
+Consent to a different root cannot replace the pin. The daemon reads the
+complete stored root into a bounded file map. It verifies the digest before
+it reads tool metadata or takes component bytes from that map. Both operations
+require the approved grants. A call also requires a declared tool and a JSON
+object. After the read, the same plugin and activation must still have approval.
+Admission does not start a worker or authorize a later write. There is no
+panel caller.
 
 **Extension queue.** One daemon service owns the worker pool. Before a read,
 reserve one of 32 waiting places and one of 16 for the extension across all
-versions. Reserve 17 MiB of 128 MiB for the component and encoded arguments.
+versions. A session can hold at most two places per extension across versions.
+Check all three limits and reserve 17 MiB of 128 MiB for the component and
+encoded arguments under one lock. Refuse a third call without a retry. Mark
+the session limit separately from other capacity limits. A second session
+can still take a place if the other limits permit it.
 The arguments can use at most 1 MiB. Reject excess work as `Busy` without a
 start. A blocking read keeps its reservation even if the caller leaves.
 After the read, charge only the component and argument bytes. Return the
@@ -11852,12 +11899,6 @@ prevents a decision, do not report a permission failure. Before the first
 byte of `invoke`, return `Busy, try again`. At the reply check, discard the
 reply and report that the check was busy and the call may have run. Do the
 same if that check times out. Do not send the call again.
-
-Before connecting the first client, limit each session to fewer than all 16
-waiting places for an extension. Return `Busy` at that limit. Do not queue a
-hidden retry. A second session must still be able to take a place when only
-the first session has waiting calls. This limit belongs to caller admission,
-not to the worker queue.
 
 An end notice clears the worker and its stores from dispatch, even when idle.
 Dispatch also checks for an end before reuse and after each call. A late notice

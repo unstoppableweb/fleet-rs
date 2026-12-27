@@ -384,6 +384,7 @@ pub struct ClosePauses {
     pub job_inspection: TestPause,
     pub job_closing: TestPause,
     pub close_accepted: TestPause,
+    pub job_check: TestPause,
     pub job_start: Arc<TestPause>,
     pub job_reply: TestPause<String>,
 }

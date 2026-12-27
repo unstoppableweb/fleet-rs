@@ -94,7 +94,25 @@ project   a repository fleet knows (it keeps its own bare mirror)
   work keeps a session from being parked; if the agent exits with tasks still listed
   the list is cleared and the transcript gets a `background_work_ended` notice. Only
   Claude Code reports background work today; Codex and ACP sessions never show `+bg`.
-- If an agent job blocks `fleet session park <ses>`, Fleet returns the job ID.
+- **`fleet run background-cmd`** (Linux and macOS) starts a command that goes on after
+  your turn: `fleet run background-cmd [--timeout 2h] -- <program> [args...]`. Only a local
+  top-level session with full access can use it. Run it in the folder of your own checkout.
+  - The command gets this folder and this `PATH`, no input and no shell. It has no Fleet
+    credential, so `fleet` does not work in it. Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
+  - Keep the ID. `--get <id>` prints the status and, after the end, the last 4 KiB of each
+    stream. `--stop <id>` asks for the stop. Default limit 30 minutes, at most 4 hours.
+  - **No message comes at the end, and nothing wakes you.** Look with `--get` in a later turn.
+    For work whose end must wake you, use the background tool of your harness.
+  - A result stays for 15 minutes after the end. A restart of Fleet stops the command and
+    loses the result. You read this at your next turn. After a crash the program can still run.
+  - While it runs, Fleet does not park your session by itself.
+  - Exit code 0: Fleet did the request. It does not say that the command was successful.
+    If Fleet says that the job may have started, do not retry. Inspect the worktree.
+  - **A delegate cannot start one, also not with `fleet bg`.** Run the command in your turn.
+    In Claude Code you can use Bash with `run_in_background`: your parent then waits for it.
+  - A chat with input from outside this computer (Slack, web) cannot start one either.
+    A command that runs already goes on, and `--get` and `--stop` still work.
+- If an agent job blocks `fleet session park <ses>`, Fleet returns the job ID, and the program if its name is certain.
   Wait for the job to exit, then retry. At the time limit, Fleet tries to
   stop the job. A person can park the session without stopping the job.
   To stop the whole session and request that its jobs stop, use
@@ -103,7 +121,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
   Under Fleet's worktree root or in an attached checkout, use a session
   bound to that worktree. Other directories need no checkout.
-  Only the local person or that session's verified full-access agent can do this.
+  Only the local person or that session's verified full-access agent can do this. The agent
+  must be a top-level session without input from outside this computer.
   No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.
   A shell profile, hook or earlier export in the same call does not supply
   variables to `fleet bg`. Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.

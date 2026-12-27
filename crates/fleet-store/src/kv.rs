@@ -77,7 +77,7 @@ pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
 pub fn lost_jobs(
     conn: &Connection,
     session: SessionId,
-    run: u32,
+    run: u64,
 ) -> Result<(String, Vec<WriteCmd>)> {
     let (mut lines, mut marks) = (String::new(), Vec::new());
     for (key, expected) in entries_with_prefix(conn, &format!("agent-job:{session}:"))? {
@@ -110,8 +110,8 @@ pub fn lost_jobs(
     let count = marks.len();
     if count > 100 {
         lines = format!(
-            "{count} background commands were lost at a restart of Fleet, with their results. Some \
-             can still run. Check this first. Fleet does not start them again.\n"
+            "{count} background commands were lost at a restart of Fleet, with their output and \
+             results. Check if one still runs. Fleet does not start them again.\n"
         );
     }
     Ok((lines, marks))
