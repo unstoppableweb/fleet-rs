@@ -135,6 +135,7 @@ impl Pool {
     pub(super) fn open(&self, owner: Owner, revoked: &CancellationToken) -> Registry {
         Registry {
             store: None,
+            hooks: None,
             changed: Arc::default(),
             pool: self.clone(),
             owner,
@@ -631,6 +632,7 @@ struct Slot {
 
 pub(super) struct Registry {
     store: Option<fleet_store::Store>,
+    hooks: Option<super::SharedHooks>,
     changed: Arc<tokio::sync::Notify>,
     pool: Pool,
     owner: Owner,
@@ -712,6 +714,7 @@ impl Registry {
     async fn serve(mut self, sessions: Arc<SessionManager>, mut rx: mpsc::Receiver<Command>) {
         let session = self.owner.0;
         self.store = Some(sessions.env.store().clone());
+        self.hooks = sessions.env.hooks().cloned();
         let changed = Arc::clone(&self.changed);
         let mut replies = HashMap::<String, Reply>::new();
         loop {
@@ -881,6 +884,7 @@ impl Registry {
                 key: key.clone(),
                 program: program_name(&argv),
                 store: store.clone(),
+                hooks: self.hooks.clone(),
                 pool: pool.clone(),
                 changed: Arc::clone(&self.changed),
             })
@@ -968,12 +972,15 @@ impl Registry {
                     }
                     if let Ok(exit) = start.reaped.await {
                         let _ = record.proof.set(exit.into());
-                        record.end();
-                        drop(permit);
                         if !agent {
+                            record.end();
+                            drop(permit);
                             return;
                         }
+                        // The session is told first. Else Fleet can park it before its turn.
                         let fallback = outcome.await.unwrap_or("error");
+                        record.end();
+                        drop(permit);
                         let cause = record.cause.get().map_or(fallback, |pair| pair.0);
                         let exit = JobStatus::from(Status::Exit(exit.into()));
                         let end = json!({
@@ -1038,6 +1045,7 @@ impl Registry {
             let pipe = child.take_stdout().ok_or_else(failed)?;
             let deadline = deadline.unwrap_or_else(|| Instant::now() + limit);
             let _ = notify.send(agent);
+            let told = record.clone().filter(|_| agent);
             let job = RunningJob {
                 revoked: stop,
                 owner_stop,
@@ -1046,6 +1054,9 @@ impl Registry {
                 delayed,
             };
             let result = collect(child, pipe, deadline, job, pool, agent).await;
+            if let (Some(record), Ok(output)) = (told, &result) {
+                record.tell(output.status);
+            }
             let _ = done.send("exit");
             result
         });
@@ -1242,11 +1253,34 @@ struct Record {
     key: Key,
     program: Option<String>,
     store: fleet_store::Store,
+    hooks: Option<super::SharedHooks>,
     pool: Pool,
     changed: Arc<tokio::sync::Notify>,
 }
 
 impl Record {
+    /// Tells the session how its job ended, but not after a stop that it asked for.
+    /// The output is not in the text: a paired reader on the web gets the messages of a chat.
+    fn tell(&self, status: Status) {
+        let end = match status {
+            Status::Exit(ExitKind::Success) => "exit code 0".to_owned(),
+            Status::Exit(ExitKind::Code(code)) => format!("exit code {code}"),
+            Status::Exit(ExitKind::Signal(signal)) => format!("signal {signal}"),
+            Status::Exit(ExitKind::Unknown) => "exit code not known".to_owned(),
+            Status::TimedOut => "Fleet stopped it at its time limit".to_owned(),
+            Status::Stopped | Status::ReapUnconfirmed => return,
+        };
+        let (session, id) = (self.key.owner.0, &self.key.id);
+        let program = self.program.as_deref().unwrap_or("program unknown");
+        let text = format!(
+            "A background command ({program}, job {id}) ended: {end}. For at most 15 minutes, \
+             `fleet run background-cmd --get {id}` can show more."
+        );
+        if let Some(hooks) = &self.hooks {
+            hooks.told(session, text, false);
+        }
+    }
+
     fn confirmed(&self) -> Option<Status> {
         let exit = *self.proof.get()?;
         let cause = self.cause.get().and_then(|pair| pair.1);

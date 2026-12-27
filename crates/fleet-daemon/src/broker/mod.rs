@@ -516,9 +516,14 @@ impl Inner {
 struct Hooks(Weak<Inner>);
 
 impl SessionHooks for Hooks {
-    fn told(&self, session: SessionId, text: String) {
+    fn told(&self, session: SessionId, text: String, lost: bool) {
         if let Some(inner) = self.0.upgrade() {
-            inner.told(session, text, true);
+            inner.told(session, text, lost);
+            // Keeps the idle session open for its turn. A lost message can wait for the person.
+            if !lost {
+                inner.sessions.touch(session);
+                inner.repin(session);
+            }
         }
     }
 

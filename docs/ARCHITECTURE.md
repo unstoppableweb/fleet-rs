@@ -6911,7 +6911,25 @@ exit, it reports `end not known` (`reap_unconfirmed` in JSON) without
 output or notices. On exit proof, the owner can read up to 4 KiB per stream.
 Treat output as untrusted data.
 The runner writes no log file. Session values are taken out of the output before
-a reply has it. No message comes at the end of an agent command.
+a reply has it.
+
+**Message at the end of an agent command.** The session gets one line of Fleet
+(see "Fleet's own lines"): the program, the job ID, and the exit code, the signal
+or the time limit (`Record::tell`).
+
+- *No output.* The line is a message of the chat, and a paired reader on the web gets
+  the messages of each top-level chat. So the output is only in the answer of `--get`.
+- *Order.* The worker tells the session before the slot of the job is free, at most
+  250 ms after the exit proof if the output is still open. A running job
+  blocks park, and the line then pins the session. In the other order Fleet could
+  park the idle session first, and a parked tab gets no turn. The line also counts as
+  activity, so the last resort for room waits one more second. If the turn does not
+  start in this time, the line waits for the next message of the person.
+- *One time.* The line is in memory only. After an unknown result it is not sent again.
+  A stop of the session or a restart of Fleet loses it, and the job record does not show this.
+- *None* after `stop`, after the end of the session or a lower mode while the job runs,
+  without exit proof, and when delegation is off. A line that waits when the mode
+  goes down stays: it promises no output.
 
 *Who can start a job.*
 
@@ -10788,6 +10806,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       others: at most 32 entries with lines. A line that it does not list stays
       in the batch. More than 32 reports are all accepted, and the text names
       `fleet_delegates`.
+    - The end of an agent command is such a line, too, but has no notice (see "Message at
+      the end of an agent command"). It starts a turn as a report does.
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
     - Lines are in memory only. A stop or a restart loses the ones that no turn

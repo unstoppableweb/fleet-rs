@@ -18636,6 +18636,154 @@ mod leases {
             }
         }
 
+        /// A session for jobs that wait at `gate`, and its agent.
+        async fn end_rig(live: u32) -> (TempDir, WtRig, SessionId, impl Sized, RequestCtx) {
+            let home = TempDir::new().unwrap();
+            let supervisor = Supervisor::with_config(SupervisorConfig {
+                orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+                ..SupervisorConfig::default()
+            });
+            // Long enough that Fleet would park a session that nothing keeps open.
+            let limits = Limits {
+                notice_quiet: Duration::from_millis(200),
+                ..limits(live, live)
+            };
+            let drivers = fake(FakeConfig::default());
+            let rig = wt_rig_with_supervisor(limits, drivers, supervisor).await;
+            let mut req = rig.create_in_worktree(Some("fake:chunks=1,steer=1"));
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let ctx = RequestCtx::internal();
+            let session = rig.kernel.sessions.create(&ctx, req).await;
+            let id = session.unwrap().id;
+            let mut fifo = Command::new("/usr/bin/mkfifo");
+            assert!(fifo.arg(rig.path.join("gate")).status().unwrap().success());
+            let (binding, agent) = agent_of(&rig.kernel, id);
+            (home, rig, id, binding, agent)
+        }
+
+        async fn start_sh(rig: &WtRig, agent: &RequestCtx, sh: &str, limit: Duration) -> String {
+            let start = BackgroundCommand::Start {
+                argv: ["/bin/sh", "-c", sh].map(String::from).into(),
+                cwd: rig.path.clone(),
+                path: None,
+                timeout: Some(limit),
+            };
+            let job = rig.kernel.run_background_command(agent, start).await;
+            job.unwrap().id
+        }
+
+        /// Lets the job go on. The caller keeps the pipe open, so that the job cannot miss it.
+        fn open_gate(rig: &WtRig) -> std::fs::File {
+            let mut open = std::fs::File::options();
+            let gate = open.read(true).write(true).open(rig.path.join("gate"));
+            let mut gate = gate.unwrap();
+            std::io::Write::write_all(&mut gate, b"go\n").unwrap();
+            gate
+        }
+
+        fn end_line(job: &str, end: &str) -> String {
+            format!(
+                "A background command (sh, job {job}) ended: {end}. For at most 15 minutes, \
+                 `fleet run background-cmd --get {job}` can show more."
+            )
+        }
+
+        /// The agent stopped the first job, so it reads only the end of the second.
+        #[tokio::test]
+        async fn the_message_at_the_end_of_a_job_never_has_its_output() {
+            let (_home, rig, id, _binding, agent) = end_rig(8).await;
+            let run = |command| rig.kernel.run_background_command(&agent, command);
+            let filter = SubscriptionFilter::default();
+            let mut events = rig.kernel.bus().subscribe(filter, None).unwrap();
+            let free = rig.leases();
+            let stopped = start_sh(&rig, &agent, "cat gate", WAIT).await;
+            run(BackgroundCommand::Stop(stopped)).await.unwrap();
+            rig.wait_leases(free).await;
+            let sh = "echo job-stdout; echo job-stderr >&2; exit 3";
+            let job = start_sh(&rig, &agent, sh, WAIT).await;
+            let seen = collect_until(&mut events, |label| label == "turn_ended:completed").await;
+            let text = end_line(&job, "exit code 3");
+            let text = format!("{:?}", [ContentBlock::Text { text }]);
+            assert_eq!(texts(&rig, id).await, [text]);
+            let page = rig.kernel.sessions.transcript(id, PageRequest::first(50));
+            let all = format!("{seen:?} {:?}", page.await.unwrap().items);
+            assert!(!all.contains("job-std"), "{all}");
+            let read = run(BackgroundCommand::Get(job)).await.unwrap();
+            assert_eq!(read.stdout + &read.stderr, "job-stdout\njob-stderr\n");
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn jobs_that_end_in_a_turn_start_one_turn_after_it() {
+            let (_home, rig, id, _binding, agent) = end_rig(8).await;
+            let (sessions, person) = (&rig.kernel.sessions, hold_person());
+            let filter = SubscriptionFilter::default();
+            let mut events = rig.kernel.bus().subscribe(filter, None).unwrap();
+            let turn = sessions.send_turn(&person, id, TurnInput::text("hold\n!wait"));
+            turn.await.unwrap();
+            let free = rig.leases();
+            let late = start_sh(&rig, &agent, "cat gate", Duration::from_millis(1)).await;
+            let quick = start_sh(&rig, &agent, "exit 0", WAIT).await;
+            // The slot of a job is free only after its message is there.
+            rig.wait_leases(free).await;
+            sessions.steer(id, TurnInput::text("more")).await.unwrap();
+            for _ in 0..2 {
+                collect_until(&mut events, |label| label == "turn_ended:completed").await;
+            }
+            let mut read = texts(&rig, id).await;
+            let last = read.pop().unwrap();
+            assert!(last.contains("2 updates from Fleet:"), "{last}");
+            assert!(last.contains(&end_line(&late, "Fleet stopped it at its time limit")));
+            assert!(last.contains(&end_line(&quick, "exit code 0")), "{last}");
+            assert!(!read.concat().contains("A background command"), "{read:?}");
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_parked_session_reads_the_end_of_its_job_with_the_next_message() {
+            let (_home, rig, id, _binding, agent) = end_rig(8).await;
+            let (kernel, person) = (&rig.kernel, hold_person());
+            let free = rig.leases();
+            let job = start_sh(&rig, &agent, "head -n 1 gate", WAIT).await;
+            let park = RequestBody::ParkSession { id };
+            kernel.handle(&person, park).await.unwrap();
+            let _gate = open_gate(&rig);
+            // The parked session gave its own lease back.
+            rig.wait_leases(free - 1).await;
+            let filter = SubscriptionFilter::default();
+            let mut events = kernel.bus().subscribe(filter, None).unwrap();
+            let turn = (kernel.sessions).send_turn(&person, id, TurnInput::text("go on"));
+            turn.await.unwrap();
+            collect_until(&mut events, |label| label == "turn_ended:completed").await;
+            let read = texts(&rig, id).await;
+            assert_eq!(read.len(), 1, "{read:?}");
+            let text = end_line(&job, "exit code 0");
+            assert_eq!(read[0].matches(&text).count(), 1, "{read:?}");
+            assert!(read[0].contains("go on"), "{read:?}");
+            kernel.shutdown().await;
+        }
+
+        /// The session of the job holds the only place. It gets its turn before it is parked.
+        #[tokio::test]
+        async fn a_session_reads_the_end_of_its_job_before_another_takes_its_place() {
+            let (_home, rig, id, _binding, agent) = end_rig(1).await;
+            let job = start_sh(&rig, &agent, "head -n 1 gate", WAIT).await;
+            let mut ctx = RequestCtx::internal();
+            ctx.meta.deadline_ms = Some(20_000);
+            let held = rig.leases();
+            let other = (rig.kernel.sessions).create(&ctx, rig.create_in_worktree(None));
+            let end = async {
+                rig.wait_leases(held + 1).await;
+                open_gate(&rig)
+            };
+            let (other, _gate) = tokio::join!(other, end);
+            other.unwrap();
+            let text = end_line(&job, "exit code 0");
+            let text = format!("{:?}", [ContentBlock::Text { text }]);
+            assert_eq!(texts(&rig, id).await, [text]);
+            rig.kernel.shutdown().await;
+        }
+
         #[tokio::test]
         async fn only_a_top_level_session_without_outside_input_starts_a_job() {
             let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::Auto).await;
