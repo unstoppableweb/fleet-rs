@@ -10257,7 +10257,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   the outbound room first, then checks and submits synchronously, and it
   answers the daemon only after that decision. Claude: the engine reserves
   room on its writer queue, then checks (after the busy check) and queues
-  the line, and emits the turn's events after it. Codex: the handle
+  the line, and emits the turn's events after it. At its time limit the
+  handle closes the reply and looks at it one last time. A start that the
+  engine took before is sent. Any other start is "not dispatched": the engine
+  queues no line after the reply is closed. Codex: the handle
   reserves room on the connection's writer, then checks and sends
   `turn/start` under its state lock; a steer that waits in the actor for
   the Codex turn id carries its epoch and is checked in its own task when
@@ -10309,7 +10312,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   and a forced worktree removal. The claim of a message decides if it may go
   again: only when it was never submitted, or when the harness refused it. This
   holds also when the save of the refusal fails: the message then waits until the
-  session is free. After an unknown result Fleet does not send it again, also not
+  session is free. In a turn of its own, a message stays after a refusal that can
+  pass (busy, no room, a time limit, not reachable). Any other refusal takes it
+  out of the queue: its sender is told, and the next message goes at once.
+  After an unknown result Fleet does not send it again, also not
   under a new turn ID. It leaves the queue, and Fleet tells its sender. The agent
   of the sender reads the same text (see "Fleet's own lines"). The notice is
   posted once, without a second try. If its write fails and the sender is a
