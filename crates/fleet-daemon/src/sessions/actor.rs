@@ -1619,6 +1619,8 @@ pub(super) struct Actor {
     install_warned: bool,
     /// The turn being started is a person's plain send: check the install.
     install_check: bool,
+    /// The last turn with the lines about lost jobs, the lines, and the writes that mark them.
+    lost_jobs: Option<(TurnId, String, Vec<WriteCmd>)>,
     /// The harness's own withdrawal (`HarnessEvent::AutomaticWithdrawn`, or
     /// `automatic_withdrawal`) was handled; it is handled once.
     harness_withdrawal_seen: bool,
@@ -1857,6 +1859,7 @@ impl Actor {
             plugins_indeterminate: false,
             install_warned: false,
             install_check: false,
+            lost_jobs: None,
             harness_withdrawal_seen: false,
             approval_mode: None,
             interrupted_turn: None,
@@ -4040,6 +4043,33 @@ impl Actor {
         result
     }
 
+    /// Puts the lines about lost jobs in front of each turn until one of them completes.
+    async fn put_lost_jobs(
+        &mut self,
+        turn: TurnId,
+        input: &mut TurnInput,
+        riders: &mut [super::TurnRider],
+    ) {
+        if self.lost_jobs.is_none() {
+            let (id, run) = (self.id, self.env.bus().epoch().0.cast_signed());
+            let read = move |conn: &_| fleet_store::kv::lost_jobs(conn, id, run);
+            match self.env.store().read(read).await {
+                Ok((lines, marks)) => self.lost_jobs = Some((turn, lines, marks)),
+                Err(error) => tracing::warn!(session = %id, %error, "could not read lost jobs"),
+            }
+        }
+        if let Some((told, lines, _)) = &mut self.lost_jobs
+            && !lines.is_empty()
+        {
+            *told = turn;
+            // A retried input has them already.
+            let text = lines.clone();
+            if !input.content.contains(&ContentBlock::Text { text }) {
+                super::handoff::put_context(input, riders, lines.clone());
+            }
+        }
+    }
+
     async fn start_turn_decision(
         &mut self,
         turn: TurnId,
@@ -4145,6 +4175,8 @@ impl Actor {
             self.flush_items().await;
         }
         let owed = if matches!(dispatch, Dispatch::Turn { .. }) {
+            self.put_lost_jobs(turn, &mut input, &mut additions.riders)
+                .await;
             self.apply_owed_context(turn, &mut input, &mut additions.riders)
                 .await
         } else {
@@ -10615,6 +10647,16 @@ impl Actor {
         } else {
             outcome
         };
+        if source == TurnEndSource::Provider
+            && outcome == TurnOutcome::Completed
+            && let Some((_, lines, marks)) = self.lost_jobs.as_mut().filter(|told| told.0 == turn)
+        {
+            lines.clear();
+            let marks = WriteCmd::Batch(std::mem::take(marks));
+            if let Err(error) = self.env.store().try_write_nowait(marks) {
+                tracing::warn!(%error, "could not mark lost jobs as told");
+            }
+        }
         if known && !compacting {
             if let Some((_, true)) = self.accepted_start.take_if(|(started, _)| *started == turn) {
                 Box::pin(self.settle_held_start(turn)).await;

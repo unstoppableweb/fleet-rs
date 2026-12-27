@@ -2188,11 +2188,6 @@ impl Claim {
             if !entries.is_empty() {
                 if delivered {
                     st.unwatch_dropped_reports(self.session, &entries);
-                    for read in entries.iter().filter_map(|e| st.lost_jobs.remove(&e.key())) {
-                        if let Err(error) = inner.deps.store.try_write_nowait(read) {
-                            tracing::warn!(%error, "could not mark a line about a job as read");
-                        }
-                    }
                 }
                 let mut remove = false;
                 let mut stale = false;

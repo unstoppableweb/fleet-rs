@@ -518,7 +518,7 @@ struct Hooks(Weak<Inner>);
 impl SessionHooks for Hooks {
     fn told(&self, session: SessionId, text: String) {
         if let Some(inner) = self.0.upgrade() {
-            inner.told(session, text, true, None);
+            inner.told(session, text, true);
         }
     }
 
@@ -1196,10 +1196,6 @@ impl Broker {
     pub async fn start(&self) -> ServiceResult<()> {
         if self.inner.deps.config.delegation {
             if self.inner.delivery.get().is_some() {
-                let store = &self.inner.deps.store;
-                for (session, line, read) in store.read(fleet_store::kv::lost_jobs).await? {
-                    self.inner.told(session, line, false, Some(read));
-                }
                 self.inner.restore_recovery_charges().await?;
                 self.inner.seed_cutover_wakes().await?;
             } else {

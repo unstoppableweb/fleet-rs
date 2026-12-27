@@ -13836,7 +13836,7 @@ async fn only_a_turn_that_ran_lets_the_next_line_start_one() {
         }
         rig.actor_idle(tab).await;
         if case == "no start of a delegate" {
-            inner.told(tab, "Delegate x did not start.".into(), false, None);
+            inner.told(tab, "Delegate x did not start.".into(), false);
         } else {
             lose_message(&rig, tab, other, case).await;
         }
@@ -13900,7 +13900,7 @@ async fn a_report_comes_before_forty_lines_and_each_line_comes_one_time() {
     let child = Box::pin(rig.root()).await;
     let report = Box::pin(commit_test_report(inner, tab, child)).await;
     for n in 1..=40 {
-        inner.told(tab, format!("line {n}."), true, None);
+        inner.told(tab, format!("line {n}."), true);
     }
     rig.report(tab, child);
     let delivery = Box::pin(inner.deliver_now(tab)).await;
@@ -13924,7 +13924,7 @@ async fn a_report_comes_before_forty_lines_and_each_line_comes_one_time() {
     Box::pin(rig.send_into_wait(waiting, "!wait")).await;
     Box::pin(commit_test_report(inner, waiting, child)).await;
     rig.report(waiting, child);
-    inner.told(waiting, "a line.".into(), true, None);
+    inner.told(waiting, "a line.".into(), true);
     let (sending, release) = inner.gates.send.arm(waiting);
     let broker = Arc::clone(inner);
     let steer = tokio::spawn(async move { broker.deliver_now(waiting).await });
@@ -13947,11 +13947,11 @@ async fn a_delegate_that_did_not_start_comes_before_lines_that_wait() {
     let (agent, plan) = ("fake:chunks=1,plan=1", Some(PermissionMode::Plan));
     let tab = Box::pin(rig.root_with_mode(HarnessKind::Fake, agent, plan)).await;
     for n in 1..=32 {
-        inner.told(tab, format!("line {n}."), true, None);
+        inner.told(tab, format!("line {n}."), true);
     }
     let delivery = Box::pin(inner.deliver_now(tab)).await;
     assert_eq!(delivery, Some(Delivery::Held));
-    inner.told(tab, "Delegate x did not start.".into(), false, None);
+    inner.told(tab, "Delegate x did not start.".into(), false);
     let delivery = Box::pin(inner.deliver_now(tab)).await;
     assert_eq!(delivery, Some(Delivery::Delivered));
     let texts = texts_of_turns(&rig, tab, 1).await;
@@ -13979,7 +13979,7 @@ async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
         "the transcript has the notice"
     );
 
-    inner.told(delegate, "Delegate x did not start.".into(), false, None);
+    inner.told(delegate, "Delegate x did not start.".into(), false);
     let tomorrow = Timestamp(Timestamp::now().0 + 86_400_000);
     let late = {
         let state = inner.state.lock();

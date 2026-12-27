@@ -72,28 +72,45 @@ pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
     Ok(warnings)
 }
 
-/// Agent jobs that a restart took: a line for the session, and the write that marks it as read.
-pub fn lost_jobs(conn: &Connection) -> Result<Vec<(SessionId, String, WriteCmd)>> {
-    let line = |(key, value): (String, Vec<u8>)| {
-        let (session, id) = key.strip_prefix("agent-job:")?.split_once(':')?;
-        let mut data: serde_json::Value = serde_json::from_slice(&value).ok()?;
-        let end = match (data.get("state")?.as_str()?, data["cause"].as_str()) {
-            _ if data["told"] == true => return None,
-            ("finished", Some("shutdown")) => "Fleet stopped it for a restart.",
-            ("finished", _) => return None,
+/// The jobs that a restart before `run` took from `session`: the lines about them, and the writes
+/// that mark them as told.
+pub fn lost_jobs(
+    conn: &Connection,
+    session: SessionId,
+    run: i64,
+) -> Result<(String, Vec<WriteCmd>)> {
+    let (mut lines, mut marks) = (String::new(), Vec::new());
+    for (key, expected) in entries_with_prefix(conn, &format!("agent-job:{session}:"))? {
+        let mut data: serde_json::Value = serde_json::from_slice(&expected).unwrap_or_default();
+        let boot = data["boot"].as_str().zip(*BOOT);
+        let end = match data["state"].as_str() {
+            _ if data["told"] == true || data["since"].as_i64() >= Some(run) => continue,
+            Some("finished") if data["cause"] == "shutdown" => "Fleet stopped it for a restart.",
+            Some("finished") | None => continue,
+            _ if boot.is_some_and(|(then, now)| then != now.to_string()) => {
+                "The computer restarted, so it has ended."
+            }
             _ => "It can still run, and Fleet cannot stop it now. Check this first.",
         };
-        let program = data["program"].as_str().unwrap_or("unknown");
-        let text = format!(
-            "After a restart of Fleet, the output and the result of background command {program} \
-             (job {id}) are lost. {end} Fleet does not start it again."
+        let id = key.rsplit(':').next().unwrap_or_default();
+        let name = data["program"].as_str();
+        let name = name.map_or("A background command".into(), |name| {
+            format!("The command {name}")
+        });
+        let line = format!(
+            "{name} (job {id}) was lost at a restart of Fleet, with its output and its result. \
+             {end} Fleet does not start it again.\n"
         );
+        lines.push_str(&line);
         data["told"] = true.into();
         let value = data.to_string().into_bytes();
-        Some((session.parse().ok()?, text, WriteCmd::PutKv { key, value }))
-    };
-    let rows = entries_with_prefix(conn, "agent-job:")?;
-    Ok(rows.into_iter().filter_map(line).collect())
+        marks.push(WriteCmd::ReplaceKvValue {
+            key,
+            expected,
+            value,
+        });
+    }
+    Ok((lines, marks))
 }
 
 pub fn hosted_message_key(session: SessionId, turn: TurnId) -> String {

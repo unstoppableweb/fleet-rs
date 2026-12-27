@@ -11609,6 +11609,7 @@ async fn a_lost_job_is_told_until_a_turn_with_the_line_completes() {
         }),
         compaction: None,
     };
+    hold_start_event(&first, id, limited).await;
     let sink = first.sink(id);
     sink.emit(EventKind::Notice { notice }).await.unwrap();
     let failed = TurnOutcome::Failed {
@@ -11616,8 +11617,7 @@ async fn a_lost_job_is_told_until_a_turn_with_the_line_completes() {
         retryable: false,
     };
     hold_end(&first, id, limited, failed).await;
-    rig.wait_state(id, "the stop", |s| *s == SessionState::Idle)
-        .await;
+    wait::turn_ended(&rig.kernel, id, limited).await;
     let stop = rig.kernel.sessions.get(id).await.unwrap().interrupted;
     assert_eq!(stop.unwrap().cause, InterruptionCause::UsageLimit);
 
@@ -11625,7 +11625,7 @@ async fn a_lost_job_is_told_until_a_turn_with_the_line_completes() {
     assert_eq!(next(), (crashed, 1, 0));
     let image = fork_crash_image(&rig);
     let second = probe();
-    let kernel = open_kernel(image.path(), limits(4, 4), probe_registry(&second, true)).await;
+    let kernel = open_probe_checkpoint_image(image.path(), &second).await;
     let rig = Rig {
         kernel,
         home: image,
@@ -11634,9 +11634,9 @@ async fn a_lost_job_is_told_until_a_turn_with_the_line_completes() {
     for lines in [1, 0] {
         let turn = rig.send(id, "it completes").await.unwrap();
         assert_eq!(next(), (turn, lines, lines));
+        hold_start_event(&second, id, turn).await;
         hold_end(&second, id, turn, TurnOutcome::Completed).await;
-        rig.wait_state(id, "the end", |s| *s == SessionState::Idle)
-            .await;
+        wait::turn_ended(&rig.kernel, id, turn).await;
     }
     rig.kernel.shutdown().await;
 }
