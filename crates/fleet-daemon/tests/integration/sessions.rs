@@ -15663,6 +15663,7 @@ mod leases {
             "origin",
             "fixed_ask",
             "threads",
+            "origin_threads",
             "unscoped",
             "empty_maps",
             "unreadable",
@@ -15756,6 +15757,15 @@ mod leases {
                     )
                     .await;
                 }
+                "origin_threads" => {
+                    write_fixture_kv(
+                        &kernel,
+                        "remote.slack/another-origin".into(),
+                        serde_json::to_vec(&serde_json::json!({"remote-person":{"thread":other}}))
+                            .unwrap(),
+                    )
+                    .await;
+                }
                 "unreadable" => {
                     write_fixture_kv(&kernel, format!("remote.slack/{origin}"), vec![0]).await;
                 }
@@ -15820,7 +15830,7 @@ mod leases {
                 .unwrap()
                 .items;
             let expected = match case {
-                "owner" | "origin" | "fixed_ask" | "threads" | "unscoped" => {
+                "owner" | "origin" | "fixed_ask" | "threads" | "origin_threads" | "unscoped" => {
                     format!("{AUTOMATIC_SLACK_NOTICE} Slack link: {other}.")
                 }
                 _ => AUTOMATIC_SLACK_NOTICE.to_owned(),
