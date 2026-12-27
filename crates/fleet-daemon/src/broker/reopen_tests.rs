@@ -21318,6 +21318,7 @@ async fn reserved_reopen_clears_the_previous_turn() {
 #[tokio::test]
 async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
     for case in ["a retry", "a job", "a delegate", "in line", "a new run"] {
+        println!("CASE {case}");
         let (rig, mut attempts) = retry_rig(2).await;
         let (root, agent) = (rig.root().await, "fake:chunks=1,steer=1");
         let child = match case {
@@ -21363,6 +21364,23 @@ async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
         drain_broker_events(rig.inner()).await;
         if goes_on {
             release_retry_holder(&rig, child).await;
+        }
+        for look in 0..8 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let state = rig.inner().state.lock();
+            let run = state.runs.get(&child);
+            println!(
+                "LOOK {look} session={:?} run={:?} settling={:?} pending_end={:?} owned_wait={:?} retry={:?} job={:?} running={:?} away={:?}",
+                rig.kernel.sessions.live_row(child).map(|row| row.state),
+                run.map(|run| (run.rec.generation, run.rec.phase, run.rec.status)),
+                run.map(|run| run.settling),
+                run.map(|run| run.pending_end.is_some()),
+                run.map(|run| run.owned_wait.is_some()),
+                run.map(|run| run.retry_wait.is_some()),
+                run.map(|run| run.background_wait.is_some()),
+                state.trees.get(&root).map(|tree| (tree.running, tree.queue.len())),
+                state.away.contains_key(&child),
+            );
         }
         let record = settled_record(&rig, root, child).await;
         let ended = (!goes_on).then_some("interrupted");
