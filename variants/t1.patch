@@ -1,0 +1,35 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 362d026df..f00654115 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -30217,17 +30217,7 @@ async fn gave_up_without_a_turn(case: &str) {
+     match case {
+         "at a limit" => agent_turn_hits_limit(&rig, other, tab).await,
+         "the person goes on" => {
+-            // Recovery holds the session for a moment to post its notice.
+-            let held = Some(crate::error::UnsentCause::OpeningInProgress);
+-            wait_for("the message of the person", || async {
+-                let (ctx, text) = (RequestCtx::internal(), TurnInput::text("do it in this way"));
+-                match rig.kernel.sessions.send_turn(&ctx, delegate, text).await {
+-                    Ok(_) => Some(()),
+-                    Err(e) if e.unsent_cause == held => None,
+-                    Err(e) => panic!("send: {e:?}"),
+-                }
+-            })
+-            .await;
++            rig.send(delegate, "do it in this way").await;
+         }
+         _ => {}
+     }
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index 1e0698737..364f53841 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -1378,6 +1378,7 @@ impl Env {
+                 Some(Slot::Opening(_)) => {}
+                 None => {
+                     if let Ok(_claim) = self.claim(id) {
++                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                         let row = self.load(id).await?;
+                         let floor = self
+                             .store()

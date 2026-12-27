@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index 1e0698737..364f53841 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -1378,6 +1378,7 @@ impl Env {
+                 Some(Slot::Opening(_)) => {}
+                 None => {
+                     if let Ok(_claim) = self.claim(id) {
++                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                         let row = self.load(id).await?;
+                         let floor = self
+                             .store()
