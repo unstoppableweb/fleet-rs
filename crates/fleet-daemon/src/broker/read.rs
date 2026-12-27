@@ -44,7 +44,7 @@ const PROGRESS_PREVIEW: usize = 1024;
 /// Most ancestors walked when checking that a delegate is a descendant.
 const MAX_ANCESTORS: usize = 64;
 /// Most items scanned backwards for a running delegate's latest text.
-const PROGRESS_SCAN: u32 = 24;
+pub(super) const PROGRESS_SCAN: u32 = 24;
 
 /// Cuts `text` to at most `max` bytes on a character boundary.
 pub(super) fn truncate_bytes(text: &str, max: usize) -> &str {
@@ -523,6 +523,10 @@ impl Inner {
         out["result_status"] = json!(result.status.as_str());
         if let Some(reason) = &result.reason {
             out["reason"] = json!(reason);
+        }
+        // Only a wait that ran out fails with an answer. Its excerpt starts with Fleet's line.
+        if result.status == DelegationStatus::Failed && result.item.is_some() {
+            out["note"] = json!(result.excerpt.lines().next());
         }
         if !result.unconfirmed_children.is_empty() {
             out["unconfirmed_children"] = json!(result.unconfirmed_children);
