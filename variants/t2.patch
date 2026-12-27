@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -511,8 +511,6 @@
+     /// As `waking_mail`, if no other send holds the mail. Else the end of that send wakes it.
+     fn free_mail(&self, st: &mut State, session: SessionId) -> Option<SessionId> {
+         let from = self.waking_mail(st, session)?;
+-        let token = st.claim_mail(session, 1, true, None)?;
+-        st.finish_mail(session, token, true)?;
+         Some(from)
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1780,7 +1780,7 @@
+         self.trees.get(&root).is_some_and(|tree| {
+             let full = |jobs: usize| jobs.saturating_sub(usize::from(replacing)) >= cap;
+             let other = |job: &&Job| !matches!(job, Job::Wake { .. });
+-            full(tree.queue.len()) && full(tree.queue.iter().filter(other).count())
++            full(tree.queue.len()) && (true || full(tree.queue.iter().filter(other).count()))
+         })
+     }
+ 

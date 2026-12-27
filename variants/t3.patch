@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -578,7 +578,7 @@
+                 |ended| Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent),
+             );
+         }
+-        if mail && outcome.status == DelegationStatus::Failed {
++        if mail && !retry_turn && outcome.status == DelegationStatus::Failed {
+             let kids = st.kids_of(child);
+             let list = format!("{kids} of its delegates still run: fleet_delegates, under {child}");
+             let text = outcome.reason.unwrap_or_default();
