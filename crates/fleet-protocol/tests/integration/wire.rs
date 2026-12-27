@@ -19,6 +19,58 @@ use tokio_util::codec::{Decoder, Encoder};
 
 const CODECS: [Codec; 2] = [Codec::Json, Codec::MessagePack];
 
+#[test]
+fn run_extension_rejects_bad_arguments_without_echoing_them() {
+    use serde_json::json;
+    for codec in CODECS {
+        for arguments in [json!([]), json!(null), json!("private-value")] {
+            let raw = json!({"method":"run_extension","params":{"action":{
+                "kind":"call","extension":"notes","tool":"add","arguments":arguments
+            }}});
+            let frame = Frame::encode_message(codec, &raw).unwrap();
+            let error = frame.decode_message::<RequestBody>().unwrap_err();
+            assert!(!error.to_string().contains("private-value"));
+        }
+        let raw = json!({"type":"extension_outcome","data":{"kind":"private-value"}});
+        let frame = Frame::encode_message(codec, &raw).unwrap();
+        let error = frame.decode_message::<ResponseBody>().unwrap_err();
+        assert!(!error.to_string().contains("private-value"));
+    }
+}
+
+#[test]
+fn run_extension_frames_hide_payloads() {
+    use serde_json::json;
+    for action in [
+        json!({"kind":"list"}),
+        json!({"kind":"tools","extension":"private-id"}),
+        json!({"kind":"call","extension":"private-id","tool":"private-name","arguments":{"data":"private-value"}}),
+    ] {
+        let raw = json!({"type":"request","data":{"id":7,"body":{"method":"run_extension",
+            "params":{"session":session_id(),"action":action}}}});
+        let message: ClientMessage = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&message).unwrap(), raw);
+        assert!(!format!("{message:?}").contains("private-"));
+        round_trip(&message);
+    }
+    for outcome in [
+        json!({"kind":"extensions","extensions":["private-id"],"temporary":true}),
+        json!({"kind":"tools","tools":[{"name":"private-name","description":"private-text","input_schema":{"type":"object"}}],"temporary":true}),
+        json!({"kind":"result","text":"private-result","is_error":true,"temporary":true}),
+        json!({"kind":"invalid_input"}),
+        json!({"kind":"unavailable"}),
+        json!({"kind":"refused"}),
+        json!({"kind":"unknown"}),
+    ] {
+        let raw = json!({"type":"response","data":{"id":7,"result":{"ok":{
+            "type":"extension_outcome","data":outcome}}}});
+        let message: ServerMessage = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&message).unwrap(), raw);
+        assert!(!format!("{message:?}").contains("private-"));
+        round_trip(&message);
+    }
+}
+
 fn round_trip<T>(value: &T)
 where
     T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
@@ -2445,7 +2497,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 20 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 21 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2483,8 +2535,10 @@ fn golden_json_requests() {
                 acp_binding_id + 14
             } else if matches!(&body, RequestBody::CopyStore) {
                 acp_binding_id + 15
-            } else if matches!(&body, RequestBody::BackgroundCommand(_)) {
+            } else if matches!(&body, RequestBody::RunExtension(_)) {
                 acp_binding_id + 16
+            } else if matches!(&body, RequestBody::BackgroundCommand(_)) {
+                acp_binding_id + 17
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
@@ -3506,8 +3560,12 @@ fn welcome_carries_a_manifest_and_old_welcomes_still_parse() {
 
     let mut old = serde_json::to_value(&welcome).unwrap();
     old.as_object_mut().unwrap().remove("manifest");
-    let parsed: Welcome = serde_json::from_value(old).unwrap();
-    assert_eq!(parsed.manifest, Manifest::default());
+    for codec in CODECS {
+        let frame = Frame::encode_message(codec, &old).unwrap();
+        let parsed: Welcome = frame.decode_message().unwrap();
+        assert_eq!(parsed.manifest, Manifest::default());
+        assert!(!parsed.manifest.serves_method("run_extension"));
+    }
 }
 
 #[test]

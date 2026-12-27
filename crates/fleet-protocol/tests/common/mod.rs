@@ -1172,6 +1172,14 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             action: fleet_core::plugins::ApprovalAction::Seen,
         },
         RequestBody::CopyStore,
+        RequestBody::RunExtension(fleet_protocol::request::RunExtension {
+            session: None,
+            action: fleet_protocol::request::ExtensionAction::Call {
+                extension: "notes".into(),
+                tool: "add".into(),
+                arguments: serde_json::Map::new(),
+            },
+        }),
     ]
 }
 

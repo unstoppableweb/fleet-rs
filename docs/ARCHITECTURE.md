@@ -3534,6 +3534,21 @@ that harness is gone or at its usage limit and costs no model call.
     refusal is logged at `warn` (`fleet::audit`). The person and the daemon
     itself pass. The contract tests hold the table to the plan's list for
     every method, and send every person-only method over a real socket.
+  - *Extension requests.* The protocol catalog includes `run_extension`.
+    The daemon omits it from every `Welcome`, even with `ext-host`.
+    Clients must check the manifest on their connection before use.
+    The kernel returns `Unauthorized` for direct requests and socket requests.
+    It does not consult consent, reserve a place or start a worker.
+    This separates wire compatibility from permission to run code.
+
+    The request has an optional target `session` and one `action`.
+    `list` and `tools` are reads. `tools` names an extension.
+    `call` is a change and requires an extension, a tool and an arguments object.
+    Neither policy category grants remote access. Debug output and decode
+    errors omit payloads. The `extension_outcome` response distinguishes
+    discovery, tool results, invalid input, unavailability, refusal and an
+    unknown outcome. Discovery and tool results include `temporary`.
+    `unknown` and `reply_busy` mean the tool may have run. Do not retry.
   - *Extension consent.* `update_session_plugins` normally requires `Change`.
     A nonempty `patch.extensions` makes the entire request `Person(Code)`.
     Both project writes remain `Person(Code)`. Explicit consent requires a

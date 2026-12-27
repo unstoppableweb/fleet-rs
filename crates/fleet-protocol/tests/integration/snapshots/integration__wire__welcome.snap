@@ -125,6 +125,7 @@ expression: "serde_json::to_string_pretty(&welcome).unwrap()"
         "resume_session",
         "retry_project",
         "reuse_worktree",
+        "run_extension",
         "run_tool",
         "scan_import",
         "schedule_send",

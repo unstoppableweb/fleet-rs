@@ -334,11 +334,13 @@ async fn exchange(
         }),
     };
 
+    let mut manifest = Manifest::current();
+    manifest.methods.retain(|method| method != "run_extension");
     let welcome = ServerMessage::Welcome(Welcome {
         protocol,
         epoch: shared.kernel.bus().epoch(),
         daemon: shared.kernel.info().clone(),
-        manifest: Manifest::current(),
+        manifest,
     });
     send_msg(writer, codec, &welcome, deadline).await?;
     Ok(Accepted {

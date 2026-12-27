@@ -2479,6 +2479,10 @@ impl Kernel {
                 ))
                 .await
             }
+            R::RunExtension(_) => Err(ServiceError::new(
+                fleet_protocol::ErrorCode::Unauthorized,
+                "Extension tool call refused.",
+            )),
             R::RunTool { name, args } => {
                 let result = self.broker.run_read_tool(ctx, &name, args).await?;
                 Ok(S::ToolResult {
