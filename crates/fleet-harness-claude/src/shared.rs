@@ -159,6 +159,8 @@ pub(crate) struct Shared {
     pub(crate) lines_handled: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     pub(crate) line_handled: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) late_start: std::sync::OnceLock<tokio::sync::Barrier>,
     /// The stdin writer hit an I/O error.
     pub(crate) writer_failed: Notify,
 }
@@ -193,6 +195,8 @@ impl Shared {
             lines_handled: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             line_handled: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            late_start: std::sync::OnceLock::new(),
             writer_failed: Notify::new(),
         }
     }

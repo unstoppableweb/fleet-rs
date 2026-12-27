@@ -1489,6 +1489,8 @@ pub(crate) struct State {
     // A refusal holds the prefix through idle wakes until new mail or a person turn.
     pub(super) mail_refused: HashSet<SessionId>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
+    /// How many times the agent refused the first mail. Its timer waits longer each time.
+    pub(super) mail_tries: HashMap<SessionId, u32>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
     /// The last [`Life`] handed out.
@@ -2426,20 +2428,14 @@ impl State {
                     attempt: current,
                     outcome,
                 },
-                MailEvidence::Adapter(submission, verdict),
+                MailEvidence::Adapter(submission, verdict)
+                | MailEvidence::Receipt(submission, verdict),
             ) if *current == submission => {
-                if outcome.is_none() || *outcome == Some(MailVerdict::Unknown) {
+                // Taken wins over refused, in any order: a cancelled prompt goes no second time.
+                let sure = matches!(outcome, Some(MailVerdict::Refused | MailVerdict::Sent));
+                if verdict == MailVerdict::Sent || !sure {
                     *outcome = Some(verdict);
                 }
-            }
-            (
-                MailPhase::Submitting {
-                    attempt: current,
-                    outcome,
-                },
-                MailEvidence::Receipt(submission, verdict),
-            ) if *current == submission => {
-                *outcome = Some(verdict);
             }
             _ => return false,
         }
@@ -2477,6 +2473,7 @@ impl State {
         }
         let claim = self.mail_claims.remove(&to)?;
         if !keep {
+            self.mail_tries.remove(&to);
             for _ in 0..claim.count {
                 self.pop_mail(to);
             }
@@ -2532,6 +2529,7 @@ impl State {
         let claimed = self.mail_claims.remove(&to).map_or(0, |claim| claim.count);
         self.mail_refused.remove(&to);
         self.mail_waits.remove(&to);
+        self.mail_tries.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
         self.queued_bytes = self.queued_bytes.saturating_sub(bytes);

@@ -914,6 +914,7 @@ async fn check_mail_receipt(case: &str) {
     finish.send(()).unwrap();
     mail_step("the worker exits", finished).await.unwrap();
     assert!(next.try_recv().is_err(), "{case}: the tail waits");
+    assert!(!has_mail_timer(&rig, root), "{case}: a timer");
     assert_eq!(mail_queue(&rig, root), ["tail"], "{case}: the head is gone");
     inner.after_idle(root);
     let tail = retry_dispatch(&mut attempts).await;
@@ -1994,15 +1995,56 @@ async fn a_store_write_failure_after_a_carrier_ack_consumes_the_claim() {
             rig.probe.sink(alone).send(exit).await.unwrap();
             mail_step("the exit", sessions.mail_actor_ended(alone, &life)).await;
             Box::pin(rig.resume(alone)).await;
-            for reply in [refused(), Ok(())] {
+            let late = Err(HarnessError::Timeout("start_turn").not_dispatched());
+            let closed = Err(HarnessError::Closed.not_dispatched());
+            let tries = |count| rig.inner().state.lock().mail_tries.insert(alone, count);
+            tries(super::notice::MAX_RESUME_RETRIES);
+            rig.inner().spawn_mail(alone, false);
+            send_mail_once(&rig, alone, &mut attempts, refused()).await;
+            assert!(!has_mail_timer(&rig, alone), "no end");
+            tries(0);
+            rig.inner().spawn_mail(alone, false);
+            // Each later try comes by the timer.
+            for reply in [refused(), late, closed, Ok(())] {
                 assert_eq!(mail_queue(&rig, alone), [case]);
-                rig.inner().spawn_mail(alone, false);
+                while has_mail_timer(&rig, alone) {
+                    advance_retry_time(Duration::from_millis(250)).await;
+                }
                 send_mail_once(&rig, alone, &mut attempts, reply).await;
             }
         }
         assert_eq!(mail_queue(&rig, alone), Vec::<String>::new());
         assert_eq!(all_mail_notices(&rig, sender).await.len(), 1);
     }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// After two refusals the actor ends the turn and answers `Ok`, but the mail did not go.
+#[tokio::test]
+async fn mail_beside_a_saved_notice_stays_after_two_refusals() {
+    let rig = Box::pin(Rig::new()).await;
+    let (_, child, mut attempts) = Box::pin(live_followup_fixture(&rig)).await;
+    let inner = rig.inner();
+    let sender = Box::pin(rig.root()).await;
+    commit_test_report(inner, child, sender).await;
+    rig.report(child, sender);
+    guarded_mail(&rig, child, sender, "a question");
+    inner.spawn_mail(child, false);
+    for _ in 0..2 {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_eq!(attempt.input.content.len(), 2);
+        let late = HarnessError::Timeout("start_turn").not_dispatched();
+        attempt.reply.send(Err(late)).unwrap();
+    }
+    let attempt = retry_dispatch(&mut attempts).await;
+    assert_acp_mail(&attempt, "a question");
+    // The agent cancels this one, but it took it.
+    acp_mail_event(&rig, child, mail_receipt(attempt.input.echo_id(), false)).await;
+    let (finished, _signal) = inner.gates.mail_finished.arm(child);
+    attempt.reply.send(Ok(())).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    assert_eq!(mail_queue(&rig, child), Vec::<String>::new());
+    assert_eq!(all_mail_notices(&rig, sender).await.len(), 0);
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -24158,6 +24200,7 @@ async fn a_message_that_cannot_start_its_turn_leaves_the_run_open() {
     inner.after_idle(child);
     assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
     assert_eq!(mail_queue(&rig, child), ["from a peer"]);
+    assert_eq!(inner.state.lock().mail_tries.len(), 0);
     inner.state.lock().intents.clear();
     let (sending, send) = inner.gates.resume_sending.arm(child);
     inner.after_idle(child);
@@ -24259,6 +24302,7 @@ async fn mail_wakes_a_delegate_after_its_run() {
             timer.await.unwrap();
         }
         assert!(spawned.try_recv().is_err(), "a second message at the limit");
+        assert_eq!(rig.inner().state.lock().mail_tries.len(), 0);
         assert_eq!(mail_queue(&rig, child).last().unwrap(), "from a peer");
         rig.kernel.shutdown().await;
     }
