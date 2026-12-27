@@ -1047,7 +1047,8 @@ Omit `steer`, attachments and `idempotency_key`. An `if_state` must allow
 completion. Fleet skips a sender who loses permission and tries the next hold.
 An interrupt, failed start or turn, stop or shutdown cancels later holds; check the
 transcript for `held_turn_not_sent` or `delivery_unknown` on the reserved turn. The session
-that sent the message gets the same notice in its transcript. Do not use `next_turn` with a
+that sent the message gets the same notice in its transcript, and its agent reads it as one
+line (see `references/delegation.md`). Do not use `next_turn` with a
 Claude session: if it still has a late steer at the end of a turn, the held text can be lost
 or get the answer of the steer. Use `fleet_send_message`.
 The shared limit is 64 messages and 1 MiB of encoded input. Within that total, non-person
@@ -1163,7 +1164,10 @@ A send whose session is deleted fails `not_found`, unless its outcome is already
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
 Deleting the target ends the series and reports the terminal failure separately.
 When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice
-with the reason, if Fleet knows that session. Consecutive recurring failures post one notice. A send that
+with the target and the reason, if Fleet knows that session. You can get a turn for it when you are idle
+(see "Lost messages" in `references/delegation.md`). It has no words of the message, because another session
+can have changed them: look at `fleet_scheduled_send`. After a person changed the text, you get no notice of a
+failure. Consecutive recurring failures post one notice. A send that
 shutdown cut off before anything reached the session goes back to `pending`; one cut off
 mid-send without a known outcome is `outcome_unknown`, never sent twice. If an idle park
 or harness handoff closes the actor before dispatch, Fleet resolves the session again and
