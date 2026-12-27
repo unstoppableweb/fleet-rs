@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1705,7 +1705,7 @@
+         };
+         // A message turn takes its message here, or it does not start.
+         let refused = mail_life.is_none() && input.content == TurnInput::text(OPEN_TASK).content;
+-        if !refused && entries.is_empty() && mail_life.is_none() {
++        if entries.is_empty() && mail_life.is_none() {
+             return PreparedTurn::unchanged(input);
+         }
+         let mut lead = String::new();

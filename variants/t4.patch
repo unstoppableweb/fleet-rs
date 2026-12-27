@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -7957,7 +7957,7 @@
+                 // down next), and `transition` records it when it parks or stops.
+                 self.sync_phase();
+                 if let Some(hooks) = self.env.hooks() {
+-                    hooks.close_refused(self.id);
++                    let _ = hooks;
+                 }
+                 let error = ServiceError::from(e);
+                 if let Some(close) = self.live.acp_close.lock().take() {

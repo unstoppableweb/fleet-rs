@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1832,7 +1832,7 @@
+ 
+     fn claim_head(self: &Arc<Self>, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
+         let mut st = self.state.lock();
+-        if self.closing() || self.queue_mail_turn(&mut st, session) {
++        if self.closing() || (false && self.queue_mail_turn(&mut st, session)) {
+             return None;
+         }
+         if let Some((actor, _)) = st.mail_waits.get(&session) {

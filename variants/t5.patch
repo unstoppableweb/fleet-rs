@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -2535,7 +2535,7 @@
+             let phase = live.phase();
+             // An idle row can precede actor readiness. Let wakes use the actor queue.
+             (!row.hidden
+-                && (self.env.reopen_lines.lock().get(&id)).is_none_or(|line| line.stops == 0)
++                && (self.env.reopen_lines.lock().get(&id)).is_none_or(|_| true)
+                 && row.state == SessionState::Idle
+                 && !live.limited.load(Ordering::Acquire)
+                 && (phase == index::Phase::Idle
