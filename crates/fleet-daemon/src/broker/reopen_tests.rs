@@ -21308,8 +21308,36 @@ async fn reserved_reopen_clears_the_previous_turn() {
     }
     rig.resume(parent).await;
     assert!(inner.state.lock().runs[&parent].pending_end.is_none());
-    assert!(inner.state.lock().runs[&parent].observed_turn().is_none());
+    assert!(inner.state.lock().runs[&parent].owned_wait.is_some());
     rig.kernel.shutdown().await;
+}
+
+/// The agent dies in a turn that it started itself, and its session is open again before the
+/// broker reads the end. That end still ends the run, in each kind of wait.
+#[tokio::test]
+async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
+    for wait in ["a retry", "a job", "a delegate"] {
+        let (rig, mut attempts) = retry_rig(2).await;
+        let root = rig.root().await;
+        let child = match wait {
+            "a retry" => retry_delegate(&rig, root, &mut attempts, "!fail-retry 503", 0).await,
+            "a job" => start_background(&rig, root).await,
+            _ => rig.idle_waiting_delegate(root).await,
+        };
+        retry_record(&rig, root, child).await;
+        native_start(&rig, child).await;
+        let (seen, handle) = rig.inner().gates.end.arm(child);
+        let exit = HarnessEvent::Exited { error: None };
+        rig.probe.sink(child).send(exit).await.unwrap();
+        tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
+        let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
+        wait_for("the exit", gone).await;
+        rig.resume(child).await;
+        handle.send(()).unwrap();
+        let reason = settled_record(&rig, root, child).await.reason;
+        assert_eq!(reason.as_deref(), Some("interrupted"), "{wait}");
+        rig.kernel.shutdown().await;
+    }
 }
 
 async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str) {
