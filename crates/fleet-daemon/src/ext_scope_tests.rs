@@ -971,7 +971,7 @@ async fn service_discovery_checks_selection_and_never_starts_a_worker() {
         &rig.kernel,
         &no_peer,
         &mut ToolRetry::default(),
-        epoch,
+        Some(epoch),
         Some,
     );
     assert!(matches!(proof, Ok(Some(Err(error))) if error.code == ErrorCode::Unauthorized));
@@ -1479,6 +1479,112 @@ async fn a_package_read_cannot_extend_the_deadline() {
     release.send(()).unwrap();
     drop(first);
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn waiting_for_a_root_does_not_start_the_exchange_clock() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let call = rig.call(&ctx).await.unwrap();
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        target: call.target,
+        ctx: &ctx,
+        scope: &call.scope,
+    };
+    let workers = crate::ext_worker::tests::built();
+    let mut worker = workers.start(&call.component).await.unwrap();
+    let running = crate::ext_worker::tests::clock_running(&worker);
+    let guard = rig.kernel.remote_control().root_lock(rig.id).await;
+    let open = json!({"op":"open","scope":{"session":1,"activation":1}});
+    let mut exchange = Box::pin(worker.guarded(&open, Some(&caller)));
+    assert!(futures::poll!(exchange.as_mut()).is_pending());
+    assert!(!running());
+    drop(guard);
+    assert_eq!(exchange.await.unwrap(), json!({"ok":true}));
+    worker.stop().await;
+    rig.kernel.shutdown().await;
+}
+
+async fn refusal_during_authority_change(replace: bool) {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
+        ctx: &ctx,
+        scope: &scope,
+    };
+    let mut check = Box::pin(caller.run(|_| Poll::Ready(())));
+    pending_at_lock(&rig, Some(&scope), check.as_mut()).await;
+    let _binding = rig.lower_other_floor();
+    let _replacement = if replace {
+        Some(rig.kernel.deps.credentials.issue(rig.id))
+    } else {
+        rig.lower().await;
+        None
+    };
+    assert_eq!(
+        check.await,
+        Err(WorkerError::Denied {
+            may_have_run: false
+        })
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn lost_access_refuses_despite_an_unrelated_authority_change() {
+    refusal_during_authority_change(false).await;
+}
+
+#[tokio::test]
+async fn a_replaced_credential_refuses_despite_an_unrelated_authority_change() {
+    refusal_during_authority_change(true).await;
+}
+
+#[tokio::test]
+async fn lost_rights_at_the_first_byte_refuse_without_an_invoke() {
+    lose_rights_at(&BEFORE_WRITE, ExtensionOutcome::Refused).await;
+}
+
+#[tokio::test]
+async fn lost_rights_at_the_reply_check_give_an_unknown_result() {
+    lose_rights_at(&AFTER_REPLY, ExtensionOutcome::Unknown).await;
+}
+
+async fn lose_rights_at(gate: &Gate, expected: ExtensionOutcome) {
+    for replace in [false, true] {
+        let rig = approved().await;
+        install_probe(&rig).await;
+        let workers = crate::ext_worker::tests::built();
+        rig.kernel.queue().workers.set(workers).unwrap();
+        let ctx = rig.ctx();
+        let (reached, release) = gate.arm(rig.id);
+        let (mut sent, resume) = AFTER_WRITE.arm(rig.id);
+        resume.send(()).unwrap();
+        let mut call = Box::pin(rig.run(&ctx, probe_call()));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut call => panic!("did not reach the check: {result:?}"),
+        }
+        let _replacement = if replace {
+            Some(rig.kernel.deps.credentials.issue(rig.id))
+        } else {
+            rig.lower().await;
+            None
+        };
+        let lowering = rig.kernel.deps.credentials.cold_lowering().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(call.await, expected, "credential replaced: {replace}");
+        assert_eq!(
+            sent.try_recv().is_ok(),
+            expected == ExtensionOutcome::Unknown
+        );
+        drop(lowering);
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -2229,6 +2335,70 @@ async fn a_tool_error_keeps_both_stores_but_a_trap_resets_only_one() {
     assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
     rig.kernel.shutdown().await;
     other.kernel.shutdown().await;
+}
+
+mod reply_mapping {
+    use super::*;
+    use crate::ext_scope::run::{failure, reply};
+    use fleet_protocol::response::ExtensionOutcome as Outcome;
+
+    #[test]
+    fn a_possible_invoke_never_returns_a_pre_call_failure() {
+        for cause in [
+            End::Stopped,
+            End::TimeLimit,
+            End::MemoryLimit,
+            End::Unsupervised,
+            End::WorkerEnded,
+            End::Protocol,
+        ] {
+            let ended = |may_have_run| {
+                failure(&WorkerError::Ended {
+                    cause,
+                    may_have_run,
+                })
+            };
+            assert_eq!(ended(false), Outcome::Unavailable);
+            assert_eq!(ended(true), Outcome::Unknown);
+        }
+        let denied = |may_have_run| failure(&WorkerError::Denied { may_have_run });
+        assert_eq!(denied(false), Outcome::Refused);
+        assert_eq!(denied(true), Outcome::Unknown);
+        assert_eq!(failure(&WorkerError::ReplyBusy), Outcome::ReplyBusy);
+        assert_eq!(failure(&WorkerError::Busy), Outcome::Busy);
+        assert_eq!(failure(&WorkerError::InvalidInput), Outcome::InvalidInput);
+        assert_eq!(failure(&WorkerError::EarlierWorker), Outcome::EarlierWorker);
+        assert_eq!(failure(&WorkerError::Start), Outcome::StartFailed);
+        assert_eq!(
+            failure(&WorkerError::Refused(json!({"error":"compile"}))),
+            Outcome::ComponentRefused
+        );
+    }
+
+    #[test]
+    fn invoke_errors_never_claim_the_tool_did_not_run() {
+        for code in fleet_protocol::extension::ERRORS.split_whitespace() {
+            let result = reply(json!({"error":code}));
+            let text = match code {
+                "trap" => "Extension tool trapped.",
+                "output" => "Extension reply too large.",
+                _ => {
+                    assert_eq!(result, Outcome::Unknown, "{code}");
+                    continue;
+                }
+            };
+            let expected = Outcome::Result {
+                text: text.into(),
+                is_error: true,
+                temporary: true,
+            };
+            assert_eq!(result, expected);
+            assert_eq!(
+                reply(json!({"error":code,"message":"guest-marker","invalidated":true})),
+                expected
+            );
+        }
+    }
 }
 
 #[test]

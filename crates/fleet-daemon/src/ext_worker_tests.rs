@@ -66,6 +66,11 @@ pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
     workers.supervisor.spawned_total()
 }
 
+pub(crate) fn clock_running(worker: &Worker) -> impl Fn() -> bool + use<> {
+    let shared = Arc::clone(&worker.shared);
+    move || shared.state.lock().deadline.is_some()
+}
+
 pub(crate) fn end_idle(worker: &mut Worker) {
     worker.stdin = None;
 }

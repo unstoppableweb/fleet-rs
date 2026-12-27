@@ -108,21 +108,20 @@ impl ProbedToolCaller<'_> {
     /// Recheck the credential and binding under the final lock, without waiting.
     pub(crate) fn try_with_authority<T>(
         &self,
-        mcp_epoch: Option<u64>,
+        full_access: bool,
         use_authority: impl FnOnce() -> Option<T>,
     ) -> Result<Option<T>, ToolBusy> {
         let inner = self.credentials.inner.try_lock().ok_or(ToolBusy)?;
         let Some(bound) = inner.processes.get(&self.root) else {
             return Ok(None);
         };
-        if let Some(epoch) = mcp_epoch
+        if full_access
             && (bound.len() != 1
                 || inner
                     .served_ever
                     .get(&self.root)
                     .is_none_or(|ids| ids.len() != 1)
-                || inner.floor(self.root) != Some(PermissionMode::FullAccess)
-                || !self.credentials.authority_settled(epoch))
+                || inner.floor(self.root) != Some(PermissionMode::FullAccess))
         {
             return Ok(None);
         }
@@ -1685,7 +1684,7 @@ mod tests {
                     DropOlder => drop(binding.take()),
                     DropNewer => drop(newer.take()),
                 }
-                probed.try_with_authority(None, || {
+                probed.try_with_authority(false, || {
                     assert!(registry.inner.try_lock().is_none());
                     called = true;
                     Some(())

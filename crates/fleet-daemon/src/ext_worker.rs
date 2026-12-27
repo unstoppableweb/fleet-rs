@@ -642,7 +642,9 @@ impl Worker {
         request: &Value,
         caller: Option<&crate::ext_scope::CallerCheck<'_>>,
     ) -> Result<Value, WorkerError> {
-        self.shared.state.lock().deadline = Some(Instant::now() + EXCHANGE_LIMIT);
+        if caller.is_none() {
+            self.shared.state.lock().deadline = Some(Instant::now() + EXCHANGE_LIMIT);
+        }
         let reply = self.request(request, caller).await?;
         if reply["error"] == "protocol" {
             self.shared.end(End::Protocol);
@@ -725,7 +727,10 @@ impl Worker {
                     .run(|cx| Pin::new(&mut *stdin).poll_write(cx, &output[..1]))
                     .await;
                 match result {
-                    Ok(write) => write,
+                    Ok(write) => {
+                        self.shared.state.lock().deadline = Some(Instant::now() + EXCHANGE_LIMIT);
+                        write
+                    }
                     Err(reason) => return Ok(Err(reason)),
                 }
             } else {

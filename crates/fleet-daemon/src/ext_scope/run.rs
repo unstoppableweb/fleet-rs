@@ -84,7 +84,7 @@ impl Kernel {
     }
 }
 
-fn failure(reason: &WorkerError) -> Outcome {
+pub(super) fn failure(reason: &WorkerError) -> Outcome {
     match reason {
         WorkerError::InvalidInput => Outcome::InvalidInput,
         WorkerError::Busy => Outcome::Busy,
