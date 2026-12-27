@@ -2431,20 +2431,14 @@ impl State {
                     attempt: current,
                     outcome,
                 },
-                MailEvidence::Adapter(submission, verdict),
+                MailEvidence::Adapter(submission, verdict)
+                | MailEvidence::Receipt(submission, verdict),
             ) if *current == submission => {
-                if outcome.is_none() || *outcome == Some(MailVerdict::Unknown) {
+                // In any order: taken wins, then unknown. Refused is only the first answer.
+                let taken = *outcome == Some(MailVerdict::Sent);
+                if outcome.is_none() || (verdict != MailVerdict::Refused && !taken) {
                     *outcome = Some(verdict);
                 }
-            }
-            (
-                MailPhase::Submitting {
-                    attempt: current,
-                    outcome,
-                },
-                MailEvidence::Receipt(submission, verdict),
-            ) if *current == submission => {
-                *outcome = Some(verdict);
             }
             _ => return false,
         }
