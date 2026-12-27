@@ -777,14 +777,7 @@ impl SessionHooks for Hooks {
 
     fn may_start_again(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
-            let asked = (inner.state.lock().mail_tries.get_mut(&session)).map(|n| *n = 0);
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                inner.arm_notice(session);
-                if asked.is_some() {
-                    inner.spawn_mail(session, true);
-                }
-            });
+            inner.after_idle(session);
         }
     }
 

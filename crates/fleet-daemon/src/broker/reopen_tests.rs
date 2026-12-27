@@ -2551,7 +2551,6 @@ async fn the_mail_timer_keeps_its_actor_during_a_refused_close() {
     let check = async {
         mail_step("the close starts", closing).await.unwrap();
         queue_peer_mail(&rig, root, "from a peer");
-        rig.inner().state.lock().mail_tries.insert(root, 0);
         rig.inner().after_idle(root);
         assert!(woken.try_recv().is_err(), "a closing session takes no mail");
         let same = sessions.mail_actor(root).as_ref() == Some(&actor);
@@ -24235,9 +24234,12 @@ async fn a_message_rests_after_its_tries_until_something_changes() {
     next_turn(&rig, child, &mut attempts).await;
     owned_wait(&rig, child).await;
     let edit = |model| sessions.update_settings(child, model, Keep, None, None);
-    edit(Reset).await.unwrap();
     inner.state.lock().mail_tries.insert(child, 9);
+    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
     send_mail(&rig, peer, child, "from a peer").await;
+    mail_step("the first try", claimed).await.unwrap();
+    edit(Reset).await.unwrap();
+    send.send(()).unwrap();
     let tries = || inner.state.lock().mail_tries.get(&child).copied();
     for count in 1..=9 {
         let tried = || tries() == Some(count);
@@ -24280,8 +24282,6 @@ async fn a_message_rests_after_its_tries_until_something_changes() {
     send.send(()).unwrap();
     mail_step("the report looks after it", again).await.unwrap();
     edit(Set("fake-deep".into())).await.unwrap();
-    assert_eq!(tries(), Some(0));
-    inner.state.lock().mail_tries.insert(child, 9);
     start.send(()).unwrap();
     let report = next_turn(&rig, child, &mut attempts).await;
     assert!(report.contains(&helper.to_string()), "{report}");
@@ -24290,7 +24290,7 @@ async fn a_message_rests_after_its_tries_until_something_changes() {
 }
 
 #[tokio::test]
-async fn a_message_to_a_tab_waits_while_its_setting_is_refused() {
+async fn a_message_that_the_settings_refuse_is_not_sent() {
     use fleet_core::Change::{Keep, Reset, Set};
     let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
     let agent = "fake:dispatch_gate=1,resume=0,confirms_settings=1,restart_settings=1";
@@ -24298,20 +24298,16 @@ async fn a_message_to_a_tab_waits_while_its_setting_is_refused() {
     let sessions = &rig.kernel.sessions;
     let edit = |id, model| sessions.update_settings(id, model, Keep, None, None);
     edit(tab, Set("fake-deep".into())).await.unwrap();
-    send_mail(&rig, peer, tab, "from a peer").await;
-    // Mail that only waits: a change of the settings gives it no turn.
-    let waits = rig.root_with("fake:dispatch_gate=1").await;
-    Box::pin(sessions.park(waits)).await.unwrap();
-    let args = json!({"to": waits, "message": "it can wait", "wake": false});
-    let out = rig.tool(peer, "fleet_send_message", args).await;
-    assert_eq!(out["delivery"], "held_until_next_turn");
-    Box::pin(rig.resume(waits)).await;
-    let (mut woken, _go) = rig.inner().gates.mail_spawned.arm(waits);
-    edit(waits, Set("fake-deep".into())).await.unwrap();
+    let (tool, args) = ("fleet_send_message", json!({"to": tab, "message": "hi"}));
+    let (refused, answer) = call_tool(&rig, peer, tool, args.clone()).await;
+    let text = answer["error"]["message"].as_str().unwrap();
+    assert!(refused && text.starts_with("Not sent."), "{text}");
+    assert_eq!(mail_queue(&rig, tab).len(), 0);
     edit(tab, Reset).await.unwrap();
-    assert!((next_turn(&rig, tab, &mut attempts).await).ends_with("from a peer"));
-    assert!(woken.try_recv().is_err(), "it asked for no turn");
-    assert_eq!(mail_queue(&rig, waits), ["it can wait"]);
+    let sent = rig.tool(peer, tool, args);
+    let (out, text) = tokio::join!(sent, next_turn(&rig, tab, &mut attempts));
+    assert_eq!(out["delivery"], "started_turn");
+    assert!(text.ends_with("hi"), "{text}");
     rig.kernel.shutdown().await;
 }
 

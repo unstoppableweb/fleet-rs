@@ -1218,6 +1218,10 @@ impl Inner {
                     Err(e) if e.message == crate::sessions::RESTART_REFUSAL => {
                         return Err(ToolError::from(e).retryable());
                     }
+                    Err(mut e) if e.unsent_cause == Some(UnsentCause::SettingsRefused) => {
+                        e.message = format!("Not sent. Send it again later. {}", e.message);
+                        return Err(ToolError::from(e).retryable());
+                    }
                     // A definite refusal follows the state read again, not the first read.
                     Err(e) => {
                         #[cfg(test)]
@@ -1348,7 +1352,6 @@ impl Inner {
             }
         }
         self.hold_for_parked(target, from, text, authority)?;
-        self.state.lock().mail_tries.entry(target.id).or_default();
         // It may have gone idle while we queued.
         self.after_idle(target.id);
         Ok("queued")
