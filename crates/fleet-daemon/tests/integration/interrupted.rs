@@ -2702,7 +2702,7 @@ async fn restart_keeps_the_interruption_when_the_callers_level_changes() {
         let ResponseBody::InterruptedOutcome(outcome) = response.unwrap() else {
             panic!("expected an interrupted outcome");
         };
-        assert!(outcome.continued.is_empty());
+        assert_eq!(outcome.continued.len(), 0);
         let [failure] = outcome.failed.as_slice() else {
             panic!("expected one refusal: {outcome:?}");
         };
