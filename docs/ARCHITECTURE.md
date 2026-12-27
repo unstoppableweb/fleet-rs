@@ -556,7 +556,9 @@ daemon restart without a persisted counter or deleted-child records.
     Every record change publishes `SessionUpserted`; indexed interrupted
     listings visit only recorded rows and filter by `cause`
     (`interrupted_cause`). A person's resume, message, Stop or tab close
-    clears it, including lifecycle no-ops. A message that is refused during the
+    clears it, including lifecycle no-ops. So does each other accepted turn, but
+    a message that is not the person's first waits for the restart continuation
+    (below). A message that is refused during the
     worktree load keeps it. Dismiss checks reach and permission
     inside the row edit that clears each record. It cancels the session's
     usage-limit retry only after the clear succeeds. A failed interrupted
@@ -670,6 +672,49 @@ daemon restart without a persisted counter or deleted-child records.
     an active continuation's private store marker with the session row, then
     clears it with the turn's end; crash recovery can therefore recognize
     the same continuation even after its interruption record was cleared.
+
+    *The continuation goes before other messages.* Each accepted turn clears the
+    record, and recovery then has nothing to continue. So recovery keeps, in
+    memory, the sessions whose cut turn it must still continue
+    (`Env::restart_turns`). `None` means "not known yet": recovery started and did
+    not read the rows. An empty set holds nothing. `Env::restart_refusal` asks one
+    question without a wait: does recovery owe this session a turn, or does it not
+    know yet? Exception: a live session whose row has no such record is not held. If
+    it parks before recovery came to it, it is held again.
+    - The person's message and explicit resume are not held. The ordinary admission
+      applies to them. An accepted turn of the person clears the record.
+    - A direct message of an agent (CLI, MCP, `fleet_send_message`,
+      `fleet_delegate_message`), of Slack or of a hosted chat is refused at once.
+      Nothing was sent or queued, and the sender must send it again. CLI and MCP get
+      a `Conflict`, the message tools a retryable `conflict`, and Slack and hosted
+      chats a text of their own. If the recipient parks between the first question
+      of `fleet_send_message` and its send, the tool gives that refusal back, too.
+    - A follow-up to a delegate that has a run again follows the rules of that run. If
+      the run still waits for a slot of its tree, another `conflict` refuses it.
+    - `fleet_send_message` to a parked session with `wake: false`, or to a parked
+      delegate, is held in memory for the next turn, as before. That can be the
+      continuation.
+    - Queued mail for a live session stays in its queue. The mail timer looks each
+      250 ms. A later try of the continuation can take the mail. If that try is
+      refused for good, the mail goes back and keeps its wake: it goes alone when
+      recovery owes no turn and the session is idle. Mail for a parked session waits
+      for its next turn.
+    - A scheduled send stays `pending`. The scheduler asks before it reserves the
+      send, and the time limit of a settling session does not apply.
+    - A delegate report has its own hold (`release_startup_wakes`, at most 2 minutes
+      after the worktrees are ready).
+
+    Automatic recovery takes a session out of the set when its continuation is
+    accepted or fails; a manual recovery does not. A parked session with a dismissed
+    record stays in the set until recovery comes to it. The set ends with recovery,
+    or 5 minutes after its start (`RECOVERY_TURN_LIMIT`). Then queued mail for a live
+    session and scheduled sends go to the ordinary admission, which can still make
+    them wait or refuse them. Their senders get no notice that the hold ended. When
+    it ends by its limit, one log line names the sessions that recovery did not
+    finish by then (none if it did not read the rows). Recovery itself goes on: a
+    late continuation can still win. If the message wins, it clears the record, and
+    the cut turn is not continued. Manual mode holds nothing. A `continued` record
+    and a `usage_limit` record hold nothing after recovery read the rows.
   - *Resume* (`resume_session`, `fleet session resume`, `fleet_session_resume`,
     the GUI's **Resume**) brings a `Stopped` (or `Parked`) session back: its
     row is reopened and its harness is started on the native conversation
@@ -1495,7 +1540,10 @@ daemon restart without a persisted counter or deleted-child records.
     send (one per session at a time, so two due together go one after the
     other), is settling (starting, resuming or closing: every send waits,
     steers too), or is running a turn (only a send that does not steer
-    waits; a steer goes into the running turn). `SessionManager::activity` is
+    waits; a steer goes into the running turn). While restart recovery
+    owes the session a turn, or does not know it yet, each send waits in line
+    without a time limit of its own (see "Interrupted work"), a steer too.
+    `SessionManager::activity` is
     the index read behind this. Fleet checks a settling session every second
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not
@@ -10609,20 +10657,22 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The same turn carries each unread `completed` or `failed` report of the last 24
     hours: the restart came before its own turn. When the hold of the start ends
     (recovery is over, or 2 minutes after the worktrees are loaded), one log line
-    has the number of tabs in which such a result waits then. It is not the
-    number of turns: a tab that recovery opens later gets its turn and is not
-    counted, and a counted result can also go out with another turn. Recovery
+    says whether Fleet loaded such results until then. It has no number and does
+    not say that a turn started: another turn can take the result first, and a
+    tab that recovery opens later is not in it. Recovery
     does not open a stopped or closed tab, or one at an open usage limit, so its
     results stay unread. A tab whose
     own restart continuation was cut by a second restart is not continued again,
     so it gets this turn too.
-  - *Slow report load.* A reopen waits until its load has read the row of the
-    session: recovery changes that row after the reopen, and the row decides
-    whether the reports wake the tab. This wait for one row has no limit of its
-    own. Only the deadline of the open ends it, where the open has one. Then the
-    reopen waits at most 5 s for the reports. A page that comes after the
-    end of the reopen is news at once (`load_cutover_unread`), and it starts a
-    turn when the hold of the start allows it.
+  - *Slow report load.* A reopen waits at most 5 s for its load. This limit
+    covers the row of the session and the reports. The load is its own task: it
+    goes on after the limit, and also when the open is dropped. The row decides
+    whether the reports wake the tab. When it comes so late that recovery has
+    changed it, only the automatic wake is lost: the reports stay unread and wait
+    for the next turn that takes them. When only the reports come after the end
+    of the reopen, they are news at once (`load_cutover_unread`). They pin the
+    tab and get the fallback time of a busy Codex turn, as other new reports do,
+    and they start a turn when the hold of the start allows it.
   - *Reports at a usage limit.* A turn at an open usage-limit stop fails, but
     its input is accepted, so it would use up the reports that it carries. So a
     tab with such a stop gets no turn for reports. Fleet looks at the start of a
@@ -11504,8 +11554,9 @@ not start a worker or authorize a later write. There is no panel caller.
 **Extension dispatch (2026-12-26).** Before starting a worker or sending data,
 the daemon checks that the encoded tool request fits one frame, including the
 tag and space for the largest request ID. A worker runs one exchange at a time.
-The session keeps the same store while the approval and plugin switch stay
-active and unchanged. The daemon retires a scope before it writes a withdrawal.
+The session keeps its store while the worker and store live and the approval
+and plugin switch stay active and unchanged. The daemon retires a scope before
+it writes a withdrawal.
 If the write fails, the old approval stays in the store but the scope can end.
 The next admission then gets a new scope and an empty worker store. A new
 approval after withdrawal also gets a new, empty store.
@@ -11513,6 +11564,33 @@ The daemon checks the caller and the scope when it writes the first byte of
 `open` or `invoke` and again when it accepts the tool reply. A lower permission
 mode blocks the reply but does not close the store. The daemon never repeats
 a sent call.
+
+The caller waits for exclusive dispatch. If it leaves while waiting, no job
+starts. After handoff, a daemon task owns the lock, the start and the exchange.
+Caller loss cancels only the job's caller check. The scope gate orders that
+loss against each first write. A start can finish without opening a store.
+A sent `open` drains without a later `invoke` for that caller. A sent `invoke`
+drains within its original deadline. Caller loss alone retires no store.
+The caller checks its rights again when it takes the job's reply.
+
+An end notice clears the worker and its stores from dispatch, even when idle.
+Dispatch also checks for an end before reuse and after each call. A late notice
+cannot remove a live replacement. A `protocol` reply ends the worker even if
+the caller receives that reply. A worker reservation records the first failure
+of that start or worker. A call waiting on that attempt keeps the reason even
+if the reaper returns the permit first. A call for the same ID and digest
+also gets that reason while the failed worker still holds its permit. These
+unsent calls did not run. Only a new call can request another start.
+
+An approved new root of the same extension replaces the old worker between
+calls. The daemon removes the old stores and closes the input. It waits up to
+one second for the worker permit, then requests a kill if necessary. It checks
+the caller again before the new start. A slot reserves the extension ID across
+all versions until the reaper confirms exit, even after dispatch removes the
+worker. A free second slot does not permit overlap. A new version before release gets
+`Busy` without running. A warning names the extension that still holds its slot.
+Withdrawal does not interrupt a start in progress. The compile can serve
+another session, but the retired scope cannot open a store.
 
 Withdrawal, close and park retire the scope without waiting for the worker.
 If the first byte has not gone out, the call does not run. Otherwise, the
@@ -11580,10 +11658,11 @@ argument, an empty environment, `/` as its directory and no stderr.
   the worker.
 - **End.** The first cause stays. The daemon answers without a wait for the
   signal gate. Each worker has one kill thread, which starts before the
-  process: without it, no process starts. It kills the process group through
-  the gate until the process is gone, with pauses that grow from 20 ms to 1
-  second. At the first attempt after 30 seconds of elapsed time, the kill thread
-  logs the pid once. This includes time spent waiting for the signal gate.
+  process: without it, no process starts. It checks exit status outside the
+  signal gate. It tries to kill the process group through the gate, with pauses
+  that grow from 20 ms to 1 second. A locked gate skips that attempt, not the
+  next check. At the first attempt after 30 seconds of elapsed time, the kill
+  thread logs the pid once, even if the gate stays locked.
   Its slot stays taken until its exit is confirmed. A dropped start or
   exchange also ends the worker. A daemon stop ends each worker at once.
 - **Order of end and reply.** One place decides, and always in this order. Is

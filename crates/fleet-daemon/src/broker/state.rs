@@ -1457,7 +1457,7 @@ pub(crate) struct State {
     pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
-    pub(super) late_results: HashSet<SessionId>,
+    pub(super) late_results: bool,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
@@ -2309,14 +2309,15 @@ impl State {
         if count == 0 {
             return None;
         }
-        self.mail_waits.remove(&to);
+        // A turn that gives the mail back also gives back the wake of its timer.
+        let idle_pending = self.mail_waits.remove(&to).is_some();
         let token = self.new_life();
         self.mail_claims.insert(
             to,
             MailClaim {
                 token,
                 count,
-                idle_pending: false,
+                idle_pending,
                 actor,
                 attempt: None,
                 phase: MailPhase::Held,

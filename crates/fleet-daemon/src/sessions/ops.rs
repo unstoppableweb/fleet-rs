@@ -461,6 +461,15 @@ impl Env {
         let restart_continuation = plan.restart_continuation;
         let continuation = options.is_some() && plan.dispatch_fence.is_some();
         self.check_open().map_err(ServiceError::not_sent)?;
+        // Only the person goes before the continuation. Reports have their own hold, and
+        // the scheduler holds a send before it reserves it.
+        if restart_continuation.is_none()
+            && !plan.scheduled
+            && matches!(provenance, Provenance::Agent { .. } | Provenance::System)
+            && let Some(refusal) = self.restart_refusal(id)
+        {
+            return Err(refusal);
+        }
         let files = Some(input.attachments.clone());
         let staged = self.attachments.staged_uploads(id, files).await;
         let _staged = staged.map_err(ServiceError::not_sent)?;

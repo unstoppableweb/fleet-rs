@@ -18745,6 +18745,29 @@ mod leases {
         kernel.shutdown().await;
     }
 
+    /// Recovery starts right before the send and does not know the cut turns yet.
+    /// The test has one thread: recovery cannot end between the two.
+    #[tokio::test]
+    async fn slack_says_when_to_send_again_after_a_restart() {
+        let (rig, _provider) = slack_rig().await;
+        let kernel = &rig.kernel;
+        let id = slack_thread(kernel, rig.worktree).await;
+        kernel.sessions.park(id).await.unwrap();
+        let remote = kernel.remote_control();
+        remote.advance_slack_time();
+        let (ready, go) = remote.pause_slack();
+        let send = remote.deliver_slack("two", "thread", "early", "too early", || true);
+        let (reply, ()) = tokio::join!(send, async {
+            assert_eq!(ready.await.unwrap(), id);
+            kernel.start_restart_recovery();
+            go.send(()).unwrap();
+        });
+        let later = "Slack message could not be delivered. Fleet is continuing this session. \
+                     Send it again in a minute.";
+        assert_eq!(reply, Err(later));
+        kernel.shutdown().await;
+    }
+
     #[tokio::test]
     async fn slack_stops_new_chat_on_loss_of_access() {
         let (rig, provider) = slack_rig().await;
