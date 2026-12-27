@@ -2008,6 +2008,23 @@ async fn each_missing_condition_refuses() {
 }
 
 #[tokio::test]
+async fn raw_run_extension_cannot_start_a_worker_even_with_consent() {
+    let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+    let before = rig.kernel.deps.supervisor.spawned_total();
+    for ctx in [rig.ctx(), RequestCtx::internal()] {
+        let body = from_value(json!({"method":"run_extension","params":{"action":{
+            "kind":"call","extension":"notes","tool":"add","arguments":{}
+        }}}))
+        .unwrap();
+        let error = rig.kernel.handle(&ctx, body).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+    }
+    assert!(rig.kernel.extension_queue.get().is_none());
+    assert_eq!(rig.kernel.deps.supervisor.spawned_total(), before);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_switch_alone_starts_nothing() {
     let rig = Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, false).await;
     let off = refused(rig.call(&rig.ctx()).await);

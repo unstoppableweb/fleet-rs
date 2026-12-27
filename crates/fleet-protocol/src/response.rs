@@ -133,6 +133,55 @@ impl std::fmt::Debug for GithubRead {
     }
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Map<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for ExtensionTool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExtensionTool(<redacted>)")
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExtensionOutcome {
+    Extensions {
+        extensions: Vec<String>,
+        temporary: bool,
+    },
+    Tools {
+        tools: Vec<ExtensionTool>,
+        temporary: bool,
+    },
+    Result {
+        text: String,
+        is_error: bool,
+        temporary: bool,
+    },
+    InvalidInput,
+    Unavailable,
+    Busy,
+    SessionBusy,
+    EarlierWorker,
+    StartFailed,
+    ComponentRefused,
+    Refused,
+    MissingSession,
+    SessionOverride,
+    Unknown,
+    ReplyBusy,
+}
+
+impl std::fmt::Debug for ExtensionOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExtensionOutcome(<redacted>)")
+    }
+}
+
 /// A thread-level compaction does not have a Fleet turn identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactThreadResult {
@@ -999,6 +1048,9 @@ pub enum ResponseBody {
         #[serde(deserialize_with = "crate::decode_mcp_payload")] SessionMcpToolResult,
     ),
     GithubRead(GithubRead),
+    ExtensionOutcome(
+        #[serde(deserialize_with = "crate::request::decode_extension")] ExtensionOutcome,
+    ),
     /// Answer to `list_harnesses`.
     Harnesses(Vec<HarnessInfo>),
     /// Answer to `list_endpoints`.
