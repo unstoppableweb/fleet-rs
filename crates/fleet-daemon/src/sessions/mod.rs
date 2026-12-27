@@ -1754,7 +1754,8 @@ impl SessionManager {
         confirming: bool,
         committed: impl FnOnce() + Send + 'static,
     ) -> ServiceResult<()> {
-        self.env
+        let word = self
+            .env
             .live_command(id, "end expired background wait", None, |reply| {
                 Command::ExpireWait(Box::new(actor::ExpireWait {
                     proof,
@@ -1763,8 +1764,9 @@ impl SessionManager {
                     committed: Box::new(committed),
                     reply,
                 }))
-            })
-            .await
+            });
+        let word = tokio::time::timeout(std::time::Duration::from_mins(1), word).await;
+        word.unwrap_or_else(|_| Err(ServiceError::unavailable("background_wait_silent")))
     }
 
     async fn steer_with_guard(
