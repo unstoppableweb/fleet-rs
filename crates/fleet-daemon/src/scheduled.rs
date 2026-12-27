@@ -521,6 +521,12 @@ pub(crate) fn creator_for(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsageMark(Option<Mark>);
 
+impl UsageMark {
+    pub(crate) fn is_set(self) -> bool {
+        self.0.is_some()
+    }
+}
+
 /// Why a session may have a usage-limit resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {

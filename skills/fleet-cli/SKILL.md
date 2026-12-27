@@ -669,6 +669,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 | Switch a local project to its upstream URL | `fleet project set <project> --source <url>` |
 | Switch to a new history without rebasing worktrees (person only) | `fleet project set <project> --source <url> --allow-unrelated-history` |
 | Track checkouts I already have | `fleet project set-repo <p> <path>`, `fleet wt scan <p>`, `fleet wt attach <p> --all` |
+| Start an agent and hear when it is at rest (agent sessions) | `fleet session new --harness claude --worktree app/fix-x --prompt "..." --notify` |
+| Send, and hear when the receiver is at rest (agent sessions) | `fleet session send <ses> - --notify` |
 | Start an agent and wait | `fleet session new --harness claude --worktree app/fix-x --prompt "..." --wait` Fleet checks local file references before it starts the first turn. |
 | Start without a prompt | `fleet session new --harness codex --worktree app/fix-x` |
 | Steer a running turn | `fleet session steer <ses> "text"` (`-` reads stdin; `--attach PATH`, `--json`) |
@@ -1246,6 +1248,11 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
 ## Sessions
 
 ```bash
+# From an agent session: one line comes to you when the new session is at rest.
+fleet session new --harness claude --worktree app/fix-x \
+  --title "retry bug" --prompt "Find why the retry loop never backs off" --notify
+
+# From a script or a terminal: follow the first turn.
 fleet session new --harness claude --worktree app/fix-x \
   --mode accept-edits --model sonnet --effort high \
   --title "retry bug" --prompt "Find why the retry loop never backs off" --wait
@@ -1296,6 +1303,28 @@ fleet session new --harness claude --worktree app/fix-x \
   and disabled-skill defaults, not project membership or managed MCP defaults.
 
 ### Turns, waiting and approvals
+
+```bash
+fleet session send <ses> "Also check the timeout" --notify
+```
+
+`--notify` (on `session new` and `session send`) is for an agent session that does not want to
+poll. End your turn after it. Fleet gives you one line, some seconds after the other session comes
+to rest: its title and ID, and its state. Then read the session.
+
+- "At rest" is not "finished". It means that no turn, accepted message, delegate or waiting report
+  goes on. A stop, a failure and a delete count too.
+- A usage limit counts as rest. The line says "at a usage limit", and if Fleet tries again by
+  itself. No second line comes when that try works: look later, or ask again.
+- "At rest" does not see background work: an idle session with a background task is at rest.
+- **No line comes while the other session waits for the person** (an approval, a question or a plan)
+  in a turn that still runs. Read `fleet session show <ses>` if a line takes long.
+- **A restart of Fleet loses the request. After a restart, look at the session or ask again.**
+  A stop of your own session can lose it too.
+- One request gives one line. For the next rest, ask again.
+- Fleet refuses it before it sends the message ("nothing was sent"): for a person, for a delegate
+  (it reports to its parent without this flag), about yourself, and when the running fleetd is too
+  old. `session new` needs `--prompt` with it. Do not combine it with `--wait`.
 
 `fleet session send <ses> "text"` starts a turn on an idle or parked session (parked
 resumes, and so does a **stopped** one that can resume: the prompt runs as its turn, with any

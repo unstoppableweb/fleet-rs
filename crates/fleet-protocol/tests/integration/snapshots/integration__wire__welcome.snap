@@ -210,6 +210,7 @@ expression: "serde_json::to_string_pretty(&welcome).unwrap()"
         "scheduled_sends.usage_resume",
         "send_turn.held_reply",
         "send_turn.next_turn",
+        "send_turn.notify_at_rest",
         "send_turn.options",
         "send_turn.queued_reply",
         "send_turn.replayed_reply",

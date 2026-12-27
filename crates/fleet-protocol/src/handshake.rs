@@ -336,6 +336,9 @@ pub mod feature {
     /// `send_turn` supports explicit `meta.next_turn` on every harness.
     pub const NEXT_TURN: &str = "send_turn.next_turn";
 
+    /// `send_turn` and `create_session` honour `meta.notify_at_rest`.
+    pub const NOTIFY_AT_REST: &str = "send_turn.notify_at_rest";
+
     /// `send_turn` and `steer` honour `TurnInput::attachments` (and
     /// `stage_attachment` takes uploads). An older daemon ignores the field
     /// and would send the text without the files, so a client never attaches
@@ -577,6 +580,7 @@ pub mod feature {
         REPLAYED_TURN_REPLIES,
         HELD_TURN_REPLIES,
         NEXT_TURN,
+        NOTIFY_AT_REST,
         SESSION_SETTINGS_PERMISSION_MODE,
         SESSION_SPEED,
         SESSION_NATIVE_SUBAGENTS,

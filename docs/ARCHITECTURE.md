@@ -10594,6 +10594,31 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     - A person's held message is not refused for a line.
     - Lines are in memory only. A stop or a restart loses the ones that no turn
       took; the notices stay in the transcript.
+  - *A session at rest.* With `meta.notify_at_rest`, an agent session asks with
+    its `send_turn` or `create_session` to hear one time that the other session
+    is at rest (`fleet session new|send --notify`). The answer is one of Fleet's
+    own lines: the title and ID of the session, and its state. It starts a turn
+    as a report does.
+    - *One request.* Fleet refuses a caller without a live session, a delegate
+      (a turn for the line would replace its answer) and a session that asks
+      about itself, before it sends anything. After an accepted send it opens the
+      request in memory, and that cannot fail. An old daemon ignores the field,
+      so clients require its `send_turn.notify_at_rest` feature.
+    - *At rest* means that nothing goes on without a person: no turn, no accepted
+      or held message, no active delegate, no open run of its own, and no report,
+      line or mail that can start a turn (`Inner::works`). A stop, a failure and
+      a delete are rest. So is a usage limit, because the asker wants to know it
+      at once: the line says so, and whether Fleet tries again by itself. A turn
+      that waits for an approval or an answer still runs. Background work of an
+      idle session counts as rest.
+    - *One timer.* While a request is open, Fleet looks at each open request
+      every 5 seconds. No request means no timer. A look reads memory only and
+      holds no lock over more than one request. Before it answers, the actor of
+      an idle session starts a message that it holds. When memory says that the
+      session is at rest, Fleet reads its row once, for the words of the line.
+    - An open request keeps the asker open, as an active delegate does, because
+      a parked tab gets no line.
+    - Requests are in memory only: a restart loses them.
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked

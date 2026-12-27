@@ -30040,6 +30040,178 @@ async fn reports_that_come_after_the_reopen_are_news_like_other_reports() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Starts the automatic retry of the usage-limit stop of `tab`, as the scheduler does.
+async fn start_retry(rig: &Rig, tab: SessionId, text: &str) -> TurnId {
+    let row = rig.kernel.sessions.get(tab).await.unwrap();
+    let guard = crate::sessions::UsageStopGuard {
+        schedule: fleet_core::ScheduledSendId::new(),
+        stop_at: row.interrupted.expect("an open stop").at,
+    };
+    let turn = TurnId::new();
+    let ctx = RequestCtx::internal();
+    let options = fleet_protocol::request::SendOptions::default();
+    let sent = rig.kernel.sessions.send_turn_scheduled_guarded(
+        &ctx,
+        tab,
+        TurnInput::text(text),
+        &options,
+        fleet_core::event::Provenance::System,
+        turn,
+        (None, Some(guard)),
+        false,
+    );
+    assert_eq!(Box::pin(sent).await.unwrap(), turn);
+    turn
+}
+
+/// Looks now. Whether `asker` still waits for the rest of `target`.
+async fn still_asked(rig: &Rig, target: SessionId, asker: SessionId) -> bool {
+    Box::pin(rig.inner().look_for_rest()).await;
+    let state = rig.inner().state.lock();
+    state.asked.contains(&(target, asker))
+}
+
+/// The only line for `asker` about `target`.
+async fn line_of_rest(rig: &Rig, target: SessionId, asker: SessionId) -> String {
+    Box::pin(wait_for("the line about the rest", || async {
+        still_asked(rig, target, asker).await;
+        let state = rig.inner().state.lock();
+        let lines = state.notices.get(&asker)?.entries().iter();
+        let mut lines = lines.filter_map(|entry| entry.told.clone());
+        lines.find(|line| line.contains(&target.to_string()))
+    }))
+    .await
+}
+
+async fn end_wait(rig: &Rig, target: SessionId) {
+    let steer = TurnInput::text("finish the turn");
+    rig.kernel.sessions.steer(target, steer).await.unwrap();
+}
+
+/// A turn, a delegate, a queued follow-up, a waiting report and a message on its
+/// way are not rest. Then each agent that asked hears one time.
+#[tokio::test]
+async fn a_session_at_rest_tells_each_asker_one_time() {
+    let mut limits = quiet();
+    limits.max_tree_concurrency = 1;
+    let rig = Box::pin(Rig::with(limits)).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+    let ask = |target, asker| rig.kernel.broker.notify_at_rest(target, asker);
+    let one = Box::pin(rig.root()).await;
+    let two = Box::pin(rig.root()).await;
+    Box::pin(rig.long_delegate(two)).await;
+    assert!(inner.works(two).await, "its delegate runs");
+    let target = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    Box::pin(rig.send_into_wait(target, "!wait")).await;
+    let args = json!({"prompt": "short", "agent": "fake:chunks=1"});
+    let quick = Box::pin(rig.tool(target, "fleet_delegate", args)).await;
+    let quick: SessionId = quick["delegate"].as_str().unwrap().parse().unwrap();
+    Box::pin(settled_record(&rig, target, quick)).await;
+    let long = Box::pin(rig.long_delegate(target)).await;
+    let args = json!({"delegate": quick, "message": "again"});
+    Box::pin(rig.tool(target, "fleet_delegate_message", args)).await;
+    ask(target, one);
+    ask(target, two);
+    ask(quick, two);
+    assert!(still_asked(&rig, target, one).await, "its turn runs");
+    assert!(still_asked(&rig, quick, two).await, "its follow-up waits");
+    assert_eq!(inner.state.lock().pin_of(one), 1, "the asker stays open");
+    end_wait(&rig, target).await;
+    rig.wait_state(target, &SessionState::Idle).await;
+    rig.actor_idle(target).await;
+    rig.finish(target, long).await;
+    line_of_rest(&rig, quick, two).await;
+    assert!(still_asked(&rig, target, one).await, "its reports wait");
+    Box::pin(inner.deliver_now(target)).await;
+    for asker in [one, two] {
+        let line = line_of_rest(&rig, target, asker).await;
+        assert!(line.ends_with(&format!("({target}) came to rest: Idle.")));
+    }
+    assert!(!inner.state.lock().looking, "the timer ends");
+    assert_eq!(rig.queued(one).len(), 1);
+
+    let target = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    Box::pin(rig.send_into_wait(target, "!wait")).await;
+    Box::pin(hold_message(&rig, one, target)).await;
+    let (idle, go) = sessions.turn_idle_pause().arm(target);
+    end_wait(&rig, target).await;
+    mail_step("the first turn is over", idle).await.unwrap();
+    ask(target, one);
+    let look = Box::pin(inner.look_for_rest());
+    tokio::join!(look, async { go.send(()).unwrap() });
+    assert!(still_asked(&rig, target, one).await, "it holds a message");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A usage limit and a delete are rest. A bad asker sends nothing.
+#[tokio::test]
+async fn a_limit_is_rest_and_only_another_agent_session_can_ask() {
+    use crate::ctx::{Caller, Evidence, SessionCaller};
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let ask = |target, asker| rig.kernel.broker.notify_at_rest(target, asker);
+    let asker = Box::pin(rig.root()).await;
+    for again in [false, true] {
+        let end = ["limit.", "limit. Fleet tries again by itself."][usize::from(again)];
+        let resume = rig.kernel.deps.usage_resume.set(Some(again));
+        Box::pin(resume).await.unwrap();
+        let tab = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+        Box::pin(rig.send_into_wait(tab, "!wait\n!limit 100\n!fail limit")).await;
+        ask(tab, asker);
+        rig.report(tab, asker);
+        end_wait(&rig, tab).await;
+        limit_stop(&rig, tab).await;
+        let line = line_of_rest(&rig, tab, asker).await;
+        assert!(line.ends_with(&format!("Idle, at a usage {end}")), "{line}");
+        let turn = Box::pin(start_retry(&rig, tab, "go on")).await;
+        rig.turn_ended(tab, turn).await;
+        assert!(!still_asked(&rig, tab, asker).await);
+    }
+    let gone = Box::pin(rig.root()).await;
+    Box::pin(rig.kernel.sessions.stop(gone)).await.unwrap();
+    let delete = fleet_store::WriteCmd::DeleteSession(gone);
+    rig.kernel.deps.store.write(delete).await.unwrap();
+    ask(gone, gone);
+    ask(gone, asker);
+    let line = format!("Session {gone} was deleted.");
+    assert_eq!(line_of_rest(&rig, gone, asker).await, line);
+    assert_eq!(rig.queued(asker).len(), 3, "one line for each session");
+    let delivery = Box::pin(rig.inner().deliver_now(gone)).await;
+    assert_eq!(delivery, Some(Delivery::Undeliverable));
+    let delegate = Box::pin(rig.long_delegate(asker)).await;
+    let (agent, plan) = ("fake:chunks=1,plan=1", Some(PermissionMode::Plan));
+    let to = Box::pin(rig.root_with_mode(HarnessKind::Fake, agent, plan)).await;
+    let text = TurnInput::text("hello");
+    let send = json!({"method": "send_turn", "params": {"session": to, "input": text}});
+    let new = json!({"harness": {"kind": "fake", "agent": agent}, "worktree": rig.worktree,
+        "permission_mode": "plan", "initial_prompt": text});
+    let new = json!({"method": "create_session", "params": new});
+    let call = async |session, body: &Value| {
+        let mut ctx = RequestCtx::internal();
+        ctx.meta.notify_at_rest = true;
+        ctx.caller = Caller::Session(SessionCaller {
+            session,
+            harness: None,
+            evidence: Evidence::Credential,
+        });
+        let body = serde_json::from_value(body.clone()).unwrap();
+        Box::pin(rig.kernel.handle(&ctx, body)).await
+    };
+    for bad in [None, Some(to), Some(delegate)] {
+        let error = call(bad, &send).await.unwrap_err();
+        assert!(error.message.ends_with("nothing was sent"), "{error:?}");
+    }
+    assert_eq!(rig.user_texts(to).await, Vec::<String>::new());
+    call(Some(asker), &send).await.unwrap();
+    line_of_rest(&rig, to, asker).await;
+    let Ok(ResponseBody::Session(new)) = call(Some(asker), &new).await else {
+        panic!("a new session");
+    };
+    line_of_rest(&rig, new.id, asker).await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// The read of the row of a tab hangs. The open goes on after the limit, for a
 /// message and for recovery. Only the automatic wake is lost: the report stays
 /// unread, and the next message of the person has it.

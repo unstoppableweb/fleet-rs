@@ -1338,6 +1338,14 @@ impl Client {
                 .with_unsupported_feature(feature::NEXT_TURN),
             ));
         }
+        if meta.notify_at_rest && !self.manifest().has_feature(feature::NOTIFY_AT_REST) {
+            return Err(ClientError::Daemon(
+                fleet_protocol::ProtoError::unsupported(
+                    "this fleetd is too old for --notify; nothing was sent",
+                )
+                .with_unsupported_feature(feature::NOTIFY_AT_REST),
+            ));
+        }
         if matches!(&body, RequestBody::SendTurn { .. })
             && meta.hold_if_busy
             && !self.core.held_turn_replies

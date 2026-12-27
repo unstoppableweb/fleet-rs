@@ -78,6 +78,10 @@ pub struct RequestMeta {
     pub include_initial_turn: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub include_removal_warning: bool,
+    /// Tell the calling agent session one time when the receiver of `send_turn`, or the
+    /// session of `create_session`, is at rest.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub notify_at_rest: bool,
 }
 
 impl RequestMeta {
@@ -92,6 +96,7 @@ impl RequestMeta {
             && self.delegate_fallback_key.is_none()
             && !self.include_initial_turn
             && !self.include_removal_warning
+            && !self.notify_at_rest
     }
 
     /// Metadata carrying only an idempotency key.
@@ -170,6 +175,7 @@ impl Request {
                 delegate_fallback_key: None,
                 include_initial_turn: false,
                 include_removal_warning: false,
+                notify_at_rest: false,
             },
         }
     }

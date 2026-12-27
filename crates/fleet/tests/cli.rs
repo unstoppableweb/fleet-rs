@@ -3572,6 +3572,33 @@ async fn session_send_held_json_and_wait() {
     }
 }
 
+/// `--notify` goes with the one request. An older Fleet gets no request.
+#[cfg(unix)]
+#[tokio::test]
+async fn notify_goes_with_the_send_and_with_a_new_session() {
+    use fleet_protocol::{ClientMessage, Manifest, ProtoError, Response, ServerMessage};
+    use futures::{SinkExt as _, StreamExt as _};
+    let send = format!("session send {} hi --notify", fleet_core::SessionId::new());
+    let new = "session new --harness fake --cwd /tmp --no-endpoint --prompt hi --notify";
+    for (args, old) in [(&*send, false), (&*send, true), (new, false), (new, true)] {
+        let args: Vec<_> = args.split(' ').collect();
+        let mut manifest = Manifest::current();
+        let features = &mut manifest.features;
+        features.retain(|name| !old || name != "send_turn.notify_at_rest");
+        let run = async |mut command: tokio::process::Command| command.output().await.unwrap();
+        let output = run_with_scripted_daemon(&args, manifest, run, async move |mut peer, _| {
+            let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await else {
+                return assert!(old, "expected a request");
+            };
+            assert!(request.meta.notify_at_rest && !old);
+            let reply = Response::err(request.id, ProtoError::conflict("enough"));
+            peer.send(ServerMessage::Response(reply)).await.unwrap();
+        });
+        let stderr = String::from_utf8(output.await.stderr).unwrap();
+        assert_eq!(stderr.contains("nothing was sent"), old, "{stderr}");
+    }
+}
+
 #[tokio::test]
 async fn session_send_replayed_turn() {
     use fleet_protocol::{ClientMessage, Manifest, RequestBody, encode_message_into};

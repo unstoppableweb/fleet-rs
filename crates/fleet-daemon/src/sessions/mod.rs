@@ -2519,6 +2519,26 @@ impl SessionManager {
         self.env.index.live(id).map(|live| live.shown_row())
     }
 
+    /// Whether `id` has no turn and no accepted message. It asks the memory only.
+    pub(crate) async fn at_rest(&self, id: SessionId) -> bool {
+        let live = match self.env.index.get(id) {
+            Some(index::Slot::Live(live)) => live,
+            slot => return slot.is_none(),
+        };
+        // Before it answers, the actor starts a message that it holds.
+        let scope = actor::FlushScope::Accounts;
+        let answer = live.call(|reply| Command::Flush { reply, scope });
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(1), answer);
+        live.idle_without_input() && matches!(answer.await, Ok(Ok(_))) && live.idle_without_input()
+    }
+
+    /// Whether Fleet plans to try `id` again after a usage limit.
+    pub(crate) fn tries_again(&self, id: SessionId) -> bool {
+        let mark = self.env.usage_mark(id);
+        self.env.deps.usage_resume.enabled()
+            && mark.is_some_and(crate::scheduled::UsageMark::is_set)
+    }
+
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             if &live.generation != actor || !live.idle_without_input() {

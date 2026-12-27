@@ -346,6 +346,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             idempotency_key,
             if_busy,
             wait,
+            notify,
             source,
         } => {
             let id = session_id(&session)?;
@@ -364,6 +365,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             let mut meta =
                 idempotency_key.map_or_else(RequestMeta::default, RequestMeta::idempotent);
             meta.next_turn = next_turn;
+            meta.notify_at_rest = notify;
             let if_busy = if_busy.into();
             if wait {
                 return follow::run_turn(
@@ -1141,10 +1143,19 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
             .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
     }
     let session = create_with_route_notice(request, warning.as_deref(), note, async |request| {
-        client.create_session(request).await
+        let meta = RequestMeta {
+            notify_at_rest: args.notify,
+            ..RequestMeta::default()
+        };
+        client
+            .request_with(meta, RequestBody::CreateSession(request))
+            .await
     })
     .await
     .context("create session")?;
+    let ResponseBody::Session(session) = session else {
+        bail!("unexpected reply to create_session");
+    };
 
     let Some(input) = followed else {
         if ctx.json {

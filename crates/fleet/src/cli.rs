@@ -2074,6 +2074,9 @@ pub(crate) struct SessionNew {
     /// Stream the first turn's output and exit when it ends.
     #[arg(long, requires = "prompt")]
     pub(crate) wait: bool,
+    /// Tell this agent session one time when the new session is at rest.
+    #[arg(long, requires = "prompt", conflicts_with = "wait")]
+    pub(crate) notify: bool,
     /// Route through this endpoint profile (name or id), for example the
     /// account proxy's `cpa-claude` / `cpa-codex`.
     #[arg(long, value_name = "PROFILE")]
@@ -2314,6 +2317,9 @@ pub(crate) enum SessionCommand {
         /// Stream an immediate turn until it ends. For held or queued sends, print the receipt and exit.
         #[arg(long)]
         wait: bool,
+        /// Tell this agent session one time when the receiver is at rest.
+        #[arg(long, conflicts_with = "wait")]
+        notify: bool,
         /// A short name for the program that sends this (for example
         /// `fleet board`). Fleet records it as the message's source label, and
         /// a desktop app that shows sources shows "Sent from <name>" above

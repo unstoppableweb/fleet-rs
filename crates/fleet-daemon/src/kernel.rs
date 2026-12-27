@@ -2128,7 +2128,31 @@ impl Kernel {
                 _ => "other",
             },
         };
-        let work = Box::pin(self.dispatch(ctx, body, create_id, lifecycle_caller, list));
+        let work = Box::pin(async move {
+            let mut target = match &body {
+                R::SendTurn { session, .. } => Some(*session),
+                _ => None,
+            };
+            let notify = ctx.meta.notify_at_rest;
+            let asker = ctx.caller.session().copied().filter(|_| notify);
+            let row = asker.and_then(|id| self.sessions.live_row(id));
+            // The turn with the line would replace the answer of a delegate.
+            if notify && (asker == target || row.is_none_or(|row| row.parent.is_some())) {
+                let why = "--notify is for a session that is no delegate, about another session";
+                return Err(ServiceError::invalid(format!("{why}; nothing was sent")).not_sent());
+            }
+            let work = self.dispatch(ctx, body, create_id, lifecycle_caller, list);
+            let reply = Box::pin(work).await?;
+            match &reply {
+                ResponseBody::Session(session) => target = Some(session.id),
+                ResponseBody::SessionCreated(receipt) => target = Some(receipt.session.id),
+                _ => {}
+            }
+            if let (Some(target), Some(asker)) = (target, asker) {
+                self.broker.notify_at_rest(target, asker);
+            }
+            Ok(reply)
+        });
         crate::plugins::attributed(ctx, None, origin, work)
     }
 

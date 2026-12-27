@@ -3420,6 +3420,10 @@ fn meta_round_trips_and_validates() {
         ..RequestMeta::default()
     };
     round_trip(&req);
+    req.meta.include_removal_warning = false;
+    req.meta.notify_at_rest = true;
+    assert_eq!(json(&req.meta), r#"{"notify_at_rest":true}"#);
+    round_trip(&req);
     round_trip(&ResponseBody::RemovalWarning("check Git".into()));
     assert!(RequestMeta::default().validate().is_ok());
     for bad in [

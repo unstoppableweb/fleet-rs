@@ -1478,6 +1478,9 @@ pub(crate) struct State {
     pub(super) told: u32,
     /// The last turn that Fleet started with a line of its own.
     pub(super) told_turns: HashMap<SessionId, TurnId>,
+    /// The open `--notify` requests: the session to look at, and the agent that asks.
+    pub(super) asked: BTreeSet<(SessionId, SessionId)>,
+    pub(super) looking: bool,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
     pub(super) late_results: bool,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
@@ -1728,6 +1731,7 @@ impl State {
             + self.notices.get(&id).map_or(0, |n| {
                 u32::from(n.delivering || n.has_news() || !n.steered.is_empty())
             })
+            + u32::from(self.asked.iter().any(|(_, asker)| *asker == id))
     }
 
     /// Whether a line about a lost message may start a turn of the idle tab `row`: not after
