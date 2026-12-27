@@ -204,7 +204,7 @@ pub(crate) fn silent_invoke(
     id: fleet_core::SessionId,
 ) -> (ExtWorkers, impl Future<Output = SilentInvoke>) {
     let open = answer(r#"{"id":4,"reply":{"ok":true}}"#, "");
-    let script = Script::new(&(open + "exec /bin/cat >> \"$0.in\""));
+    let script = Script::new(&(open + "exec /bin/cat 3>&1 >> \"$0.in\""));
     let (sent, release) = INVOKE_SENT.arm(id);
     (workers(&script.program()), async move {
         let shared = sent.await.unwrap().upgrade().unwrap();
