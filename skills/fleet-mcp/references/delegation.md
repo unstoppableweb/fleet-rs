@@ -179,9 +179,9 @@ errors                 -> {"ok":false,"error":{"code":"invalid_request","message
 latest finished run), `offset` (byte position; use `next_offset`), `limit` (4 to 65536 bytes).
 If `answer.truncated` is true, call again with `offset` = `next_offset`. Each generation keeps
 its own result. A failed or stopped run includes `reason` and any partial answer.
-After `background_wait_timeout`, `answer` is the last complete answer of the delegate, if its last
-turn gave one. `note` says so, and that it may be not final: look at the transcript of the delegate
-before you use the answer or start the work again.
+After a failed run, `answer` is the last complete answer of the delegate, if the last turn that
+ended gave one. `note` says so, and that it may be not final or that a later turn can be without an
+answer: look at the transcript of the delegate before you use the answer or start the work again.
 Retired queued work is shown as `stopped` in both the list and the output.
 If it never ran, there is no result and no completion notice to wait for.
 When a queued delegate cannot start, the output shows `failed` and the `reason`. You also get
