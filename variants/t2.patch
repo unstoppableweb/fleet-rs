@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -779,7 +779,7 @@
+             tokio::spawn(async move {
+                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                 inner.arm_notice(session);
+-                if asked.is_some() {
++                if false && asked.is_some() {
+                     inner.spawn_mail(session, true);
+                 }
+             });
