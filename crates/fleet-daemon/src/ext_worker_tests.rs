@@ -595,6 +595,26 @@ fn a_missing_worker_has_no_fallback() {
     }
 }
 
+#[tokio::test]
+async fn each_start_checks_the_worker_again_after_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(WORKER);
+    std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workers = workers(&path);
+    let saved = dir.path().join("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    for link in [false, true] {
+        if link {
+            std::os::unix::fs::symlink(&saved, &path).unwrap();
+        }
+        let error = workers.start(b"x").await.err();
+        assert_eq!(spawned(&workers), 0);
+        assert_eq!(error, Some(WorkerError::Start));
+        assert_eq!(free(&workers), (MAX_WORKERS, MAX_COMPILES));
+    }
+}
+
 const TAKEN: &str = r#"{"id":4,"reply":{"output":{"tool":{"Ok":"0"}},"invalidated":false}}"#;
 
 fn taken() -> Value {

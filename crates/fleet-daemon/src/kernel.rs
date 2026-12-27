@@ -2695,6 +2695,9 @@ impl Kernel {
                     .await
                     .map(S::AttachmentStaged)
             }
+            R::CopyStore => crate::daily_copy::ask(self.deps.store.clone(), self.started.elapsed())
+                .await
+                .map(|()| S::Ok),
             R::DiscardStagedUploads { session } => {
                 self.sessions.get(session).await?;
                 self.attachments.staged_uploads(session, None).await?;
@@ -3705,6 +3708,13 @@ impl Kernel {
                 Err(error) => tracing::warn!(%error, "restart recovery failed"),
             }
         });
+    }
+
+    /// The state of a restart recovery that does not know the cut turns yet, without its end.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn hold_restart_turns(&self) {
+        *self.sessions.restart_turns().lock() = None;
     }
 
     /// Starts firing scheduled sends (later calls do nothing). Called once the

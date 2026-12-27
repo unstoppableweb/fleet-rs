@@ -161,10 +161,17 @@ fn private(file: &File, directory: bool) -> io::Result<()> {
     if fleet_core::macos_acl::has_extended_acl(file)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "extended ACL present on private backup state; owner-only mode bits are insufficient",
+            "an extended ACL is present: mode bits do not remove it, `chmod -N` on the folder or file does",
         ));
     }
     Ok(())
+}
+
+/// Whether `path` is a private folder of this user, and no link.
+pub(crate) fn private_folder(path: &Path) -> io::Result<()> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let folder = rustix::fs::open(path, flags, Mode::empty())?;
+    private(&folder.into(), true)
 }
 
 #[expect(

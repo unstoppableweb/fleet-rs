@@ -17361,7 +17361,7 @@ mod leases {
         let send = remote.deliver_slack("two", "thread", "early", "too early", || true);
         let (reply, ()) = tokio::join!(send, async {
             assert_eq!(ready.await.unwrap(), id);
-            kernel.start_restart_recovery();
+            kernel.hold_restart_turns();
             go.send(()).unwrap();
         });
         let later = "Slack message could not be delivered. Fleet is continuing this session. \

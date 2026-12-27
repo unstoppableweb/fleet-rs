@@ -118,6 +118,15 @@ fn refused() -> ServiceError {
 }
 
 impl Kernel {
+    async fn extension_authority(&self, ctx: &RequestCtx) -> ServiceResult<u64> {
+        let seen = self.deps.credentials.authority_generation();
+        match Self::full_access_authority(&self.reach, &ctx.caller).await {
+            Ok(epoch) => Ok(epoch),
+            Err(_) if self.reach.authority_settled(seen) => Err(refused()),
+            Err(_) => Err(queue::busy()),
+        }
+    }
+
     async fn approved_extension(
         &self,
         ctx: &RequestCtx,
@@ -139,14 +148,13 @@ impl Kernel {
             if let Some(approved) = result? {
                 return Ok(approved);
             }
-            if self.reach.authority_settled(epoch)
-                || refreshes >= crate::credentials::AUTHORITY_RECHECKS
-            {
+            if self.reach.authority_settled(epoch) {
                 return Err(refused());
             }
-            epoch = Self::full_access_authority(&self.reach, &ctx.caller)
-                .await
-                .map_err(|_| refused())?;
+            if refreshes >= crate::credentials::AUTHORITY_RECHECKS {
+                return Err(queue::busy());
+            }
+            epoch = self.extension_authority(ctx).await?;
             refreshes += 1;
         }
     }
@@ -188,7 +196,11 @@ impl Kernel {
                     .map(Some)
             })
         })
-        .await?;
+        .await
+        .map_err(|error| match error.code {
+            ErrorCode::Unavailable => queue::busy(),
+            _ => error,
+        })?;
         let Some((verified, granted)) = caller else {
             return Ok(None);
         };
@@ -292,30 +304,42 @@ pub(crate) struct CallerCheck<'a> {
 }
 
 impl CallerCheck<'_> {
-    async fn before_start(&self, deadline: Instant) -> Result<(), WorkerError> {
+    pub(crate) async fn withdrawn(&self) {
+        tokio::select! {
+            () = self.ctx.cancel.cancelled() => {}
+            () = self.scope.retired.cancelled() => {}
+        }
+    }
+
+    pub(crate) async fn check_until(&self, deadline: Instant) -> Result<(), WorkerError> {
         let checked = timeout_at(deadline, self.run(|_| Poll::Ready(())))
             .await
             .map_err(|_| WorkerError::Busy)?;
         if Instant::now() >= deadline {
             return Err(WorkerError::Busy);
         }
-        checked.ok_or(WorkerError::Denied {
-            may_have_run: false,
-        })
+        checked
     }
 
     pub(crate) async fn run<T>(
         &self,
         mut action: impl FnMut(&mut Context<'_>) -> Poll<T>,
-    ) -> Option<T> {
+    ) -> Result<T, WorkerError> {
         let ctx = self.ctx;
         #[cfg(test)]
         if let Some(&id) = ctx.caller.session() {
             tests::CALLER_READ.pause(id).await;
         }
-        let epoch = Kernel::full_access_authority(&self.kernel.reach, &ctx.caller)
-            .await
-            .ok()?;
+        let denied = WorkerError::Denied {
+            may_have_run: false,
+        };
+        let epoch = match self.kernel.extension_authority(ctx).await {
+            Ok(epoch) => epoch,
+            Err(error) if error.code == ErrorCode::ResourceExhausted => {
+                return Err(WorkerError::Busy);
+            }
+            Err(_) => return Err(denied),
+        };
         let mut retry = ToolRetry::default();
         let mut released = std::pin::pin!(self.scope.released.notified());
         std::future::poll_fn(|cx| {
@@ -349,8 +373,14 @@ impl CallerCheck<'_> {
                 )
             });
             match ready!(checked) {
-                Ok(Some(poll)) => poll.map(Some),
-                _ => Poll::Ready(None),
+                Ok(Some(poll)) => poll.map(Ok),
+                Err(error)
+                    if error.code == ErrorCode::Unavailable
+                        || !self.kernel.reach.authority_settled(epoch) =>
+                {
+                    Poll::Ready(Err(WorkerError::Busy))
+                }
+                _ => Poll::Ready(Err(denied.clone())),
             }
         })
         .await
@@ -359,10 +389,11 @@ impl CallerCheck<'_> {
 
 /// Let a sent call finish only while the guest cannot affect files, the network,
 /// processes, secrets or other sessions. Revisit before adding such a host call.
-#[derive(Clone, Default)]
-struct Dispatch(
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Dispatch(
     Arc<AsyncMutex<Option<Running>>>,
-    Arc<Mutex<Option<compact_str::CompactString>>>,
+    Arc<Mutex<Vec<compact_str::CompactString>>>,
+    Arc<Notify>,
 );
 
 struct Job {
@@ -388,12 +419,15 @@ impl Drop for CallerGone {
     }
 }
 
+#[derive(Debug)]
 struct Running {
+    last: Instant,
     attempt: Arc<Attempt>,
     worker: Worker,
     stores: Vec<Store>,
 }
 
+#[derive(Debug)]
 struct Store {
     #[cfg(test)]
     watcher: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -403,21 +437,27 @@ struct Store {
 }
 
 impl Running {
+    async fn close(&mut self, index: usize) -> Result<(), WorkerError> {
+        let key = &self.stores[index].key;
+        let reply = self
+            .worker
+            .exchange(&json!({"op": "close", "scope": key}))
+            .await?;
+        if reply["ok"] != true {
+            self.worker.stop_after_refusal();
+            return Err(WorkerError::Refused(reply));
+        }
+        self.stores.remove(index);
+        Ok(())
+    }
+
     async fn close_retired(&mut self) -> Result<(), WorkerError> {
         while let Some(index) = self
             .stores
             .iter()
             .position(|store| store.retired.is_cancelled())
         {
-            let key = &self.stores[index].key;
-            let reply = self
-                .worker
-                .exchange(&json!({"op": "close", "scope": key}))
-                .await?;
-            if reply["ok"] != true {
-                return Err(WorkerError::Refused(reply));
-            }
-            self.stores.swap_remove(index);
+            self.close(index).await?;
         }
         Ok(())
     }
@@ -471,17 +511,18 @@ impl Dispatch {
             retired,
         }
     }
+}
 
+impl ExtWorkers {
     async fn invoke(
         &self,
-        workers: &ExtWorkers,
         kernel: &Arc<Kernel>,
         ctx: &RequestCtx,
         mut call: Admission,
     ) -> Result<Value, WorkerError> {
         let approval = &call.scope.approval;
-        let attempt = workers.attempt(&approval.id, &approval.digest);
-        let (slot, deadline) = kernel.queue().wait(kernel, ctx, &call, self).await?;
+        let attempt = self.attempt(&approval.id, &approval.digest);
+        let (dispatch, slot, deadline) = kernel.queue().wait(kernel, ctx, &call, self).await?;
         call.charge.leave();
         let mut caller = CallerGone {
             scope: Arc::clone(&call.scope),
@@ -489,7 +530,7 @@ impl Dispatch {
             finished: false,
         };
         let job = Job {
-            workers: workers.clone(),
+            workers: self.clone(),
             kernel: Arc::clone(kernel),
             ctx: RequestCtx {
                 cancel: caller.cancel.clone(),
@@ -499,7 +540,7 @@ impl Dispatch {
             attempt,
             deadline,
         };
-        let reply = tokio::spawn(self.clone().run(slot, job)).await;
+        let reply = tokio::spawn(dispatch.run(slot, job)).await;
         caller.finished = true;
         let reply = reply.map_err(|_| WorkerError::Ended {
             cause: End::Unsupervised,
@@ -510,12 +551,17 @@ impl Dispatch {
             ctx,
             scope: &caller.scope,
         }
-        .run(|_| Poll::Ready(()))
+        .check_until(Instant::now() + fleet_protocol::extension::EXCHANGE_LIMIT)
         .await
-        .ok_or(WorkerError::Denied { may_have_run: true })?;
+        .map_err(|error| match error {
+            WorkerError::Busy => WorkerError::ReplyBusy,
+            _ => WorkerError::Denied { may_have_run: true },
+        })?;
         Ok(reply)
     }
+}
 
+impl Dispatch {
     async fn run(
         self,
         mut slot: OwnedMutexGuard<Option<Running>>,
@@ -540,47 +586,50 @@ impl Dispatch {
         if job.ctx.tool_credential_generation != Some(call.session) {
             return Err(denied);
         }
-        caller.before_start(job.deadline).await?;
+        caller.check_until(job.deadline).await?;
         Self::remove_ended(&mut slot);
         let attempt = job.attempt;
         if let Some(reason) = attempt.failure.get() {
             return Err(reason.clone());
         }
         let approval = &call.scope.approval;
-        if self.1.lock().as_ref().is_some_and(|id| *id != approval.id) {
-            return Err(WorkerError::Busy);
-        }
-        if slot
-            .as_ref()
-            .is_some_and(|old| old.attempt.id != approval.id)
+        if let Some(old) = slot
+            .take_if(|old| old.attempt.id != approval.id || old.attempt.digest != approval.digest)
         {
-            return Err(denied);
-        }
-        if let Some(old) = slot.take_if(|old| old.attempt.digest != approval.digest) {
-            *self.1.lock() = Some(approval.id.clone());
             drop(old.stores);
-            old.worker.stop().await;
-            caller.before_start(job.deadline).await?;
+            timeout_at(job.deadline, old.worker.stop())
+                .await
+                .map_err(|_| WorkerError::Busy)?;
+            self.1.lock().truncate(1);
+            self.2.notify_waiters();
+            caller.check_until(job.deadline).await?;
         }
         let running = if let Some(running) = slot.as_mut() {
             running
         } else {
             let worker = job
                 .workers
-                .start_for(Some(&attempt), &call.component)
+                .start_for(
+                    Some(&attempt),
+                    &call.component,
+                    Some((&caller, job.deadline)),
+                )
                 .await
                 .inspect_err(|reason| {
-                    let _ = attempt.failure.set(reason.clone());
+                    if !matches!(reason, WorkerError::Busy | WorkerError::Denied { .. }) {
+                        let _ = attempt.failure.set(reason.clone());
+                    }
                 })?;
             self.watch_end(&worker);
-            *self.1.lock() = None;
             slot.insert(Running {
+                last: Instant::now(),
                 attempt,
                 worker,
                 stores: Vec::new(),
             })
         };
         let result = self.exchange(running, caller, key, &request).await;
+        running.last = Instant::now();
         Self::remove_ended(&mut slot);
         result
     }
@@ -593,7 +642,12 @@ impl Dispatch {
         request: &Value,
     ) -> Result<Value, WorkerError> {
         running.close_retired().await?;
-        if !running.stores.iter().any(|store| store.key == key) {
+        if let Some(index) = running.stores.iter().position(|store| store.key == key) {
+            running.stores[index..].rotate_left(1);
+        } else {
+            if running.stores.len() >= fleet_protocol::extension::MAX_STORES {
+                running.close(0).await?;
+            }
             let open = json!({"op": "open", "scope": key});
             let reply = running.worker.guarded(&open, Some(&caller)).await?;
             if reply["ok"] != true {
