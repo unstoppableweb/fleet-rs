@@ -30217,7 +30217,17 @@ async fn gave_up_without_a_turn(case: &str) {
     match case {
         "at a limit" => agent_turn_hits_limit(&rig, other, tab).await,
         "the person goes on" => {
-            rig.send(delegate, "do it in this way").await;
+            // Recovery holds the session for a moment to post its notice.
+            let held = Some(crate::error::UnsentCause::OpeningInProgress);
+            wait_for("the message of the person", || async {
+                let (ctx, text) = (RequestCtx::internal(), TurnInput::text("do it in this way"));
+                match rig.kernel.sessions.send_turn(&ctx, delegate, text).await {
+                    Ok(_) => Some(()),
+                    Err(e) if e.unsent_cause == held => None,
+                    Err(e) => panic!("send: {e:?}"),
+                }
+            })
+            .await;
         }
         _ => {}
     }
