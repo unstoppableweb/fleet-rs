@@ -220,6 +220,7 @@ enum HookEvent {
         shutting_down: bool,
     },
     Barrier(oneshot::Sender<()>),
+    Unsent(uuid::Uuid),
     /// A follow-up observed a terminal session before it could start.
     RunEnded {
         attempt: state::ResumeAttempt,
