@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1623,7 +1623,7 @@
+     fn held_may_start(&self, st: &State, child: SessionId) -> bool {
+         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, child);
+         let row = self.sessions.live_row(child);
+-        !(row.is_some_and(|row| row.state.is_busy()) || st.runs.get(&child).is_some_and(person))
++        !(row.is_some_and(|row| row.state.is_busy() && row.hidden) || st.runs.get(&child).is_some_and(person))
+     }
+ 
+     /// A turn that the agent started itself is over: starts the follow-up that waited for it.

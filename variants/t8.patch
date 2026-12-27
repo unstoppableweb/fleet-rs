@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -585,7 +585,7 @@
+                         out["waiting_on"] = json!(DelegationWait::TreeConcurrency.limit());
+                         out["queue_position"] = json!(p);
+                     }
+-                    None => out["delivery"] = json!("starting"),
++                    None => out["delivery"] = json!("started"),
+                 }
+             }
+         }

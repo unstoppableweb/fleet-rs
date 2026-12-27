@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1741,7 +1741,7 @@
+                             break Err(error);
+                         };
+                         run.refused_claims += 1;
+-                        let later = st.take_followup(child);
++                        let later: Option<super::state::Followup> = None;
+                         st.hold_accepted(child, from, &text, authority);
+                         if let Some((from, text, authority)) = later {
+                             st.hold_accepted(child, from, &text, authority);

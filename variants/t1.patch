@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -293,7 +293,7 @@
+                     r.rec.generation,
+                     r.rec.status,
+                     match r.rec.phase {
+-                        DelegationPhase::Idle if own_turn && !r.settling => DelegationPhase::Running,
++                        DelegationPhase::Idle if own_turn && r.settling => DelegationPhase::Running,
+                         phase => phase,
+                     },
+                     r.settling,

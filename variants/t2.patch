@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -343,7 +343,7 @@
+                         }
+                     }
+                     DelegationPhase::Starting | DelegationPhase::Running => {
+-                        if op == MessageOp::Steer && can_steer {
++                        if op == MessageOp::Steer && can_steer && !own_turn {
+                             Delivery::Steer
+                         } else if if_busy == IfBusy::Reject {
+                             return Err(ToolError::conflict(

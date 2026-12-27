@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1735,7 +1735,7 @@
+                         let mut st = self.state.lock();
+                         let Some(run) = st.runs.get_mut(&child).filter(|run| {
+                             attempt.owns(run)
+-                                && error.message == "receiver_busy"
++                                && error.message == "no such refusal"
+                                 && run.refused_claims < MAX_RESUME_CONFLICTS
+                         }) else {
+                             break Err(error);
