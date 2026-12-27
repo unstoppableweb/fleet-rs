@@ -415,6 +415,11 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     fn may_start_again(&self, _session: SessionId) {}
 
+    /// `true`: the session parks, and a person (or a caller that can be one) parked it, or it
+    /// asked them. It stays so until a caller that Fleet knows as the person opens the session,
+    /// writes or answers (`false`), whoever else opens it.
+    fn person_has_next_word(&self, _session: SessionId, _waits: bool) {}
+
     fn start_refused(&self, _turn: TurnId) {}
 
     /// A turn without committed input was refused before submission.
