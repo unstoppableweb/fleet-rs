@@ -904,6 +904,21 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn start_ended(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            let mut st = inner.state.lock();
+            st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
+            // The claim says if a message was on its way: a start that lost its end can hide a turn.
+            let sent = st.claimed_mail_was_sent(session);
+            let mut mail = st.take_mail(session);
+            for (_, may_have) in &mut mail {
+                *may_have &= sent;
+            }
+            inner.tell_senders(session, mail);
+            inner.interest_changed(&st, session);
+        }
+    }
+
     fn report_wait_exit(&self, session: SessionId, parked: bool) {
         if let Some(inner) = self.0.upgrade() {
             inner.routes.revoke(session);

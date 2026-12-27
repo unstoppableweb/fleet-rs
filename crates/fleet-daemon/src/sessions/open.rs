@@ -2205,6 +2205,13 @@ async fn persist_failed_open(
             &env.turn_signal_tap,
         )
         .await?;
+    let over = matches!(
+        session.state,
+        SessionState::Stopped | SessionState::Failed { .. }
+    );
+    if let Some(hooks) = env.hooks().filter(|_| over) {
+        hooks.start_ended(session.id);
+    }
     env.bus().publish(EventBody::SessionUpserted(session));
     Ok(())
 }
