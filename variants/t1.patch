@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/person_send.rs b/crates/fleet-daemon/src/broker/person_send.rs
+index 98a2ba2..75211f5 100644
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -655,8 +655,6 @@ impl Inner {
+             let launched =
+                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
+             self.launch(launched);
+-            // A report that came due during this start looks again.
+-            self.arm_notice(child);
+         });
+         if error.not_sent && error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck)
+         {

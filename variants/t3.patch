@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 6d5d80a..c3f1826 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -284,8 +284,6 @@ impl Inner {
+                 return;
+             };
+             if !eligible || n.is_empty() {
+-                // The delivery that has the reports in its hands looks again at its end.
+-                n.redo |= n.delivering;
+                 if let Some(timer) = n.timer.take() {
+                     timer.cancel();
+                 }
