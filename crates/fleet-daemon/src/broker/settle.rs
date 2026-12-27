@@ -952,7 +952,12 @@ impl Inner {
         self.arm_notice_locked(&mut st, to);
     }
 
-    async fn capacity_notice(&self, child: SessionId, code: &str, message: String) -> bool {
+    pub(super) async fn capacity_notice(
+        &self,
+        child: SessionId,
+        code: &str,
+        message: String,
+    ) -> bool {
         let notice = Notice {
             severity: Severity::Warning,
             code: code.into(),

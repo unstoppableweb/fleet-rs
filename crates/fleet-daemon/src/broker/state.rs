@@ -2094,7 +2094,7 @@ impl State {
                 })
             {
                 if let Job::Person(send) = job {
-                    send.refused("reservation_stale");
+                    send.refused(None);
                 }
                 continue;
             }
@@ -2132,7 +2132,7 @@ impl State {
                         self.queued_bytes += run.hold(j.from, &j.text, j.authority);
                     }
                     Job::Spawn(_) => {}
-                    Job::Person(send) => send.refused("reservation_stale"),
+                    Job::Person(send) => send.refused(None),
                 },
                 None => {}
             }
@@ -2196,7 +2196,7 @@ impl State {
             match job {
                 Job::Person(send) if send.generation.child == child => {
                     self.queued_bytes = self.queued_bytes.saturating_sub(send.bytes);
-                    send.refused("send_cancelled: the delegate stopped before dispatch");
+                    send.refused(Some("send_cancelled: the delegate stopped before dispatch"));
                 }
                 other => keep.push_back(other),
             }
@@ -2268,7 +2268,7 @@ impl State {
             }
             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
             match job {
-                Job::Person(send) => send.refused("send_cancelled: the session tree stopped"),
+                Job::Person(send) => send.refused(Some("send_cancelled: the session tree stopped")),
                 Job::Wake { .. } => {}
                 other => doomed.push(other),
             }
