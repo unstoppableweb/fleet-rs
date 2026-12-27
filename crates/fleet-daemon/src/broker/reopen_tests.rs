@@ -27183,6 +27183,58 @@ async fn parked_due() {
     rig.kernel.shutdown().await;
 }
 
+/// The agent starts a turn itself, writes an answer in it, and a subagent writes after it.
+async fn own_turn(rig: &Rig, child: SessionId, outcome: fleet_core::event::TurnOutcome) {
+    let turn = native_start(rig, child).await;
+    let sink = rig.probe.sink(child);
+    for (text, nested) in [("own answer", false), ("of a subagent", true)] {
+        let mut item = projected_tool(fleet_core::event::ToolStatus::Completed);
+        (item.turn, item.parent) = (Some(turn), nested.then(fleet_core::ItemId::new));
+        item.body = ItemBody::Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        };
+        let event = fleet_core::EventKind::ItemUpserted { item };
+        sink.emit(event).await.unwrap();
+    }
+    let end = sink.emit_turn_end(turn, outcome, None, false);
+    end.await.unwrap();
+    rig.turn_ended(child, turn).await;
+    rig.actor_idle(child).await;
+}
+
+#[tokio::test]
+async fn a_wait_that_ran_out_gives_the_last_complete_answer() {
+    use fleet_core::event::TurnOutcome::{Completed, Interrupted};
+    let over = "The one-hour wait was over. This is the delegate's last complete answer.";
+    let open = json!(format!("{over} It may be not final: a job was still open."));
+    for (listed, own, note, answer) in [
+        (false, None, &open, "echo: !background shell build"),
+        (true, Some(Completed), &open, "own answer"),
+        (false, Some(Completed), &json!(over), "own answer"),
+        (false, Some(Interrupted), &Value::Null, ""),
+    ] {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = start_background(&rig, root).await;
+        if !listed {
+            clear_background(&rig, child).await;
+        }
+        if let Some(outcome) = own {
+            own_turn(&rig, child, outcome).await;
+        }
+        expire_background(&rig, child);
+        check_timeout(&rig, root, child).await;
+        clear_background(&rig, child).await;
+        let args = json!({"delegate": child});
+        let out = rig.tool(root, "fleet_delegate_output", args).await;
+        let got = (&out["note"], &out["answer"]["text"]);
+        assert_eq!(got, (note, &json!(answer)), "job listed: {listed}");
+        rig.kernel.shutdown().await;
+    }
+}
+
 const RETRY_ANSWER: &str = "Retry this delegate after settlement.";
 const EXPIRED_ANSWER: &str = "the wait expired; start a new delegate";
 
