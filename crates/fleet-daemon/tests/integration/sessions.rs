@@ -15666,6 +15666,35 @@ mod leases {
     }
 
     #[tokio::test]
+    async fn slack_recovery_with_fixed_ask_limit() {
+        let (rig, _provider, id) = raised_slack("!wait").await;
+        let kernel = reopen_slack(&rig.kernel, slack_drivers()).await;
+        kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::PutKv {
+                key: format!("remote.slack-owner/{id}"),
+                value: vec![],
+            })
+            .await
+            .unwrap();
+        let ctx = RequestCtx::internal();
+        let (sessions, broker) = (&kernel.sessions, &kernel.broker);
+        let recover = || sessions.resume_interrupted(&ctx, broker, vec![], true, true, true);
+        let result = recover().await.unwrap();
+        assert_eq!(result.continued.len(), 0);
+        assert_eq!(result.failed[0].session, id);
+        assert!(
+            result.failed[0]
+                .reason
+                .contains("Slack permission level ended")
+        );
+        assert!(sessions.get(id).await.unwrap().interrupted.is_none());
+        assert_eq!(recover().await.unwrap().failed.len(), 0);
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn slack_usage_retry_after_ask() {
         use fleet_core::{Timestamp, scheduled::ScheduledState};
         use fleet_daemon::scheduled::ScheduledUpdate;
