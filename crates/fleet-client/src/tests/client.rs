@@ -2358,7 +2358,7 @@ async fn a_forced_handoff_requires_the_named_force_feature() {
     );
     assert_eq!(
         refused.to_string(),
-        "this daemon cannot limit a force to the tasks you name; restart fleetd after upgrading"
+        "this older daemon cannot limit a force to the tasks you name; it works after the person restarts Fleet"
     );
     // An unforced handoff still reaches the daemon (it was not refused).
     let call = tokio::spawn({
@@ -2391,7 +2391,7 @@ async fn acp_select_old_daemon() {
     for form in [CreateSession, CreateSessionWithTurn, subscribe] {
         let call = client.request(form(serde_json::from_value(raw.clone()).unwrap()));
         let error = tokio::select! { result = call => result.err(), _ = fake.request() => None };
-        let message = "This daemon cannot set an ACP select option. Upgrade and restart fleetd.";
+        let message = "This older daemon cannot set an ACP select option. It works after the person restarts Fleet.";
         assert_eq!(error.map(|err| err.to_string()).as_deref(), Some(message));
     }
 }

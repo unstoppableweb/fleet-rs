@@ -307,7 +307,7 @@ async fn conditional_send_options_are_gated_even_for_raw_requests() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, ClientError::Daemon(e) if e.code == fleet_protocol::ErrorCode::Unsupported && e.message.contains("send_turn.options") && e.message.contains("restart fleetd") && e.unsupported_feature.as_deref() == Some(fleet_protocol::handshake::feature::SEND_TURN_OPTIONS)),
+            matches!(&error, ClientError::Daemon(e) if e.code == fleet_protocol::ErrorCode::Unsupported && e.message.contains("send_turn.options") && e.message.contains("the person restarts Fleet") && e.unsupported_feature.as_deref() == Some(fleet_protocol::handshake::feature::SEND_TURN_OPTIONS)),
             "{error}"
         );
     }

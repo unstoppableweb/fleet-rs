@@ -893,6 +893,17 @@ impl Credentials {
         else {
             return Ok(None);
         };
+        self.with_bound_probe(retry, session, root, generation, check)
+    }
+
+    pub(crate) fn with_bound_probe<T>(
+        &self,
+        retry: &mut ToolRetry,
+        session: &SessionId,
+        root: &ProcessIdentity,
+        generation: u64,
+        check: impl FnOnce(&ProbedToolCaller<'_>) -> Result<Option<T>, ToolBusy>,
+    ) -> Result<Option<T>, ToolBusy> {
         let latest_binding = {
             let inner = self.inner.try_lock().ok_or(ToolBusy)?;
             if inner

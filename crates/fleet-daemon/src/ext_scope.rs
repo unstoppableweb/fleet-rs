@@ -3,17 +3,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use bytes::{BufMut, Bytes};
+use fleet_core::SessionId;
+use fleet_core::model::{HarnessKind, PermissionMode};
 use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
+use fleet_protocol::response::ExtensionOutcome;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use crate::credentials::ToolRetry;
-use crate::ctx::RequestCtx;
+use crate::credentials::{ToolBusy, ToolRetry};
+use crate::ctx::{Caller, Evidence, ProcessIdentity, RequestCtx};
 use crate::ext_worker::{Attempt, End, ExtWorkers, Worker, WorkerError};
 use crate::{Kernel, ServiceError, ServiceResult};
 
@@ -22,8 +25,54 @@ pub(crate) use queue::Queue;
 
 const PROBE_ROOT: &str = "67fd3f8b225031ddc3b66a70776ded14b7aaf9a0359958fbf46a7cb107e19526";
 
+#[derive(Clone, Copy)]
+struct Target {
+    id: SessionId,
+    process: ProcessIdentity,
+    generation: u64,
+    person: bool,
+}
+
+impl Target {
+    fn check<T>(
+        self,
+        kernel: &Kernel,
+        ctx: &RequestCtx,
+        retry: &mut ToolRetry,
+        epoch: u64,
+        action: impl FnOnce(bool) -> Option<T>,
+    ) -> Result<Option<T>, ToolBusy> {
+        let peer = match &ctx.caller {
+            Caller::Person if self.person && ctx.tool_credential_generation.is_none() => None,
+            Caller::Session(agent)
+                if !self.person
+                    && agent.session == Some(self.id)
+                    && agent.harness == Some(self.process)
+                    && agent.evidence == Evidence::Both
+                    && ctx.tool_credential_generation == Some(self.generation) =>
+            {
+                let Some(check) = ctx.list_peer.and_then(|peer| peer.sample(&ctx.caller)) else {
+                    return Ok(None);
+                };
+                Some(check)
+            }
+            _ => return Ok(None),
+        };
+        let binding = (&self.id, &self.process, self.generation);
+        kernel
+            .sessions
+            .with_full_access_target(retry, binding, epoch, false, |_, _, granted, row| {
+                if row.harness.kind != HarnessKind::Claude || peer.is_some_and(|check| !check()) {
+                    return None;
+                }
+                action(granted)
+            })
+            .map(Option::flatten)
+    }
+}
+
 struct Admission {
-    session: u64,
+    target: Target,
     scope: Arc<Scope>,
     component: Bytes,
     tool: String,
@@ -120,9 +169,51 @@ fn refused() -> ServiceError {
 }
 
 impl Kernel {
-    async fn extension_authority(&self, ctx: &RequestCtx) -> ServiceResult<u64> {
+    fn extension_target(
+        &self,
+        ctx: &RequestCtx,
+        requested: Option<SessionId>,
+    ) -> Result<Target, ExtensionOutcome> {
+        let (id, person) = match (&ctx.caller, requested) {
+            (Caller::Person, Some(id)) => (id, true),
+            (Caller::Person, None) => return Err(ExtensionOutcome::MissingSession),
+            (Caller::Session(_), Some(_)) => return Err(ExtensionOutcome::SessionOverride),
+            (Caller::Session(agent), None) => {
+                (agent.session.ok_or(ExtensionOutcome::Refused)?, false)
+            }
+            _ => return Err(ExtensionOutcome::Refused),
+        };
+        let (process, generation) = self
+            .sessions
+            .extension_binding(id)
+            .ok_or(ExtensionOutcome::Refused)?;
+        Ok(Target {
+            id,
+            process,
+            generation,
+            person,
+        })
+    }
+
+    async fn extension_authority(&self, ctx: &RequestCtx, target: Target) -> ServiceResult<u64> {
         let seen = self.deps.credentials.authority_generation();
-        match Self::full_access_authority(&self.reach, &ctx.caller).await {
+        let checked = if target.person {
+            self.reach
+                .settled_check(|| async {
+                    let authority = self.reach.session_authority(target.id).await;
+                    if authority.tree != [target.id]
+                        || authority.process != Some(target.process)
+                        || authority.floor != Some(PermissionMode::FullAccess)
+                    {
+                        return Err(refused());
+                    }
+                    Ok(())
+                })
+                .await
+        } else {
+            Self::full_access_authority(&self.reach, &ctx.caller).await
+        };
+        match checked {
             Ok(epoch) => Ok(epoch),
             Err(_) if self.reach.authority_settled(seen) => Err(refused()),
             Err(_) => Err(queue::busy()),
@@ -132,6 +223,7 @@ impl Kernel {
     async fn approved_extension(
         &self,
         ctx: &RequestCtx,
+        target: Target,
         extension: &str,
         mut epoch: u64,
         activation: Option<u64>,
@@ -139,13 +231,11 @@ impl Kernel {
         let mut refreshes = 0;
         loop {
             let result = self
-                .extension_at_epoch(ctx, extension, epoch, activation)
+                .extension_at_epoch(ctx, target, extension, epoch, activation)
                 .await;
             #[cfg(test)]
-            if result.is_err()
-                && let Some(&id) = ctx.caller.session()
-            {
-                tests::AFTER_REFUSAL.pause(id).await;
+            if result.is_err() {
+                tests::AFTER_REFUSAL.pause(target.id).await;
             }
             if let Some(approved) = result? {
                 return Ok(approved);
@@ -156,7 +246,7 @@ impl Kernel {
             if refreshes >= crate::credentials::AUTHORITY_RECHECKS {
                 return Err(queue::busy());
             }
-            epoch = self.extension_authority(ctx).await?;
+            epoch = self.extension_authority(ctx, target).await?;
             refreshes += 1;
         }
     }
@@ -164,11 +254,12 @@ impl Kernel {
     async fn extension_at_epoch(
         &self,
         ctx: &RequestCtx,
+        target: Target,
         extension: &str,
         epoch: u64,
         activation: Option<u64>,
     ) -> ServiceResult<Option<(PluginRef, Arc<Scope>)>> {
-        let id = *ctx.caller.session().ok_or_else(refused)?;
+        let id = target.id;
         let plugins = &self.deps.plugins;
         let _guard = plugins.selection_lock().lock_owned().await;
         let record = plugins.session_selection(id).await?.ok_or_else(refused)?;
@@ -183,19 +274,7 @@ impl Kernel {
         let mut retry = ToolRetry::default();
         let caller = std::future::poll_fn(|cx| {
             retry.poll(cx, refused, |retry, _| {
-                let Some(recheck) = ctx.list_peer.and_then(|peer| peer.sample(&ctx.caller)) else {
-                    return Ok(None);
-                };
-                self.sessions
-                    .with_full_access_caller(
-                        retry,
-                        &ctx.caller,
-                        ctx.tool_credential_generation,
-                        epoch,
-                        false,
-                        |_, _, grant| (recheck(), grant),
-                    )
-                    .map(Some)
+                target.check(self, ctx, retry, epoch, Some).map(Some)
             })
         })
         .await
@@ -203,12 +282,9 @@ impl Kernel {
             ErrorCode::Unavailable => queue::busy(),
             _ => error,
         })?;
-        let Some((verified, granted)) = caller else {
+        let Some(granted) = caller else {
             return Ok(None);
         };
-        if !verified {
-            return Err(refused());
-        }
         #[cfg(test)]
         let granted = granted && !tests::GRANT_REMOVED.is_on(id);
         if !granted {
@@ -218,10 +294,9 @@ impl Kernel {
             ));
         }
         let plugin = crate::plugins::plugin_ref(&entry)?;
-        let generation = ctx.tool_credential_generation.ok_or_else(refused)?;
         let scope = self
             .sessions
-            .extension_scope(id, generation, approval, activation)
+            .extension_scope(id, target.generation, approval, activation)
             .ok_or_else(refused)?;
         Ok(Some((plugin, scope)))
     }
@@ -229,11 +304,12 @@ impl Kernel {
     async fn admit_extension(
         &self,
         ctx: &RequestCtx,
+        target: Target,
         extension: &str,
         tool: &str,
         arguments: &Value,
     ) -> ServiceResult<Admission> {
-        self.admit_package(ctx, extension, tool, arguments, |approval| {
+        self.admit_package(ctx, target, extension, tool, arguments, |approval| {
             approval.id == "probe" && approval.digest == PROBE_ROOT
         })
         .await
@@ -242,6 +318,7 @@ impl Kernel {
     async fn admit_package(
         &self,
         ctx: &RequestCtx,
+        target: Target,
         extension: &str,
         tool: &str,
         arguments: &Value,
@@ -251,7 +328,6 @@ impl Kernel {
         let deadline = ctx.meta.deadline_ms.and_then(|ms| {
             tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(ms))
         });
-        let session = ctx.tool_credential_generation.ok_or_else(refused)?;
         if !arguments.is_object() {
             return Err(refused());
         }
@@ -262,7 +338,7 @@ impl Kernel {
             })
             .map_err(|_| refused())?;
         let approved = self
-            .approved_extension(ctx, extension, epoch, Some(activation))
+            .approved_extension(ctx, target, extension, epoch, Some(activation))
             .await?;
         if self.is_shutting_down() {
             return Err(ServiceError::unavailable("daemon is stopping").not_sent());
@@ -270,7 +346,7 @@ impl Kernel {
         if !pinned(&approved.1.approval) {
             return Err(refused());
         }
-        let owner = *ctx.caller.session().ok_or_else(refused)?;
+        let owner = target.id;
         let mut charge = self.queue().reserve(extension, owner)?;
         let mut encoded = Vec::new();
         let output = (&mut encoded).limit(fleet_protocol::extension::MAX_FRAME);
@@ -295,12 +371,14 @@ impl Kernel {
         .ok_or_else(refused)?;
         #[cfg(test)]
         tests::BEFORE_RECHECK.pause(owner).await;
-        let (plugin, scope) = self.approved_extension(ctx, extension, epoch, None).await?;
+        let (plugin, scope) = self
+            .approved_extension(ctx, target, extension, epoch, None)
+            .await?;
         if plugin != approved.0 || !Arc::ptr_eq(&scope, &approved.1) {
             return Err(refused());
         }
         Ok(Admission {
-            session,
+            target,
             scope,
             component,
             tool,
@@ -314,6 +392,7 @@ impl Kernel {
 pub(crate) struct CallerCheck<'a> {
     kernel: &'a Kernel,
     ctx: &'a RequestCtx,
+    target: Target,
     scope: &'a Scope,
 }
 
@@ -341,13 +420,11 @@ impl CallerCheck<'_> {
     ) -> Result<T, WorkerError> {
         let ctx = self.ctx;
         #[cfg(test)]
-        if let Some(&id) = ctx.caller.session() {
-            tests::CALLER_READ.pause(id).await;
-        }
+        tests::CALLER_READ.pause(self.target.id).await;
         let denied = WorkerError::Denied {
             may_have_run: false,
         };
-        let epoch = match self.kernel.extension_authority(ctx).await {
+        let epoch = match self.kernel.extension_authority(ctx, self.target).await {
             Ok(epoch) => epoch,
             Err(error) if error.code == ErrorCode::ResourceExhausted => {
                 return Err(WorkerError::Busy);
@@ -358,36 +435,24 @@ impl CallerCheck<'_> {
         let mut released = std::pin::pin!(self.scope.released.notified());
         std::future::poll_fn(|cx| {
             let checked = retry.poll(cx, refused, |retry, cx| {
-                let Some(recheck) = ctx.list_peer.and_then(|peer| peer.sample(&ctx.caller)) else {
-                    return Ok(None);
-                };
-                self.kernel.sessions.with_full_access_caller(
-                    retry,
-                    &ctx.caller,
-                    ctx.tool_credential_generation,
-                    epoch,
-                    false,
-                    |_, _, grant| {
-                        let Some(gate) = self.scope.gate.try_lock() else {
-                            if released.as_mut().poll(cx).is_ready() {
-                                released.set(self.scope.released.notified());
-                                cx.waker().wake_by_ref();
-                            }
-                            return Some(Poll::Pending);
-                        };
-                        let result = (grant
-                            && !ctx.cancel.is_cancelled()
-                            && !self.scope.retired.is_cancelled()
-                            && recheck())
-                        .then(|| action(cx));
-                        drop(gate);
-                        self.scope.released.notify_waiters();
-                        result
-                    },
-                )
+                self.target.check(self.kernel, ctx, retry, epoch, |grant| {
+                    let Some(gate) = self.scope.gate.try_lock() else {
+                        if released.as_mut().poll(cx).is_ready() {
+                            released.set(self.scope.released.notified());
+                            cx.waker().wake_by_ref();
+                        }
+                        return Some(Poll::Pending);
+                    };
+                    let result =
+                        (grant && !ctx.cancel.is_cancelled() && !self.scope.retired.is_cancelled())
+                            .then(|| action(cx));
+                    drop(gate);
+                    self.scope.released.notify_waiters();
+                    result
+                })
             });
             match ready!(checked) {
-                Ok(Some(poll)) => poll.map(Ok),
+                Ok(poll) => poll.map(Ok),
                 Err(error)
                     if error.code == ErrorCode::Unavailable
                         || !self.kernel.reach.authority_settled(epoch) =>
@@ -535,6 +600,7 @@ impl ExtWorkers {
         mut call: Admission,
     ) -> Result<Value, WorkerError> {
         let approval = &call.scope.approval;
+        let target = call.target;
         let attempt = self.attempt(&approval.id, &approval.digest);
         let (dispatch, slot, deadline) = kernel.queue().wait(kernel, ctx, &call, self).await?;
         call.charge.leave();
@@ -563,6 +629,7 @@ impl ExtWorkers {
         CallerCheck {
             kernel,
             ctx,
+            target,
             scope: &caller.scope,
         }
         .check_until(Instant::now() + fleet_protocol::extension::EXCHANGE_LIMIT)
@@ -585,7 +652,7 @@ impl Dispatch {
         let denied = WorkerError::Denied {
             may_have_run: false,
         };
-        let key = json!({"session": call.session, "activation": call.scope.activation});
+        let key = json!({"session": call.target.generation, "activation": call.scope.activation});
         let request = json!({"op": "invoke", "scope": key,
             "operation": {"op": "call-tool", "name": call.tool, "arguments_json": call.arguments}});
         let frame = json!({"id": u64::MAX, "request": request});
@@ -595,11 +662,9 @@ impl Dispatch {
         let caller = CallerCheck {
             kernel: &job.kernel,
             ctx: &job.ctx,
+            target: call.target,
             scope: &call.scope,
         };
-        if job.ctx.tool_credential_generation != Some(call.session) {
-            return Err(denied);
-        }
         caller.check_until(job.deadline).await?;
         Self::remove_ended(&mut slot);
         let attempt = job.attempt;

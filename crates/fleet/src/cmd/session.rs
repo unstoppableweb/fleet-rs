@@ -585,7 +585,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                     .has_feature(fleet_protocol::handshake::feature::SESSION_COMPACT_THREAD)
                 {
                     anyhow::bail!(
-                        "This daemon does not support Codex thread compaction; upgrade the daemon"
+                        "This older daemon does not support Codex thread compaction; it works after the person restarts Fleet"
                     );
                 }
                 return match client
@@ -2021,8 +2021,8 @@ async fn answer(ctx: &Ctx, client: &Client, args: &AnswerArgs) -> Result<()> {
     let request: RequestId = resolve::parse_id(&args.request, "request")?;
     if !client.can_answer_questions() {
         bail!(
-            "this fleetd cannot take answers to questions; restart it to update \
-             (`fleet daemon restart`), or answer in words with \
+            "this older fleetd cannot take answers to questions; it works after the person \
+             restarts Fleet. Until then, answer in words with \
              `fleet session approve {session} {request} --message \"...\"`"
         );
     }

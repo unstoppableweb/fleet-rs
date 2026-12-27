@@ -5,8 +5,8 @@
 //! threads, and a permit always implies a connection is available.
 
 use std::panic::Location;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -15,7 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::{Result, StoreError};
 
-/// A pool that is full for longer than this is logged.
+/// A wait for a connection of this length or more is logged.
 const LIMIT: Duration = Duration::from_secs(2);
 
 /// When a read was asked for, and by which code.
@@ -28,6 +28,8 @@ type Read = (Ask, Instant, Arc<AtomicU64>);
 pub(crate) struct ReadPool {
     permits: Arc<Semaphore>,
     conns: Mutex<(Vec<Conn>, Vec<Read>)>,
+    /// When each waiting caller asked; dead once its wait ends or is cancelled.
+    waits: Mutex<Vec<Weak<Instant>>>,
 }
 
 impl std::fmt::Debug for ReadPool {
@@ -35,7 +37,7 @@ impl std::fmt::Debug for ReadPool {
         f.debug_struct("ReadPool")
             .field("idle", &self.conns.lock().0.len())
             .field("permits", &self.permits.available_permits())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -53,11 +55,18 @@ impl ReadPool {
         Arc::new(Self {
             permits: Arc::new(Semaphore::new(conns.len())),
             conns: Mutex::new((conns, Vec::new())),
+            waits: Mutex::default(),
         })
     }
 
     /// Waits for a free connection without blocking a runtime thread.
     pub(crate) async fn acquire(self: &Arc<Self>, ask: Ask) -> Result<Lease> {
+        let asked = Arc::new(ask.0);
+        {
+            let mut waits = self.waits.lock();
+            waits.retain(|wait| wait.strong_count() > 0);
+            waits.push(Arc::downgrade(&asked));
+        }
         let permit = Arc::clone(&self.permits)
             .acquire_owned()
             .await
@@ -78,7 +87,7 @@ impl ReadPool {
         let watch = std::thread::Builder::new().name("fleet-store-watch".into());
         let look = move || {
             let mut logged = None;
-            while let Some(line) = pool.upgrade().map(|pool| pool.look(LIMIT, &mut logged)) {
+            while let Some(line) = pool.upgrade().map(|p| p.look(Instant::now(), &mut logged)) {
                 if let Some(line) = line {
                     tracing::warn!("{line}");
                 }
@@ -91,27 +100,31 @@ impl ReadPool {
         self
     }
 
-    /// One line when all connections are in use, a caller waits and a read is
-    /// older than `limit`, and one line when that ends. Waits for no lock.
-    pub(crate) fn look(&self, limit: Duration, logged: &mut Option<Instant>) -> Option<String> {
-        let conns = self.conns.try_lock()?;
-        // The pool, each permit and each waiter hold the semaphore.
-        let waiting = Arc::strong_count(&self.permits).saturating_sub(1 + conns.1.len());
-        let full = waiting > 0 && self.permits.available_permits() == 0;
-        let oldest = conns.1.iter().map(|((asked, _), ..)| *asked).min();
-        let oldest = oldest.filter(|asked| full && asked.elapsed() >= limit);
+    /// One line when all connections are in use and a caller has waited for
+    /// [`LIMIT`] at `now`, and one line when that ends. Waits for no lock.
+    pub(crate) fn look(&self, now: Instant, logged: &mut Option<Instant>) -> Option<String> {
+        let waits = self.waits.try_lock()?;
+        let asked: Vec<_> = waits.iter().filter_map(Weak::upgrade).collect();
+        drop(waits);
+        let full = self.permits.available_permits() == 0;
+        let (waiting, oldest) = (asked.len(), asked.iter().map(|asked| **asked).min());
+        let oldest = oldest.filter(|asked| full && now.duration_since(*asked) >= LIMIT);
         if oldest.is_some() == logged.is_some() {
             return None;
         }
-        if let Some(since) = std::mem::replace(logged, oldest) {
-            return Some(format!("read pool was full for {:.1?}", since.elapsed()));
+        if let Some(time) = logged.take().map(|since| now.duration_since(since)) {
+            return Some(format!("read pool was full for {time:.1?}"));
         }
         let times = |((asked, at), got, start): &Read| {
-            let (permit, held) = (got.duration_since(*asked), got.elapsed());
+            let (permit, held) = (got.duration_since(*asked), now.duration_since(*got));
             let start = held.min(Duration::from_micros(start.load(Ordering::Relaxed)));
-            (permit, start, held.saturating_sub(start), at.to_string())
+            (permit, start, held.saturating_sub(start), *at)
         };
-        let reads: Vec<_> = conns.1.iter().map(times).collect();
+        let reads: Vec<_> = self.conns.try_lock()?.1.iter().map(times).collect();
+        *logged = oldest;
+        // Both locks are free here: a read never waits for this text.
+        let text = |(p, s, r, at): (_, _, _, &Location<'_>)| (p, s, r, at.to_string());
+        let reads: Vec<_> = reads.into_iter().map(text).collect();
         let line = format!("read pool full: {waiting} wait; (permit, start, run, at) {reads:.1?}");
         Some(line)
     }
@@ -170,7 +183,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_lease_without_a_blocking_thread_shows_as_not_started() {
-        let limit = Duration::from_millis(20);
         let conns = [(); 2].map(|()| Connection::open_in_memory().unwrap());
         let (pool, mut logged) = (ReadPool::new(conns.into()), None);
         let _queued = pool.acquire(ask()).await.unwrap();
@@ -178,10 +190,35 @@ mod tests {
         running.conn().unwrap();
         let mut waiter = Box::pin(pool.acquire(ask()));
         assert!(futures::poll!(&mut waiter).is_pending());
-        std::thread::sleep(limit);
-        let line = pool.look(limit, &mut logged).unwrap();
+        let line = pool.look(ask().0 + LIMIT, &mut logged).unwrap();
         assert_eq!(line.matches("readpool.rs:").count(), 2, "{line}");
         assert_eq!(line.matches(", 0.0ns, \"").count(), 1, "{line}");
+    }
+
+    #[tokio::test]
+    async fn only_a_long_wait_is_logged_not_a_short_one_behind_a_long_read() {
+        let (start, at) = ask();
+        let after = |secs| start + Duration::from_secs(secs);
+        let conns = [(); 2].map(|()| Connection::open_in_memory().unwrap());
+        let (pool, mut logged) = (ReadPool::new(conns.into()), None);
+        let mut look = |secs| pool.look(after(secs), &mut logged);
+        let first = pool.acquire((start, at)).await.unwrap();
+        let second = pool.acquire((start, at)).await.unwrap();
+        assert_eq!(look(60), None, "nobody waits");
+        let mut short = Box::pin(pool.acquire((after(60), at)));
+        assert!(futures::poll!(&mut short).is_pending());
+        assert_eq!(look(61), None, "a short wait behind long reads");
+        drop(short);
+        assert_eq!(look(62), None, "a cancelled wait does not count");
+        let mut long = Box::pin(pool.acquire((after(61), at)));
+        assert!(futures::poll!(&mut long).is_pending());
+        assert_eq!(pool.waits.lock().len(), 1, "ended waits are removed");
+        assert_eq!(look(62), None, "a second short wait in a row");
+        let line = look(63).unwrap();
+        assert!(line.starts_with("read pool full: 1 wait;"), "{line}");
+        drop((first, second));
+        // The wait began at 61.
+        assert_eq!(look(64).unwrap(), "read pool was full for 3.0s");
     }
 
     #[tokio::test]

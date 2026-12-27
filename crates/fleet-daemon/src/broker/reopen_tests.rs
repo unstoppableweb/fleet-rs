@@ -3735,7 +3735,7 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
         assert_eq!(unsent.code, ErrorCode::Conflict);
         assert!(unsent.not_sent);
         assert!(unsent.message.contains("Try resuming this session again shortly"));
-        assert!(unsent.message.contains("restart the Fleet daemon"));
+        assert!(unsent.message.contains("after the person restarts Fleet"));
         assert!(!unsent.message.contains("stop this session"));
         rig.kernel.shutdown().await;
     })).await.unwrap();

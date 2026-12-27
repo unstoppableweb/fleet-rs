@@ -108,7 +108,7 @@ note_stale_daemon() {
   [ "$exe" = "$dir/fleetd" ] || return 0
   echo
   echo "note: fleetd (pid $pid) is still running the previous build."
-  echo "      Run \`$dir/fleet daemon restart\` to switch to the new one (running sessions are"
+  echo "      The person can run \`$dir/fleet daemon restart\` to switch (running sessions are"
   echo "      parked and continue on your next message; a turn in progress is cut off)."
 }
 

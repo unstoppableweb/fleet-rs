@@ -1781,7 +1781,7 @@ impl FleetMcp {
                 .has_feature(fleet_protocol::handshake::feature::SESSIONS_INTERRUPTED)
         {
             return Err(ToolError::failed(
-                "this fleetd does not track interrupted sessions; update it",
+                "this older fleetd does not track interrupted sessions; it works after the person restarts Fleet",
             ));
         }
         let filter = SessionFilter {
@@ -2242,7 +2242,7 @@ impl FleetMcp {
             .has_feature(fleet_protocol::handshake::feature::SESSIONS_INTERRUPTED)
         {
             return Err(ToolError::failed(
-                "this fleetd does not track interrupted sessions; update it",
+                "this older fleetd does not track interrupted sessions; it works after the person restarts Fleet",
             ));
         }
         let outcome = client
@@ -2396,7 +2396,7 @@ impl FleetMcp {
         {
             // An older daemon would ignore the field and answer success.
             return Err(ToolError::failed(
-                "this daemon cannot change a session's permission mode; restart fleetd after upgrading",
+                "this older daemon cannot change a session's permission mode; it works after the person restarts Fleet",
             ));
         }
         let body = RequestBody::UpdateSessionSettings {
@@ -2514,7 +2514,7 @@ impl FleetMcp {
             // An older daemon would ignore the field and apply the model to
             // the current harness.
             return Err(ToolError::failed(
-                "this daemon cannot change a session's harness; restart fleetd after upgrading",
+                "this older daemon cannot change a session's harness; it works after the person restarts Fleet",
             ));
         }
         let body = RequestBody::UpdateSessionSettings {
@@ -2575,7 +2575,7 @@ impl FleetMcp {
             .has_feature(fleet_protocol::handshake::feature::SESSION_ENDPOINT)
         {
             return Err(ToolError::failed(
-                "this daemon cannot change a session's auth; restart fleetd after upgrading",
+                "this older daemon cannot change a session's auth; it works after the person restarts Fleet",
             ));
         }
         let endpoint = match args.endpoint {
@@ -2616,7 +2616,7 @@ impl FleetMcp {
             .has_feature(fleet_protocol::handshake::feature::SCHEDULED_SENDS)
         {
             return Err(ToolError::failed(
-                "this fleetd cannot schedule sends; update it",
+                "this older fleetd cannot schedule sends; it works after the person restarts Fleet",
             ));
         }
         Ok(client)
@@ -2730,8 +2730,8 @@ impl FleetMcp {
         let (client, _lease) = self.watching(wait, budget).await?;
         if !client.can_answer_questions() {
             return Err(ToolError::invalid(
-                "this fleetd cannot take answers to questions; restart it to update, or answer \
-                 in words with fleet_session_approve and `answer`",
+                "this older fleetd cannot take answers to questions; it works after the person \
+                 restarts Fleet. Until then, answer in words with fleet_session_approve and `answer`",
             ));
         }
         let pending = pending_approvals(&client, session).await?;
