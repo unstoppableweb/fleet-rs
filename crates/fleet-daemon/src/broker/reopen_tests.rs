@@ -14049,11 +14049,19 @@ async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
     let delegate = Box::pin(rig.idle_waiting_delegate(root)).await;
     let other = Box::pin(rig.root()).await;
     lose_message(&rig, delegate, other, "lost").await;
-    assert_eq!(
-        rig.queued(delegate).len(),
-        0,
-        "the transcript has the notice"
-    );
+    let delivery = Box::pin(inner.deliver_now(delegate)).await;
+    assert_eq!(delivery, Some(Delivery::Held), "the line waits");
+    // The store does not take the notice of the next loss. The line comes all the same.
+    let db = rusqlite::Connection::open(&rig.kernel.deps.paths.db).unwrap();
+    let refuse = "CREATE TRIGGER refuse_notice BEFORE INSERT ON items
+         WHEN instr(NEW.data, CAST('held_turn_not_sent' AS BLOB))
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+    db.execute_batch(refuse).unwrap();
+    guarded_mail(&rig, other, delegate, "unsaved");
+    let gone = inner.state.lock().take_mail(other);
+    inner.tell_senders(other, gone);
+    let told = || async { (inner.state.lock().told == 2).then_some(()) };
+    Box::pin(wait_for("the line", told)).await;
 
     inner.told(delegate, "Delegate x did not start.".into(), false);
     let tomorrow = Timestamp(Timestamp::now().0 + 86_400_000);
@@ -14072,6 +14080,10 @@ async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
         (idle && texts.last()?.contains("did not start.")).then_some(())
     }))
     .await;
+    let texts = rig.user_texts(delegate).await.concat();
+    assert_eq!(texts.matches("(unsaved)").count(), 1);
+    let saved = stored_notices(&rig, delegate, &["held_turn_not_sent"]).await;
+    assert_eq!(saved.len(), 1, "only the first notice");
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -14803,6 +14815,11 @@ async fn stop_with_a_queued_message(stop: QueuedStop) {
         assert_eq!(end.status, DelegationStatus::Stopped, "{stop:?}");
         assert_eq!((end.generation, end.results.len()), (1, 1), "{stop:?}");
         wait_for_unsent(&rig, root, 1).await;
+        let taken = || rig.inner().state.lock().followup_lines.is_empty();
+        wait_for("the line", || async { taken().then_some(()) }).await;
+        let lines = rig.queued(root).iter().filter(|id| **id == root).count();
+        let own = matches!(stop, QueuedStop::Parent | QueuedStop::FirstSlot);
+        assert_eq!(lines, usize::from(!own), "{stop:?}");
         if stop != QueuedStop::FirstSlot {
             let texts = rig.user_texts(child).await.concat();
             assert!(!texts.contains("too late"), "{stop:?}");
@@ -15492,6 +15509,7 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
             turn.map(Some)
         });
         let waiters = || inner.state.lock().runs[&parent].settlement_waiters.len();
+        let taken = || async { inner.state.lock().followup_lines.is_empty().then_some(()) };
         tokio::select! {
             ended = &mut reopen => panic!("{event:?}: no wait for the store: {ended:?}"),
             () = wait_for("the wait", || async { (waiters() == 1).then_some(()) }) => {}
@@ -15527,6 +15545,7 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
                 rig.kernel.handle(&ctx, stop).await.unwrap();
             }
             DuringReopen::ParentStop => {
+                wait_for("the lines of the first stop", taken).await;
                 let args = json!({"delegate": parent});
                 rig.tool(root, "fleet_delegate_stop", args).await;
             }
@@ -15576,9 +15595,12 @@ async fn reopen_waits_for_the_store(event: DuringReopen) {
         let end = record(&rig, root, parent).await;
         assert_eq!((end.generation, end.results.len()), (1, 1), "{event:?}");
         assert_eq!(end.status, DelegationStatus::Stopped);
-        assert_eq!(rig.queued(root), [parent], "one report: {event:?}");
         // "one" was on its way at the first stop; "two" waited or came late.
         wait_for_unsent(&rig, root, 1 + usize::from(!goes_on)).await;
+        wait_for("a line for each", taken).await;
+        let mut waits = rig.queued(root);
+        waits.sort_by_key(|id| *id == parent);
+        assert_eq!(waits, [root, root, parent][once..], "one report: {event:?}");
         assert!(!retry_owner(&rig, parent).await.slot_held);
         assert_eq!(rig.kernel.broker.tree_stats(root).running, 1);
         drop(proceed);
@@ -23069,13 +23091,7 @@ async fn undelivered_parent_followup_reports_its_own_failure() {
     let (ending, apply_end) = rig.inner().gates.turn.arm_any();
     let child = retry_delegate(&rig, parent, &mut attempts, "!fail-retry 503", 0).await;
     tokio::time::timeout(WAIT, ending).await.unwrap().unwrap();
-    let accepted = rig
-        .tool(
-            parent,
-            "fleet_delegate_message",
-            json!({"delegate": child, "message": "finish the turn"}),
-        )
-        .await;
+    let accepted = follow_up(&rig, parent, child, "finish the turn").await;
     let id = accepted["followup_id"]
         .as_str()
         .unwrap()
@@ -23115,6 +23131,10 @@ async fn undelivered_parent_followup_reports_its_own_failure() {
     .ok();
     assert_eq!(notice.as_deref(), Some("followup_requires_new_request"));
     assert!(attempts.try_recv().is_err());
+    // The parent reads its one line. Then nothing waits for it, and the retry goes on.
+    let line = || async { (rig.queued(parent) == [parent]).then_some(()) };
+    wait_for("one line", line).await;
+    assert!(rig.inner().deliver_now(parent).await.is_some());
     assert_retry_wait(&rig, parent, child).await;
     advance_retry_step(1, child).await;
     let retry = retry_dispatch(&mut attempts).await;
@@ -27922,6 +27942,59 @@ async fn a_message_of_an_agent_goes_before_the_close() {
     assert_eq!(results.len(), 1);
     assert!(results[0].excerpt.contains("from a peer"));
     assert_eq!(rig.user_texts(child).await.len(), 2);
+    rig.kernel.shutdown().await;
+}
+
+/// A sender with an open run gets no turn for the line. It is in front of its next turn.
+#[tokio::test]
+async fn a_sender_reads_one_time_that_its_follow_up_was_not_sent() {
+    let (rig, root, delegate) = job_over(4).await;
+    for sender in [root, delegate] {
+        let helper = start_background(&rig, sender).await;
+        let id = |sent: Value| sent["followup_id"].as_str().unwrap().parse().unwrap();
+        // The helper has this one: a report that read the store before that says nothing.
+        let arrived = id(follow_up(&rig, sender, helper, "arrived").await);
+        let second = || async { (rig.user_texts(helper).await.len() == 2).then_some(()) };
+        wait_for("the first follow-up", second).await;
+        owned_wait(&rig, helper).await;
+        let (sending, _go) = rig.inner().gates.resume_sending.arm(helper);
+        let late = id(follow_up(&rig, sender, helper, "too late").await);
+        sending.await.unwrap();
+        let (store, events) = (rig.inner().deps.store.clone(), rig.inner().events.clone());
+        super::control::fail_held(store, events, vec![arrived, late, late]).await;
+        drain_broker_events(rig.inner()).await;
+        let mut line = format!("Follow-up to {helper} (too late) was not sent. You can ");
+        let delivery = rig.inner().deliver_now(sender).await;
+        if sender == delegate {
+            assert_eq!(delivery, Some(Delivery::Held));
+            assert_eq!(rig.user_texts(delegate).await.len(), 1);
+            follow_up(&rig, root, delegate, "go on").await;
+            line.insert_str(0, "[delegate update]\n");
+        }
+        let read = || async { rig.user_texts(sender).await.pop() };
+        let new = || async { read().await.filter(|text| text.contains("resend it.")) };
+        let text = wait_for("the line", new).await;
+        assert_eq!(text.rsplit_once("resend it.").unwrap().0, line);
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_line_that_waits_does_not_hold_the_run() {
+    let (rig, root, _) = job_over(4).await;
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    rig.set_notice_quiet(0).await;
+    rig.inner().told(child, "a line.".into(), true);
+    release_retry_holder(&rig, child).await;
+    let results = settled_record(&rig, root, child).await.results;
+    assert!(results[0].excerpt.starts_with("echo: !wait"));
+    let pin = || async {
+        let state = rig.inner().state.lock();
+        (!state.runs.contains_key(&child)).then(|| state.pin_of(child))
+    };
+    assert_eq!(wait_for("the end of the run", pin).await, 0);
+    assert_eq!(rig.queued(child), [child], "the line waits");
+    assert!(!rig.user_texts(child).await.concat().contains("a line."));
     rig.kernel.shutdown().await;
 }
 

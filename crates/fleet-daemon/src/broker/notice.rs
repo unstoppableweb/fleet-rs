@@ -916,7 +916,9 @@ impl Inner {
             {
                 return Delivery::Later;
             }
-            let Some(batch) = st.notices_in(parent, life) else {
+            let run = st.runs.contains_key(&parent);
+            let batch = st.notices_in(parent, life);
+            let Some(batch) = batch.filter(|batch| !run || batch.holds_run()) else {
                 return Delivery::Held;
             };
             if fallback_only

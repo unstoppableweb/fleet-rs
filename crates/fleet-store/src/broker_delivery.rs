@@ -1122,6 +1122,7 @@ impl Prepared {
                         .prepare(Timestamp::now())?
                         .apply(conn, seqs, close_deadline, delivery);
                 }
+                return Ok(0);
             }
             Write::DeleteOwnedSession {
                 operation,

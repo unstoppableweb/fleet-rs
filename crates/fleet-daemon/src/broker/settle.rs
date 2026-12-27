@@ -134,6 +134,12 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
                 #[cfg(test)]
                 inner.gates.ended.pause(event.session).await;
             }
+            HookEvent::Unsent(followup) => {
+                let line = inner.state.lock().followup_lines.remove(&followup);
+                if let Some((sender, _, text)) = line {
+                    inner.told(sender, text, true);
+                }
+            }
             HookEvent::Barrier(ack) => {
                 let _ = ack.send(());
             }
@@ -902,8 +908,8 @@ impl Inner {
     pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
         let mut st = self.state.lock();
         // In a run, a turn for a lost message would take the place of the delegate's answer.
-        let skip = st.away.get(&to) == Some(&Away::Stopped) || (lost && st.runs.contains_key(&to));
-        if skip || self.delivery.get().is_none() {
+        let away = st.away.contains_key(&to) && !(lost && st.runs.contains_key(&to));
+        if st.away.get(&to) == Some(&Away::Stopped) || self.delivery.get().is_none() {
             return;
         }
         let news = if lost { Hold::Lost } else { Hold::No };
@@ -918,7 +924,7 @@ impl Inner {
             reason: None,
             timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
             busy_steer_at: None,
-            hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
+            hold: [news, Hold::ForPerson][usize::from(away)],
             told: Some(text),
         };
         let now = tokio::time::Instant::now().into_std();
@@ -993,7 +999,7 @@ impl Inner {
             || st
                 .notices
                 .get(&parent)
-                .is_some_and(|batch| !batch.is_idle() || batch.delivering || batch.loading())
+                .is_some_and(|batch| batch.holds_run() || batch.delivering || batch.loading())
     }
 
     pub(super) fn reconcile_parent_wait_locked(
