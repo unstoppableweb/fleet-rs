@@ -1,0 +1,84 @@
+diff --git a/crates/fleet-daemon/src/projects.rs b/crates/fleet-daemon/src/projects.rs
+index 63db9d452..b976f8512 100644
+--- a/crates/fleet-daemon/src/projects.rs
++++ b/crates/fleet-daemon/src/projects.rs
+@@ -701,14 +701,12 @@ impl Inner {
+                 SeedTry::Seeded(cloned) => (cloned, Some(seed.clone())),
+                 SeedTry::Fallback(note) => {
+                     tracing::warn!(project = %id, "{note}");
+-                    let cloned = self.clone_from_url(&clone_source, mirror_path).await;
+-                    (cloned.map_err(|error| after_seed(&note, error))?, None)
++                    (self.clone_from_url(&clone_source, mirror_path).await?, None)
+                 }
+             },
+             Seeding::Missing(note) => {
+                 tracing::warn!(project = %id, "{note}");
+-                let cloned = self.clone_from_url(&clone_source, mirror_path).await;
+-                (cloned.map_err(|error| after_seed(note, error))?, None)
++                (self.clone_from_url(&clone_source, mirror_path).await?, None)
+             }
+             Seeding::Off => (self.clone_from_url(&clone_source, mirror_path).await?, None),
+         };
+@@ -1230,11 +1228,10 @@ impl Inner {
+             Some(SeedTry::Seeded(cloned)) => (cloned, Origin::Seeded),
+             Some(SeedTry::Fallback(note)) => {
+                 tracing::warn!(project = %id, "{note}");
+-                self.set_step(id, PrepareStep::Cloning, Change::Set(note.clone()))
++                self.set_step(id, PrepareStep::Cloning, Change::Set(note))
+                     .await;
+-                let cloned = self.clone_from_url(&clone_source, mirror_path).await;
+                 (
+-                    cloned.map_err(|error| after_seed(&note, error))?,
++                    self.clone_from_url(&clone_source, mirror_path).await?,
+                     Origin::FellBack,
+                 )
+             }
+@@ -3196,12 +3193,6 @@ fn clone_error(e: &GitError) -> ServiceError {
+     }
+ }
+ 
+-/// The seed was no help and the URL failed too: the error says both.
+-fn after_seed(note: &str, mut error: ServiceError) -> ServiceError {
+-    error.message = format!("{note} {}", error.message);
+-    error
+-}
+-
+ /// A project row, as stored.
+ fn project_row(
+     id: ProjectId,
+diff --git a/crates/fleet-daemon/tests/integration/projects_worktrees.rs b/crates/fleet-daemon/tests/integration/projects_worktrees.rs
+index 0720a92ed..48e445135 100644
+--- a/crates/fleet-daemon/tests/integration/projects_worktrees.rs
++++ b/crates/fleet-daemon/tests/integration/projects_worktrees.rs
+@@ -4612,6 +4612,31 @@ async fn retry_uses_the_seed_when_a_file_origin_points_to_a_missing_git_director
+     Ok(())
+ }
+ 
++/// Trial only.
++#[tokio::test]
++async fn trial_a_retry_that_fails_names_the_seed_and_the_url() -> TestResult {
++    for missing in [false, true] {
++        let env = Env::new().await?;
++        let seeded = env.seeded()?;
++        let source = ProjectSource::Remote { url: seeded.url };
++        let row = retry_after_change(&env, source, Some(seeded.seed.clone()), |_| {
++            std::fs::rename(&seeded.remote, env.root.join("offline"))?;
++            if missing {
++                std::fs::rename(&seeded.seed, env.root.join("gone"))?;
++            } else {
++                std::fs::rename(seeded.seed.join(".git"), env.root.join("gone"))?;
++            }
++            Ok(())
++        })
++        .await?;
++        let state = format!("{:?}", row.state);
++        println!("STATE {state}");
++        assert!(state.contains("could not clone the repository"), "{state}");
++        assert!(state.contains(&*seeded.seed.display().to_string()), "{state}");
++    }
++    Ok(())
++}
++
+ #[tokio::test]
+ async fn a_retry_can_correct_the_default_branch_a_background_add_was_given() -> TestResult {
+     let env = Env::new().await?;

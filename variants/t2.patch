@@ -1,0 +1,36 @@
+diff --git a/crates/fleet-daemon/tests/integration/projects_worktrees.rs b/crates/fleet-daemon/tests/integration/projects_worktrees.rs
+index 0720a92ed..48e445135 100644
+--- a/crates/fleet-daemon/tests/integration/projects_worktrees.rs
++++ b/crates/fleet-daemon/tests/integration/projects_worktrees.rs
+@@ -4612,6 +4612,31 @@ async fn retry_uses_the_seed_when_a_file_origin_points_to_a_missing_git_director
+     Ok(())
+ }
+ 
++/// Trial only.
++#[tokio::test]
++async fn trial_a_retry_that_fails_names_the_seed_and_the_url() -> TestResult {
++    for missing in [false, true] {
++        let env = Env::new().await?;
++        let seeded = env.seeded()?;
++        let source = ProjectSource::Remote { url: seeded.url };
++        let row = retry_after_change(&env, source, Some(seeded.seed.clone()), |_| {
++            std::fs::rename(&seeded.remote, env.root.join("offline"))?;
++            if missing {
++                std::fs::rename(&seeded.seed, env.root.join("gone"))?;
++            } else {
++                std::fs::rename(seeded.seed.join(".git"), env.root.join("gone"))?;
++            }
++            Ok(())
++        })
++        .await?;
++        let state = format!("{:?}", row.state);
++        println!("STATE {state}");
++        assert!(state.contains("could not clone the repository"), "{state}");
++        assert!(state.contains(&*seeded.seed.display().to_string()), "{state}");
++    }
++    Ok(())
++}
++
+ #[tokio::test]
+ async fn a_retry_can_correct_the_default_branch_a_background_add_was_given() -> TestResult {
+     let env = Env::new().await?;
