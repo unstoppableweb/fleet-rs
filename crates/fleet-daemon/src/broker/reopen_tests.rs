@@ -12362,7 +12362,7 @@ async fn cutover_person_send_restores_wait_on_mailbox_close() {
 }
 
 /// A report comes due while a message of the person holds the slot of the delegate, or waits
-/// for one. The agent then refuses its settings for the message: the report gets its turn.
+/// for one. The agent then refuses the message itself: the report gets its turn.
 #[tokio::test]
 async fn a_report_goes_after_a_refused_message_of_the_person() {
     for queued in [false, true] {
@@ -12375,21 +12375,26 @@ async fn a_report_goes_after_a_refused_message_of_the_person() {
         let rig = Box::pin(Rig::with(limits)).await;
         enable_cutover(&rig).await;
         let root = rig.root().await;
-        let delegate = Box::pin(rig.idle_waiting_delegate(root)).await;
+        let agent = "fake:chunks=1,steer=1,preflight_compact=1";
+        let delegate = Box::pin(rig.delegate(root, agent, "!wait")).await;
+        rig.long_delegate(delegate).await;
+        rig.end_person_send_wait(delegate).await;
         let inner = rig.inner();
         let holder = if queued {
             Some(rig.long_delegate(root).await)
         } else {
             None
         };
-        let (claimed, proceed) = inner.gates.person_wake_claimed.arm(delegate);
-        let send = retry_person_send(&rig, delegate);
-        wait_for("the message has its slot, or waits for one", || async {
-            let waits = rig.kernel.broker.tree_stats(root).queued == 1;
-            let holds = inner.state.lock().runs[&delegate].reservation.is_some();
-            (if queued { waits } else { holds }).then_some(())
-        })
-        .await;
+        let (mut claimed, proceed) = inner.gates.person_wake_claimed.arm(delegate);
+        let send = retry_person_send_input(&rig, delegate, "/compact");
+        if queued {
+            wait_for("the message waits for a slot", || async {
+                (rig.kernel.broker.tree_stats(root).queued == 1).then_some(())
+            })
+            .await;
+        } else {
+            (&mut claimed).await.unwrap();
+        }
 
         let child = rig.root().await;
         commit_test_report(inner, delegate, child).await;
@@ -12399,18 +12404,17 @@ async fn a_report_goes_after_a_refused_message_of_the_person() {
         looked.await.unwrap();
         assert_eq!(rig.queued(delegate), [child]);
 
-        *rig.probe.stage_timeout.lock() = Some(delegate);
         if let Some(holder) = holder {
             rig.finish(root, holder).await;
+            claimed.await.unwrap();
         }
-        claimed.await.unwrap();
         proceed.send(()).unwrap();
-        send.await.unwrap().unwrap_err();
+        let error = send.await.unwrap().unwrap_err();
+        assert!(error.message.contains("/compact"), "{error}");
         wait_for("the turn with the report", || async {
             (rig.mentions(delegate, child).await == 1).then_some(())
         })
         .await;
-        assert!(rig.probe.stage_timeout.lock().is_none());
         rig.kernel.shutdown().await;
     }
 }
