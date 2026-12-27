@@ -246,6 +246,10 @@ pub struct InputConditions {
 
 /// Writes performed by the store's group-committing writer.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "`WriteCmd::BrokerDelivery` boxes each value"
+)]
 pub enum Write {
     BeginImport(Uuid),
     /// Record an independently observed settlement after the legacy sender
