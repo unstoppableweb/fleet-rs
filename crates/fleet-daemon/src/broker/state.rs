@@ -1088,6 +1088,12 @@ impl Notices {
         self.entries.is_empty()
     }
 
+    /// Whether a run waits for this batch. A line about a lost message waits for the next turn.
+    pub(super) fn holds_run(&self) -> bool {
+        let holds = |e: &NoticeEntry| e.told.is_none() || e.hold != Hold::Lost;
+        !self.steered.is_empty() || self.entries.iter().any(holds)
+    }
+
     pub(super) fn has_reports(&self) -> bool {
         self.entries.iter().any(|e| e.told.is_none())
     }
@@ -1504,6 +1510,8 @@ pub(crate) struct State {
     pub(crate) intents: HashMap<SessionId, StopIntent>,
     /// The messages that a running `fleet_delegate_stop` took, for its answer.
     pub(super) stop_answers: HashMap<SessionId, Weak<Mutex<Vec<Uuid>>>>,
+    /// The sender and the target of the newest follow-ups, and what the sender reads of a loss.
+    pub(super) followup_lines: BTreeMap<Uuid, (SessionId, SessionId, String)>,
     /// Bytes of text held in queues (see the module docs). Only the methods
     /// below change it.
     pub(crate) queued_bytes: usize,
