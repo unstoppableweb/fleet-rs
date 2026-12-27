@@ -12736,7 +12736,7 @@ impl Actor {
         }
         let plan_turn = matches!(*self.live.turn_mode.lock(), Some(PermissionMode::Plan));
         let plan = is_proposed_plan(&item, plan_turn);
-        if plan || (!self.final_is_plan && item.parent.is_none() && is_answer_text(&item)) {
+        if item.parent.is_none() && (plan || (!self.final_is_plan && is_answer_text(&item))) {
             self.final_message = Some(item.id);
             self.final_is_plan |= plan;
         }

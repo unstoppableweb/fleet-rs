@@ -27037,7 +27037,7 @@ async fn parked_due() {
 }
 
 /// What the agent writes in a turn. The last text is of a subagent.
-const TEXTS: [&str; 3] = ["own answer", " ", "of a subagent"];
+const TEXTS: [&str; 3] = ["own answer", " ", "<proposed_plan>sub</proposed_plan>"];
 
 async fn say(rig: &Rig, child: SessionId, turn: TurnId, texts: &[&str]) {
     for &text in texts {
@@ -27117,24 +27117,36 @@ async fn a_wait_that_ran_out_gives_the_last_complete_answer() {
     }
 }
 
-/// If only a subagent wrote in the turn, the result has no answer.
+/// If only a subagent wrote in the turn, the result has no answer. In plan mode its text is a
+/// proposed plan, which goes before other texts.
 #[tokio::test]
 async fn a_result_never_has_the_words_of_a_subagent() {
     let rig = Rig::new().await;
     enable_cutover(&rig).await;
-    let root = rig.root().await;
-    for (texts, answer) in [(&TEXTS[..], "own answer"), (&TEXTS[2..], "")] {
-        let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
-        let SessionState::Running { turn } = rig.state(child).await else {
-            panic!("the delegate must be running");
-        };
-        say(&rig, child, turn, texts).await;
-        native_end(&rig, child, turn).await;
-        settled_record(&rig, root, child).await;
-        let args = json!({"delegate": child});
-        let out = rig.tool(root, "fleet_delegate_output", args).await;
-        let got = (&out["result_status"], &out["answer"]["text"]);
-        assert_eq!(got, (&json!("completed"), &json!(answer)));
+    let agent = "fake:chunks=1,steer=1,plan=1";
+    let [own, _, nested] = TEXTS;
+    for mode in [None, Some(PermissionMode::Plan)] {
+        let root = rig.root_with_mode(HarnessKind::Fake, agent, mode).await;
+        for (texts, answer) in [
+            (&[own, nested][..], own),
+            (&[nested, own][..], own),
+            (&[nested][..], ""),
+        ] {
+            let child = rig.delegate(root, agent, "!wait").await;
+            let row = rig.kernel.sessions.get(child).await.unwrap();
+            assert_eq!(row.permission_mode == PermissionMode::Plan, mode.is_some());
+            let SessionState::Running { turn } = row.state else {
+                panic!("the delegate must be running");
+            };
+            say(&rig, child, turn, texts).await;
+            native_end(&rig, child, turn).await;
+            settled_record(&rig, root, child).await;
+            let args = json!({"delegate": child});
+            let out = rig.tool(root, "fleet_delegate_output", args).await;
+            let got = (&out["result_status"], &out["answer"]["text"]);
+            let want = (&json!("completed"), &json!(answer));
+            assert_eq!(got, want, "{mode:?}: {texts:?}");
+        }
     }
     rig.kernel.shutdown().await;
 }
