@@ -889,11 +889,9 @@ impl Inner {
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
     pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
         let mut st = self.state.lock();
-        // In a run, a line that waits would keep the run open: so one turn for each run.
-        let run = st.runs.get(&to).map(|run| run.rec.generation);
-        let again = run.is_some() && st.told_turns.get(&to).is_some_and(|told| told.1 == run);
-        let stopped = st.away.get(&to) == Some(&Away::Stopped);
-        if stopped || (lost && again) || self.delivery.get().is_none() {
+        // In a run, a turn for a lost message would take the place of the delegate's answer.
+        let skip = st.away.get(&to) == Some(&Away::Stopped) || (lost && st.runs.contains_key(&to));
+        if skip || self.delivery.get().is_none() {
             return;
         }
         let news = if lost { Hold::Lost } else { Hold::No };

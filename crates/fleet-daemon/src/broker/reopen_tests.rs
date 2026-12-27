@@ -13936,16 +13936,49 @@ async fn a_report_comes_before_forty_lines_and_each_line_comes_one_time() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
-/// A delegate that waits for its own delegate gets one turn for lost messages
-/// in one run. A line that waits is no report that comes too late.
+/// 32 lost messages wait in plan mode when a delegate does not start. That line
+/// may start a turn, so it comes first, and the turn is not refused.
 #[tokio::test]
-async fn a_waiting_delegate_gets_one_turn_for_lost_messages() {
+async fn a_delegate_that_did_not_start_comes_before_lines_that_wait() {
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let inner = rig.inner();
+    let (agent, plan) = ("fake:chunks=1,plan=1", Some(PermissionMode::Plan));
+    let tab = Box::pin(rig.root_with_mode(HarnessKind::Fake, agent, plan)).await;
+    for n in 1..=32 {
+        inner.told(tab, format!("line {n}."), true);
+    }
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Held));
+    inner.told(tab, "Delegate x did not start.".into(), false);
+    let delivery = Box::pin(inner.deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let texts = texts_of_turns(&rig, tab, 1).await;
+    let start = "32 updates from Fleet:\n- Delegate x did not start.\n- line 1.\n";
+    assert!(texts[0].starts_with(start), "{texts:?}");
+    assert_eq!(rig.queued(tab).len(), 1, "line 32 waits");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A delegate with an open run gets no turn for a lost message: its answer
+/// would replace the answer that the parent waits for. It gets one for its own
+/// delegate that did not start. Such a line is no report that comes too late.
+#[tokio::test]
+async fn a_waiting_delegate_gets_no_turn_for_lost_messages() {
     let rig = Box::pin(Rig::new()).await;
     Box::pin(enable_cutover(&rig)).await;
     let inner = rig.inner();
     let root = Box::pin(rig.root()).await;
     let delegate = Box::pin(rig.idle_waiting_delegate(root)).await;
-    inner.told(delegate, "first.".into(), true);
+    let other = Box::pin(rig.root()).await;
+    lose_message(&rig, delegate, other, "lost").await;
+    assert_eq!(
+        rig.queued(delegate).len(),
+        0,
+        "the transcript has the notice"
+    );
+
+    inner.told(delegate, "Delegate x did not start.".into(), false);
     let tomorrow = Timestamp(Timestamp::now().0 + 86_400_000);
     let late = {
         let state = inner.state.lock();
@@ -13959,17 +13992,15 @@ async fn a_waiting_delegate_gets_one_turn_for_lost_messages() {
     Box::pin(wait_for("the turn with the line is over", || async {
         let texts = rig.user_texts(delegate).await;
         let idle = rig.state(delegate).await == SessionState::Idle;
-        (idle && texts.last()?.contains("first.")).then_some(())
+        (idle && texts.last()?.contains("did not start.")).then_some(())
     }))
     .await;
-    rig.actor_idle(delegate).await;
-    inner.told(delegate, "second.".into(), true);
-    assert_eq!(rig.queued(delegate).len(), 0);
     Box::pin(rig.kernel.shutdown()).await;
 }
 
 /// A tab in which the person is to act, or that a usage limit stopped, gets no
 /// turn for the line. At a limit a report waits, too: the person's turn has both.
+/// A tab that recovery continues gets no turn for a line before that, either.
 #[tokio::test]
 async fn a_lost_message_waits_while_the_person_is_to_act_or_a_limit_holds() {
     let ask = r#"!ask-async [{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
@@ -14017,6 +14048,30 @@ async fn a_lost_message_waits_while_the_person_is_to_act_or_a_limit_holds() {
         assert_eq!(last.matches(&line).count(), 1, "{case}: {texts:?}");
         assert!(child.is_none_or(|id| last.contains(&id)), "{texts:?}");
     }
+
+    // Recovery is about to continue this tab: a turn for a line would come before.
+    let tab = Box::pin(rig.root()).await;
+    rig.person_writes(tab, "hello").await;
+    rig.actor_idle(tab).await;
+    let mut row = rig.kernel.sessions.get(tab).await.unwrap();
+    row.interrupted = Some(Box::new(fleet_core::model::Interruption {
+        at: Timestamp::now(),
+        cause: fleet_core::model::InterruptionCause::Crash,
+        mid_turn: true,
+        cancelled_approvals: 0,
+        continued: false,
+        resume_error: None,
+        limit: None,
+    }));
+    let sessions = &rig.kernel.sessions;
+    sessions.show_replay_row(tab, Some(Box::new(row)));
+    let line = lose_message(&rig, tab, other, "during recovery").await;
+    assert_eq!(inner.deliver_now(tab).await, Some(Delivery::Held));
+    assert!(lines_wait(&rig, tab), "during recovery");
+    sessions.show_replay_row(tab, None);
+    rig.person_writes(tab, "go on").await;
+    let texts = rig.user_texts(tab).await;
+    assert_eq!(texts[1], format!("[delegate update]\n{line}\n\ngo on"));
     Box::pin(rig.kernel.shutdown()).await;
 }
 

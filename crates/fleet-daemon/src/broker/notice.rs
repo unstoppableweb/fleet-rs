@@ -229,13 +229,13 @@ pub(super) fn notice_text(entries: &[NoticeEntry]) -> String {
                     "The daemon restarted; {} delegates were interrupted before they finished:",
                     many.len()
                 )
+            } else if many.iter().any(|e| e.told.is_some()) {
+                format!("{} updates from Fleet:", many.len())
             } else if interrupted > 0 {
                 format!(
                     "{} delegates reported ({interrupted} interrupted because the daemon restarted):",
                     many.len()
                 )
-            } else if many.iter().any(|e| e.told.is_some()) {
-                format!("{} updates from Fleet:", many.len())
             } else {
                 format!("{} delegates finished:", many.len())
             };
@@ -941,9 +941,8 @@ impl Inner {
             let waiting = st.runs.contains_key(&parent);
             let limits = self.limits();
             let may_wake = steer.is_none() && st.line_may_wake(&row);
-            // A steer names stored reports. A turn after an interruption can fail at a limit.
-            let lines = steer.is_none() && (waiting || row.interrupted.is_none());
-            let max = if lines { MAX_NOTICE_LINES } else { 0 };
+            // A steer names stored reports.
+            let max = [0, MAX_NOTICE_LINES][usize::from(steer.is_none())];
             let mut entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.wakes(may_wake) => {
                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
@@ -2368,9 +2367,7 @@ impl TurnClaim for Claim {
             let refused = matches!(verdict, InputCommit::Rejected | InputCommit::Refused(_));
             let line = self.entries.iter().any(|e| e.told.is_some());
             if self.sender_releases && line && !refused {
-                let mut st = self.inner.state.lock();
-                let run = st.runs.get(&parent).map(|run| run.rec.generation);
-                st.told_turns.insert(parent, (turn, run));
+                self.inner.state.lock().told_turns.insert(parent, turn);
             }
             match verdict {
                 cutover::InputCommit::Committed => {
@@ -2520,9 +2517,18 @@ mod tests {
             text.starts_with("The daemon restarted; 2 delegates were interrupted"),
             "{text}"
         );
+        let cut = e.clone();
         let text = notice_text(&[e, done]);
         assert!(
             text.starts_with("2 delegates reported (1 interrupted because the daemon restarted):"),
+            "{text}"
+        );
+        let mut own = entry("", DelegationStatus::Failed, 1);
+        own.told = Some("a line of Fleet.".into());
+        let text = notice_text(&[cut, own]);
+        assert!(text.starts_with("2 updates from Fleet:\n- "), "{text}");
+        assert!(
+            text.contains("was interrupted before it finished"),
             "{text}"
         );
     }

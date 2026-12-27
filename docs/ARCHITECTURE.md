@@ -1503,8 +1503,8 @@ daemon restart without a persisted counter or deleted-child records.
     the turn ends. Unsupported steers wait in the same queue and check `if_state`
     at delivery. Editing a pending occurrence preserves its wait for idle.
     A failed send an agent made posts one `scheduled_send_failed` notice with the
-    target, the first words and the reason to the session that made it, and its
-    agent reads the text too (see "Fleet's own lines")
+    target and the reason to the session that made it, and its agent reads the
+    text too (see "Fleet's own lines")
     (`ScheduledCreator::Session.notify`, the caller's attributed session,
     never an authority; none when fleet does not know it; best effort, so a
     stop right after the failure can lose it). Consecutive recurring failures share
@@ -10509,18 +10509,16 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     session as one line each, so that the agent reads them:
     `held_turn_not_sent`, `delivery_unknown` and `scheduled_send_failed` for
     the agent that sent the message, and `delegate_not_started` for the
-    parent. The line names the message (at most its first 80 bytes) or the
-    delegate, says why, and says what the agent can do. A message of the
-    person makes only the notice in the chat. When the person changed the text
-    of a scheduled send, its agent gets no notice of it (`notify` is cleared);
-    the record in the list shows the failure. The batch window and the
-    delivery are those of reports, with these differences:
+    parent. The line says why, and what the agent can do. It names a message
+    with its first 80 bytes at most. It names a scheduled send only by its ID and
+    target, because another caller can have changed the text. A message of the
+    person makes only the notice in the chat. The batch window and the delivery
+    are those of reports, with these differences:
     - A line about a lost message starts a turn in an idle tab only if Fleet
       did not start the last turn of the tab with a line, and only if the tab is
       not in plan mode and has no open plan, question or interruption
       (`State::line_may_wake`). Else it waits for the next turn that takes
-      reports. After an open interruption, a report leaves the lines in the
-      batch, because its turn can fail at a usage limit.
+      reports: a turn of the person or of a report, not one of a peer message.
     - *No circle.* The broker keeps the ID of the last turn that it started with
       a line, when the store accepted the turn, and compares it with `last_turn`
       of the row. A start that is refused puts `last_turn` back, and a steer
@@ -10530,18 +10528,20 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     - The store writer looks at the live row again before it accepts a turn that
       only lines about lost messages start. If the tab changed, the turn is
       refused, and the lines stay.
+    - *Delegates.* A delegate with an open run does not hear of a lost message:
+      only its transcript has the notice. A turn for it would replace the answer
+      that the parent waits for.
     - `delegate_not_started` is the answer to a call, so it starts a turn as a
-      report does. A delegate whose run is open gets its lines at each time, and
-      for lost messages one turn in one run: a line that waits would keep the
-      run open.
-    - The text lists reports first, and at most 32 entries with lines. A line
-      that it does not list stays in the batch. More than 32 reports are all
-      accepted, and the text names `fleet_delegates`.
-    - Nothing opens a stopped, parked, closed or deleted session for a line.
-      A stop drops the lines; the notices stay in the transcript.
+      report does, also in plan mode and in an open run. A parked delegate with
+      an open run is opened for it.
+    - The text lists reports first, then lines that may start a turn, then the
+      others: at most 32 entries with lines. A line that it does not list stays
+      in the batch. More than 32 reports are all accepted, and the text names
+      `fleet_delegates`.
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
-    - Lines are in memory only. A restart loses the ones that no turn took.
+    - Lines are in memory only. A stop or a restart loses the ones that no turn
+      took; the notices stay in the transcript.
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked

@@ -307,13 +307,16 @@ it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet
 mail, and a stored turn that the agent refuses can lose it too. No notice is no proof of a
 delivery.
 
-You also read each such notice as one line: which message, to whom, why, and what you can do.
-Lines that come close together make one turn. If you are idle, they start that turn. When you
-send again in it and lose the message again, no new turn starts: the line comes with your next
-turn from the person or with the next report. In plan mode, with an open plan or question, or
-at a usage limit, a line about a lost message also waits. A line about a delegate that did not
-start comes as a report does. A stopped or parked session is not opened for a line, except a
-delegate that still waits for its own delegates.
+**Lost messages.** You also read such a notice as one line. Lines that come close together make one
+turn if you are idle. There is no such turn after a turn that already began with a line, in plan
+mode, with an open plan or question, at a usage limit, or when your session is parked or stopped.
+Then the line comes with the next turn from the person or with the next report. A stop or a restart
+of Fleet can lose it.
+
+**If you are a delegate with an open run, you do not hear of a lost message.** Only your transcript has
+the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
+
+A line about a delegate that did not start comes as a completion notice does.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level

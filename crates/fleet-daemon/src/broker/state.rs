@@ -1087,7 +1087,8 @@ impl Notices {
         std::mem::take(&mut self.entries)
     }
 
-    /// Takes the reports, and lines of Fleet's own after them, up to `max` entries.
+    /// Takes the reports, and lines of Fleet's own after them, up to `max` entries: first
+    /// those that start this turn.
     pub(crate) fn take_for_delivery(&mut self, quiet: Duration, max: usize) -> Vec<NoticeEntry> {
         let claimed = self.queued_report_timing(quiet);
         let mut entries = self.take();
@@ -1099,7 +1100,7 @@ impl Notices {
                 entry.timing = *timing;
             }
         }
-        entries.sort_by_key(|entry| entry.told.is_some());
+        entries.sort_by_key(|e| e.told.as_ref().map(|_| e.hold != Hold::No));
         let reports = entries.partition_point(|entry| entry.told.is_none());
         self.restore(entries.split_off(reports.max(max).min(entries.len())));
         entries
@@ -1475,8 +1476,8 @@ pub(crate) struct State {
     pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
     pub(super) told: u32,
-    /// The last turn that Fleet started with a line of its own, and the generation of its run.
-    pub(super) told_turns: HashMap<SessionId, (TurnId, Option<u32>)>,
+    /// The last turn that Fleet started with a line of its own.
+    pub(super) told_turns: HashMap<SessionId, TurnId>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
     pub(super) late_results: HashSet<SessionId>,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
@@ -1732,7 +1733,7 @@ impl State {
     /// Whether a line about a lost message may start a turn of the idle tab `row`: not after
     /// such a turn, and not while the person is to act. Else lost messages could go in a circle.
     pub(super) fn line_may_wake(&self, row: &fleet_core::model::Session) -> bool {
-        let last = |told: &(TurnId, _)| row.last_turn.as_ref().is_some_and(|l| l.turn == told.0);
+        let last = |told: &TurnId| row.last_turn.as_ref().is_some_and(|l| l.turn == *told);
         row.parent.is_none()
             && row.interrupted.is_none()
             && row.permission_mode != PermissionMode::Plan
