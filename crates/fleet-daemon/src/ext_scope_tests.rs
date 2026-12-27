@@ -878,9 +878,17 @@ async fn a_waiter_gets_the_worker_end_reason_but_never_ran() {
             })
         };
         assert_eq!(first.await, ended(true));
-        assert_eq!(waiting.await, ended(false));
-        release.send(()).unwrap();
-        all_slots_return(&calls.workers).await;
+        let reap = async {
+            release.send(()).unwrap();
+            all_slots_return(&calls.workers).await;
+        };
+        if cause == End::WorkerEnded {
+            reap.await;
+            assert_eq!(waiting.await, ended(false));
+        } else {
+            assert_eq!(waiting.await, ended(false));
+            reap.await;
+        }
     }
     rig.kernel.shutdown().await;
     other.kernel.shutdown().await;

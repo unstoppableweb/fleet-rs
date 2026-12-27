@@ -11516,18 +11516,29 @@ The daemon checks the caller and the scope when it writes the first byte of
 mode blocks the reply but does not close the store. The daemon never repeats
 a sent call.
 
+The caller waits for exclusive dispatch. If it leaves while waiting, no job
+starts. After handoff, a daemon task owns the lock, the start and the exchange.
+Caller loss cancels only the job's caller check. The scope gate orders that
+loss against each first write. A start can finish without opening a store.
+A sent `open` drains without a later `invoke` for that caller. A sent `invoke`
+drains within its original deadline. Caller loss alone retires no store.
+The caller checks its rights again when it takes the job's reply.
+
 An end notice clears the worker and its stores from dispatch, even when idle.
 Dispatch also checks for an end before reuse and after each call. A late notice
 cannot remove a live replacement. A `protocol` reply ends the worker even if
-the caller receives that reply. A failed start returns its reason to that call.
-Only a new call can request another start.
+the caller receives that reply. A worker reservation records the first failure
+of that start or worker. A call waiting on that attempt keeps the reason even
+if the reaper returns the permit first. A call for the same ID and digest
+also gets that reason while the failed worker still holds its permit. These
+unsent calls did not run. Only a new call can request another start.
 
 An approved new root of the same extension replaces the old worker between
 calls. The daemon removes the old stores and closes the input. It waits up to
 one second for the worker permit, then requests a kill if necessary. It checks
 the caller again before the new start. A slot reserves the extension ID across
 all versions until the reaper confirms exit, even after dispatch removes the
-worker. A free second slot does not permit overlap. A call before release gets
+worker. A free second slot does not permit overlap. A new version before release gets
 `Busy` without running. A warning names the extension that still holds its slot.
 Withdrawal does not interrupt a start in progress. The compile can serve
 another session, but the retired scope cannot open a store.
