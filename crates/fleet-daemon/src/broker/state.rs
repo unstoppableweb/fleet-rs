@@ -886,6 +886,8 @@ pub(crate) enum Hold {
     ForPerson,
     /// A line about a lost message: news if the tab may take it (see [`State::line_may_wake`]).
     Lost,
+    /// A restart cut it: news if recovery gave up on it, else as [`Hold::ForPerson`].
+    UntilRecovered,
     /// Settled while the parent was being reopened, or a wait that a daemon
     /// restart ended: news once the reopen is over, unless the turn the reopen
     /// carries took it.
@@ -920,7 +922,7 @@ struct Steered {
 /// and all of this runs under the broker's lock.
 #[derive(Debug)]
 pub(crate) struct Notices {
-    entries: Vec<NoticeEntry>,
+    pub(super) entries: Vec<NoticeEntry>,
     /// The keys of `entries`.
     keys: HashSet<Key>,
     /// Owed report times, including reports taken out of `entries` for a send.

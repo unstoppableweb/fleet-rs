@@ -3719,7 +3719,8 @@ impl Kernel {
             if self.restart_started.load(Acquire) {
                 let _ = tokio::time::timeout(RECOVERY_WAKE_LIMIT, self.recovered.cancelled()).await;
             }
-            self.broker.release_startup_wakes();
+            self.broker
+                .release_startup_wakes(&self.sessions.gave_up().await);
         }
     }
 

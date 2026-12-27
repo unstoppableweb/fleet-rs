@@ -79,7 +79,9 @@ cannot grant consent or change an extension mode.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
    continue it. When a restarted delegate's session has ended (for example, an agent that
    cannot resume), the notice says so and you cannot continue it with
-   `fleet_delegate_message`.
+   `fleet_delegate_message`. If you were idle and Fleet could not continue a delegate, its
+   notice starts your turn. `fleet_sessions {"scope": "children", "interrupted": true}` shows
+   the reason as `resume_error`.
 5. `fleet_delegate_stop {delegate}` when you no longer need it.
 
 Real output, for orientation:

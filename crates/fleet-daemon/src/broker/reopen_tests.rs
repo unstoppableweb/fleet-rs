@@ -30142,6 +30142,187 @@ async fn a_dropped_open_leaves_no_load_behind() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+const CUT_AND_KEPT: &str = "was interrupted before it finished: the daemon restarted; \
+    its session is kept: call fleet_delegate_message to continue it, \
+    or fleet_delegate_output to see how far it got";
+
+/// Recovery cannot start a run for the 40 cut delegates of an idle tab. The tab gets
+/// one turn with all reports, and nothing after the next restart, which fails too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_tab_hears_once_that_recovery_gave_up_on_its_delegates() {
+    for crash in [false, true] {
+        Box::pin(gave_up_on_many(crash)).await;
+    }
+}
+
+async fn gave_up_on_many(crash: bool) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let mut cut = Vec::new();
+    for _ in 0..40 {
+        cut.push(rig.delegate(tab, ENDLESS, "work").await);
+    }
+    rig.limits.max_tree_queue = 0;
+    short_notices(&mut rig);
+    let mut copies = Vec::new();
+    for round in 1..=2 {
+        copies.push(crash.then(|| TempDir::new().unwrap()));
+        let copy = copies.last().unwrap().as_ref();
+        Box::pin(next_daemon(&mut rig, copy)).await;
+        rig.kernel.release_startup_wakes().await;
+        let texts = turn_texts(&rig, tab, 1).await;
+        let case = format!("round {round}, crash={crash}: {texts:?}");
+        // The text names 32 of them.
+        assert_eq!(texts[0].matches(CUT_AND_KEPT).count(), 32, "{case}");
+        assert!(texts[0].contains("and 8 more"), "{case}");
+        assert_eq!(rig.queued(tab), Vec::<SessionId>::new(), "{case}");
+        for delegate in &cut {
+            let run = record(&rig, tab, *delegate).await;
+            assert_eq!((run.generation, run.notified), (1, true), "{case}");
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
+/// Recovery gives up on a delegate, but its tab gets no turn for it: it took the
+/// report in its own turn, it is at its usage limit, or the person took over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tab_gets_no_extra_turn_when_recovery_gives_up() {
+    for case in ["in a turn", "at a limit", "the person goes on"] {
+        Box::pin(gave_up_without_a_turn(case)).await;
+    }
+}
+
+async fn gave_up_without_a_turn(case: &str) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root_with("fake:chunks=1,steer=1").await;
+    let other = rig.root().await;
+    let delegate = rig.delegate(tab, ENDLESS, "work").await;
+    if case == "in a turn" {
+        rig.send(tab, "!wait").await;
+        wait_for("the tab waits in its turn", || async {
+            rig.kernel.sessions.in_native_wait(tab).then_some(())
+        })
+        .await;
+    }
+    rig.limits.max_tree_queue = 0;
+    Box::pin(next_daemon(&mut rig, None)).await;
+    wait_for("recovery gave up", || async {
+        let row = rig.kernel.sessions.get(delegate).await.unwrap();
+        row.interrupted?.resume_error.map(|_| ())
+    })
+    .await;
+    match case {
+        "at a limit" => agent_turn_hits_limit(&rig, other, tab).await,
+        "the person goes on" => {
+            rig.send(delegate, "do it in this way").await;
+        }
+        _ => {}
+    }
+    rig.kernel.release_startup_wakes().await;
+    // News pins the tab at once.
+    let pinned = rig.kernel.sessions.active_delegates(tab);
+
+    let turns = match case {
+        "in a turn" => 2,
+        "at a limit" => 1,
+        _ => 0,
+    };
+    if turns > 0 {
+        turn_texts(&rig, tab, turns).await;
+    }
+    let delivery = rig.inner().deliver_now(tab).await;
+    let texts = rig.user_texts(tab).await;
+    assert_eq!(texts.len(), turns, "{case}: {texts:?}");
+    if case == "in a turn" {
+        assert_eq!(delivery, None, "nothing waits");
+        let named = texts.concat().matches(&delegate.to_string()).count();
+        assert_eq!(named, 1, "{texts:?}");
+    } else {
+        assert_eq!(delivery, Some(Delivery::Held), "{case}");
+        assert_eq!(rig.queued(tab), [delegate], "{case}");
+        let news = case == "at a limit";
+        assert_eq!(only_waits(&rig, tab), !news, "{case}");
+        assert_eq!(pinned, Some(u32::from(news)), "{case}");
+        rig.person_writes(tab, "go on").await;
+        let texts = rig.user_texts(tab).await;
+        let named = texts[turns].matches(&delegate.to_string()).count();
+        assert_eq!(named, 1, "{case}: {texts:?}");
+    }
+    rig.kernel.shutdown().await;
+}
+
+/// The agent of a cut delegate is busy at the first try of recovery, and takes the
+/// second one. The idle tab gets no turn for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegate_that_goes_on_at_the_second_try_wakes_nobody() {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let (dispatch, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    *rig.probe.dispatch.lock() = Some(dispatch);
+    let tab = rig.root().await;
+    let agent = format!("{ENDLESS},dispatch_gate=1");
+    let (delegate, ()) = tokio::join!(rig.delegate(tab, &agent, "work"), async {
+        let first = retry_dispatch(&mut attempts).await;
+        first.reply.send(Ok(())).unwrap();
+    });
+    Box::pin(next_daemon(&mut rig, None)).await;
+    for answer in [Err(HarnessError::Busy), Ok(())] {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_eq!(attempt.session, delegate);
+        attempt.reply.send(answer).unwrap();
+    }
+    rig.kernel.release_startup_wakes().await;
+    assert_eq!(record(&rig, tab, delegate).await.generation, 2);
+    assert_eq!(rig.queued(tab), [delegate]);
+    assert!(only_waits(&rig, tab));
+    assert_eq!(rig.user_texts(tab).await, Vec::<String>::new());
+    rig.kernel.shutdown().await;
+}
+
+/// The hold of the start ends. The report of a cut delegate wakes its tab only when
+/// recovery tried to continue the delegate and failed, and not when it is two days old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_delegate_wakes_its_tab_only_after_a_failed_try_and_within_a_day() {
+    for case in ["no failed try", "old", "failed"] {
+        Box::pin(cut_report_at_the_end_of_the_hold(case)).await;
+    }
+}
+
+async fn cut_report_at_the_end_of_the_hold(case: &str) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let delegate = rig.delegate(tab, ENDLESS, "work").await;
+    // Without a recovery task: the test says what it did.
+    rig.restart().await;
+    if case == "old" {
+        let then = Timestamp::now().0 - 48 * 60 * 60 * 1000;
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        db.busy_timeout(WAIT).unwrap();
+        let old = db.execute(
+            "UPDATE broker_delivery_generations
+             SET data = json_set(data, '$.results[0].finished_at', ?2) WHERE child_id = ?1",
+            rusqlite::params![delegate.as_bytes(), then],
+        );
+        assert_eq!(old.unwrap(), 1);
+    }
+    rig.resume(tab).await;
+    assert_eq!(rig.queued(tab), [delegate], "{case}");
+    if case != "no failed try" {
+        let sessions = &rig.kernel.sessions;
+        let record = sessions.get(delegate).await.unwrap().interrupted.unwrap();
+        let error = "no agent".to_owned();
+        let stored = sessions.interruption_error(delegate, record.at, error);
+        stored.await.unwrap();
+    }
+    rig.kernel.release_startup_wakes().await;
+    assert_eq!(only_waits(&rig, tab), case != "failed", "{case}");
+    rig.kernel.shutdown().await;
+}
+
 /// While Fleet holds the wake of a tab, a person's message that waits behind a
 /// running turn is not refused. The report comes later, one time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
