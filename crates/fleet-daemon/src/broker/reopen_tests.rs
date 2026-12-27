@@ -653,7 +653,6 @@ async fn provider_turn_end_wakes_queued_peer_mail() {
                 from: peer,
                 text: message.into(),
                 authority: None,
-                may_have: false,
             };
             state.push_mail(root, mail(), caps).unwrap();
             let blocked = state.push_mail(root, mail(), caps).unwrap_err();
@@ -692,7 +691,6 @@ fn queue_peer_mail(rig: &Rig, to: SessionId, text: &str) {
             from: SessionId::new(),
             text: text.into(),
             authority: None,
-            may_have: false,
         }],
     );
     rig.inner().interest_changed(&state, to);
@@ -907,12 +905,17 @@ async fn check_mail_receipt(restart: Option<bool>) {
     }
     assert_eq!(verdict, Some(Timeout));
 
+    queue_peer_mail(&rig, root, "tail");
     let (mut next, _signal) = inner.gates.mail_spawned.arm(root);
     let (finished, _signal) = inner.gates.mail_finished.arm(root);
     finish.send(()).unwrap();
     mail_step("the worker exits", finished).await.unwrap();
-    assert!(next.try_recv().is_err(), "the mail waits for a new wake");
-    assert_eq!(inner.state.lock().mail[&root].len(), 1);
+    assert!(next.try_recv().is_err(), "the tail waits for a new wake");
+    assert_eq!(mail_queue(&rig, root), ["tail"], "the head is gone");
+    inner.after_idle(root);
+    let tail = retry_dispatch(&mut attempts).await;
+    assert_acp_mail(&tail, "tail");
+    tail.reply.send(Ok(())).unwrap();
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -1159,7 +1162,6 @@ async fn acp_refused_mail_waits_through_its_own_turn_end() {
                         from: SessionId::new(),
                         text: "tail".into(),
                         authority: None,
-                        may_have: false,
                     },
                     Caps::UNBOUNDED,
                 )
@@ -1771,7 +1773,6 @@ async fn mail_beside_a_saved_report_follows_the_dispatch_verdict() {
                 from: sender,
                 text: case.into(),
                 authority: None,
-                may_have: false,
             };
             state.restore_mail(root, vec![mail]);
             inner.interest_changed(&state, root);
@@ -1849,8 +1850,8 @@ async fn mail_beside_a_saved_report_follows_the_dispatch_verdict() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
-/// The actor ends by a panic when the agent can have the input already: a later
-/// stop does not say that the agent did not get the message.
+/// The actor ends by a panic when the agent can have the input already: the mail
+/// does not go back, and its sender hears one time that the agent may have it.
 #[tokio::test]
 async fn mail_in_a_submission_that_panics_is_not_called_unsent() {
     use crate::sessions::SessionHooks;
@@ -1885,33 +1886,31 @@ async fn mail_in_a_submission_that_panics_is_not_called_unsent() {
         () = Box::pin(drive) => {}
         () = Box::pin(send) => {}
     }
-    assert_eq!(mail_queue(&rig, root), ["rider"], "the mail is not lost");
-    super::Hooks(Arc::downgrade(inner)).session_ended(stopped(root));
     assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
-    let text = format!(
-        "Message to {root} (rider): The agent may have it. No answer came. Look at its chat first."
-    );
-    assert_eq!(
-        all_mail_notices(&rig, sender).await,
-        [("delivery_unknown".to_owned(), text)]
-    );
+    super::Hooks(Arc::downgrade(inner)).session_ended(stopped(root));
+    let told = all_mail_notices(&rig, sender).await;
+    assert_eq!(told, [unknown_mail_notice(root, "rider")]);
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// The agent confirms the input of a turn without a report, then the answer is
+/// lost. The mail in this turn never goes again; later mail goes by itself.
 #[tokio::test]
-async fn a_carrier_with_an_ambiguous_dispatch_keeps_the_head_unsent_wake() {
-    let (rig, root, mut attempts) = gated_mail_rig().await;
+async fn mail_in_a_turn_with_an_unknown_result_never_goes_again() {
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let sender = Box::pin(rig.root()).await;
+    let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
     let inner = rig.inner();
-    queue_peer_mail(&rig, root, "rider");
-    let (mut worker, _signal) = inner.gates.mail_spawned.arm(root);
+    guarded_mail(&rig, root, sender, "two");
+    guarded_mail(&rig, root, sender, "one");
     let ctx = RequestCtx::internal();
     let sessions = &rig.kernel.sessions;
     let send = sessions.send_turn(&ctx, root, TurnInput::text("carrier"));
     let (result, ()) = tokio::join!(Box::pin(send), async {
         let attempt = retry_dispatch(&mut attempts).await;
-        assert_eq!(attempt.input.content.len(), 2);
-        assert_eq!(Box::pin(rig.state(root)).await, SessionState::Idle);
+        assert_eq!(attempt.input.content.len(), 3);
         inner.after_idle(root);
+        guarded_mail(&rig, root, sender, "tail");
         Box::pin(accept_mail_input(&rig, root, attempt.input.echo_id())).await;
         attempt
             .reply
@@ -1922,8 +1921,49 @@ async fn a_carrier_with_an_ambiguous_dispatch_keeps_the_head_unsent_wake() {
         result.unwrap_err().code,
         fleet_protocol::error::ErrorCode::Timeout
     );
-    assert!(worker.try_recv().is_err(), "the rider waits for a new wake");
-    assert_eq!(inner.state.lock().mail[&root][0].text, "rider");
+    assert_eq!(mail_queue(&rig, root), ["tail"], "both are gone");
+    let tail = retry_dispatch(&mut attempts).await;
+    assert_acp_mail(&tail, "tail");
+    tail.reply.send(Ok(())).unwrap();
+    rig.turn_ended(root, tail.turn).await;
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    assert!(attempts.try_recv().is_err(), "a second send");
+    let mut told = all_mail_notices(&rig, sender).await;
+    told.sort();
+    let want = ["one", "two"].map(|text| unknown_mail_notice(root, text));
+    assert_eq!(told, want);
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+fn unknown_mail_notice(to: SessionId, text: &str) -> (String, String) {
+    let end = "The agent may have it. No answer came. Look at its chat first.";
+    let text = format!("Message to {to} ({text}): {end}");
+    ("delivery_unknown".to_owned(), text)
+}
+
+/// A definite refusal of the harness is a proof, also when its error has no mark
+/// for it: the mail stays, goes one time more, and nobody is told.
+#[tokio::test]
+async fn mail_that_the_harness_refused_stays_and_goes_later() {
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let sender = Box::pin(rig.root()).await;
+    let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let inner = rig.inner();
+    guarded_mail(&rig, root, sender, "head");
+    let refused = Err(HarnessError::Unavailable("not now".into()));
+    for reply in [refused, Ok(())] {
+        assert_eq!(mail_queue(&rig, root), ["head"]);
+        let (finished, _signal) = inner.gates.mail_finished.arm(root);
+        inner.spawn_mail(root, false);
+        retry_dispatch(&mut attempts)
+            .await
+            .reply
+            .send(reply)
+            .unwrap();
+        mail_step("the worker exits", finished).await.unwrap();
+    }
+    assert_eq!(mail_queue(&rig, root), Vec::<String>::new());
+    assert_eq!(all_mail_notices(&rig, sender).await.len(), 0);
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -1952,6 +1992,15 @@ async fn a_store_write_failure_after_a_carrier_ack_consumes_the_claim() {
     assert!(result.is_err(), "the store write failed");
     let queue = mail_queue(&rig, root);
     assert!(queue.is_empty(), "the acknowledged rider left the queue");
+
+    let alone = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
+    queue_peer_mail(&rig, alone, "alone");
+    let (finished, _signal) = rig.inner().gates.mail_finished.arm(alone);
+    rig.inner().spawn_mail(alone, false);
+    let attempt = retry_dispatch(&mut attempts).await;
+    attempt.reply.send(Ok(())).unwrap();
+    mail_step("the worker exits", finished).await.unwrap();
+    assert_eq!(mail_queue(&rig, alone), Vec::<String>::new());
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -2028,7 +2077,6 @@ async fn the_caps_hold_with_a_worker_claim_and_a_carrier_claim() {
             from: root,
             text: text.into(),
             authority: None,
-            may_have: false,
         };
         let uses_worker = root == worker_root;
         let claimed = 1 + usize::from(!uses_worker);
@@ -2136,6 +2184,7 @@ async fn the_sender_of_lost_mail_is_told_once() {
         ("taken", None, None),
         ("refused", Some(LOST), None),
         ("ambiguous", Some(UNKNOWN), None),
+        ("closed", Some(UNKNOWN), None),
         ("outside reach", Some(LOST), None),
         ("report wait", Some(UNKNOWN), Some(LOST)),
         ("stop", Some(UNKNOWN), Some(LOST)),
@@ -2166,7 +2215,6 @@ async fn the_sender_of_lost_mail_is_told_once() {
                 from: sender,
                 text,
                 authority,
-                may_have: false,
             };
             let mut state = inner.state.lock();
             state.restore_mail(root, vec![mail]);
@@ -2202,6 +2250,7 @@ async fn the_sender_of_lost_mail_is_told_once() {
             "taken" => Some(Ok(())),
             "refused" => Some(Err(HarnessError::Unsupported("mail").not_dispatched())),
             "ambiguous" => Some(Err(HarnessError::Protocol("reply lost".into()))),
+            "closed" => Some(Err(HarnessError::Closed)),
             _ => None,
         };
         if let Some(reply) = reply {
@@ -2228,7 +2277,6 @@ async fn all_mail_notices(rig: &Rig, sender: SessionId) -> Vec<(String, String)>
         from: sender,
         text: "last loss".into(),
         authority: None,
-        may_have: false,
     };
     rig.inner().tell_senders(root, vec![(last, false)]);
     let codes = ["held_turn_not_sent", "delivery_unknown"];
@@ -2255,14 +2303,14 @@ fn guarded_mail(rig: &Rig, root: SessionId, sender: SessionId, text: &str) {
             senders: vec![sender],
             followups: Vec::new(),
         }),
-        may_have: false,
     };
     let mut state = rig.inner().state.lock();
     state.restore_mail(root, vec![mail]);
     rig.inner().interest_changed(&state, root);
 }
 
-/// After a send with an unknown result, no later loss says "did not get it".
+/// After a send with an unknown result the mail is gone and its sender is told at
+/// once. A later stop adds nothing.
 #[tokio::test]
 async fn mail_that_the_agent_may_have_is_never_called_unsent_later() {
     let ctx = RequestCtx::internal();
@@ -2272,12 +2320,7 @@ async fn mail_that_the_agent_may_have_is_never_called_unsent_later() {
     let sender = rig.root_with_mode(HarnessKind::Fake, "fake:chunks=1", full);
     let sender = Box::pin(sender).await;
     let mut want = Vec::new();
-    for case in [
-        "never sent",
-        "timeout, stop",
-        "rider, stop",
-        "timeout, guard",
-    ] {
+    for case in ["never sent", "timeout, stop", "rider, stop"] {
         let root = rig.root_with_mode(HarnessKind::Fake, "fake:dispatch_gate=1", full);
         let root = Box::pin(root).await;
         guarded_mail(&rig, root, sender, case);
@@ -2295,36 +2338,22 @@ async fn mail_that_the_agent_may_have_is_never_called_unsent_later() {
             let (finished, _signal) = inner.gates.mail_finished.arm(root);
             inner.spawn_mail(root, false);
             let attempt = retry_dispatch(&mut attempts).await;
+            Box::pin(accept_mail_input(&rig, root, attempt.input.echo_id())).await;
             let timeout = Err(HarnessError::Timeout("dispatch"));
             attempt.reply.send(timeout).unwrap();
             mail_step("the first send ends", finished).await.unwrap();
         }
-        assert_eq!(mail_queue(&rig, root), [case], "the mail waits");
-        if case == "timeout, guard" {
-            narrow_peer(&rig, sender).await;
-            let (finished, _signal) = inner.gates.mail_finished.arm(root);
-            inner.spawn_mail(root, false);
-            mail_step("the guard refuses", finished).await.unwrap();
-            assert!(attempts.try_recv().is_err());
-        } else {
-            Box::pin(rig.kernel.sessions.stop(root)).await.unwrap();
-        }
+        let stays = usize::from(case == "never sent");
+        assert_eq!(mail_queue(&rig, root), &[case][..stays], "{case}");
+        Box::pin(rig.kernel.sessions.stop(root)).await.unwrap();
         assert_eq!(mail_queue(&rig, root), Vec::<String>::new(), "{case}");
-        let (code, end) = if case == "never sent" {
-            (
-                "held_turn_not_sent",
-                "The agent did not get it. It ended or was refused. You can send it again.",
-            )
+        want.push(if stays == 1 {
+            let end = "The agent did not get it. It ended or was refused. You can send it again.";
+            let text = format!("Message to {root} ({case}): {end}");
+            ("held_turn_not_sent".to_owned(), text)
         } else {
-            (
-                "delivery_unknown",
-                "The agent may have it. No answer came. Look at its chat first.",
-            )
-        };
-        want.push((
-            code.to_owned(),
-            format!("Message to {root} ({case}): {end}"),
-        ));
+            unknown_mail_notice(root, case)
+        });
     }
     assert_eq!(all_mail_notices(&rig, sender).await, want);
     Box::pin(rig.kernel.shutdown()).await;
@@ -2488,7 +2517,7 @@ async fn a_carrier_claim_cancels_the_mail_timer() {
         let exited = tokio::time::timeout(Duration::from_secs(5), timer_exited).await;
         assert!(matches!(exited, Ok(Ok(()))), "the mail timer exits");
         if carrier {
-            claim.unwrap().restore_after_unknown_dispatch();
+            claim.unwrap().retire_unknown_mail(false);
         }
         Box::pin(rig.kernel.shutdown()).await;
     }
@@ -13596,7 +13625,6 @@ async fn lose_message(rig: &Rig, from: SessionId, to: SessionId, text: &str) -> 
         from,
         text: text.into(),
         authority: None,
-        may_have: false,
     };
     rig.inner().tell_senders(to, vec![(mail, false)]);
     let end = "The agent did not get it. It ended or was refused. You can send it again.";
