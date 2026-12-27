@@ -292,6 +292,8 @@ pub(crate) struct Gates {
     pub(crate) retry_reopen_checks: std::sync::atomic::AtomicUsize,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,
+    /// The same, before it reads the row of the parent.
+    pub(crate) load_row: crate::test_gate::Gate,
     /// A reopen, after reading an unread page but before applying it.
     pub(crate) load_read: crate::test_gate::Gate,
     pub(crate) seed_tail_read: crate::test_gate::Gate,
@@ -1200,6 +1202,9 @@ impl Broker {
     pub(crate) fn release_startup_wakes(&self) {
         let mut state = self.inner.state.lock();
         if let Some(parents) = state.startup_wakes.take() {
+            if std::mem::take(&mut state.late_results) {
+                tracing::info!("loaded results from before the restart that can wake an idle tab");
+            }
             for parent in parents {
                 self.inner.arm_notice_locked(&mut state, parent);
             }

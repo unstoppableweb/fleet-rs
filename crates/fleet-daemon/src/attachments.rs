@@ -695,12 +695,15 @@ impl Attachments {
         }
         let staged = dir.path.join(STAGED);
         let home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
+        let stored_only = *delivery.stored_only();
         let mut total = 0u64;
         let mut blocks = Vec::with_capacity(requests.len());
         for request in requests {
             let shown = request.path.display();
             let read_failure = |error: std::io::Error| {
-                if let Some(reason) = filesystem_refusal(&error) {
+                if stored_only {
+                    ServiceError::invalid(crate::reach::FILES_REFUSED)
+                } else if let Some(reason) = filesystem_refusal(&error) {
                     reason
                 } else if error.kind() == io::ErrorKind::ResourceBusy
                     || (cfg!(windows) && error.raw_os_error() == Some(32))
@@ -725,6 +728,10 @@ impl Attachments {
             }
             #[cfg(test)]
             self.note_caller_path_probe();
+            let stored = [Some(&*dir.path), Some(&*staged)].contains(&request.path.parent());
+            if stored_only && !stored {
+                return Err(read_failure(io::ErrorKind::PermissionDenied.into()));
+            }
             let location = SourceLocation::resolve(&request.path)
                 .map_err(|_| read_failure(io::ErrorKind::PermissionDenied.into()))?;
             if let Some((index, scope)) = receiver {
@@ -1038,11 +1045,7 @@ impl Attachments {
                         Ok(path) if path.parent() == Some(staged.as_path()) => {
                             uploads.push((file.path, Some(path)));
                         }
-                        Err(_)
-                            if file.path.starts_with(&staged)
-                                || SourceLocation::resolve(&file.path)
-                                    .is_ok_and(|source| source.path().starts_with(&staged)) =>
-                        {
+                        Err(_) if file.path.parent() == Some(staged.as_path()) => {
                             uploads.push((file.path, None));
                         }
                         _ => {}
