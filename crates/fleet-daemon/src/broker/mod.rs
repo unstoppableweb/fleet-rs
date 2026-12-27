@@ -169,10 +169,29 @@ pub(crate) struct FollowupDispatch {
 
 impl FollowupDispatch {
     pub(crate) fn check(&self) -> ServiceResult<()> {
+        self.check_current()?;
         self.owner
             .upgrade()
             .ok_or_else(|| ServiceError::unavailable("the delegation broker is closing"))?
-            .check_resume(self.attempt, self.deadline)
+            .check_resume_owner(self.attempt)
+    }
+
+    /// The part of [`Self::check`] that takes no lock, for a decision under the row lock.
+    pub(crate) fn check_current(&self) -> ServiceResult<()> {
+        if self
+            .retry_cancel
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Err(ServiceError::conflict("the follow-up retry was cancelled").not_sent());
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            return Err(ServiceError::conflict("the follow-up retry deadline expired").not_sent());
+        }
+        Ok(())
     }
 }
 
@@ -249,7 +268,6 @@ pub(crate) struct Inner {
     /// skip the broker for the (vast majority of) turn ends and turn starts
     /// that concern nobody.
     interest: Interest,
-    told_woke: Interest,
     /// Pause points for tests (see [`Gates`]).
     #[cfg(test)]
     pub(crate) gates: Gates,
@@ -274,6 +292,8 @@ pub(crate) struct Gates {
     pub(crate) retry_reopen_checks: std::sync::atomic::AtomicUsize,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,
+    /// The same, before it reads the row of the parent.
+    pub(crate) load_row: crate::test_gate::Gate,
     /// A reopen, after reading an unread page but before applying it.
     pub(crate) load_read: crate::test_gate::Gate,
     pub(crate) seed_tail_read: crate::test_gate::Gate,
@@ -365,6 +385,7 @@ pub(crate) struct Gates {
     /// `run_spawn` of a child of this parent, after its launch and before it
     /// takes the spawn off the registry (where a late stop lands).
     pub(crate) launched: crate::test_gate::Gate,
+    pub(crate) delegation_answer: crate::test_gate::Gate,
 }
 
 /// The set of sessions the broker holds something for (see [`Inner`]).
@@ -501,6 +522,16 @@ impl SessionHooks for Hooks {
                 inner.told(session, text, true).await;
             }
         })
+    }
+
+    fn limit_retried(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            if let Some(batch) = inner.state.lock().notices.get_mut(&session) {
+                batch.release();
+            }
+            inner.arm_notice(session);
+            inner.repin(session);
+        }
     }
 
     fn has_recovered_charge(&self, session: SessionId) -> bool {
@@ -1147,7 +1178,6 @@ impl Broker {
             routes: Arc::new(ToolRoutes::default()),
             events,
             interest: Interest::default(),
-            told_woke: Interest::default(),
             #[cfg(test)]
             gates: Gates::default(),
             #[cfg(feature = "test-support")]
@@ -1178,6 +1208,7 @@ impl Broker {
     pub async fn start(&self) -> ServiceResult<()> {
         if self.inner.deps.config.delegation {
             if self.inner.delivery.get().is_some() {
+                self.inner.load_lines().await?;
                 self.inner.restore_recovery_charges().await?;
                 self.inner.seed_cutover_wakes().await?;
             } else {
@@ -1190,6 +1221,9 @@ impl Broker {
     pub(crate) fn release_startup_wakes(&self) {
         let mut state = self.inner.state.lock();
         if let Some(parents) = state.startup_wakes.take() {
+            if std::mem::take(&mut state.late_results) {
+                tracing::info!("loaded results from before the restart that can wake an idle tab");
+            }
             for parent in parents {
                 self.inner.arm_notice_locked(&mut state, parent);
             }

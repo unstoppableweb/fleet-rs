@@ -570,6 +570,8 @@ pub enum WriteCmd {
     /// Delete the plugin selection of a session or project.
     DeletePluginSelection(SelectionScope),
     AgentJob(SessionId, String, serde_json::Value),
+    /// Store a line under [`crate::kv::TOLD`] if its session exists. The newest 32 stay.
+    AddLine(SessionId, Uuid, String),
     /// Set a key-value entry.
     PutKv {
         /// Key.
@@ -1072,6 +1074,7 @@ pub(crate) enum Op {
         id: IdBytes,
     },
     AgentJob(SessionId, String, String, bool),
+    AddLine(SessionId, Uuid, String),
     PutKv {
         key: String,
         value: Vec<u8>,
@@ -1698,6 +1701,8 @@ impl WriteCmd {
                 // The source lives in the send record (`turn_inputs`); reads
                 // re-attach it.
                 item.source = None;
+                // The hosted message ID lives in `kv`, never in `items.data`.
+                item.hosted_message_id = None;
                 let blob = crate::items::blob_digest(&item).map(str::to_owned);
                 // Tagged named-field MessagePack, zstd above 1 KiB: ~2-3x
                 // faster to encode/decode and markedly smaller than JSON for
@@ -1816,6 +1821,7 @@ impl WriteCmd {
                 }
                 Op::AgentJob(id, job, serde_json::to_string(&data)?, insert)
             }
+            Self::AddLine(id, line, text) => Op::AddLine(id, line, text),
             Self::PutKv { key, value } => Op::PutKv { key, value },
             Self::DeleteKv(key) => Op::DeleteKv(key),
             Self::RequireKvValue(key, value) => Op::RequireKvValue(key, value),
@@ -2078,9 +2084,8 @@ pub(crate) fn delete_session_rows(
     let told = crate::kv::told_prefix(session) + "*";
     conn.execute("DELETE FROM kv WHERE key GLOB ?1", [told])?;
     conn.prepare_cached("DELETE FROM kv WHERE key = ?1")?
-        .execute([crate::items::account_state_key(SessionId::from_uuid(
-            Uuid::from_bytes(*id),
-        ))])?;
+        .execute([crate::items::account_state_key(session)])?;
+    crate::kv::delete_hosted_session(conn, session)?;
     seqs.forget(id);
     let mut rows = 0;
     for sql in [
@@ -2958,14 +2963,26 @@ impl Op {
                 }
                 1
             }
-            Self::PersonStart(session, turn, confirmed) => conn.prepare_cached(if *confirmed {
-                "UPDATE broker_delivery_owner_operations SET person_verdict = 'sent'
-                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
-            } else {
-                "UPDATE broker_delivery_owner_operations SET person_key = NULL, person_request = NULL,
-                 person_turn = NULL, person_verdict = NULL, person_ended_at = NULL
-                 WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
-            })?.execute(params![session, turn])?,
+            Self::PersonStart(session, turn, confirmed) => {
+                let changed = conn
+                    .prepare_cached(if *confirmed {
+                        "UPDATE broker_delivery_owner_operations SET person_verdict = 'sent'
+                         WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
+                    } else {
+                        "UPDATE broker_delivery_owner_operations SET person_key = NULL, person_request = NULL,
+                         person_turn = NULL, person_verdict = NULL, person_ended_at = NULL
+                         WHERE session_id = ?1 AND person_turn = ?2 AND person_key IS NOT NULL"
+                    })?
+                    .execute(params![session, turn])?;
+                if !*confirmed && changed != 0 {
+                    crate::kv::delete_hosted_message(
+                        conn,
+                        SessionId::from_uuid(Uuid::from_bytes(*session)),
+                        TurnId::from_uuid(Uuid::from_bytes(*turn)),
+                    )?;
+                }
+                changed
+            }
             Self::RecordAcceptedTurn(session, turn, accepted_at) => {
                 if crate::dispatch_repair::retired(conn, session, turn)? {
                     return Err(StoreError::GuardRefused);
@@ -3202,6 +3219,18 @@ impl Op {
                 )?.execute([format!("agent-job:{id}:*")])?;
                 rows
             }
+            Self::AddLine(id, line, text) => {
+                let first = crate::kv::told_prefix(*id);
+                let rows = conn.prepare_cached(
+                    "INSERT INTO kv(key,value) SELECT ?1, CAST(?2 AS BLOB) FROM sessions WHERE id=?3"
+                )?.execute(params![format!("{first}{line}"), text, id.as_bytes()])?;
+                conn.prepare_cached(
+                    "DELETE FROM kv WHERE key IN (SELECT key FROM kv WHERE key >= ?1 AND key < ?2
+                     ORDER BY key DESC LIMIT -1 OFFSET 32)",
+                )?
+                .execute(params![first, format!("{first}\u{10ffff}")])?;
+                rows
+            }
             Self::PutKv { key, value } => conn
                 .prepare_cached(
                     "INSERT INTO kv (key, value) VALUES (?1, ?2) \
@@ -3340,6 +3369,7 @@ impl Op {
             self,
             Self::DeleteSession(_)
                 | Self::AgentJob(..)
+                | Self::AddLine(..)
                 // The prompt's write and its turn's naming land together or
                 // not at all (`WriteCmd::UpsertTurnPrompt`).
                 | Self::UpsertItem {
@@ -3369,6 +3399,7 @@ impl Op {
                 | Self::SetWorktreeRanks(_)
                 | Self::ApplyWorktreeGroups { .. }
                 | Self::Watch(_)
+                | Self::PersonStart(_, _, false)
                 | Self::BrokerDelivery(_)
                 | Self::Batch(_)
                 | Self::BatchOneRowEach(_)

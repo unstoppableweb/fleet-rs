@@ -2328,6 +2328,7 @@ async fn focused_responses_are_negotiated_per_client() {
         body: ItemBody::FocusedResponse {
             text: "The build is green.".into(),
         },
+        hosted_message_id: None,
     };
     d.kernel
         .deps
@@ -2443,6 +2444,7 @@ async fn harness_transitions_are_negotiated_per_client() {
                 code: fleet_core::handoff::HandoffFailure::SignIn,
             },
         })),
+        hosted_message_id: None,
     };
     d.kernel
         .deps

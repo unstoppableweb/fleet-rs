@@ -64,7 +64,12 @@ cannot grant consent or change an extension mode.
    3, ...) starts at once and ends with a new notice; if it is working the message waits
    and starts the next run when the current one ends. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
-   their sessions are kept, so `fleet_delegate_message` continues them where they stopped.
+   their sessions are kept. The notice says what to do for each of them. When a later run
+   of it exists, look at that run in `fleet_delegates` first: it can work, have finished or have
+   failed. When Fleet may continue it by itself, send it no message now, because a second
+   message can start one more run. Look at `fleet_delegates` before you end your turn. When it
+   still shows the delegate as stopped, or when the notice tells you to,
+   `fleet_delegate_message` continues it where it stopped.
    `daemon_restarted_waiting` means that the delegate waited for its own delegates: they go
    on, and their reports come first in the turn that your message starts.
    `daemon_restarted_again` means that two restarts cut its work: send it a message to
@@ -295,17 +300,30 @@ does not start, and that run ends `failed`; a delegate still queued for its firs
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered.
 
-When mail of `fleet_send_message` is accepted and then lost, your transcript gets one notice
-with its first words. `held_turn_not_sent`: the recipient did not get it. `delivery_unknown`:
-the recipient may have it, so do not repeat it blindly. The causes are a refusal, a stop, a
-failure, or a forced worktree removal. A restart of Fleet loses held mail without a notice.
+When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
+a forced worktree removal, your transcript gets one notice with its first words.
+`held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
+it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet loses held
+mail, and a stored turn that the agent refuses can lose it too. No notice is no proof of a
+delivery.
 
-You also read each such notice as one line: which message, to whom, why, and what you can do.
-Lines that come close together make one turn. If you are idle, they start that turn. When you
-send again in it and lose the message again, no new turn starts: the line comes with your next
-turn from the person or with the next report. In plan mode, with an open plan or question, or
-at a usage limit, the line also waits. A stopped or parked session is not opened for it.
-A restart of Fleet does not lose a line and does not repeat it.
+**Lost messages.** You also read such a notice as one line. Lines that come close together make one
+turn if you are idle. There is no such turn after a turn that already began with a line, in plan
+mode, with an open plan or question, at a usage limit, or when your session is parked or stopped.
+Then the line comes with the next turn from the person or with the next report. A stop or a restart
+of Fleet does not lose it. Fleet stores the newest 32 lines of each session. A line older than one day
+starts no turn. At a usage limit, lines and completion notices wait until the person writes or the
+automatic retry has worked.
+
+**If you are a delegate with an open run, you do not hear of a lost message.** Only your transcript has
+the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
+
+A line about a delegate that did not start comes as a completion notice does.
+
+A line about a failed scheduled send has no words of that send. If a person changed the send before Fleet
+recorded such changes, you can still get the line.
+
+With more than 32 waiting reports and lines, a line can wait for a later turn, or start one turn more.
 
 Fleet retries a delegate's open when the permission check moves, but only
 before a launch, a native request or a durable ACP reservation. If your level

@@ -883,6 +883,13 @@ impl SessionManager {
         }
     }
 
+    /// What [`Self::set_active_delegates`] set for the live session `id`.
+    #[cfg(test)]
+    pub(crate) fn active_delegates(&self, id: SessionId) -> Option<u32> {
+        let live = self.env.index.live(id)?;
+        Some(live.delegates.load(Ordering::Relaxed))
+    }
+
     /// Tells the live session `id` how many of its delegates are still
     /// active; above zero it is not evicted or idle-parked. No-op for a
     /// session without an actor (its next open asks the hooks again).
@@ -1049,6 +1056,28 @@ impl SessionManager {
 
     pub(crate) fn tab_closed(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
         self.env.tab_closed(id, false)
+    }
+
+    /// Holds the row of `id` until its actor waits for it at a park decision, then runs `act`.
+    #[cfg(test)]
+    pub(crate) async fn at_park_decision(
+        &self,
+        id: SessionId,
+        act: impl FnOnce() + Send + 'static,
+    ) {
+        let live = self.env.index.live(id).unwrap();
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _row = live.row.lock();
+            locked.send(()).unwrap();
+            let start = std::time::Instant::now();
+            while !live.provisional.is_locked() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(30));
+                std::thread::yield_now();
+            }
+            act();
+        });
+        ready.await.unwrap();
     }
 
     #[cfg(test)]
@@ -1314,7 +1343,12 @@ impl SessionManager {
                 },
             )
             .await
-            .map(|(turn, ..)| turn)
+            .map(|(turn, ..)| {
+                if let Some(hooks) = self.env.hooks().filter(|_| usage_stop.is_some()) {
+                    hooks.limit_retried(id);
+                }
+                turn
+            })
     }
 
     /// Pauses a session's next turn start right before its last checks (the
@@ -2476,6 +2510,10 @@ impl SessionManager {
             }
             changed.await;
         }
+    }
+
+    pub(crate) fn live_row(&self, id: SessionId) -> Option<Session> {
+        self.env.index.live(id).map(|live| live.shown_row())
     }
 
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {

@@ -99,7 +99,7 @@ impl Broker {
         let id = request.chat;
         if inner.delivery.get().is_none()
             || request.command.is_empty()
-            || request.message.is_empty()
+            || !fleet_core::remote::valid_hosted_message_id(&request.message)
             || request.text.trim().is_empty()
         {
             return Err(Refused);
@@ -133,6 +133,7 @@ impl Broker {
             input.meta.set_source(ctx.sent_source(None).ok_or(Refused)?);
             let binding = SendBinding {
                 hosted: true,
+                hosted_message: Some(request.message.clone()),
                 key,
                 request: fingerprint,
             };
@@ -143,6 +144,9 @@ impl Broker {
                 Err(error) => match error.actual_state {
                     Some(Starting | Running | AwaitingApproval) => return Err(Busy),
                     Some(Parked | Stopped | Failed) => return Err(HostedError::NotRunning),
+                    None if error.not_sent && error.message == "hosted_message_in_use" => {
+                        return Err(HostedError::MessageIdInUse);
+                    }
                     state if state.is_some() || error.not_sent => return Err(Refused),
                     _ => return Err(Unconfirmed),
                 },
@@ -202,12 +206,13 @@ impl Broker {
     pub(crate) async fn stored_send(
         &self,
         child: SessionId,
-        binding: SendBinding,
+        binding: &SendBinding,
         original: Option<&ServiceError>,
     ) -> ServiceResult<Option<TurnId>> {
         let store = &self.inner.deps.store;
+        let (key, request) = (binding.key, binding.request);
         let stored = store
-            .read(move |conn| person_verdict(conn, child, binding.key, binding.request))
+            .read(move |conn| person_verdict(conn, child, key, request))
             .await;
         if let Some(error) = original
             && error.message != "send_key_in_use"
@@ -269,6 +274,7 @@ impl Broker {
         let fingerprint = Sha256::digest(encoded).into();
         let binding = SendBinding {
             hosted: false,
+            hosted_message: None,
             key: digest,
             request: fingerprint,
         };
@@ -291,7 +297,7 @@ impl Broker {
         };
         let mut live = probe(&mut inner.state.lock());
         if live.is_none() {
-            let stored = self.stored_send(child, binding, None).await;
+            let stored = self.stored_send(child, &binding, None).await;
             #[cfg(test)]
             inner.gates.person_key_read.pause(child).await;
             live = probe(&mut inner.state.lock());

@@ -31,6 +31,7 @@ use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use super::notice::{left_by_restart, restarted};
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
@@ -46,8 +47,6 @@ use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd
 
 /// Longest failure reason kept in a record, in characters.
 const MAX_REASON_CHARS: usize = 300;
-/// Most untold lines of Fleet's own for one session. The oldest goes first.
-const MAX_TOLD: usize = 32;
 /// The reason of a delegation interrupted by the daemon going down.
 pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
 /// The same for one that waited, with no turn of its own to continue.
@@ -56,6 +55,8 @@ pub(super) const DAEMON_RESTARTED_WAITING: &str = "daemon_restarted_waiting";
 pub(super) const DAEMON_RESTARTED_AGAIN: &str = "daemon_restarted_again";
 /// In-memory reason for a restart report whose delegate session has ended.
 pub(super) const DAEMON_RESTARTED_ENDED: &str = "daemon_restarted_ended";
+/// What Fleet knows of a cut delegate: no other run, recovery may start one, a later run exists.
+pub(super) const CUT: [&str; 3] = [DAEMON_RESTARTED, "daemon_restarted_tried", "later_run"];
 /// Rows read per store query while recovering; recovery pages through all.
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
@@ -871,6 +872,7 @@ impl Inner {
     /// it (`true`), or does not have it.
     pub(super) fn tell_senders(self: &Arc<Self>, to: SessionId, gone: Vec<(Mail, bool)>) {
         for (mail, may_have) in gone {
+            let may_have = may_have || mail.may_have;
             let (code, end) = [
                 ("held_turn_not_sent", "The agent did not get it."),
                 ("delivery_unknown", "The agent may have it."),
@@ -884,12 +886,58 @@ impl Inner {
         }
     }
 
-    /// The entry for a line of Fleet's own. After one day it starts no turn.
-    fn told_entry(key: &str, text: &[u8], hold: Hold) -> Option<NoticeEntry> {
-        let id = Uuid::parse_str(key.rsplit('/').next()?).ok()?;
-        let at = Timestamp(i64::try_from(id.get_timestamp()?.to_unix().0).ok()? * 1000);
-        let old = Timestamp::now().since(at) > Duration::from_hours(24);
-        Some(NoticeEntry {
+    /// Loads the stored lines, one time and before a session opens. Later, a line comes only from
+    /// [`Inner::told`]. So it is in one place in memory: in the batch or in one claim.
+    pub(super) async fn load_lines(self: &Arc<Self>) -> ServiceResult<()> {
+        let store = &self.deps.store;
+        let lines = store.read(|conn| kv::entries_with_prefix(conn, kv::TOLD));
+        let resumes = self.deps.on_restart.info().on_restart;
+        for (key, text) in lines.await? {
+            let ids = key[kv::TOLD.len()..].split_once('/');
+            let ids = ids.map(|(to, id)| (to.parse::<SessionId>(), Uuid::parse_str(id)));
+            let Some((Ok(to), Ok(id))) = ids else {
+                continue;
+            };
+            let Some(row) = self.sessions.get_optional(to).await? else {
+                continue;
+            };
+            // Nothing else starts a turn of this tab: as for a report (`load_cutover_unread`).
+            let idle = row.interrupted.is_some_and(|r| !r.mid_turn || r.continued);
+            let mut hold = Hold::ForPerson;
+            if idle && row.parent.is_none() && resumes == fleet_core::model::OnRestart::AutoResume {
+                self.state.lock().hold_startup_wake(to);
+                hold = Hold::UntilOpen;
+            }
+            self.add_line(to, id, String::from_utf8_lossy(&text).into_owned(), hold);
+        }
+        Ok(())
+    }
+
+    /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
+    /// It is stored first: the input that carries it deletes it, else the next start loads it.
+    pub(super) async fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+        // In a run, a turn for a lost message would take the place of the delegate's answer.
+        let skip = lost && self.state.lock().runs.contains_key(&to);
+        if skip || self.delivery.get().is_none() {
+            return;
+        }
+        let id = Uuid::now_v7();
+        let text = fleet_core::session_credential::display_text(&text).into_owned();
+        let write = WriteCmd::AddLine(to, id, text.clone());
+        match self.deps.store.write(write).await {
+            Ok(stored) if stored.rows == 0 => return, // the session is deleted
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(session = %to, %error, "could not save a line for an agent");
+            }
+        }
+        let news = if lost { Hold::Lost } else { Hold::No };
+        self.add_line(to, id, text, news);
+    }
+
+    pub(super) fn add_line(self: &Arc<Self>, to: SessionId, id: Uuid, text: String, news: Hold) {
+        let mut st = self.state.lock();
+        let entry = NoticeEntry {
             unconfirmed_children: Vec::new(),
             retried: false,
             child: SessionId::from_uuid(id),
@@ -897,50 +945,17 @@ impl Inner {
             status: DelegationStatus::Failed,
             title: CompactString::default(),
             reason: None,
-            timing: ReportTiming::Recovered(at),
+            timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
             busy_steer_at: None,
-            hold: if old { Hold::ForPerson } else { hold },
-            told: Some(String::from_utf8_lossy(text).into_owned()),
-        })
-    }
-
-    /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
-    /// Its key is stored first: the input that carries the line deletes it, a reopen loads it.
-    pub(super) async fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
-        let there = matches!(self.sessions.get_optional(to).await, Ok(Some(_)));
-        if !there || self.delivery.get().is_none() {
-            return;
-        }
-        let store = &self.deps.store;
-        let prefix = kv::told_prefix(to);
-        let key = format!("{prefix}{}", Uuid::now_v7());
-        let saved = store.read(move |conn| kv::entries_with_prefix(conn, &prefix));
-        let mut old = saved.await.unwrap_or_default();
-        old.truncate((old.len() + 1).saturating_sub(MAX_TOLD));
-        let mut write = vec![WriteCmd::PutKv {
-            key: key.clone(),
-            value: text.clone().into_bytes(),
-        }];
-        write.extend(old.iter().map(|(key, _)| WriteCmd::DeleteKv(key.clone())));
-        if let Err(error) = store.write(WriteCmd::Batch(write)).await {
-            tracing::warn!(session = %to, %error, "could not save a line for an agent");
-        }
-        let mut st = self.state.lock();
-        let woke = lost && self.told_woke.contains(to);
-        // In a run, a line that waits would keep the run open.
-        if st.away.get(&to) == Some(&Away::Stopped) || (woke && st.runs.contains_key(&to)) {
-            return;
-        }
-        let hold = [Hold::No, Hold::ForPerson][usize::from(woke || st.away.contains_key(&to))];
+            hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
+            told: Some(text),
+        };
         let now = tokio::time::Instant::now().into_std();
-        let batch = st.notices_of(to, now);
-        let entries = |(key, text): &(String, Vec<u8>)| Self::told_entry(key, text, hold);
-        batch.forget(&old.iter().filter_map(entries).collect::<Vec<_>>());
-        if let Some(entry) = Self::told_entry(&key, text.as_bytes(), hold) {
-            batch.add(entry, now);
-        }
+        st.notices_of(to, now).add(entry, now);
         self.interest_changed(&st, to);
         self.arm_notice_locked(&mut st, to);
+        drop(st);
+        self.repin(to);
     }
 
     async fn capacity_notice(&self, child: SessionId, code: &str, message: String) -> bool {
@@ -2448,6 +2463,20 @@ impl Inner {
         run.queued_followup.is_some() && Self::can_follow(run, status)
     }
 
+    /// Gives each cut delegate its word of [`CUT`].
+    pub(super) fn mark_cut(&self, st: &State, entries: &mut [NoticeEntry]) {
+        let seen: HashSet<_> = entries.iter().map(|e| (e.child, e.generation)).collect();
+        let tries = st.startup_wakes.is_some()
+            && self.deps.on_restart.info().on_restart == fleet_core::model::OnRestart::AutoResume;
+        let cut = |e: &&mut NoticeEntry| restarted(e) && !left_by_restart(e);
+        for e in entries.iter_mut().filter(cut) {
+            let run = st.runs.get(&e.child).map_or(0, |run| run.rec.generation);
+            let later = run > e.generation || seen.contains(&(e.child, e.generation + 1));
+            let now = if later { 2 } else { usize::from(tries) };
+            e.reason = Some((CUT[now].into(), false));
+        }
+    }
+
     /// Counts active children after applying the exact settlements in this batch.
     /// A store load can see a committed report before the live run leaves the count.
     pub(super) fn kids_after_reports(
@@ -3163,6 +3192,7 @@ impl Inner {
 
     async fn hold_cutover_unread(self: &Arc<Self>, parent: SessionId, life: Life) {
         let inner = Arc::clone(self);
+        // Its own task, so that its `Loading` outlives this future. The limit covers the row too.
         let scan = tokio::spawn(async move { inner.load_cutover_unread(parent, life).await });
         let _ = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, scan).await;
     }
@@ -3193,11 +3223,13 @@ impl Inner {
         // With manual recovery, a person who only opens the tab starts no turn.
         let automatic =
             self.deps.on_restart.info().on_restart == fleet_core::model::OnRestart::AutoResume;
+        #[cfg(test)]
+        self.gates.load_row.pause(parent).await;
         // Nothing else starts a turn of a tab that the restart found idle.
         let wakes = automatic
             && matches!(self.sessions.get_optional(parent).await, Ok(Some(row))
             if row.parent.is_none()
-                && row.interrupted.as_deref().is_some_and(|record| !record.mid_turn));
+                && row.interrupted.as_deref().is_some_and(|r| !r.mid_turn || r.continued));
         let mut cursor = None;
         let mut delay = REPORT_READ_RETRY_MIN;
         loop {
@@ -3216,14 +3248,13 @@ impl Inner {
                         ended.insert(entry.child);
                     }
                 }
-                let lines = kv::entries_with_prefix(conn, &kv::told_prefix(parent))?;
-                Ok((page, ended, lines))
+                Ok((page, ended))
             });
             let page = tokio::select! {
                 () = self.deps.shutdown.cancelled() => return,
                 page = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, read) => page,
             };
-            let Ok(Ok((page, ended, lines))) = page else {
+            let Ok(Ok((page, ended))) = page else {
                 if delay == REPORT_READ_RETRY_MIN {
                     tracing::warn!(%parent, "retrying an unread delegation report page");
                 }
@@ -3244,7 +3275,12 @@ impl Inner {
                 if super::notice::restarted(&entry) && ended.contains(&entry.child) {
                     entry.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
                 }
-                entry.hold = if wakes && super::notice::left_by_restart(&entry) {
+                // A result of the last day that came too late for a turn before the restart.
+                let result = entry.status != DelegationStatus::Stopped
+                    && matches!(entry.timing, ReportTiming::Recovered(at)
+                        if Timestamp::now().since(at) < Duration::from_hours(24));
+                st.late_results |= wakes && result;
+                entry.hold = if wakes && (result || super::notice::left_by_restart(&entry)) {
                     st.hold_startup_wake(parent);
                     Hold::UntilOpen
                 } else {
@@ -3252,17 +3288,17 @@ impl Inner {
                 };
                 st.notices_of(parent, now).add_late(entry, now);
             }
-            let hold = [Hold::ForPerson, Hold::UntilOpen][usize::from(wakes)];
-            for (key, text) in &lines {
-                if let Some(entry) = Self::told_entry(key, text, hold) {
-                    st.hold_startup_wake(parent);
-                    st.notices_of(parent, now).add_late(entry, now);
-                }
-            }
             self.interest_changed(&st, parent);
-            if st.runs.contains_key(&parent) {
+            // After a slow read the reopen is over, and nothing else makes this news.
+            let over = !matches!(st.away.get(&parent), Some(Away::Reopening(_)));
+            let limits = self.limits();
+            let busy = NoticeEntry::busy_deadline(now, limits.notice_quiet, limits.notice_cap);
+            let batch = st.notices.get_mut(&parent).filter(|_| over);
+            if batch.is_some_and(|batch| batch.opened(busy)) || st.runs.contains_key(&parent) {
                 self.arm_notice_locked(&mut st, parent);
             }
+            drop(st);
+            self.repin(parent);
             if page.len() < UNREAD_PAGE as usize {
                 return;
             }

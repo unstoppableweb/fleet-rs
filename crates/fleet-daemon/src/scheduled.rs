@@ -109,6 +109,7 @@ pub(crate) const CAPACITY_RETRY_CODE: &str = "capacity_retry";
 
 /// What the sender of a lost message can do; the second when the agent may have it.
 pub(crate) const NEXT_STEP: [&str; 2] = ["You can send it again.", "Look at its chat first."];
+const SCHEDULED_NEXT_STEP: &str = "Look at the scheduled send before you send it again.";
 
 pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
     matches!(
@@ -2337,7 +2338,9 @@ impl ScheduledSendService {
         };
         let mut ctx = RequestCtx::internal();
         ctx.cancel = self.shutdown.child_token();
-        let creator_guard = match send.creator.as_ref() {
+        let files = !send.input.attachments.is_empty();
+        let unknown = files.then_some(ScheduledCreator::Unknown);
+        let creator_guard = match send.creator.clone().or(unknown).as_ref() {
             Some(ScheduledCreator::Session {
                 tree,
                 floor,
@@ -2358,13 +2361,17 @@ impl ScheduledSendService {
                         // closure avoids copying it for every retry.
                         let authority = crate::reach::CallerAuthority {
                             floor: Some(floor),
-                            tree: Vec::new(),
+                            tree: if files { tree.to_vec() } else { Vec::new() },
                             process,
                             own: crate::reach::OwnSessions::default(),
                         };
-                        reach.check_reach(&authority, target).await
+                        reach.check_reach(&authority, target).await?;
+                        reach.check_files(&authority, files).await
                     })
                 });
+                if files {
+                    guard().await.map_err(ServiceError::not_sent)?;
+                }
                 Some(guard)
             }
             Some(ScheduledCreator::Unknown) => {
@@ -2744,6 +2751,8 @@ impl ScheduledSendService {
         check_input(&input)?;
         let authority = self.reach.authority(&ctx.caller).await;
         self.reach.check_reach(&authority, session).await?;
+        let files = !input.attachments.is_empty();
+        self.reach.check_files(&authority, files).await?;
         self.check_attachments(&input).await?;
         let row = self.sessions.get(session).await?;
         if row.hidden {
@@ -3376,6 +3385,12 @@ impl ScheduledSendService {
         if let Some(text) = change.text {
             let before = weight(&send);
             send.set_text(text);
+            // The person took the send over, so its failure is no longer the agent's.
+            if !matches!(caller, Caller::Session(_))
+                && let Some(ScheduledCreator::Session { notify, .. }) = &mut send.creator
+            {
+                *notify = None;
+            }
             check_input(&send.input)?;
             open.room_for(send.session, false, weight(&send).saturating_sub(before))?;
         }
@@ -3705,13 +3720,12 @@ impl ScheduledSendService {
             .error
             .as_ref()
             .map_or("the cause is unknown", |e| e.message.as_str());
-        let (text, next) = (send.text(), NEXT_STEP[0]);
-        let words = &text[..fleet_core::session_credential::cut_end(&text, 80)];
-        let what = format!("{} to {} ({words})", send.id, send.session);
+        // Without words of the message: somebody else can have changed them.
+        let what = format!("Scheduled message {} to {}", send.id, send.session);
         let notice = fleet_core::event::Notice {
             severity: fleet_core::event::Severity::Warning,
             code: "scheduled_send_failed".into(),
-            message: format!("Scheduled message {what} was not sent: {reason}. {next}"),
+            message: format!("{what} was not sent: {reason}. {SCHEDULED_NEXT_STEP}"),
             limit: None,
             compaction: None,
         };

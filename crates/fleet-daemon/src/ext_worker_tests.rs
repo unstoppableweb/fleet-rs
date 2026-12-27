@@ -4,6 +4,8 @@
 //! frame, and then does what the test names. The other tests need the built
 //! `fleet-ext-host` in the target directory of this test binary.
 
+#[cfg(target_os = "linux")]
+use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -19,7 +21,7 @@ fn workers(program: &Path) -> ExtWorkers {
     ExtWorkers::new(Supervisor::new(), CancellationToken::new(), program.into()).unwrap()
 }
 
-fn built() -> ExtWorkers {
+pub(crate) fn built() -> ExtWorkers {
     let deps = std::env::current_exe().unwrap();
     let program = deps.parent().unwrap().with_file_name(WORKER);
     assert!(
@@ -32,6 +34,56 @@ fn built() -> ExtWorkers {
 static KILLS: Mutex<Vec<(u32, thread::ThreadId)>> = Mutex::new(Vec::new());
 static PANICS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static ATTEMPTS: Mutex<Vec<(u32, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
+static RELEASES: Mutex<Vec<(u32, oneshot::Receiver<()>)>> = Mutex::new(Vec::new());
+
+pub(crate) fn hold_release(worker: &Worker) -> oneshot::Sender<()> {
+    let (release, wait) = oneshot::channel();
+    RELEASES.lock().push((worker.shared.child.pid(), wait));
+    release
+}
+
+pub(super) async fn before_release(pid: u32) {
+    let wait = {
+        let mut releases = RELEASES.lock();
+        let Some(index) = releases.iter().position(|entry| entry.0 == pid) else {
+            return;
+        };
+        releases.swap_remove(index).1
+    };
+    let _ = wait.await;
+}
+
+pub(super) fn attempted(pid: u32) {
+    let mut attempts = ATTEMPTS.lock();
+    if let Some(index) = attempts.iter().position(|entry| entry.0 == pid) {
+        let _ = attempts.swap_remove(index).1.send(());
+    }
+}
+
+pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
+    workers.supervisor.spawned_total()
+}
+
+pub(crate) fn end_idle(worker: &Worker) {
+    worker.shared.end(End::WorkerEnded);
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static BUSY: Cell<Option<(std::fs::File, bool)>> = const { Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn before_spawn(stop: &CancellationToken) {
+    if let Some((file, retry)) = BUSY.take() {
+        if retry {
+            stop.cancel();
+        } else {
+            BUSY.set(Some((file, true)));
+        }
+    }
+}
 
 /// Runs in the kill thread of the worker `pid` before its first attempt.
 pub(super) fn before_kill(pid: u32) {
@@ -139,7 +191,7 @@ fn free(workers: &ExtWorkers) -> (usize, usize) {
 }
 
 /// The slots come back only after the confirmed exit.
-async fn all_slots_return(workers: &ExtWorkers) {
+pub(crate) async fn all_slots_return(workers: &ExtWorkers) {
     let start = Instant::now();
     while free(workers) != (MAX_WORKERS, MAX_COMPILES) {
         assert!(start.elapsed() < LONG, "slots: {:?}", free(workers));
@@ -405,6 +457,18 @@ async fn unrequested_output_never_becomes_a_reply() {
     };
     assert_eq!(error, ended(End::Protocol, false));
     all_slots_return(&workers).await;
+}
+
+#[test]
+fn a_byte_between_output_checks_is_a_protocol_error() {
+    use std::io::Write as _;
+
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    assert_eq!(rustix::io::ioctl_fionread(&reader).unwrap(), 0);
+    writer.write_all(b"x").unwrap();
+    assert_eq!(poll_output(&reader), Err(End::Protocol));
+    drop(writer);
+    assert_eq!(poll_output(&reader), Err(End::Protocol));
 }
 
 #[tokio::test]
@@ -717,11 +781,34 @@ async fn a_launch_that_is_cancelled_or_late_spawns_nothing() {
         if !late {
             stop.cancel();
         }
-        let slots = workers.slots.take().unwrap();
+        let slots = workers.slots.take(None).unwrap();
         assert!(launch(&workers, &spec, slots, stop, deadline).is_none());
         assert_eq!(workers.supervisor.spawned_total(), 0, "late: {late}");
         assert_eq!(free(&workers), (MAX_WORKERS, MAX_COMPILES));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_cancel_before_the_spawn_retry_starts_no_process() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let spec = SpawnSpec::new(&workers.program);
+    let stop = CancellationToken::new();
+    let slots = workers.slots.take(None).unwrap();
+    let busy = std::fs::OpenOptions::new()
+        .write(true)
+        .open(script.program())
+        .unwrap();
+    BUSY.set(Some((busy, false)));
+    let worker = launch(&workers, &spec, slots, stop.clone(), Instant::now() + LONG);
+    drop(worker);
+    all_slots_return(&workers).await;
+    assert!(
+        stop.is_cancelled(),
+        "the supervisor did not retry the spawn"
+    );
+    assert_eq!(workers.supervisor.spawned_total(), 0);
 }
 
 /// The kill thread is held, so only the direct kill of the panic path can end it.
@@ -811,17 +898,75 @@ async fn an_end_in_a_panic_does_not_wait_for_the_gate() {
 
 #[test]
 fn the_kill_slows_down_and_logs_a_worker_once() {
-    let (mut waited, mut last, mut reports) = (Duration::ZERO, Duration::ZERO, Vec::new());
-    while waited < KILL_REPORT * 4 {
-        let (pause, report) = pace(waited);
-        assert!(pause >= last && pause >= WATCH_INTERVAL && pause <= KILL_PAUSE);
-        if report {
-            reports.push(waited);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::fs::File::create(&path).unwrap())
+        .with_ansi(false)
+        .finish();
+    let log = || std::fs::read_to_string(&path).unwrap();
+    tracing::subscriber::with_default(subscriber, || {
+        let mut reported = false;
+        let mut elapsed = Duration::ZERO;
+        let mut last = Duration::ZERO;
+        while elapsed < KILL_PAUSE * 2 {
+            let pause = pace(123, &mut reported, elapsed);
+            assert!(pause >= last && pause >= WATCH_INTERVAL && pause <= KILL_PAUSE);
+            elapsed += pause;
+            last = pause;
         }
-        waited += pause;
-        last = pause;
-    }
-    assert_eq!(last, KILL_PAUSE);
-    assert_eq!(reports.len(), 1);
-    assert!(reports[0] < KILL_REPORT && reports[0] + KILL_PAUSE >= KILL_REPORT);
+        assert_eq!(last, KILL_PAUSE);
+        let limit = Duration::from_secs(30);
+        pace(123, &mut reported, Duration::new(29, 999_999_999));
+        assert_eq!(log(), "");
+        pace(123, &mut reported, limit);
+        assert!(log().contains("extension worker does not end"));
+        pace(123, &mut reported, limit * 2);
+        let output = log();
+        assert_eq!(output.lines().count(), 1);
+        assert!(output.contains("pid=123"));
+    });
+}
+
+#[tokio::test]
+async fn stop_requests_a_kill_at_one_second_when_the_worker_ignores_eof() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let shared = Arc::clone(&worker.shared);
+    tokio::time::pause();
+    let mut stop = Box::pin(worker.stop());
+    assert!(futures::poll!(&mut stop).is_pending());
+    tokio::time::advance(Duration::from_millis(999)).await;
+    assert!(futures::poll!(&mut stop).is_pending());
+    assert_eq!(shared.judge(), None);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert!(futures::poll!(&mut stop).is_ready());
+    assert_eq!(shared.judge(), Some(End::Stopped));
+    tokio::time::resume();
+    let status = tokio::time::timeout(LONG, shared.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.signal(), Some(9));
+    all_slots_return(&workers).await;
+}
+
+#[tokio::test]
+async fn a_locked_signal_gate_does_not_stop_the_kill_report_clock() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let (attempt, observed) = mpsc::channel();
+    ATTEMPTS.lock().push((worker.shared.child.pid(), attempt));
+    let mut advanced = false;
+    worker.shared.child.hold_gate(|| {
+        worker.shared.end(End::Stopped);
+        advanced = observed.recv_timeout(Duration::from_secs(5)).is_ok();
+        assert_eq!(free(&workers), (1, 1));
+    });
+    all_slots_return(&workers).await;
+    assert!(advanced, "the kill thread waited for the signal gate");
 }

@@ -470,6 +470,7 @@ pub(crate) fn item() -> Item {
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 
@@ -1551,7 +1552,9 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             dispatch_unconfirmed: None,
             dispatch_repair: None,
             last_turn_user_item: Some(item_id()),
+            last_turn_hosted_message_id: None,
             running_turn_user_item: Some(ItemId::from_uuid(Uuid::from_u128(0x0506))),
+            running_turn_hosted_message_id: None,
         })),
         ResponseBody::Plugins(vec![plugin_entry()]),
         ResponseBody::Plugin(plugin_entry()),

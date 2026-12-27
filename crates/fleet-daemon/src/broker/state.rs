@@ -828,7 +828,7 @@ pub(crate) struct NoticeEntry {
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).
     pub(crate) hold: Hold,
-    /// A line of Fleet's own, not a report: the store does not have it.
+    /// A line of Fleet's own, not a report. `child` is its ID in the store, a v7 UUID.
     pub(super) told: Option<String>,
 }
 
@@ -869,6 +869,13 @@ impl NoticeEntry {
         (self.child, self.generation)
     }
 
+    /// After one day, a line of Fleet's own starts no turn.
+    fn is_fresh(&self) -> bool {
+        let at = self.child.as_uuid().get_timestamp();
+        let at = at.map_or(0, |at| at.to_unix().0.cast_signed());
+        self.told.is_none() || Timestamp::now().0 / 1000 < at + 86_400
+    }
+
     pub(super) fn busy_deadline(at: Instant, quiet: Duration, cap: Duration) -> Option<Instant> {
         at.checked_add(quiet.min(cap))?
             .checked_add(Duration::from_secs(30))
@@ -884,6 +891,8 @@ pub(crate) enum Hold {
     /// restart): it waits for the person's next turn, or rides along with
     /// news.
     ForPerson,
+    /// A line about a lost message: news if the tab may take it (see [`State::line_may_wake`]).
+    Lost,
     /// Settled while the parent was being reopened, or a wait that a daemon
     /// restart ended: news once the reopen is over, unless the turn the reopen
     /// carries took it.
@@ -1079,23 +1088,15 @@ impl Notices {
         self.entries.iter().any(|e| e.told.is_none())
     }
 
-    /// Takes Fleet's own lines; `held` ones wait for the person's next turn.
-    pub(super) fn take_told(&mut self, held: bool) -> Vec<NoticeEntry> {
-        let (mut own, rest): (Vec<_>, _) = self.take().into_iter().partition(|e| e.told.is_some());
-        self.restore(rest);
-        for entry in own.iter_mut().filter(|_| held) {
-            entry.hold = Hold::ForPerson;
-        }
-        own
-    }
-
     /// Takes every queued report (for a delivery or a turn).
     pub(crate) fn take(&mut self) -> Vec<NoticeEntry> {
         self.keys.clear();
         std::mem::take(&mut self.entries)
     }
 
-    pub(crate) fn take_for_delivery(&mut self, quiet: Duration) -> Vec<NoticeEntry> {
+    /// Takes the reports, and lines of Fleet's own after them, up to `max` entries: first
+    /// those that start this turn.
+    pub(crate) fn take_for_delivery(&mut self, quiet: Duration, max: usize) -> Vec<NoticeEntry> {
         let claimed = self.queued_report_timing(quiet);
         let mut entries = self.take();
         for entry in &mut entries {
@@ -1106,6 +1107,9 @@ impl Notices {
                 entry.timing = *timing;
             }
         }
+        entries.sort_by_key(|e| e.told.as_ref().map(|_| e.hold != Hold::No));
+        let reports = entries.partition_point(|entry| entry.told.is_none());
+        self.restore(entries.split_off(reports.max(max).min(entries.len())));
         entries
     }
 
@@ -1267,17 +1271,31 @@ impl Notices {
     /// Whether any entry may be delivered as a notice turn of its own (it
     /// carries the held ones with it).
     pub(crate) fn has_news(&self) -> bool {
-        self.entries.iter().any(|e| e.hold == Hold::No)
+        self.wakes(true)
+    }
+
+    /// [`Notices::has_news`], and whether [`Hold::Lost`] counts.
+    pub(super) fn wakes(&self, lost: bool) -> bool {
+        let news = |e: &NoticeEntry| e.hold == Hold::No || (lost && e.hold == Hold::Lost);
+        self.entries.iter().any(|e| news(e) && e.is_fresh())
     }
 
     /// Holds every queued news entry for the parent's next turn from a
     /// person (it is being reopened without a turn of its own).
     pub(crate) fn hold_all(&mut self) {
         for e in &mut self.entries {
-            if e.hold == Hold::No {
+            if matches!(e.hold, Hold::No | Hold::Lost) {
                 e.hold = Hold::ForPerson;
             }
         }
+    }
+
+    /// What waits for the person is news too.
+    pub(super) fn release(&mut self) {
+        for e in &mut self.entries {
+            e.hold = Hold::UntilOpen;
+        }
+        self.opened(None);
     }
 
     /// The reopen is over: what settled during it is news now. Whether
@@ -1286,7 +1304,11 @@ impl Notices {
         let mut any = false;
         for e in &mut self.entries {
             if e.hold == Hold::UntilOpen {
-                e.hold = Hold::No;
+                e.hold = if e.told.is_some() {
+                    Hold::Lost
+                } else {
+                    Hold::No
+                };
                 e.busy_steer_at = busy_steer_at;
                 any = true;
             }
@@ -1373,6 +1395,8 @@ pub(crate) struct Mail {
     pub(crate) from: SessionId,
     pub(crate) text: String,
     pub(crate) authority: Option<QueuedAuthority>,
+    /// The agent may have it from an earlier send. Never taken back.
+    pub(crate) may_have: bool,
 }
 
 struct MailClaim {
@@ -1470,7 +1494,10 @@ pub(crate) struct State {
     pub(super) released_waits: VecDeque<(SessionId, SessionId, u32)>,
     pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
+    /// The last turn that Fleet started with a line of its own.
+    pub(super) told_turns: HashMap<SessionId, TurnId>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
+    pub(super) late_results: bool,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
@@ -1618,6 +1645,7 @@ impl State {
                     .get(&e.child)
                     .is_some_and(|r| r.rec.generation > e.generation)
                     || matches!(e.reason, Some((_, true)))
+                    || e.told.is_some() // only the start of Fleet loads lines
             })
             .map(|e| NoticeEntry {
                 hold: Hold::ForPerson,
@@ -1719,6 +1747,18 @@ impl State {
             + self.notices.get(&id).map_or(0, |n| {
                 u32::from(n.delivering || n.has_news() || !n.steered.is_empty())
             })
+    }
+
+    /// Whether a line about a lost message may start a turn of the idle tab `row`: not after
+    /// such a turn, and not while the person is to act. Else lost messages could go in a circle.
+    pub(super) fn line_may_wake(&self, row: &fleet_core::model::Session) -> bool {
+        let last = |told: &TurnId| row.last_turn.as_ref().is_some_and(|l| l.turn == *told);
+        row.parent.is_none()
+            && row.interrupted.is_none()
+            && row.permission_mode != PermissionMode::Plan
+            && row.pending_plan.is_none()
+            && row.open_questions == 0
+            && !self.told_turns.get(&row.id).is_some_and(last)
     }
 
     pub(super) fn insert_run(&mut self, run: Run) -> Option<Run> {
@@ -2427,6 +2467,13 @@ impl State {
             .is_some_and(|claim| claim.token == token)
     }
 
+    /// Whether the agent may have the mail of this claim. `None`: an old claim.
+    pub(super) fn claim_was_sent(&self, to: SessionId, token: Life) -> Option<bool> {
+        let claim = self.mail_claims.get(&to).filter(|c| c.token == token)?;
+        let refused = Some(MailVerdict::Refused);
+        Some(matches!(claim.phase, MailPhase::Submitting { outcome, .. } if outcome != refused))
+    }
+
     /// Transfers the prefix to the receipt owner and fences the old worker.
     pub(super) fn transfer_mail(&mut self, to: SessionId, token: Life) -> Option<Life> {
         if !self.mail_claim_is_current(to, token) {
@@ -2890,6 +2937,7 @@ mod tests {
                 authority: None,
                 from: d,
                 text: "mail".into(),
+                may_have: false,
             },
             Caps::UNBOUNDED,
         )
@@ -2906,7 +2954,8 @@ mod tests {
                 Mail {
                     authority: None,
                     from: d,
-                    text: "z".into()
+                    text: "z".into(),
+                    may_have: false,
                 },
                 Caps::budget(14)
             )
@@ -2928,11 +2977,13 @@ mod tests {
                     authority: None,
                     from: d,
                     text: "a".into(),
+                    may_have: false,
                 },
                 Mail {
                     authority: None,
                     from: d,
                     text: "b".into(),
+                    may_have: false,
                 },
             ],
         );
@@ -3102,6 +3153,7 @@ mod tests {
             authority: None,
             from: d,
             text: text.into(),
+            may_have: false,
         };
         st.push_mail(me, mail("one"), small).unwrap();
         let err = st.push_mail(me, mail("two"), small).unwrap_err();

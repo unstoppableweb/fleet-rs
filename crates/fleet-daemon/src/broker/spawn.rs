@@ -325,7 +325,7 @@ impl Inner {
             notified: true,
             waiting_on: None,
         };
-        let (reply, launched_rx) = oneshot::channel();
+        let (reply, mut launched_rx) = oneshot::channel();
         let cancel = LaunchCancellation::new(self.deps.shutdown.child_token());
         let (launched, position, running, run_cap) = {
             let mut st = self.state.lock();
@@ -401,11 +401,16 @@ impl Inner {
             }
             self.publish_waits(&mut st);
             let position = st.queue_position(parent.root, child);
+            if position.is_some() {
+                launched_rx.close(); // The answer is `queued`: a notice tells a failure.
+            }
             let running = st.trees.get(&parent.root).map_or(0, |t| t.running);
             (launched, position, running, run_cap)
         };
         self.repin(parent.id);
         self.launch(launched);
+        #[cfg(test)]
+        self.gates.delegation_answer.pause(parent.id).await;
         // After the launch: a caller cancelled at this await must not drop admitted jobs.
         self.sessions.note_delegation(parent.id, cx.turn).await;
 
@@ -1926,18 +1931,7 @@ impl Inner {
             .is_some_and(|run| attempt.can_send(run))
     }
 
-    pub(super) fn check_resume(
-        self: &Arc<Self>,
-        attempt: ResumeAttempt,
-        deadline: Option<tokio::time::Instant>,
-    ) -> ServiceResult<()> {
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            return Err(ServiceError::conflict("the follow-up retry deadline expired").not_sent());
-        }
-        self.check_resume_owner(attempt)
-    }
-
-    fn check_resume_owner(&self, attempt: ResumeAttempt) -> ServiceResult<()> {
+    pub(super) fn check_resume_owner(&self, attempt: ResumeAttempt) -> ServiceResult<()> {
         if self.can_send_resume(attempt) {
             Ok(())
         } else {

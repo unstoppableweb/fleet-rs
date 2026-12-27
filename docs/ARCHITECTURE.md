@@ -736,7 +736,7 @@ daemon restart without a persisted counter or deleted-child records.
     | Prepare route | A fork preserves an explicit native sign-in choice. For Antigravity, take the tree route permit before selecting the source route. For other harnesses, validate before taking that permit. A source route edit during validation does not move an already prepared route, except that a new native sign-in choice refuses a prepared endpoint route. The permit follows the native open until it returns or 150 seconds after admission, even if the caller cancels. Recovery uses the route prepared for the child. |
     | Capture and open | Capture a durable native boundary after validation for Claude and ACP. Claude opens at the exact recorded point. A later unsolicited turn is outside the copy. ACP opens at latest (`at: None`) only when the source hold excludes input, no native input is queued or in flight, and the recorded copy point is still the latest native point. Each new turn reserves a position in item sequence, even when it has no items. Use that position, not end time, for the SQL cutoff and the latest-point check. Legacy itemless turns with no recorded position leave the cutoff unconfirmed; refuse instead of silently omitting them or guessing their order. If the ACP source is not quiet at the recorded point, return a retryable `Conflict` that explains why. Codex uses its existing unpinned native fork and unbounded SQL transcript copy, without a history checkpoint. |
     | Register | Check the caller's authority after restoring the transcript. In both copy and registration, check the epoch and claim the commit fence in one writer step, serialized with epoch changes. A changed epoch refuses the transaction. |
-    | Discard | A close request is not cleanup proof. Delete the reservation only after confirmed native discard, proof the driver was never called, confirmed reap of the dedicated Claude child, or a definite Claude open failure before the process starts. The Claude adapter reports every successful spawn before initialization. ACP cleanup uses the same gateway launch environment as normal open. Codex cleanup uses the shared app-server profile builder. An open timeout or missing handle alone is not proof. Otherwise retain the reservation for recovery. |
+    | Discard | A close request is not cleanup proof. Delete the reservation only after confirmed native discard, proof the driver was never called, confirmed reap of the dedicated Claude child, a definite Claude open failure before the process starts, or, for ACP, proof that the fork request was not dispatched. The Claude adapter reports every successful spawn before initialization. ACP cleanup uses the same gateway launch environment as normal open. Codex cleanup uses the shared app-server profile builder. An open timeout or missing handle alone is not proof. Otherwise retain the reservation for recovery. |
     | Recover history | A reap proves that the adapter is quiet, not that the transcript agrees. Keep a turnless fence if agreement remains unknown. Delete the pending row only on proven agreement. Report an unresolved conflict visibly. A synthetic end does not replace the last native turn or its capture boundary. |
 
     The ACP latest-point check compares against the recorded source point.
@@ -1423,7 +1423,8 @@ daemon restart without a persisted counter or deleted-child records.
     a path is at most 4 KiB, every attached file must exist, and one under
     `$FLEET_HOME/attachments` (a staged upload), compared after resolving
     `..` and symlinks, is refused because uploads are swept after a day or
-    when the session stops), its `SendOptions` (`if_state`,
+    when the session stops, and an agent needs full access, at creation and
+    when it fires, to attach any file: §3, Attachments), its `SendOptions` (`if_state`,
     `steer`, checked when it fires), who created it (`ScheduledBy::Client {
     client }`, the handshake's client name, at most 64 bytes, or
     `ScheduledBy::UsageLimit { attempt, resets_at, limit_kind, stop_at }` for
@@ -1489,7 +1490,7 @@ daemon restart without a persisted counter or deleted-child records.
     path with the creator's provenance (`Human` for a client's record), so a parked
     session resumes and a person's record reopens a stopped one; a `System`
     record lets held delegate reports lead it (`TurnPlan.held_first`, as the
-    restart continuation). A due send waits in line, still `pending` and
+    restart continuation), but not the retry of a usage-limit stop. A due send waits in line, still `pending` and
     without a delivery slot, while its session is getting another scheduled
     send (one per session at a time, so two due together go one after the
     other), is settling (starting, resuming or closing: every send waits,
@@ -1502,10 +1503,11 @@ daemon restart without a persisted counter or deleted-child records.
     the turn ends. Unsupported steers wait in the same queue and check `if_state`
     at delivery. Editing a pending occurrence preserves its wait for idle.
     A failed send an agent made posts one `scheduled_send_failed` notice with the
-    target, the first words and the reason to the session that made it, and its
-    agent reads the text too (see "Fleet's own lines")
+    target and the reason to the session that made it, and its agent reads the
+    text too (see "Fleet's own lines")
     (`ScheduledCreator::Session.notify`, the caller's attributed session,
-    never an authority; none when fleet does not know it; best effort, so a
+    never an authority; none when fleet does not know it, or after a person
+    changed the text; best effort, so a
     stop right after the failure can lose it). Consecutive recurring failures share
     one notice. A record whose session row
     is deleted (the delete cascades to the stored record) ends in memory
@@ -1910,6 +1912,31 @@ daemon restart without a persisted counter or deleted-child records.
   entries back to their recorded home and unlocking empty DACLs in place), while
   keeping `OWNER RIGHTS` read-only, unrecorded, conflicted, or inconclusive
   leftovers untouched on disk with path-free counts and logs.
+  **Who can attach by path** (`Reach::check_files`). The person and a caller
+  with full access can. Another caller can attach only a copy that Fleet stored
+  for the receiving session: the path as it is written, and then the resolved
+  file, must be directly in `$FLEET_HOME/attachments/<session>/` or its
+  `staged/` folder. Fleet compares the written path first, so its answer does
+  not depend on other folders. The folder of the receiver is the record of the
+  copies: only Fleet writes copies there. The reason: the folder belongs to one
+  session, so the place of a file says for whom Fleet stored it, and no second
+  record can differ from the files. Fleet opens the file from the open folder,
+  and checks that it has one link and is still the same file. The permission
+  mode at the time of the check counts. Fleet reads the mode of each session
+  that the caller's process serves and the mode of the root session of each. It
+  refuses when it cannot read one of these sessions, and when the caller has no
+  session whose mode it can read. A caller that Fleet cannot place and an HTTP
+  MCP client count as `plan`. The check runs at a send, a steer and a create,
+  and once more after the copy, before the harness gets the message. A scheduled
+  send with a recorded creator is checked when it is created and when it is due,
+  with the sessions recorded at its creation. A record from before Fleet stored
+  the creator does not say who made it: with a file it is refused when it is
+  due, and the reason says to send it again. The refusal for a file is the same
+  if the file exists or not. Local file references in the text have their own
+  rule (above). The `prompt_file` of a delegate has its own rule too ("Delegate
+  prompt"): the file must be in the checkout of the parent or in the temp
+  folder, and a link does not lead outside. Remote Control and Slack messages
+  carry text only.
   A message names
   files in `TurnInput.attachments` (`AttachmentRequest{path, name?}`, paths on
   the daemon's machine). Before the turn reaches the harness the daemon checks
@@ -3011,7 +3038,10 @@ the commit. The park runs in the actor's order (`Command::HandoffPark`):
 the sender's reach, the same pending record (its id), the target's
 attachment support and background coverage, so a turn whose files the target
 cannot take parks nothing; only a turn that applies the handoff takes that
-park (a plugin or settings restart parks an idle harness only). A queued
+park (a plugin or settings restart parks an idle harness only). When a
+broker follow-up parks a session for a restart or a handoff, the close
+decision checks its cancellation and its deadline under the row lock. An
+outdated follow-up parks nothing. A queued
 pick of the harness the session runs by then cancels. A handoff edit the
 store refused never stays in the live row. A stopped session hands off
 without resuming its old harness. Only the agent's own answer that it does not
@@ -9942,7 +9972,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   with managed stdio servers or after its caller left. The open and its first turn
   each have their own limit; the complete check runs again before each dispatch. A
   permission lowering after ACP initialization, or after a reservation,
-  ends the attempt. For a delegate with a session row, Fleet records
+  ends the attempt. A fork that an agent asks for follows the same rule: a
+  refusal here proves that the agent did not get the fork request, so Fleet
+  deletes the reservation. For a delegate with a session row, Fleet records
   `Failed` and gives the parent the reason. The first-turn permission check
   still applies. A delegate that ends before it has a session row has no
   report. When its `fleet_delegate` call has its answer already, the parent
@@ -10044,9 +10076,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
   it may have it. This holds for a refusal, an unknown dispatch, a stop or
   failure of the recipient, a report wait that ends without a confirmation,
-  and a forced worktree removal. The agent of the sender reads the same text
-  (see "Fleet's own lines"). A shutdown sends none: queued mail is in memory
-  only.
+  and a forced worktree removal. A message whose send had an unknown result
+  keeps that mark when it goes back into the queue, so a later loss is always
+  `delivery_unknown`. The agent of the sender reads the same text (see "Fleet's
+  own lines"). The notice is posted once, without a second try. Queued mail is
+  in memory only: a crash or a restart loses it, and at a shutdown the notice
+  can be missing. A message whose turn is stored before the agent refuses it can
+  also be lost without a notice.
   Dropped mail logs at `warn` on `fleet::audit`, without message text:
   mail outside its sender's reach logs sender, target and the floor and
   ceiling modes; mail refused at delivery logs sender, target and the
@@ -10426,7 +10462,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     the mail stays claimed until the verdict of the dispatch. A sent turn
     consumes it. A definite refusal, before or by the agent, puts it back in
     the queue in its order. An unknown result, or a refusal after the turn
-    started, retires it, and its sender is told. ACP keeps the mail
+    started, retires it, and its sender is told. If a panic ends the actor during
+    the submission, the mail goes back into the queue with the mark that the
+    agent may have it. Fleet relies on one order of the adapters: a definite
+    refusal never comes together with the start of the same submission, because
+    an adapter refuses before it submits. ACP keeps the mail
     prefix claimed after local enqueue, including mail riding another turn.
     The matching provider receipt consumes the prefix on acceptance or releases
     it in queue order on refusal. A refusal holds the queue through automatic
@@ -10470,35 +10510,62 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     session as one line each, so that the agent reads them:
     `held_turn_not_sent`, `delivery_unknown` and `scheduled_send_failed` for
     the agent that sent the message, and `delegate_not_started` for the
-    parent. The line names the message (at most its first 80 bytes) or the
-    delegate, says why, and says what the agent can do. A message of the
-    person makes only the notice in the chat. The batch window and the
-    delivery are those of reports, with these differences:
-    - Lines alone start a turn in an idle tab. While the latest turn of a tab
-      had such a line and nobody else started one since, more lines about lost
-      messages wait. A delegate whose run is open gets no more of them in that
-      time, because a line that waits would keep its run open.
-    - Lines start no turn in a tab in plan mode, with an open plan or question,
-      or with an open interruption such as a usage limit, and none for a
-      delegate that has finished. They wait for the next turn that takes
-      reports. A report that starts a turn there leaves them in the batch.
-    - Nothing opens a stopped, parked, closed or deleted session for a line.
-      The line stays stored, and the reopen loads it.
+    parent. The line says why, and what the agent can do. It names a message
+    with its first 80 bytes at most. It names a scheduled send only by its ID and
+    target, because another session can have changed the text. After a person
+    changed it, the agent gets no notice of a failure. A message of the
+    person makes only the notice in the chat. The batch window and the delivery
+    are those of reports, with these differences:
+    - A line about a lost message starts a turn in an idle tab only if Fleet
+      did not start the last turn of the tab with a line, and only if the tab is
+      not in plan mode and has no open plan, question or interruption
+      (`State::line_may_wake`). Else it waits for the next turn that takes
+      reports: a turn of the person or of a report, not one of a peer message.
+    - *No circle.* The broker keeps the ID of the last turn that it started with
+      a line, when the store accepted the turn, and compares it with `last_turn`
+      of the row. A start that is refused puts `last_turn` back, and a steer
+      does not change it, so neither lets the next line start a turn. A
+      compaction is a turn that ran, and lets it. In one tab, lines start at
+      most one turn more than all others together. With more than 32 waiting
+      reports and lines, a line can wait for a later turn, or start one turn
+      more, also in the next run of a delegate.
+    - The store writer looks at the live row again before it accepts a turn that
+      only lines about lost messages start. If the tab changed, the turn is
+      refused, and the lines stay.
+    - *Delegates.* A delegate with an open run does not hear of a lost message:
+      only its transcript has the notice, and Fleet stores no line. A turn for it
+      would replace the answer that the parent waits for.
+    - `delegate_not_started` is the answer to a call, so it starts a turn as a
+      report does, also in plan mode and in an open run. A parked delegate with
+      an open run is opened for it.
+    - The text lists reports first, then lines that may start a turn, then the
+      others: at most 32 entries with lines. A line that it does not list stays
+      in the batch. More than 32 reports are all accepted, and the text names
+      `fleet_delegates`.
+    - A stop or a park keeps the lines in the batch, held for the next turn of the
+      person. A line that can start a turn keeps its tab open, as a report does.
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
     - *Exactly once.* Each untold line has one `kv` key,
-      `broker.told/<session id>/<UUID v7>`, with the text as its value. Fleet
-      writes the key before the line joins the batch. The transaction that
-      accepts the input deletes the keys of the lines that the input carries
-      (`InputConditions.told`), so a key that is gone means "told". Each open
-      of a session loads its lines together with its unread reports, by the
-      range of the key prefix. After a restart, a line starts a turn in a tab
-      that was idle, as such a report does. A line older than one day (the
-      time in its UUID) starts none and waits for the person. A session keeps
-      at most 32 lines: the oldest key goes, and its notice stays in the
-      transcript. The delete of a session deletes its keys. A crash before the
-      key is written loses the line. A crash after the input is accepted and
-      before the agent has it can lose the turn, but does not repeat it.
+      `broker.told/<session id>/<UUID v7>`, with the text as its value.
+      `WriteCmd::AddLine` writes it in one transaction: only if the session row
+      exists, and then it deletes all but the newest 32 keys of the session.
+      Credentials are removed from the text before that. After the write, the
+      line joins the batch. The transaction that accepts an input deletes the
+      keys of the lines that the text lists (`InputConditions.told`).
+    - *One place in memory.* A line comes into memory in one of two ways: from
+      its producer, or from the load at the start of Fleet, before a session
+      opens (`load_lines`). No open of a session loads a line. A stop keeps the
+      lines in the batch. So a line is in the batch or in one claim, and cannot
+      come two times.
+    - After a restart, a line starts a turn in a tab that was idle, as a late
+      report does. A line older than one day (the time in its UUID) starts no
+      turn at any time, and comes with the next one.
+    - If the write fails, the line is in memory only. A crash before the write
+      loses the line. A crash after an input is accepted and before the agent
+      has it can lose the turn, but does not repeat it. The store keeps 32
+      lines; a running Fleet also tells older ones that it still has. The delete
+      of a session deletes its keys.
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked
@@ -10580,7 +10647,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     recovery. The parent's next turn is prefixed with a notice that says so
     ("The daemon restarted; N delegates were interrupted before they
     finished", or "N delegates reported (K interrupted because the daemon
-    restarted)" when mixed) and that the delegate's session is kept: a
+    restarted)" when mixed). For each delegate that the restart cut, the text says
+    what Fleet knows when the turn is built (`Inner::mark_cut`). A delegate with
+    a later run: such a run exists, and the parent looks at it before it sends a
+    message. The run can be refused before it reaches the agent, or come from
+    another message, so the text does not say that it continued the work. While
+    automatic recovery is not over (`State::startup_wakes`): Fleet may continue
+    it. The hold is for the whole start and says nothing about one delegate, so
+    the parent looks at `fleet_delegates` before it ends its turn.
+    In all other cases, also with manual recovery: its session is kept, and a
     `fleet_delegate_message` starts its next generation on the same
     conversation. A delegate that had to be stopped at shutdown (it could not
     resume) settles with the same reason. Before it closes the store, shutdown
@@ -10596,6 +10671,45 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     `daemon_restarted_again`, and for a restart report whose delegate session
     has ended (`Stopped` or `Failed`) and cannot be continued automatically. A turn cut under
     a wait whose end nobody hears is not continued automatically, but by a message.
+    The same turn carries each unread `completed` or `failed` report of the last 24
+    hours: the restart came before its own turn. When the hold of the start ends
+    (recovery is over, or 2 minutes after the worktrees are loaded), one log line
+    says whether Fleet loaded such results until then. It has no number and does
+    not say that a turn started: another turn can take the result first, and a
+    tab that recovery opens later is not in it. Recovery
+    does not open a stopped or closed tab, or one at an open usage limit, so its
+    results stay unread. A tab whose
+    own restart continuation was cut by a second restart is not continued again,
+    so it gets this turn too.
+  - *Slow report load.* A reopen waits at most 5 s for its load. This limit
+    covers the row of the session and the reports. The load is its own task: it
+    goes on after the limit, and also when the open is dropped. The row decides
+    whether the reports wake the tab. When it comes so late that recovery has
+    changed it, only the automatic wake is lost: the reports stay unread and wait
+    for the next turn that takes them. When only the reports come after the end
+    of the reopen, they are news at once (`load_cutover_unread`). They pin the
+    tab and get the fallback time of a busy Codex turn, as other new reports do,
+    and they start a turn when the hold of the start allows it.
+  - *Reports at a usage limit.* A turn at an open usage-limit stop fails, but
+    its input is accepted, so it would use up the reports that it carries. So a
+    tab with such a stop gets no turn for reports. Fleet looks at the start of a
+    delivery and again, with the live row, when the store accepts the input. The
+    reports stay in the batch as news, and so do Fleet's own lines. The automatic
+    retry carries none of them (`TurnPlan.usage_stop`), because it can fail at the
+    limit again. When the harness has the retry, all that waits in the batch
+    becomes news, also what waited for the person (`SessionHooks::limit_retried`).
+    After the end of a retry that works, one turn brings it. After a retry that
+    fails at the limit, it waits again. A turn of the person carries reports at
+    each time.
+  - *Order after a restart.* The recovery task (`resume_interrupted`) holds the
+    order of the continuations. It works by depth, so a parent is continued
+    before its delegates. The `interrupted` record of a session says that its
+    continuation is still to come, and each accepted turn clears the record. The
+    broker holds the order of reports. The continuation of a parent takes the
+    reports that wait (`prepare_restart_turn`). A report that needs a turn of its
+    own waits in `State::startup_wakes` until recovery is over. Any other input
+    that has to come after a continuation waits on recovery and the record, and
+    not on the report batch or on `startup_wakes`.
   - *Slot reservation identity.* A reservation ID names one grant of an
     existing tree slot. It does not name a child, generation, or turn.
 
@@ -11436,17 +11550,19 @@ and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
-It does not start with Fleet. It accepts synthetic input only in this phase.
+It does not start with Fleet. No client can dispatch a call in this phase.
 No CLI, build script or installer depends on it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
 The Cargo feature `ext-host` of `fleetd` is off by default. It adds the module
-`fleet_daemon::ext_worker`, which starts and supervises workers. Nothing calls
-the module yet.
+`fleet_daemon::ext_worker`, which starts and supervises workers.
 
-**Extension admission.** On Linux and macOS, the same feature adds a read-only
+**Extension admission.** On Linux and macOS, the same feature adds an admission
 check for a tool call. No request uses it yet. The daemon verifies the local
-peer, the credential and a live full-access session with a dedicated process.
+peer, the credential and a live full-access session with a dedicated process
+and a Fleet tool grant. The check reads but does not change stored approvals.
+It can create a scope in the live session. Only the scope number, not a new
+number for each call, identifies the activation in the worker.
 It checks the session's own selection under the selection lock. The plugin must
 be on. The approval must be current, settled and valid for tools (§10, Extension
 consent). A project default cannot substitute for a session approval.
@@ -11454,8 +11570,49 @@ consent). A project default cannot substitute for a session approval.
 The daemon reads the complete stored root into a bounded file map. It checks
 the root digest, manifest grants and tool name against that same map and takes
 the component bytes from it. Arguments must be a JSON object. Admission does
-not start a worker or authorize a later write. Dispatch must check the caller
-and selection again before it sends the first byte. There is no panel caller.
+not start a worker or authorize a later write. There is no panel caller.
+
+**Extension dispatch (2026-12-26).** Before starting a worker or sending data,
+the daemon checks that the encoded tool request fits one frame, including the
+tag and space for the largest request ID. A worker runs one exchange at a time.
+The session keeps its store while the worker and store live and the approval
+and plugin switch stay active and unchanged. The daemon retires a scope before
+it writes a withdrawal.
+If the write fails, the old approval stays in the store but the scope can end.
+The next admission then gets a new scope and an empty worker store. A new
+approval after withdrawal also gets a new, empty store.
+The daemon checks the caller and the scope when it writes the first byte of
+`open` or `invoke` and again when it accepts the tool reply. A lower permission
+mode blocks the reply but does not close the store. The daemon never repeats
+a sent call.
+
+An end notice clears the worker and its stores from dispatch, even when idle.
+Dispatch also checks for an end before reuse and after each call. A late notice
+cannot remove a live replacement. A `protocol` reply ends the worker even if
+the caller receives that reply. A failed start returns its reason to that call.
+Only a new call can request another start.
+
+An approved new root of the same extension replaces the old worker between
+calls. The daemon removes the old stores and closes the input. It waits up to
+one second for the worker permit, then requests a kill if necessary. It checks
+the caller again before the new start. A slot reserves the extension ID across
+all versions until the reaper confirms exit, even after dispatch removes the
+worker. A free second slot does not permit overlap. A call before release gets
+`Busy` without running. A warning names the extension that still holds its slot.
+Withdrawal does not interrupt a start in progress. The compile can serve
+another session, but the retired scope cannot open a store.
+
+Withdrawal, close and park retire the scope without waiting for the worker.
+If the first byte has not gone out, the call does not run. Otherwise, the
+daemon reports that the call may have run and discards its reply. It lets the
+exchange finish within its original three seconds and closes only that store.
+A timeout still stops the worker. Stopping it on every withdrawal would lose
+the state of up to three other sessions.
+
+This rule depends on guest isolation. It applies only while no host function
+can reach files, network, processes, secrets or another session. Before adding
+such a function, revise the rule and deny every host call from a retired
+store, including host calls during an exchange already in progress.
 
 The worker takes one argument: the pid of its parent. It exits with status 1
 if the argument is missing, if the pid is not its parent, or if it cannot start
@@ -11503,16 +11660,20 @@ argument, an empty environment, `/` as its directory and no stderr.
   check does not change that.
 - **Memory.** The limit is 1 GiB. On Linux the kernel also limits the address
   space. On macOS only the watchdog enforces the limit.
-- **Time.** A start has 10 seconds, with the upload and the compile. Each `open`,
+- **Time.** A start has 10 seconds, with the upload and the compile. The daemon
+  checks cancellation and the deadline before each spawn attempt, including
+  retries when the executable is busy. Each `open`,
   `invoke` and `close` has 3 seconds. The two-second limit of the worker must
   stay smaller than these 3 seconds, so that a guest loop ends one store and not
   the worker.
 - **End.** The first cause stays. The daemon answers without a wait for the
   signal gate. Each worker has one kill thread, which starts before the
-  process: without it, no process starts. It kills the process group through
-  the gate until the process is gone, with pauses that grow from 20 ms to 1
-  second. When the pauses add up to 30 seconds, the process is logged once with
-  its pid. Its slot stays taken until its exit is confirmed. A dropped start or
+  process: without it, no process starts. It checks exit status outside the
+  signal gate. It tries to kill the process group through the gate, with pauses
+  that grow from 20 ms to 1 second. A locked gate skips that attempt, not the
+  next check. At the first attempt after 30 seconds of elapsed time, the kill
+  thread logs the pid once, even if the gate stays locked.
+  Its slot stays taken until its exit is confirmed. A dropped start or
   exchange also ends the worker. A daemon stop ends each worker at once.
 - **Order of end and reply.** One place decides, and always in this order. Is
   the worker still good? If not, the end wins, also over a complete reply that
@@ -12760,8 +12921,19 @@ read. The active thread map comes from the imported data.
 For hosted input a key is per chat, shared by all hosted agents of the admitted Canopy account on this installation.
 Agents of one account can see each other's first result for a known key.
 Retries match the command ID, message ID and exact text and wait for the same start before the busy check.
-Only a visible idle top-level chat can accept input. The acceptance transaction first writes the lifetime root mark.
-An earlier refusal leaves no new mark. The last authority check at dispatch can refuse after marking.
+Hosted message IDs must be non-blank, free of control characters, and at most 256 UTF-8 bytes (`valid_hosted_message_id`).
+Only a visible idle top-level chat can accept input. The acceptance transaction writes the lifetime root mark,
+binds the hosted message ID uniquely per chat in `kv` under `remote.hosted-message-id/<session id>/<message id>`,
+and stores the turn alias under `remote.hosted-message/<session id>/<turn id>` (no schema migration).
+Reusing a hosted message ID in the same chat under a different command ID is refused inside the acceptance transaction
+with no durable writes (`HostedError::MessageIdInUse`); exact retries of the same command ID keep their replay verdict.
+A message ID keeps its one turn also when the person signs in with another account.
+A definitely unsent turn or refused start clears both `kv` keys, and session deletion removes both prefixes.
+The hosted message ID never goes into `items.data` and is not copied on session fork (a fork keeps its normal Fleet item IDs).
+Two additive optional wire fields carry this identity from the daemon to `fleet-remote` (both default to `None` and are omitted on the wire when absent, so older and newer peers interoperate):
+`Item.hosted_message_id` (populated on `get_transcript` in one page-bounded query only for top-level user items matching `turns.user_item`) and `SessionDetail`'s `last_turn_hosted_message_id` / `running_turn_hosted_message_id` (populated on `get_session_detail` only when `turns.user_item` is set).
+These fields carry the opaque message identity only: never an account, email, token, sender name, or text of the web sender.
+The last authority check at dispatch can refuse after marking.
 Handoff does not prove execution. Check the chat if unsure. Fleet never resends. No hosted send channel is open.
 
 Pairing and first-party calls take an answer slot only when the reply is ready.
@@ -12902,8 +13074,8 @@ constant. Each new item has a higher order, a body update keeps the
 item ID and order, and only session deletion removes the rows. An ordinal
 selects a position, not a chat. Each call checks the full scope.
 
-Each message contains its item `id`, `role`, `timestamp` in milliseconds
-(zero if unknown) and one text block. Only top-level user and assistant
+Each message contains its `id` (the stored hosted message ID for the opening user item of a hosted turn, otherwise the internal Fleet item ID), `role`, `timestamp` in milliseconds
+(zero if unknown) and one text block. Internal Fleet item IDs remain in `Item.id`; `Item.hosted_message_id` is an optional read-time field populated by the daemon on `get_transcript` only for the top-level user item matching `turns.user_item`. Only top-level user and assistant
 text is included. A top-level `ItemBody::FocusedResponse` is shown as assistant
 text without its label. The host does not project tool inputs or results, file
 or environment data, paths, attachments, reasoning, or system messages.
@@ -12918,8 +13090,13 @@ full. The mirror does not cache transcript text.
 **Detail reader.** The row counts open questions but does not name them,
 and it does not carry the user item that started a turn. Only
 `get_session_detail` gives both (`pending_approvals`, `last_turn_user_item`,
-`running_turn_user_item`), so the mirror reads it on the events of the table
-below, never per snapshot. `fleet-remote::reader` is a pure core:
+`running_turn_user_item`, and the optional `last_turn_hosted_message_id` /
+`running_turn_hosted_message_id` when a turn came from a hosted send and its
+`turns.user_item` is set), so the mirror reads it on the events of the table
+below, never per snapshot. For a hosted turn whose `turns.user_item` is set,
+the reader keeps the hosted message ID and projects it as `userMessageId` in
+both `chatTurnGroups` and `lastTurnEnd`; non-hosted turns continue to project
+`turns.user_item`. `fleet-remote::reader` is a pure core:
 `step(&mut SessionDetailState, Event, now) -> Vec<Action>` does no I/O,
 reads no clock and takes no lock; the mirror runs its actions under the
 mirror's lock (start a read, wake the timer, clear the cached answers and

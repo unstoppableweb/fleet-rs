@@ -221,10 +221,12 @@ struct OwnedAcceptanceData<'a> {
     handoff_input: HandoffInput,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SendBinding {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hosted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosted_message: Option<String>,
     pub key: [u8; 32],
     pub request: [u8; 32],
 }

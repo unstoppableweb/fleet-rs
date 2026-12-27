@@ -1,19 +1,21 @@
 //! Starts and supervises extension workers (ARCHITECTURE, "Standalone extension
-//! worker"). Nothing in the product calls this module yet.
+//! worker"). There is no client entry point yet.
 //!
 //! One exchange runs at a time, and its reply must have the id of its request. An
 //! uncertain order always ends the worker.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use bytes::{Buf as _, BytesMut};
+use compact_str::CompactString;
 use data_encoding::{BASE64, HEXLOWER};
-use fleet_proc::{Child, EnvPolicy, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
+use fleet_proc::{Child, EnvPolicy, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::extension::{
     CHECK_LIMIT, DRAIN_LIMIT, ERRORS, EXCHANGE_LIMIT, KILL_PAUSE, KILL_REPORT, MAX_COMPILES,
     MAX_FRAME, MAX_PROCESS_MEMORY, MAX_WORKERS, START_LIMIT, WATCH_INTERVAL,
@@ -23,7 +25,7 @@ use parking_lot::Mutex;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Semaphore, oneshot};
 use tokio_util::codec::{Decoder as _, Encoder as _};
@@ -49,7 +51,7 @@ pub enum End {
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum WorkerError {
-    #[error("no extension worker slot is free")]
+    #[error("the extension or a required worker slot is still busy")]
     Busy,
     #[error("an extension worker of an earlier run is not proven gone")]
     EarlierWorker,
@@ -58,6 +60,8 @@ pub enum WorkerError {
     /// The worker did not accept the component. Holds its reply.
     #[error("the extension worker refused the component")]
     Refused(Value),
+    #[error("extension call denied (may have run: {may_have_run})")]
+    Denied { may_have_run: bool },
     /// `may_have_run` is true once a byte of an `invoke` was written. Such a call
     /// is never sent again.
     #[error("the extension worker ended ({cause:?})")]
@@ -74,17 +78,31 @@ struct Slots {
     workers: Arc<Semaphore>,
     compiles: Arc<Semaphore>,
     compiled: Arc<AtomicBool>,
+    extensions: Arc<Mutex<Vec<CompactString>>>,
+    extension: Option<CompactString>,
 }
 
 impl Slots {
-    fn take(&self) -> Option<Self> {
+    fn take(&self, extension: Option<&CompactString>) -> Option<Self> {
+        let mut extensions = self.extensions.lock();
+        if let Some(id) = extension
+            && extensions.contains(id)
+        {
+            drop(extensions);
+            tracing::warn!(extension = %id, "previous extension worker still holds its slot");
+            return None;
+        }
         let permits = (
             self.workers.try_acquire().ok()?,
             self.compiles.try_acquire().ok()?,
         );
         permits.0.forget();
         permits.1.forget();
+        if let Some(id) = extension {
+            extensions.push(id.clone());
+        }
         Some(Self {
+            extension: extension.cloned(),
             compiled: Arc::default(),
             ..self.clone()
         })
@@ -97,8 +115,12 @@ impl Slots {
     }
 
     fn worker_gone(&self) {
+        let mut extensions = self.extensions.lock();
         self.compile_ended();
         self.workers.add_permits(1);
+        if let Some(id) = &self.extension {
+            extensions.retain(|held| held != id);
+        }
     }
 }
 
@@ -160,6 +182,7 @@ impl Shared {
     /// Records the first cause and returns it without a wait for the signal gate.
     fn end(self: &Arc<Self>, cause: End) -> End {
         let cause = *self.state.lock().ended.get_or_insert(cause);
+        self.stop.cancel();
         let _ = self.kill.send(Arc::clone(self));
         if thread::panicking() {
             self.child.try_kill_tree();
@@ -185,11 +208,25 @@ impl Shared {
     }
 }
 
-/// The next pause between two attempts to kill, and whether to log the worker now.
-fn pace(waited: Duration) -> (Duration, bool) {
-    let pause = waited.clamp(WATCH_INTERVAL, KILL_PAUSE);
-    let report = waited < KILL_REPORT && waited + pause >= KILL_REPORT;
-    (pause, report)
+fn pace(pid: u32, reported: &mut bool, elapsed: Duration) -> Duration {
+    #[cfg(test)]
+    tests::attempted(pid);
+    if !*reported && elapsed >= KILL_REPORT {
+        *reported = true;
+        tracing::error!(pid, "extension worker does not end; its slot stays taken");
+    }
+    elapsed.clamp(WATCH_INTERVAL, KILL_PAUSE)
+}
+
+fn poll_output(stdout: &impl std::os::fd::AsFd) -> Result<(), End> {
+    let mut output = [PollFd::new(stdout, PollFlags::IN)];
+    if poll(&mut output, Some(&Timespec::default())) == Ok(0) {
+        return Ok(());
+    }
+    if rustix::io::ioctl_fionread(stdout).is_ok_and(|bytes| bytes > 0) {
+        return Err(End::Protocol);
+    }
+    Err(End::WorkerEnded)
 }
 
 /// The one kill thread of a worker. It starts before the process and waits for the
@@ -197,18 +234,15 @@ fn pace(waited: Duration) -> (Duration, bool) {
 /// can find a state in which it must not signal.
 fn kill_when_ended(ended: &mpsc::Receiver<Arc<Shared>>) {
     let Ok(shared) = ended.recv() else { return };
-    let (pid, mut waited) = (shared.child.pid(), Duration::ZERO);
+    let pid = shared.child.pid();
+    let mut reported = false;
+    let started = Instant::now();
     let mut kill = || {
         #[cfg(test)]
         tests::before_kill(pid);
-        while shared.child.peak_memory().is_some() {
-            let _ = shared.child.kill_tree();
-            let (pause, report) = pace(waited);
-            if report {
-                tracing::error!(pid, "extension worker does not end; its slot stays taken");
-            }
-            thread::sleep(pause);
-            waited += pause;
+        while shared.child.try_exit_kind().is_none() {
+            shared.child.try_kill_tree();
+            thread::sleep(pace(pid, &mut reported, started.elapsed()));
         }
     };
     while catch_unwind(AssertUnwindSafe(&mut kill)).is_err() {
@@ -259,6 +293,8 @@ fn watch(shared: Arc<Shared>, sample: Sample, ready: &mpsc::Sender<()>) {
 /// Starts workers. One per daemon, because it owns the slots.
 #[derive(Debug, Clone)]
 pub struct ExtWorkers {
+    #[cfg(test)]
+    pub(crate) pause_start: Option<fleet_core::SessionId>,
     supervisor: Supervisor,
     program: PathBuf,
     slots: Slots,
@@ -280,12 +316,16 @@ impl ExtWorkers {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(Self {
+            #[cfg(test)]
+            pause_start: None,
             supervisor,
             program,
             slots: Slots {
                 workers: Arc::new(Semaphore::new(MAX_WORKERS)),
                 compiles: Arc::new(Semaphore::new(MAX_COMPILES)),
                 compiled: Arc::default(),
+                extensions: Arc::default(),
+                extension: None,
             },
             stop,
             start_limit: START_LIMIT,
@@ -299,6 +339,14 @@ impl ExtWorkers {
 
     /// Starts a worker and compiles `component` in it, in at most [`START_LIMIT`].
     pub async fn start(&self, component: &[u8]) -> Result<Worker, WorkerError> {
+        self.start_for(None, component).await
+    }
+
+    pub(crate) async fn start_for(
+        &self,
+        extension: Option<&CompactString>,
+        component: &[u8],
+    ) -> Result<Worker, WorkerError> {
         let deadline = Instant::now() + self.start_limit;
         let ended = |cause| WorkerError::Ended {
             cause,
@@ -312,7 +360,7 @@ impl ExtWorkers {
         }) {
             return Err(WorkerError::EarlierWorker);
         }
-        let slots = self.slots.take().ok_or(WorkerError::Busy)?;
+        let slots = self.slots.take(extension).ok_or(WorkerError::Busy)?;
         let taken = slots.clone();
         // A start that ends early cancels the launch and ends the worker.
         let (workers, stop) = (self.clone(), self.stop.child_token());
@@ -333,6 +381,11 @@ impl ExtWorkers {
         let worker = launched.ok().and_then(Result::ok).flatten();
         let mut worker = worker.ok_or(failure)?;
         worker.upload(component).await?;
+        #[cfg(test)]
+        if let Some(id) = self.pause_start {
+            crate::ext_scope::tests::DURING_START.pause(id).await;
+            worker.pause = Some(id);
+        }
         slots.compile_ended();
         cancel.disarm();
         Ok(worker)
@@ -356,14 +409,24 @@ fn launch(
     let (supervisor, sample) = (&workers.supervisor, workers.sample);
     let (notify, mut started) = oneshot::channel();
     let child = supervisor.spawn_guarded_with_env_removals(spec, None, Some(notify), |start| {
+        #[cfg(all(test, target_os = "linux"))]
+        tests::before_spawn(&stop);
+        if stop.is_cancelled() || Instant::now() >= deadline {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         start();
         Ok(())
     });
     // The notice, not the result, says whether a process exists.
+    let released = CancellationToken::new();
     if let Ok(started) = started.try_recv() {
+        let notice = released.clone();
         tokio::spawn(async move {
             if started.reaped.await.is_ok() {
+                #[cfg(test)]
+                tests::before_release(started.pid).await;
                 slots.worker_gone();
+                notice.cancel();
             }
         });
     } else {
@@ -403,10 +466,13 @@ fn launch(
     guard.1 = None;
     Some(Worker {
         shared,
+        released,
         stdin: Some(stdin),
         stdout,
         input: BytesMut::new(),
         id: 0,
+        #[cfg(test)]
+        pause: None,
     })
 }
 
@@ -435,11 +501,14 @@ fn expected(op: &Value, reply: &Value) -> bool {
 #[derive(Debug)]
 pub struct Worker {
     shared: Arc<Shared>,
+    released: CancellationToken,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     input: BytesMut,
     /// The id of the last request.
     id: u64,
+    #[cfg(test)]
+    pub(crate) pause: Option<fleet_core::SessionId>,
 }
 
 impl Drop for Worker {
@@ -449,6 +518,14 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    pub(crate) fn ended(&self) -> bool {
+        self.shared.stop.is_cancelled() || self.shared.child.try_exit_kind().is_some()
+    }
+
+    pub(crate) fn end_notice(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.shared.stop.clone().cancelled_owned()
+    }
+
     async fn upload(&mut self, component: &[u8]) -> Result<(), WorkerError> {
         let sha256 = HEXLOWER.encode(&Sha256::digest(component));
         let begin = json!({"op": "begin", "size": component.len(), "sha256": sha256});
@@ -457,7 +534,7 @@ impl Worker {
             .map(|chunk| json!({"op": "chunk", "data": BASE64.encode(chunk)}));
         let compile = json!({"op": "compile"});
         for request in std::iter::once(begin).chain(chunks).chain([compile]) {
-            let reply = self.request(&request).await?;
+            let reply = self.request(&request, None).await?;
             if reply != json!({"ok": true}) {
                 return Err(WorkerError::Refused(reply));
             }
@@ -468,15 +545,27 @@ impl Worker {
     /// Sends one `open`, `invoke` or `close` and returns the reply, also an error
     /// reply of the worker. If this future is dropped, the worker ends.
     pub async fn exchange(&mut self, request: &Value) -> Result<Value, WorkerError> {
+        self.guarded(request, None).await
+    }
+
+    pub(crate) async fn guarded(
+        &mut self,
+        request: &Value,
+        caller: Option<&crate::ext_scope::CallerCheck<'_>>,
+    ) -> Result<Value, WorkerError> {
         self.shared.state.lock().deadline = Some(Instant::now() + EXCHANGE_LIMIT);
-        let reply = self.request(request).await?;
+        let reply = self.request(request, caller).await?;
         if reply["error"] == "protocol" {
             self.shared.end(End::Protocol);
         }
         Ok(reply)
     }
 
-    async fn request(&mut self, request: &Value) -> Result<Value, WorkerError> {
+    async fn request(
+        &mut self,
+        request: &Value,
+        caller: Option<&crate::ext_scope::CallerCheck<'_>>,
+    ) -> Result<Value, WorkerError> {
         let shared = Arc::clone(&self.shared);
         let mut guard = EndOnDrop(Arc::clone(&shared), Some(End::Stopped));
         let mut sent = 0;
@@ -489,15 +578,17 @@ impl Worker {
         }
         let answer = tokio::select! {
             biased;
-            answer = self.transfer(request, &mut sent) => answer,
+            answer = self.transfer(request, &mut sent, caller) => answer,
             cause = shared.overdue() => Err(cause),
         };
         let mut state = shared.state.lock();
         let result = state.take(|| {
-            let answer = answer?;
+            let Some(answer) = answer? else {
+                return Ok(None);
+            };
             self.silent()?;
             let good = answer.id == self.id && expected(&request["op"], &answer.reply);
-            good.then_some(answer.reply).ok_or(End::Protocol)
+            good.then_some(Some(answer.reply)).ok_or(End::Protocol)
         });
         // The clock of a start runs until the compile ends.
         if result.is_ok() && request["op"] != "begin" && request["op"] != "chunk" {
@@ -507,7 +598,9 @@ impl Worker {
         match result {
             Ok(reply) => {
                 guard.1 = None;
-                Ok(reply)
+                reply.ok_or(WorkerError::Denied {
+                    may_have_run: false,
+                })
             }
             Err(cause) => Err(error(shared.end(cause), sent)),
         }
@@ -519,12 +612,15 @@ impl Worker {
         if waiting > 0 || !self.input.is_empty() {
             return Err(End::Protocol);
         }
-        let mut output = [PollFd::new(&self.stdout, PollFlags::IN)];
-        let open = poll(&mut output, Some(&Timespec::default())) == Ok(0);
-        open.then_some(()).ok_or(End::WorkerEnded)
+        poll_output(&self.stdout)
     }
 
-    async fn transfer(&mut self, request: &Value, sent: &mut usize) -> Result<Answer, End> {
+    async fn transfer(
+        &mut self,
+        request: &Value,
+        sent: &mut usize,
+        caller: Option<&crate::ext_scope::CallerCheck<'_>>,
+    ) -> Result<Option<Answer>, End> {
         self.silent()?;
         self.id += 1;
         let request = json!({"id": self.id, "request": request});
@@ -536,12 +632,29 @@ impl Worker {
             .map_err(|_| End::Protocol)?;
         let stdin = self.stdin.as_mut().ok_or(End::Stopped)?;
         while !output.is_empty() {
-            let count = stdin.write(&output).await.map_err(|_| End::WorkerEnded)?;
+            let write = if let Some(check) = caller.filter(|_| *sent == 0) {
+                let result = check
+                    .run(|cx| Pin::new(&mut *stdin).poll_write(cx, &output[..1]))
+                    .await;
+                let Some(result) = result else {
+                    return Ok(None);
+                };
+                result
+            } else {
+                stdin.write(&output).await
+            };
+            let count = write.map_err(|_| End::WorkerEnded)?;
             if count == 0 {
                 return Err(End::WorkerEnded);
             }
             *sent += count;
             output.advance(count);
+        }
+        #[cfg(test)]
+        if request["request"]["op"] != "close"
+            && let Some(id) = self.pause.take()
+        {
+            crate::ext_scope::tests::AFTER_WRITE.pause(id).await;
         }
         loop {
             if let Some(frame) = codec.decode(&mut self.input).map_err(|_| End::Protocol)? {
@@ -549,7 +662,9 @@ impl Worker {
                 if frame.codec != Codec::Json || !frame.payload.starts_with(b"{") {
                     return Err(End::Protocol);
                 }
-                return serde_json::from_slice(&frame.payload).map_err(|_| End::Protocol);
+                return serde_json::from_slice(&frame.payload)
+                    .map(Some)
+                    .map_err(|_| End::Protocol);
             }
             let count = self.stdout.read_buf(&mut self.input).await;
             if count.map_err(|_| End::WorkerEnded)? == 0 {
@@ -558,14 +673,13 @@ impl Worker {
         }
     }
 
-    /// Closes the input, waits for the exit, then uses the shutdown ladder.
+    /// Closes the input and waits at most one drain interval for the slot.
     pub async fn stop(mut self) {
         self.stdin = None;
-        let _ = tokio::time::timeout(DRAIN_LIMIT, self.shared.child.wait()).await;
-        let _ = self.shared.child.shutdown(ShutdownLadder::default()).await;
+        let _ = tokio::time::timeout(DRAIN_LIMIT, self.released.cancelled()).await;
     }
 }
 
 #[cfg(test)]
 #[path = "ext_worker_tests.rs"]
-mod tests;
+pub(crate) mod tests;

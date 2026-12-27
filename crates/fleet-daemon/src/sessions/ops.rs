@@ -645,7 +645,7 @@ impl Env {
                                         Command::HandoffPark(Box::new(HandoffParkCmd {
                                             pending,
                                             attachments: !input.attachments.is_empty(),
-                                            guard: plan.guard.clone(),
+                                            guard: plan.restart_guard(),
                                             reply,
                                         }))
                                     })
@@ -676,10 +676,7 @@ impl Env {
                             };
                             match parked {
                                 Ok(()) => {}
-                                Err(e)
-                                    if continuation
-                                        && e.unsent_cause == Some(UnsentCause::Superseded) =>
-                                {
+                                Err(e) if e.unsent_cause == Some(UnsentCause::Superseded) => {
                                     return Err(e);
                                 }
                                 Err(e) if e.code == fleet_protocol::error::ErrorCode::Conflict => {
@@ -1143,7 +1140,7 @@ impl Env {
             matches!(&plan.dispatch_fence, Some(fence) if fence.capacity.is_some());
         let prepared = if capacity_retry {
             PreparedTurn::unchanged(input)
-        } else if plan.held_first() {
+        } else if plan.held_first() && plan.usage_stop.is_none() {
             self.prepare_restart_turn(id, input, ceiling)
         } else {
             let receiver = (session.parent.is_none(), false);

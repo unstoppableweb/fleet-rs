@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use fleet_core::endpoint::{
     EndpointApi, EndpointAuth, EndpointCompat, EndpointProfile, EndpointVia,
 };
-use fleet_core::event::{EventKind, ItemBody, Role, TurnInput};
+use fleet_core::event::{ContentBlock, EventKind, ItemBody, Role, TurnInput};
 use fleet_core::model::{
     HarnessKind, HarnessRef, Interruption, InterruptionCause, PermissionMode, SendOptions,
     SessionStateKind, UsageLimitKind, UsageLimitStop,
@@ -852,6 +852,140 @@ async fn final_record(kernel: &Kernel, id: ScheduledSendId) -> ScheduledSend {
         send.state.is_terminal().then_some(send)
     })
     .await
+}
+
+// A record from before Fleet stored the creator does not say who made it. With
+// a file it is refused, and the reason says what to do. Without one it is sent.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheduled_file_without_a_recorded_creator_is_refused() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let target = session(&kernel, cwd.path()).await;
+    let row = kernel.sessions.get(target).await.unwrap();
+    kernel.shutdown().await;
+    let note = cwd.path().canonicalize().unwrap().join("note.txt");
+    std::fs::write(&note, b"note").unwrap();
+    // Two due times: Fleet sends one message to a session at a time, and one
+    // that must wait stays in line until the clock moves again.
+    let mut with_file = seeded_client_send(&row, Timestamp(T0.0 + 60_000));
+    let plain = seeded_client_send(&row, Timestamp(T0.0 + 120_000));
+    with_file.input = TurnInput::text("see note")
+        .with_attachments([fleet_core::attachment::AttachmentRequest::new(note)]);
+    let sends = vec![with_file.clone(), plain.clone()];
+    seed_scheduled_rows(home.path(), Vec::new(), sends).await;
+
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    clock.advance(MINUTE);
+    let failed = final_record(&kernel, with_file.id).await;
+    assert_eq!(failed.state, ScheduledState::Failed, "{failed:?}");
+    let error = failed.error.unwrap();
+    assert_eq!(error.code, "unauthorized");
+    assert!(
+        error.message.contains("ask the person to send it again"),
+        "{}",
+        error.message
+    );
+    clock.advance(MINUTE);
+    let sent = final_record(&kernel, plain.id).await;
+    assert_eq!(sent.state, ScheduledState::Sent, "{sent:?}");
+    assert_eq!(turns_started(&kernel, target).await, [sent.turn.unwrap()]);
+    kernel.shutdown().await;
+}
+
+// An agent needs full access when it schedules a file and again when the send
+// is due. The refusal is the same when the file is gone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scheduled_file_needs_full_access_at_creation_and_at_delivery() {
+    const REFUSED: &str = "This caller cannot attach a file by path.";
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let target = session(&kernel, cwd.path()).await;
+    let creator = session_with_mode(&kernel, cwd.path(), PermissionMode::FullAccess).await;
+    let process = current_process();
+    let _binding = kernel.deps.credentials.bind_process(
+        process.pid,
+        process.start_time,
+        creator,
+        PermissionMode::FullAccess,
+    );
+    // A second session of the same process. It is closed before the first send
+    // is due: its recorded mode still counts.
+    let closed = session_with_mode(&kernel, cwd.path(), PermissionMode::FullAccess).await;
+    let closed_binding = kernel.deps.credentials.bind_process(
+        process.pid,
+        process.start_time,
+        closed,
+        PermissionMode::FullAccess,
+    );
+    let note = cwd.path().canonicalize().unwrap().join("note.txt");
+    std::fs::write(&note, b"note").unwrap();
+    let ctx = session_ctx(creator, process);
+    let schedule = async |path: &Path, due: i64| {
+        let input = TurnInput::text("see note")
+            .with_attachments([fleet_core::attachment::AttachmentRequest::new(path)]);
+        let (options, due) = (SendOptions::default(), Timestamp(T0.0 + due));
+        kernel
+            .scheduled
+            .schedule(&ctx, target, input, options, due, None)
+            .await
+    };
+    let allowed = schedule(&note, 60_000).await.unwrap();
+    let narrowed = schedule(&note, 120_000).await.unwrap();
+    drop(closed_binding);
+    kernel.sessions.stop(closed).await.unwrap();
+    clock.advance(MINUTE);
+    let sent = final_record(&kernel, allowed.id).await;
+    assert_eq!(sent.state, ScheduledState::Sent, "{sent:?}");
+    wait_for("the first turn to end", || async {
+        let row = kernel.sessions.get(target).await.unwrap();
+        let ended = row.last_turn.as_ref().map(|last| last.turn) == sent.turn;
+        (ended && row.state == fleet_core::model::SessionState::Idle).then_some(())
+    })
+    .await;
+    kernel.sessions.park(target).await.unwrap();
+
+    kernel
+        .sessions
+        .update_settings(
+            creator,
+            fleet_core::Change::Keep,
+            fleet_core::Change::Keep,
+            Some(PermissionMode::Ask),
+            None,
+        )
+        .await
+        .unwrap();
+    for path in [note.clone(), cwd.path().join("missing.txt")] {
+        let refused = schedule(&path, 180_000).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidRequest);
+        assert!(refused.message.starts_with(REFUSED), "{refused}");
+    }
+    std::fs::remove_file(&note).unwrap();
+    let mut sub = subscribe(&kernel);
+    clock.advance(MINUTE);
+    let failed = final_record(&kernel, narrowed.id).await;
+    assert_eq!(failed.state, ScheduledState::Failed, "{failed:?}");
+    let error = failed.error.unwrap();
+    assert_eq!(error.code, "invalid_request");
+    assert!(error.message.starts_with(REFUSED), "{}", error.message);
+    assert_eq!(turns_started(&kernel, target).await.len(), 1);
+    // The agent that made the send is told why.
+    let notice = event_value(&mut sub, |body| match body {
+        EventBody::Session { event, .. } if event.session == creator => match &event.kind {
+            EventKind::Notice { notice } if notice.code == "scheduled_send_failed" => {
+                Some(notice.message.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+    .await;
+    assert!(notice.contains(REFUSED), "{notice}");
+    kernel.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -2423,27 +2557,110 @@ async fn a_creator_narrowed_while_its_send_waits_for_admission_opens_no_harness(
         [(
             creator_session,
             format!(
-                "Scheduled message {} to {b} (from an agent) was not sent: {reason}. \
-                 You can send it again.",
+                "Scheduled message {} to {b} was not sent: {reason}. \
+                 Look at the scheduled send before you send it again.",
                 send.id
             )
         )]
     );
-    // Its agent reads the same text in a turn of its own.
-    let read = wait_for("the turn of the creator", || async {
+    // Its agent reads the same text in one turn of its own.
+    assert_eq!(
+        turns_of(&kernel, creator_session).await,
+        [notices[0].1.as_str()]
+    );
+    kernel.shutdown().await;
+}
+
+/// The texts of the turns of `session`, when it has some and is idle again.
+async fn turns_of(kernel: &Kernel, session: SessionId) -> Vec<String> {
+    wait_for("the turns are over", || async {
         let page = fleet_protocol::PageRequest::default();
-        let page = kernel.sessions.transcript(creator_session, page);
-        let mut items = page.await.unwrap().items.into_iter();
-        items.find_map(|item| match item.body {
+        let page = kernel.sessions.transcript(session, page).await.unwrap();
+        let texts = page.items.into_iter().filter_map(|item| match item.body {
             ItemBody::Message {
                 role: Role::User,
                 content,
             } => Some(content),
             _ => None,
-        })
+        });
+        let texts = texts.map(|content| {
+            let [ContentBlock::Text { text }] = content.as_slice() else {
+                panic!("one text: {content:?}");
+            };
+            text.clone()
+        });
+        let texts: Vec<_> = texts.collect();
+        let row = kernel.sessions.get(session).await.unwrap();
+        let idle = row.state == fleet_core::model::SessionState::Idle;
+        (idle && !texts.is_empty()).then_some(texts)
     })
-    .await;
-    assert_eq!(read, TurnInput::text(notices[0].1.clone()).content);
+    .await
+}
+
+/// Two messages of an agent get another text and fail. After an edit of a person
+/// the agent hears nothing. After an edit of another session it reads that the
+/// message was not sent, and no word of any text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_reads_no_words_of_a_scheduled_send_that_failed() {
+    let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let clock = ManualClock::new(T0);
+    let kernel = open(home.path(), Arc::clone(&clock)).await;
+    let creator = session_with_mode(&kernel, cwd.path(), PermissionMode::Ask).await;
+    let other = session_with_mode(&kernel, cwd.path(), PermissionMode::Ask).await;
+    let target = session_with_mode(&kernel, cwd.path(), PermissionMode::Ask).await;
+    let process = current_process();
+    let bind = |session| {
+        let (pid, start, mode) = (process.pid, process.start_time, PermissionMode::Ask);
+        let credentials = &kernel.deps.credentials;
+        credentials.bind_process(pid, start, session, mode)
+    };
+    let _bindings = [bind(creator), bind(other)];
+    let agent = session_ctx(creator, process);
+    let mut sends = Vec::new();
+    for (minute, editor, words) in [
+        (1, caller_ctx(Caller::Person), "words of the person"),
+        (2, session_ctx(other, process), "words of another session"),
+    ] {
+        let due = Timestamp(T0.0 + minute * 60_000);
+        let send = request_schedule(&kernel, &agent, target, "first words", due).await;
+        let edit = RequestBody::UpdateScheduledSend {
+            id: send.id,
+            due_at: None,
+            text: Some(words.into()),
+            expected_revision: None,
+        };
+        kernel.handle(&editor, edit).await.unwrap();
+        sends.push(send.id);
+    }
+    kernel.sessions.stop(target).await.unwrap();
+    let mut reason = String::new();
+    for (id, hears) in [(sends[0], None), (sends[1], Some(creator))] {
+        clock.advance(MINUTE);
+        let record = final_record(&kernel, id).await;
+        assert_eq!(record.state, ScheduledState::Failed);
+        let Some(ScheduledCreator::Session { notify, .. }) = record.creator else {
+            panic!("an agent made the send");
+        };
+        assert_eq!(notify, hears);
+        reason = record.error.unwrap().message;
+    }
+    let line = format!(
+        "Scheduled message {} to {target} was not sent: {reason}. \
+         Look at the scheduled send before you send it again.",
+        sends[1]
+    );
+    assert_eq!(turns_of(&kernel, creator).await, [line.as_str()]);
+    let page = fleet_protocol::PageRequest::default();
+    let page = kernel.sessions.transcript(creator, page).await.unwrap();
+    let all = format!("{:?}", page.items);
+    assert!(!all.contains(&sends[0].to_string()), "{all}");
+    for words in [
+        "first words",
+        "words of the person",
+        "words of another session",
+    ] {
+        assert!(!all.contains(words), "{all}");
+    }
     kernel.shutdown().await;
 }
 
@@ -7232,9 +7449,10 @@ async fn recurring_failure_notices_reset_on_success_and_report_deletion() {
             let message = error.unwrap().message;
             assert!(message.contains(reason), "{message}");
             if index != 1 {
-                let what = format!("{} to {target} (from one of two sessions)", send.id);
                 let text = format!(
-                    "Scheduled message {what} was not sent: {message}. You can send it again."
+                    "Scheduled message {} to {target} was not sent: {message}. \
+                     Look at the scheduled send before you send it again.",
+                    send.id
                 );
                 expected.push((creator_session, text));
             }

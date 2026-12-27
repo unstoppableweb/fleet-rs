@@ -1,21 +1,103 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
-use fleet_core::plugins::ExtensionOperation;
+use compact_str::CompactString;
+use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
-use serde_json::Value;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::credentials::ToolRetry;
 use crate::ctx::RequestCtx;
+use crate::ext_worker::{ExtWorkers, Worker, WorkerError};
 use crate::{Kernel, ServiceError, ServiceResult};
 
 struct Admission {
     session: u64,
-    activation: u64,
+    scope: Arc<Scope>,
     component: Bytes,
     tool: String,
     arguments: String,
+}
+
+pub(crate) struct Scope {
+    activation: u64,
+    approval: ExtensionConsent,
+    gate: Mutex<()>,
+    retired: CancellationToken,
+}
+
+impl Scope {
+    fn retire(&self) {
+        let _gate = self.gate.lock();
+        self.retired.cancel();
+    }
+
+    fn matches(&self, next: &ExtensionConsent) -> bool {
+        !next.stale
+            && next.stamp.pending_from.is_none()
+            && next.is_supported()
+            && self.approval.digest == next.digest
+            && self.approval.grants == next.grants
+            && self.approval.mode.as_str() == next.mode.as_str()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Scopes(Mutex<Vec<Arc<Scope>>>);
+
+impl Scopes {
+    pub(crate) fn bind(
+        &self,
+        approval: &ExtensionConsent,
+        activation: Option<u64>,
+    ) -> Option<Arc<Scope>> {
+        let mut scopes = self.0.lock();
+        if let Some(scope) = scopes.iter().find(|scope| scope.approval.id == approval.id) {
+            return scope.matches(approval).then(|| Arc::clone(scope));
+        }
+        let scope = Arc::new(Scope {
+            activation: activation?,
+            approval: approval.clone(),
+            gate: Mutex::new(()),
+            retired: CancellationToken::new(),
+        });
+        scopes.push(Arc::clone(&scope));
+        Some(scope)
+    }
+
+    /// An unchanged approval keeps its scope. Retirement precedes the write,
+    /// so even a failed withdrawal can end a scope without changing consent.
+    pub(crate) fn retain(&self, selection: &PluginSelection) {
+        self.0.lock().retain(|scope| {
+            let id = &scope.approval.id;
+            let keep = selection.is_enabled(id)
+                && selection
+                    .consent(id)
+                    .is_some_and(|next| scope.matches(next));
+            if !keep {
+                scope.retire();
+            }
+            keep
+        });
+    }
+
+    pub(crate) fn close(&self) {
+        for scope in self.0.lock().drain(..) {
+            scope.retire();
+        }
+    }
+}
+
+impl Drop for Scopes {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 fn refused() -> ServiceError {
@@ -28,10 +110,13 @@ impl Kernel {
         ctx: &RequestCtx,
         extension: &str,
         mut epoch: u64,
-    ) -> ServiceResult<(PluginRef, Vec<String>)> {
+        activation: Option<u64>,
+    ) -> ServiceResult<(PluginRef, Arc<Scope>)> {
         let mut refreshes = 0;
         loop {
-            let result = self.extension_at_epoch(ctx, extension, epoch).await;
+            let result = self
+                .extension_at_epoch(ctx, extension, epoch, activation)
+                .await;
             #[cfg(test)]
             if result.is_err()
                 && let Some(&id) = ctx.caller.session()
@@ -58,7 +143,8 @@ impl Kernel {
         ctx: &RequestCtx,
         extension: &str,
         epoch: u64,
-    ) -> ServiceResult<Option<(PluginRef, Vec<String>)>> {
+        activation: Option<u64>,
+    ) -> ServiceResult<Option<(PluginRef, Arc<Scope>)>> {
         let id = *ctx.caller.session().ok_or_else(refused)?;
         let plugins = &self.deps.plugins;
         let _guard = plugins.selection_lock().lock_owned().await;
@@ -105,7 +191,12 @@ impl Kernel {
             ));
         }
         let plugin = crate::plugins::plugin_ref(&entry)?;
-        Ok(Some((plugin, approval.grants.clone())))
+        let generation = ctx.tool_credential_generation.ok_or_else(refused)?;
+        let scope = self
+            .sessions
+            .extension_scope(id, generation, approval, activation)
+            .ok_or_else(refused)?;
+        Ok(Some((plugin, scope)))
     }
 
     async fn admit_extension(
@@ -121,13 +212,21 @@ impl Kernel {
             return Err(refused());
         }
         let epoch = self.deps.credentials.authority_generation();
-        let approved = self.approved_extension(ctx, extension, epoch).await?;
+        let activation = NEXT_ACTIVATION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| refused())?;
+        let approved = self
+            .approved_extension(ctx, extension, epoch, Some(activation))
+            .await?;
         let store = self.deps.plugins.store().clone();
         let name = extension.to_owned();
         let requested = tool.to_owned();
         let (component, tool, approved) = tokio::task::spawn_blocking(move || {
-            let (plugin, grants) = &approved;
-            let component = store.extension_tool(plugin, &name, grants, &requested)?;
+            let (plugin, scope) = &approved;
+            let component =
+                store.extension_tool(plugin, &name, &scope.approval.grants, &requested)?;
             Some((component, requested, approved))
         })
         .await
@@ -137,17 +236,13 @@ impl Kernel {
         if let Some(&id) = ctx.caller.session() {
             tests::BEFORE_RECHECK.pause(id).await;
         }
-        if self.approved_extension(ctx, extension, epoch).await? != approved {
+        let (plugin, scope) = self.approved_extension(ctx, extension, epoch, None).await?;
+        if plugin != approved.0 || !Arc::ptr_eq(&scope, &approved.1) {
             return Err(refused());
         }
-        let activation = NEXT_ACTIVATION
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
-            .map_err(|_| refused())?;
         Ok(Admission {
             session,
-            activation,
+            scope,
             component,
             tool,
             arguments: arguments.to_string(),
@@ -155,6 +250,233 @@ impl Kernel {
     }
 }
 
+pub(crate) struct CallerCheck<'a> {
+    kernel: &'a Kernel,
+    ctx: &'a RequestCtx,
+    scope: &'a Scope,
+}
+
+impl CallerCheck<'_> {
+    pub(crate) async fn run<T>(
+        &self,
+        mut action: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> Option<T> {
+        let ctx = self.ctx;
+        let epoch = Kernel::full_access_authority(&self.kernel.reach, &ctx.caller)
+            .await
+            .ok()?;
+        let mut retry = ToolRetry::default();
+        std::future::poll_fn(|cx| {
+            let checked = retry.poll(cx, refused, |retry, cx| {
+                let Some(recheck) = ctx.list_peer.and_then(|peer| peer.sample(&ctx.caller)) else {
+                    return Ok(None);
+                };
+                self.kernel.sessions.with_full_access_caller(
+                    retry,
+                    &ctx.caller,
+                    ctx.tool_credential_generation,
+                    epoch,
+                    false,
+                    |_, _, grant| {
+                        let _gate = self.scope.gate.try_lock()?;
+                        (grant
+                            && !ctx.cancel.is_cancelled()
+                            && !self.scope.retired.is_cancelled()
+                            && recheck())
+                        .then(|| action(cx))
+                    },
+                )
+            });
+            match ready!(checked) {
+                Ok(Some(poll)) => poll.map(Some),
+                _ => Poll::Ready(None),
+            }
+        })
+        .await
+    }
+}
+
+/// Let a sent call finish only while the guest cannot affect files, the network,
+/// processes, secrets or other sessions. Revisit before adding such a host call.
+#[derive(Default)]
+struct Dispatch(Arc<AsyncMutex<Option<Running>>>);
+
+struct Running {
+    extension: CompactString,
+    digest: String,
+    worker: Worker,
+    stores: Vec<Store>,
+}
+
+struct Store {
+    #[cfg(test)]
+    watcher: Option<tokio::sync::oneshot::Receiver<()>>,
+    key: Value,
+    retired: CancellationToken,
+    _end: tokio_util::sync::DropGuard,
+}
+
+impl Running {
+    async fn close_retired(&mut self) -> Result<(), WorkerError> {
+        while let Some(index) = self
+            .stores
+            .iter()
+            .position(|store| store.retired.is_cancelled())
+        {
+            let key = &self.stores[index].key;
+            let reply = self
+                .worker
+                .exchange(&json!({"op": "close", "scope": key}))
+                .await?;
+            if reply["ok"] != true {
+                return Err(WorkerError::Refused(reply));
+            }
+            self.stores.swap_remove(index);
+        }
+        Ok(())
+    }
+}
+
+impl Dispatch {
+    fn remove_ended(slot: &mut Option<Running>) {
+        slot.take_if(|running| running.worker.ended());
+    }
+
+    fn watch_end(&self, worker: &Worker) {
+        let slot = Arc::downgrade(&self.0);
+        let notice = worker.end_notice();
+        tokio::spawn(async move {
+            notice.await;
+            if let Some(slot) = slot.upgrade() {
+                Self::remove_ended(&mut *slot.lock().await);
+            }
+        });
+    }
+
+    fn watch(&self, key: Value, scope: &Scope) -> Store {
+        let slot = Arc::downgrade(&self.0);
+        let retired = scope.retired.child_token();
+        let wait = retired.clone();
+        #[cfg(test)]
+        let (done, watcher) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            wait.cancelled().await;
+            if let Some(slot) = slot.upgrade()
+                && let Some(running) = slot.lock().await.as_mut()
+            {
+                let _ = running.close_retired().await;
+            }
+            #[cfg(test)]
+            let _ = done.send(());
+        });
+        Store {
+            #[cfg(test)]
+            watcher: Some(watcher),
+            key,
+            _end: retired.clone().drop_guard(),
+            retired,
+        }
+    }
+
+    async fn invoke(
+        &self,
+        workers: &ExtWorkers,
+        kernel: &Kernel,
+        ctx: &RequestCtx,
+        call: Admission,
+    ) -> Result<Value, WorkerError> {
+        let denied = WorkerError::Denied {
+            may_have_run: false,
+        };
+        let key = json!({"session": call.session, "activation": call.scope.activation});
+        let request = json!({"op": "invoke", "scope": key,
+            "operation": {"op": "call-tool", "name": call.tool, "arguments_json": call.arguments}});
+        let frame = json!({"id": u64::MAX, "request": request});
+        if frame.to_string().len() >= fleet_protocol::extension::MAX_FRAME {
+            return Err(denied);
+        }
+        let caller = CallerCheck {
+            kernel,
+            ctx,
+            scope: &call.scope,
+        };
+        let mut slot = self.0.lock().await;
+        if ctx.tool_credential_generation != Some(call.session)
+            || caller.run(|_| Poll::Ready(())).await.is_none()
+        {
+            return Err(denied);
+        }
+        Self::remove_ended(&mut slot);
+        let approval = &call.scope.approval;
+        if slot
+            .as_ref()
+            .is_some_and(|old| old.extension != approval.id)
+        {
+            return Err(denied);
+        }
+        if let Some(old) = slot.take_if(|old| old.digest != approval.digest) {
+            drop(old.stores);
+            old.worker.stop().await;
+            if caller.run(|_| Poll::Ready(())).await.is_none() {
+                return Err(denied);
+            }
+        }
+        let running = if let Some(running) = slot.as_mut() {
+            running
+        } else {
+            let worker = workers
+                .start_for(Some(&approval.id), &call.component)
+                .await?;
+            self.watch_end(&worker);
+            slot.insert(Running {
+                extension: approval.id.clone(),
+                digest: approval.digest.clone(),
+                worker,
+                stores: Vec::new(),
+            })
+        };
+        let result = self.exchange(running, caller, key, &request).await;
+        Self::remove_ended(&mut slot);
+        result
+    }
+
+    async fn exchange(
+        &self,
+        running: &mut Running,
+        caller: CallerCheck<'_>,
+        key: Value,
+        request: &Value,
+    ) -> Result<Value, WorkerError> {
+        running.close_retired().await?;
+        if !running.stores.iter().any(|store| store.key == key) {
+            let open = json!({"op": "open", "scope": key});
+            let reply = running.worker.guarded(&open, Some(&caller)).await?;
+            if reply["ok"] != true {
+                return Err(WorkerError::Refused(reply));
+            }
+            running.stores.push(self.watch(key.clone(), caller.scope));
+        }
+        #[cfg(test)]
+        if let Some(&id) = caller.ctx.caller.session() {
+            tests::BEFORE_WRITE.pause(id).await;
+            running.worker.pause = Some(id);
+        }
+        let reply = running.worker.guarded(request, Some(&caller)).await?;
+        if reply["error"] == "trap" {
+            running.stores.retain(|store| store.key != key);
+        }
+        #[cfg(test)]
+        if let Some(&id) = caller.ctx.caller.session() {
+            tests::AFTER_REPLY.pause(id).await;
+        }
+        caller
+            .run(|_| Poll::Ready(()))
+            .await
+            .ok_or(WorkerError::Denied { may_have_run: true })?;
+        Ok(reply)
+    }
+}
+
 #[cfg(test)]
 #[path = "ext_scope_tests.rs"]
-mod tests;
+pub(crate) mod tests;

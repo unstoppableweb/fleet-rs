@@ -77,6 +77,24 @@ pub(super) struct PluginState {
 }
 
 impl super::SessionManager {
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn extension_scope(
+        &self,
+        id: SessionId,
+        generation: u64,
+        approval: &fleet_core::plugins::ExtensionConsent,
+        activation: Option<u64>,
+    ) -> Option<Arc<crate::ext_scope::Scope>> {
+        let live = self.env.index.live(id)?;
+        let _claim = live.job_claim();
+        if live.credential_generation != Some(generation)
+            || live.phase() == super::index::Phase::Closing
+        {
+            return None;
+        }
+        live.scopes.bind(approval, activation)
+    }
+
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn close_started_gate(&self) -> &crate::test_gate::Gate {
         &self.env.close_started_gate
@@ -93,6 +111,16 @@ impl super::SessionManager {
     pub(crate) fn invalidate_mcp_list(&self, id: SessionId) {
         if let Some(live) = self.env.index.live(id) {
             *live.plugins.list_epoch.lock() += 1;
+        }
+    }
+
+    pub(crate) fn selection_changing(&self, id: SessionId, selection: &PluginSelection) {
+        self.invalidate_mcp_list(id);
+        #[cfg(not(all(feature = "ext-host", any(target_os = "linux", target_os = "macos"))))]
+        let _ = selection;
+        #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+        if let Some(live) = self.env.index.live(id) {
+            live.scopes.retain(selection);
         }
     }
 
