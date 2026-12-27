@@ -22,6 +22,7 @@ expression: "serde_json::to_string_pretty(&welcome).unwrap()"
         "apply_import",
         "attach_worktree",
         "attach_worktrees",
+        "background_command",
         "background_job",
         "call_session_mcp_tool",
         "cancel_canopy_sign_in",

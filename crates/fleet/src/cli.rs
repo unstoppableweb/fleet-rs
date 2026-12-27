@@ -61,6 +61,8 @@ pub(crate) enum Command {
     ///
     /// Under Fleet's worktree root or in an attached checkout, use a session
     /// bound to that worktree. Other directories need no checkout.
+    /// A delegate, and a chat with input from outside this computer, cannot
+    /// start one.
     /// Model calls that require Fleet credentials are unavailable in the job.
     /// The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
     /// `-- FOO=1 make test`. A shell profile, hook or earlier export in the
@@ -1022,6 +1024,26 @@ pub(crate) enum RunCommand {
         #[arg(help = "JSON object (default: {}), or - to read it from stdin")]
         arguments: Option<String>,
     },
+    /// Start a command that goes on after your turn, read its result, or stop it.
+    ///
+    /// For a local top-level session with full access, on Linux and macOS. The command runs in
+    /// this folder, which must be in the checkout of the session, with this PATH. It takes argv,
+    /// not a shell: use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
+    /// No message comes at its end: read the status with --get. A restart of Fleet stops it.
+    /// If Fleet says that the job may have started, do not retry. Inspect the worktree.
+    BackgroundCmd {
+        /// Read the status and, after the end, the output.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["argv", "timeout"])]
+        get: Option<String>,
+        /// Ask Fleet to stop the command.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["get", "argv", "timeout"])]
+        stop: Option<String>,
+        /// Stop the command after this time (at most 4h).
+        #[arg(long, value_name = "DURATION", default_value = "30m")]
+        timeout: String,
+        #[arg(last = true, required_unless_present_any = ["get", "stop"])]
+        argv: Vec<String>,
+    },
     /// Call a read-only Fleet tool.
     Tool {
         /// Fleet tool name.
@@ -1038,6 +1060,7 @@ impl std::fmt::Debug for RunCommand {
             Self::Gh { .. } => "Gh(<redacted>)",
             Self::Mcp { .. } => "Mcp(<redacted>)",
             Self::Tool { .. } => "Tool(<redacted>)",
+            Self::BackgroundCmd { .. } => "BackgroundCmd(<redacted>)",
         })
     }
 }

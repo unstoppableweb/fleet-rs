@@ -261,6 +261,7 @@ pub fn authority(body: &RequestBody) -> Authority {
             action: fleet_protocol::request::BackgroundAction::Get { .. },
             ..
         }
+        | R::BackgroundCommand(fleet_protocol::request::BackgroundCommand::Get(_))
         | R::GetSessionUsage { .. }
         | R::GetTranscript { .. }
         | R::OpenSession { .. }
@@ -320,6 +321,7 @@ pub fn authority(body: &RequestBody) -> Authority {
             action: fleet_protocol::request::BackgroundAction::Start { .. },
             ..
         }
+        | R::BackgroundCommand(_)
         | R::UpdateSession { .. }
         | R::UpdateSessionSettings { .. }
         | R::UpdateSessionEndpoint { .. }
