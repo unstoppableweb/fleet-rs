@@ -998,7 +998,7 @@ fn build_antigravity(section: &AntigravitySection, home: &Path) -> AcpAgentConfi
             "Antigravity is unavailable: agy was not found or is not executable"
         );
         agent.unavailable_reason =
-            Some("agy executable not found; install agy and restart fleetd".to_owned());
+            Some("agy executable not found; Antigravity works after agy is installed and the person restarts Fleet".to_owned());
     }
     agent
 }

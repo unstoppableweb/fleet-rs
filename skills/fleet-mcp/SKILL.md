@@ -878,8 +878,8 @@ a failed transcript write alone does not postpone the handoff. Fleet posts a
 fork still needs native history agreement.
 Needs a daemon with `session.handoff`; an older one is refused before anything is sent. A
 force also needs `session.handoff_named_force`: without it, `force: true` is refused before
-anything is sent ("this daemon cannot limit a force to the tasks you name; restart fleetd
-after upgrading"), since an older daemon could stop work nobody was shown.
+anything is sent ("this older daemon cannot limit a force to the tasks you name; it works
+after the person restarts Fleet"), since an older daemon could stop work nobody was shown.
 
 ### Model, effort and speed
 

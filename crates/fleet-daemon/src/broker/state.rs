@@ -1378,8 +1378,6 @@ pub(crate) struct Mail {
     pub(crate) from: SessionId,
     pub(crate) text: String,
     pub(crate) authority: Option<QueuedAuthority>,
-    /// The agent may have it from an earlier send. Never taken back.
-    pub(crate) may_have: bool,
 }
 
 struct MailClaim {
@@ -2377,9 +2375,7 @@ impl State {
             return false;
         }
         if matches!(evidence, MailEvidence::Bind) {
-            if !matches!(claim.phase, MailPhase::Held)
-                || claim.actor.as_ref().is_some_and(|bound| bound != actor)
-            {
+            if !matches!(claim.phase, MailPhase::Held) {
                 return false;
             }
             claim.actor = Some(actor.clone());
@@ -2452,6 +2448,7 @@ impl State {
     }
 
     /// Whether the agent may have the mail of this claim. `None`: an old claim.
+    /// Only this decides if mail may go again.
     pub(super) fn claim_was_sent(&self, to: SessionId, token: Life) -> Option<bool> {
         let claim = self.mail_claims.get(&to).filter(|c| c.token == token)?;
         let refused = Some(MailVerdict::Refused);
@@ -2921,7 +2918,6 @@ mod tests {
                 authority: None,
                 from: d,
                 text: "mail".into(),
-                may_have: false,
             },
             Caps::UNBOUNDED,
         )
@@ -2939,7 +2935,6 @@ mod tests {
                     authority: None,
                     from: d,
                     text: "z".into(),
-                    may_have: false,
                 },
                 Caps::budget(14)
             )
@@ -2961,13 +2956,11 @@ mod tests {
                     authority: None,
                     from: d,
                     text: "a".into(),
-                    may_have: false,
                 },
                 Mail {
                     authority: None,
                     from: d,
                     text: "b".into(),
-                    may_have: false,
                 },
             ],
         );
@@ -3137,7 +3130,6 @@ mod tests {
             authority: None,
             from: d,
             text: text.into(),
-            may_have: false,
         };
         st.push_mail(me, mail("one"), small).unwrap();
         let err = st.push_mail(me, mail("two"), small).unwrap_err();

@@ -672,10 +672,10 @@ async fn an_unresolvable_host_is_dns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_port_is_refused() {
     let rig = rig(RoutingConfig::default()).await;
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // Bound, but it does not listen: it refuses, and nobody else gets the port.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
     assert_refused(
         &rig,
         &format!("http://127.0.0.1:{port}"),

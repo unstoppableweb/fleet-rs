@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::attachments::{InitialCopies, Resolved};
+use crate::broker::MailClaimHandle;
 use crate::ctx::{Caller, HoldPolicy, OpenOrigin};
 use crate::reach::{Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
@@ -622,6 +623,14 @@ impl Env {
                         Err(CallError::Gone) if continuation || plan.scheduled => {
                             return Err(ServiceError::unavailable(
                                 "the session closed before the dispatch verdict was known",
+                            ));
+                        }
+                        // Not again, with any turn ID: a new open would take a new one.
+                        Err(CallError::Gone)
+                            if plan.mail.as_ref().is_some_and(MailClaimHandle::is_spent) =>
+                        {
+                            return Err(ServiceError::unavailable(
+                                "the session closed before the result of the mail was known",
                             ));
                         }
                         // The actor ended (evicted, exited): re-resolve.

@@ -410,7 +410,6 @@ impl Inner {
                 senders: vec![child],
                 followups: Vec::new(),
             }),
-            may_have: false,
         };
         let Some(auth) = &mail.authority else { return };
         let limit = self.reach.queued_sender_floor(child, auth).await;
@@ -1917,8 +1916,7 @@ impl Inner {
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
         let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
-        let failed = sent.as_ref().err();
-        let lost = failed.map(|e| !e.not_sent && e.code != ErrorCode::Unauthorized);
+        let lost = sent.is_err().then_some(false);
         if let Some(idle) = worker.finish(retry, lost, sent_by)
             && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
         {
@@ -1953,6 +1951,12 @@ pub struct MailAttempt {
 }
 
 impl MailClaimHandle {
+    /// Whether this mail may not go again: the agent may have it, or the claim is over.
+    pub(crate) fn is_spent(&self) -> bool {
+        let state = self.inner.state.lock();
+        state.claim_was_sent(self.session, self.token) != Some(false)
+    }
+
     pub(crate) fn bind(self, actor: crate::sessions::MailActor) -> MailAttempt {
         let attempt = MailAttempt {
             claim: self,
@@ -2017,14 +2021,15 @@ struct MailWorker {
 }
 
 impl MailWorker {
-    /// `lost`: the send had no success; `true` when the agent may have the mail.
+    /// `lost`: the send had no success. The claim says whether the agent may have the
+    /// mail, or `true` when nobody saw the end. Such mail never stays, also with `keep`.
     fn finish(&mut self, keep: bool, lost: Option<bool>, by: Option<ActorLife>) -> Option<bool> {
         let token = self.token.take()?;
         let mut st = self.inner.state.lock();
-        let was_sent = st.claim_was_sent(self.session, token)?;
-        let head = st.mail.get_mut(&self.session)?.front_mut()?;
-        head.may_have |= was_sent || lost == Some(true);
-        let lost = lost.filter(|_| !keep).map(|may| (head.clone(), may));
+        let may_have = st.claim_was_sent(self.session, token)? || lost == Some(true);
+        let keep = keep && !may_have;
+        let head = st.mail.get(&self.session)?.front()?;
+        let lost = lost.filter(|_| !keep).map(|_| (head.clone(), may_have));
         let idle = st.finish_mail(self.session, token, keep)?;
         self.inner.tell_senders(self.session, Vec::from_iter(lost));
         if let Some(actor) = by {
@@ -2061,15 +2066,11 @@ impl TurnClaim for MailWorker {
         let actor = self.receipt_actor.take().filter(|_| wake_tail);
         let _ = self.finish(false, Some(true), actor);
     }
-
-    fn restore_after_unknown_dispatch(self: Box<Self>) {
-        self.retire_unknown_mail(false);
-    }
 }
 
 impl Drop for MailWorker {
     fn drop(&mut self) {
-        if let Some(idle) = self.finish(!self.may_send, Some(true), None) {
+        if let Some(idle) = self.finish(!self.may_send, Some(self.may_send), None) {
             if self.may_send {
                 tracing::warn!(session = %self.session, "queued mail delivery is unknown");
             }
@@ -2148,7 +2149,6 @@ struct Claim {
 #[derive(Clone, Copy)]
 enum ClaimDisposition {
     Restore,
-    RestoreWithoutWake,
     ProviderRefused,
     RetireUnknownMail { wake_tail: bool },
     Consumed,
@@ -2231,13 +2231,12 @@ impl Claim {
             }
             // True also when a panic ends the actor in the submission.
             let was_sent = mail_life.and_then(|token| st.claim_was_sent(self.session, token));
+            let unknown = unknown || (!delivered && was_sent == Some(true));
             let mail_idle = mail_life.and_then(|token| st.finish_mail(self.session, token, false));
             let mut mail = Vec::new();
-            for (mut rider, refused) in riders {
+            for (rider, refused) in riders {
                 // A refused rider is consumed even if the surrounding turn fails.
                 let refused = refused.load(Ordering::Relaxed);
-                let restored = matches!(disposition, ClaimDisposition::RestoreWithoutWake);
-                rider.may_have |= (restored || was_sent == Some(true)) && !refused;
                 if !refused && !unknown {
                     mail.push(rider);
                 } else if mail_idle.is_some() {
@@ -2425,10 +2424,6 @@ impl TurnClaim for Claim {
 
     fn retire_unknown_mail(mut self: Box<Self>, wake_tail: bool) {
         self.release(ClaimDisposition::RetireUnknownMail { wake_tail });
-    }
-
-    fn restore_after_unknown_dispatch(mut self: Box<Self>) {
-        self.release(ClaimDisposition::RestoreWithoutWake);
     }
 }
 

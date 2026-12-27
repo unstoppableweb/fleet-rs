@@ -161,10 +161,6 @@ pub trait TurnClaim: Send {
     fn provider_refused(self: Box<Self>);
     /// Retire the mail prefix when the provider may have received it.
     fn retire_unknown_mail(self: Box<Self>, wake_tail: bool);
-    /// The dispatch result is unknown: hand input back without replaying the mail wake.
-    fn restore_after_unknown_dispatch(self: Box<Self>) {
-        self.undo();
-    }
 }
 
 #[derive(Clone)]

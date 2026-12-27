@@ -283,7 +283,7 @@ fn verify_database_file_owner(file: &std::fs::File, path: &Path) -> io::Result<(
     };
     res.map_err(|err| {
         let remedy = if err.kind() == io::ErrorKind::PermissionDenied {
-            "; stop fleet processes and take ownership of fleet.db and -wal/-shm as the current user, or move the data folder to a user-owned directory"
+            "; the person must stop Fleet and take ownership of fleet.db and -wal/-shm as the current user, or move the data folder to a user-owned directory"
         } else {
             ""
         };
@@ -1232,26 +1232,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_read_pool_is_logged_once_and_once_when_it_ends() {
-        let limit = Duration::from_millis(20);
         let dir = tempfile::tempdir().unwrap();
-        let config = StoreConfig {
-            read_pool_size: 1,
-            ..StoreConfig::default()
-        };
-        let store = Store::open(dir.path().join("fleet.db"), config).unwrap();
+        let path = dir.path().join("fleet.db");
+        let mut store = Store::open(&path, StoreConfig::default()).unwrap();
+        // This pool has no watch thread: only the test looks, at made times.
+        let reader = Store::open_read_only(&path).unwrap().unwrap();
+        Arc::get_mut(&mut store.inner).unwrap().readers = ReadPool::new(vec![reader]);
         let gate = Arc::new(std::sync::Barrier::new(2));
         let held = Arc::clone(&gate);
         let mut logged = None;
-        let mut look = |limit| store.inner.readers.look(limit, &mut logged);
+        let (now, hour) = (std::time::Instant::now(), Duration::from_secs(3600));
+        let mut look = |after| store.inner.readers.look(now + after, &mut logged);
         let place = format!("store.rs:{}:", line!() + 1);
         let mut holder = Box::pin(store.read(move |_| Ok((held.wait(), held.wait()))));
         assert!(futures::poll!(&mut holder).is_pending());
         gate.wait();
-        std::thread::sleep(limit);
-        let alone = look(limit);
+        let alone = look(hour);
         let mut waiter = Box::pin(store.read(|_| Ok(())));
         assert!(futures::poll!(&mut waiter).is_pending());
-        let seen = [look(Duration::from_secs(60)), look(limit), look(limit)];
+        let seen = [look(Duration::ZERO), look(hour), look(hour)];
         gate.wait(); // Before any assertion: the closure blocks a thread.
         holder.await.unwrap();
         waiter.await.unwrap();
@@ -1261,9 +1260,9 @@ mod tests {
         };
         assert!(line.starts_with("read pool full: 1 wait;"), "{line}");
         assert!(line.contains(&place), "{line} {place}");
-        let end = look(limit).unwrap();
+        let end = look(hour).unwrap();
         assert!(end.starts_with("read pool was full for "), "{end}");
-        assert_eq!(look(limit), None);
+        assert_eq!(look(hour), None);
     }
 }
 
