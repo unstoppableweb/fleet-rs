@@ -7,6 +7,7 @@ use fleet_core::{ProjectId, SessionId, WorktreeId};
 use fleet_harness::{
     EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec, fake::FakeDriver,
 };
+use fleet_protocol::request::{ExtensionAction, RunExtension};
 use fleet_protocol::{CreateSession, ErrorCode};
 use fleet_store::{SelectionScope, WriteCmd};
 use serde_json::{from_value, json};
@@ -69,6 +70,26 @@ struct Fixture {
 }
 
 impl Kernel {
+    async fn admit_extension(
+        &self,
+        ctx: &RequestCtx,
+        target: Target,
+        extension: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> ServiceResult<Admission> {
+        self.admit_package(
+            ctx,
+            target,
+            extension,
+            Some(tool.into()),
+            arguments,
+            Self::pinned,
+        )
+        .await
+        .map(Package::call)
+    }
+
     async fn extension_target(
         &self,
         ctx: &RequestCtx,
@@ -89,8 +110,20 @@ impl Kernel {
             .extension_target(ctx, None)
             .await
             .map_err(|_| super::refused())?;
-        self.admit_package(ctx, target, extension, tool, arguments, |_| true)
-            .await
+        self.admit_package(ctx, target, extension, Some(tool.into()), arguments, |_| {
+            true
+        })
+        .await
+        .map(Package::call)
+    }
+}
+
+impl Package {
+    fn call(self) -> Admission {
+        let Self::Call(call) = self else {
+            panic!("expected a call")
+        };
+        call
     }
 }
 
@@ -102,8 +135,11 @@ impl Fixture {
             .await
             .map_err(|_| super::refused())?;
         self.kernel
-            .admit_package(ctx, target, "notes", "add", &json!({}), |_| true)
+            .admit_package(ctx, target, "notes", Some("add".into()), &json!({}), |_| {
+                true
+            })
             .await
+            .map(Package::call)
     }
 
     async fn new(kind: HarnessKind) -> Self {
@@ -862,9 +898,7 @@ fn busy(result: &ServiceResult<Admission>) -> bool {
     matches!(result, Err(error) if error.code == ErrorCode::ResourceExhausted && error.not_sent)
 }
 
-#[tokio::test]
-async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
-    let rig = approved().await;
+async fn install_probe(rig: &Fixture) {
     let path = rig.dir.path().join("probe");
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/probe");
@@ -884,13 +918,168 @@ async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
         })
         .await
         .unwrap();
-    let approve = async |entry: &PluginEntry| {
-        rig.change(json!({"enable":["probe"],"extensions":[{
-            "op":"enable","id":"probe","mode":"declared","digest":entry.root,"grants":["tools"]
-        }]}))
-        .await;
+    enable_probe(rig, &entry).await;
+}
+
+async fn enable_probe(rig: &Fixture, entry: &PluginEntry) {
+    rig.change(json!({"enable":["probe"],"extensions":[{
+        "op":"enable","id":"probe","mode":"declared","digest":entry.root,"grants":["tools"]
+    }]}))
+    .await;
+}
+
+fn probe_call() -> ExtensionAction {
+    ExtensionAction::Call {
+        extension: "probe".into(),
+        tool: "read".into(),
+        arguments: from_value(json!({"input":"argument-marker"})).unwrap(),
+    }
+}
+
+impl Fixture {
+    async fn run(&self, ctx: &RequestCtx, action: ExtensionAction) -> ExtensionOutcome {
+        let session = matches!(ctx.caller, Caller::Person).then_some(self.id);
+        self.kernel
+            .run_extension(ctx, RunExtension { session, action }, Instant::now())
+            .await
+    }
+}
+
+#[tokio::test]
+async fn service_discovery_checks_selection_and_never_starts_a_worker() {
+    use ExtensionAction::{List, Tools};
+    let rig = approved().await;
+    let person = RequestCtx {
+        caller: Caller::Person,
+        ..RequestCtx::internal()
     };
-    approve(&entry).await;
+    let agent = rig.ctx();
+    let tools = Tools {
+        extension: "probe".into(),
+    };
+    let empty = ExtensionOutcome::Extensions {
+        extensions: vec![],
+        temporary: true,
+    };
+    assert_eq!(rig.run(&agent, List).await, empty);
+    let mut no_peer = agent.clone();
+    no_peer.list_peer = None;
+    let target = rig.kernel.extension_target(&agent, None).await.unwrap();
+    let epoch = rig.kernel.deps.credentials.authority_generation();
+    let _binding = rig.lower_other_floor();
+    let proof = target.check(
+        &rig.kernel,
+        &no_peer,
+        &mut ToolRetry::default(),
+        epoch,
+        Some,
+    );
+    assert!(matches!(proof, Ok(Some(Err(error))) if error.code == ErrorCode::Unauthorized));
+    assert_eq!(rig.run(&no_peer, List).await, ExtensionOutcome::Refused);
+    install_probe(&rig).await;
+    for ctx in [&person, &agent] {
+        assert_eq!(
+            rig.run(ctx, List).await,
+            ExtensionOutcome::Extensions {
+                extensions: vec!["probe".into()],
+                temporary: true
+            }
+        );
+        let result = rig.run(ctx, tools.clone()).await;
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            json!({
+                "kind":"tools", "temporary":true, "tools":[{
+                    "name":"read", "description":"Return zero.", "input_schema":{"type":"object"}
+                }]
+            })
+        );
+    }
+    let (read, release) = BEFORE_RECHECK.arm(rig.id);
+    let mut pending = Box::pin(rig.run(&person, tools.clone()));
+    tokio::select! {
+        ready = read => ready.unwrap(),
+        result = &mut pending => panic!("no discovery read: {result:?}"),
+    }
+    rig.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
+        .await;
+    assert_eq!(rig.run(&agent, List).await, empty);
+    enable_probe(&rig, &rig.kernel.deps.plugins.get("probe").await.unwrap()).await;
+    release.send(()).unwrap();
+    assert_eq!(pending.await, ExtensionOutcome::Refused);
+    rig.lower().await;
+    for action in [List, tools, probe_call()] {
+        assert_eq!(rig.run(&agent, action).await, ExtensionOutcome::Refused);
+    }
+    assert!(rig.kernel.queue().workers.get().is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn service_audits_results_without_input_or_unchecked_names() {
+    let rig = approved().await;
+    install_probe(&rig).await;
+    let workers = crate::ext_worker::tests::built();
+    rig.kernel.queue().workers.set(workers.clone()).unwrap();
+    let ctx = rig.ctx();
+    let output = rig.dir.path().join("audit.jsonl");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&output).unwrap())
+        .json()
+        .finish();
+    test_tempdir::keep_log_lines();
+    let capture = tracing::subscriber::set_default(subscriber);
+    let bad = ExtensionAction::Tools {
+        extension: "unchecked-marker".into(),
+    };
+    assert_eq!(rig.run(&ctx, bad).await, ExtensionOutcome::Refused);
+    assert_eq!(crate::ext_worker::tests::spawned(&workers), 0);
+    assert_eq!(
+        rig.run(&ctx, probe_call()).await,
+        ExtensionOutcome::Result {
+            text: "0".into(),
+            is_error: false,
+            temporary: true
+        }
+    );
+    drop(capture);
+    let log = fs::read_to_string(output).unwrap();
+    let audit: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("fleet::audit"))
+        .collect();
+    assert_eq!(audit.len(), 2);
+    assert!(audit[0].contains("refused"));
+    assert!(audit[1].contains("call") && audit[1].contains("success"));
+    assert!(!log.contains("argument-marker") && !log.contains("unchecked-marker"));
+    assert_eq!(crate::ext_worker::tests::spawned(&workers), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn service_never_repeats_an_invoke_that_loses_its_reply() {
+    use crate::ext_worker::tests::{silent_invoke, spawned};
+    let rig = approved().await;
+    install_probe(&rig).await;
+    let (workers, sent) = silent_invoke(rig.id);
+    rig.kernel.queue().workers.set(workers.clone()).unwrap();
+    let ctx = rig.ctx();
+    let mut call = Box::pin(rig.run(&ctx, probe_call()));
+    let observed = tokio::select! {
+        observed = sent => observed,
+        result = &mut call => panic!("no invoke: {result:?}"),
+    };
+    let ((), result) = tokio::join!(observed.check(), call);
+    assert_eq!(result, ExtensionOutcome::Unknown);
+    assert_eq!(spawned(&workers), 1);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
+    let rig = approved().await;
+    install_probe(&rig).await;
+    let plugins = &rig.kernel.deps.plugins;
     let target = rig.kernel.extension_target(&rig.ctx(), None).await.unwrap();
     let call = async || {
         rig.kernel
@@ -904,11 +1093,15 @@ async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
     );
     let _second = call().await.unwrap();
     assert!(busy(&call().await));
+    assert_eq!(
+        rig.run(&rig.ctx(), probe_call()).await,
+        ExtensionOutcome::SessionBusy
+    );
     admission.charge.leave();
     assert!(call().await.is_ok());
-    fs::write(path.join("extra.txt"), "changed").unwrap();
+    fs::write(rig.dir.path().join("probe/extra.txt"), "changed").unwrap();
     plugins.update("probe").await.unwrap();
-    approve(&plugins.get("probe").await.unwrap()).await;
+    enable_probe(&rig, &plugins.get("probe").await.unwrap()).await;
     assert!(refused(call().await));
     rig.kernel.shutdown().await;
 }
@@ -1026,14 +1219,14 @@ async fn queue_limits_charge_pending_reads_before_the_component_size_is_known() 
 }
 
 #[tokio::test]
-async fn queue_limits_count_escaped_argument_bytes() {
+async fn admission_limits_count_escaped_argument_bytes() {
     let rig = approved().await;
     let args = json!({"text":"\"".repeat(512 * 1024)});
     let result = rig
         .kernel
         .admit_fixture(&rig.ctx(), "notes", "add", &args)
         .await;
-    assert!(busy(&result));
+    assert!(matches!(result, Err(error) if error.code == ErrorCode::InvalidRequest));
     rig.kernel.shutdown().await;
 }
 
@@ -1269,6 +1462,23 @@ async fn expire_call() {
 #[tokio::test]
 async fn a_package_read_cannot_extend_the_deadline() {
     assert!(busy(&during_read(async |_| expire_call().await).await));
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let first = rig.call(&ctx).await.unwrap();
+    let (reading, release) = DURING_READ.arm(rig.id);
+    let mut second = Box::pin(rig.call(&ctx));
+    tokio::select! {
+        ready = reading => ready.unwrap(),
+        _ = &mut second => panic!("no read"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    assert!(busy(&second.await));
+    tokio::time::resume();
+    assert!(busy(&rig.call(&ctx).await));
+    release.send(()).unwrap();
+    drop(first);
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
@@ -1965,7 +2175,7 @@ async fn a_dropped_call_without_a_reply_ends_at_its_first_deadline_after_one_inv
     let rig = approved().await;
     let ctx = rig.ctx();
     let mut call = rig.call(&ctx).await.unwrap();
-    call.component = Bytes::from_static(b"x");
+    call.component = Bytes::from_static(include_bytes!("../../fleet-ext-host/fixtures/guest.wasm"));
     let (workers, sent) = silent_invoke(rig.id);
     let mut invoke = Box::pin(workers.invoke(&rig.kernel, &ctx, call));
     let observed = tokio::select! {
@@ -1997,14 +2207,51 @@ async fn a_tool_error_keeps_both_stores_but_a_trap_resets_only_one() {
             .unwrap();
         calls.workers.invoke(&rig.kernel, &ctx, call).await.unwrap()
     };
-    assert_eq!(invoke("error").await["output"]["tool"]["Err"], "2");
+    let error = invoke("error").await;
+    assert_eq!(error["output"]["tool"]["Err"], "2");
+    assert_eq!(
+        run::reply(error),
+        ExtensionOutcome::Result {
+            text: "2".into(),
+            is_error: true,
+            temporary: true
+        }
+    );
     calls.count(&rig, "3").await;
-    assert_eq!(invoke("trap").await["error"], "trap");
+    let trap = invoke("trap").await;
+    assert_eq!(trap["error"], "trap");
+    assert!(matches!(
+        run::reply(trap),
+        ExtensionOutcome::Result { is_error: true, .. }
+    ));
     calls.count(&rig, "1").await;
     calls.count(&other, "2").await;
     assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
     rig.kernel.shutdown().await;
     other.kernel.shutdown().await;
+}
+
+#[test]
+fn service_discards_an_invalid_result_and_replaces_an_oversized_reply() {
+    for output in [
+        json!(0),
+        json!({"tool":{"Ok":"a","Err":"b"}}),
+        json!({"panel":[]}),
+    ] {
+        assert_eq!(
+            run::reply(json!({"output":output,"invalidated":false})),
+            ExtensionOutcome::Unknown
+        );
+    }
+    let large = json!({"error":"output","invalidated":false,"message":"guest-marker"});
+    assert_eq!(
+        run::reply(large),
+        ExtensionOutcome::Result {
+            text: "Extension reply too large.".into(),
+            is_error: true,
+            temporary: true
+        }
+    );
 }
 
 #[tokio::test]
@@ -2038,7 +2285,7 @@ async fn a_second_session_waiting_for_the_same_start_gets_its_failure() {
 }
 
 #[tokio::test]
-async fn a_large_argument_starts_nothing() {
+async fn admission_limits_count_escaped_frame_bytes() {
     let rig = approved().await;
     let calls = Calls::new();
     let ctx = rig.ctx();
@@ -2049,8 +2296,9 @@ async fn a_large_argument_starts_nothing() {
         .await
         .unwrap();
     let result = calls.workers.invoke(&rig.kernel, &ctx, call).await;
-    assert_eq!(result, denied(false));
+    assert_eq!(result, Err(WorkerError::InvalidInput));
     assert!(calls.dispatch.0.lock().await.is_none());
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 0);
     rig.kernel.shutdown().await;
 }
 
@@ -2509,6 +2757,11 @@ async fn only_a_person_can_select_an_explicit_extension_target() {
         ..RequestCtx::internal()
     };
     let agent = rig.ctx();
+    let mixed = RequestCtx {
+        tool_credential_generation: agent.tool_credential_generation,
+        ..person.clone()
+    };
+    assert!(refused(rig.selected(&mixed, Some(rig.id)).await));
     assert!(matches!(
         rig.kernel.extension_target(&person, None).await,
         Err(ExtensionOutcome::MissingSession)
