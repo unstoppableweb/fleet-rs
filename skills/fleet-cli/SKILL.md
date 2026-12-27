@@ -2434,6 +2434,7 @@ The daemon's refusal text passes through unchanged.
 Only the person can use `fleet remote messaging`, even to view settings. Ask them to run it in their own terminal.
 `fleet remote messaging` and `fleet remote messaging show` show the settings for the current Canopy origin.
 `fleet remote messaging master on|off` changes the master switch without changing channel settings.
+If Fleet cannot save `off` for the master switch or the Slack channel, it tells you if the raised Slack level stays active.
 Master kill switch: ON by default, enables nothing by itself, stops every channel at once when OFF.
 Turning it ON again resumes channels whose own switch is ON and that have a worktree.
 `fleet remote messaging channel <slack|telegram|discord> [--enabled on|off] [--worktree ID | --clear-worktree] [--model MODEL | --clear-model]` changes one channel.
@@ -2451,6 +2452,7 @@ Everyone who can start a turn from your Slack channel gets this level. After a r
 When the Slack limit drops, Fleet refuses new Fleet-started turns above it in the chat, its delegates, and chats or forks made by its agents, including recovery, retries and scheduled messages.
 If Fleet drops a queued agent message because of this limit, the sender gets one `held_turn_not_sent` notice with the reason. If an earlier attempt may have delivered it, the notice is `delivery_unknown` instead.
 If Slack is set up and Fleet cannot identify the calling agent's session, the new chat runs at Ask. Fleet retains a `slack_caller_unknown` warning in that chat.
+If this Ask limit prevents automatic recovery, Fleet does not retry the same interruption at the next restart.
 A running turn may finish. Lower the chat mode or send your own message from the app or CLI on this computer (an external MCP bridge is not exempt). A fork you make yourself in the app or CLI keeps its mode.
 With `--json`, a successful change to `accept_edits` or `full_access` prints this warning on stderr only.
 Stdout contains one settings object.

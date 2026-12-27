@@ -2631,6 +2631,93 @@ async fn explicit_tree_resume_refuses_a_caller_narrowed_before_reopening_a_desce
     kernel.shutdown().await;
 }
 
+#[tokio::test]
+async fn restart_keeps_the_interruption_when_the_callers_level_changes() {
+    for at_clear in [false, true] {
+        let home = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let first = open(home.path(), drivers()).await;
+        let internal = RequestCtx::internal();
+        let mut spec = request(cwd.path(), None);
+        spec.permission_mode = Some(PermissionMode::FullAccess);
+        let id = first
+            .sessions
+            .create(&internal, spec.clone())
+            .await
+            .unwrap()
+            .id;
+        first
+            .sessions
+            .send_turn(&internal, id, TurnInput::text("!wait"))
+            .await
+            .unwrap();
+        first.shutdown().await;
+        drop(first);
+
+        let kernel = open(home.path(), drivers()).await;
+        let stop = kernel.sessions.get(id).await.unwrap().interrupted.unwrap();
+        assert!(stop.mid_turn);
+        kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::PutKv {
+                key: format!("remote.slack-owner/{id}"),
+                value: vec![],
+            })
+            .await
+            .unwrap();
+        let owner = kernel.sessions.create(&internal, spec).await.unwrap();
+        let identity = test_process_identity();
+        let _binding = kernel.deps.credentials.bind_process(
+            identity.pid,
+            identity.start_time,
+            owner.id,
+            PermissionMode::FullAccess,
+        );
+        let ctx = ask_caller(owner.id, identity);
+        let request = RequestBody::ResumeInterrupted {
+            sessions: vec![id],
+            all: false,
+            continue_turns: true,
+            cause: None,
+        };
+        let pause = if at_clear {
+            kernel.sessions.interruption_clear_pause()
+        } else {
+            kernel.sessions.verdicts_pause()
+        };
+        let (reached, release) = pause.arm(id);
+        let lower = async {
+            tokio::time::timeout(Duration::from_secs(5), reached)
+                .await
+                .unwrap()
+                .unwrap();
+            kernel
+                .deps
+                .credentials
+                .lower_floor(identity, PermissionMode::Ask);
+            release.send(()).unwrap();
+        };
+        let (response, ()) = tokio::join!(Box::pin(kernel.handle(&ctx, request)), lower);
+        let ResponseBody::InterruptedOutcome(outcome) = response.unwrap() else {
+            panic!("expected an interrupted outcome");
+        };
+        assert_eq!(outcome.continued.len(), 0);
+        let [failure] = outcome.failed.as_slice() else {
+            panic!("expected one refusal: {outcome:?}");
+        };
+        assert_eq!(failure.session, id);
+        assert!(failure.reason.contains("caller floor ask"));
+        if !at_clear {
+            assert!(failure.reason.contains(&format!("resume session {id}")));
+        }
+        let mut kept = kernel.sessions.get(id).await.unwrap().interrupted.unwrap();
+        assert_eq!(kept.resume_error.take(), Some(failure.reason.clone()));
+        assert_eq!(kept, stop);
+        kernel.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_restart_resume_refuses_a_caller_narrowed_during_preparation() {
     bulk_restart_resume_refuses_a_narrowed_caller(false).await;

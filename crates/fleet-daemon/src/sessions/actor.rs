@@ -4494,7 +4494,7 @@ impl Actor {
             )
         } else {
             (
-                "The Slack permission level ended. Lower the chat mode or send a message from this computer.",
+                "The Slack permission level does not allow this turn. Lower the chat mode or send a message from this computer.",
                 UnsentCause::SlackLevelEnded,
             )
         };
@@ -4681,7 +4681,8 @@ impl Actor {
                         Some(guard) => guard().await,
                         None => Ok(()),
                     };
-                    if let Some(gate) = &slack
+                    if own.is_ok()
+                        && let Some(gate) = &slack
                         && !gate.check()
                     {
                         own = Err(self.slack_refusal(gate.is_unreadable()).await);

@@ -173,6 +173,47 @@ async fn messaging_permission_is_local_to_one_service_and_origin() {
 }
 
 #[tokio::test]
+async fn slack_off_reports_the_active_level() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(temp.path().join("fleet"));
+    let provider = Provider::new().await;
+    let kernel = messaging_kernel(&paths, provider.origin.clone()).await;
+    sign_in(&kernel.deps.canopy).await;
+    let remote = kernel.remote_control();
+    remote.set_remote_control(Some(true), None).await.unwrap();
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    let channel = slack(Some(true), Change::Set(WorktreeId::new()), Change::Keep);
+    kernel.handle(&ctx, channel).await.unwrap();
+    kernel
+        .handle(&ctx, slack_mode("accept_edits"))
+        .await
+        .unwrap();
+    let saved = remote.get_remote_messaging();
+    refuse_messaging_writes(&paths).unwrap();
+    let master = RequestBody::SetRemoteMessaging(MessagingChange::Master { enabled: false });
+    let channel = slack(Some(false), Change::Keep, Change::Keep);
+    let active =
+        "Fleet could not save the off setting. The raised Slack permission level is still active.";
+    let ordinary = "Remote Control state could not be saved";
+    for (request, message) in [
+        (master.clone(), active),
+        (channel, active),
+        (slack_mode("ask"), ordinary),
+    ] {
+        let error = kernel.handle(&ctx, request).await.unwrap_err();
+        assert_eq!(error.message, message);
+        assert_eq!(remote.get_remote_messaging(), saved);
+    }
+    remote.set_remote_control(Some(false), None).await.unwrap();
+    assert_eq!(
+        kernel.handle(&ctx, master).await.unwrap_err().message,
+        ordinary
+    );
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn messaging_permission_survives_a_failed_save() {
     let temp = tempfile::tempdir().unwrap();
     let paths = Paths::new(temp.path().join("fleet"));

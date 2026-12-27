@@ -775,11 +775,21 @@ impl RemoteService {
             return None;
         }
         if binding.is_none() {
-            match load(&self.store, format!("remote.slack-owner/{root}")).await {
+            let key = format!("remote.slack-owner/{root}");
+            let bytes = match self
+                .store
+                .read(move |conn| fleet_store::kv::get(conn, &key))
+                .await
+            {
                 Ok(None) => return None,
-                Ok(Some(record)) => *binding = Some(record),
+                Ok(Some(bytes)) if bytes.is_empty() => return Some(SlackGate::fixed(false)),
+                Ok(Some(bytes)) => bytes,
                 Err(_) => return Some(SlackGate::fixed(true)),
-            }
+            };
+            let Ok(record) = serde_json::from_slice(&bytes) else {
+                return Some(SlackGate::fixed(true));
+            };
+            *binding = Some(record);
         }
         let Some((_, account)) = binding
             .as_ref()
@@ -1408,7 +1418,18 @@ impl RemoteService {
             if next == owner.inner.lock().messaging {
                 return Ok(owner.get_remote_messaging());
             }
-            owner.save("messaging", &next).await?;
+            if let Err(error) = owner.save("messaging", &next).await {
+                let inner = owner.inner.lock();
+                if (!next.settings.master || !next.settings.channels["slack"].enabled)
+                    && !inner.auth_storage_unavailable
+                    && inner.active_slack_mode() != MessagingMode::Ask
+                {
+                    return Err(ServiceError::internal(
+                        "Fleet could not save the off setting. The raised Slack permission level is still active.",
+                    ));
+                }
+                return Err(error);
+            }
             let mut inner = owner.inner.lock();
             let previous = inner.slack_mode().session_mode();
             let old = &inner.messaging.settings;

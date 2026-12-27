@@ -13246,11 +13246,13 @@ controller code over the stub relay.
   `fleet remote messaging channel <slack|telegram|discord>` sets one or more options for one channel:
   `--enabled on|off`, `--worktree ID` or `--clear-worktree`, and `--model MODEL` or `--clear-model`.
   `fleet remote messaging channel slack --permission-mode ask|accept_edits|full_access` changes only the Slack mode.
+  The master and Slack channel switches keep their previous settings until Fleet saves the change. If the raised Slack level stays active after an `off` request, the error says so.
   With `full_access`, a Slack message that reaches this computer can run any command with the user's account without approval.
   Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
   Fleet writes `remote.slack-owner/<id>` (origin and account) before creating a Slack chat and when reusing an older Slack chat that lacks it. An older Slack chat not yet reused has no binding.
   Delegates share that root. A fork made by the local person in the app or CLI has no binding and keeps its mode; a fork or new chat made by an agent (or an MCP bridge fork) copies the binding, or falls back to Ask if no record can be read. When Fleet cannot identify the calling agent session, the new chat falls back to Ask (with a retained `slack_caller_unknown` warning) only when Slack is set up.
   When the Slack limit drops, or Remote Control, the messaging master switch, or the Slack channel turns off, Fleet refuses new Fleet-started turns above it, including recovery, retries, scheduled messages and queued agent messages (which also apply the current Slack level of their sender's root at turn time). A missing or unreadable level or an unreadable record means Ask; a missing record means no check.
+  An empty owner record sets a fixed Ask limit. If this limit prevents a restart continuation, Fleet clears that interruption. If Fleet cannot read the record, it keeps the interruption for a retry.
   A running turn may finish (a harness can also start a follow-up turn on its own before Fleet sees it). For Fleet-started turns, only direct local input from the person in the app or CLI keeps the chat's mode without this check; an external MCP bridge is not exempt.
   Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.
