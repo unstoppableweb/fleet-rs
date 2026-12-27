@@ -556,7 +556,9 @@ daemon restart without a persisted counter or deleted-child records.
     Every record change publishes `SessionUpserted`; indexed interrupted
     listings visit only recorded rows and filter by `cause`
     (`interrupted_cause`). A person's resume, message, Stop or tab close
-    clears it, including lifecycle no-ops. A message that is refused during the
+    clears it, including lifecycle no-ops. So does each other accepted turn, but
+    a message that is not the person's first waits for the restart continuation
+    (below). A message that is refused during the
     worktree load keeps it. Dismiss checks reach and permission
     inside the row edit that clears each record. It cancels the session's
     usage-limit retry only after the clear succeeds. A failed interrupted
@@ -670,6 +672,49 @@ daemon restart without a persisted counter or deleted-child records.
     an active continuation's private store marker with the session row, then
     clears it with the turn's end; crash recovery can therefore recognize
     the same continuation even after its interruption record was cleared.
+
+    *The continuation goes before other messages.* Each accepted turn clears the
+    record, and recovery then has nothing to continue. So recovery keeps, in
+    memory, the sessions whose cut turn it must still continue
+    (`Env::restart_turns`). `None` means "not known yet": recovery started and did
+    not read the rows. An empty set holds nothing. `Env::restart_refusal` asks one
+    question without a wait: does recovery owe this session a turn, or does it not
+    know yet? Exception: a live session whose row has no such record is not held. If
+    it parks before recovery came to it, it is held again.
+    - The person's message and explicit resume are not held. The ordinary admission
+      applies to them. An accepted turn of the person clears the record.
+    - A direct message of an agent (CLI, MCP, `fleet_send_message`,
+      `fleet_delegate_message`), of Slack or of a hosted chat is refused at once.
+      Nothing was sent or queued, and the sender must send it again. CLI and MCP get
+      a `Conflict`, the message tools a retryable `conflict`, and Slack and hosted
+      chats a text of their own. If the recipient parks between the first question
+      of `fleet_send_message` and its send, the tool gives that refusal back, too.
+    - A follow-up to a delegate that has a run again follows the rules of that run. If
+      the run still waits for a slot of its tree, another `conflict` refuses it.
+    - `fleet_send_message` to a parked session with `wake: false`, or to a parked
+      delegate, is held in memory for the next turn, as before. That can be the
+      continuation.
+    - Queued mail for a live session stays in its queue. The mail timer looks each
+      250 ms. A later try of the continuation can take the mail. If that try is
+      refused for good, the mail goes back and keeps its wake: it goes alone when
+      recovery owes no turn and the session is idle. Mail for a parked session waits
+      for its next turn.
+    - A scheduled send stays `pending`. The scheduler asks before it reserves the
+      send, and the time limit of a settling session does not apply.
+    - A delegate report has its own hold (`release_startup_wakes`, at most 2 minutes
+      after the worktrees are ready).
+
+    Automatic recovery takes a session out of the set when its continuation is
+    accepted or fails; a manual recovery does not. A parked session with a dismissed
+    record stays in the set until recovery comes to it. The set ends with recovery,
+    or 5 minutes after its start (`RECOVERY_TURN_LIMIT`). Then queued mail for a live
+    session and scheduled sends go to the ordinary admission, which can still make
+    them wait or refuse them. Their senders get no notice that the hold ended. When
+    it ends by its limit, one log line names the sessions that recovery did not
+    finish by then (none if it did not read the rows). Recovery itself goes on: a
+    late continuation can still win. If the message wins, it clears the record, and
+    the cut turn is not continued. Manual mode holds nothing. A `continued` record
+    and a `usage_limit` record hold nothing after recovery read the rows.
   - *Resume* (`resume_session`, `fleet session resume`, `fleet_session_resume`,
     the GUI's **Resume**) brings a `Stopped` (or `Parked`) session back: its
     row is reopened and its harness is started on the native conversation
@@ -1495,7 +1540,10 @@ daemon restart without a persisted counter or deleted-child records.
     send (one per session at a time, so two due together go one after the
     other), is settling (starting, resuming or closing: every send waits,
     steers too), or is running a turn (only a send that does not steer
-    waits; a steer goes into the running turn). `SessionManager::activity` is
+    waits; a steer goes into the running turn). While restart recovery
+    owes the session a turn, or does not know it yet, each send waits in line
+    without a time limit of its own (see "Interrupted work"), a steer too.
+    `SessionManager::activity` is
     the index read behind this. Fleet checks a settling session every second
     until the settling deadline. Fleet then attempts delivery. A session that is
     still settling can refuse the send with `conflict`. For a send that does not
@@ -1503,9 +1551,11 @@ daemon restart without a persisted counter or deleted-child records.
     the turn ends. Unsupported steers wait in the same queue and check `if_state`
     at delivery. Editing a pending occurrence preserves its wait for idle.
     A failed send an agent made posts one `scheduled_send_failed` notice with the
-    reason to the session that made it
+    target and the reason to the session that made it, and its agent reads the
+    text too (see "Fleet's own lines")
     (`ScheduledCreator::Session.notify`, the caller's attributed session,
-    never an authority; none when fleet does not know it; best effort, so a
+    never an authority; none when fleet does not know it, or after a person
+    changed the text; best effort, so a
     stop right after the failure can lose it). Consecutive recurring failures share
     one notice. A record whose session row
     is deleted (the delete cascades to the stored record) ends in memory
@@ -1739,8 +1789,9 @@ daemon restart without a persisted counter or deleted-child records.
     Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
     If the send cannot start, Fleet posts a notice in this session. The session that sent
-    the message gets it too, one time, with its first words, in its transcript: best effort,
-    without a new turn there; it may not arrive at a shutdown or a crash. If pending delegate reports
+    the message gets it too, one time, with its first words, in its transcript, and its agent
+    reads it (see "Fleet's own lines"): best effort; it may not arrive at a shutdown or a crash.
+    If pending delegate reports
     prevent the send, Fleet refuses the message without changing when those
     reports can run.
     A sender guard refusal skips only that message. An attempted start that is
@@ -10006,8 +10057,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   still applies. A delegate that ends before it has a session row has no
   report. When its `fleet_delegate` call has its answer already, the parent
   gets one `delegate_not_started` notice in its transcript with the status and
-  the reason. The notice starts no turn. `fleet_delegate_output` also gives
-  the reason.
+  the reason, and its agent reads the same text (see "Fleet's own lines").
+  Fleet queues this line before the delegate leaves the parent's count, so a
+  parent that waits for its last delegate goes on and does not end with its
+  old answer. `fleet_delegate_output` also gives the reason.
   Mail merged into another turn first passes a cheap synchronous filter
   (recorded process floors only, with no OS probe under the broker lock),
   then travels as separate text blocks with independent queued guards. The
@@ -10103,10 +10156,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   failure of the recipient, a report wait that ends without a confirmation,
   and a forced worktree removal. A message whose send had an unknown result
   keeps that mark when it goes back into the queue, so a later loss is always
-  `delivery_unknown`. The notice starts no turn. It is posted once, without a
-  second try. Queued mail is in memory only: a crash or a restart loses it, and
-  at a shutdown the notice can be missing. A message whose turn is stored
-  before the agent refuses it can also be lost without a notice.
+  `delivery_unknown`. The agent of the sender reads the same text (see "Fleet's
+  own lines"). The notice is posted once, without a second try. Queued mail is
+  in memory only: a crash or a restart loses it, and at a shutdown the notice
+  can be missing. A message whose turn is stored before the agent refuses it can
+  also be lost without a notice.
   Dropped mail logs at `warn` on `fleet::audit`, without message text:
   mail outside its sender's reach logs sender, target and the floor and
   ceiling modes; mail refused at delivery logs sender, target and the
@@ -10530,6 +10584,46 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     undeliverable, the record stays `notified: false` until the session is
     resumed (see "Missed delegate reports"). Held notices survive a restart (`delegations.notified`;
     recovery pages through all of them).
+  - *Fleet's own lines.* Four notices also join the report batch of their
+    session as one line each, so that the agent reads them:
+    `held_turn_not_sent`, `delivery_unknown` and `scheduled_send_failed` for
+    the agent that sent the message, and `delegate_not_started` for the
+    parent. The line says why, and what the agent can do. It names a message
+    with its first 80 bytes at most. It names a scheduled send only by its ID and
+    target, because another session can have changed the text. After a person
+    changed it, the agent gets no notice of a failure. A message of the
+    person makes only the notice in the chat. The batch window and the delivery
+    are those of reports, with these differences:
+    - A line about a lost message starts a turn in an idle tab only if Fleet
+      did not start the last turn of the tab with a line, and only if the tab is
+      not in plan mode and has no open plan, question or interruption
+      (`State::line_may_wake`). Else it waits for the next turn that takes
+      reports: a turn of the person or of a report, not one of a peer message.
+    - *No circle.* The broker keeps the ID of the last turn that it started with
+      a line, when the store accepted the turn, and compares it with `last_turn`
+      of the row. A start that is refused puts `last_turn` back, and a steer
+      does not change it, so neither lets the next line start a turn. A
+      compaction is a turn that ran, and lets it. In one tab, lines start at
+      most one turn more than all others together. With more than 32 waiting
+      reports and lines, a line can wait for a later turn, or start one turn
+      more, also in the next run of a delegate.
+    - The store writer looks at the live row again before it accepts a turn that
+      only lines about lost messages start. If the tab changed, the turn is
+      refused, and the lines stay.
+    - *Delegates.* A delegate with an open run does not hear of a lost message:
+      only its transcript has the notice. A turn for it would replace the answer
+      that the parent waits for.
+    - `delegate_not_started` is the answer to a call, so it starts a turn as a
+      report does, also in plan mode and in an open run. A parked delegate with
+      an open run is opened for it.
+    - The text lists reports first, then lines that may start a turn, then the
+      others: at most 32 entries with lines. A line that it does not list stays
+      in the batch. More than 32 reports are all accepted, and the text names
+      `fleet_delegates`.
+    - A steer carries no line, because it names stored reports.
+    - A person's held message is not refused for a line.
+    - Lines are in memory only. A stop or a restart loses the ones that no turn
+      took; the notices stay in the transcript.
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked
@@ -11532,6 +11626,22 @@ the root digest, manifest grants and tool name against that same map and takes
 the component bytes from it. Arguments must be a JSON object. Admission does
 not start a worker or authorize a later write. There is no panel caller.
 
+**Extension queue.** One daemon service owns the worker pool. Before a read,
+reserve one of 32 waiting places and one of 16 for the extension across all
+versions. Reserve 17 MiB of 128 MiB for the component and encoded arguments.
+The arguments can use at most 1 MiB. Reject excess work as `Busy` without a
+start. A blocking read keeps its reservation even if the caller leaves.
+After the read, charge only the component and argument bytes. Return the
+place at handoff, but keep the byte charge until the job ends. A refusal
+returns both.
+
+Serve admitted calls in submission order. Only the head can reserve dispatch.
+The head gives up its turn at handoff, not at reply. A call cannot pass the
+head even if another worker is free. Each caller waits at most 30 seconds
+from submission, or less if its deadline is earlier. Expiry returns `Busy`
+without a start. A caller that leaves gives up its turn. Shutdown wakes all
+waiters. These limits do not change the deadline of a sent exchange.
+
 **Extension dispatch (2026-12-26).** Before starting a worker or sending data,
 the daemon checks that the encoded tool request fits one frame, including the
 tag and space for the largest request ID. A worker runs one exchange at a time.
@@ -11546,19 +11656,39 @@ The daemon checks the caller and the scope when it writes the first byte of
 mode blocks the reply but does not close the store. The daemon never repeats
 a sent call.
 
+The caller waits for exclusive dispatch. If it leaves while waiting, no job
+starts. After handoff, a daemon task owns the lock, the start and the exchange.
+Caller loss cancels only the job's caller check. The scope gate orders that
+loss against each first write. A start can finish without opening a store.
+A sent `open` drains without a later `invoke` for that caller. A sent `invoke`
+drains within its original deadline. Caller loss alone retires no store.
+The caller checks its rights again when it takes the job's reply.
+
+Before connecting the first client, limit each session to fewer than all 16
+waiting places for an extension. Return `Busy` at that limit. Do not queue a
+hidden retry. A second session must still be able to take a place when only
+the first session has waiting calls. This limit belongs to caller admission,
+not to the worker queue.
+
 An end notice clears the worker and its stores from dispatch, even when idle.
 Dispatch also checks for an end before reuse and after each call. A late notice
 cannot remove a live replacement. A `protocol` reply ends the worker even if
-the caller receives that reply. A failed start returns its reason to that call.
-Only a new call can request another start.
+the caller receives that reply. A worker reservation records the first failure
+of that start or worker. Calls for the same ID and digest share the attempt
+at queue entry, before a worker permit is taken. A waiter keeps the reason even
+if the reaper returns the permit first. A call for the same ID and digest
+also gets that reason while the failed worker still holds its permit. These
+unsent calls did not run. Only a new call can request another start.
 
 An approved new root of the same extension replaces the old worker between
 calls. The daemon removes the old stores and closes the input. It waits up to
 one second for the worker permit, then requests a kill if necessary. It checks
 the caller again before the new start. A slot reserves the extension ID across
 all versions until the reaper confirms exit, even after dispatch removes the
-worker. A free second slot does not permit overlap. A call before release gets
+worker. A free second slot does not permit overlap. A new version before release gets
 `Busy` without running. A warning names the extension that still holds its slot.
+During replacement, dispatch keeps the extension ID even when it has no
+worker. Another extension gets `Busy` there until the replacement starts.
 Withdrawal does not interrupt a start in progress. The compile can serve
 another session, but the retired scope cannot open a store.
 

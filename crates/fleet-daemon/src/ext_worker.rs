@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 use std::{io, thread};
 
@@ -49,7 +49,7 @@ pub enum End {
     Protocol,
 }
 
-#[derive(Debug, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum WorkerError {
     #[error("the extension or a required worker slot is still busy")]
     Busy,
@@ -71,6 +71,13 @@ pub enum WorkerError {
 type Sample = fn(&Child) -> Option<io::Result<u64>>;
 type StartThread = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
 
+#[derive(Debug)]
+pub(crate) struct Attempt {
+    pub(crate) id: CompactString,
+    pub(crate) digest: String,
+    pub(crate) failure: OnceLock<WorkerError>,
+}
+
 /// The slots of one worker. Both permits are forgotten before the spawn and come
 /// back only on proof, so a cancelled or panicked task returns nothing.
 #[derive(Debug, Clone)]
@@ -78,30 +85,33 @@ struct Slots {
     workers: Arc<Semaphore>,
     compiles: Arc<Semaphore>,
     compiled: Arc<AtomicBool>,
-    extensions: Arc<Mutex<Vec<CompactString>>>,
-    extension: Option<CompactString>,
+    extensions: Arc<Mutex<Vec<Arc<Attempt>>>>,
+    extension: Option<Arc<Attempt>>,
 }
 
 impl Slots {
-    fn take(&self, extension: Option<&CompactString>) -> Option<Self> {
+    fn take(&self, extension: Option<&Arc<Attempt>>) -> Result<Self, WorkerError> {
         let mut extensions = self.extensions.lock();
-        if let Some(id) = extension
-            && extensions.contains(id)
+        if let Some(next) = extension
+            && let Some(held) = extensions.iter().find(|held| held.id == next.id)
         {
+            if held.digest == next.digest
+                && let Some(reason) = held.failure.get()
+            {
+                return Err(reason.clone());
+            }
             drop(extensions);
-            tracing::warn!(extension = %id, "previous extension worker still holds its slot");
-            return None;
+            tracing::warn!(extension = %next.id, "previous extension worker still holds its slot");
+            return Err(WorkerError::Busy);
         }
-        let permits = (
-            self.workers.try_acquire().ok()?,
-            self.compiles.try_acquire().ok()?,
-        );
-        permits.0.forget();
-        permits.1.forget();
-        if let Some(id) = extension {
-            extensions.push(id.clone());
+        let worker = self.workers.try_acquire().map_err(|_| WorkerError::Busy)?;
+        let compile = self.compiles.try_acquire().map_err(|_| WorkerError::Busy)?;
+        worker.forget();
+        compile.forget();
+        if let Some(attempt) = extension {
+            extensions.push(Arc::clone(attempt));
         }
-        Some(Self {
+        Ok(Self {
             extension: extension.cloned(),
             compiled: Arc::default(),
             ..self.clone()
@@ -118,8 +128,8 @@ impl Slots {
         let mut extensions = self.extensions.lock();
         self.compile_ended();
         self.workers.add_permits(1);
-        if let Some(id) = &self.extension {
-            extensions.retain(|held| held != id);
+        if let Some(attempt) = &self.extension {
+            extensions.retain(|held| !Arc::ptr_eq(held, attempt));
         }
     }
 }
@@ -298,6 +308,7 @@ pub struct ExtWorkers {
     supervisor: Supervisor,
     program: PathBuf,
     slots: Slots,
+    pending: Arc<Mutex<Vec<Weak<Attempt>>>>,
     stop: CancellationToken,
     start_limit: Duration,
     sample: Sample,
@@ -320,6 +331,7 @@ impl ExtWorkers {
             pause_start: None,
             supervisor,
             program,
+            pending: Arc::default(),
             slots: Slots {
                 workers: Arc::new(Semaphore::new(MAX_WORKERS)),
                 compiles: Arc::new(Semaphore::new(MAX_COMPILES)),
@@ -342,9 +354,37 @@ impl ExtWorkers {
         self.start_for(None, component).await
     }
 
+    pub(crate) fn attempt(&self, id: &str, digest: &str) -> Arc<Attempt> {
+        let mut pending = self.pending.lock();
+        if let Some(held) = self
+            .slots
+            .extensions
+            .lock()
+            .iter()
+            .find(|held| held.id == id && held.digest == digest)
+        {
+            return Arc::clone(held);
+        }
+        pending.retain(|entry| entry.strong_count() != 0);
+        if let Some(attempt) = pending
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|entry| entry.id == id && entry.digest == digest && entry.failure.get().is_none())
+        {
+            return attempt;
+        }
+        let attempt = Arc::new(Attempt {
+            id: id.into(),
+            digest: digest.to_owned(),
+            failure: OnceLock::new(),
+        });
+        pending.push(Arc::downgrade(&attempt));
+        attempt
+    }
+
     pub(crate) async fn start_for(
         &self,
-        extension: Option<&CompactString>,
+        extension: Option<&Arc<Attempt>>,
         component: &[u8],
     ) -> Result<Worker, WorkerError> {
         let deadline = Instant::now() + self.start_limit;
@@ -360,7 +400,7 @@ impl ExtWorkers {
         }) {
             return Err(WorkerError::EarlierWorker);
         }
-        let slots = self.slots.take(extension).ok_or(WorkerError::Busy)?;
+        let slots = self.slots.take(extension)?;
         let taken = slots.clone();
         // A start that ends early cancels the launch and ends the worker.
         let (workers, stop) = (self.clone(), self.stop.child_token());
@@ -380,11 +420,14 @@ impl ExtWorkers {
         }
         let worker = launched.ok().and_then(Result::ok).flatten();
         let mut worker = worker.ok_or(failure)?;
-        worker.upload(component).await?;
         #[cfg(test)]
         if let Some(id) = self.pause_start {
             crate::ext_scope::tests::DURING_START.pause(id).await;
-            worker.pause = Some(id);
+        }
+        worker.upload(component).await?;
+        #[cfg(test)]
+        {
+            worker.pause = self.pause_start;
         }
         slots.compile_ended();
         cancel.disarm();
@@ -518,8 +561,13 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    pub(crate) fn ended(&self) -> bool {
-        self.shared.stop.is_cancelled() || self.shared.child.try_exit_kind().is_some()
+    pub(crate) fn end_cause(&self) -> Option<End> {
+        self.shared.judge().or_else(|| {
+            self.shared
+                .child
+                .try_exit_kind()
+                .map(|_| self.shared.end(End::WorkerEnded))
+        })
     }
 
     pub(crate) fn end_notice(&self) -> impl Future<Output = ()> + Send + use<> {
@@ -654,6 +702,9 @@ impl Worker {
         if request["request"]["op"] != "close"
             && let Some(id) = self.pause.take()
         {
+            tests::INVOKE_SENT
+                .pause_with(id, Arc::downgrade(&self.shared))
+                .await;
             crate::ext_scope::tests::AFTER_WRITE.pause(id).await;
         }
         loop {
