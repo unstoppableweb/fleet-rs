@@ -1378,8 +1378,6 @@ pub(crate) struct Mail {
     pub(crate) from: SessionId,
     pub(crate) text: String,
     pub(crate) authority: Option<QueuedAuthority>,
-    /// The agent may have it from an earlier send. Never taken back.
-    pub(crate) may_have: bool,
 }
 
 struct MailClaim {
@@ -2921,7 +2919,6 @@ mod tests {
                 authority: None,
                 from: d,
                 text: "mail".into(),
-                may_have: false,
             },
             Caps::UNBOUNDED,
         )
@@ -2939,7 +2936,6 @@ mod tests {
                     authority: None,
                     from: d,
                     text: "z".into(),
-                    may_have: false,
                 },
                 Caps::budget(14)
             )
@@ -2961,13 +2957,11 @@ mod tests {
                     authority: None,
                     from: d,
                     text: "a".into(),
-                    may_have: false,
                 },
                 Mail {
                     authority: None,
                     from: d,
                     text: "b".into(),
-                    may_have: false,
                 },
             ],
         );
@@ -3137,7 +3131,6 @@ mod tests {
             authority: None,
             from: d,
             text: text.into(),
-            may_have: false,
         };
         st.push_mail(me, mail("one"), small).unwrap();
         let err = st.push_mail(me, mail("two"), small).unwrap_err();

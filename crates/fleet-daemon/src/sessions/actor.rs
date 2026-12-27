@@ -2290,6 +2290,7 @@ impl Actor {
                     }
                     if retry.scheduled
                         || retry.dispatch_fence.is_some()
+                        || retry.mail.is_some()
                         || (announce && self.live.row.lock().parent.is_none())
                     {
                         error.delivery_error(self.id)
@@ -3583,7 +3584,9 @@ impl Actor {
                 ServiceError::from(error).not_sent().into()
             } else {
                 match CallError::from_harness(error, additions.mail.is_some()) {
-                    CallError::Rejected(error) if additions.dispatch_fence.is_some() => {
+                    CallError::Rejected(error)
+                        if additions.dispatch_fence.is_some() || additions.mail.is_some() =>
+                    {
                         error.not_sent().into()
                     }
                     other => other,
@@ -3618,6 +3621,7 @@ impl Actor {
                 && !handoff_pending
                 && !continuation
                 && matches!(provenance, Provenance::Human);
+            let mail = additions.mail.is_some();
             let started = self
                 .start_turn(
                     turn,
@@ -3636,8 +3640,12 @@ impl Actor {
                         && matches!(failed.error, CallError::Gone)
                     {
                         self.scheduled_close_before_dispatch()
-                    } else if scheduled
-                        && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen)
+                    } else if (scheduled
+                        && !matches!(failed.error, CallError::Busy(_) | CallError::Reopen))
+                        // `Gone` with an unknown result would send the mail again.
+                        || (mail
+                            && (failed.outcome == StartOutcome::Ambiguous
+                                || matches!(failed.error, CallError::Rejected(_))))
                     {
                         failed.delivery_error(self.id).into()
                     } else if continuation
@@ -5121,11 +5129,7 @@ impl Actor {
             if (outcome == StartOutcome::Ambiguous || started)
                 && let Some(claim) = legacy_claim.take()
             {
-                if reports_committed {
-                    claim.retire_unknown_mail(true);
-                } else {
-                    claim.restore_after_unknown_dispatch();
-                }
+                claim.retire_unknown_mail(true);
             }
             let held_unknown = held && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
