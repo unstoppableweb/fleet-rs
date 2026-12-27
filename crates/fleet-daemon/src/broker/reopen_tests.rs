@@ -1988,9 +1988,11 @@ async fn a_store_write_failure_after_a_carrier_ack_consumes_the_claim() {
             assert!(attempts.try_recv().is_err(), "sent before the exit");
             let drop_trigger = "DROP TRIGGER reject_dispatch_phase";
             db.execute_batch(drop_trigger).unwrap();
+            // `Parked` shows before the old actor is gone, and a resume then opens nothing.
+            let life = sessions.mail_actor(alone).unwrap();
             let exit = HarnessEvent::Exited { error: None };
             rig.probe.sink(alone).send(exit).await.unwrap();
-            rig.wait_state(alone, &SessionState::Parked).await;
+            mail_step("the exit", sessions.mail_actor_ended(alone, &life)).await;
             Box::pin(rig.resume(alone)).await;
             for reply in [refused(), Ok(())] {
                 assert_eq!(mail_queue(&rig, alone), [case]);
