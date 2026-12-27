@@ -1014,8 +1014,66 @@ async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
         if withdraw {
             rig.withdraw().await;
         }
-        assert_eq!(check.await, (!withdraw).then_some(()));
+        let expected = if withdraw {
+            Err(WorkerError::Denied {
+                may_have_run: false,
+            })
+        } else {
+            Ok(())
+        };
+        assert_eq!(check.await, expected);
     }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn busy_answer_when_a_caller_lock_outlasts_its_budget() {
+    use tokio::time::{advance, pause, resume};
+
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        ctx: &ctx,
+        scope: &scope,
+    };
+    pause();
+    let deadline = Instant::now() + fleet_protocol::extension::QUEUE_LIMIT;
+    let mut check = Box::pin(caller.check_until(deadline));
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    {
+        let _gate = scope.gate.lock();
+        assert!(check.as_mut().poll(&mut context).is_pending());
+    }
+    rig.kernel.sessions.hold_tool_row_for_test(rig.id, || {
+        assert!(check.as_mut().poll(&mut context).is_pending());
+    });
+    advance(crate::credentials::TOOL_BUSY_BUDGET).await;
+    assert_eq!(check.await, Err(WorkerError::Busy));
+    resume();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn busy_answer_when_authority_moves_while_waiting_for_the_scope() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        ctx: &ctx,
+        scope: &scope,
+    };
+    let deadline = Instant::now() + fleet_protocol::extension::QUEUE_LIMIT;
+    let mut check = Box::pin(caller.check_until(deadline));
+    {
+        let _gate = scope.gate.lock();
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        assert!(check.as_mut().poll(&mut context).is_pending());
+    }
+    let _binding = rig.lower_other_floor();
+    assert_eq!(check.await, Err(WorkerError::Busy));
     rig.kernel.shutdown().await;
 }
 
@@ -1033,7 +1091,7 @@ async fn a_scope_gate_that_opens_at_the_deadline_gives_busy() {
     };
     pause();
     let budget = Duration::from_millis(250);
-    let mut check = Box::pin(caller.before_start(Instant::now() + budget));
+    let mut check = Box::pin(caller.check_until(Instant::now() + budget));
     {
         let _gate = scope.gate.lock();
         let mut context = Context::from_waker(std::task::Waker::noop());
@@ -1195,6 +1253,41 @@ async fn an_update_during_invoke_discards_the_old_reply_before_replacement() {
         .await;
     calls.count(&rig, "2").await;
     assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 2);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_the_old_claim_wakes_the_queue_head_before_replacement_finishes() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "another").await;
+    rig.enable(&entry).await;
+    let ctx = rig.ctx();
+    let notes = rig.call(&ctx).await.unwrap();
+    let other = calls.workers.dispatch[1].0.lock().await;
+    let (claimed, drain) = CALLER_READ.arm(rig.id);
+    let mut replacement = Box::pin(calls.another(&rig, &entry.name));
+    tokio::select! {
+        ready = claimed => ready.unwrap(),
+        result = &mut replacement => panic!("no first check: {result:?}"),
+    }
+    drop(other);
+    let mut head = Box::pin(
+        rig.kernel
+            .queue()
+            .wait(&rig.kernel, &ctx, &notes, &calls.workers),
+    );
+    assert!(futures::poll!(head.as_mut()).is_pending());
+    let (drained, finish) = CALLER_READ.arm(rig.id);
+    drain.send(()).unwrap();
+    tokio::select! {
+        ready = drained => ready.unwrap(),
+        result = &mut replacement => panic!("no second check: {result:?}"),
+    }
+    assert!(matches!(futures::poll!(head), Poll::Ready(Ok(_))));
+    finish.send(()).unwrap();
+    replacement.await.unwrap();
     rig.kernel.shutdown().await;
 }
 
@@ -1659,6 +1752,53 @@ async fn a_withdrawal_during_worker_start_prevents_open() {
     let slot = calls.dispatch.0.lock().await;
     assert!(slot.as_ref().unwrap().stores.is_empty());
     drop(slot);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn busy_answer_before_the_first_byte_preserves_the_store() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    calls.count(&rig, "1").await;
+    let mut lowering = None;
+    let result = calls
+        .paused(&rig, &BEFORE_WRITE, async || {
+            lowering = Some(rig.kernel.deps.credentials.cold_lowering().unwrap());
+        })
+        .await;
+    assert_eq!(result, Err(WorkerError::Busy));
+    assert!(busy(&rig.call(&rig.ctx()).await));
+    drop(lowering);
+    calls.count(&rig, "2").await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn busy_answer_bounds_the_reply_check_while_a_parallel_call_runs() {
+    use tokio::time::{advance, pause, resume};
+
+    let rig = approved().await;
+    let calls = Calls::new();
+    let (reply, release) = AFTER_REPLY.arm(rig.id);
+    let mut first = Box::pin(calls.invoke(&rig));
+    tokio::select! {
+        ready = reply => ready.unwrap(),
+        result = &mut first => panic!("no reply: {result:?}"),
+    }
+    let (reading, _hold) = CALLER_READ.arm(rig.id);
+    release.send(()).unwrap();
+    tokio::select! {
+        ready = reading => ready.unwrap(),
+        result = &mut first => panic!("no reply check: {result:?}"),
+    }
+    calls.count(&rig, "2").await;
+    pause();
+    advance(fleet_protocol::extension::EXCHANGE_LIMIT).await;
+    let Poll::Ready(Err(reason)) = futures::poll!(first) else {
+        panic!("the stalled reply check did not return an error at the deadline");
+    };
+    assert_eq!(reason, WorkerError::ReplyBusy);
+    resume();
     rig.kernel.shutdown().await;
 }
 
