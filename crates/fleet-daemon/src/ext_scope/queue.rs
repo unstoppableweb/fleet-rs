@@ -128,7 +128,7 @@ impl Queue {
         workers: &ExtWorkers,
     ) -> Result<(Dispatch, OwnedMutexGuard<Option<Running>>, Instant), WorkerError> {
         let limit = Instant::now() + QUEUE_LIMIT;
-        let deadline = call.deadline.unwrap_or(limit).min(limit);
+        let deadline = call.target.deadline.min(limit);
         let denied = WorkerError::Denied {
             may_have_run: false,
         };

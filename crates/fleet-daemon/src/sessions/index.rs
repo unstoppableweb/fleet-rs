@@ -450,14 +450,12 @@ impl Live {
     /// Check for one dedicated process without waiting for a binding update.
     pub(super) fn try_dedicated_root(
         &self,
-        root: crate::ctx::ProcessIdentity,
-    ) -> Result<bool, ToolBusy> {
+    ) -> Result<Option<crate::ctx::ProcessIdentity>, ToolBusy> {
         let state = self.process_bindings.state.try_lock().ok_or(ToolBusy)?;
-        Ok(state.active
-            && !state.pooled
-            && !state.unresolved
-            && state.identities.len() == 1
-            && state.identities.contains_key(&root))
+        if !state.active || state.pooled || state.unresolved || state.identities.len() != 1 {
+            return Ok(None);
+        }
+        Ok(state.identities.keys().next().copied())
     }
 
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {

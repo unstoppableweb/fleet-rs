@@ -79,13 +79,20 @@ pub(super) struct PluginState {
 
 impl super::SessionManager {
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
-    pub(crate) fn extension_binding(&self, id: SessionId) -> Option<(ProcessIdentity, u64)> {
-        let live = self.env.index.live(id)?;
-        let processes = live.harness_identities();
-        let [root] = processes.identities.as_slice() else {
-            return None;
-        };
-        (!processes.unresolved).then_some((*root, live.credential_generation?))
+    pub(crate) fn extension_binding(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<(ProcessIdentity, u64, SessionId)>, ToolBusy> {
+        self.env.index.try_with_live(id, |live| {
+            let Some(process) = live.try_dedicated_root()? else {
+                return Ok(None);
+            };
+            live.try_with_shown_row(|row| {
+                Ok(live
+                    .credential_generation
+                    .map(|generation| (process, generation, row.root)))
+            })
+        })
     }
 
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
@@ -117,6 +124,17 @@ impl super::SessionManager {
             return;
         };
         live.row.lock().harness.kind = HarnessKind::Fake;
+    }
+
+    #[cfg(all(
+        test,
+        feature = "ext-host",
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    pub(crate) fn set_extension_test_root(&self, id: SessionId, root: SessionId) {
+        if let Some(live) = self.env.index.live(id) {
+            live.row.lock().root = root;
+        }
     }
 
     pub(crate) fn invalidate_mcp_list(&self, id: SessionId) {
@@ -183,6 +201,7 @@ impl super::SessionManager {
         )
     }
 
+    /// Proves the target only. The caller must be verified first.
     pub(crate) fn with_full_access_target<T>(
         &self,
         retry: &mut ToolRetry,
@@ -201,7 +220,7 @@ impl super::SessionManager {
                     || live.credential_generation != Some(generation)
                     || live.mode_edits_pending()
                     || live.try_autonomy()?.floor != FullAccess
-                    || !live.try_dedicated_root(*root)?
+                    || live.try_dedicated_root()? != Some(*root)
                 {
                     return Ok(None);
                 }

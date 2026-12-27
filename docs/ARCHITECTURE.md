@@ -11806,9 +11806,14 @@ kind to one session ID, process identity and live generation.
 | Agent | Require the peer process tree and the current credential to identify the same session. Refuse any explicit target, even the agent's own ID. |
 | Claude only | Require a live Claude session for both caller kinds. A single process binding does not qualify another harness. |
 | Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse internal, remote and unverified callers. |
+| Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
 
 Recheck the original binding after the package read, at dispatch and when
 accepting the reply. A reopened session cannot take over an earlier call.
+Check the root mark under the same lock that orders hosted input. Keep the
+lock for one nonblocking action. If the action must wait, release the lock
+and check the mark again on wake. A delegate uses its session root, not its
+own ID. A fork keeps an inherited mark.
 The check reads but does not change stored approvals.
 It can create a scope in the live session. Only the scope number, not a new
 number for each call, identifies the activation in the worker.
@@ -11837,6 +11842,13 @@ start. A blocking read keeps its reservation even if the caller leaves.
 After the read, charge only the component and argument bytes. Return the
 place at handoff, but keep the byte charge until the job ends. A refusal
 returns both.
+
+Use the receipt time for the request deadline. Allow up to 5 seconds for
+discovery or 60 seconds for a call. Use a shorter client limit if present.
+The target lookup, package read and all waits use this same deadline.
+Check it again at the first byte of each `open` and `invoke`. An expired
+request cannot start another action. Let a sent exchange finish and
+discard a late reply. Never repeat the call.
 
 Serve admitted calls in submission order. Only the head can reserve dispatch.
 The head gives up its turn at handoff, not at reply. A call cannot pass the
@@ -11886,8 +11898,9 @@ A busy gate does not mean that the caller lost permission. Release the
 session and credential locks, wait for the gate and check the caller again.
 A sent `open` drains without a later `invoke` for that caller. A sent `invoke`
 drains within its original deadline. Caller loss alone retires no store.
-The caller has three seconds to check its rights when it takes the job's
-reply. This check does not hold dispatch or use the queue deadline.
+The caller has at most three seconds and no more than the remaining request
+time to check its rights when it takes the job's reply. This check does not
+hold dispatch or use the queue deadline.
 If a caller lock stays busy for 50 ms or a change to the authority number
 prevents a decision, do not report a permission failure. Before the first
 byte of `invoke`, return `Busy, try again`. At the reply check, discard the
