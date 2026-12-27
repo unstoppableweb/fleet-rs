@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1729,7 +1729,7 @@
+                 Err(error) if error.not_sent => {
+                     if let Some(retry) = &retry {
+                         retry.cancel.cancel();
+-                    } else if !mail {
++                    } else {
+                         break Err(error);
+                     }
+                     undo(&mut self.state.lock());

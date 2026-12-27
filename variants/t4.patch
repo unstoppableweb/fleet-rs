@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -604,7 +604,7 @@
+ 
+     /// A queued notice turn got its slot.
+     pub(super) async fn run_wake(self: Arc<Self>, parent: SessionId, grant: SlotReservationProof) {
+-        let mail = self.waking_mail(&self.state.lock(), parent);
++        let mail = self.waking_mail(&self.state.lock(), parent).filter(|_| false);
+         if let Some(from) = mail {
+             let job = super::state::ResumeJob {
+                 retry: None,
