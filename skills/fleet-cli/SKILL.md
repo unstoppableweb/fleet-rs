@@ -1339,6 +1339,8 @@ fleet session send <ses> "Also check the timeout" && fleet session wait <ses> --
   Take a word that you do not know as "it works".
 - A delegate that waits for a person does not end the wait: the reason is `delegate`. Wait for that
   delegate too if you want to know it.
+- **A `fleet bg` job of the session is not seen:** the wait can say `at_rest` while the job still runs. Look at
+  the job itself.
 - Do not wait for your own session or a parent of it. The command is work of that session, so it ends
   only at the timeout. The same is true for two sessions that wait for each other.
 - Keep `--timeout` below the time that your harness gives a background command. Else the harness ends
