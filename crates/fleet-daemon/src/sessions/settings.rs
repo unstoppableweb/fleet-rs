@@ -655,6 +655,7 @@ impl Env {
             Some(origin),
         )
         .await
+        .inspect(|_| self.hooks().iter().for_each(|it| it.may_start_again(id)))
     }
 }
 

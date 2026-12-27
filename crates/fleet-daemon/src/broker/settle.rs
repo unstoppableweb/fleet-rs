@@ -70,6 +70,7 @@ pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
+pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CutoverSeed {
@@ -555,6 +556,7 @@ impl Inner {
         let root = run.rec.root;
         let parent = run.rec.parent;
         let retries = u32::from(run.retries);
+        let mail = !ev.closing && run.mail_slot.is_some() && run.mail_slot == stamp.reservation;
         let pending = run.pending_retry.as_ref().filter(|(id, ..)| *id == stamp);
         let capacity = pending.and_then(|(_, settings, _)| settings.clone());
         let enabled = if capacity.is_some() {
@@ -578,6 +580,12 @@ impl Inner {
                 || Outcome::new(DelegationStatus::Stopped, Some("interrupted".into())),
                 |ended| Outcome::new(ended.status, Some(ended.reason.clone())).silent(ended.silent),
             );
+        }
+        if mail && outcome.status == DelegationStatus::Failed {
+            let kids = st.kids_of(child);
+            let list = format!("{kids} of its delegates still run: fleet_delegates, under {child}");
+            let text = outcome.reason.unwrap_or_default();
+            outcome.reason = Some(reason_text(&format!("{AT_MAIL} ({list}): {text}")));
         }
         let waiting = outcome.status == DelegationStatus::Completed
             && matches!(proof.evidence, EndEvidence::Confirmed(_))
@@ -757,6 +765,7 @@ impl Inner {
                 run.rec.updated_at = Timestamp::now();
                 inner.persist.upsert(run.rec.clone());
                 st.release_slot(child);
+                st.mail_tries.entry(child).and_modify(|n| *n = 0);
                 if retry_turn && let Some((_, _, Some(authority))) = st.take_followup(child) {
                     inner.report_unsent(&st, child, &authority.followups);
                 }
@@ -1936,6 +1945,10 @@ impl Inner {
                 return;
             };
             inner.follow(settled);
+            // Mail that no turn of the run took. A follow-up takes it.
+            if !inner.state.lock().runs.contains_key(&child) {
+                inner.spawn_mail(child, true);
+            }
             for waiter in waiters {
                 let _ = waiter.send(confirmed);
             }
@@ -2278,6 +2291,7 @@ impl Inner {
                     NoticeEntry::busy_deadline(now, limits.notice_quiet, limits.notice_cap);
             }
             st.notices_of(parent, now).add_late(entry, now);
+            st.mail_tries.entry(parent).and_modify(|n| *n = 0);
             self.arm_notice_locked(st, parent);
         } else if st.notices.get(&parent).is_some_and(|batch| {
             batch.is_idle() && !batch.delivering && !batch.loading() && batch.timer.is_none()
