@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1834,7 +1834,7 @@
+         let mut st = self.state.lock();
+         // After its last try, mail waits for the next turn (which takes it) or new mail.
+         let tries = st.mail_tries.get(&session);
+-        let last = tries.is_some_and(|tries| *tries > MAX_RESUME_RETRIES);
++        let last = tries.is_some_and(|tries| *tries == u32::MAX);
+         if self.closing() || last || self.queue_mail_turn(&mut st, session) {
+             return None;
+         }

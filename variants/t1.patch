@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1970,7 +1970,7 @@
+             .await;
+         // `Ok` can also be a turn that ended after refusals: then the claim decides.
+         let later = |e| matches!(classify(e), Delivery::Later | Delivery::Retry);
+-        let retry = sent.as_ref().err().is_none_or(later);
++        let retry = sent.as_ref().err().is_some_and(later);
+         if let Err(e) = &sent
+             && e.code == ErrorCode::Unauthorized
+         {
