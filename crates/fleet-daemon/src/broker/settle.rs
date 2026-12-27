@@ -68,6 +68,7 @@ const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
+const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
 pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
 
@@ -374,6 +375,8 @@ impl Inner {
         let mut st = self.state.lock();
         let State { runs, away, .. } = &mut *st;
         let run = runs.get_mut(&ev.session)?;
+        let completed = matches!(ev.outcome, TurnOutcome::Completed);
+        run.answer = (ev.final_message.filter(|_| completed)).map(|item| (item, ev.background));
         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
         if ev.background
             && !ev.closing
@@ -1202,6 +1205,8 @@ impl Inner {
                         let weak = Arc::downgrade(self);
                         let projection = move || {
                             if let Some(inner) = weak.upgrade() {
+                                let row = inner.sessions.live_row(child);
+                                let listed = row.is_some_and(|row| !row.background.is_empty());
                                 let mut state = inner.state.lock();
                                 if let Some(run) = state.runs.get_mut(&child)
                                     && run.owned_wait == Some(proof)
@@ -1209,6 +1214,7 @@ impl Inner {
                                 {
                                     run.settling = true;
                                     run.pending_expiry = Some(expired);
+                                    run.answer = run.answer.map(|(id, was)| (id, was || listed));
                                     if let Some(wait) = &mut run.background_wait
                                         && wait.epoch == epoch
                                         && wait.proof == Some(proof)
@@ -1280,6 +1286,8 @@ impl Inner {
             }
             refusal = None;
         };
+        #[cfg(test)]
+        self.gates.background_decided.pause(child).await;
         let mut state = self.state.lock();
         if let Some(run) = state.runs.get_mut(&child).filter(|run| {
             Some(run.rec.generation) == expired.key.generation && run.background_epoch == epoch
@@ -1288,15 +1296,15 @@ impl Inner {
                 run.pending_expiry = Some(expired);
                 return;
             }
-            self.begin_durable_settlement_with(
-                &mut state,
-                child,
-                Outcome::new(
-                    DelegationStatus::Failed,
-                    Some("background_wait_timeout".into()),
-                ),
-                Some(expired),
-            );
+            let reason = Some("background_wait_timeout".into());
+            let mut outcome = Outcome::new(DelegationStatus::Failed, reason);
+            if let Some((item, open)) = run.answer {
+                let mark = ["", " It may be not final: a job was still open."][usize::from(open)];
+                let text =
+                    format!("{WAIT_OVER} {item}.{mark}\nRead it with fleet_delegate_output.");
+                (outcome.item, outcome.excerpt) = (Some(item), text);
+            }
+            self.begin_durable_settlement_with(&mut state, child, outcome, Some(expired));
         }
     }
 

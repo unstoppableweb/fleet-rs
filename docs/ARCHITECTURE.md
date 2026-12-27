@@ -80,7 +80,8 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 - **CLI without daemon startup.** `--no-start` or `FLEET_NO_START=1`
   uses the existing connection attempt and skips launch admission. If the daemon
   is down, commands that would start it return exit `3` with `daemon_not_running`
-  on stderr in JSON mode. `fleet run gh` never starts the daemon and returns `70` instead.
+  on stderr in JSON mode. `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`
+  never start it, also without the option. `fleet run gh` never starts the daemon and returns `70` instead.
   A held instance lock without a serving socket is a connection failure.
   A CLI MCP server applies the same policy on tool calls and reconnects.
   Pass the flag for fail-closed behavior with older clients, which ignore the variable.
@@ -3438,6 +3439,8 @@ that harness is gone or at its usage limit and costs no model call.
     The daemon checks the process binding and the credential generation again when the broker admits the call.
     Fleet binds a tool call to the calling process. For a pooled root, Fleet does not bind the call to the session of the credential.
     The request cannot select a caller. Native MCP delivery does not change.
+  - `fleet run background-cmd` uses the same root and the method
+    `background_command`. The caller cannot select a session. See "Agent command launch".
   - `fleet run mcp` uses the same root and two additive `Read` methods,
     `list_session_mcp_servers` and `call_session_mcp_tool`. Neither accepts
     a caller parameter. The list takes no parameters. Only a
@@ -6933,7 +6936,7 @@ stay open in a marked chat.
 
 | End or event | Job | Slots and checkout | Record | Session |
 | --- | --- | --- | --- | --- |
-| Exit | The result stays for 15 minutes. | Free at the exit proof. | `finished`, exit | Can park. |
+| Exit | The result stays for at most 15 minutes, and only the last 16 of each owner stay. | Free at the exit proof. | `finished`, exit | Can park. |
 | Time limit or `stop` | Supervised shutdown. | Free at the exit proof. | `finished`, `timed_out` or `stopped` | Can park at the exit proof. |
 | Session stop, handoff, lower mode, end of the harness | Supervised shutdown. The result is gone. | Free at the exit proof. | `finished`, first cause | As the event says. |
 | Exit without proof | `end not known`, no output | Kept until the proof, or until fleetd exits. | Open | Can park 15 minutes after the time limit. |
@@ -6943,10 +6946,13 @@ stay open in a marked chat.
 | Crash of fleetd | Can go on. It has no owner. | The lease is lost. | Open. The session cannot be deleted before a restart of the computer. | Reads it at its next turn. |
 
 After a crash nothing in Fleet owns the job, and Fleet never signals a saved PID.
-A worktree removal still knows it: the supervisor recorded its PID and start time
-in `children.json`, and the removal compares both (`programs_in`). Without force it
-refuses while the program works in the checkout. It does not know a child of the job
-as Fleet's own after the recorded process has ended; it only names such a program.
+A worktree removal without force refuses only with proof that a program of Fleet
+still works in the checkout. For this, `children.json` must have the record of the
+process, its PID and start time must both match a running program, and the look at
+the running programs must succeed (`programs_in`). If the look does not succeed, the
+removal goes on and says that Fleet could not check. A program without a matching
+record, for example a child of the job, does not stop the removal. The answer names at
+most five programs and counts the others.
 
 **Agent job retention.** The pool tracks jobs by session, not harness open.
 The idle scan, eviction and agent park check the same live jobs. The actor
@@ -10573,6 +10579,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     Set the guard at turn end before broker processing. Release it at turn start,
     wait expiry or session close. Show only live tasks.
     Expiry fails the wait once with `background_wait_timeout`. The session continues.
+    The failed result keeps the answer of the delegate's last turn, if that turn
+    completed with one. It can be a turn that the agent started itself. The actor
+    chooses the answer and gives it to the broker at each turn end (`Run::answer`),
+    so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
+    over and which item is the last complete answer (`WAIT_OVER`), and how to read
+    it. The first line says "may be not final" when a job was listed at the end of
+    that turn, or at expiry if the turn ended before it. So the mark belongs to the
+    answer that the result names: a turn that completes after expiry and before the
+    settlement gives a newer answer with its own mark. `fleet_delegate_output` gives
+    the line as `note`. It is stored with the result, so it does not change when the
+    job ends later. Without such an answer, and after a restart of Fleet, the result
+    has only the reason.
     A parked session stays parked. Resume adds no second result.
     The actor accepts and settles a native turn that starts while the release-only
     marker from `FailReleasedWait` is present.
@@ -11859,9 +11877,14 @@ kind to one session ID, process identity and live generation.
 | Agent | Require the peer process tree and the current credential to identify the same session. Refuse any explicit target, even the agent's own ID. |
 | Claude only | Require a live Claude session for both caller kinds. A single process binding does not qualify another harness. |
 | Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse internal, remote and unverified callers. |
+| Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
 
 Recheck the original binding after the package read, at dispatch and when
 accepting the reply. A reopened session cannot take over an earlier call.
+Check the root mark under the same lock that orders hosted input. Keep the
+lock for one nonblocking action. If the action must wait, release the lock
+and check the mark again on wake. A delegate uses its session root, not its
+own ID. A fork keeps an inherited mark.
 The check reads but does not change stored approvals.
 It can create a scope in the live session. Only the scope number, not a new
 number for each call, identifies the activation in the worker.
@@ -11890,6 +11913,13 @@ start. A blocking read keeps its reservation even if the caller leaves.
 After the read, charge only the component and argument bytes. Return the
 place at handoff, but keep the byte charge until the job ends. A refusal
 returns both.
+
+Use the receipt time for the request deadline. Allow up to 5 seconds for
+discovery or 60 seconds for a call. Use a shorter client limit if present.
+The target lookup, package read and all waits use this same deadline.
+Check it again at the first byte of each `open` and `invoke`. An expired
+request cannot start another action. Let a sent exchange finish and
+discard a late reply. Never repeat the call.
 
 Serve admitted calls in submission order. Only the head can reserve dispatch.
 The head gives up its turn at handoff, not at reply. A call cannot pass the
@@ -11939,8 +11969,9 @@ A busy gate does not mean that the caller lost permission. Release the
 session and credential locks, wait for the gate and check the caller again.
 A sent `open` drains without a later `invoke` for that caller. A sent `invoke`
 drains within its original deadline. Caller loss alone retires no store.
-The caller has three seconds to check its rights when it takes the job's
-reply. This check does not hold dispatch or use the queue deadline.
+The caller has at most three seconds and no more than the remaining request
+time to check its rights when it takes the job's reply. This check does not
+hold dispatch or use the queue deadline.
 If a caller lock stays busy for 50 ms or a change to the authority number
 prevents a decision, do not report a permission failure. Before the first
 byte of `invoke`, return `Busy, try again`. At the reply check, discard the

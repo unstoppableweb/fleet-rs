@@ -29,6 +29,7 @@ static COMPONENT: LazyLock<Vec<u8>> = LazyLock::new(|| {
     .unwrap()
 });
 pub(crate) static DURING_START: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static ROOT_CHECKED: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static BEFORE_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(crate) static AFTER_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static AFTER_REPLY: LazyLock<Gate> = LazyLock::new(Gate::default);
@@ -68,6 +69,15 @@ struct Fixture {
 }
 
 impl Kernel {
+    async fn extension_target(
+        &self,
+        ctx: &RequestCtx,
+        requested: Option<SessionId>,
+    ) -> Result<Target, ExtensionOutcome> {
+        self.extension_target_at(ctx, requested, Instant::now(), false)
+            .await
+    }
+
     async fn admit_fixture(
         &self,
         ctx: &RequestCtx,
@@ -77,6 +87,7 @@ impl Kernel {
     ) -> ServiceResult<Admission> {
         let target = self
             .extension_target(ctx, None)
+            .await
             .map_err(|_| super::refused())?;
         self.admit_package(ctx, target, extension, tool, arguments, |_| true)
             .await
@@ -88,6 +99,7 @@ impl Fixture {
         let target = self
             .kernel
             .extension_target(ctx, id)
+            .await
             .map_err(|_| super::refused())?;
         self.kernel
             .admit_package(ctx, target, "notes", "add", &json!({}), |_| true)
@@ -879,7 +891,7 @@ async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
         .await;
     };
     approve(&entry).await;
-    let target = rig.kernel.extension_target(&rig.ctx(), None).unwrap();
+    let target = rig.kernel.extension_target(&rig.ctx(), None).await.unwrap();
     let call = async || {
         rig.kernel
             .admit_extension(&rig.ctx(), target, "probe", "read", &json!({}))
@@ -904,7 +916,7 @@ async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
 #[tokio::test]
 async fn admission_refuses_an_approved_package_other_than_the_probe() {
     let rig = approved().await;
-    let target = rig.kernel.extension_target(&rig.ctx(), None).unwrap();
+    let target = rig.kernel.extension_target(&rig.ctx(), None).await.unwrap();
     let other = rig
         .kernel
         .admit_extension(&rig.ctx(), target, "notes", "add", &json!({}))
@@ -1092,20 +1104,218 @@ async fn shutdown_wakes_the_head_and_the_call_behind_it_without_a_start() {
 }
 
 #[tokio::test]
+async fn a_busy_target_row_is_not_a_missing_session() {
+    use tokio::time::{advance, pause, resume};
+
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    pause();
+    let mut target = Box::pin(rig.kernel.extension_target(&ctx, None));
+    rig.kernel.sessions.hold_tool_row_for_test(rig.id, || {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(target.as_mut().poll(&mut cx).is_pending());
+    });
+    advance(crate::credentials::TOOL_BUSY_BUDGET).await;
+    assert!(matches!(target.await, Err(ExtensionOutcome::Busy)));
+    resume();
+    assert!(matches!(
+        rig.kernel
+            .extension_target_at(
+                &ctx,
+                None,
+                Instant::now() - std::time::Duration::from_secs(6),
+                true
+            )
+            .await,
+        Err(ExtensionOutcome::Busy)
+    ));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_person_loses_rights_before_the_first_byte_or_the_reply() {
+    for (gate, sent) in [(&BEFORE_WRITE, false), (&AFTER_REPLY, true)] {
+        let rig = approved().await;
+        let person = RequestCtx {
+            caller: Caller::Person,
+            ..RequestCtx::internal()
+        };
+        let call = rig.selected(&person, Some(rig.id)).await.unwrap();
+        let calls = Calls::new();
+        let (reached, release) = gate.arm(rig.id);
+        let mut invoke = Box::pin(calls.workers.invoke(&rig.kernel, &person, call));
+        tokio::select! {
+            ready = reached => ready.unwrap(),
+            result = &mut invoke => panic!("person missed the gate: {result:?}"),
+        }
+        rig.lower().await;
+        release.send(()).unwrap();
+        assert_eq!(invoke.await, denied(sent));
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn withdrawal_wins_when_another_session_lowers_its_mode() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
+        ctx: &ctx,
+        scope: &scope,
+    };
+    let reached = tokio::sync::Notify::new();
+    let mut write = Box::pin(caller.run(|_| {
+        reached.notify_one();
+        Poll::<()>::Pending
+    }));
+    tokio::select! {
+        () = reached.notified() => {}
+        result = &mut write => panic!("no pending write: {result:?}"),
+    }
+    let _binding = rig.lower_other_floor();
+    rig.withdraw().await;
+    assert_eq!(
+        write.await,
+        Err(WorkerError::Denied {
+            may_have_run: false
+        })
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_input_blocks_both_callers_at_admission() {
+    let rig = approved().await;
+    let remote = rig.kernel.remote_control();
+    let root = SessionId::new();
+    rig.kernel.sessions.set_extension_test_root(rig.id, root);
+    let person = RequestCtx {
+        caller: Caller::Person,
+        ..RequestCtx::internal()
+    };
+    remote.mark_external_root(SessionId::new()).await.unwrap();
+    assert!(rig.selected(&person, Some(rig.id)).await.is_ok());
+    remote.mark_external_root(root).await.unwrap();
+    assert!(refused(rig.selected(&person, Some(rig.id)).await));
+    assert!(refused(rig.call(&rig.ctx()).await));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_input_before_invoke_or_reply_refuses_without_retry() {
+    for (gate, sent) in [(&BEFORE_WRITE, false), (&AFTER_REPLY, true)] {
+        let rig = approved().await;
+        let calls = Calls::new();
+        let remote = rig.kernel.remote_control();
+        let result = calls
+            .paused(&rig, gate, async || {
+                let _guard = remote.root_lock(rig.id).await;
+                remote.mark_external_root(rig.id).await.unwrap();
+            })
+            .await;
+        assert_eq!(result, denied(sent));
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_pending_write_releases_the_root_and_checks_it_on_wake() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let scope = rig.scope().await;
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
+        ctx: &ctx,
+        scope: &scope,
+    };
+    let remote = rig.kernel.remote_control();
+    let (reached, mut written) = tokio::sync::oneshot::channel();
+    let mut first = Some(reached);
+    let mut write = Box::pin(caller.run(|cx| {
+        if let Some(ready) = first.take() {
+            ready.send(()).unwrap();
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(())
+    }));
+    tokio::select! {
+        biased;
+        ready = &mut written => ready.unwrap(),
+        result = &mut write => panic!("no pending write: {result:?}"),
+    }
+    let guard = remote.root_lock(rig.id).await;
+    remote.mark_external_root(rig.id).await.unwrap();
+    drop(guard);
+    assert_eq!(
+        write.await,
+        Err(WorkerError::Denied {
+            may_have_run: false
+        })
+    );
+    rig.kernel.shutdown().await;
+}
+
+async fn expire_call() {
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn a_package_read_cannot_extend_the_deadline() {
+    assert!(busy(&during_read(async |_| expire_call().await).await));
+}
+
+#[tokio::test]
+async fn one_deadline_covers_start_invoke_and_reply() {
+    let rig = approved().await;
+    let mut calls = Calls::new();
+    calls.workers.pause_start = Some(rig.id);
+    let start = calls.paused(&rig, &DURING_START, expire_call).await;
+    assert_eq!(start, Err(WorkerError::Busy));
+    assert!(
+        calls
+            .dispatch
+            .0
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .stores
+            .is_empty()
+    );
+    let invoke = calls.paused(&rig, &BEFORE_WRITE, expire_call).await;
+    assert_eq!(invoke, Err(WorkerError::Busy));
+    calls.count(&rig, "1").await;
+    let reply = calls.paused(&rig, &AFTER_REPLY, expire_call).await;
+    assert_eq!(reply, Err(WorkerError::ReplyBusy));
+    calls.count(&rig, "3").await;
+    let sent = calls.paused(&rig, &AFTER_WRITE, expire_call).await;
+    assert_eq!(sent, Err(WorkerError::ReplyBusy));
+    calls.count(&rig, "5").await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_earlier_deadline_wins_even_if_the_worker_is_free_at_the_next_poll() {
     use tokio::time::{Duration, advance, pause, resume};
 
     let rig = approved().await;
     let calls = Calls::new();
     let mut ctx = rig.ctx();
-    ctx.meta.deadline_ms = Some(250);
+    ctx.meta.deadline_ms = Some(20_000);
     let call = rig.call(&ctx).await.unwrap();
     let occupied = calls.hold_notes().await;
     pause();
-    advance(Duration::from_millis(200)).await;
+    advance(Duration::from_secs(10)).await;
     let mut waiting = Box::pin(calls.workers.invoke(&rig.kernel, &ctx, call));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
-    advance(Duration::from_millis(51)).await;
+    advance(Duration::from_secs(10)).await;
     drop(occupied);
     assert_eq!(
         futures::poll!(waiting.as_mut()),
@@ -1116,6 +1326,27 @@ async fn an_earlier_deadline_wins_even_if_the_worker_is_free_at_the_next_poll() 
     rig.kernel.shutdown().await;
 }
 
+async fn pending_at_lock(
+    rig: &Fixture,
+    scope: Option<&Scope>,
+    mut check: std::pin::Pin<&mut impl Future<Output = Result<(), WorkerError>>>,
+) {
+    let (mut reached, _release) = ROOT_CHECKED.arm(rig.id);
+    std::future::poll_fn(|cx| {
+        if let Some(scope) = scope {
+            let _gate = scope.gate.lock();
+            assert!(check.as_mut().poll(cx).is_pending());
+        } else {
+            rig.kernel.sessions.hold_tool_row_for_test(rig.id, || {
+                assert!(check.as_mut().poll(cx).is_pending());
+            });
+        }
+        std::pin::Pin::new(&mut reached).poll(cx)
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
     let rig = approved().await;
@@ -1123,7 +1354,7 @@ async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
-        target: rig.kernel.extension_target(&ctx, None).unwrap(),
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
@@ -1134,13 +1365,8 @@ async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
             finished: false,
         };
         let mut check = Box::pin(caller.run(|_| Poll::Ready(())));
-        let first = {
-            let _gate = scope.gate.lock();
-            let mut context = Context::from_waker(std::task::Waker::noop());
-            check.as_mut().poll(&mut context)
-        };
+        pending_at_lock(&rig, Some(&scope), check.as_mut()).await;
         drop(leaving);
-        assert_eq!(first, Poll::Pending);
         rig.kernel.sessions.check_tool_locks_free(rig.id);
         if withdraw {
             rig.withdraw().await;
@@ -1166,21 +1392,15 @@ async fn busy_answer_when_a_caller_lock_outlasts_its_budget() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
-        target: rig.kernel.extension_target(&ctx, None).unwrap(),
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
-    pause();
     let deadline = Instant::now() + fleet_protocol::extension::QUEUE_LIMIT;
     let mut check = Box::pin(caller.check_until(deadline));
-    let mut context = Context::from_waker(std::task::Waker::noop());
-    {
-        let _gate = scope.gate.lock();
-        assert!(check.as_mut().poll(&mut context).is_pending());
-    }
-    rig.kernel.sessions.hold_tool_row_for_test(rig.id, || {
-        assert!(check.as_mut().poll(&mut context).is_pending());
-    });
+    pending_at_lock(&rig, Some(&scope), check.as_mut()).await;
+    pending_at_lock(&rig, None, check.as_mut()).await;
+    pause();
     advance(crate::credentials::TOOL_BUSY_BUDGET).await;
     assert_eq!(check.await, Err(WorkerError::Busy));
     resume();
@@ -1194,17 +1414,13 @@ async fn busy_answer_when_authority_moves_while_waiting_for_the_scope() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
-        target: rig.kernel.extension_target(&ctx, None).unwrap(),
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
     let deadline = Instant::now() + fleet_protocol::extension::QUEUE_LIMIT;
     let mut check = Box::pin(caller.check_until(deadline));
-    {
-        let _gate = scope.gate.lock();
-        let mut context = Context::from_waker(std::task::Waker::noop());
-        assert!(check.as_mut().poll(&mut context).is_pending());
-    }
+    pending_at_lock(&rig, Some(&scope), check.as_mut()).await;
     let _binding = rig.lower_other_floor();
     assert_eq!(check.await, Err(WorkerError::Busy));
     rig.kernel.shutdown().await;
@@ -1219,19 +1435,15 @@ async fn a_scope_gate_that_opens_at_the_deadline_gives_busy() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
-        target: rig.kernel.extension_target(&ctx, None).unwrap(),
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut check = Box::pin(caller.check_until(deadline));
+    pending_at_lock(&rig, Some(&scope), check.as_mut()).await;
     pause();
-    let budget = Duration::from_millis(250);
-    let mut check = Box::pin(caller.check_until(Instant::now() + budget));
-    {
-        let _gate = scope.gate.lock();
-        let mut context = Context::from_waker(std::task::Waker::noop());
-        assert!(check.as_mut().poll(&mut context).is_pending());
-    }
-    advance(budget).await;
+    advance(deadline - Instant::now()).await;
     assert_eq!(check.await, Err(WorkerError::Busy));
     resume();
     rig.kernel.shutdown().await;
@@ -1583,7 +1795,7 @@ async fn the_second_worker_waits_for_the_compile_permit() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
-        target: rig.kernel.extension_target(&ctx, None).unwrap(),
+        target: rig.kernel.extension_target(&ctx, None).await.unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
@@ -2298,12 +2510,12 @@ async fn only_a_person_can_select_an_explicit_extension_target() {
     };
     let agent = rig.ctx();
     assert!(matches!(
-        rig.kernel.extension_target(&person, None),
+        rig.kernel.extension_target(&person, None).await,
         Err(ExtensionOutcome::MissingSession)
     ));
     for id in [rig.id, SessionId::new()] {
         assert!(matches!(
-            rig.kernel.extension_target(&agent, Some(id)),
+            rig.kernel.extension_target(&agent, Some(id)).await,
             Err(ExtensionOutcome::SessionOverride)
         ));
     }
@@ -2371,12 +2583,18 @@ async fn a_second_binding_blocks_both_callers_before_start() {
 
 #[tokio::test]
 async fn a_person_cannot_follow_a_reopen_during_the_read() {
+    for gate in [&DURING_READ, &BEFORE_RECHECK] {
+        person_reopen(gate).await;
+    }
+}
+
+async fn person_reopen(gate: &Gate) {
     let rig = approved().await;
     let person = RequestCtx {
         caller: Caller::Person,
         ..RequestCtx::internal()
     };
-    let (reached, release) = BEFORE_RECHECK.arm(rig.id);
+    let (reached, release) = gate.arm(rig.id);
     let mut reading = Box::pin(rig.selected(&person, Some(rig.id)));
     tokio::select! {
         ready = reached => ready.unwrap(),

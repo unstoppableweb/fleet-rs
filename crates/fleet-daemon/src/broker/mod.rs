@@ -149,8 +149,8 @@ use crate::config::AgentLimits;
 use crate::error::{ServiceError, ServiceResult};
 use crate::kernel::{Deps, DriverRegistry};
 use crate::sessions::{
-    OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SessionManager, TurnEnd,
-    TurnFrom,
+    Answer, OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SessionManager,
+    TurnEnd, TurnFrom,
 };
 use crate::worktrees::WorktreeService;
 use persist::Persister;
@@ -324,6 +324,7 @@ pub(crate) struct Gates {
     /// An overdue listing, after reading the dropped-report evidence.
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
+    pub(crate) background_decided: crate::test_gate::Gate,
     pub(crate) wake_probing: crate::test_gate::Gate,
     pub(crate) wake_reading: crate::test_gate::Gate,
     pub(crate) before_wake_undo: crate::test_gate::Gate,
@@ -746,7 +747,7 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn provider_turn_ended(&self, session: SessionId, life: Option<(i64, i64)>) {
+    fn provider_turn_ended(&self, session: SessionId, life: Option<(i64, i64)>, answer: Answer) {
         if let Some(inner) = self.0.upgrade() {
             inner.arm_notice(session);
             (inner.state.lock().mail_tries.entry(session)).and_modify(|n| *n = 0);
@@ -754,6 +755,7 @@ impl SessionHooks for Hooks {
                 inner.spawn_mail(session, true);
             }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+                run.answer = answer;
                 run.notify_wake_undo();
                 let proof = run.owned_wait?;
                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));

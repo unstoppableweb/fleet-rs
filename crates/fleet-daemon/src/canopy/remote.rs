@@ -617,6 +617,11 @@ impl RemoteService {
         Ok(true)
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn root_lock_contended(&self, id: SessionId) -> bool {
+        self.roots.contended(&id.to_string())
+    }
+
     pub(crate) async fn root_lock(&self, id: SessionId) -> crate::worktrees::ledger::KeyGuard {
         self.roots.lock(id.to_string()).await
     }
