@@ -409,6 +409,8 @@ pub(crate) struct Run {
     /// A follow-up received while a turn was in flight: starts the next
     /// generation when the current one settles.
     pub(crate) queued_followup: Option<Followup>,
+    /// Claims for a follow-up that the store refused since the last turn.
+    pub(super) refused_claims: u32,
     /// A `Job::Wake` for this delegate is queued.
     pub(crate) wake_queued: bool,
     /// While its turn waits in the daemon's queue for a live session: the
@@ -551,6 +553,7 @@ impl Run {
             read_reports: HashSet::new(),
             delivery_teardown: None,
             queued_followup: None,
+            refused_claims: 0,
             wake_queued: false,
             live_ticket: None,
             background_wait: None,
@@ -757,6 +760,7 @@ impl Run {
                 .filter(|stamp| stamp.turn == turn)
                 .unwrap_or_else(|| self.stamp(turn)),
         );
+        self.refused_claims = 0;
         self.wait_completion = None;
         self.installing = None;
         self.pending_retry = None;

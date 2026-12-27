@@ -10565,6 +10565,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     arrives while its follow-up or notice turn is queued is merged into it, and
     one that finds the delegate running already is held for the end of that run
     (a conflict starting a turn never fails the delegate).
+    A waiting delegate can run a turn that its agent started itself. This turn has
+    no slot, but a follow-up is held for its end, too (`Inner::resume_held`), and
+    then continues the run. A steer goes into the turn. If the follow-up has its slot
+    already, the store refuses its claim (`receiver_busy`). It then gives the slot
+    back and is held, before messages that came later. The store gives the same
+    refusal to a second claim with one slot, after a refused start: the follow-up
+    then tries again with a new slot, at most 20 times before the run fails.
+    A message of the person that waits for a slot goes before a held follow-up.
+    If the run ends while a follow-up waits for a slot, its sender gets the notice.
   - *The daemon's queue for live sessions.* A turn that needs a session that
     is not live (a spawn's first, a follow-up or notice turn of a parked
     delegate) also needs one of the daemon's `max_live_sessions`. When none is
