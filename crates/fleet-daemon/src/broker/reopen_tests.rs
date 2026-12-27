@@ -30814,6 +30814,60 @@ async fn a_peer_message_is_refused_when_its_session_parks_before_the_send() {
     rig.kernel.shutdown().await;
 }
 
+/// The restart loses held mail. So a message that is on its way when the shutdown
+/// begins is refused in each way, and nothing is held. Before that, all go as usual.
+#[tokio::test]
+async fn a_peer_message_on_its_way_is_refused_when_the_shutdown_begins() {
+    use super::error::ToolError;
+
+    let rig = Box::pin(Rig::new()).await;
+    let peer = rig.root().await;
+    for closing in [false, true] {
+        let (woken, passive) = (rig.root().await, rig.root().await);
+        let (busy, idle) = (rig.root_with(LONG).await, rig.root().await);
+        for id in [woken, passive] {
+            rig.kernel.sessions.park(id).await.unwrap();
+        }
+        let turn = rig.send(busy, "stay busy").await;
+        rig.wait_state(busy, &SessionState::Running { turn }).await;
+        if closing {
+            rig.kernel.deps.shutdown.cancel();
+        }
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for (name, to, wake, delivery) in [
+            ("parked, wake", woken, true, "started_turn"),
+            ("parked, no wake", passive, false, "held_until_next_turn"),
+            ("busy, queued", busy, true, "queued"),
+            ("idle", idle, true, "started_turn"),
+        ] {
+            // Not through the host: its first check was before the shutdown.
+            let args = json!({"to": to, "message": "note", "wake": wake, "next_turn": true});
+            let send = rig
+                .inner()
+                .tool_send(peer, serde_json::from_value(args).unwrap());
+            let answer = Box::pin(send).await.map(|out| out["delivery"].clone());
+            got.push((name, answer, mail_queue(&rig, to)));
+            want.push(if closing {
+                (name, Err(ToolError::shutting_down()), Vec::new())
+            } else if delivery == "started_turn" {
+                (name, Ok(json!(delivery)), Vec::new())
+            } else {
+                (name, Ok(json!(delivery)), vec!["note".to_owned()])
+            });
+        }
+        assert_eq!(got, want, "closing: {closing}");
+    }
+
+    // A call that comes after the start of the shutdown gets the same answer.
+    let args = json!({"to": peer, "message": "note"});
+    let (refused, answer) = call_tool(&rig, peer, "fleet_send_message", args).await;
+    assert!(refused, "{answer}");
+    let message = "the daemon is shutting down; nothing was sent: try again later";
+    let error = json!({"code": "runtime_error", "message": message, "retryable": true});
+    assert_eq!(answer["error"], error);
+    rig.kernel.shutdown().await;
+}
+
 /// A hosted chat hears why its message did not go, and when to try again.
 #[tokio::test]
 async fn a_hosted_message_says_when_to_send_again_after_a_restart() {

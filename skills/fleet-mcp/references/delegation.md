@@ -307,9 +307,9 @@ recipient: it is dropped from the recipient's next turn instead of delivered.
 When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
 a forced worktree removal, your transcript gets one notice with its first words.
 `held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
-it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet loses held
-mail, and a stored turn that the agent refuses can lose it too. No notice is no proof of a
-delivery.
+it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet loses
+mail that was held before the shutdown began, and a stored turn that the agent refuses can lose it
+too. No notice is no proof of a delivery.
 
 **Lost messages.** You also read such a notice as one line. Lines that come close together make one
 turn if you are idle. There is no such turn after a turn that already began with a line, in plan
@@ -357,6 +357,8 @@ parked, the tool holds the message and gives the reason in `note`. If the recipi
 starting, the tool can return `queued` without a `note`. While Fleet must still
 continue the recipient after a daemon restart, a message is refused with a `conflict` and is not
 held: send it again in a minute. Exceptions: `wake: false` to a parked session, and a parked delegate.
+When the tool sees that Fleet shuts down, it holds no message. It returns a `runtime_error` with
+`retryable: true` that says that nothing was sent: send it again after the restart.
 For a definite unsent refusal unrelated to
 policy, the tool can hold the message for an eligible parked recipient. The `note` gives the
 error code. The tool returns an error and holds nothing if the recipient is stopped, failed,
