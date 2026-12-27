@@ -10435,8 +10435,65 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   with `next_turn: true` skips steering a busy recipient (including an idle
   send that races a turn start). It returns `queued` through the same bounded
   peer mailbox, retaining sender, process floors and delivery guards. The
-  usual idle wake handles a turn that ended during admission. This is not a
-  reserved turn or a delegate slot. A peer message wakes an
+  usual idle wake handles a turn that ended during admission.
+  A live delegate can be idle in an open run: it waits for its own delegates,
+  a job or a report. Queued mail starts a turn in that run, and the turn takes
+  a slot of the tree in the order of its queue, but after a queued message of
+  the person to the same delegate. The turn takes all mail that waits when it
+  starts, each message with its own sender check, and the reports that no
+  other delivery holds. It ends with one sentence of Fleet (`OPEN_TASK`),
+  because the last answer of a run goes to the agent that waits for it. If
+  something is still open after the turn, the delegate waits again, and its
+  parent gets nothing yet. If nothing is open, the answer of this turn is the
+  result. A stop in progress, a retry wait and a usage limit hold the mail,
+  and mail opens no parked delegate. Fleet looks again (`mail_may_start`)
+  before each try, before an open, and in the actor just before the store
+  takes the input. A message of the person that waits at that time goes first,
+  and a later one is next. A stop holds the mail from the moment it stands in
+  the line of the session (`ReopenLine`). If another send holds the mail, no
+  turn starts: the turn takes its mail itself (`prepare_turn`) or is refused,
+  and its reports go back. If that send gives the mail back, the mail wakes
+  the delegate. After a refusal by an ACP agent it waits for new mail or a
+  turn of the person. After a change of the settings, or a close that the
+  harness refused, the session looks again at reports that are due and at mail
+  that asked for a turn (`SessionHooks::may_start_again`). It does so half a
+  second later, so a person who writes directly after the change goes first.
+  Mail for a session that runs asks for a turn (`State::mail_tries` has an
+  entry). Mail held for a parked session, also with `wake: false`, only waits
+  for the next turn, and no change of the settings starts it. An event that
+  comes while a start holds the slot wakes nobody. So the undo of each start
+  (`undo_wake_locked`) arms the timer of the mail, which looks again when the
+  session is idle. `State::mail_tries` counts the starts that did not happen,
+  for each reason. The timer waits longer each time (0.5 to 5 s). After the
+  first try and 8 more (`MAX_RESUME_RETRIES`) the mail rests. The undo of a
+  mail turn also arms the timer of the reports, because a report that came due
+  during the try found no slot. The undo of a report turn does not, so mail
+  and reports cannot start each other without end. The count starts again with
+  a turn of the delegate, a report, new mail, a change of the settings or a
+  refused close, never with the timer. If the turn must restart the session
+  for a changed setting or plugin and the session can restart, it parks, and
+  the mail waits until the delegate has its next turn. If it cannot restart,
+  some changes wait and the turn goes on. An agent that must confirm its model
+  refuses the turn, and the tries above apply. The sender still reads
+  `queued`. A conflict of the settings or plugins comes before the store takes
+  the input and before anything goes to the agent, so it is marked as not sent
+  (`UnsentCause::SettingsRefused`): a direct message is queued then, also for
+  a top-level session. A report is not tried again after it; it waits for the
+  next event. If the turn cannot start, the mail, the slot and the wait go
+  back, and the run stays open. If the agent refuses the stored input, or the
+  turn fails later, the run fails, as with each turn of a delegate. The reason
+  then says first that the turn for a message failed and not the task
+  (`AT_MAIL`), then how many delegates still run and where to list them, then
+  the error of the provider. The outcome keeps it through a retry wait. The
+  run keeps the slot ID of its message turn for this (`mail_slot`). Each turn
+  has its own slot, so no later turn matches. Mail that is still queued when
+  the run settles starts an ordinary turn after it, but not at a usage limit.
+  A run that fails at a limit writes no stop record
+  (`SessionHooks::in_delegation_run`), so the live session keeps the fact
+  (`Live::limited`), and the mail waits until a later turn of the delegate
+  takes it.
+  A restart loses this mail, too: it is in memory only.
+  A peer message wakes an
   eligible parked top-level session by default. With `wake: false`, or when the
   recipient is a parked delegate, the tool holds the message for the
   recipient’s next turn. If a wake is in progress and the recipient still
@@ -10711,7 +10768,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     daemon-wide by `max_queued_bytes` (64 MiB, see "Limits"); work beyond it is
     refused with a retryable `capacity_exceeded`. That bound and the tree's
     `max_tree_queue` stay refusal points on purpose: they bound the memory a
-    flood of accepted work can hold, which waiting longer cannot.
+    flood of accepted work can hold, which waiting longer cannot. A wake holds
+    no text and each delegate has one at most, so a message of the person and
+    a capacity retry do not count wakes.
 
     A successful queued mail send arms one timer for the next waiting message
     on that actor life. An active timer takes priority over idle wakes, and
