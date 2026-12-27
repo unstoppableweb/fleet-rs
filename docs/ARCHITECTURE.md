@@ -11631,6 +11631,11 @@ from submission, or less if its deadline is earlier. Expiry returns `Busy`
 without a start. A caller that leaves gives up its turn. Shutdown wakes all
 waiters. These limits do not change the deadline of a sent exchange.
 
+The same deadline applies to the caller check after handoff and to the
+second check after a version change stops the old worker. Neither check
+gets a new time allowance. On expiry, release dispatch and return `Busy`
+without starting a worker. Do not use this deadline to cancel an exchange.
+
 **Extension dispatch (2026-12-26).** Before starting a worker or sending data,
 the daemon checks that the encoded tool request fits one frame, including the
 tag and space for the largest request ID. A worker runs one exchange at a time.
@@ -11649,6 +11654,8 @@ The caller waits for exclusive dispatch. If it leaves while waiting, no job
 starts. After handoff, a daemon task owns the lock, the start and the exchange.
 Caller loss cancels only the job's caller check. The scope gate orders that
 loss against each first write. A start can finish without opening a store.
+A busy gate does not mean that the caller lost permission. Release the
+session and credential locks, wait for the gate and check the caller again.
 A sent `open` drains without a later `invoke` for that caller. A sent `invoke`
 drains within its original deadline. Caller loss alone retires no store.
 The caller checks its rights again when it takes the job's reply.
