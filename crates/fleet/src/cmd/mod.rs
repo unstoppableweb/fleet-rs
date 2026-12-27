@@ -35,6 +35,7 @@ mod project;
 mod proxy;
 mod remote;
 mod run;
+pub(crate) use run::extension_note;
 mod scheduled;
 mod session;
 mod settings;

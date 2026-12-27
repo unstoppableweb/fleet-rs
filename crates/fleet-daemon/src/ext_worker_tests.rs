@@ -71,6 +71,31 @@ pub(crate) fn clock_running(worker: &Worker) -> impl Fn() -> bool + use<> {
     move || shared.state.lock().deadline.is_some()
 }
 
+pub(crate) async fn stalled_watchdog(
+    component: &[u8],
+) -> (Worker, impl Fn() + use<>, mpsc::Sender<()>) {
+    type Pause = (oneshot::Sender<()>, mpsc::Receiver<()>);
+    static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+    let mut workers = built();
+    workers.sample = |child| {
+        if let Some((reached, release)) = PAUSE.lock().take() {
+            reached.send(()).unwrap();
+            let _ = release.recv();
+        }
+        child.peak_memory()
+    };
+    let worker = workers.start(component).await.unwrap();
+    let (reached, ready) = oneshot::channel();
+    let (release, wait) = mpsc::channel();
+    *PAUSE.lock() = Some((reached, wait));
+    ready.await.unwrap();
+    let shared = Arc::clone(&worker.shared);
+    let expire = move || {
+        shared.state.lock().checked = Instant::now().checked_sub(CHECK_LIMIT).unwrap();
+    };
+    (worker, expire, release)
+}
+
 pub(crate) fn end_idle(worker: &mut Worker) {
     worker.stdin = None;
 }

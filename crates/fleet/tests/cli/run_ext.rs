@@ -1,0 +1,283 @@
+use std::io::{Seek as _, Write as _};
+
+use fleet_protocol::{Manifest, RequestBody, extension::MAX_FRAME};
+use serde_json::{Value, json};
+
+use super::{Fleet, run_scripted_cli, run_with_contract_daemon, run_with_scripted_daemon};
+
+const WARNING: &str = "Extension data is temporary. A store can reopen empty.";
+const INVALID: &str = "Supply a tool and a JSON object or -.";
+const UNAVAILABLE: &str = "Extension unavailable. The tool did not run.";
+const UNKNOWN: &str = "The tool may have run. Do not repeat the call.";
+const CALL: &[&str] = &["run", "ext", "probe", "help", "{}"];
+
+fn request(action: &Value) -> RequestBody {
+    serde_json::from_value(json!({"method":"run_extension","params":{"action":action}})).unwrap()
+}
+
+fn call() -> RequestBody {
+    request(&json!({"kind":"call","extension":"probe","tool":"help","arguments":{}}))
+}
+
+fn reply(data: &Value) -> Value {
+    json!({"ok":{"type":"extension_outcome","data":data}})
+}
+
+#[test]
+fn usage_is_private_and_never_starts_a_daemon() {
+    let fleet = Fleet::new();
+    let help = fleet.ok(&["run", "ext", "--help"]);
+    assert!(help.contains(WARNING));
+    for tail in [
+        &["probe", "private"][..],
+        &["probe", "help", "private"],
+        &["probe", "help", "--private"],
+        &["probe", "help", "[]"],
+        &["probe", "help", "null"],
+        &["probe", "help", "{}", "private"],
+        &["--session", "private"],
+    ] {
+        let output = fleet.output(&[&["run", "ext"], tail].concat());
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stdout, b"");
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains(INVALID) && !error.contains("private"),
+            "{error}"
+        );
+    }
+    let offline = fleet.output(CALL);
+    assert_eq!(offline.status.code(), Some(3));
+    assert_eq!(
+        offline.stderr,
+        format!("{WARNING}\n{UNAVAILABLE}\n").as_bytes()
+    );
+    assert!(fleet.daemon_pid().is_none());
+}
+
+#[test]
+fn stdin_consumes_at_most_one_probe_byte() {
+    let fleet = Fleet::new();
+    let mut file = std::fs::File::create_new(fleet.home.path().join("input")).unwrap();
+    file.write_all(b"{}").unwrap();
+    file.write_all(&vec![b' '; MAX_FRAME - 2]).unwrap();
+    for (size, code) in [(MAX_FRAME, 3), (MAX_FRAME + 8192, 2)] {
+        file.set_len(size as u64).unwrap();
+        file.rewind().unwrap();
+        let output = fleet
+            .cmd(&["run", "ext", "probe", "read", "-"])
+            .stdin(file.try_clone().unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(
+            file.stream_position().unwrap(),
+            size.min(MAX_FRAME + 1) as u64
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_method_never_sends_a_request() {
+    let mut disabled = Manifest::current();
+    disabled.methods.retain(|name| name != "run_extension");
+    for manifest in [Manifest::default(), disabled] {
+        let output = run_with_contract_daemon(CALL, manifest, [], async |mut cmd| {
+            cmd.output().await.unwrap()
+        })
+        .await;
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"");
+        assert_eq!(
+            output.stderr,
+            format!("{WARNING}\n{UNAVAILABLE}\n").as_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+async fn discovery_and_results_have_no_wire_tag_or_terminal_controls() {
+    let tools =
+        json!([{"name":"help","description":"read\u{1b}","input_schema":{"type":"object"}}]);
+    for (args, expected, data, code, plain) in [
+        (
+            &["run", "ext"][..],
+            request(&json!({"kind":"list"})),
+            json!({"kind":"extensions","extensions":[]}),
+            0,
+            "",
+        ),
+        (
+            &["run", "ext"],
+            request(&json!({"kind":"list"})),
+            json!({"kind":"extensions","extensions":["probe"]}),
+            0,
+            "probe\n",
+        ),
+        (
+            &["run", "ext", "probe"],
+            request(&json!({"kind":"tools","extension":"probe"})),
+            json!({"kind":"tools","tools":tools}),
+            0,
+            "help read? {\"type\":\"object\"}\n",
+        ),
+        (
+            CALL,
+            call(),
+            json!({"kind":"result","text":"0","is_error":false}),
+            0,
+            "0\n",
+        ),
+        (
+            CALL,
+            call(),
+            json!({"kind":"result","text":"bad\u{1b}\u{9b}","is_error":true}),
+            1,
+            "bad??\n",
+        ),
+    ] {
+        let mut data = data;
+        data["temporary"] = json!(true);
+        let response = reply(&data);
+        data.as_object_mut().unwrap().remove("kind");
+        let human = run_scripted_cli(args, [(expected.clone(), response.clone())]).await;
+        assert_eq!(human.status.code(), Some(code));
+        assert_eq!(human.stdout, plain.as_bytes());
+        assert_eq!(human.stderr, format!("{WARNING}\n").as_bytes());
+        let output = run_scripted_cli(&[args, &["--json"]].concat(), [(expected, response)]).await;
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            data
+        );
+        assert!(
+            !String::from_utf8(output.stdout)
+                .unwrap()
+                .contains(['\u{1b}', '\u{9b}'])
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr).unwrap()["message"],
+            WARNING
+        );
+    }
+}
+
+#[tokio::test]
+async fn person_can_call_help_with_escaped_stdin() {
+    let session = fleet_core::SessionId::new();
+    let args = [
+        "run",
+        "ext",
+        "--session",
+        &session.to_string(),
+        "probe",
+        "help",
+        "-",
+    ];
+    let expected =
+        serde_json::from_value(json!({"method":"run_extension","params":{"session":session,
+        "action":{"kind":"call","extension":"probe","tool":"help","arguments":{"key":"\n\""}}}}))
+        .unwrap();
+    let response = reply(&json!({"kind":"result","text":"0","is_error":false,"temporary":true}));
+    let output = run_with_contract_daemon(
+        &args,
+        Manifest::current(),
+        [(expected, response)],
+        async |mut cmd| {
+            use tokio::io::AsyncWriteExt as _;
+            let mut child = cmd
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(br#"{"key":"\n\""}"#)
+                .await
+                .unwrap();
+            child.wait_with_output().await.unwrap()
+        },
+    )
+    .await;
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"0\n");
+    assert_eq!(output.stderr, format!("{WARNING}\n").as_bytes());
+}
+
+#[tokio::test]
+async fn typed_failures_have_fixed_diagnostics() {
+    for (kind, code, message) in [
+        ("invalid_input", 2, INVALID),
+        ("unavailable", 3, UNAVAILABLE),
+        ("busy", 3, "Busy, try again."),
+        (
+            "session_busy",
+            3,
+            "Busy, try again. This session has two waiting calls.",
+        ),
+        (
+            "earlier_worker",
+            3,
+            "An earlier worker may still be running.",
+        ),
+        ("start_failed", 3, "The extension worker could not start."),
+        (
+            "component_refused",
+            3,
+            "The extension worker refused the component.",
+        ),
+        ("refused", 4, "Extension tool call refused."),
+        ("missing_session", 4, "A person must specify --session."),
+        ("session_override", 4, "An agent cannot specify --session."),
+        ("unknown", 5, UNKNOWN),
+        (
+            "reply_busy",
+            5,
+            "Reply check busy. The tool may have run. Do not repeat the call.",
+        ),
+    ] {
+        let output = run_scripted_cli(
+            &[&["--json"], CALL].concat(),
+            [(call(), reply(&json!({"kind":kind})))],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(output.stdout, b"");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let lines: Vec<Value> = stderr
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                json!({"code":0,"message":WARNING}),
+                json!({"code":code,"message":message})
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_lost_answer_never_replays_the_call() {
+    for (args, code, message) in [(&["run", "ext"][..], 3, UNAVAILABLE), (CALL, 5, UNKNOWN)] {
+        let output = run_with_scripted_daemon(
+            args,
+            Manifest::current(),
+            async |mut cmd| cmd.output().await.unwrap(),
+            async |mut peer, _| {
+                assert!(matches!(
+                    futures::StreamExt::next(&mut peer).await,
+                    Some(Ok(Ok(fleet_protocol::ClientMessage::Request(_))))
+                ));
+            },
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(output.stderr, format!("{WARNING}\n{message}\n").as_bytes());
+        assert_eq!(output.stdout, b"");
+    }
+}

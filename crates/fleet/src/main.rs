@@ -157,6 +157,16 @@ fn parse_failed(error: &clap::Error) -> ExitCode {
         let _ = error.print();
         return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1));
     }
+    if let Some(clap::error::ContextValue::StyledStr(usage)) =
+        error.get(clap::error::ContextKind::Usage)
+        && usage.to_string().contains("fleet run ext ")
+    {
+        return cmd::extension_note(
+            std::env::args_os().any(|arg| arg == "--json"),
+            2,
+            cli::EXT_USAGE,
+        );
+    }
     out::note(&parse_error_text(error));
     ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
 }

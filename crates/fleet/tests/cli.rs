@@ -39,6 +39,8 @@ mod mcp_stdio;
 mod no_start;
 #[path = "cli/remote.rs"]
 mod remote;
+#[path = "cli/run_ext.rs"]
+mod run_ext;
 #[path = "cli/skill_drift.rs"]
 mod skill_drift;
 #[cfg(unix)]

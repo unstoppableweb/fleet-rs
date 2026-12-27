@@ -155,14 +155,12 @@ struct State {
 
 impl State {
     /// The one place that says whether the worker is still good.
-    fn judge(&mut self, now: Instant) -> Option<End> {
+    fn judge(&mut self, now: Instant, first_write: bool) -> Option<End> {
         if self.stop.is_cancelled() {
             self.ended.get_or_insert(End::Stopped);
         }
-        if let Some(deadline) = self.deadline
-            && self.ended.is_none()
-        {
-            if now >= deadline {
+        if self.ended.is_none() && (first_write || self.deadline.is_some()) {
+            if self.deadline.is_some_and(|deadline| now >= deadline) {
                 self.ended = Some(End::TimeLimit);
             } else if now.saturating_duration_since(self.checked) >= CHECK_LIMIT {
                 self.ended = Some(End::Unsupervised);
@@ -173,7 +171,7 @@ impl State {
 
     /// Stores a good check. The gap before it is judged first, and stays judged.
     fn check(&mut self, now: Instant) -> Option<End> {
-        let cause = self.judge(now);
+        let cause = self.judge(now, false);
         if cause.is_none() {
             self.checked = now;
         }
@@ -182,7 +180,7 @@ impl State {
 
     /// Takes a reply: an end that is due wins, and only then `valid` decides.
     fn take<T>(&mut self, valid: impl FnOnce() -> Result<T, End>) -> Result<T, End> {
-        self.judge(Instant::now()).map_or_else(valid, Err)
+        self.judge(Instant::now(), false).map_or_else(valid, Err)
     }
 }
 
@@ -209,7 +207,7 @@ impl Shared {
     }
 
     fn judge(&self) -> Option<End> {
-        self.state.lock().judge(Instant::now())
+        self.state.lock().judge(Instant::now(), false)
     }
 
     /// Resolves when the exchange must end. It does not need the watchdog.
@@ -724,10 +722,16 @@ impl Worker {
         while !output.is_empty() {
             let write = if let Some(check) = caller.filter(|_| *sent == 0) {
                 let result = check
-                    .run(|cx| Pin::new(&mut *stdin).poll_write(cx, &output[..1]))
+                    .run(|cx| {
+                        if let Some(cause) = self.shared.state.lock().judge(Instant::now(), true) {
+                            return std::task::Poll::Ready(Err(cause));
+                        }
+                        Pin::new(&mut *stdin).poll_write(cx, &output[..1]).map(Ok)
+                    })
                     .await;
                 match result {
                     Ok(write) => {
+                        let write = write?;
                         self.shared.state.lock().deadline = Some(Instant::now() + EXCHANGE_LIMIT);
                         write
                     }

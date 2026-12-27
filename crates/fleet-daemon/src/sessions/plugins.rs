@@ -208,6 +208,7 @@ impl super::SessionManager {
     }
 
     /// Proves the target only. The caller must be verified first.
+    /// Each caller must check the authority number.
     pub(crate) fn with_full_access_target<T>(
         &self,
         retry: &mut ToolRetry,
