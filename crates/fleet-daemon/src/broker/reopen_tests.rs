@@ -27036,6 +27036,121 @@ async fn parked_due() {
     rig.kernel.shutdown().await;
 }
 
+/// What the agent writes in a turn. The last text is of a subagent.
+const TEXTS: [&str; 3] = ["own answer", " ", "<proposed_plan>sub</proposed_plan>"];
+
+async fn say(rig: &Rig, child: SessionId, turn: TurnId, texts: &[&str]) {
+    for &text in texts {
+        let mut item = projected_tool(fleet_core::event::ToolStatus::Completed);
+        item.turn = Some(turn);
+        item.parent = (text == TEXTS[2]).then(fleet_core::ItemId::new);
+        item.body = ItemBody::Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        };
+        let event = fleet_core::EventKind::ItemUpserted { item };
+        rig.probe.sink(child).emit(event).await.unwrap();
+    }
+}
+
+/// The agent starts a turn itself, answers, and then writes a focused response.
+async fn own_turn(rig: &Rig, child: SessionId, outcome: fleet_core::event::TurnOutcome) {
+    let turn = native_start(rig, child).await;
+    say(rig, child, turn, &TEXTS).await;
+    let focused = rig.kernel.sessions.write_focused_response(child, "short");
+    focused.await.unwrap();
+    let sink = rig.probe.sink(child);
+    let end = sink.emit_turn_end(turn, outcome, None, false);
+    end.await.unwrap();
+    rig.turn_ended(child, turn).await;
+    rig.actor_idle(child).await;
+}
+
+#[tokio::test]
+async fn a_wait_that_ran_out_gives_the_last_complete_answer() {
+    use fleet_core::background::{BackgroundKind, BackgroundTask};
+    use fleet_core::event::TurnOutcome::{Completed, Interrupted};
+    let over = "The one-hour wait was over. The delegate's last complete answer is";
+    let open = " It may be not final: a job was still open.";
+    for (job, own, mark, answer) in [
+        ("ends first", None, open, "echo: !background shell build"),
+        ("ends after the turn", Some(Completed), open, "own answer"),
+        ("starts after the turn", Some(Completed), open, "own answer"),
+        ("ends first", Some(Completed), "", "own answer"),
+        ("ends first", Some(Interrupted), "", ""),
+    ] {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = start_background(&rig, root).await;
+        if job != "ends after the turn" {
+            clear_background(&rig, child).await;
+        }
+        if let Some(outcome) = own {
+            own_turn(&rig, child, outcome).await;
+        }
+        clear_background(&rig, child).await;
+        if job == "starts after the turn" {
+            let task = BackgroundTask::new("new", BackgroundKind::Shell, "new");
+            let (tasks, truncated) = (vec![task], false);
+            let work = HarnessEvent::BackgroundWork { tasks, truncated };
+            rig.probe.sink(child).send(work).await.unwrap();
+            let sessions = &rig.kernel.sessions;
+            let jobs = || sessions.live_row(child).unwrap().background.len();
+            wait_for("the new job", || async { (jobs() == 1).then_some(()) }).await;
+        }
+        let (decided, settle) = rig.inner().gates.background_decided.arm(child);
+        expire_background(&rig, child);
+        decided.await.unwrap();
+        clear_background(&rig, child).await;
+        settle.send(()).unwrap();
+        check_timeout(&rig, root, child).await;
+        let result = record(&rig, root, child).await.results.remove(0);
+        let note = result.item.map(|id| format!("{over} {id}.{mark}"));
+        let read = "\nRead it with fleet_delegate_output.";
+        assert_eq!(result.excerpt.strip_suffix(read), note.as_deref());
+        let args = json!({"delegate": child});
+        let out = rig.tool(root, "fleet_delegate_output", args).await;
+        let got = (&out["note"], &out["answer"]["text"]);
+        assert_eq!(got, (&json!(note), &json!(answer)), "the job {job}");
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// If only a subagent wrote in the turn, the result has no answer. In plan mode its text is a
+/// proposed plan, which goes before other texts.
+#[tokio::test]
+async fn a_result_never_has_the_words_of_a_subagent() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let agent = "fake:chunks=1,steer=1,plan=1";
+    let [own, _, nested] = TEXTS;
+    for mode in [None, Some(PermissionMode::Plan)] {
+        let root = rig.root_with_mode(HarnessKind::Fake, agent, mode).await;
+        for (texts, answer) in [
+            (&[own, nested][..], own),
+            (&[nested, own][..], own),
+            (&[nested][..], ""),
+        ] {
+            let child = rig.delegate(root, agent, "!wait").await;
+            let row = rig.kernel.sessions.get(child).await.unwrap();
+            assert_eq!(row.permission_mode == PermissionMode::Plan, mode.is_some());
+            let SessionState::Running { turn } = row.state else {
+                panic!("the delegate must be running");
+            };
+            say(&rig, child, turn, texts).await;
+            native_end(&rig, child, turn).await;
+            settled_record(&rig, root, child).await;
+            let args = json!({"delegate": child});
+            let out = rig.tool(root, "fleet_delegate_output", args).await;
+            let got = (&out["result_status"], &out["answer"]["text"]);
+            let want = (&json!("completed"), &json!(answer));
+            assert_eq!(got, want, "{mode:?}: {texts:?}");
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
 const RETRY_ANSWER: &str = "Retry this delegate after settlement.";
 const EXPIRED_ANSWER: &str = "the wait expired; start a new delegate";
 
