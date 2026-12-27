@@ -474,6 +474,10 @@ pub struct DaemonConfig {
     /// Interval between mirror fetches.
     #[serde(with = "secs")]
     pub fetch_interval: Duration,
+    /// Local time of the daily copy of the store (`"03:00"`). `None` (the
+    /// default): no copy. No request starts one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_copy: Option<jiff::civil::Time>,
     /// Canopy data directories whose worktree labels are carried over when
     /// a checkout Canopy knows is attached (ARCHITECTURE section 9). `None`
     /// (the default) looks in Canopy's standard places (`$HOME/.canopy*`,
@@ -720,6 +724,7 @@ impl Default for DaemonConfig {
             limits: LimitsTable::default(),
             idle_exit_after: None,
             fetch_interval: Duration::from_mins(10),
+            daily_copy: None,
             delegation: true,
             delegate_retries: false,
             delegate_capacity_retries: true,

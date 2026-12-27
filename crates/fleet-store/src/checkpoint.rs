@@ -414,7 +414,9 @@ fn run(
         };
         debug!(?passive, "wal checkpoint");
         let mut last = passive;
-        if Escalation::wants_restart(passive, policy.restart_pages) {
+        // A copy holds its view for minutes: a `RESTART` would only stop the writer.
+        if !counters.copying.is_locked() && Escalation::wants_restart(passive, policy.restart_pages)
+        {
             match esc.plan(passive, &policy) {
                 Plan::Skip => debug!(skip = esc.skip, "wal restart backing off"),
                 Plan::Restart(patience) => match restart(conn, wait, patience) {
@@ -708,6 +710,37 @@ mod tests {
         let (outcome, _) = restart(&conn, &wait, patience).unwrap();
         assert!(!outcome.busy, "{outcome:?}");
         assert_eq!(outcome.log, outcome.checkpointed);
+    }
+
+    /// A `RESTART` that waits for the reader asks the busy handler, which notes
+    /// that the writer's mark is set. So the note says if one was tried.
+    #[test]
+    fn no_restart_is_tried_while_a_copy_runs() {
+        for copying in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = database(&dir, 20);
+            let (conn, wait, writer) = checkpoint_connection(&path);
+            let reader = Connection::open(&path).unwrap();
+            let view = "BEGIN; SELECT count(*) FROM t;";
+            reader.execute_batch(view).unwrap();
+            let _open = writer.open();
+            let counters = Counters::default();
+            let _copy = copying.then(|| counters.copying.lock());
+            let mut policy = policy();
+            (policy.interval, policy.restart_pages) = (POLL, 1);
+            let size = || std::fs::metadata(&path).unwrap().len();
+            let (before, (stop, rx)) = (size(), mpsc::channel());
+            std::thread::scope(|scope| {
+                let (wait, counters) = (&*wait, &counters);
+                scope.spawn(move || run(&conn, policy, wait, &rx, counters));
+                // The first pass writes to the file; its RESTART comes next.
+                while size() == before {
+                    std::thread::yield_now();
+                }
+                drop(stop);
+            });
+            assert_eq!(wait.lock().gave_up_on_writer, !copying);
+        }
     }
 
     #[test]

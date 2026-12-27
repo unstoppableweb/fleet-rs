@@ -66,6 +66,8 @@ const REAPER_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROJECT_COUNT_WAIT: Duration = Duration::from_millis(250);
 /// The longest time that the startup wakes wait for restart recovery to end.
 const RECOVERY_WAKE_LIMIT: Duration = Duration::from_mins(2);
+/// The longest time that restart recovery holds other messages back.
+const RECOVERY_TURN_LIMIT: Duration = Duration::from_mins(5);
 
 #[cfg(any(windows, test))]
 async fn open_shared_reaper_with<F>(probe: F, timeout: Duration) -> ServiceResult<fleet_git::Reaper>
@@ -285,6 +287,8 @@ pub struct Kernel {
     pub reach: Arc<crate::reach::Reach>,
     drivers: DriverRegistry,
     mcp_http: OnceLock<McpHttpInfo>,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) extension_queue: OnceLock<Arc<crate::ext_scope::Queue>>,
     /// What the restart sweep, and each read-only recheck after it, found
     /// of an earlier fleetd run: see [`Leftovers`].
     leftovers: parking_lot::RwLock<Leftovers>,
@@ -1715,6 +1719,10 @@ impl Kernel {
             tuning.blob_gc_min_age,
             deps.shutdown.clone(),
         );
+        if let Some(at) = deps.config.daily_copy {
+            let (store, shutdown) = (deps.store.clone(), deps.shutdown.clone());
+            tokio::spawn(crate::daily_copy::run(store, at, shutdown));
+        }
         let imports = Arc::new(ImportService::new(
             deps.clone(),
             Arc::clone(&projects),
@@ -1736,6 +1744,8 @@ impl Kernel {
             reach,
             drivers,
             mcp_http: OnceLock::new(),
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            extension_queue: OnceLock::new(),
             leftovers: parking_lot::RwLock::new(Leftovers::default()),
             #[cfg(feature = "test-support")]
             steer_test_gate: SteerTestGate::default(),
@@ -2059,6 +2069,7 @@ impl Kernel {
                 crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
                 _ => None,
             },
+            store_copy: Some(Box::new(self.deps.store.copier().status())),
         })
     }
 
@@ -3658,6 +3669,17 @@ impl Kernel {
         if policy.on_restart != fleet_core::model::OnRestart::AutoResume {
             return;
         }
+        *self.sessions.restart_turns().lock() = None;
+        let ended = self.recovered.clone().cancelled_owned();
+        let ended = tokio::time::timeout(RECOVERY_TURN_LIMIT, ended);
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            let ended = ended.await;
+            let left = sessions.restart_turns().lock().replace(HashSet::new());
+            if ended.is_err() {
+                tracing::warn!(sessions = ?left, held = ?RECOVERY_TURN_LIMIT, "restart recovery still runs: Fleet holds messages back no longer, and did not finish these cut turns by now");
+            }
+        });
         let kernel = Arc::clone(self);
         tokio::spawn(async move {
             let _recovered = recovered;
@@ -3703,7 +3725,8 @@ impl Kernel {
             if self.restart_started.load(Acquire) {
                 let _ = tokio::time::timeout(RECOVERY_WAKE_LIMIT, self.recovered.cancelled()).await;
             }
-            self.broker.release_startup_wakes();
+            self.broker
+                .release_startup_wakes(&self.sessions.gave_up().await);
         }
     }
 

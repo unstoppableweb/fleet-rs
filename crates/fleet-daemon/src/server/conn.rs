@@ -2097,6 +2097,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             .with_writer(std::fs::File::create(&output).unwrap())
             .json()
             .finish();
+        crate::test_tempdir::keep_log_lines();
         let capture = tracing::subscriber::set_default(subscriber);
         let request = serde_json::from_value(json!({"method":"call_session_mcp_tool","params":{
             "server":"docs","tool":"search","arguments":{"query":"argument-marker"}

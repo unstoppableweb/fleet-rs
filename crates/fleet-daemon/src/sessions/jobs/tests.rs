@@ -99,6 +99,7 @@ async fn private_tails_survive_reap_without_trace_output() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(std::fs::File::create(&log).unwrap())
         .finish();
+    crate::test_tempdir::keep_log_lines();
     let capture = tracing::subscriber::set_default(subscriber);
     tracing::debug!(target: "fleet_proc::stderr", "capture-ready");
     let mut jobs = rig.open();
