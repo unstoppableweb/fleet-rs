@@ -12361,62 +12361,114 @@ async fn cutover_person_send_restores_wait_on_mailbox_close() {
     .unwrap();
 }
 
+/// A delegate that waits for a helper, which runs until the end of the test.
+async fn delegate_with_helper(
+    rig: &Rig,
+    root: SessionId,
+    attempts: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) -> SessionId {
+    let agent = "fake:chunks=1,steer=1,dispatch_gate=1,preflight_compact=1";
+    let args = json!({"agent": agent, "prompt": "!wait"});
+    let (_, (delegate, turn)) = tokio::join!(rig.tool(root, "fleet_delegate", args), async {
+        let attempt = retry_dispatch(attempts).await;
+        attempt.reply.send(Ok(())).unwrap();
+        (attempt.session, attempt.turn)
+    });
+    rig.finish_start_batch(delegate, turn).await;
+    rig.delegate(delegate, "fake:steer=1", "!wait").await;
+    rig.end_person_send_wait(delegate).await;
+    delegate
+}
+
+/// The next turn of `delegate` has the report of `child`, and no second turn comes.
+async fn one_report_turn(
+    rig: &Rig,
+    (delegate, child): (SessionId, SessionId),
+    attempts: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+    case: &str,
+) {
+    let next = tokio::time::timeout(WAIT, attempts.recv()).await;
+    let next = next.unwrap_or_else(|_| panic!("no turn with the report: {case}"));
+    let attempt = next.unwrap();
+    let text = format!("{:?}", attempt.input.content);
+    assert!(text.contains(&format!("({child}) finished")), "{text}");
+    attempt.reply.send(Ok(())).unwrap();
+    rig.turn_ended(delegate, attempt.turn).await;
+    rig.actor_idle(delegate).await;
+    assert_eq!(rig.inner().deliver_now(delegate).await, None, "{case}");
+    assert!(attempts.try_recv().is_err(), "a second turn: {case}");
+}
+
 /// A report comes due while a message of the person holds the slot of the delegate, or waits
 /// for one. The agent then refuses the message itself: the report gets its turn.
 #[tokio::test]
 async fn a_report_goes_after_a_refused_message_of_the_person() {
-    for queued in [false, true] {
-        let limits = Limits {
-            max_tree_concurrency: 2,
-            notice_quiet: Duration::ZERO,
-            notice_cap: Duration::ZERO,
-            ..quiet()
-        };
-        let rig = Box::pin(Rig::with(limits)).await;
-        enable_cutover(&rig).await;
-        let root = rig.root().await;
-        let agent = "fake:chunks=1,steer=1,preflight_compact=1";
-        let delegate = Box::pin(rig.delegate(root, agent, "!wait")).await;
-        rig.long_delegate(delegate).await;
-        rig.end_person_send_wait(delegate).await;
+    for (case, in_line) in [("it has its slot", false), ("it is in line", true)] {
+        let (rig, mut attempts) = Box::pin(retry_rig(2)).await;
+        rig.set_notice_quiet(0).await;
+        let (root, child) = (rig.root().await, rig.root().await);
+        let delegate = Box::pin(delegate_with_helper(&rig, root, &mut attempts)).await;
         let inner = rig.inner();
-        let holder = if queued {
-            Some(rig.long_delegate(root).await)
-        } else {
-            None
-        };
+        let mut holder = None;
+        if in_line {
+            holder = Some(rig.delegate(root, "fake:steer=1", "!wait").await);
+        }
         let (mut claimed, proceed) = inner.gates.person_wake_claimed.arm(delegate);
         let send = retry_person_send_input(&rig, delegate, "/compact");
-        if queued {
-            wait_for("the message waits for a slot", || async {
-                (rig.kernel.broker.tree_stats(root).queued == 1).then_some(())
-            })
-            .await;
+        if in_line {
+            let waits = || (rig.kernel.broker.tree_stats(root).queued == 1).then_some(());
+            wait_for("the message is in line", async || waits()).await;
         } else {
-            (&mut claimed).await.unwrap();
+            mail_step("the claim", &mut claimed).await.unwrap();
         }
-
-        let child = rig.root().await;
         commit_test_report(inner, delegate, child).await;
         let (looked, _) = inner.gates.timer_exited.arm(delegate);
         rig.report(delegate, child);
         inner.arm_notice(delegate);
-        looked.await.unwrap();
+        mail_step("the first look", looked).await.unwrap();
         assert_eq!(rig.queued(delegate), [child]);
-
         if let Some(holder) = holder {
-            rig.finish(root, holder).await;
-            claimed.await.unwrap();
+            release_retry_holder(&rig, holder).await;
+            mail_step("the late claim", claimed).await.unwrap();
         }
         proceed.send(()).unwrap();
-        let error = send.await.unwrap().unwrap_err();
+        let error = mail_step("the refusal", send).await.unwrap().unwrap_err();
         assert!(error.message.contains("/compact"), "{error}");
-        wait_for("the turn with the report", || async {
-            (rig.mentions(delegate, child).await == 1).then_some(())
-        })
-        .await;
+        one_report_turn(&rig, (delegate, child), &mut attempts, case).await;
         rig.kernel.shutdown().await;
     }
+}
+
+/// A turn that the agent began itself refuses a report, and ends before the report is back in
+/// the batch. The end finds no report, and the report still gets its turn.
+#[tokio::test]
+async fn a_report_goes_after_an_own_turn_that_ends_before_the_report_is_back() {
+    let (rig, mut attempts) = Box::pin(retry_rig(2)).await;
+    rig.set_notice_quiet(0).await;
+    let (root, child) = (rig.root().await, rig.root().await);
+    let delegate = Box::pin(delegate_with_helper(&rig, root, &mut attempts)).await;
+    let inner = rig.inner();
+    let turn = native_start(&rig, delegate).await;
+    let mut item = projected_tool(fleet_core::event::ToolStatus::Running);
+    item.turn = Some(turn);
+    if let ItemBody::ToolCall(tool) = &mut item.body {
+        tool.name = fleet_core::event::NATIVE_WAIT_TOOL.into();
+    }
+    let wait = fleet_core::EventKind::ItemUpserted { item };
+    rig.probe.sink(delegate).emit(wait).await.unwrap();
+    let waits = || rig.kernel.sessions.in_native_wait(delegate).then_some(());
+    wait_for("the own turn waits", async || waits()).await;
+    commit_test_report(inner, delegate, child).await;
+    let (answered, put_back) = inner.gates.steer_answered.arm(delegate);
+    rig.report(delegate, child);
+    inner.arm_notice(delegate);
+    mail_step("the steer's answer", answered).await.unwrap();
+    assert_eq!(rig.queued(delegate), []);
+    native_end(&rig, delegate, turn).await;
+    rig.actor_idle(delegate).await;
+    put_back.send(()).unwrap();
+    one_report_turn(&rig, (delegate, child), &mut attempts, "own turn").await;
+    rig.kernel.shutdown().await;
 }
 
 async fn wait_for_wake_restore(inner: &Inner, receiver: SessionId) {
