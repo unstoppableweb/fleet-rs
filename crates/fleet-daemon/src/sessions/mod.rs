@@ -1197,7 +1197,8 @@ impl SessionManager {
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.submit_send(ctx, id, input, options, guard, (HoldPolicy::Never, None))
+        let policy = (HoldPolicy::Never, None, None);
+        self.submit_send(ctx, id, input, options, guard, policy)
             .await
             .map(|(turn, _)| turn)
     }
@@ -1207,15 +1208,21 @@ impl SessionManager {
         ctx: &RequestCtx,
         id: SessionId,
         input: TurnInput,
-        options: fleet_protocol::request::SendOptions,
+        mut options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
-        (hold_policy, send): (HoldPolicy, Option<OwnedSend>),
+        // `queued`: the turn that the person knows already.
+        (hold_policy, send, queued): (HoldPolicy, Option<OwnedSend>, Option<TurnId>),
     ) -> ServiceResult<(TurnId, bool)> {
         #[cfg(test)]
         BEFORE_ORDINARY_SEND.pause(id).await;
         options
             .validate()
             .map_err(crate::error::ServiceError::invalid)?;
+        if queued.is_some() {
+            use fleet_protocol::SessionStateKind::{AwaitingApproval, Idle, Parked, Running};
+            // It waits a short time for a running turn, and it opens no stopped session.
+            (options.if_state).get_or_insert_with(|| vec![Idle, Parked, Running, AwaitingApproval]);
+        }
         // From the caller's class, not always the person: an
         // agent's send, steered or not, settles nothing and wakes no
         // stopped session.
@@ -1230,6 +1237,8 @@ impl SessionManager {
                     guard,
                     hold_policy,
                     send,
+                    turn: queued,
+                    wait_until: queued.map(|_| Instant::now() + SCHEDULED_RACE_WAIT),
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
