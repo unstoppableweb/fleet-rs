@@ -10306,10 +10306,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
   it may have it. This holds for a refusal, an unknown dispatch, a stop or
   failure of the recipient, a report wait that ends without a confirmation,
-  and a forced worktree removal. A message whose send had an unknown result
-  keeps that mark when it goes back into the queue, so a later loss is always
-  `delivery_unknown`. The agent of the sender reads the same text (see "Fleet's
-  own lines"). The notice is posted once, without a second try. Queued mail is
+  and a forced worktree removal. The claim of a message decides if it may go
+  again: only when it was never submitted, or when the harness refused it. This
+  holds also when the save of the refusal fails: the message then waits until the
+  session is free. After an unknown result Fleet does not send it again, also not
+  under a new turn ID. It leaves the queue, and Fleet tells its sender. The agent
+  of the sender reads the same text (see "Fleet's own lines"). The notice is
+  posted once, without a second try. If its write fails and the sender is a
+  delegate with an open run, only the log has a line. Queued mail is
   in memory only: a crash or a restart loses it, and at a shutdown the notice
   can be missing. So `fleet_send_message` looks at the shutdown mark
   (`Kernel::shutdown`) again under the lock of the queue. When it sees the mark,
@@ -10698,9 +10702,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     the mail stays claimed until the verdict of the dispatch. A sent turn
     consumes it. A definite refusal, before or by the agent, puts it back in
     the queue in its order. An unknown result, or a refusal after the turn
-    started, retires it, and its sender is told. If a panic ends the actor during
-    the submission, the mail goes back into the queue with the mark that the
-    agent may have it. Fleet relies on one order of the adapters: a definite
+    started, retires it, and its sender is told. The same holds for a turn without
+    a report, for mail in a turn of its own, and when a panic ends the actor
+    during the submission. Fleet relies on one order of the adapters: a definite
     refusal never comes together with the start of the same submission, because
     an adapter refuses before it submits. ACP keeps the mail
     prefix claimed after local enqueue, including mail riding another turn.

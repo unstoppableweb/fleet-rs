@@ -5153,11 +5153,7 @@ impl Actor {
             if (outcome == StartOutcome::Ambiguous || started)
                 && let Some(claim) = legacy_claim.take()
             {
-                if reports_committed {
-                    claim.retire_unknown_mail(true);
-                } else {
-                    claim.restore_after_unknown_dispatch();
-                }
+                claim.retire_unknown_mail(true);
             }
             let held_unknown = held && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
