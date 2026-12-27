@@ -24073,6 +24073,153 @@ async fn capacity_retry_leaves_peer_mail_queued() {
         let receipt = accepted_test_report(&rig.inner().deps.store, report).await;
         assert!(receipt.is_none());
         retry.reply.send(Ok(())).unwrap();
+        let text = next_turn(&rig, child, &mut attempts).await;
+        assert!(text.contains(&reported.to_string()) && text.contains("new mail"));
+        let receipt = accepted_test_report(&rig.inner().deps.store, report).await;
+        assert!(receipt.is_some());
+        rig.kernel.shutdown().await;
+    }
+}
+
+type Attempts = tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>;
+
+/// A delegate that waits for a job, its root and a peer. A gate holds the turns of the delegate.
+async fn waiting_mail_rig(cap: u32) -> (Rig, [SessionId; 3], Attempts) {
+    let (rig, mut attempts) = retry_rig_with_option(cap, false).await;
+    let (root, peer) = (rig.root().await, rig.root().await);
+    let child = retry_delegate(&rig, root, &mut attempts, "!background shell job", 0).await;
+    owned_wait(&rig, child).await;
+    (rig, [root, peer, child], attempts)
+}
+
+async fn owned_wait(rig: &Rig, child: SessionId) {
+    let open = || {
+        let state = rig.inner().state.lock();
+        let run = state.runs.get(&child)?;
+        run.owned_wait.filter(|_| run.reservation.is_none())
+    };
+    wait_for("the open wait", || async { open().map(|_| ()) }).await;
+}
+
+/// Lets the next turn of `child` start and end, and gives its input.
+async fn next_turn(rig: &Rig, child: SessionId, attempts: &mut Attempts) -> String {
+    let attempt = retry_dispatch(attempts).await;
+    attempt.reply.send(Ok(())).unwrap();
+    rig.turn_ended(child, attempt.turn).await;
+    rig.user_texts(child).await.pop().unwrap()
+}
+
+async fn send_mail(rig: &Rig, from: SessionId, to: SessionId, text: &str) {
+    let args = json!({"to": to, "message": text, "next_turn": true});
+    let out = rig.tool(from, "fleet_send_message", args).await;
+    assert_eq!(out["delivery"], "queued");
+}
+
+/// A helper asks its waiting parent and gets the answer. The last turn of the run counts.
+#[tokio::test]
+async fn a_message_starts_a_turn_in_an_owned_wait_and_the_run_goes_on() {
+    let (rig, [root, peer, child], mut attempts) = Box::pin(waiting_mail_rig(3)).await;
+    rig.set_notice_quiet(0).await;
+    let helper = rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+    let (exiting, _go) = rig.inner().gates.mail_exiting.arm(child);
+    send_mail(&rig, peer, child, "!background clear\nfrom a peer").await;
+    let text = tokio::select! {
+        text = next_turn(&rig, child, &mut attempts) => text,
+        result = exiting => panic!("the message stays: {result:?}"),
+    };
+    let head = format!("[message from agent session {peer}]\n!background clear\nfrom a peer\n\n");
+    assert_eq!(text, head + super::notice::OPEN_TASK);
+    owned_wait(&rig, child).await;
+    assert_eq!(retry_record(&rig, root, child).await.results.len(), 0);
+    let answer = json!({"to": helper, "message": "the answer"});
+    let ask = format!("a question\n!tool fleet_send_message {answer}");
+    send_mail(&rig, helper, child, &ask).await;
+    next_turn(&rig, child, &mut attempts).await;
+    let report = next_turn(&rig, child, &mut attempts).await;
+    assert!(report.contains(&format!("({helper}) finished: completed")));
+    assert!(rig.user_texts(helper).await[1].ends_with("the answer"));
+    let results = settled_record(&rig, root, child).await.results;
+    assert!(results[0].excerpt.contains("finished: completed"));
+    rig.kernel.shutdown().await;
+}
+
+/// The message waits for a slot. The person goes first. With no later turn its answer counts.
+#[tokio::test]
+async fn a_message_to_a_waiting_delegate_queues_behind_the_person() {
+    for person in [false, true] {
+        let (rig, [root, peer, child], mut attempts) = Box::pin(waiting_mail_rig(1)).await;
+        let holder = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        send_mail(&rig, peer, child, "!background clear\nfrom a peer").await;
+        let queued = |count| (rig.kernel.broker.tree_stats(root).queued == count).then_some(());
+        let _send = person.then(|| retry_person_send_input(&rig, child, "from the person"));
+        wait_for("both wait", async || queued(1 + u32::from(person))).await;
+        release_retry_holder(&rig, holder).await;
+        let text = next_turn(&rig, child, &mut attempts).await;
+        assert_eq!(text.ends_with("from the person"), person);
+        assert_eq!(text.ends_with(super::notice::OPEN_TASK), !person);
+        let results = settled_record(&rig, root, child).await.results;
+        assert!(results[0].excerpt.contains("from a peer"));
+        assert_eq!(rig.user_texts(child).await.len(), 2);
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// A refused start gives the wait and the message back. A stop holds the message.
+#[tokio::test]
+async fn a_message_that_cannot_start_its_turn_leaves_the_run_open() {
+    let (rig, [root, peer, child], mut attempts) = Box::pin(waiting_mail_rig(2)).await;
+    let inner = rig.inner();
+    refuse_retry_competitor(&rig, child);
+    send_mail(&rig, peer, child, "from a peer").await;
+    owned_wait(&rig, child).await;
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.execute_batch("DROP TRIGGER refuse_wake_input").unwrap();
+    crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
+    inner.after_idle(child);
+    owned_wait(&rig, child).await;
+    inner.state.lock().note_intent(child, "stopped", false);
+    inner.after_idle(child);
+    assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
+    assert_eq!(mail_queue(&rig, child), ["from a peer"]);
+    inner.state.lock().intents.clear();
+    let (sending, send) = inner.gates.resume_sending.arm(child);
+    inner.after_idle(child);
+    sending.await.unwrap();
+    let turn = native_start(&rig, child).await;
+    send.send(()).unwrap();
+    owned_wait(&rig, child).await;
+    native_end(&rig, child, turn).await;
+    next_turn(&rig, child, &mut attempts).await;
+    assert_eq!(rig.user_texts(child).await.len(), 2);
+    owned_wait(&rig, child).await;
+    retry_person_send_input(&rig, child, "!fail plain");
+    next_turn(&rig, child, &mut attempts).await;
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.reason.as_deref(), Some("plain"));
+    let child = retry_delegate(&rig, root, &mut attempts, "!background shell job", 0).await;
+    let helper = rig.long_delegate(child).await;
+    send_mail(&rig, peer, child, "!fail broken").await;
+    next_turn(&rig, child, &mut attempts).await;
+    let reason = settled_record(&rig, root, child).await.reason.unwrap();
+    assert!(reason.starts_with(&format!("broken ({})", super::settle::AT_MAIL)));
+    assert!(reason.ends_with(&format!(": {helper}.")));
+    rig.kernel.shutdown().await;
+}
+
+/// Mail that no turn of the run took starts a plain turn after it, but not at a usage limit.
+#[tokio::test]
+async fn mail_wakes_a_delegate_after_its_run() {
+    for (prompt, wakes) in [("!wait", true), ("!wait\n!limit 100\n!fail limit", false)] {
+        let (rig, _attempts) = retry_rig_with_option(1, false).await;
+        let (root, peer) = (rig.root().await, rig.root().await);
+        let child = rig.delegate(root, "fake:chunks=1,steer=1", prompt).await;
+        send_mail(&rig, peer, child, "from a peer").await;
+        let (settled, go) = rig.inner().gates.settlement_published.arm(child);
+        let (mut spawned, _go) = rig.inner().gates.mail_spawned.arm(child);
+        release_retry_holder(&rig, child).await;
+        settled.await.unwrap();
+        assert_eq!(spawned.try_recv().is_ok(), wakes, "{prompt}");
+        go.send(()).unwrap();
         rig.kernel.shutdown().await;
     }
 }
