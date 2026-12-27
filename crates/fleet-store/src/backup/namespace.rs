@@ -2389,6 +2389,7 @@ mod tests {
             );
             drop(conn);
             let warnings = Arc::new(AtomicUsize::new(0));
+            tempfile::keep_log_lines();
             let current =
                 tracing::subscriber::with_default(Warnings(Arc::clone(&warnings)), || {
                     crate::Store::open_with_steps(&path, &cfg, &[])

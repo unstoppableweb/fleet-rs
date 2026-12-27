@@ -3620,6 +3620,7 @@ async fn codex_stderr() {
 }
 
 fn trace_stderr(log: &Path) -> tracing::subscriber::DefaultGuard {
+    tempfile::keep_log_lines();
     tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_env_filter("off,fleet_proc::stderr=debug")
@@ -18281,6 +18282,7 @@ mod leases {
                             ids.push(id);
                         }
                         let log = home.path().join("timer");
+                        tempfile::keep_log_lines();
                         let _guard = tracing::subscriber::set_default(
                             tracing_subscriber::fmt()
                                 .with_ansi(false)

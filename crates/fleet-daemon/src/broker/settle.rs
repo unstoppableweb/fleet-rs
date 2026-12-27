@@ -3233,13 +3233,16 @@ impl Inner {
                     entry.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
                 }
                 // A result of the last day that came too late for a turn before the restart.
-                let result = entry.status != DelegationStatus::Stopped
-                    && matches!(entry.timing, ReportTiming::Recovered(at)
-                        if Timestamp::now().since(at) < Duration::from_hours(24));
+                let new = matches!(entry.timing, ReportTiming::Recovered(at)
+                    if Timestamp::now().since(at) < Duration::from_hours(24));
+                let result = new && entry.status != DelegationStatus::Stopped;
                 st.late_results |= wakes && result;
                 entry.hold = if wakes && (result || super::notice::left_by_restart(&entry)) {
                     st.hold_startup_wake(parent);
                     Hold::UntilOpen
+                } else if wakes && new && super::notice::restarted(&entry) {
+                    st.hold_startup_wake(parent);
+                    Hold::UntilRecovered
                 } else {
                     Hold::ForPerson
                 };
