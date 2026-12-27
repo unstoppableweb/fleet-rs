@@ -29,11 +29,13 @@ fn run_extension_rejects_bad_arguments_without_echoing_them() {
             }}});
             let frame = Frame::encode_message(codec, &raw).unwrap();
             let error = frame.decode_message::<RequestBody>().unwrap_err();
+            assert!(error.to_string().contains("invalid extension payload"));
             assert!(!error.to_string().contains("private-value"));
         }
         let raw = json!({"type":"extension_outcome","data":{"kind":"private-value"}});
         let frame = Frame::encode_message(codec, &raw).unwrap();
         let error = frame.decode_message::<ResponseBody>().unwrap_err();
+        assert!(error.to_string().contains("invalid extension payload"));
         assert!(!error.to_string().contains("private-value"));
     }
 }

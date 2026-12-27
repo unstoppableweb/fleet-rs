@@ -20,6 +20,8 @@ use crate::{Kernel, ServiceError, ServiceResult};
 mod queue;
 pub(crate) use queue::Queue;
 
+const PROBE_ROOT: &str = "67fd3f8b225031ddc3b66a70776ded14b7aaf9a0359958fbf46a7cb107e19526";
+
 struct Admission {
     session: u64,
     scope: Arc<Scope>,
@@ -231,6 +233,20 @@ impl Kernel {
         tool: &str,
         arguments: &Value,
     ) -> ServiceResult<Admission> {
+        self.admit_package(ctx, extension, tool, arguments, |approval| {
+            approval.id == "probe" && approval.digest == PROBE_ROOT
+        })
+        .await
+    }
+
+    async fn admit_package(
+        &self,
+        ctx: &RequestCtx,
+        extension: &str,
+        tool: &str,
+        arguments: &Value,
+        pinned: fn(&ExtensionConsent) -> bool,
+    ) -> ServiceResult<Admission> {
         static NEXT_ACTIVATION: AtomicU64 = AtomicU64::new(1);
         let deadline = ctx.meta.deadline_ms.and_then(|ms| {
             tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(ms))
@@ -251,7 +267,11 @@ impl Kernel {
         if self.is_shutting_down() {
             return Err(ServiceError::unavailable("daemon is stopping").not_sent());
         }
-        let mut charge = self.queue().reserve(extension)?;
+        if !pinned(&approved.1.approval) {
+            return Err(refused());
+        }
+        let owner = *ctx.caller.session().ok_or_else(refused)?;
+        let mut charge = self.queue().reserve(extension, owner)?;
         let mut encoded = Vec::new();
         let output = (&mut encoded).limit(fleet_protocol::extension::MAX_FRAME);
         serde_json::to_writer(output.writer(), arguments).map_err(|_| queue::busy())?;
@@ -261,13 +281,9 @@ impl Kernel {
         let store = self.deps.plugins.store().clone();
         let name = extension.to_owned();
         let requested = tool.to_owned();
-        #[cfg(test)]
-        let reader = ctx.caller.session().copied();
         let (component, tool, approved, charge) = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
-            if let Some(id) = reader {
-                tokio::runtime::Handle::current().block_on(tests::DURING_READ.pause(id));
-            }
+            tokio::runtime::Handle::current().block_on(tests::DURING_READ.pause(owner));
             let (plugin, scope) = &approved;
             let component =
                 store.extension_tool(plugin, &name, &scope.approval.grants, &requested)?;
@@ -278,9 +294,7 @@ impl Kernel {
         .map_err(|_| ServiceError::unavailable("extension read failed"))?
         .ok_or_else(refused)?;
         #[cfg(test)]
-        if let Some(&id) = ctx.caller.session() {
-            tests::BEFORE_RECHECK.pause(id).await;
-        }
+        tests::BEFORE_RECHECK.pause(owner).await;
         let (plugin, scope) = self.approved_extension(ctx, extension, epoch, None).await?;
         if plugin != approved.0 || !Arc::ptr_eq(&scope, &approved.1) {
             return Err(refused());

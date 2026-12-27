@@ -269,13 +269,7 @@ impl PluginStore {
         Ok(read_dir(&path, &verify_options())?)
     }
 
-    pub fn extension_tool(
-        &self,
-        plugin: &PluginRef,
-        name: &str,
-        grants: &[String],
-        tool: &str,
-    ) -> Option<bytes::Bytes> {
+    fn extension_files(&self, plugin: &PluginRef) -> Option<FileMap> {
         let path = self.root_path(plugin);
         if !path.symlink_metadata().ok()?.is_dir() {
             return None;
@@ -285,9 +279,27 @@ impl PluginStore {
             exclude_names: Vec::new(),
         };
         let files = read_dir(&path, &options).ok()?;
-        if root_id(&files) != plugin.id() {
-            return None;
-        }
+        (root_id(&files) == plugin.id()).then_some(files)
+    }
+
+    pub fn extension_tools(
+        &self,
+        plugin: &PluginRef,
+        name: &str,
+        grants: &[String],
+    ) -> Option<Vec<crate::ExtensionTool>> {
+        let files = self.extension_files(plugin)?;
+        crate::extension::tool_metadata(&files, name, grants)
+    }
+
+    pub fn extension_tool(
+        &self,
+        plugin: &PluginRef,
+        name: &str,
+        grants: &[String],
+        tool: &str,
+    ) -> Option<bytes::Bytes> {
+        let files = self.extension_files(plugin)?;
         crate::extension::tool_component(files, name, grants, tool)
     }
 

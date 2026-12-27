@@ -67,6 +67,19 @@ struct Fixture {
     dir: test_tempdir::TempDir,
 }
 
+impl Kernel {
+    async fn admit_fixture(
+        &self,
+        ctx: &RequestCtx,
+        extension: &str,
+        tool: &str,
+        arguments: &Value,
+    ) -> ServiceResult<Admission> {
+        self.admit_package(ctx, extension, tool, arguments, |_| true)
+            .await
+    }
+}
+
 impl Fixture {
     async fn new(kind: HarnessKind) -> Self {
         Self::with_config(kind, DaemonConfig::default()).await
@@ -224,7 +237,7 @@ impl Fixture {
 
     async fn call(&self, ctx: &RequestCtx) -> ServiceResult<Admission> {
         self.kernel
-            .admit_extension(ctx, "notes", "add", &json!({}))
+            .admit_fixture(ctx, "notes", "add", &json!({}))
             .await
     }
 
@@ -630,7 +643,7 @@ async fn replacing_a_wrapper_with_a_managed_server_retires_its_scope() {
     rig.enable(&entry).await;
     let old = rig
         .kernel
-        .admit_extension(&rig.ctx(), &entry.name, "add", &json!({}))
+        .admit_fixture(&rig.ctx(), &entry.name, "add", &json!({}))
         .await
         .unwrap();
     let report = rig
@@ -744,7 +757,7 @@ impl Calls {
         let ctx = rig.ctx();
         let call = rig
             .kernel
-            .admit_extension(&ctx, name, "add", &json!({}))
+            .admit_fixture(&ctx, name, "add", &json!({}))
             .await
             .unwrap();
         self.workers.invoke(&rig.kernel, &ctx, call).await
@@ -825,34 +838,128 @@ fn busy(result: &ServiceResult<Admission>) -> bool {
 }
 
 #[tokio::test]
+async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
+    let rig = approved().await;
+    let path = rig.dir.path().join("probe");
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/probe");
+    fs::create_dir_all(path.join(".claude-plugin")).unwrap();
+    for file in [
+        ".claude-plugin/plugin.json",
+        "fleet-extension.toml",
+        "extension.wasm",
+    ] {
+        fs::copy(source.join(file), path.join(file)).unwrap();
+    }
+    let plugins = &rig.kernel.deps.plugins;
+    let (entry, _) = plugins
+        .add(PluginSource::Path {
+            path: path.clone(),
+            root: None,
+        })
+        .await
+        .unwrap();
+    let approve = async |entry: &PluginEntry| {
+        rig.change(json!({"enable":["probe"],"extensions":[{
+            "op":"enable","id":"probe","mode":"declared","digest":entry.root,"grants":["tools"]
+        }]}))
+        .await;
+    };
+    approve(&entry).await;
+    let call = async || {
+        rig.kernel
+            .admit_extension(&rig.ctx(), "probe", "read", &json!({}))
+            .await
+    };
+    let mut admission = call().await.unwrap();
+    assert_eq!(
+        admission.component,
+        &include_bytes!("../../fleet-ext-host/fixtures/guest.wasm")[..]
+    );
+    let _second = call().await.unwrap();
+    assert!(busy(&call().await));
+    admission.charge.leave();
+    assert!(call().await.is_ok());
+    fs::write(path.join("extra.txt"), "changed").unwrap();
+    plugins.update("probe").await.unwrap();
+    approve(&plugins.get("probe").await.unwrap()).await;
+    assert!(refused(call().await));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn admission_refuses_an_approved_package_other_than_the_probe() {
+    let rig = approved().await;
+    let other = rig
+        .kernel
+        .admit_extension(&rig.ctx(), "notes", "add", &json!({}))
+        .await;
+    assert!(refused(other));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn admission_gives_one_session_only_two_waiting_places_across_versions() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let first = rig.call(&ctx).await.unwrap();
+    rig.update_and_approve().await;
+    let (left, right) = tokio::join!(rig.call(&ctx), rig.call(&ctx));
+    assert_ne!(busy(&left), busy(&right));
+    let _second = left.or(right).unwrap();
+    let third = rig.call(&ctx).await;
+    assert!(busy(&third));
+    assert_eq!(
+        third.err().unwrap().unsent_cause,
+        Some(crate::error::UnsentCause::Busy)
+    );
+    let queue = rig.kernel.queue();
+    let _other_session = queue.reserve("notes", SessionId::new()).unwrap();
+    let _other_extension = queue.reserve("other", rig.id).unwrap();
+    drop(first);
+    assert!(rig.call(&ctx).await.is_ok());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn queue_limits_share_one_last_place_across_versions_and_extensions() {
     let rig = approved().await;
     let ctx = rig.ctx();
     let mut held = Vec::new();
-    for _ in 0..15 {
-        held.push(rig.call(&ctx).await.unwrap());
-    }
+    let mut fill = |name: &str, count| {
+        for _ in 0..count {
+            let mut charge = rig.kernel.queue().reserve(name, SessionId::new()).unwrap();
+            charge.shrink(1);
+            held.push(charge);
+        }
+    };
+    fill("notes", 14);
+    let _first = rig.call(&ctx).await.unwrap();
     rig.update_and_approve().await;
     let (left, right) = tokio::join!(rig.call(&ctx), rig.call(&ctx));
     assert_ne!(busy(&left), busy(&right));
-    held.push(left.or(right).unwrap());
+    let _last = left.or(right).unwrap();
+    assert!(
+        rig.kernel
+            .queue()
+            .reserve("notes", SessionId::new())
+            .is_err()
+    );
     for name in ["second", "third"] {
         rig.enable(&Fixture::install(&rig.kernel, rig.dir.path(), name).await)
             .await;
     }
     let admit = async |name: &str| {
         rig.kernel
-            .admit_extension(&ctx, name, "add", &json!({}))
+            .admit_fixture(&ctx, name, "add", &json!({}))
             .await
     };
-    for _ in 0..15 {
-        held.push(admit("second").await.unwrap());
-    }
+    fill("second", 15);
     let (left, right) = tokio::join!(admit("second"), admit("third"));
     assert_ne!(busy(&left), busy(&right));
-    held.push(left.or(right).unwrap());
+    let last = left.or(right).unwrap();
     assert!(busy(&admit("third").await));
-    held.pop();
+    drop(last);
     assert!(admit("third").await.is_ok());
     rig.kernel.shutdown().await;
 }
@@ -862,7 +969,11 @@ async fn queue_limits_charge_pending_reads_before_the_component_size_is_known() 
     let rig = approved().await;
     let ctx = rig.ctx();
     let mut reads = Vec::new();
-    for _ in 0..7 {
+    let queue = rig.kernel.queue();
+    let _other_reads: Vec<_> = (0..5)
+        .map(|_| queue.reserve("notes", SessionId::new()).unwrap())
+        .collect();
+    for _ in 0..2 {
         let (reached, release) = DURING_READ.arm(rig.id);
         let mut read = Box::pin(rig.call(&ctx));
         tokio::select! {
@@ -874,9 +985,13 @@ async fn queue_limits_charge_pending_reads_before_the_component_size_is_known() 
     let (cancelled, hold) = reads.pop().unwrap();
     drop(cancelled);
     assert!(busy(&rig.call(&ctx).await));
+    assert!(queue.reserve("notes", SessionId::new()).is_err());
     let (read, release) = reads.pop().unwrap();
     release.send(()).unwrap();
-    let _small = read.await.unwrap();
+    let small = read.await.unwrap();
+    assert!(queue.reserve("notes", SessionId::new()).is_ok());
+    assert!(busy(&rig.call(&ctx).await));
+    drop(small);
     assert!(rig.call(&ctx).await.is_ok());
     hold.send(()).unwrap();
     drop(reads);
@@ -889,7 +1004,7 @@ async fn queue_limits_count_escaped_argument_bytes() {
     let args = json!({"text":"\"".repeat(512 * 1024)});
     let result = rig
         .kernel
-        .admit_extension(&rig.ctx(), "notes", "add", &args)
+        .admit_fixture(&rig.ctx(), "notes", "add", &args)
         .await;
     assert!(busy(&result));
     rig.kernel.shutdown().await;
@@ -914,7 +1029,7 @@ async fn a_waiting_head_blocks_a_free_worker_but_not_the_second_call_deadline() 
     let first = rig.call(&ctx).await.unwrap();
     let second = rig
         .kernel
-        .admit_extension(&ctx, &entry.name, "add", &json!({}))
+        .admit_fixture(&ctx, &entry.name, "add", &json!({}))
         .await
         .unwrap();
     let occupied = calls.hold_notes().await;
@@ -1362,7 +1477,7 @@ async fn a_waiting_extension_can_use_the_place_of_a_failed_worker() {
         let ctx = rig.ctx();
         let other = rig
             .kernel
-            .admit_extension(&ctx, &entry.name, "add", &json!({}))
+            .admit_fixture(&ctx, &entry.name, "add", &json!({}))
             .await
             .unwrap();
         let (sent, _hold) = AFTER_WRITE.arm(rig.id);
@@ -1645,7 +1760,7 @@ async fn a_tool_error_keeps_both_stores_but_a_trap_resets_only_one() {
         let args = json!({"op":mode});
         let call = rig
             .kernel
-            .admit_extension(&ctx, "notes", "add", &args)
+            .admit_fixture(&ctx, "notes", "add", &args)
             .await
             .unwrap();
         calls.workers.invoke(&rig.kernel, &ctx, call).await.unwrap()
@@ -1698,7 +1813,7 @@ async fn a_large_argument_starts_nothing() {
     let args = json!({"text":"\\".repeat(fleet_protocol::extension::MAX_FRAME / 4)});
     let call = rig
         .kernel
-        .admit_extension(&ctx, "notes", "add", &args)
+        .admit_fixture(&ctx, "notes", "add", &args)
         .await
         .unwrap();
     let result = calls.workers.invoke(&rig.kernel, &ctx, call).await;
@@ -2120,7 +2235,7 @@ async fn only_declared_tools_are_admitted() {
     ] {
         if !refused(
             rig.kernel
-                .admit_extension(&rig.ctx(), "notes", tool, &args)
+                .admit_fixture(&rig.ctx(), "notes", tool, &args)
                 .await,
         ) {
             missed.push((tool, args));

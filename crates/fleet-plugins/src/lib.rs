@@ -104,7 +104,7 @@ pub use effective::{
     declared_mcp_servers, stub_root,
 };
 pub use error::{FileMapError, PathError, PlanError, PluginError, ProjectionError, StoreError};
-pub use extension::{ExtensionError, strip_extension_files, validate_extension};
+pub use extension::{ExtensionError, ExtensionTool, strip_extension_files, validate_extension};
 pub use filemap::{
     FileMap, FileMapExt, FileMapLimits, MAX_WALK_DEPTH, MAX_WALK_ENTRIES, ReadDirOptions,
     read_catalog_dir, read_dir,

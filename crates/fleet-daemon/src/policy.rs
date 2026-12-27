@@ -443,6 +443,10 @@ pub fn enforce(
 ) -> ServiceResult<Admitted> {
     if matches!(caller, Caller::Remote(_)) {
         let refused = match authority {
+            _ if method == "run_extension" => Some((
+                "refused: remote extension",
+                "Remote Control may not call `run_extension`.".to_owned(),
+            )),
             Authority::Read if !REMOTE_READS.contains(&method) => Some((
                 "refused: remote read",
                 format!(
