@@ -22741,7 +22741,7 @@ async fn parent_stop_settles_retry_after_child_reopen() {
         assert!(retry_owner(&rig, child).await.reopening);
         retry_parent_stopped(&rig, parent).await;
         wait_for("the delegation's terminal result", || async {
-            (inner.gates.retry_reopen_checks.load(Ordering::Relaxed) >= 2).then_some(())
+            (inner.gates.retry_checks.load(Ordering::Relaxed) >= 2).then_some(())
         })
         .await;
         if install {
@@ -24023,6 +24023,43 @@ async fn capacity_delegate(
     },);
     assert_retry_wait(rig, parent, child).await;
     (parent, child)
+}
+
+/// The retry comes due in a turn that the agent started itself, which refuses it. The run ends
+/// after that turn, but not under a message of the person that stands in line.
+#[tokio::test]
+async fn a_cancelled_retry_ends_the_run_after_an_own_turn() {
+    for person in [false, true] {
+        let (rig, mut attempts) = retry_rig_with_option(1, false).await;
+        let (parent, child) = capacity_delegate(&rig, &mut attempts, None, None).await;
+        let checks = &rig.inner().gates.retry_checks;
+        let looked = async |count: usize| {
+            let done = || async { (checks.load(Ordering::Relaxed) >= count).then_some(()) };
+            wait_for("a look at the retry", done).await;
+        };
+        let mut line = None;
+        if person {
+            let holder = rig.delegate(parent, "fake:steer=1", "!wait").await;
+            line = Some((holder, retry_person_send(&rig, child)));
+            looked(1).await;
+        }
+        let turn = native_start(&rig, child).await;
+        if !person {
+            advance_retry_step(1, child).await;
+            looked(1).await;
+        }
+        native_end(&rig, child, turn).await;
+        if let Some((holder, send)) = line {
+            looked(2).await;
+            release_retry_holder(&rig, holder).await;
+            finish_retry_competitor(&rig, parent, child, &mut attempts, send, true).await;
+        } else {
+            let label = format!("failed ({CAPACITY})");
+            assert_retry_report(&rig, parent, child, DelegationStatus::Failed, &label).await;
+        }
+        assert!(attempts.try_recv().is_err());
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]
