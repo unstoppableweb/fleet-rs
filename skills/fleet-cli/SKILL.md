@@ -741,6 +741,14 @@ stopped. `--if-state` takes a comma-separated list: `starting`, `idle`, `parked`
 operation; it does not make a starting or failed session sendable. An empty list
 is invalid. A pending accepted turn counts as running even before its first event.
 
+After a daemon restart, Fleet first continues the turn that the restart cut. Until then it
+refuses an agent's `fleet session send` to that session at once (`Conflict`, exit 1). In the first
+moments it refuses this for each parked session, because it does not know the cut turns yet.
+Nothing was sent, and Fleet does not send it later: send it again in a minute. The hold ends 5
+minutes after the start of the recovery at the latest. After that, or when the session works
+again, the usual rules for a send apply. A scheduled send stays `pending` during the hold and then
+goes by its usual rules, without a notice about the hold. A person's send is not held.
+
 Steering is opt-in. Unless it qualifies for holding, a plain send refuses an active turn (`Conflict`, exit 1).
 `fleet session steer <ses> <text|-> [--attach PATH] [--json]` injects guidance into
 that turn and reports `status: "steered"` when accepted. Claude and Codex support steering.

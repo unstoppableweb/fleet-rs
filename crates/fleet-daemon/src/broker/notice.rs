@@ -461,6 +461,12 @@ impl Inner {
     }
 
     pub(super) fn spawn_mail(self: &Arc<Self>, session: SessionId, on_idle: bool) {
+        if self.sessions.restart_refusal(session).is_some() {
+            if let Some(actor) = self.sessions.mail_actor(session) {
+                self.arm_mail_wait(&mut self.state.lock(), session, actor);
+            }
+            return;
+        }
         self.launch_mail(session, self.claim_head(session, on_idle));
     }
 
@@ -1794,7 +1800,10 @@ impl Inner {
             .insert(session, (actor.clone(), cancel.clone().drop_guard()));
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            let ready = || inner.sessions.mail_timer_ready(session, &actor);
+            let ready = || {
+                inner.sessions.restart_refusal(session).is_none()
+                    && inner.sessions.mail_timer_ready(session, &actor)
+            };
             let poll = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;

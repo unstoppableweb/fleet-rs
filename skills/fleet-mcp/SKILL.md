@@ -33,6 +33,13 @@ were given.
 Restart continuations wait up to 30 seconds through a definite native Busy refusal;
 failures retain `resume_error`. Per-session `restart_resumed`, `restart_continued`, and
 `restart_resume_failed` notices and daemon logs report the outcome and failure reason.
+While Fleet must still continue a cut turn after a restart, it refuses an agent's message to that
+session at once with `conflict`. In the first moments it refuses this for each parked session,
+because it does not know the cut turns yet. Nothing was sent, and Fleet does not send it later:
+send it again in a minute. The hold ends 5 minutes after the start of the recovery at the latest.
+Scheduled sends, and queued mail for a live session, wait during the hold and then go by their usual
+rules, without a notice about the hold. `fleet_send_message` with `wake: false` to a parked session,
+or to a parked delegate, holds the message for the next turn. A person's message is not held.
 
 A usage or rate limit can also stop a turn. Its interruption has `cause: usage_limit` and
 `limit: {kind, resets_at?}`. `kind` is `account`, `rate` or `unknown`. `resets_at` is Unix
