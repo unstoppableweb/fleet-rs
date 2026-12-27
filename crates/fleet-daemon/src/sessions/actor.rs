@@ -4500,7 +4500,7 @@ impl Actor {
             )
         };
         if automatic {
-            message = "Not continued automatically: the Slack permission level ended or Fleet cannot confirm Full Access for all Slack links. Send a message to go on.";
+            message = "Not continued automatically: the Slack permission level does not allow it, or Fleet cannot confirm Full Access for all Slack links. Send a message to go on.";
         }
         let notice = super::plugins::notice(Severity::Warning, "slack_level_ended", message);
         let _ = Box::pin(self.emitter.retain_notice(self.env.store(), notice)).await;

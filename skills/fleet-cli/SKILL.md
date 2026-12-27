@@ -2455,6 +2455,7 @@ If Fleet drops a queued agent message because of this limit, the sender gets one
 If Slack is set up and Fleet cannot identify the calling agent's session, the new chat runs at Ask. Fleet retains a `slack_caller_unknown` warning in that chat.
 If this Ask limit prevents automatic recovery, Fleet does not retry the same interruption at the next restart.
 A running turn may finish. Lower the chat mode or send your own message from the app or CLI on this computer (an external MCP bridge is not exempt). A fork you make yourself in the app or CLI keeps its mode.
+The CLI warns about running work when you lower the Slack mode, turn off Slack, messaging or Remote Control, or sign out of Canopy. It prints this warning only if it reads a saved mode above `ask` for your account before the change and the change succeeds.
 With `--json`, warnings about the Slack level and running work go to stderr only.
 Stdout contains one settings object.
 Fleet checks the hosted Slack client, not the Slack author.

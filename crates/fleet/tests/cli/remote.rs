@@ -95,6 +95,45 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
     assert_eq!(fleet.json(&["remote", "messaging", "show"]), no_tree);
 }
 
+const RUNNING: &str = "Work that already runs goes on. Stop it by hand if you do not want that.";
+
+#[test]
+fn messaging_at_ask_omits_the_running_work_notice() {
+    let (fleet, _stub) = signed_in_person();
+    fleet.json(&["remote", "enable"]);
+    fleet.json(&["remote", "messaging", "channel", "slack", "--enabled", "on"]);
+    check_switch_off_notice(&fleet, false);
+}
+
+fn check_switch_off_notice(fleet: &Fleet, raised: bool) {
+    for args in [
+        &[
+            "remote",
+            "messaging",
+            "channel",
+            "slack",
+            "--enabled",
+            "off",
+        ][..],
+        &["remote", "messaging", "master", "off"],
+        &["remote", "disable", "--json"],
+        &["canopy", "logout", "--force", "--json"],
+    ] {
+        let result = fleet.output(args);
+        assert!(result.status.success(), "{args:?}");
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        if args.contains(&"--json") {
+            assert!(serde_json::from_str::<Value>(&stdout).is_ok());
+            assert!(!stdout.contains(RUNNING));
+            assert_eq!(stderr.contains(RUNNING), raised, "{args:?}");
+        } else {
+            assert_eq!(stdout.contains(RUNNING), raised, "{args:?}");
+            assert!(!stderr.contains(RUNNING));
+        }
+    }
+}
+
 #[test]
 fn messaging_raise_names_who_gets_the_level() {
     let (fleet, _stub) = signed_in_person();
@@ -102,12 +141,11 @@ fn messaging_raise_names_who_gets_the_level() {
     let warning = "Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
     let mut expected = fleet.json(&["remote", "messaging"]);
     let price = "After you raise this level, Fleet continues interrupted work by itself on this computer only while the Slack level is Full Access. Else you send a message to go on.";
-    let running = "Work that already runs goes on. Stop it by hand if you do not want that.";
     for (mode, advice) in [
         ("accept_edits", price),
         ("full_access", price),
-        ("accept_edits", running),
-        ("ask", running),
+        ("accept_edits", RUNNING),
+        ("ask", RUNNING),
     ] {
         let args = [&slack[..], &["--permission-mode", mode, "--json"]].concat();
         let result = fleet.output(&args);
@@ -123,33 +161,17 @@ fn messaging_raise_names_who_gets_the_level() {
         };
         assert_eq!(stderr, message, "JSON warning: {mode}");
     }
+    let at_ask = fleet.output(&[&slack[..], &["--permission-mode", "ask", "--json"]].concat());
+    assert!(at_ask.status.success() && at_ask.stderr.is_empty());
     let output = fleet.ok(&[&slack[..], &["--permission-mode", "full_access"]].concat());
     assert!(output.contains(warning), "Slack raise warning");
     assert!(output.contains(price));
-    assert!(
-        fleet
-            .ok(&[&slack[..], &["--enabled", "off"]].concat())
-            .contains(running)
-    );
-    assert!(
-        fleet
-            .ok(&["remote", "messaging", "master", "off"])
-            .contains(running)
-    );
     let edit = fleet.output(&[&slack[..], &["--model", "small", "--json"]].concat());
     assert!(edit.status.success() && edit.stderr.is_empty());
     let help = fleet.ok(&[&slack[..], &["--help"]].concat());
     let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(words.matches(warning).count(), 2);
-    for args in [
-        vec!["remote", "disable", "--json"],
-        vec!["canopy", "logout", "--force", "--json"],
-    ] {
-        let result = fleet.output(&args);
-        assert!(result.status.success());
-        assert!(serde_json::from_slice::<Value>(&result.stdout).is_ok());
-        assert!(String::from_utf8_lossy(&result.stderr).contains(running));
-    }
+    check_switch_off_notice(&fleet, true);
 }
 
 #[test]

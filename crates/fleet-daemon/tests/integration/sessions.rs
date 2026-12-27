@@ -15647,6 +15647,8 @@ mod leases {
         (rig, provider, id)
     }
 
+    const AUTOMATIC_SLACK_NOTICE: &str = "Not continued automatically: the Slack permission level does not allow it, or Fleet cannot confirm Full Access for all Slack links. Send a message to go on.";
+
     #[tokio::test]
     async fn slack_raise_applies_to_local_restart_continuations() {
         for case in [
@@ -15771,7 +15773,7 @@ mod leases {
                 .items;
             let notice = items.iter().any(|item| {
                 matches!(&item.body, ItemBody::Notice(n) if n.code == "slack_level_ended"
-                    && n.message.contains("Full Access") && n.message.contains("Send a message"))
+                    && n.message == AUTOMATIC_SLACK_NOTICE)
             });
             assert!(notice, "{case}");
             kernel.shutdown().await;
@@ -15815,11 +15817,7 @@ mod leases {
         let result = recover().await.unwrap();
         assert_eq!(result.continued.len(), 0);
         assert_eq!(result.failed[0].session, id);
-        assert!(
-            result.failed[0]
-                .reason
-                .contains("Slack permission level does not allow this turn")
-        );
+        assert_eq!(result.failed[0].reason, AUTOMATIC_SLACK_NOTICE);
         assert!(sessions.get(id).await.unwrap().interrupted.is_none());
         assert_eq!(recover().await.unwrap().failed.len(), 0);
         kernel.shutdown().await;

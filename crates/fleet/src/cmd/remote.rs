@@ -9,6 +9,7 @@ use anyhow::Context as _;
 use anyhow::{Result, bail};
 use fleet_client::{Client, ClientError};
 use fleet_core::Change;
+use fleet_core::remote::MessagingMode::{self, Ask};
 use fleet_core::remote::{
     MessagingChange, MessagingChannel, PermissionChannel, RemoteControl, RemoteDevice, RemoteKind,
     RemoteState,
@@ -62,9 +63,15 @@ pub(crate) async fn run(ctx: &Ctx, command: RemoteCommand) -> Result<ExitCode> {
     }
 }
 
+pub(super) async fn slack_above(client: &Client, mode: MessagingMode) -> bool {
+    let settings = client.get_remote_messaging().await.unwrap_or_default();
+    let saved = settings.channels["slack"].mode();
+    !saved.session_mode().within(mode.session_mode())
+}
+
 async fn execute(ctx: &Ctx, command: RemoteCommand) -> Result<()> {
     let client = ctx.client().await?;
-    let disabling = matches!(command, RemoteCommand::Disable);
+    let warn = matches!(command, RemoteCommand::Disable) && slack_above(&client, Ask).await;
     let remote = match command {
         RemoteCommand::Status => client.get_remote_control().await?,
         RemoteCommand::Messaging { command } => {
@@ -84,7 +91,7 @@ async fn execute(ctx: &Ctx, command: RemoteCommand) -> Result<()> {
         }
         RemoteCommand::Pair => return pair(ctx, &client).await,
     };
-    if disabling {
+    if warn {
         note(LOWER);
     }
     if ctx.json {
@@ -104,17 +111,15 @@ fn setting<T>(value: Option<T>, clear: bool) -> Change<T> {
 }
 
 async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Result<()> {
+    use MessagingChange::{Channel, Master, PermissionMode};
     use MessagingChannel::{Discord, Slack, Telegram};
-    use fleet_core::remote::MessagingMode::{AcceptEdits, Ask, FullAccess};
 
     let mut raise = false;
-    let mut lower = false;
     let change = match command {
         MessagingCommand::Show => None,
-        MessagingCommand::Master { enabled } => {
-            lower = enabled == MessagingSwitch::Off;
-            Some(MessagingChange::Master { enabled: !lower })
-        }
+        MessagingCommand::Master { enabled } => Some(MessagingChange::Master {
+            enabled: enabled == MessagingSwitch::On,
+        }),
         MessagingCommand::Channel {
             channel,
             permission_mode: Some(permission_mode),
@@ -124,9 +129,6 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
                 bail!("Only Slack accepts --permission-mode.");
             }
             raise = permission_mode != Ask;
-            lower = !raise
-                || (permission_mode == AcceptEdits
-                    && client.get_remote_messaging().await?.channels["slack"].mode() == FullAccess);
             Some(MessagingChange::PermissionMode {
                 channel: PermissionChannel::Slack,
                 permission_mode,
@@ -140,15 +142,28 @@ async fn messaging(ctx: &Ctx, client: &Client, command: MessagingCommand) -> Res
             clear_worktree,
             model,
             clear_model,
-        } => {
-            lower = channel == Slack && (enabled == Some(MessagingSwitch::Off) || clear_worktree);
-            Some(MessagingChange::Channel {
-                channel,
-                enabled: enabled.map(|value| value == MessagingSwitch::On),
-                worktree: setting(worktree, clear_worktree),
-                model: setting(model, clear_model),
-            })
+        } => Some(MessagingChange::Channel {
+            channel,
+            enabled: enabled.map(|value| value == MessagingSwitch::On),
+            worktree: setting(worktree, clear_worktree),
+            model: setting(model, clear_model),
+        }),
+    };
+    let lower = match &change {
+        Some(PermissionMode {
+            permission_mode, ..
+        }) => slack_above(client, *permission_mode).await,
+        Some(Master { enabled: false }) => slack_above(client, Ask).await,
+        Some(Channel {
+            channel: Slack,
+            enabled,
+            worktree,
+            ..
+        }) => {
+            (*enabled == Some(false) || matches!(worktree, Change::Reset))
+                && slack_above(client, Ask).await
         }
+        _ => false,
     };
     let settings = match change {
         Some(change) => client.set_remote_messaging(change).await?,
