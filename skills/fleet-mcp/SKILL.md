@@ -1158,8 +1158,9 @@ Deletion removes the stored record but does not change a `sent` or `outcome_unkn
 Deleting the target ends the series and reports the terminal failure separately.
 When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice
 with the target and the reason, if Fleet knows that session. You can get a turn for it when you are idle
-(see "Lost messages" in `references/delegation.md`). It has no words of the message, because another caller
-can have changed them: look at `fleet_scheduled_send`. Consecutive recurring failures post one notice. A send that
+(see "Lost messages" in `references/delegation.md`). It has no words of the message, because another session
+can have changed them: look at `fleet_scheduled_send`. After a person changed the text, you get no notice of a
+failure. Consecutive recurring failures post one notice. A send that
 shutdown cut off before anything reached the session goes back to `pending`; one cut off
 mid-send without a known outcome is `outcome_unknown`, never sent twice. If an idle park
 or harness handoff closes the actor before dispatch, Fleet resolves the session again and

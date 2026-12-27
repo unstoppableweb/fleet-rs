@@ -1506,7 +1506,8 @@ daemon restart without a persisted counter or deleted-child records.
     target and the reason to the session that made it, and its agent reads the
     text too (see "Fleet's own lines")
     (`ScheduledCreator::Session.notify`, the caller's attributed session,
-    never an authority; none when fleet does not know it; best effort, so a
+    never an authority; none when fleet does not know it, or after a person
+    changed the text; best effort, so a
     stop right after the failure can lose it). Consecutive recurring failures share
     one notice. A record whose session row
     is deleted (the delete cascades to the stored record) ends in memory
@@ -10511,7 +10512,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     the agent that sent the message, and `delegate_not_started` for the
     parent. The line says why, and what the agent can do. It names a message
     with its first 80 bytes at most. It names a scheduled send only by its ID and
-    target, because another caller can have changed the text. A message of the
+    target, because another session can have changed the text. After a person
+    changed it, the agent gets no notice of a failure. A message of the
     person makes only the notice in the chat. The batch window and the delivery
     are those of reports, with these differences:
     - A line about a lost message starts a turn in an idle tab only if Fleet
@@ -10524,7 +10526,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       of the row. A start that is refused puts `last_turn` back, and a steer
       does not change it, so neither lets the next line start a turn. A
       compaction is a turn that ran, and lets it. In one tab, lines start at
-      most one turn more than all others together.
+      most one turn more than all others together. With more than 32 waiting
+      reports and lines, a line can wait for a later turn, or start one turn
+      more, also in the next run of a delegate.
     - The store writer looks at the live row again before it accepts a turn that
       only lines about lost messages start. If the tab changed, the turn is
       refused, and the lines stay.

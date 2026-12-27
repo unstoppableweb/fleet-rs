@@ -2597,48 +2597,68 @@ async fn turns_of(kernel: &Kernel, session: SessionId) -> Vec<String> {
     .await
 }
 
-/// A person changes the text of a message that an agent scheduled, and it
-/// fails. The agent reads that it was not sent, and no word of any text.
+/// Two messages of an agent get another text and fail. After an edit of a person
+/// the agent hears nothing. After an edit of another session it reads that the
+/// message was not sent, and no word of any text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_reads_no_words_of_a_scheduled_send_that_failed() {
     let (home, cwd) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let clock = ManualClock::new(T0);
     let kernel = open(home.path(), Arc::clone(&clock)).await;
     let creator = session_with_mode(&kernel, cwd.path(), PermissionMode::Ask).await;
+    let other = session_with_mode(&kernel, cwd.path(), PermissionMode::Ask).await;
     let target = session_with_mode(&kernel, cwd.path(), PermissionMode::Ask).await;
     let process = current_process();
-    let _binding = kernel.deps.credentials.bind_process(
-        process.pid,
-        process.start_time,
-        creator,
-        PermissionMode::Ask,
-    );
-    let agent = session_ctx(creator, process);
-    let due = Timestamp(T0.0 + 60_000);
-    let send = request_schedule(&kernel, &agent, target, "first words", due).await;
-    let edit = RequestBody::UpdateScheduledSend {
-        id: send.id,
-        due_at: None,
-        text: Some("words of the person".into()),
-        expected_revision: None,
+    let bind = |session| {
+        let (pid, start, mode) = (process.pid, process.start_time, PermissionMode::Ask);
+        let credentials = &kernel.deps.credentials;
+        credentials.bind_process(pid, start, session, mode)
     };
-    let person = caller_ctx(Caller::Person);
-    kernel.handle(&person, edit).await.unwrap();
+    let _bindings = [bind(creator), bind(other)];
+    let agent = session_ctx(creator, process);
+    let mut sends = Vec::new();
+    for (minute, editor, words) in [
+        (1, caller_ctx(Caller::Person), "words of the person"),
+        (2, session_ctx(other, process), "words of another session"),
+    ] {
+        let due = Timestamp(T0.0 + minute * 60_000);
+        let send = request_schedule(&kernel, &agent, target, "first words", due).await;
+        let edit = RequestBody::UpdateScheduledSend {
+            id: send.id,
+            due_at: None,
+            text: Some(words.into()),
+            expected_revision: None,
+        };
+        kernel.handle(&editor, edit).await.unwrap();
+        sends.push(send.id);
+    }
     kernel.sessions.stop(target).await.unwrap();
-    clock.advance(MINUTE);
-    let record = final_record(&kernel, send.id).await;
-    assert_eq!(record.state, ScheduledState::Failed);
-    let reason = record.error.unwrap().message;
+    let mut reason = String::new();
+    for (id, hears) in [(sends[0], None), (sends[1], Some(creator))] {
+        clock.advance(MINUTE);
+        let record = final_record(&kernel, id).await;
+        assert_eq!(record.state, ScheduledState::Failed);
+        let Some(ScheduledCreator::Session { notify, .. }) = record.creator else {
+            panic!("an agent made the send");
+        };
+        assert_eq!(notify, hears);
+        reason = record.error.unwrap().message;
+    }
     let line = format!(
         "Scheduled message {} to {target} was not sent: {reason}. \
          Look at the scheduled send before you send it again.",
-        send.id
+        sends[1]
     );
     assert_eq!(turns_of(&kernel, creator).await, [line.as_str()]);
     let page = fleet_protocol::PageRequest::default();
     let page = kernel.sessions.transcript(creator, page).await.unwrap();
     let all = format!("{:?}", page.items);
-    for words in ["first words", "words of the person"] {
+    assert!(!all.contains(&sends[0].to_string()), "{all}");
+    for words in [
+        "first words",
+        "words of the person",
+        "words of another session",
+    ] {
         assert!(!all.contains(words), "{all}");
     }
     kernel.shutdown().await;

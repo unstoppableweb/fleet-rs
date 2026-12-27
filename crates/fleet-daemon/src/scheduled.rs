@@ -3385,6 +3385,12 @@ impl ScheduledSendService {
         if let Some(text) = change.text {
             let before = weight(&send);
             send.set_text(text);
+            // The person took the send over, so its failure is no longer the agent's.
+            if !matches!(caller, Caller::Session(_))
+                && let Some(ScheduledCreator::Session { notify, .. }) = &mut send.creator
+            {
+                *notify = None;
+            }
             check_input(&send.input)?;
             open.room_for(send.session, false, weight(&send).saturating_sub(before))?;
         }
