@@ -24226,7 +24226,7 @@ async fn a_message_rests_after_its_tries_until_something_changes() {
     let (out, _) = tokio::join!(rig.tool(root, "fleet_delegate", args), start);
     let child = out["delegate"].as_str().unwrap().parse().unwrap();
     let helper = rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
-    rig.long_delegate(child).await;
+    rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
     release_retry_holder(&rig, child).await;
     owned_wait(&rig, child).await;
     commit_test_report(inner, child, peer).await;
