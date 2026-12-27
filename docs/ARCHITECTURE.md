@@ -10600,14 +10600,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     Set the guard at turn end before broker processing. Release it at turn start,
     wait expiry or session close. Show only live tasks.
     Expiry fails the wait once with `background_wait_timeout`. The session continues.
-    The failed result keeps the answer of the delegate's last turn, if that turn
-    completed with one. It can be a turn that the agent started itself. The actor
+    Each failed end of a run keeps the answer of the last turn that ended, if that
+    turn completed with one (`settlement_record`): after the hour, and also after a
+    dead session, a turn that did not start or a report that was lost. A stopped run
+    keeps none, and the next run starts without it.
+    It can be a turn that the agent started itself. The actor
     chooses the answer and gives it to the broker at each turn end (`Run::answer`),
     or, if the session closes at that time, after the close (`Actor::tell_own_end`),
     so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
     over, which item is the last complete answer (`WAIT_OVER`) and that it may be
     not final; and how to read it. The first line always says "may be not final":
-    a run in which nothing is open does not wait for the hour (see below).
+    a run in which nothing is open does not wait for the hour (see below). After
+    another failed end it says that a later turn can be without an answer.
     `fleet_delegate_output` gives it as `note`. Without such an answer, and after a
     restart of Fleet, the result has only the reason.
     *The close after an own turn.* A turn that the agent starts itself has no slot
