@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -503,7 +503,7 @@
+         let held = st.intents.contains_key(&session)
+             || st.mail_refused.contains(&session)
+             || st.check_followup(session).is_err()
+-            || st.runs.get(&session).is_some_and(person);
++            || (false && st.runs.get(&session).is_some_and(person));
+         let head = st.mail.get(&session)?.front()?;
+         (!held).then_some(head.from)
+     }

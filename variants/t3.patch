@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -587,7 +587,6 @@
+         let waiting = outcome.status == DelegationStatus::Completed
+             && matches!(proof.evidence, EndEvidence::Confirmed(_))
+             && (ev.background
+-                || st.kids_of(child) > 0
+                 || Self::report_work(&st, child)
+                 || st.has_waiting_person_send(root, child));
+         if !waiting && !retry_turn && ev.source != TurnEndSource::ReportPark {

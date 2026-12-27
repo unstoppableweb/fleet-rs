@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -469,7 +469,7 @@
+             }
+             return;
+         }
+-        if self.queue_mail_turn(session) {
++        if false && self.queue_mail_turn(session) {
+             return;
+         }
+         self.launch_mail(session, self.claim_head(session, on_idle));
