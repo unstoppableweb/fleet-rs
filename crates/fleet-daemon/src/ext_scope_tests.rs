@@ -1038,48 +1038,55 @@ async fn a_scope_gate_that_opens_at_the_deadline_gives_busy() {
 }
 
 #[tokio::test]
+async fn a_stalled_caller_read_releases_dispatch_at_the_deadline() {
+    check_stalled_read(false).await;
+}
+
+#[tokio::test]
 async fn a_stalled_caller_read_releases_dispatch_at_the_same_deadline_after_drain() {
+    check_stalled_read(true).await;
+}
+
+async fn check_stalled_read(replace: bool) {
     use crate::ext_worker::tests::spawned;
     use tokio::time::{Duration, advance, pause, resume, timeout};
 
-    for replace in [false, true] {
-        let rig = approved().await;
-        let calls = Calls::new();
-        if replace {
-            calls.count(&rig, "1").await;
-            rig.update_and_approve().await;
-        }
-        let (reached, release) = CALLER_READ.arm(rig.id);
-        let mut call = Box::pin(calls.invoke(&rig));
-        tokio::select! {
-            ready = reached => ready.unwrap(),
-            result = &mut call => panic!("no caller read: {result:?}"),
-        }
-        pause();
-        advance(Duration::from_secs(20)).await;
-        let _held = if replace {
-            let (second, hold) = CALLER_READ.arm(rig.id);
-            release.send(()).unwrap();
-            tokio::select! {
-                ready = second => ready.unwrap(),
-                result = &mut call => panic!("no second read: {result:?}"),
-            }
-            hold
-        } else {
-            release
-        };
-        assert!(calls.dispatch.0.try_lock().is_err());
-        advance(Duration::from_secs(11)).await;
-        assert_eq!(
-            timeout(Duration::from_secs(1), call).await.unwrap(),
-            Err(WorkerError::Busy)
-        );
-        let free = timeout(Duration::from_secs(1), calls.dispatch.0.lock()).await;
-        assert!(free.unwrap().is_none());
-        assert_eq!(spawned(&calls.workers), u64::from(replace));
-        resume();
-        rig.kernel.shutdown().await;
+    let rig = approved().await;
+    let calls = Calls::new();
+    if replace {
+        calls.count(&rig, "1").await;
+        rig.update_and_approve().await;
     }
+    let (reached, release) = CALLER_READ.arm(rig.id);
+    let mut call = Box::pin(calls.invoke(&rig));
+    tokio::select! {
+        ready = reached => ready.unwrap(),
+        result = &mut call => panic!("no caller read: {result:?}"),
+    }
+    pause();
+    advance(Duration::from_secs(20)).await;
+    let _held = if replace {
+        let (second, hold) = CALLER_READ.arm(rig.id);
+        release.send(()).unwrap();
+        tokio::select! {
+            ready = second => ready.unwrap(),
+            result = &mut call => panic!("no second read: {result:?}"),
+        }
+        hold
+    } else {
+        release
+    };
+    assert!(calls.dispatch.0.try_lock().is_err());
+    advance(Duration::from_secs(11)).await;
+    assert_eq!(
+        timeout(Duration::from_secs(1), call).await.unwrap(),
+        Err(WorkerError::Busy)
+    );
+    let free = timeout(Duration::from_secs(1), calls.dispatch.0.lock()).await;
+    assert!(free.unwrap().is_none());
+    assert_eq!(spawned(&calls.workers), u64::from(replace));
+    resume();
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
