@@ -752,6 +752,7 @@ impl SessionHooks for Hooks {
             if inner.state.lock().mail.contains_key(&session) {
                 inner.spawn_mail(session, true);
             }
+            inner.resume_held(session);
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 run.notify_wake_undo();
                 let proof = run.owned_wait?;

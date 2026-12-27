@@ -15181,6 +15181,12 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
             if status == DelegationStatus::Stopped {
                 stop_wait(inner, root, parent);
                 drain_broker_events(inner).await;
+            } else {
+                // A wrong slot. The turn of the agent alone does not end the run.
+                let mut state = inner.state.lock();
+                let run = state.runs.get_mut(&parent).unwrap();
+                run.owned_wait.as_mut().unwrap().key.reservation =
+                    Some(fleet_core::ReservationId::new());
             }
             send.send(()).unwrap();
             turn
@@ -27267,6 +27273,113 @@ async fn a_wait_that_ran_out_gives_the_last_complete_answer() {
     }
 }
 
+async fn job_over(slots: u32) -> (Rig, SessionId, SessionId) {
+    let rig = Rig::with(Limits {
+        max_tree_concurrency: slots,
+        ..quiet()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background_with(&rig, root, "fake:chunks=1,steer=1").await;
+    clear_background(&rig, child).await;
+    (rig, root, child)
+}
+
+async fn follow_up(rig: &Rig, root: SessionId, child: SessionId, text: &str) -> Value {
+    let args = json!({"delegate": child, "message": text});
+    rig.tool(root, "fleet_delegate_message", args).await
+}
+
+/// `text` is one time in the conversation, and its answer is the one result of the one run.
+async fn assert_answered(rig: &Rig, root: SessionId, child: SessionId, text: &str) {
+    let record = settled_record(rig, root, child).await;
+    assert_eq!((record.generation, record.results.len()), (1, 1));
+    assert_eq!(record.results[0].excerpt, format!("echo: {text}"));
+    assert_eq!(rig.user_texts(child).await[1..], [text]);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn follow_ups_wait_behind_an_own_turn_in_their_order() {
+    let (rig, root, child) = job_over(2).await;
+    let turn = native_start(&rig, child).await;
+    let steer = json!({"delegate": child, "message": "steer", "operation": "steer"});
+    let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+    let refused = host.call(ctx, "fleet_delegate_message", steer).await.text;
+    assert!(refused.contains("no running turn to steer"), "{refused}");
+    for text in ["first", "second"] {
+        let sent = follow_up(&rig, root, child, text).await;
+        assert_eq!(sent["delivery"], "queued_behind_current_run");
+    }
+    native_end(&rig, child, turn).await;
+    assert_answered(&rig, root, child, "first\n\nsecond").await;
+}
+
+/// The own turn starts after the tool looked. A helper of the delegate needs the one slot.
+#[tokio::test]
+async fn a_follow_up_that_meets_an_own_turn_gives_its_slot_back() {
+    let (rig, root, child) = job_over(1).await;
+    let (sending, send) = rig.inner().gates.resume_sending.arm(child);
+    let sent = follow_up(&rig, root, child, "first").await;
+    assert_eq!(sent["delivery"], "starting");
+    sending.await.unwrap();
+    assert_eq!(rig.user_texts(child).await.len(), 1);
+    let turn = native_start(&rig, child).await;
+    follow_up(&rig, root, child, "second").await;
+    send.send(()).unwrap();
+    let helper = rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+    native_end(&rig, child, turn).await;
+    release_retry_holder(&rig, helper).await;
+    wait_for("the messages", || async {
+        let texts = rig.user_texts(child).await.concat();
+        (texts.matches("first\n\nsecond").count() == 1).then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
+/// A slot has one claim only. After a refused input the next try needs a new slot.
+#[tokio::test]
+async fn a_refused_follow_up_tries_again_with_a_new_slot() {
+    let (rig, root, child) = job_over(2).await;
+    refuse_retry_competitor(&rig, child);
+    let (refused, go) = rig.inner().gates.resume_conflict_read.arm(child);
+    follow_up(&rig, root, child, "first").await;
+    refused.await.unwrap();
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.execute_batch("DROP TRIGGER refuse_wake_input").unwrap();
+    go.send(()).unwrap();
+    assert_answered(&rig, root, child, "first").await;
+}
+
+#[tokio::test]
+async fn the_person_and_a_stop_go_before_a_held_follow_up() {
+    for stop in [false, true] {
+        let (rig, [root, _, child], mut attempts) = Box::pin(waiting_mail_rig(1)).await;
+        clear_background(&rig, child).await;
+        let holder = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        drop(retry_person_send_input(&rig, child, "from the person"));
+        let queued = || rig.kernel.broker.tree_stats(root).queued == 1;
+        wait_for("the person waits", async || queued().then_some(())).await;
+        let turn = native_start(&rig, child).await;
+        follow_up(&rig, root, child, "from the parent").await;
+        if stop {
+            rig.kernel.sessions.stop(child).await.unwrap();
+            wait_for_unsent(&rig, root, 1).await;
+            assert_eq!(rig.user_texts(child).await.len(), 1);
+        } else {
+            native_end(&rig, child, turn).await;
+            release_retry_holder(&rig, holder).await;
+            for sender in ["from the person", "from the parent"] {
+                let text = next_turn(&rig, child, &mut attempts).await;
+                assert!(text.ends_with(sender), "{text}");
+            }
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
 const RETRY_ANSWER: &str = "Retry this delegate after settlement.";
 const EXPIRED_ANSWER: &str = "the wait expired; start a new delegate";
 
@@ -28809,7 +28922,7 @@ async fn parent_wins_during_check() {
         }
         let reply = expiry_follow_up(&rig, root, child).await.unwrap();
         assert_eq!(reply["generation"], 1);
-        assert_eq!(reply["delivery"], "started");
+        assert_eq!(reply["delivery"], "starting");
         wait_for("follow-up settlement", || async {
             rig.delegation_settled(root, child).await.then_some(())
         })
