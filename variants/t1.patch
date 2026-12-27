@@ -1,0 +1,30 @@
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -1359,11 +1359,6 @@
+         id: SessionId,
+         notice: Notice,
+     ) -> ServiceResult<()> {
+-        if let "held_turn_not_sent" | "delivery_unknown" | "scheduled_send_failed" = &*notice.code
+-            && let Some(hooks) = self.hooks()
+-        {
+-            hooks.told(id, notice.message.clone());
+-        }
+         loop {
+             let changed = self.index.slot_changed();
+             tokio::pin!(changed);
+@@ -1377,7 +1372,14 @@
+                         })
+                         .await
+                     {
+-                        Ok(()) => return Ok(()),
++                        Ok(()) => {
++                            if let "held_turn_not_sent" | "delivery_unknown" = &*notice.code
++                                && let Some(hooks) = self.hooks()
++                            {
++                                hooks.told(id, notice.message.clone());
++                            }
++                            return Ok(());
++                        }
+                         Err(CallError::Gone | CallError::Reopen) => {}
+                         Err(CallError::Rejected(error) | CallError::Busy(error)) => {
+                             return Err(error);
