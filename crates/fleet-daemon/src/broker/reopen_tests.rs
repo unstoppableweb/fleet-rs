@@ -28968,6 +28968,500 @@ async fn who_continues(case: &str) {
     rig.kernel.shutdown().await;
 }
 
+/// The turn of this agent goes on until something cuts it.
+const ENDLESS: &str = "fake:chunks=9000,interval_ms=600000";
+
+fn short_notices(rig: &mut Rig) {
+    rig.limits.notice_quiet = Duration::from_millis(50);
+    rig.limits.notice_cap = Duration::from_millis(200);
+}
+
+/// The texts of the turns of `tab`, when `count` are over and nothing is on its way.
+async fn turn_texts(rig: &Rig, tab: SessionId, count: usize) -> Vec<String> {
+    let texts = wait_for("the turns are over", || async {
+        let texts = rig.user_texts(tab).await;
+        let idle = rig.state(tab).await == SessionState::Idle;
+        (texts.len() == count && idle).then_some(texts)
+    })
+    .await;
+    rig.actor_idle(tab).await;
+    drain_broker_events(rig.inner()).await;
+    wait_for("no delivery runs", || async {
+        let state = rig.inner().state.lock();
+        let batch = state.notices.get(&tab);
+        batch.is_none_or(|batch| !batch.delivering).then_some(())
+    })
+    .await;
+    texts
+}
+
+/// Whether `tab` has reports that wait for the person and start no turn.
+fn only_waits(rig: &Rig, tab: SessionId) -> bool {
+    let state = rig.inner().state.lock();
+    let batch = state.notices.get(&tab);
+    batch.is_some_and(|batch| !batch.is_empty() && !batch.has_news())
+}
+
+/// Waits until a turn of `tab` has ended at the usage limit.
+async fn limit_stop(rig: &Rig, tab: SessionId) {
+    use fleet_core::model::InterruptionCause::UsageLimit;
+
+    wait_for("the usage-limit stop", || async {
+        let row = rig.kernel.sessions.get(tab).await.unwrap();
+        let limited = row.interrupted.is_some_and(|stop| stop.cause == UsageLimit);
+        (limited && row.state == SessionState::Idle).then_some(())
+    })
+    .await;
+}
+
+/// The second restart cuts the continuations of a tab and of its delegate.
+/// Recovery continues neither of them, so the tab gets one turn that says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tab_that_two_restarts_cut_hears_of_its_delegate() {
+    for crash in [false, true] {
+        Box::pin(two_restarts_cut_a_tab(crash)).await;
+    }
+}
+
+async fn two_restarts_cut_a_tab(crash: bool) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root_with(ENDLESS).await;
+    let delegate = rig.delegate(tab, ENDLESS, "work").await;
+    rig.send(tab, "my own work").await;
+    wait_for("the tab works", || async {
+        matches!(rig.state(tab).await, SessionState::Running { .. }).then_some(())
+    })
+    .await;
+    short_notices(&mut rig);
+
+    Box::pin(next_daemon(&mut rig, None)).await;
+    rig.kernel.release_startup_wakes().await;
+    wait_for("both go on", || async {
+        let tab_works = matches!(rig.state(tab).await, SessionState::Running { .. });
+        let works = matches!(rig.state(delegate).await, SessionState::Running { .. });
+        let again = record(&rig, tab, delegate).await.generation == 2;
+        (tab_works && works && again && rig.user_texts(tab).await.len() == 2).then_some(())
+    })
+    .await;
+
+    let copy = crash.then(|| TempDir::new().unwrap());
+    Box::pin(next_daemon(&mut rig, copy.as_ref())).await;
+    rig.kernel.release_startup_wakes().await;
+    let texts = wait_for("the tab has a turn", || async {
+        let texts = rig.user_texts(tab).await;
+        (texts.len() == 3).then_some(texts)
+    })
+    .await;
+    let line = format!("({delegate}) stopped: the daemon restarted two times");
+    assert_eq!(
+        texts[2].matches(&line).count(),
+        1,
+        "crash={crash}: {texts:?}"
+    );
+    let again = texts.concat();
+    let again = again.matches(crate::sessions::RESTART_CONTINUATION).count();
+    assert_eq!(again, 1, "crash={crash}: {texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// A delegate finishes, and the restart comes before the turn for its report.
+/// An idle tab gets one turn for it, together with its other reports, and none
+/// after the next restart. A result older than one day waits for the person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_from_just_before_a_restart_wakes_its_idle_tab_once() {
+    for crash in [false, true] {
+        Box::pin(result_before_a_restart(crash)).await;
+    }
+}
+
+/// A delegate of `parent` that has finished, and whose report waits.
+async fn finished_delegate(rig: &Rig, parent: SessionId) -> SessionId {
+    let agent = "fake:chunks=1,steer=1";
+    let delegate = rig.delegate(parent, agent, "!wait").await;
+    let SessionState::Running { turn } = rig.state(delegate).await else {
+        panic!("the delegate must be running");
+    };
+    rig.end_person_send_turn(delegate, turn).await;
+    wait_for("its report waits", || async {
+        (rig.queued(parent) == [delegate]).then_some(())
+    })
+    .await;
+    delegate
+}
+
+async fn result_before_a_restart(crash: bool) {
+    // The timer of a notice does not fire before the restart.
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let alone = rig.root().await;
+    let late = rig.root().await;
+    let waiting = rig.idle_waiting_delegate(tab).await;
+    let mut done = Vec::new();
+    for parent in [tab, alone, late] {
+        done.push(finished_delegate(&rig, parent).await);
+    }
+    let then = Timestamp::now().0 - 48 * 60 * 60 * 1000;
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let old = db.execute(
+        "UPDATE broker_delivery_generations
+         SET data = json_set(data, '$.results[0].finished_at', ?2) WHERE child_id = ?1",
+        rusqlite::params![done[2].as_bytes(), then],
+    );
+    assert_eq!(old.unwrap(), 1);
+    drop(db);
+
+    short_notices(&mut rig);
+    let mut copies = Vec::new();
+    for round in 1..=2 {
+        copies.push(crash.then(|| TempDir::new().unwrap()));
+        let copy = copies.last().unwrap().as_ref();
+        Box::pin(next_daemon(&mut rig, copy)).await;
+        rig.kernel.release_startup_wakes().await;
+        for (parent, delegate) in [(tab, done[0]), (alone, done[1])] {
+            let texts = turn_texts(&rig, parent, 1).await;
+            let result = format!("({delegate}) finished: completed");
+            let count = texts[0].matches(&result).count();
+            assert_eq!(count, 1, "round {round}, crash={crash}: {texts:?}");
+            assert_eq!(rig.queued(parent), Vec::<SessionId>::new());
+        }
+        let texts = rig.user_texts(tab).await;
+        let case = format!("round {round}, crash={crash}: {texts:?}");
+        let wait = format!("({waiting}) was waiting for its own delegates");
+        assert_eq!(texts[0].matches(&wait).count(), 1, "{case}");
+        assert_eq!(rig.queued(late), [done[2]], "{case}");
+        assert!(only_waits(&rig, late), "an old result starts no turn");
+        assert_eq!(rig.user_texts(late).await, Vec::<String>::new());
+    }
+    rig.kernel.shutdown().await;
+}
+
+async fn close_tab(rig: &Rig, tab: SessionId) {
+    let close = RequestBody::UpdateSession {
+        id: tab,
+        title: None,
+        hidden: Some(true),
+        tab_order: None,
+        pinned: None,
+        focus: None,
+    };
+    let ctx = RequestCtx::internal();
+    Box::pin(rig.kernel.handle(&ctx, close)).await.unwrap();
+}
+
+/// A result from just before a restart gives no turn to a tab that is stopped,
+/// closed or at a usage limit, and it stays unread. The start writes one log line
+/// when it loaded such results, and nothing when there are none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_before_a_restart_wakes_no_stopped_closed_or_limited_tab() {
+    for crash in [false, true] {
+        Box::pin(tabs_that_stay_quiet(crash)).await;
+    }
+}
+
+async fn tabs_that_stay_quiet(crash: bool) {
+    use fleet_store::broker_delivery::GenerationId;
+
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let mut awake = Vec::new();
+    for _ in 0..2 {
+        let tab = rig.root().await;
+        awake.push((tab, finished_delegate(&rig, tab).await));
+    }
+    let mut quiet = Vec::new();
+    for case in ["stopped", "closed", "closed late", "at a limit"] {
+        let tab = rig.root().await;
+        if case == "at a limit" {
+            rig.person_writes(tab, "!limit 100\n!fail limit").await;
+            limit_stop(&rig, tab).await;
+        }
+        let child = finished_delegate(&rig, tab).await;
+        match case {
+            "stopped" => rig.kernel.sessions.stop(tab).await.unwrap(),
+            "closed" => close_tab(&rig, tab).await,
+            _ => {}
+        }
+        let last = rig.kernel.sessions.get(tab).await.unwrap().last_turn;
+        quiet.push((case, tab, child, last.map(|last| last.turn)));
+    }
+    let (closed_late, limited) = (quiet[2].1, quiet[3].1);
+
+    short_notices(&mut rig);
+    let mut copies = Vec::new();
+    for round in 1..=2 {
+        copies.push(crash.then(|| TempDir::new().unwrap()));
+        let copy = copies.last().unwrap().as_ref();
+        Box::pin(next_daemon(&mut rig, copy)).await;
+        if round == 1 {
+            wait_for("the tab is back and has its report", || async {
+                let sessions = &rig.kernel.sessions;
+                let back = sessions.is_live(closed_late) && rig.away(closed_late).is_none();
+                (back && rig.queued(closed_late).len() == 1).then_some(())
+            })
+            .await;
+            close_tab(&rig, closed_late).await;
+        }
+        let output = rig.home.join(format!("wakes-{round}"));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::fs::File::create(&output).unwrap())
+            .with_ansi(false)
+            .finish();
+        let capture = tracing::subscriber::set_default(subscriber);
+        rig.kernel.release_startup_wakes().await;
+        drop(capture);
+        let log = std::fs::read_to_string(&output).unwrap();
+        let lines: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("results from before the restart"))
+            .collect();
+        assert_eq!(lines.len(), 2 - round, "crash={crash}: {log}");
+        let end = "loaded results from before the restart that can wake an idle tab";
+        assert!(lines.iter().all(|line| line.ends_with(end)), "{log}");
+
+        for (tab, delegate) in &awake {
+            let texts = turn_texts(&rig, *tab, 1).await;
+            assert!(texts[0].contains(&delegate.to_string()), "{texts:?}");
+        }
+        for (case, tab, child, before) in &quiet {
+            assert!(!rig.kernel.sessions.is_live(*tab), "{case}");
+            let last = rig.kernel.sessions.get(*tab).await.unwrap().last_turn;
+            assert_eq!(last.map(|last| last.turn), *before, "{case}");
+            let report = GenerationId {
+                parent: *tab,
+                child: *child,
+                generation: 1,
+            };
+            let store = &rig.kernel.deps.store;
+            let accepted = accepted_test_report(store, report).await;
+            assert!(accepted.is_none(), "{case} crash={crash}");
+        }
+    }
+    // A person opens the tab at the limit: the result still waits for a message.
+    rig.resume(limited).await;
+    assert!(only_waits(&rig, limited));
+    assert_eq!(rig.user_texts(limited).await.len(), 1);
+    rig.kernel.shutdown().await;
+}
+
+/// A message of `from` starts a turn of `tab`, and the turn ends at the usage limit.
+async fn agent_turn_hits_limit(rig: &Rig, from: SessionId, tab: SessionId) {
+    let ctx = RequestCtx::internal();
+    let text = TurnInput::text("!limit 100\n!fail limit");
+    let from = fleet_core::event::Provenance::Agent { from };
+    let sent = rig.kernel.sessions.send_turn_as(&ctx, tab, text, from);
+    Box::pin(sent).await.unwrap();
+    limit_stop(rig, tab).await;
+}
+
+/// A tab comes to its usage limit when its report is on the way: after the
+/// restart opened the tab, or after the delivery took the report. The tab gets no
+/// turn for it, and the next turn of the person has it one time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_does_not_go_out_at_a_limit_that_came_after_the_first_look() {
+    for taken in [false, true] {
+        Box::pin(limit_before_delivery(taken)).await;
+    }
+}
+
+async fn limit_before_delivery(taken: bool) {
+    use fleet_store::broker_delivery::GenerationId;
+
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let other = rig.root().await;
+    let child = finished_delegate(&rig, tab).await;
+    if taken {
+        let inner = rig.inner();
+        let (sending, release) = inner.gates.send.arm(tab);
+        let broker = Arc::clone(inner);
+        let delivery = tokio::spawn(async move { broker.deliver_now(tab).await });
+        sending.await.unwrap();
+        agent_turn_hits_limit(&rig, other, tab).await;
+        release.send(()).unwrap();
+        assert_ne!(delivery.await.unwrap(), Some(Delivery::Delivered));
+    } else {
+        Box::pin(next_daemon(&mut rig, None)).await;
+        wait_for("the tab is back and has its report", || async {
+            let back = rig.kernel.sessions.is_live(tab) && rig.away(tab).is_none();
+            (back && rig.queued(tab) == [child]).then_some(())
+        })
+        .await;
+        agent_turn_hits_limit(&rig, other, tab).await;
+        turn_texts(&rig, tab, 1).await;
+        rig.kernel.release_startup_wakes().await;
+        let delivery = rig.inner().deliver_now(tab).await;
+        assert_eq!(delivery, Some(Delivery::Held));
+    }
+    wait_for("the report waits again", || async {
+        (rig.queued(tab) == [child]).then_some(())
+    })
+    .await;
+    assert_eq!(turn_texts(&rig, tab, 1).await.len(), 1, "taken={taken}");
+    let report = GenerationId {
+        parent: tab,
+        child,
+        generation: 1,
+    };
+    let store = &rig.kernel.deps.store;
+    assert!(accepted_test_report(store, report).await.is_none());
+
+    rig.person_writes(tab, "go on").await;
+    let texts = rig.user_texts(tab).await;
+    assert_eq!(texts.len(), 2, "taken={taken}: {texts:?}");
+    let result = format!("({child}) finished: completed");
+    assert_eq!(texts[1].matches(&result).count(), 1, "{texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// The clock passes the limit of 5 s that a reopen waits for its reports.
+async fn pass_the_load_limit() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+}
+
+fn loads(rig: &Rig, tab: SessionId) -> bool {
+    let state = rig.inner().state.lock();
+    let batch = state.notices.get(&tab);
+    batch.is_some_and(super::state::Notices::loading)
+}
+
+/// The reports come after the end of the reopen. They are news, as any new report:
+/// they pin the tab, and a busy turn gets them at the fallback time at the latest.
+#[tokio::test]
+async fn reports_that_come_after_the_reopen_are_news_like_other_reports() {
+    let mut rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let tab = Box::pin(rig.root()).await;
+    let child = Box::pin(finished_delegate(&rig, tab)).await;
+    Box::pin(rig.restart()).await;
+    let (reached, go) = rig.inner().gates.load_read.arm(tab);
+    rig.kernel.start_restart_recovery();
+    reached.await.unwrap();
+    pass_the_load_limit().await;
+    rig.kernel.release_startup_wakes().await;
+    let sessions = &rig.kernel.sessions;
+    assert!(rig.away(tab).is_none() && loads(&rig, tab));
+    assert_eq!(sessions.active_delegates(tab), Some(0));
+
+    go.send(()).unwrap();
+    wait_for("the reports pin the tab", || async {
+        (!loads(&rig, tab) && sessions.active_delegates(tab) == Some(1)).then_some(())
+    })
+    .await;
+    assert_eq!(rig.queued(tab), [child]);
+    let fallback = rig.inner().state.lock().notices[&tab].fallback_deadline();
+    assert!(fallback.is_some(), "a busy turn would wait for its end");
+    let delivery = Box::pin(rig.inner().deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let texts = Box::pin(turn_texts(&rig, tab, 1)).await;
+    let result = format!("({child}) finished: completed");
+    assert_eq!(texts[0].matches(&result).count(), 1, "{texts:?}");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The read of the row of a tab hangs. The open goes on after the limit, for a
+/// message and for recovery. Only the automatic wake is lost: the report stays
+/// unread, and the next message of the person has it.
+#[tokio::test]
+async fn an_open_waits_for_the_row_of_its_tab_only_up_to_the_limit() {
+    for message in [true, false] {
+        Box::pin(slow_row(message)).await;
+    }
+}
+
+async fn slow_row(message: bool) {
+    let mut rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let child = finished_delegate(&rig, tab).await;
+    rig.restart().await;
+    let (reached, go) = rig.inner().gates.load_row.arm(tab);
+    let kernel = Arc::clone(&rig.kernel);
+    let open = tokio::spawn(async move {
+        if message {
+            let text = TurnInput::text("hello");
+            let ctx = RequestCtx::internal();
+            let sent = kernel.sessions.send_turn(&ctx, tab, text);
+            Box::pin(sent).await.unwrap();
+        } else {
+            kernel.start_restart_recovery();
+            kernel.release_startup_wakes().await;
+        }
+    });
+    reached.await.unwrap();
+    assert!(rig.away(tab).is_some(), "the reopen waits");
+    pass_the_load_limit().await;
+    let opened = tokio::time::timeout(WAIT, open).await;
+    opened.expect("the open goes on without the row").unwrap();
+    assert!(rig.kernel.sessions.is_live(tab) && loads(&rig, tab));
+
+    let turns = usize::from(message);
+    turn_texts(&rig, tab, turns).await;
+    go.send(()).unwrap();
+    wait_for("the load is over", || async {
+        (!loads(&rig, tab)).then_some(())
+    })
+    .await;
+    assert!(only_waits(&rig, tab), "message={message}");
+    rig.person_writes(tab, "go on").await;
+    let texts = turn_texts(&rig, tab, turns + 1).await;
+    let result = format!("({child}) finished: completed");
+    assert_eq!(texts[turns].matches(&result).count(), 1, "{texts:?}");
+    rig.kernel.shutdown().await;
+}
+
+/// The open of a tab is dropped while its load reads the row, as at the deadline
+/// of the open. The load ends, and after the next open a report wakes the tab.
+#[tokio::test]
+async fn a_dropped_open_leaves_no_load_behind() {
+    let mut rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let tab = Box::pin(rig.root()).await;
+    let child = Box::pin(finished_delegate(&rig, tab)).await;
+    Box::pin(rig.restart()).await;
+    rig.kernel.release_startup_wakes().await;
+    let (reached, go) = rig.inner().gates.load_row.arm(tab);
+    let kernel = Arc::clone(&rig.kernel);
+    let open = tokio::spawn(async move {
+        let ctx = RequestCtx::internal();
+        let resume = kernel.sessions.resume(&ctx, tab, StopScope::Session);
+        Box::pin(resume).await.map(|_| ())
+    });
+    reached.await.unwrap();
+    assert!(rig.away(tab).is_some() && loads(&rig, tab));
+    open.abort();
+    assert!(open.await.unwrap_err().is_cancelled());
+    let _ = go.send(());
+    wait_for("the load of the dropped open is over", || async {
+        (rig.away(tab).is_none() && !loads(&rig, tab)).then_some(())
+    })
+    .await;
+
+    Box::pin(rig.resume(tab)).await;
+    let later = Box::pin(rig.delegate(tab, "fake:chunks=1,steer=1", "!wait")).await;
+    let SessionState::Running { turn } = rig.state(later).await else {
+        panic!("the delegate must be running");
+    };
+    Box::pin(rig.end_person_send_turn(later, turn)).await;
+    wait_for("its report waits", || async {
+        rig.queued(tab).contains(&later).then_some(())
+    })
+    .await;
+    let delivery = Box::pin(rig.inner().deliver_now(tab)).await;
+    assert_eq!(delivery, Some(Delivery::Delivered));
+    let texts = Box::pin(turn_texts(&rig, tab, 1)).await;
+    for delegate in [child, later] {
+        let result = format!("({delegate}) finished: completed");
+        assert_eq!(texts[0].matches(&result).count(), 1, "{texts:?}");
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// While Fleet holds the wake of a tab, a person's message that waits behind a
 /// running turn is not refused. The report comes later, one time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
