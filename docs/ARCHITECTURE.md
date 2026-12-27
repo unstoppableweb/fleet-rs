@@ -10594,6 +10594,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     turn, whose end settles it only when no background work or delegates remain.
     The deadline for each idle wait for a background follow-up is one hour.
     An owned follow-up cancels the timer. A native turn can delay expiry.
+    If a job is still listed after a turn that the agent started itself, and that
+    turn completed with an answer, the hour starts again after the five seconds.
+    Output of a job, a change of the job list, and a turn that failed or was
+    interrupted do not start it again. So an agent that ends such a turn at least
+    once an hour keeps the run open with no limit. A stop ends it.
     The session actor keeps a delegate awaiting this follow-up non-parkable
     even after its live task set clears, so eviction cannot lose the wake-up.
     Set the guard at turn end before broker processing. Release it at turn start,
@@ -10653,7 +10658,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     Timers are cancelled on settlement and reject stale generation/wait epochs.
     The periodic idle scan protects up to eight timed waits across the daemon.
     The protection applies only to the exact wait and its live session actor.
-    The expiry attempt uses the original one-hour deadline.
+    The expiry attempt uses the deadline of the last start of the hour.
     The protection does not apply to capacity eviction or explicit Park.
     A person send without steering returns `Conflict` while a protected delegate
     runs a native turn.
