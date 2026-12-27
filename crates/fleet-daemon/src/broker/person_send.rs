@@ -20,6 +20,10 @@ use crate::sessions::Activity;
 
 const MAX_PERSON_SEND_RECEIPTS: usize = 4096;
 const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
+/// An agent may take two minutes to open. Then the text gets an answer in any case.
+const SEND_WAIT: Duration = Duration::from_mins(3);
+/// A chat that hangs takes the notice later.
+const NOTICE_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const QUEUED_NOT_SENT: &str = "queued_send_not_sent";
 const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the chat first.";
 
@@ -44,7 +48,12 @@ impl PersonSendReceipt {
         u32::try_from(position + 1).ok()
     }
 
-    fn waits(&self) -> bool {
+    /// It may still go, or it went and nobody knows.
+    fn unclear(&self) -> bool {
+        matches!(&*self.verdict.borrow(), Some((_, Err(error))) if !error.not_sent)
+    }
+
+    pub(super) fn waits(&self) -> bool {
         self.verdict.borrow().is_none()
     }
 
@@ -94,10 +103,16 @@ impl PersonSend {
     }
 
     /// The texts go, or are shown in the chat, in the order in which the person wrote them.
-    async fn after_older(&self) {
+    /// An older text that may still go stops this one.
+    async fn after_older(&self) -> ServiceResult<()> {
         while self.older.iter().any(|text| text.waits()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        if self.older.iter().any(|text| text.unclear()) {
+            let why = "an earlier message has no clear answer";
+            return Err(ServiceError::conflict(why).not_sent());
+        }
+        Ok(())
     }
 }
 
@@ -346,7 +361,7 @@ impl Broker {
                 if !reachable? {
                     let passes = !options.steer && !unanswered(&state, child).is_empty();
                     if ctx.caller.is_person() && passes {
-                        let why = "receiver_busy: an earlier message goes first; send it again";
+                        let why = "receiver_busy: not sent. An earlier message goes first. Send it again.";
                         return Err(ServiceError::conflict(why).not_sent());
                     }
                     if ctx.meta.idempotency_key.is_some() {
@@ -536,6 +551,7 @@ impl Broker {
                 (ctx, ctx.caller.open_origin()),
                 attempt,
                 None,
+                Ok(()),
                 input.clone(),
                 options,
             )
@@ -604,7 +620,7 @@ impl Inner {
         send: PersonSend,
         grant: SlotReservationProof,
     ) {
-        send.after_older().await;
+        let clear = send.after_older().await;
         let child = send.generation.child;
         let attempt = grant.live_id_for(child).and_then(|id| {
             self.state
@@ -621,30 +637,31 @@ impl Inner {
             cancel: self.deps.shutdown.child_token(),
             ..RequestCtx::internal()
         };
-        let sent = Arc::clone(&self)
-            .send_person(
-                (&ctx, send.origin),
-                attempt,
-                Some(send.receipt.wake),
-                send.input.clone(),
-                &send.options,
-            )
-            .await;
-        self.end_person_send(send, sent).await;
+        let (origin, wake) = (send.origin, Some(send.receipt.wake));
+        let (inner, input, options) = (Arc::clone(&self), send.input.clone(), send.options.clone());
+        let sending = tokio::spawn(async move {
+            inner
+                .send_person((&ctx, origin), attempt, wake, clear, input, &options)
+                .await
+        });
+        self.answer_person_send(send, sending).await;
     }
 
     async fn unqueue_person(self: Arc<Self>, send: PersonSend, reason: Option<&'static str>) {
         let (child, wake) = (send.generation.child, send.receipt.wake);
         let stops = self.state.lock().intents.contains_key(&child);
         let reason = reason.or_else(|| stops.then_some("send_cancelled: the delegate stops"));
-        send.after_older().await;
+        let clear = send.after_older().await;
         #[cfg(test)]
         self.gates.person_leaves.pause(child).await;
-        let sent = if let Some(reason) = reason {
-            Err(ServiceError::conflict(reason).not_sent())
-        } else {
+        let (inner, input, options) = (Arc::clone(&self), send.input.clone(), send.options.clone());
+        let sending = tokio::spawn(async move {
+            if let Some(reason) = reason {
+                return Err(ServiceError::conflict(reason).not_sent());
+            }
+            clear?;
             let scope = format!("{child}:{:?}", wake.key);
-            let owner = Arc::new(self.send_keys.lock(scope).await);
+            let owner = Arc::new(inner.send_keys.lock(scope).await);
             let binding = SendBinding {
                 hosted: false,
                 hosted_message: None,
@@ -652,22 +669,38 @@ impl Inner {
                 request: wake.request,
             };
             let ctx = RequestCtx {
-                cancel: self.deps.shutdown.child_token(),
+                cancel: inner.deps.shutdown.child_token(),
                 caller: Caller::Person,
                 ..RequestCtx::internal()
             };
-            let (input, options) = (send.input.clone(), send.options.clone());
             let queued = (HoldPolicy::Never, Some((binding, owner)), Some(wake.turn));
-            self.sessions
-                .submit_send(&ctx, child, input, options, None, queued)
-                .await
-                .map(|(turn, _)| turn)
-        };
-        self.end_person_send(send, sent).await;
+            let sent = inner
+                .sessions
+                .submit_send(&ctx, child, input, options, None, queued);
+            sent.await.map(|(turn, _)| turn)
+        });
+        self.answer_person_send(send, sending).await;
+    }
+
+    /// The text gets an answer also when its send hangs or panics.
+    async fn answer_person_send(
+        self: &Arc<Self>,
+        send: PersonSend,
+        mut sending: tokio::task::JoinHandle<ServiceResult<TurnId>>,
+    ) {
+        let none = || Err(ServiceError::unavailable("Fleet got no answer"));
+        let sent = tokio::time::timeout(SEND_WAIT, &mut sending).await;
+        let late = sent.is_err();
+        let sent = sent.map_or_else(|_| none(), |sent| sent.unwrap_or_else(|_| none()));
+        self.end_person_send(&send, sent).await;
+        // It is not cut off: at its real end it gives its slot and its wait back.
+        if late && let Ok(sent) = sending.await {
+            send.receipt.remember(sent);
+        }
     }
 
     /// Keeps the answer for the key. If nobody waits for it, the chat says that the text did not go.
-    async fn end_person_send(&self, send: PersonSend, sent: ServiceResult<TurnId>) {
+    async fn end_person_send(self: &Arc<Self>, send: &PersonSend, sent: ServiceResult<TurnId>) {
         if let Err(error) = &sent
             && send.receipt.verdict.receiver_count() == 0
         {
@@ -680,8 +713,11 @@ impl Inner {
             let next = crate::scheduled::NEXT_STEP[usize::from(!error.not_sent)];
             let why = &error.message;
             let line = format!("The agent {state} your queued message ({why}). {next}\n\n{text}");
-            self.capacity_notice(send.generation.child, QUEUED_NOT_SENT, line)
-                .await;
+            let (inner, child) = (Arc::clone(self), send.generation.child);
+            let told = tokio::spawn(async move {
+                inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
+            });
+            let _ = tokio::time::timeout(NOTICE_WAIT, told).await;
         }
         send.receipt.remember(sent);
     }
@@ -691,12 +727,17 @@ impl Inner {
         request: (&RequestCtx, OpenOrigin),
         attempt: ResumeAttempt,
         person: Option<PersonWake>,
+        clear: ServiceResult<()>,
         input: TurnInput,
         options: &SendOptions,
     ) -> ServiceResult<TurnId> {
         let child = attempt.key.child;
         let source = Some(super::state::Continuation::Person);
-        let (claim, sent) = match self.claim_wake(attempt, source, person).await {
+        let claim = match clear {
+            Ok(()) => self.claim_wake(attempt, source, person).await,
+            Err(older) => Err(older),
+        };
+        let (claim, sent) = match claim {
             Ok(claim) => {
                 #[cfg(test)]
                 self.gates.person_wake_claimed.pause(child).await;
