@@ -1054,13 +1054,25 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   **Ignored files in folders are deleted without a question, also without `--force`:** build output,
   logs, notes. Before you remove a worktree that you did not make, look with
   `git status --porcelain --ignored` in it, and save what somebody needs.
+  A program that Fleet started before its last restart (a `fleet bg` job after a crash) and that still
+  works in the folder refuses a removal, too. The message names it with its pid. Wait until it ends, or
+  tell the person. Do not stop it by its pid, and do not add `--force` on your own.
+  No removal stops such a program or one of the person. When the removal goes on, its answer names up to
+  five programs that still work in the folder, and the folder's new place in Fleet's trash. Fleet deletes
+  the folder there, so the place is no backup. When the trash is on another disk, Fleet deletes the folder
+  at once and names no place. If you run `fleet wt rm` from inside the folder, the answer can also name
+  `fleet` and your shell. A child of a background job that has ended is only named: it does not refuse.
+  Fleet looks for at most 5 seconds. Then the removal goes on, and says that Fleet could not check. Fleet
+  does not see a program that only has a file open, or that starts after the look. Windows does not look.
+  If a person replaced the checkout by a link, `--force` can name programs of the folder that the link shows.
   If a session has a peer message waiting, open it and start a turn to receive the message.
   `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
   After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. After a crash, first make
   sure that no Git still works in that folder, and look into it. Move files that you want to
   keep out of the path first; `--force` deletes them. Then run `fleet wt rm <wt>` again.
-  A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
+  A JSON `warning` can name programs that still work in the folder, or say that Fleet could not check. It can
+  also say that the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
   `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh.

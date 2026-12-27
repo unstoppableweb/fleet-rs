@@ -6,6 +6,7 @@ use compact_str::CompactString;
 use fleet_core::model::{Project, Worktree, WorktreeCreation, WorktreeState};
 use fleet_core::{OperationId, Slug, Timestamp, WorktreeId};
 use fleet_git::{GitCall, GitError, Priority, mirror, worktree};
+use fleet_proc::holders::ProcessIdentity;
 use fleet_protocol::event::EventBody;
 use fleet_protocol::response::WorktreeEntry;
 use fleet_store::{OperationState, StoreError, WriteCmd};
@@ -60,6 +61,36 @@ pub(super) enum Teardown {
     Checkout(fleet_git::reaper::DirectoryPin),
     /// Trash whatever is in the directory: the caller asked for force.
     Force,
+}
+
+/// Asks `look` on its own thread, four at a time, for at most 5 seconds. One that hangs keeps its
+/// place. Not `spawn_blocking`: the end of the runtime waits for such a task without a limit.
+async fn look_within<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    static LOOKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let limit = std::time::Duration::from_millis(if cfg!(test) { 500 } else { 5_000 });
+    let answer = async {
+        let turn = LOOKS.acquire().await.ok()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let run = move || drop((tx.send(look()), turn));
+        let thread = std::thread::Builder::new().name("fleet-look".into());
+        thread.spawn(run).ok()?;
+        rx.await.ok()
+    };
+    tokio::time::timeout(limit, answer).await.ok().flatten()
+}
+
+/// At most five programs by name and pid. An earlier fleetd started the first `ours`.
+fn name_programs(programs: &[ProcessIdentity], ours: usize) -> String {
+    let name = |(at, found): (usize, &ProcessIdentity)| {
+        let origin = (at < ours).then_some(", started by Fleet before its last restart");
+        let origin = origin.unwrap_or_default();
+        format!("{} (pid {}{origin})", found.program, found.pid)
+    };
+    let mut names: Vec<String> = programs.iter().take(5).enumerate().map(name).collect();
+    if programs.len() > names.len() {
+        names.push(format!("and {} more", programs.len() - names.len()));
+    }
+    names.join(", ")
 }
 
 /// Outcome of trying to claim a worktree for crash recovery.
@@ -854,6 +885,10 @@ impl Inner {
         } else {
             self.plan_removal(&project, &row).await?
         };
+        let programs = match teardown {
+            Teardown::RowOnly => None,
+            Teardown::Checkout(_) | Teardown::Force => self.programs_in(&row, force).await?,
+        };
         let order = self.order_lock(row.project_id).await;
         // A metadata write may have held the order lock when claim copied
         // the row. Preserve its publication before rewriting the whole row.
@@ -884,8 +919,43 @@ impl Inner {
             .bus
             .publish(EventBody::WorktreeUpserted(removing.clone()));
         drop(order);
-        self.finish_removal(&project, &removing, teardown, Some(row.state))
+        self.finish_removal(&project, &removing, teardown, Some(row.state), programs)
             .await
+    }
+
+    /// Names the programs that still work in the checkout. One that an earlier
+    /// fleetd started (recorded pid and start time) refuses without `force`. Fleet
+    /// signals none: a saved pid is not its child. A later start is not seen.
+    async fn programs_in(&self, row: &Worktree, force: bool) -> ServiceResult<Option<String>> {
+        let (slug, path) = (&row.slug, row.path.clone());
+        let mut found = match look_within(move || fleet_proc::holders::look(&path)).await {
+            Some(Ok(found)) if found.is_empty() => return Ok(None),
+            Some(Ok(found)) => found,
+            failed => {
+                tracing::warn!(worktree = %row.id, ?failed, "could not look for programs");
+                let text = "Fleet could not check if programs still work in the folder of";
+                return Ok(Some(format!("{text} {slug}.")));
+            }
+        };
+        let children = self.deps.supervisor.orphan_registry();
+        let records = children.map_or_else(Vec::new, fleet_proc::OrphanRegistry::inherited);
+        let records: Vec<_> = records.iter().map(|r| (r.pid, r.start_time)).collect();
+        let earlier = |p: &ProcessIdentity| records.contains(&(p.pid, Some(p.start_time)));
+        found.sort_by_key(|program| !earlier(program));
+        let ours = found.partition_point(earlier);
+        if ours > 0 && !force {
+            let names = name_programs(&found[..ours], 0);
+            return Err(ServiceError::conflict(format!(
+                "worktree {slug} was not removed: programs that Fleet started before its last \
+                 restart still work in it: {names}. Wait until they end. With --force Fleet \
+                 removes the folder, and they go on without it"
+            )));
+        }
+        let names = name_programs(&found, ours);
+        Ok(Some(format!(
+            "Programs still work in the folder of {slug}: {names}. Fleet did not stop them, \
+             and they go on."
+        )))
     }
 
     /// Fresh `git status` (the cache may be stale): uncommitted work is
@@ -997,6 +1067,7 @@ impl Inner {
         row: &Worktree,
         teardown: Teardown,
         previous: Option<WorktreeState>,
+        programs: Option<String>,
     ) -> ServiceResult<Option<String>> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
@@ -1010,6 +1081,7 @@ impl Inner {
         let force = matches!(teardown, Teardown::Force);
         let mut checkout_removed = false;
         let mut registration_cleared = false;
+        let mut moved = None;
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
             Teardown::Checkout(_) | Teardown::Force => match self.check_dir(project, row).await {
@@ -1052,6 +1124,7 @@ impl Inner {
                 return Err(ServiceError::conflict(reason));
             }
             Ok(Some(entry)) => {
+                moved = Some(entry.clone());
                 self.reaper.enqueue(entry).await;
             }
             Ok(None) => {}
@@ -1070,6 +1143,7 @@ impl Inner {
                 {
                     Ok(Some(entry)) => {
                         checkout_removed = true;
+                        moved = Some(entry.clone());
                         self.reaper.enqueue(entry).await;
                     }
                     Ok(None) => {}
@@ -1117,7 +1191,7 @@ impl Inner {
             // (a live watcher would recreate its `worktrees/` directory).
             self.drop_watcher(project.id).await;
         }
-        Ok(if registration_cleared {
+        let note = if registration_cleared {
             None
         } else if checkout_removed {
             Some(format!(
@@ -1130,7 +1204,13 @@ impl Inner {
                 row.branch,
                 row.path.display()
             ))
-        })
+        };
+        let place = moved.filter(|_| programs.is_some()).map(|path| {
+            let path = path.display();
+            format!("The folder is now {path}, and Fleet deletes it there.")
+        });
+        let texts: Vec<String> = [programs, place, note].into_iter().flatten().collect();
+        Ok((!texts.is_empty()).then(|| texts.join(" ")))
     }
 
     /// Whether `row.path` is exactly the directory fleet allocates for this
@@ -1369,7 +1449,8 @@ impl Inner {
                         self.mark_failed(&row, reason).await;
                     }
                     Ok(teardown) => {
-                        if let Err(e) = self.finish_removal(project, &row, teardown, None).await {
+                        let ended = self.finish_removal(project, &row, teardown, None, None);
+                        if let Err(e) = ended.await {
                             tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
                         }
                     }
@@ -1479,6 +1560,80 @@ fn pick_auto_slug(parent: &std::path::Path) -> ServiceResult<Slug> {
 #[allow(clippy::unnecessary_wraps, reason = "fallible on Windows")]
 fn pick_auto_slug(_: &std::path::Path) -> ServiceResult<Slug> {
     Ok(Slug::generate())
+}
+
+#[cfg(all(test, unix))]
+mod look_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// A look that hangs until its sender is gone.
+    fn hang() -> (mpsc::Sender<()>, impl FnOnce() -> bool + Send + 'static) {
+        let (hold, wait) = mpsc::channel();
+        (hold, move || wait.recv().is_ok())
+    }
+
+    #[tokio::test]
+    async fn looks_that_hang_stop_no_removal_and_no_runtime() {
+        let dir = crate::test_tempdir::tempdir().unwrap();
+        let path = dir.path().join("source");
+        std::fs::create_dir(&path).unwrap();
+        for args in ["init -qb main", "commit --allow-empty -qm initial"] {
+            let mut git = std::process::Command::new("git");
+            git.args(["-c", "user.name=test", "-c", "user.email=test"]);
+            git.env("GIT_CONFIG_GLOBAL", "/dev/null").current_dir(&path);
+            assert!(git.args(args.split(' ')).status().unwrap().success());
+        }
+        let kernel = crate::test_support::open(
+            crate::Paths::new(dir.path().join("fleet")),
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::default(),
+        )
+        .await
+        .unwrap();
+        let ctx = crate::ctx::RequestCtx::internal();
+        let source = fleet_core::model::ProjectSource::Local { path };
+        let project = kernel.projects.add(&ctx, None, source, None).await.unwrap();
+        let service = &kernel.worktrees;
+        let created = service.create(&ctx, project.id, None, None, None).await;
+        let row = created.unwrap().worktree;
+        let mut held = Vec::new();
+        let removal = async {
+            // Until no place is free: another test can have one for a moment.
+            while held.len() < 4 || look_within(|| ()).await.is_some() {
+                let (hold, look) = hang();
+                held.push(hold);
+                assert_eq!(look_within(look).await, None);
+            }
+            service.remove(row.id, false).await
+        };
+        let said = tokio::time::timeout(WAIT, removal).await;
+        let said = said.expect("a look has no limit or no place").unwrap();
+        let said = said.unwrap_or_default();
+        assert!(said.starts_with("Fleet could not check if"), "{said}");
+        assert!(!row.path.exists());
+        drop(held);
+        let free = async { while look_within(|| ()).await.is_none() {} };
+        let free = tokio::time::timeout(WAIT, free).await;
+        free.expect("an ended look keeps its place");
+        // The end of a runtime does not wait for a look, so a stop of fleetd does not.
+        let (hold, look) = hang();
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = runtime.enable_time().build().unwrap();
+            assert_eq!(runtime.block_on(look_within(look)), None);
+            drop(runtime);
+            done.send(())
+        });
+        let ended = ended.recv_timeout(WAIT);
+        drop(hold);
+        ended.expect("the runtime waits for the look");
+    }
 }
 
 #[cfg(all(test, windows))]
