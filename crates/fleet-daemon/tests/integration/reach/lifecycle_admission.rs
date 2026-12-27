@@ -8,6 +8,7 @@ use fleet_core::{Change, OperationId, SessionId, Timestamp, TurnId};
 use fleet_daemon::ctx::{Caller, ProcessIdentity, RequestCtx};
 use fleet_daemon::server::{Server, ServerOptions};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Paths};
+use fleet_harness::acp::AcpFailure;
 use fleet_harness::fake::{FakeConfig, FakeDriver};
 use fleet_harness::{
     CloseMode, EventSink, HarnessDriver, HarnessError, HarnessEvent, HarnessSession, SessionSpec,
@@ -100,10 +101,15 @@ impl HarnessDriver for Driver {
             .begin_retry(&key, previous, attempt, Timestamp(i64::MAX))
             .await?;
         self.probe.retries.fetch_add(1, SeqCst);
+        let refused = self.probe.reject_close.load(SeqCst);
+        let (reason, settled) = ("refused again".into(), true);
+        let failure = refused.then_some(AcpFailure { reason, settled });
+        let result = failure.map_or(Ok(()), Err);
         journal
-            .finish_retry(&key, attempt, Ok(()), std::time::Instant::now() + WAIT)
+            .finish_retry(&key, attempt, result, std::time::Instant::now() + WAIT)
             .await?;
-        Ok(())
+        let error = refused.then_some(HarnessError::Closed);
+        error.map_or(Ok(()), Err)
     }
 }
 
@@ -951,7 +957,7 @@ async fn live_selection_is_checked(replacement: bool) {
     fixture.finish().await;
 }
 
-async fn cold_retry(fixture: &Fixture, io: &mut Socket) {
+async fn cold_retry(fixture: &Fixture, io: &mut Socket, refused: bool) {
     use fleet_core::acp_lifecycle::{Namespace, NativeStore};
     use fleet_store::{
         WriteCmd,
@@ -996,13 +1002,35 @@ async fn cold_retry(fixture: &Fixture, io: &mut Socket) {
         })
         .await
         .unwrap();
+    let sender = fixture.rig.session(PermissionMode::FullAccess).await.id;
+    let host = fixture.rig.kernel.broker.tool_host(sender);
+    let args = serde_json::json!({"to": id, "message": "waits", "wake": false});
+    let ctx = fleet_harness::tools::ToolCallCtx::default();
+    let sent = host.call(ctx, "fleet_send_message", args).await;
+    assert!(!sent.is_error, "{}", sent.text);
     fixture.probe.journal.store(true, SeqCst);
-    assert_eq!(call(io, stop(id)).await.unwrap(), ResponseBody::Ok);
-    assert_eq!(fixture.probe.retries.load(SeqCst), 1);
-    assert_eq!(
-        fixture.rig.kernel.sessions.get(id).await.unwrap().state,
-        SessionState::Stopped
-    );
+    fixture.probe.reject_close.store(refused, SeqCst);
+    let stopped = call(io, stop(id)).await;
+    assert_eq!(stopped.is_err(), refused, "{stopped:?}");
+    assert_eq!(fixture.probe.retries.swap(0, SeqCst), 1);
+    let sessions = &fixture.rig.kernel.sessions;
+    let reason = "refused again".into();
+    let ends = [SessionState::Stopped, SessionState::Failed { reason }];
+    let ended = sessions.get(id).await.unwrap().state;
+    assert_eq!(ended, ends[usize::from(refused)]);
+    let told = async {
+        loop {
+            let page = fleet_protocol::PageRequest::first(50);
+            let items = sessions.transcript(sender, page).await.unwrap().items;
+            if format!("{items:?}").contains("(waits): The agent did not get it.") {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let told = tokio::time::timeout(WAIT, told).await;
+    told.expect("the sender reads that the message did not go");
+    fixture.probe.reject_close.store(false, SeqCst);
     fixture.probe.journal.store(false, SeqCst);
 }
 
@@ -1259,7 +1287,9 @@ async fn excluded_lifecycle_paths_match_main() {
         SessionState::Stopped
     );
     assert_eq!(fixture.probe.closes.load(SeqCst), closes);
-    cold_retry(&fixture, &mut lower.io).await;
+    for refused in [false, true] {
+        Box::pin(cold_retry(&fixture, &mut lower.io, refused)).await;
+    }
     usage_retry(&fixture, &mut lower.io, &mut higher_agent.io).await;
 
     for kind in [
