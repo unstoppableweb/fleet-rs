@@ -1,0 +1,37 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -25632,6 +25632,33 @@
+     rig.kernel.shutdown().await;
+ }
+ 
++/// The run is closed, and the agent runs a turn of its own. The message opens run 2 after it.
++#[tokio::test]
++async fn a_follow_up_to_a_closed_run_waits_for_an_own_turn() {
++    let rig = Rig::new().await;
++    enable_cutover(&rig).await;
++    let root = rig.root().await;
++    let args = json!({"agent": "fake:chunks=1", "prompt": "task"});
++    let out = rig.tool(root, "fleet_delegate", args).await;
++    let child = out["delegate"].as_str().unwrap().parse().unwrap();
++    settled_record(&rig, root, child).await;
++    rig.actor_idle(child).await;
++    let turn = native_start(&rig, child).await;
++    let (finished, _) = rig.inner().gates.resume_finished.arm(child);
++    let args = json!({"delegate": child, "message": "first"});
++    rig.tool(root, "fleet_delegate_message", args).await;
++    finished.await.unwrap();
++    native_end(&rig, child, turn).await;
++    wait_for("the answer in run 2", || async {
++        let record = record(&rig, root, child).await;
++        (record.generation == 2 && record.status == DelegationStatus::Completed).then_some(())
++    })
++    .await;
++    assert_eq!(rig.user_texts(child).await[1..], ["first"]);
++    assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
++    rig.kernel.shutdown().await;
++}
++
+ #[tokio::test]
+ async fn cutover_idle_control_plain_session_parks() {
+     let rig = Rig::new().await;
