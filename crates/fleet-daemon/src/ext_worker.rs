@@ -329,10 +329,15 @@ impl ExtWorkers {
         Self::new(supervisor, stop, daemon.with_file_name(WORKER))
     }
 
-    fn new(supervisor: Supervisor, stop: CancellationToken, program: PathBuf) -> io::Result<Self> {
-        if !program.symlink_metadata()?.is_file() {
+    fn check_program(program: &std::path::Path) -> io::Result<()> {
+        if !program.is_absolute() || !program.symlink_metadata()?.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        Ok(())
+    }
+
+    fn new(supervisor: Supervisor, stop: CancellationToken, program: PathBuf) -> io::Result<Self> {
+        Self::check_program(&program)?;
         Ok(Self {
             #[cfg(test)]
             pause_start: None,
@@ -483,6 +488,7 @@ fn launch(
     let child = supervisor.spawn_guarded_with_env_removals(spec, None, Some(notify), |start| {
         #[cfg(all(test, target_os = "linux"))]
         tests::before_spawn(&stop);
+        ExtWorkers::check_program(&workers.program)?;
         if stop.is_cancelled() || Instant::now() >= deadline {
             return Err(io::ErrorKind::Interrupted.into());
         }
