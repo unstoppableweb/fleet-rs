@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1302,7 +1302,6 @@
+         // Read after the items: a turn that ended in between has no item here.
+         let row = self.sessions.get(child).await.ok()?;
+         let last = row.last_turn.as_ref()?;
+-        (last.outcome == TurnOutcome::Completed).then_some(())?;
+         let (item, answer) = rows.iter().rev().map(|row| &row.item).find_map(|item| {
+             let own = item.turn == Some(last.turn) && item.parent.is_none();
+             Some((item.id, message_text(item).filter(|_| own)?))

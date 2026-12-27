@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2059,7 +2059,7 @@
+                 && let Some(result) = record.results.last_mut()
+                 && result.status == DelegationStatus::Completed
+             {
+-                (result.item, result.excerpt) = (Some(item), text);
++                tracing::trace!(%item, text, "old answer kept");
+             }
+             let awaiting_close =
+                 owner.phase == OwnerPhase::WaitExpiring && !self.released_wait(child).await;

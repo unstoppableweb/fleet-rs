@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1343,7 +1343,7 @@
+             {
+                 (saved.item, saved.excerpt) = (Some(item), text);
+                 let timer = (run.background_wait).take_if(|wait| wait.phase == ExpiryPhase::Armed);
+-                if row.background.is_empty() {
++                if row.background.len() < usize::MAX {
+                     inner.reconcile_parent_wait_locked(&mut st, child);
+                 } else if timer.is_some() {
+                     // The delegate still works: its hour starts again.

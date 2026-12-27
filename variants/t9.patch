@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1351,7 +1351,7 @@
+                 }
+                 // Something else is open: the hour goes on.
+                 if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
+-                    run.background_wait = run.background_wait.take().or(timer);
++                    run.background_wait = timer.or(run.background_wait.take());
+                 }
+             }
+             #[cfg(test)]

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -68,7 +68,7 @@
+ /// A harness must start its background-task follow-up within this wait.
+ pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
+ /// An own turn of the agent can follow the last one at once: a close waits this long for it.
+-pub(super) const OWN_TURN_QUIET: Duration = Duration::from_secs(5);
++pub(super) const OWN_TURN_QUIET: Duration = Duration::ZERO;
+ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
+ const WAIT_OVER: &str = "The one-hour wait was over. This is the delegate's last complete answer.";
+ const CAPACITY_COUNT: &str = "5 retries; 6 tries";

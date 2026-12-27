@@ -1,0 +1,18 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1008,7 +1008,6 @@
+             return;
+         };
+         if run.settling
+-            || run.pending_end.is_some()
+             || run.rec.phase != DelegationPhase::Idle
+             || run.background_wait.is_some()
+             || run.reservation.is_some()
+@@ -1336,7 +1335,6 @@
+             if let Some((row, item, text)) = answer
+                 && inner.waking_mail(&st, child).is_none()
+                 && let Some(run) = st.runs.get_mut(&child).filter(|run| run.own_turn == ended)
+-                && row.state == SessionState::Idle
+                 && row.last_turn.map(|last| last.turn) != run.turn.map(|stamp| stamp.turn)
+                 && let Some((_, saved)) = &mut run.wait_completion
+                 && saved.status == DelegationStatus::Completed
