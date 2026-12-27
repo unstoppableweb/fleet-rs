@@ -10525,6 +10525,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The failed result keeps the answer of the delegate's last turn, if that turn
     completed with one. It can be a turn that the agent started itself. The actor
     chooses the answer and gives it to the broker at each turn end (`Run::answer`),
+    or, if the session closes at that time, after the close (`Actor::tell_own_end`),
     so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
     over and which item is the last complete answer (`WAIT_OVER`), and how to read
     it. The first line says "may be not final" when a job was listed at the end of
