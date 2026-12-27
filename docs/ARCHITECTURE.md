@@ -10651,7 +10651,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     24 hours) and neither session is stopped or failed. With `auto_resume`, a tab
     that was idle at the restart gets one turn for these reports, for a
     `daemon_restarted_again`, and for a restart report whose delegate session
-    has ended (`Stopped` or `Failed`) and cannot be continued automatically. A turn cut under
+    has ended (`Stopped` or `Failed`) and cannot be continued automatically.
+    The report of a delegate that recovery should continue waits as
+    `Hold::UntilRecovered`. When the hold of the start ends, it is news if
+    recovery tried the delegate, the delegate has no run, and its session is not
+    live: then Fleet gave up on it, and nobody else would tell the idle tab. Else
+    it waits for the next turn, as before. All reports of a tab go into one turn.
+    Until then, this hold also keeps the reports of new runs in such a tab. A
+    report older than 24 hours, a delegate that recovery had not tried yet, and a
+    failure after the hold do not wake the tab. A tab that took the report in its
+    own turn before gets no second text. The report does not name the reason:
+    `fleet_sessions` shows it as `interrupted.resume_error`. A turn cut under
     a wait whose end nobody hears is not continued automatically, but by a message.
     The same turn carries each unread `completed` or `failed` report of the last 24
     hours: the restart came before its own turn. When the hold of the start ends

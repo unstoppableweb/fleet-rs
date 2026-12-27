@@ -1200,13 +1200,27 @@ impl Broker {
     }
 
     pub(crate) fn release_startup_wakes(&self) {
+        let owed = self.inner.sessions.restart_turns().lock().clone();
         let mut state = self.inner.state.lock();
         if let Some(parents) = state.startup_wakes.take() {
             if std::mem::take(&mut state.late_results) {
                 tracing::info!("loaded results from before the restart that can wake an idle tab");
             }
-            for parent in parents {
+            for &parent in &parents {
+                let State { notices, runs, .. } = &mut *state;
+                let batch = notices.get_mut(&parent);
+                for e in batch.into_iter().flat_map(|n| &mut n.entries) {
+                    let tried = owed.as_ref().is_some_and(|ids| !ids.contains(&e.child));
+                    let taken = runs.contains_key(&e.child) || self.inner.sessions.is_live(e.child);
+                    if e.hold == state::Hold::UntilRecovered && tried && !taken {
+                        e.hold = state::Hold::No;
+                    }
+                }
                 self.inner.arm_notice_locked(&mut state, parent);
+            }
+            drop(state);
+            for parent in parents {
+                self.inner.repin(parent);
             }
         }
     }

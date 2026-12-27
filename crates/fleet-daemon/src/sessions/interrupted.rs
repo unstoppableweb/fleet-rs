@@ -1122,6 +1122,7 @@ impl SessionManager {
                         if let Err(error) = &result
                             && error.unsent_cause
                                 != Some(crate::error::UnsentCause::WaitExpiryCheck)
+                            && !env.is_closing()
                         {
                             let _ = env
                                 .edit_row(
