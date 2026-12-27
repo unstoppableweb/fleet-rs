@@ -2997,6 +2997,7 @@ impl Inner {
         let load = {
             let mut st = self.state.lock();
             st.away.insert(parent, Away::Reopening(reopen.id));
+            st.mail_tries.remove(&parent);
             if !durable && let Some(run) = st.runs.get_mut(&parent) {
                 run.reopen_revision += 1;
             }

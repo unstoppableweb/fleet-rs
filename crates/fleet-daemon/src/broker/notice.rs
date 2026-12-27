@@ -1832,7 +1832,10 @@ impl Inner {
 
     fn claim_head(self: &Arc<Self>, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
         let mut st = self.state.lock();
-        if self.closing() || self.queue_mail_turn(&mut st, session) {
+        // After its last try, mail waits for the next turn (which takes it) or new mail.
+        let tries = st.mail_tries.get(&session);
+        let last = tries.is_some_and(|tries| *tries > MAX_RESUME_RETRIES);
+        if self.closing() || last || self.queue_mail_turn(&mut st, session) {
             return None;
         }
         if let Some((actor, _)) = st.mail_waits.get(&session) {
@@ -1847,6 +1850,7 @@ impl Inner {
     }
 
     fn arm_mail_wait(self: &Arc<Self>, st: &mut State, session: SessionId, actor: ActorLife) {
+        let tries = st.mail_tries.get(&session).copied().unwrap_or(0);
         if self.closing()
             || !st.mail.contains_key(&session)
             || self.sessions.mail_actor(session).as_ref() != Some(&actor)
@@ -1863,6 +1867,9 @@ impl Inner {
                     && inner.sessions.mail_timer_ready(session, &actor)
             };
             let poll = async {
+                if tries > 0 {
+                    tokio::time::sleep(Self::retry_delay(tries)).await;
+                }
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     if inner.sessions.mail_actor(session).as_ref() != Some(&actor) {
@@ -1961,9 +1968,9 @@ impl Inner {
                 },
             )
             .await;
-        let retry = sent
-            .as_ref()
-            .is_err_and(|e| matches!(classify(e), Delivery::Later | Delivery::Retry));
+        // `Ok` can also be a turn that ended after refusals: then the claim decides.
+        let later = |e| matches!(classify(e), Delivery::Later | Delivery::Retry);
+        let retry = sent.as_ref().err().is_none_or(later);
         if let Err(e) = &sent
             && e.code == ErrorCode::Unauthorized
         {
@@ -1974,10 +1981,11 @@ impl Inner {
             .mail_exiting
             .pause_with(session, sent.as_ref().err().map(|error| error.code))
             .await;
-        let sent_by = sent.as_ref().ok().map(|(_, life)| life.clone());
+        let life = sent.as_ref().ok().map(|(_, life)| life.clone());
+        let sent_by = life.or_else(|| self.sessions.mail_actor(session));
         let lost = sent.is_err().then_some(false);
         if let Some(idle) = worker.finish(retry, lost, sent_by)
-            && (!retry || (idle && sent.as_ref().is_err_and(|error| error.not_sent)))
+            && (!retry || sent.as_ref().err().is_none_or(|e| idle && e.not_sent))
         {
             self.spawn_mail(session, idle);
         }
@@ -2087,11 +2095,16 @@ impl MailWorker {
         let mut st = self.inner.state.lock();
         let may_have = st.claim_was_sent(self.session, token)? || lost == Some(true);
         let keep = keep && !may_have;
+        // Mail behind a lost one waits for the next wake.
+        let by = by.filter(|_| keep || lost != Some(false));
         let head = st.mail.get(&self.session)?.front()?;
         let lost = lost.filter(|_| !keep).map(|_| (head.clone(), may_have));
         let idle = st.finish_mail(self.session, token, keep)?;
         self.inner.tell_senders(self.session, Vec::from_iter(lost));
         if let Some(actor) = by {
+            if keep {
+                *st.mail_tries.entry(self.session).or_default() += 1;
+            }
             self.inner.arm_mail_wait(&mut st, self.session, actor);
         }
         self.inner.interest_changed(&st, self.session);
