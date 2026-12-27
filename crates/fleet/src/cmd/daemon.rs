@@ -375,7 +375,7 @@ fn stale_warning(found: BuildMatch, pid: u32, daemon_build: Option<&str>) -> Opt
         _ => return None,
     };
     Some(format!(
-        "warning: fleetd (pid {pid}) is running {what}; run `fleet daemon restart` to use this version's features"
+        "warning: fleetd (pid {pid}) is running {what}; this version's features work after the person restarts Fleet"
     ))
 }
 
@@ -880,7 +880,7 @@ mod tests {
             older.contains("pid 7") && older.contains("predates build ids"),
             "{older}"
         );
-        assert!(older.contains("fleet daemon restart") && !older.contains('\n'));
+        assert!(older.contains("after the person restarts Fleet") && !older.contains('\n'));
         let other = stale_warning(BuildMatch::Differs, 7, Some("abc")).unwrap();
         assert!(other.contains("(abc,"), "{other}");
         assert_eq!(stale_warning(BuildMatch::Same, 7, Some("x")), None);

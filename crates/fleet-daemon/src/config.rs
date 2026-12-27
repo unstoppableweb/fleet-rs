@@ -622,7 +622,7 @@ impl AgentBuild {
     /// Format an actionable, one-line error without quoting command output.
     pub fn refusal(reason: &str) -> String {
         format!(
-            "Ferric is not usable: {reason}. Check `[agents.build] ferric_home` or `FERRIC_HOME`. Run `ferric setup` and restart fleetd, or set `[agents.build] enabled = false` and restart fleetd to stop Fleet from adding ferric to the agent environment. Remove ferric from the inherited PATH to use plain cargo."
+            "Ferric is not usable: {reason}. Check `[agents.build] ferric_home` or `FERRIC_HOME`. Run `ferric setup`, or set `[agents.build] enabled = false` to stop Fleet from adding ferric to the agent environment. Each of the two works after the person restarts Fleet. Remove ferric from the inherited PATH to use plain cargo."
         )
     }
 

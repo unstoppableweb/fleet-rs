@@ -83,8 +83,8 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
             let id = resolve::project(&client, &project).await?;
             if branch.is_some() && !client.can_retry_with_branch() {
                 anyhow::bail!(
-                    "this daemon cannot change the branch of a retry; update fleetd, or remove \
-                     the project and add it again with `--branch`"
+                    "this older daemon cannot change the branch of a retry; it works after the \
+                     person restarts Fleet"
                 );
             }
             let retried = client
