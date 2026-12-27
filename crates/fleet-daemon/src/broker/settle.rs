@@ -955,17 +955,15 @@ impl Inner {
             else {
                 return;
             };
+            #[cfg(test)]
+            inner
+                .gates
+                .retry_checks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if owner.provider_fence.is_some()
                 || owner.reopening
                 || owner.phase != OwnerPhase::Waiting
             {
-                #[cfg(test)]
-                if owner.reopening {
-                    inner
-                        .gates
-                        .retry_reopen_checks
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
                 return;
             }
             let mut st = inner.state.lock();

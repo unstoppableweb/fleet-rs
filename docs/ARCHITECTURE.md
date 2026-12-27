@@ -10644,7 +10644,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
-    The wait holds no tree slot.
+    The wait holds no tree slot. A retry that is cancelled during a turn that the
+    agent started itself ends the run after that turn (`provider_turn_ended`),
+    unless a message of the person stands in line.
 
     `[daemon].delegate_retries` defaults to `false` for HTTP hints.
     `[daemon].delegate_capacity_retries` defaults to `true` for Codex delegates only.
