@@ -10347,8 +10347,27 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   with `next_turn: true` skips steering a busy recipient (including an idle
   send that races a turn start). It returns `queued` through the same bounded
   peer mailbox, retaining sender, process floors and delivery guards. The
-  usual idle wake handles a turn that ended during admission. This is not a
-  reserved turn or a delegate slot. A peer message wakes an
+  usual idle wake handles a turn that ended during admission.
+  A live delegate can be idle in an open run: it waits for its own delegates,
+  a job or a report. Queued mail starts a turn in that run, and the turn
+  takes a slot of the tree in the order of its queue, but after a queued
+  message of the person to the same delegate. The turn takes all queued mail,
+  each message with its own sender check, and the reports that wait. It ends
+  with one sentence of Fleet (`OPEN_TASK`), because the last answer of a run
+  goes to the agent that waits for it. If something is still open after the
+  turn, the delegate waits again, and its parent gets nothing yet. If nothing
+  is open, the answer of this turn is the result. A stop in progress, a retry
+  wait and a usage limit hold the mail, and mail opens no parked delegate. If
+  the turn cannot start, the mail, the slot and the wait go back, and the run
+  stays open. If the agent refuses the stored input, or the turn fails later,
+  the run fails, as with each turn of a delegate. The reason then says that
+  the turn for a message failed and not the task, and names the delegates that
+  still run (`AT_MAIL`). The run keeps the slot ID of its message turn for
+  this (`mail_slot`). Each turn has its own slot, so no later turn matches.
+  Mail that is still queued when the run settles
+  starts an ordinary turn after it, but not at a usage limit.
+  A restart loses this mail, too: it is in memory only.
+  A peer message wakes an
   eligible parked top-level session by default. With `wake: false`, or when the
   recipient is a parked delegate, the tool holds the message for the
   recipient’s next turn. If a wake is in progress and the recipient still
