@@ -11811,6 +11811,11 @@ one caller kind to one session ID, process identity and live generation.
 
 Recheck the original binding after the package read, at dispatch and when
 accepting the reply. A reopened session cannot take over an earlier call.
+Check the target even if another session changes its permissions. A loss of
+full access or a replaced credential refuses the call before the first
+`invoke` byte. After that byte, discard the reply and return `Unknown`.
+If the target still qualifies but the authority check cannot finish, return
+`Busy` before the call or `ReplyBusy` after it. Do not repeat a sent call.
 Check the root mark under the same lock that orders hosted input. Keep the
 lock for one nonblocking action. If the action must wait, release the lock
 and check the mark again on wake. A delegate uses its session root, not its
@@ -11889,7 +11894,9 @@ If the write fails, the old approval stays in the store but the scope can end.
 The next admission then gets a new scope and an empty worker store. A new
 approval after withdrawal also gets a new, empty store.
 The daemon checks the caller and the scope when it writes the first byte of
-`open` or `invoke` and again when it accepts the tool reply. A lower permission
+`open` or `invoke` and again when it accepts the tool reply. Start the
+three-second exchange clock after the first guarded write. A wait for the
+root lock uses the request deadline, not the worker clock. A lower permission
 mode blocks the reply but does not close the store. The daemon never repeats
 a sent call.
 

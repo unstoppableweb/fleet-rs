@@ -195,10 +195,16 @@ impl super::SessionManager {
         self.with_full_access_target(
             retry,
             (id, root, generation),
-            epoch,
             managed_mcp,
-            |current, opened, grant, _| use_caller(current, opened, grant),
+            |current, opened, grant, _| {
+                self.env
+                    .deps
+                    .credentials
+                    .authority_settled(epoch)
+                    .then(|| use_caller(current, opened, grant))
+            },
         )
+        .map(Option::flatten)
     }
 
     /// Proves the target only. The caller must be verified first.
@@ -206,7 +212,6 @@ impl super::SessionManager {
         &self,
         retry: &mut ToolRetry,
         (id, root, generation): (&SessionId, &ProcessIdentity, u64),
-        epoch: u64,
         managed_mcp: bool,
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)], bool, &Session) -> T,
     ) -> Result<Option<T>, ToolBusy> {
@@ -237,7 +242,7 @@ impl super::SessionManager {
                     {
                         return Ok(None);
                     }
-                    probed.try_with_authority(Some(epoch), || {
+                    probed.try_with_authority(true, || {
                         if live.phase() == super::index::Phase::Closing {
                             return None;
                         }

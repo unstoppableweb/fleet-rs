@@ -42,7 +42,7 @@ impl Target {
         kernel: &Kernel,
         ctx: &RequestCtx,
         retry: &mut ToolRetry,
-        epoch: u64,
+        epoch: Option<u64>,
         action: impl FnOnce(bool) -> Option<T>,
     ) -> Result<Option<ServiceResult<T>>, ToolBusy> {
         let peer = match &ctx.caller {
@@ -62,10 +62,9 @@ impl Target {
             _ => return Ok(Some(Err(refused()))),
         };
         let binding = (&self.id, &self.process, self.generation);
-        kernel.sessions.with_full_access_target(
+        let proof = kernel.sessions.with_full_access_target(
             retry,
             binding,
-            epoch,
             false,
             |_, _, granted, row| {
                 if row.root != self.root
@@ -78,9 +77,13 @@ impl Target {
                 if kernel.is_shutting_down() || Instant::now() >= self.deadline {
                     return Err(queue::busy());
                 }
-                action(granted).ok_or_else(refused)
+                if granted && epoch.is_none_or(|seen| !kernel.reach.authority_settled(seen)) {
+                    return Ok(None);
+                }
+                action(granted).map(Some).ok_or_else(refused)
             },
-        )
+        )?;
+        Ok(proof.unwrap_or_else(|| Err(refused())).transpose())
     }
 }
 
@@ -231,28 +234,24 @@ impl Kernel {
     }
 
     async fn extension_authority(&self, ctx: &RequestCtx, target: Target) -> ServiceResult<u64> {
-        let seen = self.deps.credentials.authority_generation();
-        let checked = if target.person {
-            self.reach
-                .settled_check(|| async {
-                    let authority = self.reach.session_authority(target.id).await;
-                    if authority.tree != [target.id]
-                        || authority.process != Some(target.process)
-                        || authority.floor != Some(PermissionMode::FullAccess)
-                    {
-                        return Err(refused());
-                    }
-                    Ok(())
-                })
-                .await
-        } else {
-            Self::full_access_authority(&self.reach, &ctx.caller).await
-        };
-        match checked {
-            Ok(epoch) => Ok(epoch),
-            Err(_) if self.reach.authority_settled(seen) => Err(refused()),
-            Err(_) => Err(queue::busy()),
+        for _ in 0..=crate::credentials::AUTHORITY_RECHECKS {
+            let epoch = self.deps.credentials.authority_generation();
+            let authority = if target.person {
+                self.reach.session_authority(target.id).await
+            } else {
+                self.reach.authority(&ctx.caller).await
+            };
+            if authority.tree != [target.id]
+                || authority.process != Some(target.process)
+                || authority.floor != Some(PermissionMode::FullAccess)
+            {
+                return Err(refused());
+            }
+            if self.reach.authority_settled(epoch) {
+                return Ok(epoch);
+            }
         }
+        Err(queue::busy())
     }
 
     async fn approved_extension(
@@ -313,7 +312,7 @@ impl Kernel {
                 return Poll::Ready(Err(refused()));
             }
             retry.poll(cx, refused, |retry, _| {
-                target.check(self, ctx, retry, epoch, Some).map(Some)
+                target.check(self, ctx, retry, Some(epoch), Some).map(Some)
             })
         })
         .await
@@ -501,10 +500,8 @@ impl CallerCheck<'_> {
             may_have_run: false,
         };
         let epoch = match self.kernel.extension_authority(ctx, self.target).await {
-            Ok(epoch) => epoch,
-            Err(error) if error.code == ErrorCode::ResourceExhausted => {
-                return Err(WorkerError::Busy);
-            }
+            Ok(epoch) => Some(epoch),
+            Err(error) if error.code == ErrorCode::ResourceExhausted => None,
             Err(_) => return Err(denied),
         };
         let mut retry = ToolRetry::default();
@@ -544,7 +541,7 @@ impl CallerCheck<'_> {
                 }
                 Err(error)
                     if error.code == ErrorCode::Unavailable
-                        || !self.kernel.reach.authority_settled(epoch) =>
+                        || epoch.is_none_or(|seen| !self.kernel.reach.authority_settled(seen)) =>
                 {
                     Poll::Ready(Err(WorkerError::Busy))
                 }
