@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 3d9bea413..07b6f1de6 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -775,7 +775,7 @@ async fn wait(ctx: &Ctx, client: &Client, sessions: &[String], limit: &str) -> R
+                     };
+                     (code, rest, detail.session.last_turn)
+                 }
+-                Err(ClientError::Daemon(e)) if e.code == fleet_protocol::ErrorCode::NotFound => {
++                Err(ClientError::Daemon(e)) if e.code == fleet_protocol::ErrorCode::Conflict => {
+                     (8, "not_found".into(), None)
+                 }
+                 Err(e) if e.is_disconnected() || e.is_transient() => (9, "no_fleetd".into(), None),

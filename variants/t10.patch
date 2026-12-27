@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/rest.rs b/crates/fleet-daemon/src/broker/rest.rs
+index 07e63bc0a..3b7a4b016 100644
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -45,7 +45,6 @@ impl Broker {
+             (restart, "restart"),
+             (approval, "person"),
+             (sessions.activity(id) == Activity::Busy, "turn"),
+-            (!row.background.is_empty(), "background"),
+             (sessions.takes_input(id), "message"),
+             (st.kids_of(id) > 0, "delegate"),
+             (report || (mail && live.is_some()), "report"),

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 3d9bea413..284eb057d 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -769,7 +769,7 @@ async fn wait(ctx: &Ctx, client: &Client, sessions: &[String], limit: &str) -> R
+             let (code, reason, turn) = match look.await {
+                 Ok(ResponseBody::SessionDetail(detail)) => {
+                     let rest = detail.rest.context("this fleetd is too old")?;
+-                    let Some(&(_, code)) = codes.iter().find(|(word, _)| *word == rest) else {
++                    let Some(&(_, code)) = codes.iter().find(|(word, _)| *word == rest || *word == "at_rest") else {
+                         works.insert(id.to_string(), rest.as_str().into());
+                         continue;
+                     };

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/kernel.rs b/crates/fleet-daemon/src/kernel.rs
+index 1ebb6e8dd..f82938e9d 100644
+--- a/crates/fleet-daemon/src/kernel.rs
++++ b/crates/fleet-daemon/src/kernel.rs
+@@ -2491,7 +2491,7 @@ impl Kernel {
+                 .map(S::SessionUsage),
+             R::GetSession { id } => self.sessions.get(id).await.map(S::Session),
+             R::GetSessionDetail { id } => {
+-                let rest = ctx.meta.include_rest.then(|| self.broker.rest(id));
++                let rest = (ctx.meta.include_rest && ctx.meta.is_empty()).then(|| self.broker.rest(id));
+                 let rest = futures::future::OptionFuture::from(rest).await;
+                 let detail = self.sessions.detail(id).await?;
+                 Ok(S::SessionDetail(Box::new(SessionDetail {

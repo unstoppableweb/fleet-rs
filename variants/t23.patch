@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 3d9bea413..f09ebb165 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -785,7 +785,7 @@ async fn wait(ctx: &Ctx, client: &Client, sessions: &[String], limit: &str) -> R
+             let about = serde_json::json!({"session": id, "last_turn": turn});
+             break 'wait (code, reason, about);
+         }
+-        if now() >= end {
++        if now() < end && sessions.is_empty() {
+             break (10, "timeout".into(), works.into());
+         }
+         tokio::time::sleep(Duration::from_secs(2)).await;

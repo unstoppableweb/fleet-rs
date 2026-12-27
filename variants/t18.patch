@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 3d9bea413..0e01f6367 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -756,7 +756,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode>
+ async fn wait(ctx: &Ctx, client: &Client, sessions: &[String], limit: &str) -> Result<ExitCode> {
+     let now = fleet_core::Timestamp::now;
+     let end = fleet_client::when::after(limit, now()).map_err(anyhow::Error::msg)?;
+-    let codes = [("at_rest", 0), ("usage_limit", 6), ("person", 7)];
++    let codes = [("at_rest", 0), ("usage_limit", 0), ("person", 7)];
+     let meta = RequestMeta {
+         include_rest: true,
+         ..RequestMeta::default()

@@ -1,0 +1,12 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 3d9bea413..51aaaacc1 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -761,6 +761,7 @@ async fn wait(ctx: &Ctx, client: &Client, sessions: &[String], limit: &str) -> R
+         include_rest: true,
+         ..RequestMeta::default()
+     };
++    tokio::time::sleep(Duration::from_secs(20)).await;
+     let (code, reason, about) = 'wait: loop {
+         let mut works = serde_json::Map::new();
+         for text in sessions {

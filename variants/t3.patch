@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/rest.rs b/crates/fleet-daemon/src/broker/rest.rs
+index 07e63bc0a..23caa9c1f 100644
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -16,8 +16,8 @@ impl Broker {
+         };
+         let clock = || sessions.live_row(id).map(|row| row.last_active_at);
+         let before = clock();
+-        let answered = sessions.ask_actor(id).await;
+         let word = self.look(&stored);
++        let answered = sessions.ask_actor(id).await;
+         match word {
+             "person" | "usage_limit" | "at_rest" if !answered => "message",
+             "person" | "usage_limit" | "at_rest" if clock() != before => "turn",

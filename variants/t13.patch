@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/rest.rs b/crates/fleet-daemon/src/broker/rest.rs
+index 07e63bc0a..4d6dd4758 100644
+--- a/crates/fleet-daemon/src/broker/rest.rs
++++ b/crates/fleet-daemon/src/broker/rest.rs
+@@ -36,7 +36,7 @@ impl Broker {
+         let st = self.inner.state.lock();
+         let report = st.notices.get(&id).is_some_and(|batch| {
+             // A usage limit keeps the reports.
+-            batch.delivering || (live.is_some() && !limit && batch.wakes(st.line_may_wake(row)))
++            batch.delivering || (live.is_some() && batch.wakes(st.line_may_wake(row)))
+         });
+         let mail = st.mail.contains_key(&id) && !st.mail_refused.contains(&id);
+         let approval = matches!(row.state, SessionState::AwaitingApproval { .. });

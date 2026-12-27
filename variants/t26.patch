@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-protocol/src/request.rs b/crates/fleet-protocol/src/request.rs
+index 76dd68ea1..4abd0db74 100644
+--- a/crates/fleet-protocol/src/request.rs
++++ b/crates/fleet-protocol/src/request.rs
+@@ -95,7 +95,6 @@ impl RequestMeta {
+             && self.delegate_fallback_key.is_none()
+             && !self.include_initial_turn
+             && !self.include_removal_warning
+-            && !self.include_rest
+     }
+ 
+     /// Metadata carrying only an idempotency key.

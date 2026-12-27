@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 3d9bea413..d4bf33dcf 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -763,7 +763,7 @@ async fn wait(ctx: &Ctx, client: &Client, sessions: &[String], limit: &str) -> R
+     };
+     let (code, reason, about) = 'wait: loop {
+         let mut works = serde_json::Map::new();
+-        for text in sessions {
++        for text in sessions.iter().take(1) {
+             let id = session_id(text)?;
+             let look = client.request_with(meta.clone(), RequestBody::GetSessionDetail { id });
+             let (code, reason, turn) = match look.await {

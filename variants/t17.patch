@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 3d9bea413..146903903 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -778,7 +778,7 @@ async fn wait(ctx: &Ctx, client: &Client, sessions: &[String], limit: &str) -> R
+                 Err(ClientError::Daemon(e)) if e.code == fleet_protocol::ErrorCode::NotFound => {
+                     (8, "not_found".into(), None)
+                 }
+-                Err(e) if e.is_disconnected() || e.is_transient() => (9, "no_fleetd".into(), None),
++                Err(e) if e.is_disconnected() || e.is_transient() => (0, "no_fleetd".into(), None),
+                 Err(error) => return Err(error).context("look at the session"),
+                 Ok(_) => bail!("unexpected reply to get_session_detail"),
+             };
