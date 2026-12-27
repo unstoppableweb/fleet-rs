@@ -97,13 +97,15 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - **`fleet run background-cmd`** (Linux and macOS) starts a command that goes on after
   your turn: `fleet run background-cmd [--timeout 2h] -- <program> [args...]`. Only a local
   top-level session with full access can use it. Run it in the folder of your own checkout.
-  - The command gets this folder and this `PATH`, no input and no shell. It has no Fleet
-    credential, so `fleet` does not work in it. Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
+  - The command gets this folder, the absolute entries of this `PATH`, no input and no shell.
+    Fleet drops empty and relative entries. The command has no Fleet credential, so `fleet` does not work in it. Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
   - Keep the ID. `--get <id>` prints the status and, after the end, the last 4 KiB of each
     stream. `--stop <id>` asks for the stop. Default limit 30 minutes, at most 4 hours.
+    A wrong time value exits 2.
   - **No message comes at the end, and nothing wakes you.** Look with `--get` in a later turn.
     For work whose end must wake you, use the background tool of your harness.
-  - A result stays for 15 minutes after the end. A restart of Fleet stops the command and
+  - A result stays for at most 15 minutes after the end, and only the last 16 of your session
+    stay. A stop of the session or a lower mode loses them. A restart of Fleet stops the command and
     loses the result. You read this at your next turn. After a crash the program can still run.
   - While it runs, Fleet does not park your session by itself.
   - Exit code 0: Fleet did the request. It does not say that the command was successful.
@@ -416,7 +418,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 ## Ground rules
 
 - Commands that need the daemon normally start it on demand, except
-  `fleet run gh`, `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
+  `fleet run gh`, `fleet run tool`, `fleet run mcp`, `fleet run background-cmd`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
 - Use the global `--no-start` or `FLEET_NO_START=1` to forbid daemon startup.
   For example, `fleet --no-start session show <session>` exits 3 if fleetd is down.
   With `--json`, stderr carries one object with `code: "daemon_not_running"` and
@@ -628,7 +630,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   Human tables are for humans and change freely.
 - Exit codes except for `fleet run gh`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
-  or a command that `--no-start` keeps from starting fleetd, including `fleet run tool` and `fleet run mcp`
+  or a command that `--no-start` keeps from starting fleetd, including `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`
   (with a running daemon, `--no-start` refuses a restart and a foreground start with `1`);
   `4` conditional send `state_mismatch`;
   `5` the daemon lacks conditional-send options or the harness cannot steer
@@ -641,7 +643,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   and stdout stays empty. So does a `project rm` refused for local work. Others keep their text. Busy sends remain
   `Conflict`, exit 1, with commands to steer or wait.
   With `fleet run tool --json`, Fleet prints broker tool errors as JSON to stdout and returns exit `1`.
-  With `--no-start` and no fleetd, `fleet run tool` and `fleet run mcp` return exit `3`, and `--json` puts `daemon_not_running` on stderr.
+  With `--no-start` and no fleetd, `fleet run tool`, `fleet run mcp` and `fleet run background-cmd` return exit `3`, and `--json` puts `daemon_not_running` on stderr.
   Request errors, including `Unauthorized`, use stderr even with `--json`.
 - Account sign-in is the person's decision. fleetd refuses `fleet canopy login`,
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent

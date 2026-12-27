@@ -80,7 +80,8 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 - **CLI without daemon startup.** `--no-start` or `FLEET_NO_START=1`
   uses the existing connection attempt and skips launch admission. If the daemon
   is down, commands that would start it return exit `3` with `daemon_not_running`
-  on stderr in JSON mode. `fleet run gh` never starts the daemon and returns `70` instead.
+  on stderr in JSON mode. `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`
+  never start it, also without the option. `fleet run gh` never starts the daemon and returns `70` instead.
   A held instance lock without a serving socket is a connection failure.
   A CLI MCP server applies the same policy on tool calls and reconnects.
   Pass the flag for fail-closed behavior with older clients, which ignore the variable.
@@ -3438,6 +3439,8 @@ that harness is gone or at its usage limit and costs no model call.
     The daemon checks the process binding and the credential generation again when the broker admits the call.
     Fleet binds a tool call to the calling process. For a pooled root, Fleet does not bind the call to the session of the credential.
     The request cannot select a caller. Native MCP delivery does not change.
+  - `fleet run background-cmd` uses the same root and the method
+    `background_command`. The caller cannot select a session. See "Agent command launch".
   - `fleet run mcp` uses the same root and two additive `Read` methods,
     `list_session_mcp_servers` and `call_session_mcp_tool`. Neither accepts
     a caller parameter. The list takes no parameters. Only a
@@ -6932,7 +6935,7 @@ stay open in a marked chat.
 
 | End or event | Job | Slots and checkout | Record | Session |
 | --- | --- | --- | --- | --- |
-| Exit | The result stays for 15 minutes. | Free at the exit proof. | `finished`, exit | Can park. |
+| Exit | The result stays for at most 15 minutes, and only the last 16 of each owner stay. | Free at the exit proof. | `finished`, exit | Can park. |
 | Time limit or `stop` | Supervised shutdown. | Free at the exit proof. | `finished`, `timed_out` or `stopped` | Can park at the exit proof. |
 | Session stop, handoff, lower mode, end of the harness | Supervised shutdown. The result is gone. | Free at the exit proof. | `finished`, first cause | As the event says. |
 | Exit without proof | `end not known`, no output | Kept until the proof, or until fleetd exits. | Open | Can park 15 minutes after the time limit. |
@@ -6942,10 +6945,12 @@ stay open in a marked chat.
 | Crash of fleetd | Can go on. It has no owner. | The lease is lost. | Open. The session cannot be deleted before a restart of the computer. | Reads it at its next turn. |
 
 After a crash nothing in Fleet owns the job, and Fleet never signals a saved PID.
-A worktree removal still knows it: the supervisor recorded its PID and start time
-in `children.json`, and the removal compares both (`programs_in`). Without force it
-refuses while the program works in the checkout. It does not know a child of the job
-as Fleet's own after the recorded process has ended; it only names such a program.
+A worktree removal without force refuses only with proof that a program of Fleet
+still works in the checkout. For this, `children.json` must have the record of the
+process, its PID and start time must both match a running program, and the look at
+the running programs must succeed (`programs_in`). If the look does not succeed, the
+removal goes on and says that Fleet could not check. A program without a matching
+record, for example a child of the job, does not stop the removal. The answer names it.
 
 **Agent job retention.** The pool tracks jobs by session, not harness open.
 The idle scan, eviction and agent park check the same live jobs. The actor

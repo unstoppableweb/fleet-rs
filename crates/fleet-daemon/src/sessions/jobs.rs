@@ -566,13 +566,13 @@ impl SessionManager {
                 return Err(crate::credentials::authority_unsettled());
             }
             let seat = if let Command::Start(_, _, lease, ..) = &command {
-                let live = live.ok_or_else(stopped)?;
+                let live = live.as_ref().ok_or_else(stopped)?;
                 if lease.cancel_token().is_cancelled()
                     || !matches!(live.phase(), Phase::Idle | Phase::Busy)
                     || live.jobs_revoked.load(Ordering::Acquire)
                     || live.mode_edits_pending()
                 {
-                    return Err(stopped());
+                    return Err(lowered(live, stopped()));
                 }
                 owners.entry(session).or_insert_with(|| {
                     let epoch = rand::random();
@@ -597,12 +597,19 @@ impl SessionManager {
             seat.tx.try_send(command).map_err(|_| full())?;
         }
         let answer = result.await.unwrap_or_else(|_| Err(stopped()));
-        if let (Err(_), Some(started)) = (&answer, receipt)
-            && let Ok(id) = started.await
-        {
+        let (Err(error), Some(started)) = (&answer, receipt) else {
+            return answer;
+        };
+        if let Ok(id) = started.await {
             return Err(start_error(&id));
         }
-        answer
+        // A lower mode cancels a start that waits.
+        match live {
+            Some(live) if *error == stopped() || *error == access_changed() => {
+                Err(lowered(&live, error.clone()))
+            }
+            _ => answer,
+        }
     }
 }
 
@@ -641,6 +648,19 @@ impl Drop for Registry {
 
 fn stopped() -> ServiceError {
     ServiceError::unavailable("Background job request unavailable.")
+}
+
+/// The true reason of a start on `live` that ended with `error`, if its mode was lowered.
+fn lowered(live: &super::index::Live, error: ServiceError) -> ServiceError {
+    let open = matches!(live.phase(), Phase::Idle | Phase::Busy);
+    if open && live.jobs_revoked.load(Ordering::Acquire) {
+        return ServiceError::new(
+            ErrorCode::Unauthorized,
+            "The permission mode of this session was lowered, so the command did not start. \
+             Background commands need full access.",
+        );
+    }
+    error
 }
 
 fn access_changed() -> ServiceError {

@@ -18728,10 +18728,11 @@ mod leases {
                 let mode = Some(PermissionMode::Ask);
                 let change = sessions.update_settings(owner, Keep, Keep, mode, None);
                 change.await.unwrap();
-                go_on.send(()).unwrap();
+                // The check stays paused until here. The lower mode has cancelled it.
+                drop(go_on);
             };
             let start = (rig.kernel).run_background_command(&agent, start_true(&rig.path));
-            let both = async { tokio::join!(start, lower) };
+            let both = Box::pin(async { tokio::join!(start, lower) });
             let (start, ()) = tokio::time::timeout(WAIT, both).await.unwrap();
             let error = start.unwrap_err();
             assert_eq!(error.code, ErrorCode::Unauthorized, "{error}");
