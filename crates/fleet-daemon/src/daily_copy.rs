@@ -23,6 +23,7 @@ pub(crate) async fn run(store: Store, at: Time, shutdown: CancellationToken) {
         if due(&Zoned::now(), at, [store.copier().status().taken_at, tried]) {
             let store = store.clone();
             match tokio::task::spawn_blocking(move || store.copier().copy(|| ())).await {
+                Ok(Err(StoreError::CopyRuns)) => {}
                 Ok(Err(StoreError::Refused(_) | StoreError::DiskFull(_))) => wait = RETRY,
                 _ => tried = Some(Timestamp::now()),
             }
@@ -130,13 +131,43 @@ mod tests {
         let store = Store::open(dir.path().join("fleet.db"), config).unwrap();
         let (began, stop) = (tokio::time::Instant::now(), CancellationToken::new());
         let daily = tokio::spawn(run(store.clone(), time(0, 0, 0, 0), stop.clone()));
-        // Any state will do: a small disk refuses the copy.
-        while store.copier().status() == fleet_core::store_copy::StoreCopy::default() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        changed(&store).await;
         assert!(began.elapsed() >= SETTLE, "{:?}", began.elapsed());
         stop.cancel();
         daily.await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    /// Waits for any new state: a small disk refuses the copy.
+    async fn changed(store: &Store) {
+        let (old, began) = (store.copier().status(), tokio::time::Instant::now());
+        while store.copier().status() == old {
+            assert!(began.elapsed() < SETTLE * 4, "nothing new in two hours");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daily_try_that_meets_a_running_copy_looks_again_after_a_minute() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fleet_store::StoreConfig::default();
+        let store = Store::open(dir.path().join("fleet.db"), config).unwrap();
+        let both = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (person, end) = (store.clone(), std::sync::Arc::clone(&both));
+        let copy = move || {
+            end.wait(); // it runs
+            end.wait(); // it fails
+            Err(StoreError::Full)
+        };
+        let person = std::thread::spawn(move || person.copier().alone(copy));
+        both.wait();
+        let (midnight, stop) = (time(0, 0, 0, 0), CancellationToken::new());
+        tokio::spawn(run(store.clone(), midnight, stop));
+        tokio::time::sleep(SETTLE + Duration::from_secs(30)).await;
+        assert_eq!(store.copier().status().failed, None, "no failure");
+        both.wait();
+        person.join().unwrap().unwrap_err();
+        changed(&store).await;
         store.close().await.unwrap();
     }
 
