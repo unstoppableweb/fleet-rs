@@ -634,7 +634,8 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<ProjectId>,
     },
-    /// Returns `Ok` or, with `meta.include_removal_warning`, `RemovalWarning` on incomplete cleanup.
+    /// Returns `Ok` or, with `meta.include_removal_warning`, `RemovalWarning` on incomplete
+    /// cleanup or when programs still work in the folder.
     RemoveWorktree {
         /// Worktree to remove.
         id: WorktreeId,
