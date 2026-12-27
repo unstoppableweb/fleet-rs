@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/settings.rs
++++ b/crates/fleet-daemon/src/sessions/settings.rs
+@@ -655,7 +655,6 @@
+             Some(origin),
+         )
+         .await
+-        .inspect(|_| self.hooks().iter().for_each(|it| it.may_start_again(id)))
+     }
+ }
+ 
