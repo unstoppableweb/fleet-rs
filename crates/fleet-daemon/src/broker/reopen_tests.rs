@@ -24215,6 +24215,46 @@ async fn a_message_that_cannot_start_its_turn_leaves_the_run_open() {
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_message_rests_after_its_tries_until_something_changes() {
+    use fleet_core::Change::{Keep, Reset, Set};
+    let (rig, [root, peer, _], mut attempts) = Box::pin(waiting_mail_rig(3)).await;
+    let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+    let args = json!({"agent": "fake:chunks=1,steer=1,dispatch_gate=1,resume=0,confirms_settings=1", "prompt": "!wait", "model": "fake-deep"});
+    let start = async { retry_dispatch(&mut attempts).await.reply.send(Ok(())) };
+    let (out, _) = tokio::join!(rig.tool(root, "fleet_delegate", args), start);
+    let child = out["delegate"].as_str().unwrap().parse().unwrap();
+    let helper = rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+    release_retry_holder(&rig, child).await;
+    owned_wait(&rig, child).await;
+    commit_test_report(inner, child, peer).await;
+    rig.report(child, peer);
+    retry_person_send_input(&rig, child, super::notice::OPEN_TASK);
+    next_turn(&rig, child, &mut attempts).await;
+    owned_wait(&rig, child).await;
+    let edit = |model| sessions.update_settings(child, model, Keep, None, None);
+    edit(Reset).await.unwrap();
+    inner.state.lock().mail_tries.insert(child, 9);
+    send_mail(&rig, peer, child, "from a peer").await;
+    for count in 1..=9 {
+        let tried = || inner.state.lock().mail_tries.get(&child) == Some(&count);
+        wait_for("a refused try", async || tried().then_some(())).await;
+        advance_retry_time(Duration::from_secs(5)).await;
+    }
+    let rests = || !has_mail_timer(&rig, child);
+    wait_for("the rest", async || rests().then_some(())).await;
+    assert_eq!(rig.kernel.broker.tree_stats(root).running, 1, "no end");
+    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
+    rig.set_notice_quiet(0).await;
+    release_retry_holder(&rig, helper).await;
+    mail_step("the report wakes it", claimed).await.unwrap();
+    inner.state.lock().mail_tries.insert(child, 9);
+    edit(Set("fake-deep".into())).await.unwrap();
+    send.send(()).unwrap();
+    assert!((next_turn(&rig, child, &mut attempts).await).contains("from a peer"));
+    rig.kernel.shutdown().await;
+}
+
 /// What comes between the wake and the start of a message turn goes first. The message waits.
 #[tokio::test]
 async fn the_person_a_stop_and_a_park_go_before_a_message_turn_that_did_not_start() {

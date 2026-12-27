@@ -762,6 +762,7 @@ impl Inner {
                 run.rec.updated_at = Timestamp::now();
                 inner.persist.upsert(run.rec.clone());
                 st.release_slot(child);
+                st.mail_tries.remove(&child);
                 if retry_turn && let Some((_, _, Some(authority))) = st.take_followup(child) {
                     inner.report_unsent(&st, child, &authority.followups);
                 }
@@ -2532,6 +2533,7 @@ impl Inner {
                 },
                 quiet_start,
             );
+            st.mail_tries.remove(&parent);
             self.interest_changed(st, parent);
         }
         let recheck = st

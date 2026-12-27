@@ -1489,6 +1489,8 @@ pub(crate) struct State {
     // A refusal holds the prefix through idle wakes until new mail or a person turn.
     pub(super) mail_refused: HashSet<SessionId>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
+    /// How many times the first mail did not start its turn. Its timer waits longer each time.
+    pub(super) mail_tries: HashMap<SessionId, u32>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
     /// The last [`Life`] handed out.
@@ -2509,6 +2511,7 @@ impl State {
         self.queued_bytes += mail.text.len();
         queue.push_back(mail);
         self.mail_refused.remove(&to);
+        self.mail_tries.remove(&to);
         Ok(())
     }
 

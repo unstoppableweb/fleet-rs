@@ -287,7 +287,7 @@ Fleet does not use the provider capacity schedule for a restore.
 It waits for the result of a write that already started.
 During the wait, Fleet reports plain peer messages as accepted and queued.
 These messages and all previously queued peer mail stay queued until the retry turn ends.
-If the run of the delegate is still open then, they start a turn in it when the tree has a free slot. A message of the person that waits goes first, and a stop holds them.
+If the run of the delegate is still open then, they start a turn in it when the tree has a free slot and the delegate can start one. A message of the person that waits goes first. A stop and a usage limit hold them.
 If the run is over, they start an ordinary turn after it, but not at a usage limit. A restart of Fleet loses them.
 
 An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A stop of the delegate or a daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
@@ -350,7 +350,9 @@ before the follow-up is committed, or when Fleet shuts down, the next start writ
 `true`), `next_turn` (default `false`). Except for a Claude session, set `next_turn: true` to skip steering
 and queue behind a busy recipient (`delivery: "queued"`).
 This uses the same bounded peer mail and sender checks. A delegate that is idle while its own
-delegates, a job or a report are open gets a turn for the message when the tree has a free slot.
+delegates, a job or a report are open gets a turn for the message when the tree has a free slot
+and the delegate can start a turn. If it cannot (for example, its model change needs a restart that is
+not possible now), Fleet tries some times, and then the message waits until something changes there.
 One turn takes all messages that wait when it starts. A message of the person that waits goes first.
 The last answer of its run goes to its parent, and the turn tells it so. If that turn fails, the run ends
 `failed`. The reason says that the message failed and not the task: send a follow-up to continue.

@@ -410,7 +410,7 @@ pub trait SessionHooks: Send + Sync + 'static {
 
     fn provider_turn_ended(&self, _session: SessionId, _life: Option<(i64, i64)>) {}
 
-    fn close_refused(&self, _session: SessionId) {}
+    fn may_start_again(&self, _session: SessionId) {}
 
     fn start_refused(&self, _turn: TurnId) {}
 

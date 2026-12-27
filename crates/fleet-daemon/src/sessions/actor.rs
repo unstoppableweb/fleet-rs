@@ -7957,7 +7957,7 @@ impl Actor {
                 // down next), and `transition` records it when it parks or stops.
                 self.sync_phase();
                 if let Some(hooks) = self.env.hooks() {
-                    hooks.close_refused(self.id);
+                    hooks.may_start_again(self.id);
                 }
                 let error = ServiceError::from(e);
                 if let Some(close) = self.live.acp_close.lock().take() {

@@ -499,6 +499,7 @@ impl Inner {
         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, session);
         let held = st.intents.contains_key(&session)
             || st.mail_refused.contains(&session)
+            || st.mail_tries.get(&session) > Some(&MAX_RESUME_RETRIES)
             || st.check_followup(session).is_err()
             || st.runs.get(&session).is_some_and(person);
         let head = st.mail.get(&session)?.front()?;
@@ -1621,6 +1622,9 @@ impl Inner {
         {
             self.reconcile_retry(parent);
         }
+        if st.runs[&parent].mail_slot == Some(id) {
+            *st.mail_tries.entry(parent).or_default() += 1;
+        }
         if let Some(actor) = self.sessions.mail_actor(parent) {
             self.arm_mail_wait(st, parent, actor);
         }
@@ -1650,7 +1654,7 @@ impl Inner {
         }
         let takes_notices = !matches!(from, TurnFrom::Agent { top_level: true });
         let mut outside = Vec::new();
-        let (entries, life, mail, mail_life, kids) = {
+        let (entries, life, mail, mail_life, kids, mail_turn) = {
             let mut st = self.state.lock();
             let limits = self.limits();
             let reports = st.notices.get(&session).is_some_and(Notices::has_reports);
@@ -1701,10 +1705,12 @@ impl Inner {
             });
             self.mark_cut(&st, &mut entries);
             let kids = Self::kids_after_reports(&st, session, &entries);
-            (entries, life, mail, mail_life, kids)
+            let slot = st.runs.get(&session).and_then(|run| run.mail_slot);
+            let mail_turn = slot.is_some_and(|id| Self::owns_wake(&st, session, id));
+            (entries, life, mail, mail_life, kids, mail_turn)
         };
         // A message turn takes its message here, or it does not start.
-        let refused = mail_life.is_none() && input.content == TurnInput::text(OPEN_TASK).content;
+        let refused = mail_turn && mail_life.is_none();
         if !refused && entries.is_empty() && mail_life.is_none() {
             return PreparedTurn::unchanged(input);
         }
@@ -1847,6 +1853,7 @@ impl Inner {
     }
 
     fn arm_mail_wait(self: &Arc<Self>, st: &mut State, session: SessionId, actor: ActorLife) {
+        let tries = st.mail_tries.get(&session).copied().unwrap_or(0);
         if self.closing()
             || !st.mail.contains_key(&session)
             || self.sessions.mail_actor(session).as_ref() != Some(&actor)
@@ -1863,6 +1870,9 @@ impl Inner {
                     && inner.sessions.mail_timer_ready(session, &actor)
             };
             let poll = async {
+                if tries > 0 {
+                    tokio::time::sleep(Self::retry_delay(tries)).await;
+                }
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     if inner.sessions.mail_actor(session).as_ref() != Some(&actor) {

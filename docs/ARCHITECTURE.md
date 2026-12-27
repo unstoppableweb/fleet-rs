@@ -10448,23 +10448,30 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   turn starts: the turn takes its mail itself (`prepare_turn`) or is refused,
   and its reports go back. If that send gives the mail back, the mail wakes
   the delegate. After a refusal by an ACP agent it waits for new mail or a
-  turn of the person. If a harness refuses a close, the session wakes its mail
-  and reports again (`SessionHooks::close_refused`). An event that comes while
-  a start holds the slot wakes nobody. So the undo of each start
-  (`undo_wake_locked`) arms the timer of the mail, which looks again when the
-  session is idle. While a fault refuses each start, this is about four tries
-  in a second. If the turn must restart the session for a changed setting or
-  plugin, the session parks, and the mail waits until the delegate has its
-  next turn. If the turn cannot start, the mail, the slot and the wait go
-  back, and the run stays open. If the agent refuses the stored input, or the
-  turn fails later, the run fails, as with each turn of a delegate. The reason
-  then says first that the turn for a message failed and not the task
-  (`AT_MAIL`), then how many delegates still run and where to list them, then
-  the error of the provider. The outcome keeps it through a retry wait. The
-  run keeps the slot ID of its message turn for this (`mail_slot`). Each turn
-  has its own slot, so no later turn matches. Mail that is still queued when
-  the run settles starts an ordinary turn after it, but not at a usage limit.
-  A run that fails at a limit writes no stop record
+  turn of the person. If a harness refuses a close, or the settings change,
+  the session wakes its mail and reports again
+  (`SessionHooks::may_start_again`). An event that comes while a start holds
+  the slot wakes nobody. So the undo of each start (`undo_wake_locked`) arms
+  the timer of the mail, which looks again when the session is idle.
+  `State::mail_tries` counts the starts that did not happen, for each reason.
+  The timer waits longer each time (0.5 to 5 s). After the first try and 8
+  more (`MAX_RESUME_RETRIES`) the mail rests. The count starts again with a
+  turn of the delegate, a report, new mail, a change of the settings or a
+  refused close, never with the timer. If the turn must restart the session
+  for a changed setting or plugin and the session can restart, it parks, and
+  the mail waits until the delegate has its next turn. If it cannot restart,
+  some changes wait and the turn goes on. An agent that must confirm its model
+  refuses the turn, and the tries above apply. The sender still reads
+  `queued`. If the turn cannot start, the mail, the slot and the wait go back,
+  and the run stays open. If the agent refuses the stored input, or the turn
+  fails later, the run fails, as with each turn of a delegate. The reason then
+  says first that the turn for a message failed and not the task (`AT_MAIL`),
+  then how many delegates still run and where to list them, then the error of
+  the provider. The outcome keeps it through a retry wait. The run keeps the
+  slot ID of its message turn for this (`mail_slot`). Each turn has its own
+  slot, so no later turn matches. Mail that is still queued when the run
+  settles starts an ordinary turn after it, but not at a usage limit. A run
+  that fails at a limit writes no stop record
   (`SessionHooks::in_delegation_run`), so the live session keeps the fact
   (`Live::limited`), and the mail waits until a later turn of the delegate
   takes it.
