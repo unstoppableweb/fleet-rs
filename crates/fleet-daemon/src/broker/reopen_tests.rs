@@ -27617,6 +27617,56 @@ async fn a_wait_that_ran_out_gives_the_last_complete_answer() {
     }
 }
 
+/// The end of an own turn inside a close reaches the broker after the close, but not after a stop.
+#[tokio::test]
+async fn an_own_turn_that_ends_in_a_close_gives_its_answer() {
+    for end in ["refused", "parked", "stopped"] {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+        let root = rig.root().await;
+        let child = start_background(&rig, root).await;
+        clear_background(&rig, child).await;
+        // Else the session holds itself for the next own turn and refuses the park.
+        let sessions = &rig.kernel.sessions;
+        sessions.release_wait_install(child).await.unwrap();
+        let answer = || rig.inner().state.lock().runs[&child].answer;
+        let (before, stop) = (answer(), end == "stopped");
+        let handled = stop.then(|| rig.inner().gates.end.arm(child));
+        *refusal.lock() = (end == "refused").then_some(child);
+        let (closing, close) = rig.probe.close_without_exit.arm(child);
+        let own_turn = async {
+            tokio::time::timeout(WAIT, closing).await.unwrap().unwrap();
+            let turn = native_start(&rig, child).await;
+            if stop {
+                queue_peer_mail(&rig, child, "new mail");
+            }
+            say(&rig, child, turn, &TEXTS[..1]).await;
+            native_end(&rig, child, turn).await;
+            close.send(()).unwrap();
+        };
+        let closed = if stop {
+            tokio::join!(sessions.stop(child), own_turn).0
+        } else {
+            tokio::join!(sessions.park(child), own_turn).0
+        };
+        assert_eq!(closed.is_err(), end == "refused");
+        if let Some((seen, _handle)) = handled {
+            // The session is over and its run is still there: a hook shows in the answer.
+            tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
+            assert_eq!(answer(), before, "a hook came after the stop");
+            assert_eq!(mail_queue(&rig, child).len(), 0);
+        } else {
+            expire_background(&rig, child);
+            check_timeout(&rig, root, child).await;
+            let args = json!({"delegate": child});
+            let out = rig.tool(root, "fleet_delegate_output", args).await;
+            assert_eq!(out["answer"]["text"], TEXTS[0], "the close was {end}");
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
 /// If only a subagent wrote in the turn, the result has no answer. In plan mode its text is a
 /// proposed plan, which goes before other texts.
 #[tokio::test]
