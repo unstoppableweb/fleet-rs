@@ -4617,15 +4617,24 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   A copy of the database from outside can stop fleetd for more than a minute,
   so fleetd makes one itself: `VACUUM INTO` on a read-only connection of its
   own, in one blocking thread. It holds one read view, from its start.
-  - *Who starts it.* Only `[daemon] daily_copy = "HH:MM"` (local time, off by
-    default, read at start). There is no request and no tool for it.
+  - *Who starts it.* `[daemon] daily_copy = "HH:MM"` (local time, off by
+    default, read at start), or the person with `fleet daemon copy-store`. Its
+    request `copy_store` is person-only (`Person(Lifecycle)`, §4 "Callers"):
+    an agent session, MCP, Remote Control and a caller that fleetd cannot
+    place are refused. There is no tool for it. It takes no path and answers
+    `Ok` when the copy runs, else the reason. It uses the same code and
+    limits, and none starts in the first 30 minutes after a start of fleetd.
+    The 6 hours below are only for the daily copy: the person can ask again at
+    once. A refusal because of the 30 minutes, or because a copy runs, is not a
+    failure of a copy, so the status does not show it.
+    The method is additive and manifest-gated; the protocol version stays.
   - *When.* When today's `HH:MM` has passed and no copy was taken since then,
     by the date of the file. fleetd looks first 30 minutes after its start and
     then each minute. So a time that passed while the computer slept or fleetd
     was off gives one copy later on the same local date. A time that was missed
-    on an earlier date is not made up. After a full disk or a large log the
-    next try is 6 hours later. After another failure it is at the next daily
-    time.
+    on an earlier date is not made up. After a full disk, a large log or a
+    folder that is refused, or when a copy of the person runs, the next try is
+    6 hours later. After another failure it is at the next daily time.
   - *One lock* (`Counters::copying`) means that a copy runs. No second one
     starts, the checkpointer runs `PASSIVE` only (a `RESTART` cannot end
     before the copy lets go of its view, and would only stop the writer), and
@@ -4648,6 +4657,11 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
     failure, each new try and each start removes `fleet.db.part` and its
     `-journal`, by these names only. The file date is the time of the view.
     When the setting is taken out, the last copy stays; the person deletes it.
+    A `copies` that exists must be a folder of this user with mode 0700 (and on
+    macOS no extended ACL), and no link. If not, each copy is refused with this
+    reason, and nothing in it is changed or deleted. This is the check of the
+    backup namespace, with the same limit: it does not hold against a program
+    of the same user that changes the folder on purpose in that moment.
   - *Status.* `DaemonStatus.store_copy` (additive): `path`, `taken_at`,
     `bytes`, `failed`, `failed_at`. The first three come from the file, the
     last two are in memory only.

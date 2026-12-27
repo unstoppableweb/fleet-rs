@@ -565,6 +565,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
     `fleet harnesses set` (Claude setting sources);
   - the daemon's lifecycle: `fleet daemon stop`, `restart`, and `fleet daemon settings set`
     (on-restart, usage-limit resume);
+  - a copy of everything that fleet stores: `fleet daemon copy-store`;
   - loosening an agent limit: `fleet daemon limits set` that raises a cap or shortens the
     message interval (an agent may only tighten them).
   - local dispatch repair: `fleet session repair-dispatch-blocked`,
@@ -2105,13 +2106,20 @@ fleet daemon limits set --notice-quiet reset           # forget the stored value
 
 Never copy `$FLEET_HOME/fleet.db` yourself, not even with a clone: this can stop all of
 fleet for more than a minute. fleetd can make one copy a day. Only the person turns it on,
-in `$FLEET_HOME/config.toml`; no command, request or tool starts a copy:
+in `$FLEET_HOME/config.toml`:
 
 ```toml
 [daemon]
 daily_copy = "03:00"   # local time; off when absent; read when fleetd starts
 ```
 
+- `fleet daemon copy-store` starts one copy now. **It is only for the person. If you are an
+  agent, do not call it:** fleetd refuses each agent session, and there is no MCP tool. Read
+  the finished copy, or ask the person. The command returns when the copy runs (`started`,
+  with `--json` `{"status":"started"}`) or with the reason why not (exit 1): a copy runs, the
+  disk or the log is over its limit, `copies` is not private, or fleetd started less than
+  30 minutes ago. After a failure the person can ask again at once. `fleet daemon status`
+  shows the result.
 - `fleet daemon status` shows the path, the time and the size of the finished copy
   (`store copy`), and the time and the reason of the last failure (`no new copy`). With
   `--json` they are in `store_copy`: `path`, `taken_at` (milliseconds since 1970; the copy
@@ -2127,13 +2135,16 @@ daily_copy = "03:00"   # local time; off when absent; read when fleetd starts
 - One finished copy stays, and the new one replaces it only when it is complete. So for some
   minutes there are two. A copy starts only with free disk of 1.2 times the database plus
   20 GB. It ends early when less than 20 GB are free or the log of the database passes 4 GB;
-  the next try is 6 hours later.
+  the next try of the daily copy is 6 hours later.
 - fleetd ends a running copy when it stops. It then moves the log of that time to the
   database, 4 GB at most, so the stop can take longer than the 30 seconds that
   `fleet daemon stop` waits. No data is lost: wait, and do not kill fleetd.
 - While a copy runs, a power loss can lose more of the last changes than at other times.
 - When the setting is taken out, the last copy stays on the disk. The person deletes it.
 - The copy is as private as the database: it has all transcripts. Windows makes no copy.
+- `copies` in the data folder must be a folder of the user with mode 0700, and no link. If it
+  is not, fleetd refuses each copy, says so in the status, and changes nothing. The person
+  repairs it: `chmod 700` for a wider mode, or moves a link away.
 
 ## Tabs
 

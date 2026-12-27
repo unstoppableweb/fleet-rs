@@ -2695,6 +2695,9 @@ impl Kernel {
                     .await
                     .map(S::AttachmentStaged)
             }
+            R::CopyStore => crate::daily_copy::ask(self.deps.store.clone(), self.started.elapsed())
+                .await
+                .map(|()| S::Ok),
             R::DiscardStagedUploads { session } => {
                 self.sessions.get(session).await?;
                 self.attachments.staged_uploads(session, None).await?;

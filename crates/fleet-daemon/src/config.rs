@@ -475,7 +475,7 @@ pub struct DaemonConfig {
     #[serde(with = "secs")]
     pub fetch_interval: Duration,
     /// Local time of the daily copy of the store (`"03:00"`). `None` (the
-    /// default): no copy. No request starts one.
+    /// default): no daily copy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daily_copy: Option<jiff::civil::Time>,
     /// Canopy data directories whose worktree labels are carried over when
