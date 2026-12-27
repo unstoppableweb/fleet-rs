@@ -4619,30 +4619,43 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   A copy of the database from outside can stop fleetd for more than a minute,
   so fleetd makes one itself: `VACUUM INTO` on a read-only connection of its
   own, in one blocking thread. It holds one read view, from its start.
-  - *Who starts it.* Only `[daemon] daily_copy = "HH:MM"` (local time, off by
-    default, read at start). There is no request and no tool for it.
+  - *Who starts it.* `[daemon] daily_copy = "HH:MM"` (local time, off by
+    default, read at start), or the person with `fleet daemon copy-store`. Its
+    request `copy_store` is person-only (`Person(Lifecycle)`, §4 "Callers"):
+    an agent session, the HTTP MCP bridge, Remote Control and a caller that
+    fleetd cannot place are refused. There is no tool for it. It takes no path and answers
+    `Ok` when the copy runs, else the reason. It uses the same code and
+    limits, and none starts in the first 30 minutes after a start of fleetd.
+    The 6 hours below are only for the daily copy: the person can ask again at
+    once. A refusal because of the 30 minutes, or because a copy runs, is not a
+    failure of a copy, so the status does not show it.
+    The method is additive and manifest-gated; the protocol version stays.
   - *When.* When today's `HH:MM` has passed and no copy was taken since then,
     by the date of the file. fleetd looks first 30 minutes after its start and
     then each minute. So a time that passed while the computer slept or fleetd
     was off gives one copy later on the same local date. A time that was missed
-    on an earlier date is not made up. After a full disk or a large log the
-    next try is 6 hours later. After another failure it is at the next daily
-    time.
+    on an earlier date is not made up. After a full disk, a large log or a
+    folder that is refused, the next try is 6 hours later. After another
+    failure it is at the next daily time. When a copy runs already, fleetd
+    looks again after a minute: it then sees a copy from after `HH:MM`, or
+    makes its own.
   - *One lock* (`Counters::copying`) means that a copy runs. No second one
     starts, the checkpointer runs `PASSIVE` only (a `RESTART` cannot end
     before the copy lets go of its view, and would only stop the writer), and
     the close of the store waits for it. The close sets a stop mark first,
     which the copy reads at every 1,000 SQLite steps (a few milliseconds).
     Only a sync of the file to the disk cannot be cut short. After that, the
-    final checkpoint moves the whole log of that time to the database, 4 GB at
-    most. This can take longer than the 30 s that `fleet daemon stop` waits;
-    no data is lost.
+    final checkpoint moves the whole log of that time to the database, about
+    4 GB if the copy came to its limit. This can take longer than the 30 s
+    that `fleet daemon stop` waits; no data is lost.
   - *A power loss.* While a copy runs, no checkpoint syncs the log. So a power
     loss can lose more of the last commits than at other times, at most those
     since the start of the copy. The end of the process loses none.
   - *Limits.* Before the start: free disk of 1.2 times the database plus
     20 GB, and a log of at most 128 MB. While it runs, one look each second:
-    20 GB free, and a log of at most 4 GB, which grows in that time.
+    the copy ends when less than 20 GB are free or the log, which grows in that
+    time, is over 4 GB. The log can be larger than that: there is no look
+    between two seconds, and none in the last sync.
   - *The file.* `copies/fleet.db` in the data folder. It is written as
     `fleet.db.part`, created empty with mode 0600 in a folder with mode 0700,
     and renamed when it is complete. So one finished copy exists, and it stays
@@ -4650,9 +4663,16 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
     failure, each new try and each start removes `fleet.db.part` and its
     `-journal`, by these names only. The file date is the time of the view.
     When the setting is taken out, the last copy stays; the person deletes it.
+    A `copies` that exists must be a folder of this user with mode 0700 (and on
+    macOS no extended ACL, which `chmod -N` removes and `chmod 700` does not),
+    and no link. If not, each copy is refused with this reason, and nothing in
+    it is changed or deleted. fleetd looks at the folder before the copy and
+    again before the rename. This is the check of the backup namespace, with
+    the same limit: it does not hold against a program of the same user that
+    changes the folder on purpose between a look and the next step.
   - *Status.* `DaemonStatus.store_copy` (additive): `path`, `taken_at`,
     `bytes`, `failed`, `failed_at`. The first three come from the file, the
-    last two are in memory only.
+    last two are in memory only, and a good copy clears them.
   - The copy holds everything that `fleet.db` holds, transcripts too. Windows
     makes no copy: each try is refused and the status says why.
 - Tables: `projects`, `worktrees`, `sessions`, `turns`, `items` (upsert by
@@ -5505,10 +5525,11 @@ updates instead:
   group and its direct children. A program that starts after the look is not
   seen. If a person replaced the checkout by a link, a forced removal can name
   programs of the folder that the link shows (names and pids only).
-  At most four looks run at a time. The wait for a place and the look have one
-  limit of 5 seconds. After it, or if the look fails, the removal goes on and
-  says that Fleet could not check. A look that hangs (a network disk that does
-  not answer) keeps its place until it ends. It has its own thread: the end of
+  At most four looks run at a time. The sweeps of a reuse have four places of
+  their own. The wait for a place and the look have one limit of 5 seconds.
+  After it, or if the look fails, the removal goes on and says that Fleet could
+  not check. A look that hangs (a network disk that does not answer) keeps its
+  place until it ends. It has its own thread: the end of
   the runtime waits for each blocking task without a limit, so there it could
   hold a stop of `fleetd`. Windows does not look: its agents end with `fleetd`.
   Deletion and repair traverse relative to open directory handles with
@@ -5623,7 +5644,23 @@ updates instead:
      inside the checkout. If either points inside, reuse stops because
      the sweep cannot verify the process identity. Unexpected probe
      errors, other enumeration failures, and surviving holders also
-     stop reuse and leave the old row unchanged. On Windows, the sweep checks
+     stop reuse and leave the old row unchanged. On Linux and macOS the sweep
+     has its own thread and one of four places. A path that does not answer (a
+     dead network disk) can hold it. So the wait for a place and the sweep have
+     one limit: 10 seconds, of which a good sweep waits up to 2.5 for programs
+     to end. No answer in time never counts as "nobody is in the folder": the
+     reuse stops with a conflict, and the folder, the row and the branches stay
+     as they are. Programs can have got SIGTERM or SIGKILL by then. The sweep
+     compares the time with this limit and signals under one lock. A task that
+     ends early (the end of the runtime) moves the limit to that moment. A
+     sweep that wakes up later signals nothing.
+     Fleet opens the folder, without following a link, before the ownership
+     proof, and keeps it open. After each scan, so right before the SIGTERMs
+     and right before the SIGKILLs, the sweep opens the path again in the same
+     way and compares device and inode. The path is not resolved again. For
+     another folder or a link the sweep signals nothing more, and the reuse
+     stops.
+     On Windows, the sweep checks
      executable and live working-directory holders (matching Linux and macOS;
      processes holding only open file handles or non-cwd directory handles are
      outside the sweep scope and, when `git` hits a held file during reset,
@@ -5688,7 +5725,10 @@ updates instead:
   kept. Recovery of a `Creating` reuse row never adopts it on `.git` alone
   and never deletes it: it re-proves ownership, checks that the branch
   still points at the recorded commit, and resets again, or settles
-  `Failed`. A retry by name needs the mark of a failed reuse
+  `Failed`. On Linux and macOS its sweep (only the sweep) has a limit of 30
+  seconds, because a restart is a busy time. After it the row is `Failed`, the
+  record keeps its data, and a reuse
+  by name tries again. A retry by name needs the mark of a failed reuse
   (`recyclable_since`); a failed or interrupted removal ends it. Any
   other `Failed` row needs force. Nobody can tell the rest of an interrupted
   reset from new work, so recovery and retry refuse each changed, untracked or
