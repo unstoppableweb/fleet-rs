@@ -379,6 +379,14 @@ impl SessionManager {
         }
     }
 
+    /// The sessions that recovery could not resume. A new turn, a stop or a close clears this.
+    pub(crate) async fn gave_up(&self) -> HashSet<SessionId> {
+        let rows = self.env.interrupted_targets(Vec::new(), true, None).await;
+        let rows = rows.unwrap_or_default().0.into_iter();
+        rows.filter_map(|row| row.interrupted?.resume_error.map(|_| row.id))
+            .collect()
+    }
+
     /// Dismisses interruption records without changing lifecycle state.
     pub async fn dismiss_interrupted(
         &self,

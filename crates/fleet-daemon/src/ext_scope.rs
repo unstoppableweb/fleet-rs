@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use fleet_core::plugins::{ExtensionConsent, ExtensionOperation, PluginSelection};
 use fleet_plugins::PluginRef;
 use fleet_protocol::ErrorCode;
@@ -16,12 +16,17 @@ use crate::ctx::RequestCtx;
 use crate::ext_worker::{Attempt, End, ExtWorkers, Worker, WorkerError};
 use crate::{Kernel, ServiceError, ServiceResult};
 
+mod queue;
+pub(crate) use queue::Queue;
+
 struct Admission {
     session: u64,
     scope: Arc<Scope>,
     component: Bytes,
     tool: String,
     arguments: String,
+    charge: queue::Charge,
+    deadline: Option<tokio::time::Instant>,
 }
 
 pub(crate) struct Scope {
@@ -206,6 +211,9 @@ impl Kernel {
         arguments: &Value,
     ) -> ServiceResult<Admission> {
         static NEXT_ACTIVATION: AtomicU64 = AtomicU64::new(1);
+        let deadline = ctx.meta.deadline_ms.and_then(|ms| {
+            tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(ms))
+        });
         let session = ctx.tool_credential_generation.ok_or_else(refused)?;
         if !arguments.is_object() {
             return Err(refused());
@@ -219,14 +227,31 @@ impl Kernel {
         let approved = self
             .approved_extension(ctx, extension, epoch, Some(activation))
             .await?;
+        if self.is_shutting_down() {
+            return Err(ServiceError::unavailable("daemon is stopping").not_sent());
+        }
+        let mut charge = self.queue().reserve(extension)?;
+        let mut encoded = Vec::new();
+        let output = (&mut encoded).limit(fleet_protocol::extension::MAX_FRAME);
+        serde_json::to_writer(output.writer(), arguments).map_err(|_| queue::busy())?;
+        encoded.shrink_to_fit();
+        let size = encoded.len();
+        let arguments = String::from_utf8(encoded).map_err(|_| refused())?;
         let store = self.deps.plugins.store().clone();
         let name = extension.to_owned();
         let requested = tool.to_owned();
-        let (component, tool, approved) = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let reader = ctx.caller.session().copied();
+        let (component, tool, approved, charge) = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(id) = reader {
+                tokio::runtime::Handle::current().block_on(tests::DURING_READ.pause(id));
+            }
             let (plugin, scope) = &approved;
             let component =
                 store.extension_tool(plugin, &name, &scope.approval.grants, &requested)?;
-            Some((component, requested, approved))
+            charge.shrink(component.len() + size);
+            Some((component, requested, approved, charge))
         })
         .await
         .map_err(|_| ServiceError::unavailable("extension read failed"))?
@@ -244,7 +269,9 @@ impl Kernel {
             scope,
             component,
             tool,
-            arguments: arguments.to_string(),
+            arguments,
+            charge,
+            deadline,
         })
     }
 }
@@ -298,14 +325,17 @@ impl CallerCheck<'_> {
 /// Let a sent call finish only while the guest cannot affect files, the network,
 /// processes, secrets or other sessions. Revisit before adding such a host call.
 #[derive(Clone, Default)]
-struct Dispatch(Arc<AsyncMutex<Option<Running>>>);
+struct Dispatch(
+    Arc<AsyncMutex<Option<Running>>>,
+    Arc<Mutex<Option<compact_str::CompactString>>>,
+);
 
 struct Job {
     workers: ExtWorkers,
     kernel: Arc<Kernel>,
     ctx: RequestCtx,
     call: Admission,
-    waiting_for: Option<Arc<Attempt>>,
+    attempt: Arc<Attempt>,
 }
 
 struct CallerGone {
@@ -409,15 +439,12 @@ impl Dispatch {
         workers: &ExtWorkers,
         kernel: &Arc<Kernel>,
         ctx: &RequestCtx,
-        call: Admission,
+        mut call: Admission,
     ) -> Result<Value, WorkerError> {
         let approval = &call.scope.approval;
-        let waiting_for = workers.attempt(&approval.id, &approval.digest);
-        let slot = tokio::select! {
-            slot = Arc::clone(&self.0).lock_owned() => slot,
-            () = ctx.cancel.cancelled() => return Err(WorkerError::Denied { may_have_run: false }),
-            () = call.scope.retired.cancelled() => return Err(WorkerError::Denied { may_have_run: false }),
-        };
+        let attempt = workers.attempt(&approval.id, &approval.digest);
+        let slot = kernel.queue().wait(kernel, ctx, &call, self).await?;
+        call.charge.leave();
         let caller = CallerGone {
             scope: Arc::clone(&call.scope),
             cancel: ctx.cancel.child_token(),
@@ -430,7 +457,7 @@ impl Dispatch {
                 ..ctx.clone()
             },
             call,
-            waiting_for,
+            attempt,
         };
         let reply = tokio::spawn(self.clone().run(slot, job))
             .await
@@ -476,12 +503,14 @@ impl Dispatch {
             return Err(denied);
         }
         Self::remove_ended(&mut slot);
-        if let Some(attempt) = job.waiting_for
-            && let Some(reason) = attempt.failure.get()
-        {
+        let attempt = job.attempt;
+        if let Some(reason) = attempt.failure.get() {
             return Err(reason.clone());
         }
         let approval = &call.scope.approval;
+        if self.1.lock().as_ref().is_some_and(|id| *id != approval.id) {
+            return Err(WorkerError::Busy);
+        }
         if slot
             .as_ref()
             .is_some_and(|old| old.attempt.id != approval.id)
@@ -489,6 +518,7 @@ impl Dispatch {
             return Err(denied);
         }
         if let Some(old) = slot.take_if(|old| old.attempt.digest != approval.digest) {
+            *self.1.lock() = Some(approval.id.clone());
             drop(old.stores);
             old.worker.stop().await;
             if caller.run(|_| Poll::Ready(())).await.is_none() {
@@ -498,11 +528,6 @@ impl Dispatch {
         let running = if let Some(running) = slot.as_mut() {
             running
         } else {
-            let attempt = Arc::new(Attempt {
-                id: approval.id.clone(),
-                digest: approval.digest.clone(),
-                failure: std::sync::OnceLock::new(),
-            });
             let worker = job
                 .workers
                 .start_for(Some(&attempt), &call.component)
@@ -511,6 +536,7 @@ impl Dispatch {
                     let _ = attempt.failure.set(reason.clone());
                 })?;
             self.watch_end(&worker);
+            *self.1.lock() = None;
             slot.insert(Running {
                 attempt,
                 worker,

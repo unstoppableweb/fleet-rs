@@ -73,6 +73,7 @@ jobs:
             crates/fleet-daemon/src/lib.rs crates/fleet-daemon/src/ext_worker.rs \
             crates/fleet-daemon/src/ext_worker_tests.rs \
             crates/fleet-daemon/src/ext_scope.rs crates/fleet-daemon/src/ext_scope_tests.rs \
+            crates/fleet-daemon/src/ext_scope/ \
             crates/fleet-daemon/src/config.rs crates/fleet-daemon/src/kernel.rs \
             crates/fleet-daemon/src/error.rs crates/fleet-daemon/src/test_support.rs \
             crates/fleet-daemon/src/credentials.rs crates/fleet-daemon/src/ctx.rs \
