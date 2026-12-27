@@ -31077,6 +31077,57 @@ async fn call_tool(rig: &Rig, from: SessionId, name: &str, args: Value) -> (bool
     (out.is_error, serde_json::from_str(&out.text).unwrap())
 }
 
+/// A recipient that ends before a message is in its queue: the message is not sent. The end of
+/// another session changes nothing.
+#[tokio::test]
+async fn a_message_does_not_come_into_the_queue_of_an_ended_session() {
+    use crate::sessions::SessionHooks;
+    for case in ["next turn", "steer", "report wait", "another session"] {
+        let rig = Box::pin(Rig::new()).await;
+        Box::pin(enable_cutover(&rig)).await;
+        let target = rig.root_with("fake:chunks=1,steer=1").await;
+        let (peer, other, inner) = (rig.root().await, rig.root().await, rig.inner());
+        native_start(&rig, target).await;
+        let (sending, queue) = inner.gates.peer_sending.arm(target);
+        let (looked, go) = inner.gates.peer_conflict_read.arm(target);
+        let args = json!({"to": target, "message": "late", "next_turn": case != "steer"});
+        let call = call_tool(&rig, peer, "fleet_send_message", args);
+        let events = async {
+            let stop = |id| Box::pin(rig.kernel.sessions.stop(id));
+            mail_step("the send", sending).await.unwrap();
+            if case == "steer" {
+                stop(target).await.unwrap();
+                return drop(queue);
+            }
+            drop(queue);
+            mail_step("the look", looked).await.unwrap();
+            if case == "report wait" {
+                let (again, last) = inner.gates.peer_conflict_read.arm(target);
+                super::Hooks(Arc::downgrade(inner)).report_wait_exit(target, false);
+                drop(go);
+                mail_step("one more look", again).await.unwrap();
+                stop(target).await.unwrap();
+                return drop(last);
+            }
+            let ends = [target, other][usize::from(case == "another session")];
+            stop(ends).await.unwrap();
+            drop(go);
+        };
+        let ((refused, answer), ()) = tokio::join!(Box::pin(call), Box::pin(events));
+        let sent = case == "another session";
+        assert_eq!(refused, !sent, "{case}: {answer}");
+        if sent {
+            assert_eq!(answer["delivery"], "queued");
+        } else {
+            let error = &answer["error"]["message"];
+            assert_eq!(error, "not sent: that session has ended", "{case}");
+        }
+        assert_eq!(mail_queue(&rig, target).len(), usize::from(sent), "{case}");
+        assert_eq!(all_mail_notices(&rig, peer).await.len(), 0, "{case}");
+        Box::pin(rig.kernel.shutdown()).await;
+    }
+}
+
 /// The user texts of `id` once one has `text`, which must be there one time.
 async fn texts_with(rig: &Rig, id: SessionId, text: &str) -> Vec<String> {
     let texts = wait_for(text, || async {
