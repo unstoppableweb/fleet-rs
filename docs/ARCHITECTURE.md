@@ -10337,8 +10337,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   After an unknown result Fleet does not send it again, also not
   under a new turn ID. It leaves the queue, and Fleet tells its sender. The agent
   of the sender reads the same text (see "Fleet's own lines"). The notice is
-  posted once, without a second try. If its write fails and the sender is a
-  delegate with an open run, only the log has a line. Queued mail is
+  posted once, without a second try. The agent gets its line before that write,
+  so if the write fails, only the notice is missing. Queued mail is
   in memory only: a crash or a restart loses it, and at a shutdown the notice
   can be missing. So `fleet_send_message` looks at the shutdown mark
   (`Kernel::shutdown`) again under the lock of the queue. When it sees the mark,
@@ -10900,11 +10900,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     undeliverable, the record stays `notified: false` until the session is
     resumed (see "Missed delegate reports"). Held notices survive a restart (`delegations.notified`;
     recovery pages through all of them).
-  - *Fleet's own lines.* Four notices also join the report batch of their
+  - *Fleet's own lines.* Five notices also join the report batch of their
     session as one line each, so that the agent reads them:
-    `held_turn_not_sent`, `delivery_unknown` and `scheduled_send_failed` for
-    the agent that sent the message, and `delegate_not_started` for the
-    parent. The line says why, and what the agent can do. It names a message
+    `held_turn_not_sent`, `delivery_unknown`, `scheduled_send_failed` and
+    `followup_requires_new_request` for the agent that sent the message, and
+    `delegate_not_started` for the parent. The line says why, and what the agent can do. It names a message
     with its first 80 bytes at most. It names a scheduled send only by its ID and
     target, because another session can have changed the text. After a person
     changed it, the agent gets no notice of a failure. A message of the
@@ -10926,9 +10926,22 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     - The store writer looks at the live row again before it accepts a turn that
       only lines about lost messages start. If the tab changed, the turn is
       refused, and the lines stay.
-    - *Delegates.* A delegate with an open run does not hear of a lost message:
-      only its transcript has the notice. A turn for it would replace the answer
-      that the parent waits for.
+    - *Delegates.* A delegate with an open run gets no turn for a lost message: it
+      would replace the answer that the parent waits for. The line stands in front of
+      its next turn, whatever starts it, and it does not keep the run open
+      (`Notices::holds_run`). After the run it waits for the next turn, too, and it
+      does not keep the session from being parked (`State::pin_of`).
+    - *Follow-ups.* The store keeps no words of a follow-up. So the broker makes the
+      line when it accepts the follow-up, and keeps the newest 4,096 in memory
+      (`State::followup_lines`). The line comes only after the store wrote the notice of
+      this loss. The store does that one time, and never for a follow-up that the target
+      has. If the run ends while a follow-up has the slot and is not sent yet, the line
+      comes, too. If the write fails, there is no line and no notice. There is no line either
+      when Fleet does not know what became of a follow-up, for example when the agent
+      gave no answer to its start. So no line does not mean that it arrived.
+      A sender that stops the target itself with `fleet_delegate_stop` gets no
+      line: `unsent_followups` in the answer names the follow-up. After a restart only
+      the transcript has the notice.
     - `delegate_not_started` is the answer to a call, so it starts a turn as a
       report does, also in plan mode and in an open run. A parked delegate with
       an open run is opened for it.
