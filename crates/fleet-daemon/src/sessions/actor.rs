@@ -7956,6 +7956,9 @@ impl Actor {
                 // Kept: the daemon still ends this session (the drivers shut
                 // down next), and `transition` records it when it parks or stops.
                 self.sync_phase();
+                if let Some(hooks) = self.env.hooks() {
+                    hooks.close_refused(self.id);
+                }
                 let error = ServiceError::from(e);
                 if let Some(close) = self.live.acp_close.lock().take() {
                     close.result.send_replace(Some(Err(error.clone())));

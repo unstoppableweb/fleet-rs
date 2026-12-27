@@ -2540,14 +2540,19 @@ async fn the_mail_timer_starts_on_the_actor_that_sent_the_head() {
 #[tokio::test]
 async fn the_mail_timer_keeps_its_actor_during_a_refused_close() {
     let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
     let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
     let root = Box::pin(rig.root()).await;
     let sessions = &rig.kernel.sessions;
     let actor = sessions.mail_actor(root).unwrap();
     let (closing, release) = rig.probe.close_without_exit.arm(root);
+    let (mut woken, _go) = rig.inner().gates.mail_spawned.arm(root);
     *refusal.lock() = Some(root);
     let check = async {
         mail_step("the close starts", closing).await.unwrap();
+        queue_peer_mail(&rig, root, "from a peer");
+        rig.inner().after_idle(root);
+        assert!(woken.try_recv().is_err(), "a closing session takes no mail");
         let same = sessions.mail_actor(root).as_ref() == Some(&actor);
         release.send(()).unwrap();
         same
@@ -2555,6 +2560,7 @@ async fn the_mail_timer_keeps_its_actor_during_a_refused_close() {
     let (park, same) = tokio::join!(Box::pin(sessions.park(root)), check);
     assert!(park.is_err(), "the harness refuses the close");
     assert!(same, "a closing actor keeps its generation");
+    mail_step("the refused close wakes", woken).await.unwrap();
     Box::pin(rig.kernel.shutdown()).await;
 }
 
@@ -24041,7 +24047,18 @@ async fn capacity_retry_leaves_peer_mail_queued() {
         assert_eq!(rig.queued(child), [reported]);
         let receipt = accepted_test_report(&rig.inner().deps.store, report).await;
         assert!(receipt.is_none());
+        let inner = rig.inner();
+        let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
         retry.reply.send(Ok(())).unwrap();
+        claimed.await.unwrap();
+        let token = inner.state.lock().claim_mail(child, 1, false, None);
+        send.send(()).unwrap();
+        owned_wait(&rig, child).await;
+        assert_eq!(rig.queued(child), [reported], "the report goes back");
+        assert_eq!(inner.state.lock().notices[&child].retries, 0);
+        assert!((accepted_test_report(&inner.deps.store, report).await).is_none());
+        inner.state.lock().finish_mail(child, token.unwrap(), true);
+        inner.after_idle(child);
         refuse_capacity(&rig, retry_dispatch(&mut attempts).await).await;
         let text = rig.user_texts(child).await.concat();
         assert!(text.contains(&reported.to_string()) && text.contains(&mail));
@@ -24149,22 +24166,33 @@ async fn a_message_that_cannot_start_its_turn_leaves_the_run_open() {
     refuse_retry_competitor(&rig, child);
     send_mail(&rig, peer, child, "from a peer").await;
     owned_wait(&rig, child).await;
+    let (sending, send) = inner.gates.resume_sending.arm(child);
+    mail_step("the next try", sending).await.unwrap();
     let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
     db.execute_batch("DROP TRIGGER refuse_wake_input").unwrap();
     crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
-    inner.after_idle(child);
-    owned_wait(&rig, child).await;
+    let (sending, stopped) = inner.gates.resume_sending.arm(child);
+    send.send(()).unwrap();
+    mail_step("the try after it", sending).await.unwrap();
     inner.state.lock().note_intent(child, "stopped", false);
-    inner.after_idle(child);
+    stopped.send(()).unwrap();
+    owned_wait(&rig, child).await;
     assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
     assert_eq!(mail_queue(&rig, child), ["from a peer"]);
-    inner.state.lock().intents.clear();
     let (sending, send) = inner.gates.resume_sending.arm(child);
+    inner.state.lock().intents.clear();
     inner.after_idle(child);
     mail_step("the wake", sending).await.unwrap();
     let turn = native_start(&rig, child).await;
     send.send(()).unwrap();
     owned_wait(&rig, child).await;
+    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
+    native_end(&rig, child, turn).await;
+    claimed.await.unwrap();
+    let turn = native_start(&rig, child).await;
+    let (waiting, _go) = inner.gates.wake_waiting.arm(child);
+    send.send(()).unwrap();
+    waiting.await.unwrap();
     native_end(&rig, child, turn).await;
     next_turn(&rig, child, &mut attempts).await;
     assert_eq!(rig.user_texts(child).await.len(), 2);
@@ -24210,13 +24238,18 @@ async fn the_person_a_stop_and_a_park_go_before_a_message_turn_that_did_not_star
     inner.state.lock().note_intent(child, "stopped", false);
     check.send(()).unwrap();
     owned_wait(&rig, child).await;
+    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
     inner.state.lock().intents.clear();
+    inner.after_idle(child);
+    claimed.await.unwrap();
     let token = inner.state.lock().claim_mail(child, 1, false, None);
+    send.send(()).unwrap();
+    owned_wait(&rig, child).await;
     inner.after_idle(child);
     assert_eq!(stats().running, 1, "another send holds the mail");
+    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
     let woken = inner.state.lock().finish_mail(child, token.unwrap(), true);
     assert_eq!(woken, Some(true));
-    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
     inner.after_idle(child);
     claimed.await.unwrap();
     Box::pin(sessions.park(child)).await.unwrap();
@@ -24224,12 +24257,17 @@ async fn the_person_a_stop_and_a_park_go_before_a_message_turn_that_did_not_star
     owned_wait(&rig, child).await;
     assert_eq!(rig.state(child).await, SessionState::Parked);
     assert_eq!(mail_queue(&rig, child), ["from a peer"]);
-    let (claimed, send) = inner.gates.followup_wake_claimed.arm(child);
+    let (checking, check) = sessions.turn_checks_pause().arm(child);
     Box::pin(rig.resume(child)).await;
     inner.after_idle(child);
-    claimed.await.unwrap();
-    Box::pin(sessions.stop(child)).await.unwrap();
-    send.send(()).unwrap();
+    checking.await.unwrap();
+    let stopping = || sessions.idle_mail_actor(child, true).is_none();
+    let start = async {
+        wait_for("the stop", async || stopping().then_some(())).await;
+        check.send(()).unwrap();
+    };
+    let (stopped, ()) = tokio::join!(Box::pin(sessions.stop(child)), start);
+    stopped.unwrap();
     let record = settled_record(&rig, root, child).await;
     assert_eq!(record.status, DelegationStatus::Stopped);
     let told = Box::pin(all_mail_notices(&rig, peer)).await;

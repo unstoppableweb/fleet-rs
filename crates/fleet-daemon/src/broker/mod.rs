@@ -772,6 +772,12 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn close_refused(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.after_idle(session);
+        }
+    }
+
     fn start_refused(&self, turn: TurnId) {
         if let Some(inner) = self.0.upgrade() {
             inner

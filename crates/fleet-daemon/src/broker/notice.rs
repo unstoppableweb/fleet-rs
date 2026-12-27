@@ -469,9 +469,6 @@ impl Inner {
             }
             return;
         }
-        if self.queue_mail_turn(session) {
-            return;
-        }
         self.launch_mail(session, self.claim_head(session, on_idle));
     }
 
@@ -524,20 +521,19 @@ impl Inner {
     }
 
     /// In an owned wait mail needs a slot: queues a turn that takes it.
-    fn queue_mail_turn(self: &Arc<Self>, session: SessionId) -> bool {
-        let mut st = self.state.lock();
+    fn queue_mail_turn(self: &Arc<Self>, st: &mut State, session: SessionId) -> bool {
         let Some(run) = st.runs.get(&session).filter(|r| r.owned_wait.is_some()) else {
             return false;
         };
         let root = run.rec.root;
-        if !st.retry_blocked(root, session) && self.free_mail(&mut st, session).is_some() {
+        if !st.retry_blocked(root, session) && self.free_mail(st, session).is_some() {
             if let Some(run) = st.runs.get_mut(&session) {
                 run.wake_queued = true;
             }
             st.push_job(root, Job::Wake { parent: session }, false);
             let cap = self.limits().tree_concurrency_cap();
-            self.launch(self.pump(&mut st, root, cap));
-            self.publish_waits(&mut st);
+            self.launch(self.pump(st, root, cap));
+            self.publish_waits(st);
         }
         true
     }
@@ -1625,6 +1621,9 @@ impl Inner {
         {
             self.reconcile_retry(parent);
         }
+        if let Some(actor) = self.sessions.mail_actor(parent) {
+            self.arm_mail_wait(st, parent, actor);
+        }
         let launched = self.pump(st, root, cap);
         self.publish_waits(st);
         launched
@@ -1704,7 +1703,9 @@ impl Inner {
             let kids = Self::kids_after_reports(&st, session, &entries);
             (entries, life, mail, mail_life, kids)
         };
-        if entries.is_empty() && mail_life.is_none() {
+        // A message turn takes its message here, or it does not start.
+        let refused = mail_life.is_none() && input.content == TurnInput::text(OPEN_TASK).content;
+        if !refused && entries.is_empty() && mail_life.is_none() {
             return PreparedTurn::unchanged(input);
         }
         let mut lead = String::new();
@@ -1773,7 +1774,7 @@ impl Inner {
         prepared.meta.prepend_authorship(starts.into_iter());
         prepared.meta.set_origins(origins);
         PreparedTurn {
-            refused_for_reports: false,
+            refused_for_reports: refused,
             input: prepared,
             riders,
             claim: Some(Box::new(Claim {
@@ -1829,9 +1830,9 @@ impl Inner {
         )
     }
 
-    fn claim_head(&self, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
+    fn claim_head(self: &Arc<Self>, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
         let mut st = self.state.lock();
-        if self.closing() {
+        if self.closing() || self.queue_mail_turn(&mut st, session) {
             return None;
         }
         if let Some((actor, _)) = st.mail_waits.get(&session) {
