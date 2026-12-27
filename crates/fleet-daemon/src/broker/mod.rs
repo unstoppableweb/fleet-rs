@@ -756,6 +756,7 @@ impl SessionHooks for Hooks {
             if inner.state.lock().mail.contains_key(&session) {
                 inner.spawn_mail(session, true);
             }
+            inner.resume_held(session);
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 run.answer = answer;
                 run.notify_wake_undo();
@@ -790,6 +791,7 @@ impl SessionHooks for Hooks {
             }
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                inner.resume_held(session);
                 inner.arm_notice(session);
                 if asked.is_some() {
                     inner.spawn_mail(session, true);
