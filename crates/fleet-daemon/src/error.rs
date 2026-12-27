@@ -17,6 +17,8 @@ pub(crate) enum UnsentCause {
     HistoryUnavailable,
     OpeningInProgress,
     StartupEffortRefused,
+    /// The agent cannot take its settings or plugins now, so no turn starts until they change.
+    SettingsRefused,
     WaitExpiryCheck,
     /// A stop of the session ended its reopen.
     ReopenStopped,

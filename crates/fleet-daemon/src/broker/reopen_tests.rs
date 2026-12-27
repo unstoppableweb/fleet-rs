@@ -24248,10 +24248,25 @@ async fn a_message_rests_after_its_tries_until_something_changes() {
     rig.set_notice_quiet(0).await;
     release_retry_holder(&rig, helper).await;
     mail_step("the report wakes it", claimed).await.unwrap();
+    assert_eq!(inner.state.lock().notices[&child].retries, 0);
     inner.state.lock().mail_tries.insert(child, 9);
     edit(Set("fake-deep".into())).await.unwrap();
     send.send(()).unwrap();
     assert!((next_turn(&rig, child, &mut attempts).await).contains("from a peer"));
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_message_to_a_tab_waits_while_its_setting_is_refused() {
+    use fleet_core::Change::{Keep, Reset, Set};
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let agent = "fake:dispatch_gate=1,resume=0,confirms_settings=1,restart_settings=1";
+    let (tab, peer) = (rig.root_with(agent).await, rig.root().await);
+    let edit = |model| (rig.kernel.sessions).update_settings(tab, model, Keep, None, None);
+    edit(Set("fake-deep".into())).await.unwrap();
+    send_mail(&rig, peer, tab, "from a peer").await;
+    edit(Reset).await.unwrap();
+    assert!((next_turn(&rig, tab, &mut attempts).await).ends_with("from a peer"));
     rig.kernel.shutdown().await;
 }
 

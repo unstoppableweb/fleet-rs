@@ -1166,6 +1166,7 @@ impl Inner {
                 let waiting = self.waits_for_notices(parent);
                 let idle_recheck = self.delivery.get().is_some()
                     && e.not_sent
+                    && e.unsent_cause != Some(UnsentCause::SettingsRefused)
                     && e.code == ErrorCode::Conflict
                     && self.sessions.is_live(parent);
                 if !waiting || idle_recheck {

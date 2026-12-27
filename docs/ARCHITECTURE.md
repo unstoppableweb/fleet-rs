@@ -10462,16 +10462,20 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   the mail waits until the delegate has its next turn. If it cannot restart,
   some changes wait and the turn goes on. An agent that must confirm its model
   refuses the turn, and the tries above apply. The sender still reads
-  `queued`. If the turn cannot start, the mail, the slot and the wait go back,
-  and the run stays open. If the agent refuses the stored input, or the turn
-  fails later, the run fails, as with each turn of a delegate. The reason then
-  says first that the turn for a message failed and not the task (`AT_MAIL`),
-  then how many delegates still run and where to list them, then the error of
-  the provider. The outcome keeps it through a retry wait. The run keeps the
-  slot ID of its message turn for this (`mail_slot`). Each turn has its own
-  slot, so no later turn matches. Mail that is still queued when the run
-  settles starts an ordinary turn after it, but not at a usage limit. A run
-  that fails at a limit writes no stop record
+  `queued`. A conflict of the settings or plugins comes before the store takes
+  the input and before anything goes to the agent, so it is marked as not sent
+  (`UnsentCause::SettingsRefused`): a direct message is queued then, also for
+  a top-level session. A report is not tried again after it; it waits for the
+  next event. If the turn cannot start, the mail, the slot and the wait go
+  back, and the run stays open. If the agent refuses the stored input, or the
+  turn fails later, the run fails, as with each turn of a delegate. The reason
+  then says first that the turn for a message failed and not the task
+  (`AT_MAIL`), then how many delegates still run and where to list them, then
+  the error of the provider. The outcome keeps it through a retry wait. The
+  run keeps the slot ID of its message turn for this (`mail_slot`). Each turn
+  has its own slot, so no later turn matches. Mail that is still queued when
+  the run settles starts an ordinary turn after it, but not at a usage limit.
+  A run that fails at a limit writes no stop record
   (`SessionHooks::in_delegation_run`), so the live session keeps the fact
   (`Live::limited`), and the mail waits until a later turn of the delegate
   takes it.
