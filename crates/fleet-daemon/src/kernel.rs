@@ -1719,6 +1719,10 @@ impl Kernel {
             tuning.blob_gc_min_age,
             deps.shutdown.clone(),
         );
+        if let Some(at) = deps.config.daily_copy {
+            let (store, shutdown) = (deps.store.clone(), deps.shutdown.clone());
+            tokio::spawn(crate::daily_copy::run(store, at, shutdown));
+        }
         let imports = Arc::new(ImportService::new(
             deps.clone(),
             Arc::clone(&projects),
@@ -2065,6 +2069,7 @@ impl Kernel {
                 crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
                 _ => None,
             },
+            store_copy: Some(Box::new(self.deps.store.copier().status())),
         })
     }
 
@@ -3700,6 +3705,13 @@ impl Kernel {
                 Err(error) => tracing::warn!(%error, "restart recovery failed"),
             }
         });
+    }
+
+    /// The state of a restart recovery that does not know the cut turns yet, without its end.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn hold_restart_turns(&self) {
+        *self.sessions.restart_turns().lock() = None;
     }
 
     /// Starts firing scheduled sends (later calls do nothing). Called once the

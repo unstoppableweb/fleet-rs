@@ -813,7 +813,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_remove",
-        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes, live sessions, waiting peer messages or a file that Git ignores directly in the main folder; ignored files in folders, and paths in Project.reuse.keep, are deleted without a refusal. With force=true waiting peer messages and uncommitted work are permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
+        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes, live sessions, waiting peer messages, a file that Git ignores directly in the main folder, or a program that Fleet started before its last restart and that still works there; ignored files in folders, and paths in Project.reuse.keep, are deleted without a refusal. With force=true waiting peer messages and uncommitted work are permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
         annotations(
             title = "Remove worktree",
             read_only_hint = false,

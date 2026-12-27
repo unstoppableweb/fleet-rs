@@ -593,6 +593,9 @@ pub struct DaemonStatus {
     /// Why the agent build environment could not be prepared at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_build_error: Option<String>,
+    /// The daily copy of the store. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_copy: Option<Box<fleet_core::store_copy::StoreCopy>>,
 }
 
 /// The recovery from an earlier fleetd run's leftovers: the same steps

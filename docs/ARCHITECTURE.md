@@ -4239,6 +4239,8 @@ that harness is gone or at its usage limit and costs no model call.
     person or lead and stops nothing. fleet never signals a saved pid. No
     recheck re-reads the registry file: removing it only clears what the
     next start reads.
+  - A worktree removal reads the records, too. Without force, a leftover that
+    works in the checkout refuses it. It signals nothing, also with force.
   - Outside this model (an open follow-up): `holders::sweep`.
   - Kept from the caller checks: the parent walk and the daemon-session test
     that keep agents agents; the shared-session record of earlier terminal
@@ -4613,6 +4615,46 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   (the full-disk drill's 8 MB image is such a volume). Durability is unchanged:
   `synchronous=NORMAL`, a commit survives a process kill, the checkpointer syncs
   before it copies. Measurements: `docs/perf/scale.md`, "Store writer".
+- **The daily copy** (`fleet-store`'s `copy`, `fleet-daemon`'s `daily_copy`).
+  A copy of the database from outside can stop fleetd for more than a minute,
+  so fleetd makes one itself: `VACUUM INTO` on a read-only connection of its
+  own, in one blocking thread. It holds one read view, from its start.
+  - *Who starts it.* Only `[daemon] daily_copy = "HH:MM"` (local time, off by
+    default, read at start). There is no request and no tool for it.
+  - *When.* When today's `HH:MM` has passed and no copy was taken since then,
+    by the date of the file. fleetd looks first 30 minutes after its start and
+    then each minute. So a time that passed while the computer slept or fleetd
+    was off gives one copy later on the same local date. A time that was missed
+    on an earlier date is not made up. After a full disk or a large log the
+    next try is 6 hours later. After another failure it is at the next daily
+    time.
+  - *One lock* (`Counters::copying`) means that a copy runs. No second one
+    starts, the checkpointer runs `PASSIVE` only (a `RESTART` cannot end
+    before the copy lets go of its view, and would only stop the writer), and
+    the close of the store waits for it. The close sets a stop mark first,
+    which the copy reads at every 1,000 SQLite steps (a few milliseconds).
+    Only a sync of the file to the disk cannot be cut short. After that, the
+    final checkpoint moves the whole log of that time to the database, 4 GB at
+    most. This can take longer than the 30 s that `fleet daemon stop` waits;
+    no data is lost.
+  - *A power loss.* While a copy runs, no checkpoint syncs the log. So a power
+    loss can lose more of the last commits than at other times, at most those
+    since the start of the copy. The end of the process loses none.
+  - *Limits.* Before the start: free disk of 1.2 times the database plus
+    20 GB, and a log of at most 128 MB. While it runs, one look each second:
+    20 GB free, and a log of at most 4 GB, which grows in that time.
+  - *The file.* `copies/fleet.db` in the data folder. It is written as
+    `fleet.db.part`, created empty with mode 0600 in a folder with mode 0700,
+    and renamed when it is complete. So one finished copy exists, and it stays
+    when a new one fails. A reader that has the old file open reads on. Each
+    failure, each new try and each start removes `fleet.db.part` and its
+    `-journal`, by these names only. The file date is the time of the view.
+    When the setting is taken out, the last copy stays; the person deletes it.
+  - *Status.* `DaemonStatus.store_copy` (additive): `path`, `taken_at`,
+    `bytes`, `failed`, `failed_at`. The first three come from the file, the
+    last two are in memory only.
+  - The copy holds everything that `fleet.db` holds, transcripts too. Windows
+    makes no copy: each try is refused and the status says why.
 - Tables: `projects`, `worktrees`, `sessions`, `turns`, `items` (upsert by
   `(session_id,item_id)`; JSON or msgpack blob + small indexed columns),
   `delegations`, `operations` (ledger of accepted work with idempotency key +
@@ -5416,8 +5458,9 @@ updates instead:
   original record, and a legacy row stays without one. Removal deletes the row:
   creating another checkout of its retained git branch makes a new row with
   fresh attribution.
-- **Worktree remove** (fast, resumable): journal `Removing{op}` → kill
-  processes in sessions bound to it → atomic rename into
+- **Worktree remove** (fast, resumable): with force, stop the sessions and
+  jobs bound to it → look once for programs whose cwd or executable is in the
+  checkout → journal `Removing{op}` → atomic rename into
   `$FLEET_HOME/trash/` → move only its verified, unlocked registration
   (mirror-wide pruning could discard an offline checkout's index, even on another
   branch) → one shared background reaper per trash directory deletes with
@@ -5448,6 +5491,26 @@ updates instead:
   pending delete, rename via `FileRenameInformationEx` into the pinned handle,
   and retry transient sharing or access errors (`32`/`5`). Standalone cleanup
   pins the parent directory and rejects a regular-file root (`NotADirectory`).
+  **The look** (Linux and macOS, `fleet_proc::holders::look`) signals nothing.
+  A program with the pid and the start time of a record that an earlier
+  `fleetd` left in `children.json` is proven Fleet's own. Without force it
+  refuses the removal, before the row or the folder changes. With force, and
+  for each other program (a shell of the person, a command that an agent
+  started, a record that does not match), the removal goes on, and its answer
+  names the program and its pid. It gives the new place of the folder, too,
+  except when the trash is on another disk: then Fleet deletes the folder at
+  once and keeps nothing. A child of a background job is only named when the
+  recorded leader has ended. The look does not hold the project's order lock,
+  so other requests go on. It leaves out `fleetd`, its ancestors, its process
+  group and its direct children. A program that starts after the look is not
+  seen. If a person replaced the checkout by a link, a forced removal can name
+  programs of the folder that the link shows (names and pids only).
+  At most four looks run at a time. The wait for a place and the look have one
+  limit of 5 seconds. After it, or if the look fails, the removal goes on and
+  says that Fleet could not check. A look that hangs (a network disk that does
+  not answer) keeps its place until it ends. It has its own thread: the end of
+  the runtime waits for each blocking task without a limit, so there it could
+  hold a stop of `fleetd`. Windows does not look: its agents end with `fleetd`.
   Deletion and repair traverse relative to open directory handles with
   `FILE_OPEN_REPARSE_POINT` (at most 128 open directories, releasing suspended
   sibling batches on descent during deletion and streaming single entries

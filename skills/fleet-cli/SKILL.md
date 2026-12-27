@@ -1054,13 +1054,25 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   **Ignored files in folders are deleted without a question, also without `--force`:** build output,
   logs, notes. Before you remove a worktree that you did not make, look with
   `git status --porcelain --ignored` in it, and save what somebody needs.
+  A program that Fleet started before its last restart (a `fleet bg` job after a crash) and that still
+  works in the folder refuses a removal, too. The message names it with its pid. Wait until it ends, or
+  tell the person. Do not stop it by its pid, and do not add `--force` on your own.
+  No removal stops such a program or one of the person. When the removal goes on, its answer names up to
+  five programs that still work in the folder, and the folder's new place in Fleet's trash. Fleet deletes
+  the folder there, so the place is no backup. When the trash is on another disk, Fleet deletes the folder
+  at once and names no place. If you run `fleet wt rm` from inside the folder, the answer can also name
+  `fleet` and your shell. A child of a background job that has ended is only named: it does not refuse.
+  Fleet looks for at most 5 seconds. Then the removal goes on, and says that Fleet could not check. Fleet
+  does not see a program that only has a file open, or that starts after the look. Windows does not look.
+  If a person replaced the checkout by a link, `--force` can name programs of the folder that the link shows.
   If a session has a peer message waiting, open it and start a turn to receive the message.
   `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
   After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. After a crash, first make
   sure that no Git still works in that folder, and look into it. Move files that you want to
   keep out of the path first; `--force` deletes them. Then run `fleet wt rm <wt>` again.
-  A JSON `warning` says the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
+  A JSON `warning` can name programs that still work in the folder, or say that Fleet could not check. It can
+  also say that the Git registration may remain, or only tracking ended: recover any files before reusing the branch.
 - `fleet wt list` shows LABEL, state, ORIGIN (`owned` / `attached`), ahead/behind, change
   counts, DIFF (see "Diff stats") and PR (see "Pull request status").
   `fleet wt refresh <wt>...` re-reads git status and requests an interactive PR refresh.
@@ -2100,6 +2112,40 @@ fleet daemon limits set --notice-quiet reset           # forget the stored value
   lower cap, a longer `--send-message-interval`); a change that would loosen one,
   `reset` back to a looser value included, is refused with `Unauthorized` and the whole
   request changes nothing. Ask the person to raise a limit.
+
+## Daily copy of fleet's database
+
+Never copy `$FLEET_HOME/fleet.db` yourself, not even with a clone: this can stop all of
+fleet for more than a minute. fleetd can make one copy a day. Only the person turns it on,
+in `$FLEET_HOME/config.toml`; no command, request or tool starts a copy:
+
+```toml
+[daemon]
+daily_copy = "03:00"   # local time; off when absent; read when fleetd starts
+```
+
+- `fleet daemon status` shows the path, the time and the size of the finished copy
+  (`store copy`), and the time and the reason of the last failure (`no new copy`). With
+  `--json` they are in `store_copy`: `path`, `taken_at` (milliseconds since 1970; the copy
+  shows the database at this time), `bytes`, `failed`, `failed_at`. `path` is `null` while
+  there is no finished copy. Take the path from there.
+- Open the copy as `file:<path>?immutable=1`, never for writing: a `-wal` or `-journal` file
+  beside it would be read together with the next copy. A new copy replaces the file, and a
+  reader that has the old one open reads it to its end.
+- If the Mac sleeps at the set time, or fleetd starts after it, the copy comes one time at
+  the next safe moment of the same day: 30 minutes after a start of fleetd, about a minute
+  after a wake-up. A time that was missed on an earlier day is not made up. So take an early
+  time: with `23:30`, a Mac that sleeps from 23:00 to the morning never makes a copy.
+- One finished copy stays, and the new one replaces it only when it is complete. So for some
+  minutes there are two. A copy starts only with free disk of 1.2 times the database plus
+  20 GB. It ends early when less than 20 GB are free or the log of the database passes 4 GB;
+  the next try is 6 hours later.
+- fleetd ends a running copy when it stops. It then moves the log of that time to the
+  database, 4 GB at most, so the stop can take longer than the 30 seconds that
+  `fleet daemon stop` waits. No data is lost: wait, and do not kill fleetd.
+- While a copy runs, a power loss can lose more of the last changes than at other times.
+- When the setting is taken out, the last copy stays on the disk. The person deletes it.
+- The copy is as private as the database: it has all transcripts. Windows makes no copy.
 
 ## Tabs
 
