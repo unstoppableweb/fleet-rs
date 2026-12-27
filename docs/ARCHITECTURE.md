@@ -12766,7 +12766,7 @@ It sends a device update when the name changes.
   A raise to `accept_edits` or `full_access` requires sign-in. The record binds one raise to that Canopy account.
   A permission change takes effect at its account check. A sign-out during its write acts like a sign-out after it: the raise is stored for that account and is not active.
   Other accounts and signed-out users get `ask`. The original account keeps the raise until the person replaces or clears it.
-  Messaging responses show the effective Slack mode, not the account ID.
+  Messaging responses show the saved Slack mode for the current account, not the account ID.
   A channel needs the master switch, its own switch and a worktree.
   Missing channels default to off. The daemon settings store keeps distinct
   unknown channel keys and unknown fields on each channel. Unknown channels
@@ -13244,6 +13244,9 @@ controller code over the stub relay.
   Status shows `link open until <time>` while the window is open.
   Text status never shows a pairing code.
   `fleet remote messaging [show]` shows the messaging settings for the current Canopy origin.
+  For a Remote Control change, `fleet watch` names `fleet remote status` for the host and `fleet remote messaging` for the Slack level.
+  Text output separates `SAVED_MODE` from the level in force for incoming Slack messages. The latter is `ask` unless Remote Control and the Slack channel are active for the account.
+  Before it shows a raised level, the CLI reads the messaging settings again after it reads the host state. If the mode changed or Slack is no longer active, it asks the person to run the command again.
   `fleet remote messaging master on|off` changes the master switch without changing channel settings.
   `fleet remote messaging channel <slack|telegram|discord>` sets one or more options for one channel:
   `--enabled on|off`, `--worktree ID` or `--clear-worktree`, and `--model MODEL` or `--clear-model`.

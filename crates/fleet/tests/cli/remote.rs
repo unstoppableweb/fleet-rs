@@ -55,11 +55,19 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
         updated["channels"]["slack"],
         json!({"enabled": true, "worktree": tree, "model": "chat\nmodel", "permission_mode":"accept_edits"})
     );
+    let show = || fleet.ok(&["remote", "messaging", "show"]);
+    let disabled = show();
+    assert!(disabled.contains("SAVED_MODE"));
+    assert!(disabled.contains("accept_edits"));
+    assert!(disabled.contains("Slack level in force: ask"));
+    fleet.json(&["remote", "enable"]);
+    assert!(show().contains("Slack level in force: accept_edits"));
     let off = fleet.json(&["remote", "messaging", "master", "off"]);
     assert_eq!(off["master"], false);
     assert_eq!(off["channels"], updated["channels"]);
     let text = fleet.ok(&["remote", "messaging"]);
     assert!(text.contains("master: off"));
+    assert!(text.contains("Slack level in force: ask"));
     for output in [&help, &text] {
         let output = output.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(output.contains("kill switch: ON by default"));
@@ -82,6 +90,9 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
         fleet.json(&["remote", "messaging", "master", "on"]),
         updated
     );
+    fleet.json(&[&slack[..], &["--enabled", "off"]].concat());
+    assert!(show().contains("Slack level in force: ask"));
+    fleet.json(&[&slack[..], &["--enabled", "on"]].concat());
     let no_model = fleet.json(&[&slack[..], &["--clear-model"]].concat());
     assert_eq!(
         no_model["channels"]["slack"],
@@ -93,6 +104,11 @@ fn messaging_shows_and_updates_one_channel_at_a_time() {
         json!({"enabled": true, "worktree": null, "model": null, "permission_mode":"accept_edits"})
     );
     assert_eq!(fleet.json(&["remote", "messaging", "show"]), no_tree);
+    assert!(show().contains("Slack level in force: ask"));
+    fleet.json(&[&slack[..], &["--worktree", &tree]].concat());
+    assert!(show().contains("Slack level in force: accept_edits"));
+    fleet.json(&["canopy", "logout", "--force"]);
+    assert!(show().contains("Slack level in force: ask"));
 }
 
 const RUNNING: &str = "Work that already runs goes on. Stop it by hand if you do not want that.";

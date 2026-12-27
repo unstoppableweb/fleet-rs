@@ -2433,6 +2433,9 @@ The daemon's refusal text passes through unchanged.
 
 Only the person can use `fleet remote messaging`, even to view settings. Ask them to run it in their own terminal.
 `fleet remote messaging` and `fleet remote messaging show` show the settings for the current Canopy origin.
+For a Remote Control change, `fleet watch` names `fleet remote status` for the host and `fleet remote messaging` for the Slack level.
+In text output, `SAVED_MODE` is the setting for the current account. `Slack level in force` is the limit for incoming Slack messages.
+That limit is `ask` when Remote Control, messaging or Slack is off, Slack has no worktree, the person is signed out or the host cannot read its identity. `--json` returns the settings only.
 `fleet remote messaging master on|off` changes the master switch without changing channel settings.
 If Fleet cannot save `off` for the master switch or the Slack channel, it tells you if the raised Slack level stays active.
 Master kill switch: ON by default, enables nothing by itself, stops every channel at once when OFF.
