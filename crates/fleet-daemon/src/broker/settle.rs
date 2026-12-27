@@ -1928,6 +1928,11 @@ impl Inner {
                 return;
             };
             inner.follow(settled);
+            // Mail that no turn of the run took. A follow-up takes it.
+            let over = !inner.state.lock().runs.contains_key(&child);
+            if over && inner.waking_mail(&inner.state.lock(), child).is_some() {
+                inner.spawn_mail(child, true);
+            }
             for waiter in waiters {
                 let _ = waiter.send(confirmed);
             }
