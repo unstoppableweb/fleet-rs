@@ -223,7 +223,11 @@ impl Env {
                 let env = Arc::clone(self);
                 return tokio::spawn(async move {
                     let _claim = claim;
-                    env.retry_cold_acp_close(session, key, record).await
+                    let closed = env.retry_cold_acp_close(session, key, record).await;
+                    // Also a close that fails can store the end of the session.
+                    let row = env.load(id).await;
+                    let told = row.map(|row| env.cold_closed(row, ancestor));
+                    closed.and(told)
                 })
                 .await
                 .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
@@ -259,7 +263,7 @@ impl Env {
             }
             (CloseMode::Stop, _) => SessionState::Stopped,
         };
-        let previous = std::mem::replace(&mut session.state, target.clone());
+        let previous = std::mem::replace(&mut session.state, target);
         let _history = self.source_uses.invalidate(id).await;
         session.last_active_at = Timestamp::now();
         let mut emitter = Emitter::restored(self.store(), self.bus().clone(), &session).await?;
@@ -285,13 +289,19 @@ impl Env {
                 &self.turn_signal_tap,
             )
             .await?;
-        let parent = session.parent;
-        self.bus().publish(EventBody::SessionUpserted(session));
+        self.cold_closed(session, ancestor);
+        Ok(())
+    }
+
+    /// Tells the clients and the broker what the close of a session without an actor stored.
+    fn cold_closed(&self, row: fleet_core::model::Session, ancestor: bool) {
+        let (session, parent, state) = (row.id, row.parent, row.state.clone());
+        self.bus().publish(EventBody::SessionUpserted(row));
         if let Some(hooks) = self.hooks() {
             hooks.session_ended(super::SessionEnd {
-                session: id,
+                session,
                 parent,
-                state: target,
+                state,
                 ancestor,
                 turn_cut: false,
                 continued: false,
@@ -300,6 +310,5 @@ impl Env {
                 writer_life: None,
             });
         }
-        Ok(())
     }
 }
