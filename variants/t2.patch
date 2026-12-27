@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/tests/integration/sessions.rs b/crates/fleet-daemon/tests/integration/sessions.rs
+index 22ccc8073..005b6328f 100644
+--- a/crates/fleet-daemon/tests/integration/sessions.rs
++++ b/crates/fleet-daemon/tests/integration/sessions.rs
+@@ -17281,6 +17281,7 @@ mod leases {
+         let (reply, ()) = tokio::join!(send, async {
+             assert_eq!(ready.await.unwrap(), id);
+             kernel.hold_restart_turns();
++            tokio::time::sleep(Duration::from_millis(300)).await;
+             go.send(()).unwrap();
+         });
+         let later = "Slack message could not be delivered. Fleet is continuing this session. \
