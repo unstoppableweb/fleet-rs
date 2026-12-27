@@ -75,12 +75,25 @@ impl Kernel {
         tool: &str,
         arguments: &Value,
     ) -> ServiceResult<Admission> {
-        self.admit_package(ctx, extension, tool, arguments, |_| true)
+        let target = self
+            .extension_target(ctx, None)
+            .map_err(|_| super::refused())?;
+        self.admit_package(ctx, target, extension, tool, arguments, |_| true)
             .await
     }
 }
 
 impl Fixture {
+    async fn selected(&self, ctx: &RequestCtx, id: Option<SessionId>) -> ServiceResult<Admission> {
+        let target = self
+            .kernel
+            .extension_target(ctx, id)
+            .map_err(|_| super::refused())?;
+        self.kernel
+            .admit_package(ctx, target, "notes", "add", &json!({}), |_| true)
+            .await
+    }
+
     async fn new(kind: HarnessKind) -> Self {
         Self::with_config(kind, DaemonConfig::default()).await
     }
@@ -453,7 +466,7 @@ async fn an_approved_session_is_admitted_once() {
     let before = rig.record().await;
     let admission = rig.call(&rig.ctx()).await.unwrap();
     assert_eq!(
-        Some(admission.session),
+        Some(admission.target.generation),
         rig.ctx().tool_credential_generation
     );
     assert_ne!(admission.scope.activation, 0);
@@ -866,9 +879,10 @@ async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
         .await;
     };
     approve(&entry).await;
+    let target = rig.kernel.extension_target(&rig.ctx(), None).unwrap();
     let call = async || {
         rig.kernel
-            .admit_extension(&rig.ctx(), "probe", "read", &json!({}))
+            .admit_extension(&rig.ctx(), target, "probe", "read", &json!({}))
             .await
     };
     let mut admission = call().await.unwrap();
@@ -890,9 +904,10 @@ async fn admission_accepts_only_the_original_probe_root_even_after_consent() {
 #[tokio::test]
 async fn admission_refuses_an_approved_package_other_than_the_probe() {
     let rig = approved().await;
+    let target = rig.kernel.extension_target(&rig.ctx(), None).unwrap();
     let other = rig
         .kernel
-        .admit_extension(&rig.ctx(), "notes", "add", &json!({}))
+        .admit_extension(&rig.ctx(), target, "notes", "add", &json!({}))
         .await;
     assert!(refused(other));
     rig.kernel.shutdown().await;
@@ -1108,6 +1123,7 @@ async fn a_parallel_caller_waits_for_caller_exit_and_checks_the_grant_again() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
@@ -1150,6 +1166,7 @@ async fn busy_answer_when_a_caller_lock_outlasts_its_budget() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
@@ -1177,6 +1194,7 @@ async fn busy_answer_when_authority_moves_while_waiting_for_the_scope() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
@@ -1201,6 +1219,7 @@ async fn a_scope_gate_that_opens_at_the_deadline_gives_busy() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
@@ -1564,6 +1583,7 @@ async fn the_second_worker_waits_for_the_compile_permit() {
     let scope = rig.scope().await;
     let caller = CallerCheck {
         kernel: &rig.kernel,
+        target: rig.kernel.extension_target(&ctx, None).unwrap(),
         ctx: &ctx,
         scope: &scope,
     };
@@ -2270,6 +2290,133 @@ async fn the_complete_root_must_match() {
 }
 
 #[tokio::test]
+async fn only_a_person_can_select_an_explicit_extension_target() {
+    let rig = approved().await;
+    let person = RequestCtx {
+        caller: Caller::Person,
+        ..RequestCtx::internal()
+    };
+    let agent = rig.ctx();
+    assert!(matches!(
+        rig.kernel.extension_target(&person, None),
+        Err(ExtensionOutcome::MissingSession)
+    ));
+    for id in [rig.id, SessionId::new()] {
+        assert!(matches!(
+            rig.kernel.extension_target(&agent, Some(id)),
+            Err(ExtensionOutcome::SessionOverride)
+        ));
+    }
+    for caller in [
+        Caller::Internal,
+        Caller::Remote(RemoteCaller { controller: None }),
+        Caller::Unverified {
+            conflicting_session_evidence: false,
+        },
+    ] {
+        let ctx = RequestCtx {
+            caller,
+            ..person.clone()
+        };
+        assert!(refused(rig.selected(&ctx, Some(rig.id)).await));
+    }
+    assert!(refused(rig.selected(&person, Some(SessionId::new())).await));
+    let call = rig.selected(&person, Some(rig.id)).await.unwrap();
+    let calls = Calls::new();
+    assert_eq!(
+        calls.workers.invoke(&rig.kernel, &agent, call).await,
+        denied(false)
+    );
+    let call = rig.call(&agent).await.unwrap();
+    assert_eq!(
+        calls.workers.invoke(&rig.kernel, &person, call).await,
+        denied(false)
+    );
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 0);
+    let call = rig.selected(&person, Some(rig.id)).await.unwrap();
+    let reply = calls
+        .workers
+        .invoke(&rig.kernel, &person, call)
+        .await
+        .unwrap();
+    assert_eq!(reply["output"]["tool"]["Ok"], "1");
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_second_binding_blocks_both_callers_before_start() {
+    let rig = approved().await;
+    let person = RequestCtx {
+        caller: Caller::Person,
+        ..RequestCtx::internal()
+    };
+    let agent = rig.ctx();
+    let chosen = rig.selected(&person, Some(rig.id)).await.unwrap();
+    let own = rig.call(&agent).await.unwrap();
+    let _binding = rig.kernel.deps.credentials.register_process(
+        own.target.process,
+        SessionId::new(),
+        PermissionMode::FullAccess,
+    );
+    let calls = Calls::new();
+    for (ctx, call) in [(&person, chosen), (&agent, own)] {
+        assert_eq!(
+            calls.workers.invoke(&rig.kernel, ctx, call).await,
+            denied(false)
+        );
+    }
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 0);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_person_cannot_follow_a_reopen_during_the_read() {
+    let rig = approved().await;
+    let person = RequestCtx {
+        caller: Caller::Person,
+        ..RequestCtx::internal()
+    };
+    let (reached, release) = BEFORE_RECHECK.arm(rig.id);
+    let mut reading = Box::pin(rig.selected(&person, Some(rig.id)));
+    tokio::select! {
+        ready = reached => ready.unwrap(),
+        _ = &mut reading => panic!("the read ended before the second check"),
+    }
+    rig.kernel.sessions.park(rig.id).await.unwrap();
+    assert!(refused(rig.selected(&person, Some(rig.id)).await));
+    rig.kernel
+        .sessions
+        .resume(&person, rig.id, fleet_protocol::StopScope::Session)
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    assert!(refused(reading.await));
+    assert!(rig.selected(&person, Some(rig.id)).await.is_ok());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn admission_requires_claude_even_with_one_dedicated_process() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let first = rig.call(&ctx).await.unwrap();
+    rig.kernel.sessions.change_list_kind(rig.id);
+    assert!(refused(rig.call(&ctx).await));
+    let person = RequestCtx {
+        caller: Caller::Person,
+        ..RequestCtx::internal()
+    };
+    assert!(refused(rig.selected(&person, Some(rig.id)).await));
+    let calls = Calls::new();
+    assert_eq!(
+        calls.workers.invoke(&rig.kernel, &ctx, first).await,
+        denied(false)
+    );
+    assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 0);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn only_the_verified_full_access_session_is_admitted() {
     use PermissionMode::{AcceptEdits, Ask, FullAccess, Plan};
     let mut missed = Vec::new();
@@ -2278,10 +2425,18 @@ async fn only_the_verified_full_access_session_is_admitted() {
         (HarnessKind::Claude, Ask),
         (HarnessKind::Claude, AcceptEdits),
         (HarnessKind::Codex, FullAccess),
+        (HarnessKind::Acp, FullAccess),
     ] {
         let rig = Fixture::approved(kind, mode, true).await;
         if !refused(rig.call(&rig.ctx()).await) {
             missed.push(format!("{kind:?} {mode:?}"));
+        }
+        let person = RequestCtx {
+            caller: Caller::Person,
+            ..RequestCtx::internal()
+        };
+        if !refused(rig.selected(&person, Some(rig.id)).await) {
+            missed.push(format!("person {kind:?} {mode:?}"));
         }
         rig.kernel.shutdown().await;
     }
