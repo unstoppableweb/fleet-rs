@@ -87,6 +87,11 @@ lists the options: `--install DIR` for another location, `--no-gui` for the
 daemon and CLI only (the default on Linux), and `--debug` for a quicker build.
 Without `--install`, the binaries stay in `target/release`.
 
+On Linux and macOS, `scripts/build.sh --ext-host --install` also builds and
+installs the experimental `fleet-ext-host` worker beside `fleetd`. Use a
+trusted directory and regular files, not symbolic links. The worker is off
+by default. No client can send it a tool call yet.
+
 <details>
 <summary>Prefer plain <code>cargo install</code>?</summary>
 

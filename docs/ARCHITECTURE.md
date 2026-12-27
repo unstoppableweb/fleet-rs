@@ -101,7 +101,7 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 | `fleet-harness-acp` | lib | ACP v1 client on the official `agent-client-protocol` crate; one active session per adapter process. |
 | `fleet-mcp` | lib | MCP servers (rmcp): fleet tool surface for external clients (stdio + streamable HTTP) and per-session injected tools. |
 | `fleet-plugins` | lib | Plugin projection (Claude layout ↔ Codex layout), content-addressed immutable plugin roots, per-harness injection plans. |
-| `fleet-ext-host` | bin | Standalone component worker for synthetic extension requests. Only this binary depends on Wasmtime. The daemon can start it only with the Cargo feature `ext-host`, which is off by default. No product build enables the feature or packages the worker. |
+| `fleet-ext-host` | bin | Standalone component worker for synthetic extension requests. Only this binary depends on Wasmtime. The daemon can start it only with the Cargo feature `ext-host`, which is off by default. Only `scripts/build.sh --ext-host` adds it to the package. |
 | `fleet-import` | lib | Readers for other tools' data (Canopy first): a tool's data roots, read into source-neutral import items with an intent each (register this repository, ingest this plugin, wrap these skills). Synchronous, read-only, runs no git, never depends on the daemon; credential values are discarded inside the reader; managed MCP imports carry unfilled slots. |
 | `fleet-gateway` | lib | Loopback HTTP broker for endpoint routing (base-URL swap, secret injection, attribution headers). |
 | `fleet-oauth` | lib | Headless OAuth building blocks shared with Canopy-cloud: PKCE, one-shot loopback callbacks, protected-resource and authorization-server discovery, registration, code exchange, refresh and revocation. No dependency on `fleet-daemon`. |
@@ -11697,11 +11697,15 @@ the component. `wit/fleet-extension.wit` defines the guest interface.
 
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
 It does not start with Fleet. No client can dispatch a call in this phase.
-No CLI, build script or installer depends on it. The worker has no
+The default build and install do not include it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
 The Cargo feature `ext-host` of `fleetd` is off by default. It adds the module
-`fleet_daemon::ext_worker`, which starts and supervises workers.
+`fleet_daemon::ext_worker`, which starts and supervises workers. On Linux and
+macOS, `scripts/build.sh --ext-host` builds the worker and enables this feature
+in `fleetd`. With `--install`, the script installs the worker before the daemon
+so the new daemon can find it at startup. A default install does not remove a
+worker from an earlier install or enable its use.
 
 **Extension admission.** On Linux and macOS, the same feature adds an admission
 check for a tool call. No request uses it yet. The daemon verifies the local
@@ -11857,8 +11861,12 @@ The module `fleet_protocol::extension` holds all limits of the worker. A record
 of an earlier extension worker does not delay the start of an ACP adapter.
 
 **Supervision of the extension worker** (`fleet_daemon::ext_worker`, Linux and
-macOS). The program is the regular file `fleet-ext-host` beside the daemon
-binary. There is no `PATH` search. The worker gets its parent's pid as the only
+macOS). Resolve the daemon binary first. Use only the regular file
+`fleet-ext-host` beside that binary. Check at lookup and again before each
+spawn because the file can change while the daemon runs. A missing file or a
+symbolic link prevents launch. There is no `PATH` search. Use trusted build
+and install directories: the check cannot prevent replacement between the
+last check and execution. The worker gets its parent's pid as the only
 argument, an empty environment, `/` as its directory and no stderr.
 
 - **Slots.** At most two workers and one compile. A direct start outside the
