@@ -63,6 +63,9 @@ pub enum TurnEndSource {
     DefinitelyUnsent,
 }
 
+/// The answer of a turn that completed with one, and whether background tasks were live then.
+pub(crate) type Answer = Option<(ItemId, bool)>;
+
 /// A turn that ended.
 #[derive(Debug, Clone)]
 pub struct TurnEnd {
@@ -408,7 +411,7 @@ pub trait SessionHooks: Send + Sync + 'static {
     fn uncharged_turn_released(&self, _session: SessionId, _turn: fleet_core::TurnId, _wake: bool) {
     }
 
-    fn provider_turn_ended(&self, _session: SessionId, _life: Option<(i64, i64)>) {}
+    fn provider_turn_ended(&self, _session: SessionId, _life: Option<(i64, i64)>, _: Answer) {}
 
     fn start_refused(&self, _turn: TurnId) {}
 

@@ -44,7 +44,7 @@ const PROGRESS_PREVIEW: usize = 1024;
 /// Most ancestors walked when checking that a delegate is a descendant.
 const MAX_ANCESTORS: usize = 64;
 /// Most items scanned backwards for a running delegate's latest text.
-pub(super) const PROGRESS_SCAN: u32 = 24;
+const PROGRESS_SCAN: u32 = 24;
 
 /// Cuts `text` to at most `max` bytes on a character boundary.
 pub(super) fn truncate_bytes(text: &str, max: usize) -> &str {
@@ -524,10 +524,6 @@ impl Inner {
         if let Some(reason) = &result.reason {
             out["reason"] = json!(reason);
         }
-        // Only a wait that ran out fails with an answer. Its excerpt starts with Fleet's line.
-        if result.status == DelegationStatus::Failed && result.item.is_some() {
-            out["note"] = json!(result.excerpt.lines().next());
-        }
         if !result.unconfirmed_children.is_empty() {
             out["unconfirmed_children"] = json!(result.unconfirmed_children);
         }
@@ -535,6 +531,10 @@ impl Inner {
             Some(item) => self.answer_text(child, item).await?.unwrap_or_default(),
             None => String::new(),
         };
+        // The first line of such an excerpt is about the answer. The second says how to read it.
+        if result.reason.as_deref() == Some("background_wait_timeout") && !text.is_empty() {
+            out["note"] = json!(result.excerpt.lines().next());
+        }
         let offset = args.offset.unwrap_or(0);
         let limit = args
             .limit
