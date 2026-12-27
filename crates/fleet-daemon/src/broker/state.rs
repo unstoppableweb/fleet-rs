@@ -419,6 +419,8 @@ pub(crate) struct Run {
     /// One bounded wait for a harness background-task follow-up.
     pub(crate) background_wait: Option<BackgroundWait>,
     pub(crate) background_epoch: u64,
+    /// Names the last ended turn that the agent started itself. No two ends share it, in any run.
+    pub(super) own_turn: Uuid,
     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
     pub(crate) dropped_reports: HashMap<Key, DroppedReport>,
 }
@@ -558,6 +560,7 @@ impl Run {
             live_ticket: None,
             background_wait: None,
             background_epoch: 0,
+            own_turn: Uuid::nil(),
             dropped_reports: HashMap::new(),
         }
     }
