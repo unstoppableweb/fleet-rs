@@ -284,6 +284,8 @@ impl Inner {
                 return;
             };
             if !eligible || n.is_empty() {
+                // The delivery that has the reports in its hands looks again at its end.
+                n.redo |= n.delivering;
                 if let Some(timer) = n.timer.take() {
                     timer.cancel();
                 }
@@ -1232,6 +1234,8 @@ impl Inner {
             }
             _ => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
         };
+        #[cfg(test)]
+        self.gates.steer_answered.pause(parent).await;
         match result {
             ReportSteerOutcome::Resolved(steer::Resolution::Accepted) => {
                 self.persist.reports_accepted(report_ids(parent, &entries));

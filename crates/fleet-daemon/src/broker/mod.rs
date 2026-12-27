@@ -303,6 +303,8 @@ pub(crate) struct Gates {
     pub(crate) late_snapshot: crate::test_gate::Gate,
     /// A notice delivery, with its entries taken, before the turn is sent.
     pub(crate) send: crate::test_gate::Gate,
+    /// A report steer has its answer; its reports are not back in the batch yet.
+    pub(crate) steer_answered: crate::test_gate::Gate,
     /// Signals when the broker spawns a peer-mail worker.
     pub(crate) mail_spawned: crate::test_gate::Gate,
     pub(crate) skip_mail_end_wake: crate::test_gate::FailOnce,
