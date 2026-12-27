@@ -1,0 +1,11 @@
+--- a/crates/fleet-proc/src/holders.rs
++++ b/crates/fleet-proc/src/holders.rs
+@@ -299,7 +299,7 @@
+ #[cfg(not(windows))]
+ impl Drop for MaySignal {
+     fn drop(&mut self) {
+-        *self.0.lock() = Instant::now();
++        drop(self.0.lock());
+     }
+ }
+ 

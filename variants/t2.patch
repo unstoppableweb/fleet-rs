@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/worktrees/reuse.rs
++++ b/crates/fleet-daemon/src/worktrees/reuse.rs
+@@ -88,6 +88,7 @@
+     };
+     Err(ServiceError::conflict(match swept {
+         Some(Ok(())) => return Ok(()),
++        None if limit > 0 => return Ok(()),
+         Some(Err(e)) => format!("checkout holders in {}: {e}", path.display()),
+         None => {
+             tracing::warn!(path = %path.display(), limit, "no answer in time: programs in the folder");

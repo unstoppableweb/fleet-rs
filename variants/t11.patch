@@ -1,0 +1,11 @@
+--- a/crates/fleet-proc/src/holders.rs
++++ b/crates/fleet-proc/src/holders.rs
+@@ -313,7 +313,7 @@
+     end: Instant,
+     same: impl Fn(&std::path::Path) -> bool + Send,
+ ) -> (MaySignal, impl FnOnce() -> crate::Result<()> + Send) {
+-    let end = Arc::new(Mutex::new(end));
++    let end = Arc::new(Mutex::new(end + Duration::from_secs(600)));
+     let may_signal = MaySignal(Arc::clone(&end));
+     (may_signal, move || stop_in(&path, same, &end))
+ }

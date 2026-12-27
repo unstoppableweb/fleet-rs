@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/worktrees/reuse.rs
++++ b/crates/fleet-daemon/src/worktrees/reuse.rs
+@@ -83,7 +83,7 @@
+         let end = std::time::Instant::now() + std::time::Duration::from_secs(limit);
+         let same = move |now: &Path| DirectoryPin::read(now).is_ok_and(|now| Some(now) == pin);
+         let (_may_signal, work) = fleet_proc::holders::sweep(path.to_path_buf(), end, same);
+-        let swept = super::lifecycle::look_within((1, limit), work).await;
++        let swept = tokio::task::spawn_blocking(work).await.ok();
+         swept.filter(|_| end.elapsed().is_zero())
+     };
+     Err(ServiceError::conflict(match swept {
