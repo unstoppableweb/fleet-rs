@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -618,7 +618,7 @@
+                 restart: None,
+                 child: parent,
+                 from,
+-                text: OPEN_TASK.into(),
++                text: "Go on.".into(),
+                 authority: None,
+             };
+             return Box::pin(self.run_resume(job, grant)).await;

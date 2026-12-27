@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1720,7 +1720,7 @@
+                             return Err(ServiceError::conflict("capacity retry settings changed"));
+                         }
+                     }
+-                    if mail && !inner.mail_may_start(child) {
++                    if false && mail && !inner.mail_may_start(child) {
+                         return Err(ServiceError::conflict("the message waits").not_sent());
+                     }
+                     inner.check_resume_owner(attempt)

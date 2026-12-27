@@ -1,0 +1,18 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1896,8 +1896,14 @@
+                         continue;
+                     }
+                     st.mail_waits.remove(&session);
++                    let mail = st
++                        .mail
++                        .get(&session)
++                        .and_then(|queue| queue.front())
++                        .cloned();
++                    let token = st.claim_mail(session, 1, true, Some(actor.clone()));
+                     drop(st);
+-                    inner.spawn_mail(session, true);
++                    inner.launch_mail(session, mail.zip(token));
+                     return;
+                 }
+                 let mut st = inner.state.lock();
