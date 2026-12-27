@@ -36,7 +36,7 @@ use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
     Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life, Mail,
-    NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
+    NoticeEntry, Read, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
@@ -886,8 +886,8 @@ impl Inner {
         }
     }
 
-    /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
-    pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+    /// Adds a line to the reports for `to`. `lost` ones start one turn at most, `read` ones none.
+    pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool, read: Read) {
         let mut st = self.state.lock();
         // In a run, a turn for a lost message would take the place of the delegate's answer.
         let skip = st.away.get(&to) == Some(&Away::Stopped) || (lost && st.runs.contains_key(&to));
@@ -906,9 +906,10 @@ impl Inner {
             reason: None,
             timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
             busy_steer_at: None,
-            hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
+            hold: [news, Hold::ForPerson][usize::from(read.is_some() || st.away.contains_key(&to))],
             told: Some(text),
         };
+        st.lost_jobs.extend(read.map(|read| (entry.key(), read)));
         let now = tokio::time::Instant::now().into_std();
         st.notices_of(to, now).add(entry, now);
         self.interest_changed(&st, to);
@@ -1902,7 +1903,7 @@ impl Inner {
                 .then(|| (record.status, record.reason.clone().unwrap_or_default()));
             if let Some((status, reason)) = &not_started {
                 let line = not_started_line(child, *status == DelegationStatus::Failed, reason);
-                inner.told(generation.parent, line, false);
+                inner.told(generation.parent, line, false, None);
             }
             let finish = |st: &mut State, state| {
                 let run = st.runs.get_mut(&child).filter(|run| same_run(run))?;

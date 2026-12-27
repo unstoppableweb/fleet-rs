@@ -904,6 +904,7 @@ pub(crate) struct Life(u64);
 
 /// A report's identity: the child and the run it reports on.
 type Key = (SessionId, u32);
+pub(super) type Read = Option<fleet_store::WriteCmd>;
 
 /// A batch steered into a running turn, not yet echoed.
 #[derive(Debug)]
@@ -1478,6 +1479,8 @@ pub(crate) struct State {
     pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
     pub(super) told: u32,
+    /// For each held line about a lost job, the write that marks it as read.
+    pub(super) lost_jobs: HashMap<Key, fleet_store::WriteCmd>,
     /// The last turn that Fleet started with a line of its own.
     pub(super) told_turns: HashMap<SessionId, TurnId>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
@@ -1629,6 +1632,7 @@ impl State {
                     .get(&e.child)
                     .is_some_and(|r| r.rec.generation > e.generation)
                     || matches!(e.reason, Some((_, true)))
+                    || self.lost_jobs.contains_key(&e.key())
             })
             .map(|e| NoticeEntry {
                 hold: Hold::ForPerson,

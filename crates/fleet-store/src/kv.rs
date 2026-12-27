@@ -5,6 +5,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, params};
 
 use crate::error::Result;
+use crate::ops::WriteCmd;
 use crate::repo::query_opt;
 
 pub fn external_root_key(id: fleet_core::SessionId) -> String {
@@ -69,6 +70,30 @@ pub fn job_warnings(conn: &Connection, pattern: &str) -> Result<Vec<String>> {
         warnings.push(format!("Job {key}{process} in worktree {tree} may still run. Its record starts at {since}. {advice}"));
     }
     Ok(warnings)
+}
+
+/// Agent jobs that a restart took: a line for the session, and the write that marks it as read.
+pub fn lost_jobs(conn: &Connection) -> Result<Vec<(SessionId, String, WriteCmd)>> {
+    let line = |(key, value): (String, Vec<u8>)| {
+        let (session, id) = key.strip_prefix("agent-job:")?.split_once(':')?;
+        let mut data: serde_json::Value = serde_json::from_slice(&value).ok()?;
+        let end = match (data.get("state")?.as_str()?, data["cause"].as_str()) {
+            _ if data["told"] == true => return None,
+            ("finished", Some("shutdown")) => "Fleet stopped it for a restart.",
+            ("finished", _) => return None,
+            _ => "It can still run, and Fleet cannot stop it now. Check this first.",
+        };
+        let program = data["program"].as_str().unwrap_or("unknown");
+        let text = format!(
+            "After a restart of Fleet, the output and the result of background command {program} \
+             (job {id}) are lost. {end} Fleet does not start it again."
+        );
+        data["told"] = true.into();
+        let value = data.to_string().into_bytes();
+        Some((session.parse().ok()?, text, WriteCmd::PutKv { key, value }))
+    };
+    let rows = entries_with_prefix(conn, "agent-job:")?;
+    Ok(rows.into_iter().filter_map(line).collect())
 }
 
 pub fn hosted_message_key(session: SessionId, turn: TurnId) -> String {

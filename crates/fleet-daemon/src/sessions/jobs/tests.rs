@@ -611,6 +611,7 @@ async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
             owner: rig.owner,
             id: "test".into(),
         },
+        program: "test".into(),
         pool: rig.pool.clone(),
         store: store.clone(),
     };

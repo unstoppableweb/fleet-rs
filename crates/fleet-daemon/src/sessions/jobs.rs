@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use fleet_core::event::{Provenance, TurnInput};
 use fleet_core::model::PermissionMode;
-use fleet_core::session_credential::{cut_start, redact};
+use fleet_core::session_credential::{cut_end, cut_start, redact};
 use fleet_core::{SessionId, WorktreeId};
 use fleet_proc::{
     Child, ExitKind, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode, Supervisor,
@@ -844,6 +844,7 @@ impl Registry {
                 proof: OnceLock::new(),
                 cause: OnceLock::new(),
                 key: key.clone(),
+                program: program_name(&argv),
                 store: store.clone(),
                 pool: pool.clone(),
                 changed: Arc::clone(&self.changed),
@@ -1186,10 +1187,21 @@ fn clip(text: &mut String) -> bool {
     excess > 0
 }
 
+/// The program of a command, without `env`, its options and its values.
+fn program_name(argv: &[String]) -> String {
+    let skip = |arg: &str| arg == "env" || arg.starts_with('-') || arg.contains('=');
+    let program = argv.iter().find(|arg| !skip(arg));
+    let mut name = program.unwrap_or(&argv[0]).clone();
+    name.truncate(cut_end(&name, 80));
+    redact(&mut name);
+    name
+}
+
 struct Record {
     proof: OnceLock<ExitKind>,
     cause: OnceLock<(&'static str, Option<Status>)>,
     key: Key,
+    program: String,
     store: fleet_store::Store,
     pool: Pool,
     changed: Arc<tokio::sync::Notify>,
@@ -1213,7 +1225,7 @@ impl Record {
     async fn write(&self) -> ServiceResult<()> {
         let worktree = self.update(|seat| seat.worktree).ok_or_else(stopped)?;
         let intent = json!({
-            "version": 1, "state": "intent", "worktree": worktree,
+            "version": 1, "state": "intent", "worktree": worktree, "program": self.program,
             "since": fleet_core::Timestamp::now(), "epoch": self.key.owner.1
         });
         self.store.write(self.apply(intent)).await?;

@@ -6867,8 +6867,9 @@ and PID once if exit is still unconfirmed. The observer keeps the checkout
 lease and both permits. A person can still park or restart the harness.
 The worker commits a `kv` record before spawn. Its key is
 `agent-job:<session ID>:<job ID>`. Version 1 JSON stores the start time in
-Unix milliseconds, worktree, system boot ID and available process identity.
-It contains no command, environment or output. Only a definite non-start
+Unix milliseconds, worktree, system boot ID, available process identity and the
+name of the program (without `env`, its options and its values; at most 80 bytes).
+It contains no arguments, environment or output. Only a definite non-start
 removes the intent. Proof of exit and the first cause give the final result.
 Owner stops stay silent but keep a record so that a late stop cannot erase
 an exit. End writes retry independently for at most five seconds, not during
@@ -6876,8 +6877,23 @@ daemon shutdown. Restart warns about possible survivors without taking a lease.
 Keep 100 records per session, removing the oldest finished jobs first. Never
 trim unresolved jobs. Session deletion removes its records atomically and
 requires exit proof or a different system boot ID for each job. Missing IDs, including
-old eight-byte timestamps, cannot prove a reboot. This adds no notices and
-does not change delegate waits or park for legacy `fleet bg` jobs.
+old eight-byte timestamps, cannot prove a reboot. This does not change delegate
+waits or park for legacy `fleet bg` jobs.
+
+**Agent jobs after a restart.** The session reads at its next turn which jobs it
+lost. `Broker::start` reads the records (`kv::lost_jobs`) and holds one line for
+each job that the stop of Fleet ended (cause `shutdown`) or that has no proven
+end. The line names the program and the job, and says that the output and the
+result are lost and that Fleet does not start the job again. For a job without a
+proven end it also says that the program can still run. A job that ended by itself
+before the restart gets no line, although its result is gone too.
+- The line starts no turn. It leads the next turn that takes reports: a turn of the
+  person, a report, or the continuation after the restart. A message of another
+  agent to a tab does not take it.
+- When the store has accepted that turn, Fleet writes `told` into the record. Until
+  then each start of Fleet holds the line again, and a stop of the session keeps it.
+- If Fleet ends between the two writes, or the write queue is full, the line can
+  come a second time after the next restart. It is never marked before a turn has it.
 
 *Not wired (deferred):* `stop_task` (a control request that stops one task) and
 `get_task_output` (the last 8 KiB of a shell task's output) would give the drawer a
@@ -10662,7 +10678,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     - A steer carries no line, because it names stored reports.
     - A person's held message is not refused for a line.
     - Lines are in memory only. A stop or a restart loses the ones that no turn
-      took; the notices stay in the transcript.
+      took; the notices stay in the transcript. Only the lines about agent jobs
+      that a restart took come back from their records (see "Agent jobs after a
+      restart").
   - *Completion notice wake model.* Applies at every depth.
     The batching-timer deadline race and durable claims are handled by the durable-notice change.
     - **Wake.** A due batch starts an idle parent or reopens a parked
