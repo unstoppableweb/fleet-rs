@@ -95,6 +95,13 @@ async fn a_lost_job_stays_until_it_is_told() {
         "{lines}"
     );
 
+    // All of them have ended, so the line must not say that some can run.
+    let says = |text| lines.contains(text);
+    assert!(
+        says("output and results") && !says("can still run"),
+        "{lines}"
+    );
+
     store.write(WriteCmd::Batch(marks)).await.unwrap();
     let intent = serde_json::json!({"state": "intent"});
     job("new".into(), intent).await.unwrap();

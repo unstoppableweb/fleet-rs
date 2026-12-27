@@ -96,7 +96,7 @@ pub(super) enum Event {
 #[derive(Clone)]
 pub(super) struct Pool {
     /// Names this run of Fleet in the records of its jobs.
-    pub(super) run: u32,
+    pub(super) run: u64,
     // Scans take index -> owners. Close takes row -> job claim -> owners;
     // start takes credentials -> job claim -> owners. Owners is always last.
     // No store, process operation or wait under this lock.
