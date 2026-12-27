@@ -171,6 +171,11 @@ impl Inner {
         self.gates.message.pause(child).await;
         if restart.is_none() {
             self.check_message_reach(caller, &processes, child).await?;
+            // A new run would make recovery refuse the continuation.
+            let has_run = self.state.lock().runs.contains_key(&child);
+            if let Some(refusal) = self.sessions.restart_refusal(child).filter(|_| !has_run) {
+                return Err(ToolError::from(refusal).retryable());
+            }
         }
         if let Some(row) = &row {
             crate::sessions::check_wait_expiry(&self.deps.store, child).await?;
@@ -262,6 +267,9 @@ impl Inner {
         let queued: Result<_, ToolError> = async {
             let (mut st, current) = self.followup_snapshot(child).await?;
             st.check_followup(child)?;
+            if restart.is_none() {
+                self.check_caller_live(caller)?;
+            }
             let rec = current.as_ref().unwrap_or(&rec);
             if restart.is_some() && st.runs.contains_key(&child) {
                 return Err(ToolError::conflict(
@@ -750,6 +758,7 @@ impl Inner {
                     .await
                     .floor
                     .unwrap_or(PermissionMode::Plan);
+                inner.check_caller_live(caller)?;
                 if theirs.within(mine) {
                     inner.state.lock().check_followup(to)
                 } else {
@@ -1168,6 +1177,11 @@ impl Inner {
         };
         let guard = self.peer_guard(caller, processes, to);
         let wake = args.wake.unwrap_or(true) && target.parent.is_none();
+        if (wake || target.state != SessionState::Parked)
+            && let Some(refusal) = self.sessions.restart_refusal(to)
+        {
+            return Err(ToolError::from(refusal).retryable());
+        }
         let mut note = None;
         let delivery = match target.state {
             // A parked top-level session is resumed as an explicit send resumes
@@ -1200,6 +1214,9 @@ impl Inner {
                             && e.unsent_cause != Some(UnsentCause::WakeOpenRefused) =>
                     {
                         return Err(e.into());
+                    }
+                    Err(e) if e.message == crate::sessions::RESTART_REFUSAL => {
+                        return Err(ToolError::from(e).retryable());
                     }
                     // A definite refusal follows the state read again, not the first read.
                     Err(e) => {
@@ -1242,6 +1259,8 @@ impl Inner {
                                 &authority,
                             )
                             .await?
+                        } else if e.unsent_cause == Some(UnsentCause::Shutdown) {
+                            return Err(ToolError::shutting_down());
                         } else {
                             return Err(e.into());
                         }
@@ -1274,6 +1293,11 @@ impl Inner {
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
         let mut st = self.state.lock();
+        // Held mail does not survive a restart. All mail of agents comes through here.
+        if self.closing() {
+            return Err(ToolError::shutting_down());
+        }
+        self.check_caller_live(from)?;
         self.worktrees.check_mail_target(target)?;
         st.push_mail(
             target.id,
@@ -1324,21 +1348,7 @@ impl Inner {
                 Err(_) => return Err(unknown_peer_outcome()),
             }
         }
-        {
-            let mut st = self.state.lock();
-            self.worktrees.check_mail_target(target)?;
-            st.push_mail(
-                target.id,
-                Mail {
-                    from,
-                    text: text.to_owned(),
-                    authority: Some(authority.clone()),
-                    may_have: false,
-                },
-                Caps::of(&self.limits()),
-            )?;
-            self.interest_changed(&st, target.id);
-        }
+        self.hold_for_parked(target, from, text, authority)?;
         // It may have gone idle while we queued.
         self.after_idle(target.id);
         Ok("queued")

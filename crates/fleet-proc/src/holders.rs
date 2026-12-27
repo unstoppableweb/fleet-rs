@@ -39,11 +39,43 @@ const KILL_EXIT_GRACE: Duration = Duration::from_millis(500);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const KILL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// A process that works in a checkout, as one scan read it.
+#[derive(Debug, Clone)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    /// With the pid, the identity of the process.
+    pub start_time: crate::identity::StartTime,
+    pub parent: u32,
+    /// File name of its executable, never its command line.
+    pub program: String,
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[derive(Debug, Clone, Copy)]
-struct ProcessIdentity {
-    pid: u32,
-    start_time: StartTime,
+fn program_name(executable: Option<&Path>) -> String {
+    let name = executable.and_then(Path::file_name);
+    let name = name.unwrap_or("unknown program".as_ref());
+    name.to_string_lossy().escape_debug().to_string()
+}
+
+/// Looks once for processes of this user whose cwd or executable is inside `path`
+/// and signals none. Skips this process, its ancestors, its group and its direct
+/// children (a running Git). Blocking. Linux and macOS only: else it finds none.
+pub fn look(path: &std::path::Path) -> crate::Result<Vec<ProcessIdentity>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let checkout = canonicalize_path_or_missing_tail(path).map_err(|source| ProcError::Io {
+            context: "canonicalizing worktree checkout",
+            source,
+        })?;
+        let mut found = platform::holders(&checkout, &ancestor_pids()?)?;
+        found.retain(|process| process.parent != std::process::id());
+        Ok(found)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -501,6 +533,7 @@ mod platform {
             source,
         })?;
         let mut holders = Vec::new();
+        let mut unreadable = 0_u32;
 
         for entry in entries {
             let entry = entry.map_err(|source| ProcError::Io {
@@ -543,6 +576,7 @@ mod platform {
                 continue;
             }
             let (cwd, executable) = paths?;
+            unreadable += u32::from(cwd.is_none() && executable.is_none());
             let holds_checkout = cwd
                 .as_deref()
                 .is_some_and(|path| super::path_is_inside_checkout(path, checkout))
@@ -553,9 +587,12 @@ mod platform {
                 holders.push(ProcessIdentity {
                     pid,
                     start_time: stat.start_time,
+                    parent: stat.parent_pid,
+                    program: super::program_name(executable.as_deref()),
                 });
             }
         }
+        tracing::debug!(unreadable, "processes whose folder cannot be read");
         Ok(holders)
     }
 
@@ -738,20 +775,24 @@ mod platform {
         let own_uid = rustix::process::getuid().as_raw();
         let own_euid = rustix::process::geteuid().as_raw();
         let mut holders = Vec::new();
+        let mut unreadable = 0_u32;
         for pid in pids {
-            let holds_checkout = || -> Result<bool> {
+            // The program, if it works in the checkout.
+            let mut holds_checkout = || -> Result<Option<String>> {
                 let cwd = canonical_process_path(pid, "cwd", cwd_for(pid)?)?;
                 let executable = canonical_process_path(pid, "executable", executable_for(pid)?)?;
-                Ok([cwd, executable]
-                    .iter()
+                unreadable += u32::from(cwd.is_none() && executable.is_none());
+                let holds = [&cwd, &executable]
+                    .into_iter()
                     .flatten()
-                    .any(|path| super::path_is_inside_checkout(path, checkout)))
+                    .any(|path| super::path_is_inside_checkout(path, checkout));
+                Ok(holds.then(|| super::program_name(executable.as_deref())))
             };
             let info = match info_for(pid) {
                 Ok(info) => info,
                 Err(source) => {
                     if matches!(source.raw_os_error(), Some(libc::EPERM | libc::ESRCH))
-                        && !holds_checkout()?
+                        && holds_checkout()?.is_none()
                     {
                         continue;
                     }
@@ -765,9 +806,9 @@ mod platform {
                 continue;
             }
             let captured = start_time(&info)?;
-            if !holds_checkout()? {
+            let Some(program) = holds_checkout()? else {
                 continue;
-            }
+            };
             let current = match info_for(pid) {
                 Ok(info) => info,
                 Err(source) if source.raw_os_error() == Some(libc::ESRCH) => continue,
@@ -779,9 +820,12 @@ mod platform {
                 holders.push(ProcessIdentity {
                     pid,
                     start_time: captured,
+                    parent: info.pbi_ppid,
+                    program,
                 });
             }
         }
+        tracing::debug!(unreadable, "processes whose folder cannot be read");
         Ok(holders)
     }
 

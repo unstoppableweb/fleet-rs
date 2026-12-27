@@ -39,6 +39,7 @@ pub mod setting_sources;
 pub mod slug;
 pub mod source;
 pub mod speed;
+pub mod store_copy;
 pub mod time;
 pub mod usage;
 pub mod watch;
