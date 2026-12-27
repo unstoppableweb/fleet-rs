@@ -3707,6 +3707,13 @@ impl Kernel {
         });
     }
 
+    /// The state of a restart recovery that does not know the cut turns yet, without its end.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn hold_restart_turns(&self) {
+        *self.sessions.restart_turns().lock() = None;
+    }
+
     /// Starts firing scheduled sends (later calls do nothing). Called once the
     /// server serves, as restart recovery is: the session MCP listener exists
     /// by then, so a session an overdue send opens gets its fleet tools.
