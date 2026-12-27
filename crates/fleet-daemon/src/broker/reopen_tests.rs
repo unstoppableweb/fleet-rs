@@ -23576,10 +23576,9 @@ fn refuse_retry_competitor(rig: &Rig, child: SessionId) {
 #[tokio::test]
 async fn a_queued_text_of_the_person_is_never_gone() {
     let fails = ["!fail plain", "!limit 100\n!fail limit"];
-    for reason in fails
-        .iter()
-        .chain(&["time", "stop", "stops", "tree", "refused"])
-    {
+    for reason in fails.iter().chain(&[
+        "time", "stop", "stops", "tree", "refused", "ends", "restart",
+    ]) {
         Box::pin(end_queued_text(reason)).await;
     }
 }
@@ -23587,7 +23586,7 @@ async fn a_queued_text_of_the_person_is_never_gone() {
 async fn end_queued_text(reason: &str) {
     use fleet_protocol::request::{RequestMeta, SendOptions, SendTurnIfBusy};
     const TEXT: &str = "from the person\nto the end";
-    let (rig, mut attempts) = Box::pin(retry_rig_with_option(1, false)).await;
+    let (mut rig, mut attempts) = Box::pin(retry_rig_with_option(1, false)).await;
     let (root, inner) = (rig.root().await, rig.inner());
     let job = "!background shell job";
     let child = retry_delegate(&rig, root, &mut attempts, job, 0).await;
@@ -23615,6 +23614,34 @@ async fn end_queued_text(reason: &str) {
         panic!("{reason}: not queued");
     };
     send("next", "one more").await.unwrap();
+    let code = [super::QUEUED_NOT_SENT];
+    if reason == "restart" {
+        // One text is on its way when the stop begins, and still when the chat closes.
+        let mut state = inner.state.lock();
+        let late = state.trees.get_mut(&root).unwrap().queue.pop_back();
+        drop(state);
+        let Some(super::state::Job::Person(late)) = late else {
+            panic!("two texts wait");
+        };
+        let (closing, close) = rig.probe.close_without_exit.arm(child);
+        let kernel = Arc::clone(&rig.kernel);
+        let stop = tokio::spawn(async move { kernel.shutdown().await });
+        let told = async || stored_notices(&rig, child, &code).await.pop();
+        wait_for("the text is in the chat before it closes", told).await;
+        advance_retry_time(Duration::from_secs(2)).await;
+        mail_step("the chat closes", closing).await.unwrap();
+        late.refused(Some("late"));
+        // The chat answers in turn: after this, the first try for the late text is over.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+            assert!(!inner.capacity_notice(child, "probe", String::new()).await);
+        }
+        close.send(()).unwrap();
+        stop.await.unwrap();
+        rig.restart().await;
+        assert_eq!(stored_notices(&rig, child, &code).await.len(), 2);
+        return rig.kernel.shutdown().await;
+    }
     let sessions = &rig.kernel.sessions;
     match reason {
         "time" => {
@@ -23625,6 +23652,15 @@ async fn end_queued_text(reason: &str) {
         "stops" => inner.state.lock().note_intent(child, "stopped", false),
         "tree" => sessions.stop_scoped(root, StopScope::Tree).await.unwrap(),
         "refused" => refuse_retry_competitor(&rig, child),
+        "ends" => {
+            let mut ends = std::pin::pin!(rig.kernel.broker.end_queued_texts());
+            assert!(futures::poll!(&mut ends).is_pending(), "no wait");
+            let new = send("new", "too late").await.unwrap_err();
+            assert!(new.not_sent && new.message == "the daemon is shutting down");
+            ends.await;
+            assert_eq!(stored_notices(&rig, child, &code).await.len(), 2);
+            assert_eq!(inner.state.lock().trees[&root].queue.len(), 0);
+        }
         _ => {}
     }
     if reason != "tree" {
@@ -23648,7 +23684,6 @@ async fn end_queued_text(reason: &str) {
         let again = send("text", TEXT).await.unwrap();
         assert!(matches!(again, ResponseBody::TurnReplayed { turn: same, .. } if same == turn));
     } else {
-        let code = [super::QUEUED_NOT_SENT];
         for text in [TEXT, "one more"] {
             let told = async || {
                 let told = stored_notices(&rig, child, &code).await;
