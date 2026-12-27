@@ -131,7 +131,8 @@ impl Copier {
         file.sync_all()?;
         fs::rename(&part, &done)?;
         let seconds = clock.elapsed().as_secs();
-        info!(path = %done.display(), mb = mb(&done), seconds, "copy of the store finished");
+        let log_mb = mb(self.db.with_extension("db-wal")); // it only grew during the copy
+        info!(path = %done.display(), mb = mb(&done), log_mb, seconds, "copy of the store finished");
         Ok(())
     }
 }
