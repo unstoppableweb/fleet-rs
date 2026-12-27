@@ -10517,13 +10517,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     wait expiry or session close. Show only live tasks.
     Expiry fails the wait once with `background_wait_timeout`. The session continues.
     The failed result keeps the answer of the delegate's last turn, if that turn
-    completed with one. It can be a turn that the agent started itself. The excerpt
-    then starts with a line of Fleet (`WAIT_OVER`): the hour was over, and this is
-    the last complete answer. The line says "may be not final" when a job was still
-    listed at expiry, or when the answer comes from the turn that opened the wait.
-    `fleet_delegate_output` gives this line as `note`. It is stored with the result,
-    so it does not change when the job ends later. Without such an answer, and after
-    a restart of Fleet, the result has only the reason.
+    completed with one. It can be a turn that the agent started itself. The actor
+    chooses the answer and gives it to the broker at each turn end (`Run::answer`),
+    so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
+    over and which item is the last complete answer (`WAIT_OVER`), and how to read
+    it. The first line says "may be not final" when a job was listed at the end of
+    that turn or at expiry. `fleet_delegate_output` gives it as `note`. It is stored
+    with the result, so it does not change when the job ends later. Without such an
+    answer, and after a restart of Fleet, the result has only the reason.
     A parked session stays parked. Resume adds no second result.
     The actor accepts and settles a native turn that starts while the release-only
     marker from `FailReleasedWait` is present.

@@ -399,6 +399,8 @@ pub(crate) struct Run {
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
+    /// The answer of the last turn that ended, also of one that the agent started itself.
+    pub(super) answer: crate::sessions::Answer,
     pub(super) installing: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
@@ -542,6 +544,7 @@ impl Run {
             retry_wait: None,
             submitting: None,
             wait_completion: None,
+            answer: None,
             installing: None,
             owned_wait: None,
             failed_reports: HashSet::new(),
