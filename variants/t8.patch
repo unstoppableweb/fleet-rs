@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/read.rs
++++ b/crates/fleet-daemon/src/broker/read.rs
+@@ -533,7 +533,7 @@
+         };
+         // The first line of such an excerpt is about the answer. The second says how to read it.
+         if result.reason.as_deref() == Some("background_wait_timeout") && !text.is_empty() {
+-            out["note"] = json!(result.excerpt.lines().next());
++            tracing::trace!("no note");
+         }
+         let offset = args.offset.unwrap_or(0);
+         let limit = args

@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -10773,7 +10773,8 @@
+             && let Some(hooks) = self.env.hooks()
+         {
+             let completed = matches!(outcome, TurnOutcome::Completed);
+-            let answer = (final_message.filter(|_| completed)).map(|item| (item, background));
++            tracing::trace!(completed);
++            let answer = final_message.map(|item| (item, background));
+             hooks.provider_turn_ended(self.id, self.live.writer_life, answer);
+         }
+         if !provider_end

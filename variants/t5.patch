@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -13106,7 +13106,7 @@
+             content,
+         } => content
+             .iter()
+-            .any(|b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty())),
++            .any(|b| matches!(b, ContentBlock::Text { text } if !text.is_empty())),
+         ItemBody::Plan {
+             markdown: Some(plan),
+             ..

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1292,7 +1292,7 @@
+             if let Some((item, open)) = run.answer {
+                 let mark = ["", " It may be not final: a job was still open."][usize::from(open)];
+                 let text =
+-                    format!("{WAIT_OVER} {item}.{mark}\nRead it with fleet_delegate_output.");
++                    format!("{WAIT_OVER} {item}.{mark}");
+                 (outcome.item, outcome.excerpt) = (Some(item), text);
+             }
+             self.begin_durable_settlement_with(&mut state, child, outcome, Some(expired));

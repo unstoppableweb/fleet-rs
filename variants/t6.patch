@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -2728,7 +2728,7 @@
+                     .await;
+                 let stored = match written {
+                     Ok(_) => {
+-                        if !self.final_is_plan && self.final_message.is_none() {
++                        if !self.final_is_plan {
+                             self.final_message = Some(id);
+                         }
+                         self.emitter.emit(EventKind::ItemUpserted { item });
