@@ -81,6 +81,9 @@ const REPORT_WAIT_RECOVERY_GRACE: Duration = Duration::from_secs(25);
 /// an agent message. A notice that is a turn of its own needs none.
 const HELD_NOTICE_MARK: &str = "[delegate update]";
 
+/// Ends the turn that a message starts in the open run of a delegate.
+pub(super) const OPEN_TASK: &str = "Your own task is still open; the last thing you say goes to the agent that waits for you, so repeat its result if you have one already.";
+
 /// What a delivery attempt came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Delivery {
@@ -490,6 +493,52 @@ impl Inner {
         self.gates.mail_spawned.signal(session);
     }
 
+    /// The sender of the first mail that may start a turn on `session` now.
+    fn waking_mail(&self, st: &State, session: SessionId) -> Option<SessionId> {
+        self.sessions.idle_mail_actor(session, true)?;
+        let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, session);
+        let held = st.intents.contains_key(&session)
+            || st.mail_refused.contains(&session)
+            || st.mail_tries.get(&session) > Some(&MAX_RESUME_RETRIES)
+            || st.check_followup(session).is_err()
+            || st.runs.get(&session).is_some_and(person);
+        let head = st.mail.get(&session)?.front()?;
+        (!held).then_some(head.from)
+    }
+
+    /// As `waking_mail`, if no other send holds the mail. Else the end of that send wakes it.
+    fn free_mail(&self, st: &mut State, session: SessionId) -> Option<SessionId> {
+        let from = self.waking_mail(st, session)?;
+        let token = st.claim_mail(session, 1, true, None)?;
+        st.finish_mail(session, token, true)?;
+        Some(from)
+    }
+
+    /// The last look of a message turn, until the store has its input.
+    pub(super) fn mail_may_start(&self, session: SessionId) -> bool {
+        let st = self.state.lock();
+        let run = st.runs.get(&session);
+        run.is_none_or(|run| run.owned_wait.is_none()) || self.waking_mail(&st, session).is_some()
+    }
+
+    /// In an owned wait mail needs a slot: queues a turn that takes it.
+    fn queue_mail_turn(self: &Arc<Self>, st: &mut State, session: SessionId) -> bool {
+        let Some(run) = st.runs.get(&session).filter(|r| r.owned_wait.is_some()) else {
+            return false;
+        };
+        let root = run.rec.root;
+        if !st.retry_blocked(root, session) && self.free_mail(st, session).is_some() {
+            if let Some(run) = st.runs.get_mut(&session) {
+                run.wake_queued = true;
+            }
+            st.push_job(root, Job::Wake { parent: session }, false);
+            let cap = self.limits().tree_concurrency_cap();
+            self.launch(self.pump(st, root, cap));
+            self.publish_waits(st);
+        }
+        true
+    }
+
     /// `session`'s running turn just entered its native wait: a notice that
     /// is due now would otherwise wait for a turn end that never comes.
     pub(super) fn native_wait_started(self: &Arc<Self>, session: SessionId) {
@@ -563,6 +612,18 @@ impl Inner {
 
     /// A queued notice turn got its slot.
     pub(super) async fn run_wake(self: Arc<Self>, parent: SessionId, grant: SlotReservationProof) {
+        let mail = self.free_mail(&mut self.state.lock(), parent);
+        if let Some(from) = mail {
+            let job = super::state::ResumeJob {
+                retry: None,
+                restart: None,
+                child: parent,
+                from,
+                text: OPEN_TASK.into(),
+                authority: None,
+            };
+            return Box::pin(self.run_resume(job, grant)).await;
+        }
         let (reservation, life, launched) = {
             let mut st = self.state.lock();
             let Some(reservation) = grant
@@ -1105,6 +1166,7 @@ impl Inner {
                 let waiting = self.waits_for_notices(parent);
                 let idle_recheck = self.delivery.get().is_some()
                     && e.not_sent
+                    && e.unsent_cause != Some(UnsentCause::SettingsRefused)
                     && e.code == ErrorCode::Conflict
                     && self.sessions.is_live(parent);
                 if !waiting || idle_recheck {
@@ -1561,6 +1623,12 @@ impl Inner {
         {
             self.reconcile_retry(parent);
         }
+        if st.runs[&parent].mail_slot == Some(id) {
+            *st.mail_tries.entry(parent).or_default() += 1;
+        }
+        if let Some(actor) = self.sessions.mail_actor(parent) {
+            self.arm_mail_wait(st, parent, actor);
+        }
         let launched = self.pump(st, root, cap);
         self.publish_waits(st);
         launched
@@ -1587,7 +1655,7 @@ impl Inner {
         }
         let takes_notices = !matches!(from, TurnFrom::Agent { top_level: true });
         let mut outside = Vec::new();
-        let (entries, life, mail, mail_life, kids) = {
+        let (entries, life, mail, mail_life, kids, mail_turn) = {
             let mut st = self.state.lock();
             let limits = self.limits();
             let reports = st.notices.get(&session).is_some_and(Notices::has_reports);
@@ -1638,9 +1706,13 @@ impl Inner {
             });
             self.mark_cut(&st, &mut entries);
             let kids = Self::kids_after_reports(&st, session, &entries);
-            (entries, life, mail, mail_life, kids)
+            let slot = st.runs.get(&session).and_then(|run| run.mail_slot);
+            let mail_turn = slot.is_some_and(|id| Self::owns_wake(&st, session, id));
+            (entries, life, mail, mail_life, kids, mail_turn)
         };
-        if entries.is_empty() && mail_life.is_none() {
+        // A message turn takes its message here, or it does not start.
+        let refused = mail_turn && mail_life.is_none();
+        if !refused && entries.is_empty() && mail_life.is_none() {
             return PreparedTurn::unchanged(input);
         }
         let mut lead = String::new();
@@ -1709,7 +1781,7 @@ impl Inner {
         prepared.meta.prepend_authorship(starts.into_iter());
         prepared.meta.set_origins(origins);
         PreparedTurn {
-            refused_for_reports: false,
+            refused_for_reports: refused,
             input: prepared,
             riders,
             claim: Some(Box::new(Claim {
@@ -1765,9 +1837,9 @@ impl Inner {
         )
     }
 
-    fn claim_head(&self, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
+    fn claim_head(self: &Arc<Self>, session: SessionId, on_idle: bool) -> Option<(Mail, Life)> {
         let mut st = self.state.lock();
-        if self.closing() {
+        if self.closing() || self.queue_mail_turn(&mut st, session) {
             return None;
         }
         if let Some((actor, _)) = st.mail_waits.get(&session) {
@@ -1782,6 +1854,7 @@ impl Inner {
     }
 
     fn arm_mail_wait(self: &Arc<Self>, st: &mut State, session: SessionId, actor: ActorLife) {
+        let tries = st.mail_tries.get(&session).copied().unwrap_or(0);
         if self.closing()
             || !st.mail.contains_key(&session)
             || self.sessions.mail_actor(session).as_ref() != Some(&actor)
@@ -1798,6 +1871,9 @@ impl Inner {
                     && inner.sessions.mail_timer_ready(session, &actor)
             };
             let poll = async {
+                if tries > 0 {
+                    tokio::time::sleep(Self::retry_delay(tries)).await;
+                }
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     if inner.sessions.mail_actor(session).as_ref() != Some(&actor) {
@@ -1831,14 +1907,8 @@ impl Inner {
                         continue;
                     }
                     st.mail_waits.remove(&session);
-                    let mail = st
-                        .mail
-                        .get(&session)
-                        .and_then(|queue| queue.front())
-                        .cloned();
-                    let token = st.claim_mail(session, 1, true, Some(actor.clone()));
                     drop(st);
-                    inner.launch_mail(session, mail.zip(token));
+                    inner.spawn_mail(session, true);
                     return;
                 }
                 let mut st = inner.state.lock();
