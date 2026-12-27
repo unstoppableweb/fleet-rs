@@ -287,6 +287,8 @@ pub struct Kernel {
     pub reach: Arc<crate::reach::Reach>,
     drivers: DriverRegistry,
     mcp_http: OnceLock<McpHttpInfo>,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) extension_queue: OnceLock<Arc<crate::ext_scope::Queue>>,
     /// What the restart sweep, and each read-only recheck after it, found
     /// of an earlier fleetd run: see [`Leftovers`].
     leftovers: parking_lot::RwLock<Leftovers>,
@@ -1738,6 +1740,8 @@ impl Kernel {
             reach,
             drivers,
             mcp_http: OnceLock::new(),
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            extension_queue: OnceLock::new(),
             leftovers: parking_lot::RwLock::new(Leftovers::default()),
             #[cfg(feature = "test-support")]
             steer_test_gate: SteerTestGate::default(),
