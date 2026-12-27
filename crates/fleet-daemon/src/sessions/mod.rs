@@ -667,6 +667,11 @@ impl SessionManager {
         &self.env.reopen_first_turn
     }
 
+    #[cfg(test)]
+    pub(crate) fn mailbox_closed_gate(&self) -> &crate::test_gate::Gate {
+        &self.env.after_actor_mailbox_close
+    }
+
     /// See `Env::reopen_gate`.
     #[cfg(test)]
     pub(crate) fn reopen_gate(&self) -> &crate::test_gate::Gate {
