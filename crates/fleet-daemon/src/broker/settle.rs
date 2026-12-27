@@ -271,6 +271,11 @@ enum SettlementState {
     Quarantined,
 }
 
+pub(super) fn not_started_line(child: SessionId, failed: bool, reason: &str) -> String {
+    let end = ["stopped", "failed"][usize::from(failed)];
+    format!("Delegate {child} did not start: {end} ({reason}). You can start it again.")
+}
+
 pub(super) fn reason_text(text: &str) -> CompactString {
     CompactString::from(
         truncate_bytes(text, MAX_REASON_CHARS * 4)
@@ -857,15 +862,14 @@ impl Inner {
         reason: &str,
     ) {
         if !self.closing() {
-            let status = status.as_str();
-            let message = format!("Delegate {child} did not start: {status} ({reason}).");
+            let message = not_started_line(child, status == DelegationStatus::Failed, reason);
             self.capacity_notice(parent, "delegate_not_started", message)
                 .await;
         }
     }
 
     /// Tells the senders of mail that left the queue of `to`: the agent may have
-    /// it (`true`), or does not have it. Starts no turn.
+    /// it (`true`), or does not have it.
     pub(super) fn tell_senders(self: &Arc<Self>, to: SessionId, gone: Vec<(Mail, bool)>) {
         for (mail, may_have) in gone {
             let may_have = may_have || mail.may_have;
@@ -874,10 +878,41 @@ impl Inner {
                 ("delivery_unknown", "The agent may have it."),
             ][usize::from(may_have)];
             let words = &mail.text[..cut_end(&mail.text, 80)];
-            let message = format!("Message to {to} ({words}): {end} Fleet will not send it again.");
+            let why = ["It ended or was refused", "No answer came"][usize::from(may_have)];
+            let next = crate::scheduled::NEXT_STEP[usize::from(may_have)];
+            let message = format!("Message to {to} ({words}): {end} {why}. {next}");
             let inner = Arc::clone(self);
             tokio::spawn(async move { inner.capacity_notice(mail.from, code, message).await });
         }
+    }
+
+    /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
+    pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
+        let mut st = self.state.lock();
+        // In a run, a turn for a lost message would take the place of the delegate's answer.
+        let skip = st.away.get(&to) == Some(&Away::Stopped) || (lost && st.runs.contains_key(&to));
+        if skip || self.delivery.get().is_none() {
+            return;
+        }
+        let news = if lost { Hold::Lost } else { Hold::No };
+        st.told += 1;
+        let entry = NoticeEntry {
+            unconfirmed_children: Vec::new(),
+            retried: false,
+            child: to,
+            generation: st.told,
+            status: DelegationStatus::Failed,
+            title: CompactString::default(),
+            reason: None,
+            timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
+            busy_steer_at: None,
+            hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
+            told: Some(text),
+        };
+        let now = tokio::time::Instant::now().into_std();
+        st.notices_of(to, now).add(entry, now);
+        self.interest_changed(&st, to);
+        self.arm_notice_locked(&mut st, to);
     }
 
     async fn capacity_notice(&self, child: SessionId, code: &str, message: String) -> bool {
@@ -1865,6 +1900,10 @@ impl Inner {
             let not_started = (verdict == SettlementCommit::ClosedBeforeAdmission
                 && !record.notified)
                 .then(|| (record.status, record.reason.clone().unwrap_or_default()));
+            if let Some((status, reason)) = &not_started {
+                let line = not_started_line(child, *status == DelegationStatus::Failed, reason);
+                inner.told(generation.parent, line, false);
+            }
             let finish = |st: &mut State, state| {
                 let run = st.runs.get_mut(&child).filter(|run| same_run(run))?;
                 let waiters = std::mem::take(&mut run.settlement_waiters);
@@ -2478,6 +2517,7 @@ impl Inner {
                     timing: ReportTiming::Queued(self.deps.clock.now()),
                     busy_steer_at,
                     hold,
+                    told: None,
                 },
                 quiet_start,
             );
@@ -3109,10 +3149,8 @@ impl Inner {
 
     async fn hold_cutover_unread(self: &Arc<Self>, parent: SessionId, life: Life) {
         let inner = Arc::clone(self);
-        let (read, row) = oneshot::channel();
-        let scan = tokio::spawn(async move { inner.load_cutover_unread(parent, life, read).await });
-        // The load reads the row before the reopen changes it. Its `Loading` outlives this future.
-        let _ = row.await;
+        // Its own task, so that its `Loading` outlives this future. The limit covers the row too.
+        let scan = tokio::spawn(async move { inner.load_cutover_unread(parent, life).await });
         let _ = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, scan).await;
     }
 
@@ -3133,12 +3171,7 @@ impl Inner {
         }
     }
 
-    async fn load_cutover_unread(
-        self: &Arc<Self>,
-        parent: SessionId,
-        life: Life,
-        read: oneshot::Sender<()>,
-    ) {
+    async fn load_cutover_unread(self: &Arc<Self>, parent: SessionId, life: Life) {
         let _loading = Loading {
             inner: self,
             parent,
@@ -3154,7 +3187,6 @@ impl Inner {
             && matches!(self.sessions.get_optional(parent).await, Ok(Some(row))
             if row.parent.is_none()
                 && row.interrupted.as_deref().is_some_and(|r| !r.mid_turn || r.continued));
-        let _ = read.send(());
         let mut cursor = None;
         let mut delay = REPORT_READ_RETRY_MIN;
         loop {
@@ -3201,13 +3233,16 @@ impl Inner {
                     entry.reason = Some((DAEMON_RESTARTED_ENDED.into(), false));
                 }
                 // A result of the last day that came too late for a turn before the restart.
-                let result = entry.status != DelegationStatus::Stopped
-                    && matches!(entry.timing, ReportTiming::Recovered(at)
-                        if Timestamp::now().since(at) < Duration::from_hours(24));
-                st.late_results.extend((wakes && result).then_some(parent));
+                let new = matches!(entry.timing, ReportTiming::Recovered(at)
+                    if Timestamp::now().since(at) < Duration::from_hours(24));
+                let result = new && entry.status != DelegationStatus::Stopped;
+                st.late_results |= wakes && result;
                 entry.hold = if wakes && (result || super::notice::left_by_restart(&entry)) {
                     st.hold_startup_wake(parent);
                     Hold::UntilOpen
+                } else if wakes && new && super::notice::restarted(&entry) {
+                    st.hold_startup_wake(parent);
+                    Hold::UntilRecovered
                 } else {
                     Hold::ForPerson
                 };
@@ -3216,10 +3251,14 @@ impl Inner {
             self.interest_changed(&st, parent);
             // After a slow read the reopen is over, and nothing else makes this news.
             let over = !matches!(st.away.get(&parent), Some(Away::Reopening(_)));
+            let limits = self.limits();
+            let busy = NoticeEntry::busy_deadline(now, limits.notice_quiet, limits.notice_cap);
             let batch = st.notices.get_mut(&parent).filter(|_| over);
-            if batch.is_some_and(|batch| batch.opened(None)) || st.runs.contains_key(&parent) {
+            if batch.is_some_and(|batch| batch.opened(busy)) || st.runs.contains_key(&parent) {
                 self.arm_notice_locked(&mut st, parent);
             }
+            drop(st);
+            self.repin(parent);
             if page.len() < UNREAD_PAGE as usize {
                 return;
             }
@@ -3338,6 +3377,7 @@ fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {
         timing: ReportTiming::Recovered(result.finished_at),
         busy_steer_at: None,
         hold: Hold::ForPerson,
+        told: None,
     }
 }
 

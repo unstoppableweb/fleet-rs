@@ -883,6 +883,13 @@ impl SessionManager {
         }
     }
 
+    /// What [`Self::set_active_delegates`] set for the live session `id`.
+    #[cfg(test)]
+    pub(crate) fn active_delegates(&self, id: SessionId) -> Option<u32> {
+        let live = self.env.index.live(id)?;
+        Some(live.delegates.load(Ordering::Relaxed))
+    }
+
     /// Tells the live session `id` how many of its delegates are still
     /// active; above zero it is not evicted or idle-parked. No-op for a
     /// session without an actor (its next open asks the hooks again).
@@ -1045,6 +1052,14 @@ impl SessionManager {
             .send_turn_inner(id, input, provenance, request, options.as_ref(), plan)
             .await
             .map(|(turn, _, _)| turn)
+    }
+
+    pub(crate) fn restart_turns(&self) -> &interrupted::RestartTurns {
+        &self.env.restart_turns
+    }
+
+    pub(crate) fn restart_refusal(&self, id: SessionId) -> Option<ServiceError> {
+        self.env.restart_refusal(id)
     }
 
     pub(crate) fn tab_closed(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
@@ -2766,6 +2781,9 @@ impl SessionManager {
     }
 }
 
+/// The refusal of a message that is not the person's before that turn.
+pub(crate) const RESTART_REFUSAL: &str = "Fleet first continues this session after a restart. \
+    Nothing was sent. Send again in a minute.";
 /// The single turn sent after a daemon restart interrupts work.
 pub(crate) const RESTART_CONTINUATION: &str = "The fleet daemon restarted and interrupted your last turn. \
     Continue where you left off. If all of that work was already complete, do not do it again: \

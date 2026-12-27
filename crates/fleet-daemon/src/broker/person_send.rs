@@ -147,6 +147,9 @@ impl Broker {
                     None if error.not_sent && error.message == "hosted_message_in_use" => {
                         return Err(HostedError::MessageIdInUse);
                     }
+                    None if error.message == crate::sessions::RESTART_REFUSAL => {
+                        return Err(HostedError::Continuing);
+                    }
                     state if state.is_some() || error.not_sent => return Err(Refused),
                     _ => return Err(Unconfirmed),
                 },
