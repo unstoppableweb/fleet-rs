@@ -2101,6 +2101,7 @@ async fn a_dropped_worker_on_each_side_of_may_send_settles_the_claim() {
             .with_writer(std::fs::File::create(&output).unwrap())
             .with_ansi(false)
             .finish();
+        tempfile::keep_log_lines();
         tracing::subscriber::with_default(subscriber, || drop(worker));
 
         assert!(!inner.state.lock().mail_claim_is_current(root, token));
@@ -14913,6 +14914,7 @@ async fn cutover_person_restore_outlives_the_caller() {
             .with_writer(std::fs::File::create(&output).unwrap())
             .with_ansi(false)
             .finish();
+        tempfile::keep_log_lines();
         let capture = tracing::subscriber::set_default(subscriber);
         proceed.send(()).unwrap();
         waiting.await.unwrap();
@@ -25773,6 +25775,7 @@ async fn cutover_idle_wait_cap_is_shared_and_reuses_grants() {
         .with_writer(std::fs::File::create(&output).unwrap())
         .json()
         .finish();
+    tempfile::keep_log_lines();
     let capture = tracing::subscriber::set_default(subscriber);
     assert_eq!(sessions.run_idle_park().await, 1);
     let mut protected = Vec::new();
@@ -29885,6 +29888,7 @@ async fn tabs_that_stay_quiet(crash: bool) {
             .with_writer(std::fs::File::create(&output).unwrap())
             .with_ansi(false)
             .finish();
+        tempfile::keep_log_lines();
         let capture = tracing::subscriber::set_default(subscriber);
         rig.kernel.release_startup_wakes().await;
         drop(capture);
@@ -30995,6 +30999,7 @@ async fn the_hold_ends_after_five_minutes_when_recovery_hangs() {
         .with_writer(std::fs::File::create(&output).unwrap())
         .with_ansi(false)
         .finish();
+    tempfile::keep_log_lines();
     let capture = tracing::subscriber::set_default(subscriber);
 
     // The timer of the mail looks at a live and idle session, and does not send.

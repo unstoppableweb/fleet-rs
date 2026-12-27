@@ -288,6 +288,7 @@ async fn malformed_usage_does_not_log_the_credential() {
         .with_env_filter("off,fleet_harness_acp::session=debug")
         .with_writer(log.reopen().unwrap())
         .finish();
+    tempfile::keep_log_lines();
     let _trace = tracing::subscriber::set_default(subscriber);
     let request = dedicated_spec("mock");
     let value = request.credential.as_ref().unwrap().to_env_value();
@@ -436,9 +437,10 @@ async fn dedicated_initialize_error_redacts_the_credential() {
 async fn dedicated_crash_redacts_stderr_before_reporting() {
     let log = tempfile::NamedTempFile::new().unwrap();
     let subscriber = tracing_subscriber::fmt()
-        .with_env_filter("off,fleet_proc::stderr=debug")
+        .with_env_filter("off,fleet_proc::stderr=debug,fleet_harness_acp::connection=debug")
         .with_writer(log.reopen().unwrap())
         .finish();
+    tempfile::keep_log_lines();
     let _trace = tracing::subscriber::set_default(subscriber);
     let request = dedicated_spec("mock");
     let value = request.credential.as_ref().unwrap().to_env_value();
@@ -457,6 +459,7 @@ async fn dedicated_crash_redacts_stderr_before_reporting() {
             && !message.contains(&bare[..16]),
         "unsafe crash error"
     );
+    assert!(log_text(&log).contains("ACP agent initialized"));
     assert!(!log_text(&log).contains(&value), "unsafe stderr log");
     driver.shutdown().await;
 }
@@ -2581,6 +2584,7 @@ async fn configured_peer_request_window_warns_and_uses_isolated_processes() {
         .with_target(false)
         .with_writer(log.reopen().unwrap())
         .finish();
+    tempfile::keep_log_lines();
     let (driver, supervisor) = tracing::subscriber::with_default(subscriber, || {
         driver(vec![
             AcpAgentConfig::new("mock", MOCK)
@@ -5223,6 +5227,7 @@ async fn routed_process_exit_reports_status() {
         .with_env_filter("off,fleet_proc::stderr=debug,fleet_harness_acp::connection=debug")
         .with_writer(log.reopen().unwrap())
         .finish();
+    tempfile::keep_log_lines();
     let _trace = tracing::subscriber::set_default(subscriber);
     let mut old = routed_mock("old");
     old.min_version = Some((1, 5));
@@ -5239,6 +5244,7 @@ async fn routed_process_exit_reports_status() {
     let error = error.expect("crash result");
     assert!(error.contains("exited with code 17"));
     assert!(!error.contains("route-token"));
+    assert!(log_text(&log).contains("ACP agent initialized"));
     assert!(!log_text(&log).contains("route-token"));
     assert!(!log_text(&log).contains("0.0.1"));
     assert!(
@@ -5279,11 +5285,11 @@ async fn acp_routed_error_text_is_fixed_for_mode_changes() {
     const MARKER: &str = "http://127.0.0.1:1/v1/mode-marker";
     let fixed = "protocol error: session/set_mode failed (code -32603)";
     let trace = tempfile::NamedTempFile::new().unwrap();
-    // Fleet trace capture is a weak check because of callsite interest.
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter("fleet=trace")
         .with_writer(trace.reopen().unwrap())
         .finish();
+    tempfile::keep_log_lines();
     let _trace = tracing::subscriber::set_default(subscriber);
     let agent = routed_mock("mode").env("MOCK_MODES", "1");
     let (driver, _) = driver(vec![agent.env("MOCK_SET_MODE_ERROR", MARKER)]);
@@ -5297,6 +5303,7 @@ async fn acp_routed_error_text_is_fixed_for_mode_changes() {
     request.permission_mode = PermissionMode::Plan;
     let reply = open_spec(&driver, request).await.unwrap_err().to_string();
     driver.shutdown().await;
+    assert!(log_text(&trace).contains("ACP agent initialized"));
     assert!(!log_text(&trace).contains(MARKER));
     assert!(reply == fixed, "unexpected mode RPC reply");
 }
@@ -5376,6 +5383,7 @@ async fn menus_hold_no_endpoint_secret_and_a_choice_sends_the_agents_id() {
         .with_env_filter("off,fleet_harness_acp=warn")
         .with_writer(log.reopen().unwrap())
         .finish();
+    tempfile::keep_log_lines();
     let _trace = tracing::subscriber::set_default(subscriber);
     let agent = routed_mock("mock")
         .env("MOCK_COMMANDS", "1")
@@ -5394,6 +5402,7 @@ async fn menus_hold_no_endpoint_secret_and_a_choice_sends_the_agents_id() {
     let review = ("review", "Review [redacted] now", "<[redacted]>");
     assert_eq!(commands, [review]);
     let log = log_text(&log);
+    assert!(log.contains("commands left out"), "{log}");
     assert!(!log.contains("route-token"), "{log}");
 
     let models = driver.models(Some("mock")).await;
