@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5178,7 +5178,6 @@
+                     && pending
+                     && !held
+                     && outcome == StartOutcome::Refused
+-                    && owner.is_none_or(|owner| owner.key.reservation.is_none())
+                 {
+                     // An unconfirmed exit left the owner of this input open.
+                     if self

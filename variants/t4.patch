@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5176,7 +5176,7 @@
+                 // that the sender could see. A charged turn is settled by its exit.
+                 if self.finished
+                     && pending
+-                    && !held
++                    && !held && !scheduled
+                     && outcome == StartOutcome::Refused
+                     && owner.is_none_or(|owner| owner.key.reservation.is_none())
+                 {

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5193,7 +5193,7 @@
+                     // `NotSent` clears the model check. `Refused` asks the harness first.
+                     return Err(StartFailed {
+                         error: CallError::Rejected(ServiceError::from(error).not_sent()),
+-                        outcome: StartOutcome::NotSent,
++                        outcome: StartOutcome::Refused,
+                     });
+                 }
+                 if !pending || self.finished {

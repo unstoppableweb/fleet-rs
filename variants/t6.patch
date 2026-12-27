@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4111,9 +4111,6 @@
+                 }
+             }
+             // The harness ended during the lookup. Nothing is stored yet: the send reopens it.
+-            if self.finished {
+-                return Err(CallError::Gone.into());
+-            }
+             Some(hold)
+         } else {
+             // A compaction applies the current model and effort or is refused.
