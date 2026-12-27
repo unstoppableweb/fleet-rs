@@ -178,7 +178,12 @@ impl Authority {
 #[must_use]
 pub fn authority(body: &RequestBody) -> Authority {
     use RequestBody as R;
+    use fleet_protocol::request::ExtensionAction;
     match body {
+        R::RunExtension(request) => match request.action {
+            ExtensionAction::List | ExtensionAction::Tools { .. } => Authority::Read,
+            ExtensionAction::Call { .. } => Authority::Change,
+        },
         R::StartMcpSignIn { .. }
         | R::WaitMcpSignIn { .. }
         | R::FinishMcpSignIn { .. }
