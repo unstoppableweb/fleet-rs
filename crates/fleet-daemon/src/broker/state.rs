@@ -2483,6 +2483,11 @@ impl State {
         Some(matches!(claim.phase, MailPhase::Submitting { outcome, .. } if outcome != refused))
     }
 
+    pub(super) fn claimed_mail_was_sent(&self, to: SessionId) -> bool {
+        let claim = self.mail_claims.get(&to);
+        claim.is_some_and(|claim| self.claim_was_sent(to, claim.token) == Some(true))
+    }
+
     /// Transfers the prefix to the receipt owner and fences the old worker.
     pub(super) fn transfer_mail(&mut self, to: SessionId, token: Life) -> Option<Life> {
         if !self.mail_claim_is_current(to, token) {

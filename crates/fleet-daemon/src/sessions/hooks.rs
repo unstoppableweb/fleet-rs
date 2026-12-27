@@ -9,6 +9,7 @@
 //! |---|---|
 //! | [`SessionHooks::opened`] | a harness is about to be opened (new or resumed): inject tools, pin |
 //! | [`SessionHooks::open_failed`] | the harness `opened` was called for failed to open |
+//! | [`SessionHooks::start_ended`] | that failure is saved, and the session is `Stopped` or `Failed` |
 //! | [`SessionHooks::turn_started`] | a delegate turn starts, including an unsolicited harness follow-up |
 //! | [`SessionHooks::turn_ended`] | a turn ended and the session is `Idle` again (committed) |
 //! | [`SessionHooks::session_ended`] | a live session left the live set (`Parked`/`Stopped`/`Failed`), or a cold one was stopped |
@@ -380,6 +381,9 @@ pub trait SessionHooks: Send + Sync + 'static {
     fn open_failed(&self, session: SessionId) {
         let _ = session;
     }
+
+    /// The failed open is saved, and the session is stopped or failed: nothing takes its mail.
+    fn start_ended(&self, _session: SessionId) {}
 
     /// A turn started, including an unsolicited harness follow-up.
     fn turn_started(&self, session: SessionId, turn: fleet_core::TurnId, submitted: bool) {
