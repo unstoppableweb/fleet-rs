@@ -608,6 +608,10 @@ Destructive (confirm with the user first):
   waiting peer messages and uncommitted work.
   Without `force`, a file that Git ignores directly in the main folder refuses. Ignored files in
   folders, and the project's kept paths, are deleted without a question.
+  A program that Fleet started before its last restart and that still works in the folder refuses, too.
+  The message names it. Wait until it ends, or tell the person. Do not stop it by its pid, and do not
+  add `force` on your own. No removal stops such a program or one of the person: the note of a removal
+  names up to five that still work in the folder, and where the folder is until Fleet deletes it.
   A Git worktree lock stops ordinary removal. Check the reason before retrying.
   Fleet checks Git status again before the move and reports up to five changed paths.
   Without `force`, commits of a detached `HEAD` that are on no branch, tag, stash or known remote

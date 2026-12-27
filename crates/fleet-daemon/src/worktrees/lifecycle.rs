@@ -6,6 +6,7 @@ use compact_str::CompactString;
 use fleet_core::model::{Project, Worktree, WorktreeCreation, WorktreeState};
 use fleet_core::{OperationId, Slug, Timestamp, WorktreeId};
 use fleet_git::{GitCall, GitError, Priority, mirror, worktree};
+use fleet_proc::holders::ProcessIdentity;
 use fleet_protocol::event::EventBody;
 use fleet_protocol::response::WorktreeEntry;
 use fleet_store::{OperationState, StoreError, WriteCmd};
@@ -60,6 +61,20 @@ pub(super) enum Teardown {
     Checkout(fleet_git::reaper::DirectoryPin),
     /// Trash whatever is in the directory: the caller asked for force.
     Force,
+}
+
+/// At most five programs by name and pid. An earlier fleetd started the first `ours`.
+fn name_programs(programs: &[ProcessIdentity], ours: usize) -> String {
+    let name = |(at, found): (usize, &ProcessIdentity)| {
+        let origin = (at < ours).then_some(", started by Fleet before its last restart");
+        let origin = origin.unwrap_or_default();
+        format!("{} (pid {}{origin})", found.program, found.pid)
+    };
+    let mut names: Vec<String> = programs.iter().take(5).enumerate().map(name).collect();
+    if programs.len() > names.len() {
+        names.push(format!("and {} more", programs.len() - names.len()));
+    }
+    names.join(", ")
 }
 
 /// Outcome of trying to claim a worktree for crash recovery.
@@ -854,6 +869,10 @@ impl Inner {
         } else {
             self.plan_removal(&project, &row).await?
         };
+        let programs = match teardown {
+            Teardown::RowOnly => None,
+            Teardown::Checkout(_) | Teardown::Force => self.programs_in(&row, force).await?,
+        };
         let order = self.order_lock(row.project_id).await;
         // A metadata write may have held the order lock when claim copied
         // the row. Preserve its publication before rewriting the whole row.
@@ -884,8 +903,48 @@ impl Inner {
             .bus
             .publish(EventBody::WorktreeUpserted(removing.clone()));
         drop(order);
-        self.finish_removal(&project, &removing, teardown, Some(row.state))
+        self.finish_removal(&project, &removing, teardown, Some(row.state), programs)
             .await
+    }
+
+    /// Names the programs that still work in the checkout. One that an earlier
+    /// fleetd started (recorded pid and start time) refuses without `force`. Fleet
+    /// signals none: a saved pid is not its child. A later start is not seen.
+    async fn programs_in(&self, row: &Worktree, force: bool) -> ServiceResult<Option<String>> {
+        // One look reads every process, so many removals at once take turns.
+        static LOOKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let turn = LOOKS.acquire().await;
+        let (slug, path) = (&row.slug, row.path.clone());
+        let look = tokio::task::spawn_blocking(move || fleet_proc::holders::look(&path)).await;
+        drop(turn);
+        let mut found = match look {
+            Ok(Ok(found)) if found.is_empty() => return Ok(None),
+            Ok(Ok(found)) => found,
+            failed => {
+                tracing::warn!(worktree = %row.id, ?failed, "could not look for programs");
+                let text = "Fleet could not check if programs still work in the folder of";
+                return Ok(Some(format!("{text} {slug}.")));
+            }
+        };
+        let children = self.deps.supervisor.orphan_registry();
+        let records = children.map_or_else(Vec::new, fleet_proc::OrphanRegistry::inherited);
+        let records: Vec<_> = records.iter().map(|r| (r.pid, r.start_time)).collect();
+        let earlier = |p: &ProcessIdentity| records.contains(&(p.pid, Some(p.start_time)));
+        found.sort_by_key(|program| !earlier(program));
+        let ours = found.partition_point(earlier);
+        if ours > 0 && !force {
+            let names = name_programs(&found[..ours], 0);
+            return Err(ServiceError::conflict(format!(
+                "worktree {slug} was not removed: programs that Fleet started before its last \
+                 restart still work in it: {names}. Wait until they end. With --force Fleet \
+                 removes the folder, and they go on without it"
+            )));
+        }
+        let names = name_programs(&found, ours);
+        Ok(Some(format!(
+            "Programs still work in the folder of {slug}: {names}. Fleet did not stop them, \
+             and they go on."
+        )))
     }
 
     /// Fresh `git status` (the cache may be stale): uncommitted work is
@@ -997,6 +1056,7 @@ impl Inner {
         row: &Worktree,
         teardown: Teardown,
         previous: Option<WorktreeState>,
+        programs: Option<String>,
     ) -> ServiceResult<Option<String>> {
         // An attached checkout is the user's: nothing here may ever trash it,
         // whatever state its row claims to be in.
@@ -1010,6 +1070,7 @@ impl Inner {
         let force = matches!(teardown, Teardown::Force);
         let mut checkout_removed = false;
         let mut registration_cleared = false;
+        let mut moved = None;
         let trashed = match teardown {
             Teardown::RowOnly => Ok(None),
             Teardown::Checkout(_) | Teardown::Force => match self.check_dir(project, row).await {
@@ -1052,6 +1113,7 @@ impl Inner {
                 return Err(ServiceError::conflict(reason));
             }
             Ok(Some(entry)) => {
+                moved = Some(entry.clone());
                 self.reaper.enqueue(entry).await;
             }
             Ok(None) => {}
@@ -1070,6 +1132,7 @@ impl Inner {
                 {
                     Ok(Some(entry)) => {
                         checkout_removed = true;
+                        moved = Some(entry.clone());
                         self.reaper.enqueue(entry).await;
                     }
                     Ok(None) => {}
@@ -1117,7 +1180,7 @@ impl Inner {
             // (a live watcher would recreate its `worktrees/` directory).
             self.drop_watcher(project.id).await;
         }
-        Ok(if registration_cleared {
+        let note = if registration_cleared {
             None
         } else if checkout_removed {
             Some(format!(
@@ -1130,7 +1193,13 @@ impl Inner {
                 row.branch,
                 row.path.display()
             ))
-        })
+        };
+        let place = moved.filter(|_| programs.is_some()).map(|path| {
+            let path = path.display();
+            format!("The folder is now {path}, and Fleet deletes it there.")
+        });
+        let texts: Vec<String> = [programs, place, note].into_iter().flatten().collect();
+        Ok((!texts.is_empty()).then(|| texts.join(" ")))
     }
 
     /// Whether `row.path` is exactly the directory fleet allocates for this
@@ -1369,7 +1438,8 @@ impl Inner {
                         self.mark_failed(&row, reason).await;
                     }
                     Ok(teardown) => {
-                        if let Err(e) = self.finish_removal(project, &row, teardown, None).await {
+                        let ended = self.finish_removal(project, &row, teardown, None, None);
+                        if let Err(e) = ended.await {
                             tracing::warn!(worktree = %row.id, error = %e.message, "could not finish interrupted removal");
                         }
                     }

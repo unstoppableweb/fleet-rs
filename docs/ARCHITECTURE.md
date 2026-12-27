@@ -4239,6 +4239,8 @@ that harness is gone or at its usage limit and costs no model call.
     person or lead and stops nothing. fleet never signals a saved pid. No
     recheck re-reads the registry file: removing it only clears what the
     next start reads.
+  - A worktree removal reads the records, too (`holders::look`): a leftover
+    that works in the checkout refuses it. It signals nothing, also with force.
   - Outside this model (an open follow-up): `holders::sweep`.
   - Kept from the caller checks: the parent walk and the daemon-session test
     that keep agents agents; the shared-session record of earlier terminal
@@ -5416,8 +5418,9 @@ updates instead:
   original record, and a legacy row stays without one. Removal deletes the row:
   creating another checkout of its retained git branch makes a new row with
   fresh attribution.
-- **Worktree remove** (fast, resumable): journal `Removing{op}` → kill
-  processes in sessions bound to it → atomic rename into
+- **Worktree remove** (fast, resumable): with force, stop the sessions and
+  jobs bound to it → look once for programs whose cwd or executable is in the
+  checkout → journal `Removing{op}` → atomic rename into
   `$FLEET_HOME/trash/` → move only its verified, unlocked registration
   (mirror-wide pruning could discard an offline checkout's index, even on another
   branch) → one shared background reaper per trash directory deletes with
@@ -5448,6 +5451,18 @@ updates instead:
   pending delete, rename via `FileRenameInformationEx` into the pinned handle,
   and retry transient sharing or access errors (`32`/`5`). Standalone cleanup
   pins the parent directory and rejects a regular-file root (`NotADirectory`).
+  **The look** (Linux and macOS, `fleet_proc::holders::look`) signals nothing.
+  A program with the pid and the start time of a record that an earlier
+  `fleetd` left in `children.json` is proven Fleet's own. Without force it
+  refuses the removal, before the row or the folder changes. With force, and
+  for each other program (a shell of the person, a command that an agent
+  started, a record that does not match), the removal goes on, and its answer
+  names the program, its pid and the new place of the folder. The look runs on
+  a blocking thread, at most four at a time, without the project's order lock,
+  so other requests go on. It leaves out `fleetd`, its ancestors, its process
+  group and its direct children. If the whole look fails, the removal goes on
+  and says so. A program that starts after the look is not seen. Windows does
+  not look: its agents end with `fleetd`.
   Deletion and repair traverse relative to open directory handles with
   `FILE_OPEN_REPARSE_POINT` (at most 128 open directories, releasing suspended
   sibling batches on descent during deletion and streaming single entries
