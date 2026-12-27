@@ -42,6 +42,7 @@ use sha2::{Digest, Sha256};
 
 use super::env::Env;
 use crate::credentials::{ToolBusy, ToolRetry};
+use crate::ctx::ProcessIdentity;
 use crate::error::ServiceResult;
 use crate::plugins::{Materialized, PluginLease, SelectionChange, Target};
 
@@ -77,6 +78,16 @@ pub(super) struct PluginState {
 }
 
 impl super::SessionManager {
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn extension_binding(&self, id: SessionId) -> Option<(ProcessIdentity, u64)> {
+        let live = self.env.index.live(id)?;
+        let processes = live.harness_identities();
+        let [root] = processes.identities.as_slice() else {
+            return None;
+        };
+        (!processes.unresolved).then_some((*root, live.credential_generation?))
+    }
+
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn extension_scope(
         &self,
@@ -152,8 +163,6 @@ impl super::SessionManager {
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)], bool) -> T,
     ) -> Result<Option<T>, ToolBusy> {
         use crate::ctx::{Caller, Evidence, SessionCaller};
-        use fleet_core::model::PermissionMode::FullAccess;
-
         let Caller::Session(SessionCaller {
             session: Some(id),
             harness: Some(root),
@@ -165,8 +174,27 @@ impl super::SessionManager {
         let Some(generation) = generation else {
             return Ok(None);
         };
+        self.with_full_access_target(
+            retry,
+            (id, root, generation),
+            epoch,
+            managed_mcp,
+            |current, opened, grant, _| use_caller(current, opened, grant),
+        )
+    }
+
+    pub(crate) fn with_full_access_target<T>(
+        &self,
+        retry: &mut ToolRetry,
+        (id, root, generation): (&SessionId, &ProcessIdentity, u64),
+        epoch: u64,
+        managed_mcp: bool,
+        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)], bool, &Session) -> T,
+    ) -> Result<Option<T>, ToolBusy> {
+        use fleet_core::model::PermissionMode::FullAccess;
+
         let credentials = &self.env.deps.credentials;
-        credentials.with_tool_probe(retry, caller, generation, |probed| {
+        credentials.with_bound_probe(retry, id, root, generation, |probed| {
             self.env.index.try_with_live(*id, |live| {
                 if !cfg!(any(target_os = "macos", target_os = "linux"))
                     || (managed_mcp && (!live.tool_grant || !live.fleet_tools))
@@ -196,8 +224,8 @@ impl super::SessionManager {
                         }
                         let opened = &live.plugins.managed_at_open;
                         Some(match selection {
-                            Some(epoch) => use_caller(*epoch, opened, live.tool_grant),
-                            None => use_caller(0, &[], live.tool_grant),
+                            Some(epoch) => use_caller(*epoch, opened, live.tool_grant, session),
+                            None => use_caller(0, &[], live.tool_grant, session),
                         })
                     })
                 })
