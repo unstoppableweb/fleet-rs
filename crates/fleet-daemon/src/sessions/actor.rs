@@ -1634,6 +1634,8 @@ pub(super) struct Actor {
     closing_ancestor: bool,
     /// A turn ended while the close was in progress.
     cut_turn: bool,
+    /// The end of a turn that the agent started itself, until the hooks know it.
+    own_end: Option<super::hooks::Answer>,
     /// The answer of the running turn, handed to the hooks when it ends:
     /// the plan it proposed, else its last non-empty assistant message.
     final_message: Option<ItemId>,
@@ -1871,6 +1873,7 @@ impl Actor {
             closing: None,
             closing_ancestor: false,
             cut_turn: false,
+            own_end: None,
             final_message: None,
             limit_hit: None,
             retry_hint: None,
@@ -1912,6 +1915,8 @@ impl Actor {
     pub(super) async fn run(mut self: Box<Self>) {
         Box::pin(self.begin()).await;
         while !self.finished {
+            // Also after a refused close.
+            self.tell_own_end(self.closing.is_none());
             // Questions are asked and settled on many paths; recount before
             // each message (so also after `begin`, a fault stop and a queued
             // compaction), and publish the row only when the set moved. The
@@ -10322,11 +10327,8 @@ impl Actor {
                     outcome,
                     usage,
                 });
-                if self.closing.is_none()
-                    && let Some(hooks) = self.env.hooks()
-                {
-                    hooks.provider_turn_ended(self.id, self.live.writer_life, None);
-                }
+                self.own_end = Some(None);
+                self.tell_own_end(self.closing.is_none());
                 return;
             }
         } else if self.provider_turn.is_some()
@@ -10777,13 +10779,11 @@ impl Actor {
             .turns_ended
             .fetch_add(1, Ordering::Relaxed);
         let final_message = self.final_message.take();
-        if provider_end
-            && self.closing.is_none()
-            && let Some(hooks) = self.env.hooks()
-        {
+        if provider_end {
             let completed = matches!(outcome, TurnOutcome::Completed);
             let answer = (final_message.filter(|_| completed)).map(|item| (item, background));
-            hooks.provider_turn_ended(self.id, self.live.writer_life, answer);
+            self.own_end = Some(answer);
+            self.tell_own_end(self.closing.is_none());
         }
         if !provider_end
             && !defer_owned_end
@@ -12246,13 +12246,14 @@ impl Actor {
                 let record = row.interrupted.as_ref();
                 record.is_some_and(|record| record.mid_turn && record.continued)
             };
+            let turn_cut = open_turn.is_some() || self.cut_turn || owned.is_some();
             hooks.session_ended(SessionEnd {
                 session: self.id,
                 parent,
                 continued,
                 state: terminal.clone(),
                 ancestor: self.closing_ancestor,
-                turn_cut: open_turn.is_some() || self.cut_turn || owned.is_some(),
+                turn_cut,
                 owned,
                 unused,
                 writer_life: self.live.writer_life,
@@ -12262,9 +12263,21 @@ impl Actor {
             {
                 hooks.uncharged_turn_released(self.id, turn, terminal == SessionState::Parked);
             }
+            self.tell_own_end(terminal == SessionState::Parked && !turn_cut);
         }
         if report_wait && confirmed {
             self.reg.unregister();
+        }
+    }
+
+    /// Gives the end of the agent's own turn to the broker, which then looks at all that waits.
+    /// During a close nothing can start, so it waits until the close is `over`.
+    fn tell_own_end(&mut self, over: bool) {
+        if over
+            && let Some(answer) = self.own_end.take()
+            && let Some(hooks) = self.env.hooks()
+        {
+            hooks.provider_turn_ended(self.id, self.live.writer_life, answer);
         }
     }
 
