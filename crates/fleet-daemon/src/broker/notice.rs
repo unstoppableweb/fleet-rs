@@ -1611,6 +1611,7 @@ impl Inner {
             .runs
             .get(&parent)
             .is_some_and(|run| run.rec.phase == DelegationPhase::Idle && !run.settling)
+            && self.held_may_start(st, parent)
             && let Some((from, text, authority)) = st.take_followup(parent)
         {
             st.enqueue_resume(root, parent, from, text, true, authority);
@@ -1632,6 +1633,33 @@ impl Inner {
         let launched = self.pump(st, root, cap);
         self.publish_waits(st);
         launched
+    }
+
+    /// A held follow-up waits for the end of a turn that the agent started itself, and goes
+    /// behind a message of the person that waits for a slot.
+    fn held_may_start(&self, st: &State, child: SessionId) -> bool {
+        let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, child);
+        let row = self.sessions.live_row(child);
+        !(row.is_some_and(|row| row.state.is_busy()) || st.runs.get(&child).is_some_and(person))
+    }
+
+    /// What held the follow-up of `child` is over: a turn without a slot, or a close.
+    pub(super) fn resume_held(self: &Arc<Self>, child: SessionId) {
+        let mut st = self.state.lock();
+        let run = st.runs.get(&child).filter(|run| {
+            (run.owned_wait.is_some() || run.observed_turn().is_none())
+                && run.reservation.is_none()
+                && !run.settling
+        });
+        if let Some(root) = run.map(|run| run.rec.root)
+            && self.held_may_start(&st, child)
+            && let Some((from, text, authority)) = st.take_followup(child)
+        {
+            st.enqueue_resume(root, child, from, text, false, authority);
+            let launched = self.pump(&mut st, root, self.limits().tree_concurrency_cap());
+            self.publish_waits(&mut st);
+            self.launch(launched);
+        }
     }
 
     // ---- notices held for a parked parent ----------------------------------------
