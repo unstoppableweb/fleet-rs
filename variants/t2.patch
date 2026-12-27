@@ -1,0 +1,30 @@
+Trial 2, on 409d8965 plus fr1453-row.patch: ReadRetry in place of the look.
+Row: a_report_goes_after_a_refused_message_of_the_person, SECOND pass (the message stands in line). The first pass is green.
+Must be red: timed out waiting for the turn with the report
+
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 44c23ab6f..41f9f6f8d 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1483,7 +1483,7 @@ impl Inner {
+         }
+         if run.reservation.is_some() {
+             // A turn of this delegate is being started by someone else.
+-            return Err(Delivery::Later);
++            return Err(Delivery::ReadRetry);
+         }
+         let queue_empty = st.trees.get(&root).is_none_or(|t| t.queue.is_empty());
+         let running = st.trees.get(&root).map_or(0, |t| t.running);
+diff --git a/crates/fleet-daemon/src/broker/person_send.rs b/crates/fleet-daemon/src/broker/person_send.rs
+index 98a2ba278..75211f584 100644
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -655,8 +655,6 @@ impl Inner {
+             let launched =
+                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
+             self.launch(launched);
+-            // A report that came due during this start looks again.
+-            self.arm_notice(child);
+         });
+         if error.not_sent && error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck)
+         {

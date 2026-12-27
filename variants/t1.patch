@@ -1,0 +1,17 @@
+Trial 1, on 409d8965 plus fr1453-row.patch: no look after the undo (the old code).
+Row: a_report_goes_after_a_refused_message_of_the_person, FIRST pass (the message has its slot).
+Must be red: timed out waiting for the turn with the report
+
+diff --git a/crates/fleet-daemon/src/broker/person_send.rs b/crates/fleet-daemon/src/broker/person_send.rs
+index 98a2ba278..75211f584 100644
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -655,8 +655,6 @@ impl Inner {
+             let launched =
+                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
+             self.launch(launched);
+-            // A report that came due during this start looks again.
+-            self.arm_notice(child);
+         });
+         if error.not_sent && error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck)
+         {
