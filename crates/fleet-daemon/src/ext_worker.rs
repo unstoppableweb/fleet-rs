@@ -51,8 +51,10 @@ pub enum End {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum WorkerError {
-    #[error("the extension or a required worker slot is still busy")]
+    #[error("extension busy, try again")]
     Busy,
+    #[error("extension reply check busy (call may have run)")]
+    ReplyBusy,
     #[error("an extension worker of an earlier run is not proven gone")]
     EarlierWorker,
     #[error("the extension worker could not start")]
@@ -421,7 +423,7 @@ impl ExtWorkers {
                         () = self.stop.cancelled() => return Err(ended(End::Stopped)),
                         () = caller.withdrawn() => return Err(WorkerError::Denied { may_have_run: false }),
                         () = tokio::time::sleep_until(limit) => return Err(WorkerError::Busy),
-                        () = changed => caller.before_start(limit).await?,
+                        () = changed => caller.check_until(limit).await?,
                     }
                 }
                 (result, _) => break result?,
@@ -662,12 +664,13 @@ impl Worker {
         };
         let mut state = shared.state.lock();
         let result = state.take(|| {
-            let Some(answer) = answer? else {
-                return Ok(None);
+            let answer = match answer? {
+                Ok(answer) => answer,
+                Err(reason) => return Ok(Err(reason)),
             };
             self.silent()?;
             let good = answer.id == self.id && expected(&request["op"], &answer.reply);
-            good.then_some(Some(answer.reply)).ok_or(End::Protocol)
+            good.then_some(Ok(answer.reply)).ok_or(End::Protocol)
         });
         // The clock of a start runs until the compile ends.
         if result.is_ok() && request["op"] != "begin" && request["op"] != "chunk" {
@@ -677,9 +680,7 @@ impl Worker {
         match result {
             Ok(reply) => {
                 guard.1 = None;
-                reply.ok_or(WorkerError::Denied {
-                    may_have_run: false,
-                })
+                reply
             }
             Err(cause) => Err(error(shared.end(cause), sent)),
         }
@@ -699,7 +700,7 @@ impl Worker {
         request: &Value,
         sent: &mut usize,
         caller: Option<&crate::ext_scope::CallerCheck<'_>>,
-    ) -> Result<Option<Answer>, End> {
+    ) -> Result<Result<Answer, WorkerError>, End> {
         self.silent()?;
         self.id += 1;
         let request = json!({"id": self.id, "request": request});
@@ -715,10 +716,10 @@ impl Worker {
                 let result = check
                     .run(|cx| Pin::new(&mut *stdin).poll_write(cx, &output[..1]))
                     .await;
-                let Some(result) = result else {
-                    return Ok(None);
-                };
-                result
+                match result {
+                    Ok(write) => write,
+                    Err(reason) => return Ok(Err(reason)),
+                }
             } else {
                 stdin.write(&output).await
             };
@@ -745,7 +746,7 @@ impl Worker {
                     return Err(End::Protocol);
                 }
                 return serde_json::from_slice(&frame.payload)
-                    .map(Some)
+                    .map(Ok)
                     .map_err(|_| End::Protocol);
             }
             let count = self.stdout.read_buf(&mut self.input).await;
