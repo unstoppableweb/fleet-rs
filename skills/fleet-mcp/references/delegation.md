@@ -230,6 +230,8 @@ answer, no other turn started and nothing else is open. After the close, such a 
 transcript of the delegate only: you get no notice of it.
 The deadline for the background wait is one hour. Stop can end the wait sooner.
 An owned follow-up cancels the timer. A native turn can delay expiry.
+The hour starts again when the agent completes a turn of its own with an answer and a job is still
+listed. So a delegate that does this at least once an hour runs with no limit: stop it if you do not need it.
 The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send
 without steering returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.

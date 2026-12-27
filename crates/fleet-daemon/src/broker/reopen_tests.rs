@@ -27311,6 +27311,26 @@ async fn the_last_own_turn_closes_the_run_after_the_quiet_time() {
     rig.kernel.shutdown().await;
 }
 
+/// Only a completed own turn starts the hour again. The new hour ends, too.
+#[tokio::test]
+async fn an_own_turn_with_a_job_listed_starts_the_hour_again() {
+    use fleet_core::event::TurnOutcome::{Completed, Interrupted};
+    for (outcome, again) in [(Completed, true), (Interrupted, false)] {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = start_background(&rig, root).await;
+        let epoch = || rig.inner().state.lock().runs[&child].background_epoch;
+        let first = epoch();
+        end_own_turn(&rig, child, "the job goes on", outcome).await;
+        assert!(!quiet_time_ends_run(&rig, child).await);
+        assert_eq!(epoch() != first, again);
+        expire_background(&rig, child);
+        check_timeout(&rig, root, child).await;
+        rig.kernel.shutdown().await;
+    }
+}
+
 /// The store refuses the end because a next own turn started. The repeated end has its answer.
 #[tokio::test]
 async fn a_repeated_end_gives_the_last_answer() {
