@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/open.rs
++++ b/crates/fleet-daemon/src/sessions/open.rs
+@@ -2210,7 +2210,7 @@
+         SessionState::Stopped | SessionState::Failed { .. }
+     );
+     if let Some(hooks) = env.hooks().filter(|_| over) {
+-        hooks.start_ended(session.id);
++        let _ = hooks;
+     }
+     env.bus().publish(EventBody::SessionUpserted(session));
+     Ok(())

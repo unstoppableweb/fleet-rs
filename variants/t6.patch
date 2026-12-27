@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 39fa89768..cbb8d4506 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -915,7 +915,6 @@ impl SessionHooks for Hooks {
+                 *may_have &= sent;
+             }
+             inner.tell_senders(session, mail);
+-            inner.interest_changed(&st, session);
+         }
+     }
+ 
