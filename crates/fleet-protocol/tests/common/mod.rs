@@ -1468,6 +1468,12 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             outside_callers_limited: false,
             earlier_registry_problem: None,
             agent_build_error: None,
+            store_copy: Some(Box::new(fleet_core::store_copy::StoreCopy {
+                path: Some("/home/me/.fleet/copies/fleet.db".into()),
+                taken_at: Some(T0),
+                bytes: Some(21_000_000_000),
+                ..Default::default()
+            })),
         }),
         ResponseBody::Subscribed {
             sub: SubscriptionId(5),
