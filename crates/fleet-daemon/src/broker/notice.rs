@@ -81,6 +81,9 @@ const REPORT_WAIT_RECOVERY_GRACE: Duration = Duration::from_secs(25);
 /// an agent message. A notice that is a turn of its own needs none.
 const HELD_NOTICE_MARK: &str = "[delegate update]";
 
+/// Ends the turn that a message starts in the open run of a delegate.
+pub(super) const OPEN_TASK: &str = "Your own task is still open; the last thing you say goes to the agent that waits for you, so repeat its result if you have one already.";
+
 /// What a delivery attempt came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Delivery {
@@ -473,6 +476,9 @@ impl Inner {
         let Some((mail, token)) = claim else {
             return;
         };
+        if self.queue_mail_turn(session, token) {
+            return;
+        }
         let mut worker = MailWorker {
             inner: Arc::clone(self),
             session,
@@ -488,6 +494,41 @@ impl Inner {
         });
         #[cfg(test)]
         self.gates.mail_spawned.signal(session);
+    }
+
+    /// The sender of the first mail that may start a turn on `session` now.
+    pub(super) fn waking_mail(&self, st: &State, session: SessionId) -> Option<SessionId> {
+        let limit = fleet_core::model::InterruptionCause::UsageLimit;
+        let row = self.sessions.live_row(session)?;
+        let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, session);
+        let held = row.state != SessionState::Idle
+            || row.interrupted.is_some_and(|stop| stop.cause == limit)
+            || st.intents.contains_key(&session)
+            || st.mail_refused.contains(&session)
+            || st.check_followup(session).is_err()
+            || st.runs.get(&session).is_some_and(person);
+        let head = st.mail.get(&session)?.front()?;
+        (!held).then_some(head.from)
+    }
+
+    /// In an owned wait mail needs a slot: gives the claim back and queues a turn that takes it.
+    fn queue_mail_turn(self: &Arc<Self>, session: SessionId, token: Life) -> bool {
+        let mut st = self.state.lock();
+        let Some(run) = st.runs.get(&session).filter(|r| r.owned_wait.is_some()) else {
+            return false;
+        };
+        let root = run.rec.root;
+        st.finish_mail(session, token, true);
+        if self.waking_mail(&st, session).is_some() && !st.retry_blocked(root, session) {
+            if let Some(run) = st.runs.get_mut(&session) {
+                run.wake_queued = true;
+            }
+            st.push_job(root, Job::Wake { parent: session }, false);
+            let cap = self.limits().tree_concurrency_cap();
+            self.launch(self.pump(&mut st, root, cap));
+            self.publish_waits(&mut st);
+        }
+        true
     }
 
     /// `session`'s running turn just entered its native wait: a notice that
@@ -563,6 +604,18 @@ impl Inner {
 
     /// A queued notice turn got its slot.
     pub(super) async fn run_wake(self: Arc<Self>, parent: SessionId, grant: SlotReservationProof) {
+        let mail = self.waking_mail(&self.state.lock(), parent);
+        if let Some(from) = mail {
+            let job = super::state::ResumeJob {
+                retry: None,
+                restart: None,
+                child: parent,
+                from,
+                text: OPEN_TASK.into(),
+                authority: None,
+            };
+            return Box::pin(self.run_resume(job, grant)).await;
+        }
         let (reservation, life, launched) = {
             let mut st = self.state.lock();
             let Some(reservation) = grant
