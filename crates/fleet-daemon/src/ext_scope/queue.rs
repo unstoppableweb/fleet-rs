@@ -32,7 +32,7 @@ pub(super) struct Charge {
 }
 
 pub(super) fn busy() -> ServiceError {
-    ServiceError::new(ErrorCode::ResourceExhausted, "extension queue busy").not_sent()
+    ServiceError::new(ErrorCode::ResourceExhausted, "extension busy, try again").not_sent()
 }
 
 impl Kernel {
@@ -59,6 +59,7 @@ impl Queue {
         'choose: loop {
             let mut choice = None;
             for place in workers.dispatch.iter() {
+                let removed = place.2.notified();
                 if let Ok(mut slot) = Arc::clone(&place.0).try_lock_owned() {
                     Dispatch::remove_ended(&mut slot);
                     let other = slot.as_ref().is_none_or(|held| held.attempt.id != id);
@@ -68,7 +69,10 @@ impl Queue {
                     }
                 } else if place.1.lock().iter().any(|held| held == id) {
                     drop(choice);
-                    drop(place.0.lock().await);
+                    tokio::select! {
+                        _ = place.0.lock() => {}
+                        () = removed => {}
+                    }
                     continue 'choose;
                 }
             }

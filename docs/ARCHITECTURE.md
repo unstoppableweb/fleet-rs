@@ -11753,7 +11753,8 @@ waiters. These limits do not change the deadline of a sent exchange.
 The pool has two dispatch places. Reserve the place for the same extension
 ID, even if it is busy. For a different ID, use an empty place first. If
 neither place is empty, replace the least recently used idle worker.
-If both places are busy, wait for either one. Check again after each wake.
+If both places are busy, wait for either one. When replacement releases
+the old ID, wake the queue head. Check again after each wake.
 Keep the selected place locked from the choice through the job. Thus another
 job cannot use a worker between the idle check and replacement.
 
@@ -11790,7 +11791,13 @@ A busy gate does not mean that the caller lost permission. Release the
 session and credential locks, wait for the gate and check the caller again.
 A sent `open` drains without a later `invoke` for that caller. A sent `invoke`
 drains within its original deadline. Caller loss alone retires no store.
-The caller checks its rights again when it takes the job's reply.
+The caller has three seconds to check its rights when it takes the job's
+reply. This check does not hold dispatch or use the queue deadline.
+If a caller lock stays busy for 50 ms or a change to the authority number
+prevents a decision, do not report a permission failure. Before the first
+byte of `invoke`, return `Busy, try again`. At the reply check, discard the
+reply and report that the check was busy and the call may have run. Do the
+same if that check times out. Do not send the call again.
 
 Before connecting the first client, limit each session to fewer than all 16
 waiting places for an extension. Return `Busy` at that limit. Do not queue a
