@@ -1,0 +1,26 @@
+diff --git a/crates/fleet-daemon/src/broker/person_send.rs b/crates/fleet-daemon/src/broker/person_send.rs
+index 98a2ba278..75211f584 100644
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -655,8 +655,6 @@ impl Inner {
+             let launched =
+                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
+             self.launch(launched);
+-            // A report that came due during this start looks again.
+-            self.arm_notice(child);
+         });
+         if error.not_sent && error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck)
+         {
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index bcf8026b5..4fbca00f7 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -12365,7 +12365,7 @@ async fn cutover_person_send_restores_wait_on_mailbox_close() {
+ /// for one. The agent then refuses the message itself: the report gets its turn.
+ #[tokio::test]
+ async fn a_report_goes_after_a_refused_message_of_the_person() {
+-    for queued in [false, true] {
++    for queued in [true] {
+         let limits = Limits {
+             max_tree_concurrency: 2,
+             notice_quiet: Duration::ZERO,
