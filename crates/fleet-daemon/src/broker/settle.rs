@@ -67,6 +67,8 @@ const STARTUP_WAKE_BUDGET: Duration = Duration::from_secs(30);
 const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
+/// An own turn of the agent can follow the last one at once: a close waits this long for it.
+pub(super) const OWN_TURN_QUIET: Duration = Duration::from_secs(5);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
 const WAIT_OVER: &str = "The one-hour wait was over. This is the delegate's last complete answer.";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
@@ -1291,25 +1293,64 @@ impl Inner {
         }
     }
 
-    /// The answer of the last turn of `child`, if that turn completed, after a line of Fleet.
-    /// `start` is the turn that opened the wait: a job was open at its end.
-    async fn waiting_answer(&self, child: SessionId, start: TurnId) -> Option<(ItemId, String)> {
+    /// The row of `child`, and the answer of its last turn if that turn completed with one.
+    async fn last_answer(&self, child: SessionId) -> Option<(Session, ItemId, String)> {
         let store = &self.deps.store;
         let page = store.read(move |conn| items::page_before(conn, child, None, PROGRESS_SCAN));
         let page = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, page).await;
         let rows = page.ok()?.ok()?.rows;
         // Read after the items: a turn that ended in between has no item here.
         let row = self.sessions.get(child).await.ok()?;
-        let last = row.last_turn?;
+        let last = row.last_turn.as_ref()?;
         (last.outcome == TurnOutcome::Completed).then_some(())?;
         let (item, answer) = rows.iter().rev().map(|row| &row.item).find_map(|item| {
             let own = item.turn == Some(last.turn) && item.parent.is_none();
             Some((item.id, message_text(item).filter(|_| own)?))
         })?;
-        let open = last.turn == start || !row.background.is_empty();
+        let text = truncate_bytes(&answer, MAX_RESULT_EXCERPT).to_owned();
+        Some((row, item, text))
+    }
+
+    /// The last answer of `child` after a line of Fleet.
+    /// `start` is the turn that opened the wait: a job was open at its end.
+    async fn waiting_answer(&self, child: SessionId, start: TurnId) -> Option<(ItemId, String)> {
+        let (row, item, answer) = self.last_answer(child).await?;
+        let open = row.last_turn?.turn == start || !row.background.is_empty();
         let mark = ["", " It may be not final: a job was still open."][usize::from(open)];
         let text = format!("{WAIT_OVER}{mark}\n\n{answer}");
         Some((item, truncate_bytes(&text, MAX_RESULT_EXCERPT).to_owned()))
+    }
+
+    /// The agent ended a turn that it started itself in `run`. If no turn follows in the quiet
+    /// time and nothing is open, the answer of that turn closes the run.
+    pub(super) fn own_turn_ended(self: &Arc<Self>, child: SessionId, run: &mut super::state::Run) {
+        run.own_turns += 1;
+        let ended = run.own_turns;
+        let quiet = tokio::time::sleep(OWN_TURN_QUIET);
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let over = inner.deps.shutdown.run_until_cancelled(quiet).await;
+            let answer = inner.last_answer(child).await.filter(|_| over.is_some());
+            let mut st = inner.state.lock();
+            if let Some((row, item, text)) = answer
+                && let Some(run) = st.runs.get_mut(&child).filter(|run| run.own_turns == ended)
+                && row.state == SessionState::Idle
+                && row.background.is_empty()
+                && row.last_turn.map(|last| last.turn) != run.turn.map(|stamp| stamp.turn)
+                && let Some((_, saved)) = &mut run.wait_completion
+                && saved.status == DelegationStatus::Completed
+            {
+                (saved.item, saved.excerpt) = (Some(item), text);
+                let timer = (run.background_wait).take_if(|wait| wait.phase == ExpiryPhase::Armed);
+                inner.reconcile_parent_wait_locked(&mut st, child);
+                // Something else is open: the hour goes on.
+                if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
+                    run.background_wait = run.background_wait.take().or(timer);
+                }
+            }
+            #[cfg(test)]
+            inner.gates.own_turn_checked.signal(child);
+        });
     }
 
     fn retire_expiry_probe(
@@ -1744,7 +1785,7 @@ impl Inner {
 
     async fn run_settlement(
         self: Arc<Self>,
-        record: Delegation,
+        mut record: Delegation,
         life: Uuid,
         proof: Option<SettlementProof>,
         mut ticket: SettlementTicket,
@@ -1890,14 +1931,14 @@ impl Inner {
             #[cfg(test)]
             inner.gates.settlement_receipt_ready.pause(child).await;
             if verdict == SettlementCommit::Refused
-                && let Some((original, signal)) = waiting
+                && let Some((end, signal)) = waiting
             {
                 failures = failures.saturating_add(1);
                 if failures.is_power_of_two() {
                     tracing::warn!(?generation, failures, "retrying refused wait settlement");
                 }
                 let next =
-                    inner.retry_wait_settlement(&record, original, signal, same_run, &mut backoff);
+                    inner.retry_wait_settlement(&mut record, end, signal, same_run, &mut backoff);
                 let retry = tokio::select! {
                     biased;
                     () = inner.deps.shutdown.cancelled() => None,
@@ -1978,7 +2019,7 @@ impl Inner {
 
     async fn retry_wait_settlement(
         self: &Arc<Self>,
-        record: &Delegation,
+        record: &mut Delegation,
         original: OwnedEnd,
         retry: &tokio::sync::Notify,
         same_run: impl Fn(&super::state::Run) -> bool,
@@ -2009,6 +2050,16 @@ impl Inner {
                 continue;
             };
             let owner = snapshot?;
+            // The own turn that refused the end is over when the row says so. Its answer counts.
+            if (self.sessions.live_row(child)).is_some_and(|row| row.state.is_busy()) {
+                continue;
+            }
+            if let Some((_, item, text)) = self.last_answer(child).await
+                && let Some(result) = record.results.last_mut()
+                && result.status == DelegationStatus::Completed
+            {
+                (result.item, result.excerpt) = (Some(item), text);
+            }
             let awaiting_close =
                 owner.phase == OwnerPhase::WaitExpiring && !self.released_wait(child).await;
             let claim = {

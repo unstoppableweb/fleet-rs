@@ -324,6 +324,7 @@ pub(crate) struct Gates {
     /// An overdue listing, after reading the dropped-report evidence.
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
+    pub(crate) own_turn_checked: crate::test_gate::Gate,
     pub(crate) wake_probing: crate::test_gate::Gate,
     pub(crate) wake_reading: crate::test_gate::Gate,
     pub(crate) before_wake_undo: crate::test_gate::Gate,
@@ -754,6 +755,7 @@ impl SessionHooks for Hooks {
             }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 run.notify_wake_undo();
+                inner.own_turn_ended(session, run);
                 let proof = run.owned_wait?;
                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
                 let wait = run.background_wait.as_mut()?;
