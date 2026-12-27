@@ -3970,7 +3970,11 @@ that harness is gone or at its usage limit and costs no model call.
   refuses the request. Check live receipts before disk and again after waits.
   Apart from a timely Codex refusal, early release of an ordinary key needs
   fenced recovery to prove non-submission and process exit in the same End
-  transaction. Uncharged queue entries create no binding.
+  transaction. An End in the running daemon that proves non-submission only
+  marks the binding `unsent`. A recorded start replaces the mark. Person and
+  hosted sends still treat a marked key as not confirmed. A Slack retry can use
+  it again: the transaction that accepts the retry removes the marked binding
+  of that chat. Uncharged queue entries create no binding.
   One owner per key serializes lookup through queue publication or delivery.
   Check for an earlier start before routing. Holds and steers bind no key.
   Each accepted steer adds the message again, even after a restart. After End,
@@ -12736,8 +12740,9 @@ replace the first command. Fleet refuses a retry if the binding does not match o
 If the reply is not in the in-memory cache, Fleet checks that the original chat is still current and live or parked.
 If the chat stopped or another chat replaced it, Fleet refuses the retry without returning the old chat ID.
 Fleet does not cache the replay reply.
-If the harness refuses a send after Fleet accepted the input, the record can stay. Fleet then refuses
-the same command ID until the record expires. A new Slack message is not affected. Replies carry
+If the harness refuses a send before it takes the message, Fleet marks the record as unsent.
+A retry with the same command ID then starts one turn. If Fleet cannot prove that no attempt was sent,
+the record stays and Fleet refuses the retry. A new Slack message is not affected. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
 `already_applied` confirms that Fleet accepted the command. It omits `delivery` and does not return the turn.
 `rejected` gives a reason instead of IDs.

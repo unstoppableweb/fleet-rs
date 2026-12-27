@@ -16518,6 +16518,52 @@ mod leases {
     }
 
     #[tokio::test]
+    async fn slack_retry_after_a_refused_start_sends_once() {
+        for (refusal, sends) in [
+            ("fake:busy_implement=1", 1),
+            ("fake:busy_implement=2", 1),
+            ("fake:ambiguous_implement=1", 0),
+        ] {
+            Box::pin(check_slack_refusal(refusal, false, sends)).await;
+            Box::pin(check_slack_refusal(refusal, true, sends)).await;
+        }
+    }
+
+    async fn check_slack_refusal(refusal: &str, restart: bool, sends: i64) {
+        let config = FakeConfig::default().with_agent_overrides(Some(refusal));
+        let codex = Arc::new(FocusCodex(FakeDriver::new(config)));
+        let drivers = fake(FakeConfig::default()).with(codex);
+        let provider = Provider::new().await;
+        let rig = wt_rig_at(Limits::default(), drivers, provider.origin.clone()).await;
+        let mut kernel = Arc::clone(&rig.kernel);
+        sign_in(&kernel.deps.canopy).await;
+        slack_settings(&kernel, rig.worktree, true, true).await;
+        let send = async |kernel: &Kernel, text: &str| {
+            let remote = kernel.remote_control();
+            remote.advance_slack_time();
+            let sent = remote.deliver_slack("one", "thread", "msg", text, || true);
+            sent.await
+        };
+        // The fake refuses only this text. The ID, not the text, makes the next send a retry.
+        let refused = send(&kernel, fleet_core::plan::IMPLEMENT_PROMPT).await;
+        assert!(refused.is_err(), "{refusal}: {refused:?}");
+        if restart {
+            kernel = Box::pin(reopen_slack(&kernel, slack_drivers())).await;
+        }
+        let retry = send(&kernel, "hi").await;
+        assert_eq!(retry.is_ok(), sends == 1, "{refusal}, restart {restart}");
+        if let Ok(reply) = &retry {
+            slack_idle(&kernel, reply, None).await;
+        }
+        let store = &kernel.deps.store;
+        store.flush().await.unwrap();
+        let count = "SELECT count(*) FROM turn_inputs";
+        let sent = store.read(move |db| Ok(db.query_row(count, [], |row| row.get::<_, i64>(0))?));
+        assert_eq!(sent.await.unwrap(), sends, "{refusal}, restart {restart}");
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn slack_replay_rechecks_permission_after_a_previous_replay() {
         use fleet_core::Change::Keep;
         let (rig, _provider) = Box::pin(slack_rig()).await;

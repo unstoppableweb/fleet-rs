@@ -2883,6 +2883,60 @@ async fn keyed_input_replays_only_its_receiver_and_request_until_seven_days_afte
 }
 
 #[tokio::test]
+async fn a_send_key_is_free_only_after_a_proved_unsent_end() {
+    use DispatchVerdict::{DefinitelyRefused as Refused, Unknown};
+    use EndEvidence::{DefinitelyUnsent, RestartCessation};
+    let stopped = RestartCessation(DispatchAttempt::First);
+    let unsent = DefinitelyUnsent(Some(DispatchAttempt::First));
+    for (verdict, started, evidence, free) in [
+        (Some(Refused), "never", unsent, true),
+        (Some(Refused), "before the end", unsent, false),
+        (Some(Refused), "after the end", unsent, false),
+        (Some(Unknown), "never", stopped, false),
+        (None, "never", stopped, false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fleet.db");
+        let (store, mut claim) = accepted_dispatch_fixture(&path).await;
+        let turn = claim.turn.turn;
+        let db = Connection::open(&path).unwrap();
+        let bind = "UPDATE broker_delivery_owner_operations SET person_key = zeroblob(32),
+                    person_turn = ?1 WHERE kind = 'accept_input'";
+        assert_eq!(db.execute(bind, [turn.as_uuid()]).unwrap(), 1);
+        for update in [Some(claim.update), verdict.map(DispatchUpdate::Resolve)] {
+            let Some(update) = update else { continue };
+            (claim.operation, claim.update) = (Uuid::now_v7(), update);
+            let change = Write::DispatchOwner(Box::new(claim));
+            write(&store, change).await.unwrap();
+        }
+        let mut end = EndOwner {
+            operation: Uuid::now_v7(),
+            session: claim.session,
+            owner: claim.owner,
+            turn: claim.turn,
+            evidence: unsent,
+            disposition: EndDisposition::Idle,
+        };
+        if evidence != unsent {
+            refused_write(&store, Write::EndOwner(Box::new(end.clone()))).await;
+        }
+        end.evidence = evidence;
+        let start = || write_cmd(&store, WriteCmd::ConfirmPersonStart(claim.session, turn));
+        if started == "before the end" {
+            start().await.unwrap();
+        }
+        let end = Write::EndOwner(Box::new(end));
+        write(&store, end).await.unwrap();
+        if started == "after the end" {
+            start().await.unwrap();
+        }
+        let found = person_wake_session(&db, [0; 32]).unwrap();
+        assert_eq!(found.is_none(), free, "{verdict:?}, started {started}");
+        close(store).await;
+    }
+}
+
+#[tokio::test]
 async fn dispatch_permission_is_exact_and_is_not_reissued_after_restart() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fleet.db");
