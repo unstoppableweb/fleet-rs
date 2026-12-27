@@ -161,7 +161,7 @@ fn private(file: &File, directory: bool) -> io::Result<()> {
     if fleet_core::macos_acl::has_extended_acl(file)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "extended ACL present on private backup state; owner-only mode bits are insufficient",
+            "an extended ACL is present: mode bits do not remove it, `chmod -N` on the folder or file does",
         ));
     }
     Ok(())
