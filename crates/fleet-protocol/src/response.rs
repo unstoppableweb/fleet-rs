@@ -656,7 +656,8 @@ pub struct DaemonStatus {
 pub fn leftover_recovery(fleetd_pid: u32, home: &str) -> String {
     let registry = format!("{}/run/children.json", home.trim_end_matches('/'));
     format!(
-        "To recover: (1) for each `still running` row, check that `ps -o lstart=,command= -p \
+        "To recover, the person does these steps: (1) for each `still running` row, \
+         check that `ps -o lstart=,command= -p \
          <pid>` shows exactly the start time and the program that the row shows, then stop it \
          yourself; never stop a row that cannot be confirmed. The limit lifts by itself within \
          about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a \

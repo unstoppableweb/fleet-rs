@@ -76,8 +76,8 @@ impl Env {
         if crate::endpoints::is_antigravity(&harness) {
             return Err(ServiceError::conflict(
                 "Automatic recovery skipped Antigravity: [antigravity] auto_resume = false. \
-                 Resume it manually, \
-                 or set [antigravity] auto_resume = true and restart fleetd.",
+                 Resume it manually, or set [antigravity] auto_resume = true, \
+                 which applies after the person restarts Fleet.",
             )
             .unsent(crate::error::UnsentCause::AutomaticResumeDisabled));
         }

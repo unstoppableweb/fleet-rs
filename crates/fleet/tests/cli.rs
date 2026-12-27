@@ -6651,7 +6651,7 @@ async fn approval_copies_on_an_older_daemon() {
     let mut old = fleet_protocol::Manifest::current();
     old.features
         .retain(|name| name != "extensions.copies" && name != "extensions.approval_snapshot");
-    let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.";
+    let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the person restarts Fleet.";
     let project = fleet_core::ProjectId::new();
     let id = project.to_string();
     let args = ["project", "plugins", &id, "--disable-extension", "notes"];

@@ -913,7 +913,8 @@ is then out of reach, the send fails.
 
 Update and cancel refuse a send that is no longer pending, and so does a send that starts
 while you change it: exactly one of them wins. `--json` prints the record. Due times print
-in local time with the offset. An older fleetd answers "update it".
+in local time with the offset. An older fleetd answers that
+it works after the person restarts Fleet.
 
 When a session's turn fails on a usage or rate limit (Claude's usage-limit or
 rate-limit rejection, a Claude 429, Codex's `usageLimitExceeded` or `rateLimitExceeded`),
@@ -1535,7 +1536,7 @@ fleet session answer <ses> <req> --dismiss                    # close them all u
   questions` with `delivery` and `questions[]`: `id`, `header`, `prompt`, `input` with its
   `options`, `required`, `secret`), and their answers as `decision: answers`; `fleet session
   show` lists the pending ones under the session, as above.
-- Against an older fleetd, `answer` says to restart it; `approve -m "text"` still answers in
+- Against an older fleetd, `answer` says that it works after the person restarts Fleet; `approve -m "text"` still answers in
   words (one line per question).
 
 ### Plans from the agent
@@ -1749,8 +1750,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   `--no-continue` is given. Shutdown and crash resumes wait for the worktree index if
   the daemon is still loading it. Unlike `session resume`, it reports `resumed`, `continued`,
   `queued` and `failed` ids. It exits non-zero if any resume failed. IDs are full `ses_...` ids.
-  These commands require a `fleetd` that advertises `sessions.interrupted`; update it if the CLI
-  reports that the feature is missing.
+  These commands require a `fleetd` that advertises `sessions.interrupted`. If the CLI
+  reports that the feature is missing, they work after the person restarts Fleet.
   `--cause` (`shutdown`, `crash` or `usage-limit`) filters `list`, `resume` and `dismiss`. With
   `--all`, it selects only sessions with that cause; an id with another cause fails, and the
   command exits 1. It needs a `fleetd` that advertises `sessions.usage_limited`; an older one
@@ -1922,8 +1923,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   `--no-endpoint`, `--speed` or `--mode`. Requires `fleetd` feature `session.handoff`;
   an older daemon is refused locally (it would apply `--model` to the current harness).
   `--force` also requires `session.handoff_named_force`; without it the force is refused
-  before anything is sent ("this daemon cannot limit a force to the tasks you name; restart
-  fleetd after upgrading"), since an older daemon could stop work nobody was shown.
+  before anything is sent ("this older daemon cannot limit a force to the tasks you name; it
+  works after the person restarts Fleet"), since an older daemon could stop work nobody was shown.
 - `fleet session commands <ses>` lists the skills and slash commands the session offers
   (`$name` on Codex). Right after creation it may say "(still discovering)": the agent
   reports them once it has started. Codex lists enabled plugin commands as

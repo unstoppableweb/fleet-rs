@@ -202,7 +202,9 @@ async fn missing_agy_keeps_the_daemon_running_and_the_preset_visible() {
         assert_eq!(antigravity.display_name, "Antigravity");
         assert_eq!(
             antigravity.unavailable_reason.as_deref(),
-            Some("agy executable not found; install agy and restart fleetd")
+            Some(
+                "agy executable not found; Antigravity works after agy is installed and the person restarts Fleet"
+            )
         );
         assert_eq!(acp.default_agent, None);
     }
