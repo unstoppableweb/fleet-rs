@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -134,7 +134,7 @@
+                 inner.gates.ended.pause(event.session).await;
+             }
+             HookEvent::Unsent(followup) => {
+-                let line = inner.state.lock().followup_lines.remove(&followup);
++                let line = inner.state.lock().followup_lines.get(&followup).cloned();
+                 if let Some((sender, _, text)) = line {
+                     inner.told(sender, text, true);
+                 }
