@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-gateway/tests/integration/canopy_parity.rs b/crates/fleet-gateway/tests/integration/canopy_parity.rs
+index ed0bd7628..c6dab029b 100644
+--- a/crates/fleet-gateway/tests/integration/canopy_parity.rs
++++ b/crates/fleet-gateway/tests/integration/canopy_parity.rs
+@@ -185,6 +185,7 @@ async fn client_errors_are_never_replayed_and_routes_without_a_policy_try_once()
+ #[tokio::test]
+ async fn refused_connections_are_retried_then_reported_as_bad_gateway() {
+     let (_port, dead) = dead_addr();
++    assert!(std::net::TcpListener::bind(dead).is_err(), "the port is held");
+     let gw = gateway().await;
+     let mut spec = bearer_spec(format!("http://{dead}"), REAL);
+     spec.retry = Some(fast_retry());
