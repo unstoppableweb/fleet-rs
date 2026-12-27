@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/daily_copy.rs
++++ b/crates/fleet-daemon/src/daily_copy.rs
+@@ -15,7 +15,7 @@
+ 
+ /// The wall clock decides, because timers stand still while the computer sleeps.
+ pub(crate) async fn run(store: Store, at: Time, shutdown: CancellationToken) {
+-    let (mut wait, mut tried) = (SETTLE, None);
++    let (mut wait, mut tried) = (Duration::from_mins(1), None);
+     while let Some(()) = shutdown.run_until_cancelled(tokio::time::sleep(wait)).await {
+         wait = Duration::from_mins(1);
+         if due(&Zoned::now(), at, [store.copier().status().taken_at, tried]) {

@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/store.rs
++++ b/crates/fleet-store/src/store.rs
+@@ -851,7 +851,7 @@
+     pub async fn close(self) -> Result<()> {
+         // First: the view of a copy would block the final checkpoint.
+         let store = self.clone();
+-        tokio::task::spawn_blocking(move || store.copier().end())
++        tokio::task::spawn_blocking(move || drop(store))
+             .await
+             .map_err(|e| StoreError::ReadTask(e.to_string()))?;
+         let (done, wait) = oneshot::channel();

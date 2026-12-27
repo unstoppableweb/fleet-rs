@@ -1,0 +1,14 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -94,10 +94,10 @@
+         if self.stop.load(Relaxed) {
+             return Err(StoreError::Closed);
+         }
+-        self.clean(); // before the look at the free disk
+         let db = self.db.display().to_string();
+         let size = mb(&db);
+         room(&db, size + size / 5 + min_free, LOG_START)?;
++        self.clean();
+         let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+         let mut conn = Connection::open_with_flags(&db, read_only)?;
+ 

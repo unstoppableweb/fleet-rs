@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -118,7 +118,7 @@
+         };
+         conn.progress_handler(1000, Some(ends))?;
+         let done = self.path();
+-        let part = done.with_extension("db.part");
++        let part = done.clone();
+         make_private(&part)?;
+         info!(mb = size, "copy of the store started");
+         let (clock, taken_at) = (Instant::now(), SystemTime::now());

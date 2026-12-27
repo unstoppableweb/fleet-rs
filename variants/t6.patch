@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -144,7 +144,7 @@
+ /// Whether the disk has `need` MB free and the log has at most `max_log` MB.
+ fn room(db: &str, need: u64, max_log: u64) -> Result<()> {
+     let (free, log) = (free_mb(db)?, mb(format!("{db}-wal")));
+-    if free >= need && log <= max_log {
++    if log <= max_log {
+         return Ok(());
+     }
+     Err(StoreError::Refused(format!(

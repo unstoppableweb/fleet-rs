@@ -1,0 +1,13 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -106,9 +106,7 @@
+         let mut looked: Option<Instant> = None;
+         let ends = move || {
+             look();
+-            if stop.load(Relaxed) {
+-                return true;
+-            }
++            let _ = &stop;
+             if looked.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+                 return false;
+             }

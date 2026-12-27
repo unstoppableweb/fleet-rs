@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -159,7 +159,7 @@
+     #[cfg(unix)]
+     {
+         std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+-        std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
++        std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o644);
+     }
+     folder.recursive(true).create(part.with_file_name(""))?;
+     file.write(true).create_new(true).open(part).map(drop)

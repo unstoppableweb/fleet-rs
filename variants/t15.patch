@@ -1,0 +1,13 @@
+--- a/crates/fleet-daemon/src/daily_copy.rs
++++ b/crates/fleet-daemon/src/daily_copy.rs
+@@ -34,6 +34,10 @@
+     let set = now.date().to_datetime(at).to_zoned(now.time_zone().clone());
+     let millis = |time: &Zoned| Timestamp(time.timestamp().as_millisecond());
+     let since = |set: &Zoned| millis(set)..=millis(now);
++    let set = match set {
++        Ok(set) if set > *now => now.date().yesterday().unwrap().to_datetime(at).to_zoned(now.time_zone().clone()),
++        set => set,
++    };
+     set.is_ok_and(|set| set <= *now && !made.iter().flatten().any(|at| since(&set).contains(at)))
+ }
+ 

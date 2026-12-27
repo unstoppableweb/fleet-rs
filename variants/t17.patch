@@ -1,0 +1,10 @@
+--- a/crates/fleet-core/src/store_copy.rs
++++ b/crates/fleet-core/src/store_copy.rs
+@@ -11,6 +11,7 @@
+     /// The finished copy. `None`, like the next two, while there is none.
+     pub path: Option<String>,
+     /// The copy shows the store at this time.
++    #[serde(rename = "at")]
+     pub taken_at: Option<Timestamp>,
+     pub bytes: Option<u64>,
+     /// Why the last copy since the daemon started was refused or ended early.

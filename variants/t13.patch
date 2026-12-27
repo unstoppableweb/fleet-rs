@@ -1,0 +1,12 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -76,8 +76,7 @@
+         self.write(FREE, LOG, || (), File::sync_all)
+             .inspect_err(|error| {
+                 warn!(%error, "no new copy of the store");
+-                *self.failed.lock() = Some((error.to_string(), Timestamp::now()));
+-            })
++                })
+     }
+ 
+     /// `look` runs before each look at the limits: tests wait in it.

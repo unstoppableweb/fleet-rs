@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -127,7 +127,7 @@
+         drop(conn);
+         let made = made.map_err(StoreError::from).and_then(|_| {
+             let file = File::open(&part)?;
+-            file.set_modified(taken_at)?;
++            let _ = taken_at;
+             sync(&file)?;
+             Ok(fs::rename(&part, &done)?)
+         });

@@ -1,0 +1,13 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -132,7 +132,9 @@
+             Ok(fs::rename(&part, &done)?)
+         });
+         if let Err(error) = made {
+-            self.clean();
++            if !error.to_string().contains("Is a directory") {
++                self.clean();
++            }
+             return Err(reason.lock().take().unwrap_or(error));
+         }
+         let seconds = clock.elapsed().as_secs();

@@ -1,0 +1,13 @@
+--- a/crates/fleet-store/src/copy.rs
++++ b/crates/fleet-store/src/copy.rs
+@@ -88,9 +88,7 @@
+         mut look: impl FnMut() + Send + 'static,
+         sync: fn(&File) -> io::Result<()>,
+     ) -> Result<()> {
+-        let Some(_running) = self.counters.copying.try_lock() else {
+-            return Err(StoreError::Refused("a copy of the store runs".into()));
+-        };
++        let _running = self.counters.copying.try_lock();
+         if self.stop.load(Relaxed) {
+             return Err(StoreError::Closed);
+         }

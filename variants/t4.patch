@@ -1,0 +1,12 @@
+--- a/crates/fleet-store/src/checkpoint.rs
++++ b/crates/fleet-store/src/checkpoint.rs
+@@ -415,8 +415,7 @@
+         debug!(?passive, "wal checkpoint");
+         let mut last = passive;
+         // A copy holds its view for minutes: a `RESTART` would only stop the writer.
+-        if !counters.copying.is_locked() && Escalation::wants_restart(passive, policy.restart_pages)
+-        {
++        if Escalation::wants_restart(passive, policy.restart_pages) {
+             match esc.plan(passive, &policy) {
+                 Plan::Skip => debug!(skip = esc.skip, "wal restart backing off"),
+                 Plan::Restart(patience) => match restart(conn, wait, patience) {
