@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use bytes::{Buf as _, BytesMut};
+use compact_str::CompactString;
 use data_encoding::{BASE64, HEXLOWER};
-use fleet_proc::{Child, EnvPolicy, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
+use fleet_proc::{Child, EnvPolicy, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::extension::{
     CHECK_LIMIT, DRAIN_LIMIT, ERRORS, EXCHANGE_LIMIT, KILL_PAUSE, KILL_REPORT, MAX_COMPILES,
     MAX_FRAME, MAX_PROCESS_MEMORY, MAX_WORKERS, START_LIMIT, WATCH_INTERVAL,
@@ -50,7 +51,7 @@ pub enum End {
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum WorkerError {
-    #[error("no extension worker slot is free")]
+    #[error("the extension or a required worker slot is still busy")]
     Busy,
     #[error("an extension worker of an earlier run is not proven gone")]
     EarlierWorker,
@@ -77,17 +78,31 @@ struct Slots {
     workers: Arc<Semaphore>,
     compiles: Arc<Semaphore>,
     compiled: Arc<AtomicBool>,
+    extensions: Arc<Mutex<Vec<CompactString>>>,
+    extension: Option<CompactString>,
 }
 
 impl Slots {
-    fn take(&self) -> Option<Self> {
+    fn take(&self, extension: Option<&CompactString>) -> Option<Self> {
+        let mut extensions = self.extensions.lock();
+        if let Some(id) = extension
+            && extensions.contains(id)
+        {
+            drop(extensions);
+            tracing::warn!(extension = %id, "previous extension worker still holds its slot");
+            return None;
+        }
         let permits = (
             self.workers.try_acquire().ok()?,
             self.compiles.try_acquire().ok()?,
         );
         permits.0.forget();
         permits.1.forget();
+        if let Some(id) = extension {
+            extensions.push(id.clone());
+        }
         Some(Self {
+            extension: extension.cloned(),
             compiled: Arc::default(),
             ..self.clone()
         })
@@ -100,8 +115,12 @@ impl Slots {
     }
 
     fn worker_gone(&self) {
+        let mut extensions = self.extensions.lock();
         self.compile_ended();
         self.workers.add_permits(1);
+        if let Some(id) = &self.extension {
+            extensions.retain(|held| held != id);
+        }
     }
 }
 
@@ -163,6 +182,7 @@ impl Shared {
     /// Records the first cause and returns it without a wait for the signal gate.
     fn end(self: &Arc<Self>, cause: End) -> End {
         let cause = *self.state.lock().ended.get_or_insert(cause);
+        self.stop.cancel();
         let _ = self.kill.send(Arc::clone(self));
         if thread::panicking() {
             self.child.try_kill_tree();
@@ -189,6 +209,8 @@ impl Shared {
 }
 
 fn pace(pid: u32, reported: &mut bool, elapsed: Duration) -> Duration {
+    #[cfg(test)]
+    tests::attempted(pid);
     if !*reported && elapsed >= KILL_REPORT {
         *reported = true;
         tracing::error!(pid, "extension worker does not end; its slot stays taken");
@@ -218,8 +240,8 @@ fn kill_when_ended(ended: &mpsc::Receiver<Arc<Shared>>) {
     let mut kill = || {
         #[cfg(test)]
         tests::before_kill(pid);
-        while shared.child.peak_memory().is_some() {
-            let _ = shared.child.kill_tree();
+        while shared.child.try_exit_kind().is_none() {
+            shared.child.try_kill_tree();
             thread::sleep(pace(pid, &mut reported, started.elapsed()));
         }
     };
@@ -302,6 +324,8 @@ impl ExtWorkers {
                 workers: Arc::new(Semaphore::new(MAX_WORKERS)),
                 compiles: Arc::new(Semaphore::new(MAX_COMPILES)),
                 compiled: Arc::default(),
+                extensions: Arc::default(),
+                extension: None,
             },
             stop,
             start_limit: START_LIMIT,
@@ -315,6 +339,14 @@ impl ExtWorkers {
 
     /// Starts a worker and compiles `component` in it, in at most [`START_LIMIT`].
     pub async fn start(&self, component: &[u8]) -> Result<Worker, WorkerError> {
+        self.start_for(None, component).await
+    }
+
+    pub(crate) async fn start_for(
+        &self,
+        extension: Option<&CompactString>,
+        component: &[u8],
+    ) -> Result<Worker, WorkerError> {
         let deadline = Instant::now() + self.start_limit;
         let ended = |cause| WorkerError::Ended {
             cause,
@@ -328,7 +360,7 @@ impl ExtWorkers {
         }) {
             return Err(WorkerError::EarlierWorker);
         }
-        let slots = self.slots.take().ok_or(WorkerError::Busy)?;
+        let slots = self.slots.take(extension).ok_or(WorkerError::Busy)?;
         let taken = slots.clone();
         // A start that ends early cancels the launch and ends the worker.
         let (workers, stop) = (self.clone(), self.stop.child_token());
@@ -386,10 +418,15 @@ fn launch(
         Ok(())
     });
     // The notice, not the result, says whether a process exists.
+    let released = CancellationToken::new();
     if let Ok(started) = started.try_recv() {
+        let notice = released.clone();
         tokio::spawn(async move {
             if started.reaped.await.is_ok() {
+                #[cfg(test)]
+                tests::before_release(started.pid).await;
                 slots.worker_gone();
+                notice.cancel();
             }
         });
     } else {
@@ -429,6 +466,7 @@ fn launch(
     guard.1 = None;
     Some(Worker {
         shared,
+        released,
         stdin: Some(stdin),
         stdout,
         input: BytesMut::new(),
@@ -463,6 +501,7 @@ fn expected(op: &Value, reply: &Value) -> bool {
 #[derive(Debug)]
 pub struct Worker {
     shared: Arc<Shared>,
+    released: CancellationToken,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     input: BytesMut,
@@ -479,6 +518,14 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    pub(crate) fn ended(&self) -> bool {
+        self.shared.stop.is_cancelled() || self.shared.child.try_exit_kind().is_some()
+    }
+
+    pub(crate) fn end_notice(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.shared.stop.clone().cancelled_owned()
+    }
+
     async fn upload(&mut self, component: &[u8]) -> Result<(), WorkerError> {
         let sha256 = HEXLOWER.encode(&Sha256::digest(component));
         let begin = json!({"op": "begin", "size": component.len(), "sha256": sha256});
@@ -626,11 +673,10 @@ impl Worker {
         }
     }
 
-    /// Closes the input, waits for the exit, then uses the shutdown ladder.
+    /// Closes the input and waits at most one drain interval for the slot.
     pub async fn stop(mut self) {
         self.stdin = None;
-        let _ = tokio::time::timeout(DRAIN_LIMIT, self.shared.child.wait()).await;
-        let _ = self.shared.child.shutdown(ShutdownLadder::default()).await;
+        let _ = tokio::time::timeout(DRAIN_LIMIT, self.released.cancelled()).await;
     }
 }
 

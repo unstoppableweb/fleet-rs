@@ -10624,20 +10624,22 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The same turn carries each unread `completed` or `failed` report of the last 24
     hours: the restart came before its own turn. When the hold of the start ends
     (recovery is over, or 2 minutes after the worktrees are loaded), one log line
-    has the number of tabs in which such a result waits then. It is not the
-    number of turns: a tab that recovery opens later gets its turn and is not
-    counted, and a counted result can also go out with another turn. Recovery
+    says whether Fleet loaded such results until then. It has no number and does
+    not say that a turn started: another turn can take the result first, and a
+    tab that recovery opens later is not in it. Recovery
     does not open a stopped or closed tab, or one at an open usage limit, so its
     results stay unread. A tab whose
     own restart continuation was cut by a second restart is not continued again,
     so it gets this turn too.
-  - *Slow report load.* A reopen waits until its load has read the row of the
-    session: recovery changes that row after the reopen, and the row decides
-    whether the reports wake the tab. This wait for one row has no limit of its
-    own. Only the deadline of the open ends it, where the open has one. Then the
-    reopen waits at most 5 s for the reports. A page that comes after the
-    end of the reopen is news at once (`load_cutover_unread`), and it starts a
-    turn when the hold of the start allows it.
+  - *Slow report load.* A reopen waits at most 5 s for its load. This limit
+    covers the row of the session and the reports. The load is its own task: it
+    goes on after the limit, and also when the open is dropped. The row decides
+    whether the reports wake the tab. When it comes so late that recovery has
+    changed it, only the automatic wake is lost: the reports stay unread and wait
+    for the next turn that takes them. When only the reports come after the end
+    of the reopen, they are news at once (`load_cutover_unread`). They pin the
+    tab and get the fallback time of a busy Codex turn, as other new reports do,
+    and they start a turn when the hold of the start allows it.
   - *Reports at a usage limit.* A turn at an open usage-limit stop fails, but
     its input is accepted, so it would use up the reports that it carries. So a
     tab with such a stop gets no turn for reports. Fleet looks at the start of a
@@ -11519,8 +11521,9 @@ not start a worker or authorize a later write. There is no panel caller.
 **Extension dispatch (2026-12-26).** Before starting a worker or sending data,
 the daemon checks that the encoded tool request fits one frame, including the
 tag and space for the largest request ID. A worker runs one exchange at a time.
-The session keeps the same store while the approval and plugin switch stay
-active and unchanged. The daemon retires a scope before it writes a withdrawal.
+The session keeps its store while the worker and store live and the approval
+and plugin switch stay active and unchanged. The daemon retires a scope before
+it writes a withdrawal.
 If the write fails, the old approval stays in the store but the scope can end.
 The next admission then gets a new scope and an empty worker store. A new
 approval after withdrawal also gets a new, empty store.
@@ -11528,6 +11531,22 @@ The daemon checks the caller and the scope when it writes the first byte of
 `open` or `invoke` and again when it accepts the tool reply. A lower permission
 mode blocks the reply but does not close the store. The daemon never repeats
 a sent call.
+
+An end notice clears the worker and its stores from dispatch, even when idle.
+Dispatch also checks for an end before reuse and after each call. A late notice
+cannot remove a live replacement. A `protocol` reply ends the worker even if
+the caller receives that reply. A failed start returns its reason to that call.
+Only a new call can request another start.
+
+An approved new root of the same extension replaces the old worker between
+calls. The daemon removes the old stores and closes the input. It waits up to
+one second for the worker permit, then requests a kill if necessary. It checks
+the caller again before the new start. A slot reserves the extension ID across
+all versions until the reaper confirms exit, even after dispatch removes the
+worker. A free second slot does not permit overlap. A call before release gets
+`Busy` without running. A warning names the extension that still holds its slot.
+Withdrawal does not interrupt a start in progress. The compile can serve
+another session, but the retired scope cannot open a store.
 
 Withdrawal, close and park retire the scope without waiting for the worker.
 If the first byte has not gone out, the call does not run. Otherwise, the
@@ -11595,10 +11614,11 @@ argument, an empty environment, `/` as its directory and no stderr.
   the worker.
 - **End.** The first cause stays. The daemon answers without a wait for the
   signal gate. Each worker has one kill thread, which starts before the
-  process: without it, no process starts. It kills the process group through
-  the gate until the process is gone, with pauses that grow from 20 ms to 1
-  second. At the first attempt after 30 seconds of elapsed time, the kill thread
-  logs the pid once. This includes time spent waiting for the signal gate.
+  process: without it, no process starts. It checks exit status outside the
+  signal gate. It tries to kill the process group through the gate, with pauses
+  that grow from 20 ms to 1 second. A locked gate skips that attempt, not the
+  next check. At the first attempt after 30 seconds of elapsed time, the kill
+  thread logs the pid once, even if the gate stays locked.
   Its slot stays taken until its exit is confirmed. A dropped start or
   exchange also ends the worker. A daemon stop ends each worker at once.
 - **Order of end and reply.** One place decides, and always in this order. Is

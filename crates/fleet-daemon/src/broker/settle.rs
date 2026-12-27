@@ -3109,10 +3109,8 @@ impl Inner {
 
     async fn hold_cutover_unread(self: &Arc<Self>, parent: SessionId, life: Life) {
         let inner = Arc::clone(self);
-        let (read, row) = oneshot::channel();
-        let scan = tokio::spawn(async move { inner.load_cutover_unread(parent, life, read).await });
-        // The load reads the row before the reopen changes it. Its `Loading` outlives this future.
-        let _ = row.await;
+        // Its own task, so that its `Loading` outlives this future. The limit covers the row too.
+        let scan = tokio::spawn(async move { inner.load_cutover_unread(parent, life).await });
         let _ = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, scan).await;
     }
 
@@ -3133,12 +3131,7 @@ impl Inner {
         }
     }
 
-    async fn load_cutover_unread(
-        self: &Arc<Self>,
-        parent: SessionId,
-        life: Life,
-        read: oneshot::Sender<()>,
-    ) {
+    async fn load_cutover_unread(self: &Arc<Self>, parent: SessionId, life: Life) {
         let _loading = Loading {
             inner: self,
             parent,
@@ -3154,7 +3147,6 @@ impl Inner {
             && matches!(self.sessions.get_optional(parent).await, Ok(Some(row))
             if row.parent.is_none()
                 && row.interrupted.as_deref().is_some_and(|r| !r.mid_turn || r.continued));
-        let _ = read.send(());
         let mut cursor = None;
         let mut delay = REPORT_READ_RETRY_MIN;
         loop {
@@ -3204,7 +3196,7 @@ impl Inner {
                 let result = entry.status != DelegationStatus::Stopped
                     && matches!(entry.timing, ReportTiming::Recovered(at)
                         if Timestamp::now().since(at) < Duration::from_hours(24));
-                st.late_results.extend((wakes && result).then_some(parent));
+                st.late_results |= wakes && result;
                 entry.hold = if wakes && (result || super::notice::left_by_restart(&entry)) {
                     st.hold_startup_wake(parent);
                     Hold::UntilOpen
@@ -3216,10 +3208,14 @@ impl Inner {
             self.interest_changed(&st, parent);
             // After a slow read the reopen is over, and nothing else makes this news.
             let over = !matches!(st.away.get(&parent), Some(Away::Reopening(_)));
+            let limits = self.limits();
+            let busy = NoticeEntry::busy_deadline(now, limits.notice_quiet, limits.notice_cap);
             let batch = st.notices.get_mut(&parent).filter(|_| over);
-            if batch.is_some_and(|batch| batch.opened(None)) || st.runs.contains_key(&parent) {
+            if batch.is_some_and(|batch| batch.opened(busy)) || st.runs.contains_key(&parent) {
                 self.arm_notice_locked(&mut st, parent);
             }
+            drop(st);
+            self.repin(parent);
             if page.len() < UNREAD_PAGE as usize {
                 return;
             }
