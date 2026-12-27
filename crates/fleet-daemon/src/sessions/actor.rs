@@ -1495,6 +1495,7 @@ pub(super) struct Actor {
     provider_unfenced: bool,
     closed_uncharged: Option<TurnId>,
     closing_owned_end: Option<Box<OwnedEnd>>,
+    person_waits: bool,
     report_steer: Option<Box<PendingReportSteer>>,
     unresolved_report_turn: Option<TurnId>,
     acp_mail_receipt: Option<Box<AcpMailReceipt>>,
@@ -1800,6 +1801,7 @@ impl Actor {
             provider_unfenced: false,
             closed_uncharged: None,
             closing_owned_end: None,
+            person_waits: false,
             report_steer: None,
             unresolved_report_turn: None,
             acp_mail_receipt: None,
@@ -2761,6 +2763,9 @@ impl Actor {
                 self.answer_by_person = c.by_person;
                 let result = self.respond(c.request, c.decision, c.origin).await;
                 self.answer_by_person = true;
+                if result.is_ok() && c.by_person {
+                    self.tell_next_word(false);
+                }
                 let _ = c.reply.send(result);
             }
             Command::Close(c) => {
@@ -2785,6 +2790,11 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                     return;
                 }
+                // A caller that Fleet cannot place can be a person.
+                self.person_waits = matches!(
+                    policy,
+                    ClosePolicy::RequestPark(OpenOrigin::Person | OpenOrigin::Unknown)
+                );
                 let policy = if let ClosePolicy::RequestPark(origin)
                 | ClosePolicy::Restart(origin) = policy
                 {
@@ -10824,6 +10834,9 @@ impl Actor {
     /// planning; the session is ending: withdrawn), with a notice saying why
     /// when `notice` is given.
     fn settle_async_questions(&mut self, reason: Unanswered, notice: Option<&str>) {
+        if reason == Unanswered::RepliedInChat {
+            self.tell_next_word(false);
+        }
         self.refresh_shutdown_before_drain();
         let (asked, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.approvals)
             .into_iter()
@@ -11985,6 +11998,7 @@ impl Actor {
         // Otherwise, and for a plan with no transcript item to read it back
         // from, it is withdrawn with the notice.
         let keeps_plans = self.failed.is_none() && self.live.resumable.load(Ordering::Relaxed);
+        self.person_waits |= !self.approvals.is_empty();
         // Kept plans stay listed by the live entry until it is gone (`end`),
         // so a read between the state change and then still finds them,
         // also while a cut turn is being closed.
@@ -12247,6 +12261,9 @@ impl Actor {
                 record.is_some_and(|record| record.mid_turn && record.continued)
             };
             let turn_cut = open_turn.is_some() || self.cut_turn || owned.is_some();
+            if self.person_waits {
+                hooks.person_has_next_word(self.id, true);
+            }
             hooks.session_ended(SessionEnd {
                 session: self.id,
                 parent,
@@ -12278,6 +12295,12 @@ impl Actor {
             && let Some(hooks) = self.env.hooks()
         {
             hooks.provider_turn_ended(self.id, self.live.writer_life, answer);
+        }
+    }
+
+    fn tell_next_word(&self, waits: bool) {
+        if let Some(hooks) = self.env.hooks() {
+            hooks.person_has_next_word(self.id, waits);
         }
     }
 
