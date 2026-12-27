@@ -10782,7 +10782,7 @@ impl Actor {
             && let Some(hooks) = self.env.hooks()
         {
             let completed = matches!(outcome, TurnOutcome::Completed);
-            let answer = (final_message.filter(|_| completed)).map(|item| (item, background));
+            let answer = final_message.filter(|_| completed);
             hooks.provider_turn_ended(self.id, self.live.writer_life, answer);
         }
         if !provider_end
