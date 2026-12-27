@@ -701,12 +701,14 @@ impl Inner {
                 SeedTry::Seeded(cloned) => (cloned, Some(seed.clone())),
                 SeedTry::Fallback(note) => {
                     tracing::warn!(project = %id, "{note}");
-                    (self.clone_from_url(&clone_source, mirror_path).await?, None)
+                    let cloned = self.clone_from_url(&clone_source, mirror_path).await;
+                    (cloned.map_err(|error| after_seed(&note, error))?, None)
                 }
             },
             Seeding::Missing(note) => {
                 tracing::warn!(project = %id, "{note}");
-                (self.clone_from_url(&clone_source, mirror_path).await?, None)
+                let cloned = self.clone_from_url(&clone_source, mirror_path).await;
+                (cloned.map_err(|error| after_seed(note, error))?, None)
             }
             Seeding::Off => (self.clone_from_url(&clone_source, mirror_path).await?, None),
         };
@@ -1228,10 +1230,11 @@ impl Inner {
             Some(SeedTry::Seeded(cloned)) => (cloned, Origin::Seeded),
             Some(SeedTry::Fallback(note)) => {
                 tracing::warn!(project = %id, "{note}");
-                self.set_step(id, PrepareStep::Cloning, Change::Set(note))
+                self.set_step(id, PrepareStep::Cloning, Change::Set(note.clone()))
                     .await;
+                let cloned = self.clone_from_url(&clone_source, mirror_path).await;
                 (
-                    self.clone_from_url(&clone_source, mirror_path).await?,
+                    cloned.map_err(|error| after_seed(&note, error))?,
                     Origin::FellBack,
                 )
             }
@@ -3191,6 +3194,12 @@ fn clone_error(e: &GitError) -> ServiceError {
         GitError::InvalidInput(m) => ServiceError::invalid(m.clone()),
         other => ServiceError::internal(format!("git: {other}")),
     }
+}
+
+/// The seed was no help and the URL failed too: the error says both.
+fn after_seed(note: &str, mut error: ServiceError) -> ServiceError {
+    error.message = format!("{note} {}", error.message);
+    error
 }
 
 /// A project row, as stored.
