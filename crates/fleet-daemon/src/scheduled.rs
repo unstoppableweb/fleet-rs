@@ -2442,6 +2442,9 @@ impl ScheduledSendService {
             None
         };
         let person_creator = matches!(send.creator, Some(ScheduledCreator::Person));
+        let mut input = send.input.clone();
+        let automatic = is_automatic_usage_retry(send);
+        input.meta.set_automatic_continue(automatic);
         self.sessions
             .send_turn_scheduled_guarded(
                 &ctx,
@@ -2449,8 +2452,7 @@ impl ScheduledSendService {
                 // The person's words only when the person is the recorded
                 // creator; an agent's, the system's or an unknown creator's
                 // (a legacy record) are fleet's.
-                send.input
-                    .clone()
+                input
                     .from_origin(if person_creator {
                         fleet_core::handoff::InputOrigin::Person
                     } else {

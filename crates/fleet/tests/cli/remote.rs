@@ -101,8 +101,14 @@ fn messaging_raise_names_who_gets_the_level() {
     let slack = ["remote", "messaging", "channel", "slack"];
     let warning = "Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.";
     let mut expected = fleet.json(&["remote", "messaging"]);
-    let line = format!("{warning}\n");
-    for mode in ["accept_edits", "full_access", "ask"] {
+    let price = "After you raise this level, Fleet continues interrupted work by itself on this computer only while the Slack level is Full Access. Else you send a message to go on.";
+    let running = "Work that already runs goes on. Stop it by hand if you do not want that.";
+    for (mode, advice) in [
+        ("accept_edits", price),
+        ("full_access", price),
+        ("accept_edits", running),
+        ("ask", running),
+    ] {
         let args = [&slack[..], &["--permission-mode", mode, "--json"]].concat();
         let result = fleet.output(&args);
         assert!(result.status.success());
@@ -110,16 +116,40 @@ fn messaging_raise_names_who_gets_the_level() {
         let settings: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(settings, expected);
         let stderr = String::from_utf8(result.stderr).unwrap();
-        let message = if mode == "ask" { "" } else { line.as_str() };
+        let message = if mode == "ask" {
+            format!("{advice}\n")
+        } else {
+            format!("{warning}\n{advice}\n")
+        };
         assert_eq!(stderr, message, "JSON warning: {mode}");
     }
     let output = fleet.ok(&[&slack[..], &["--permission-mode", "full_access"]].concat());
     assert!(output.contains(warning), "Slack raise warning");
+    assert!(output.contains(price));
+    assert!(
+        fleet
+            .ok(&[&slack[..], &["--enabled", "off"]].concat())
+            .contains(running)
+    );
+    assert!(
+        fleet
+            .ok(&["remote", "messaging", "master", "off"])
+            .contains(running)
+    );
     let edit = fleet.output(&[&slack[..], &["--model", "small", "--json"]].concat());
     assert!(edit.status.success() && edit.stderr.is_empty());
     let help = fleet.ok(&[&slack[..], &["--help"]].concat());
     let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(words.matches(warning).count(), 2);
+    for args in [
+        vec!["remote", "disable", "--json"],
+        vec!["canopy", "logout", "--force", "--json"],
+    ] {
+        let result = fleet.output(&args);
+        assert!(result.status.success());
+        assert!(serde_json::from_slice::<Value>(&result.stdout).is_ok());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(running));
+    }
 }
 
 #[test]

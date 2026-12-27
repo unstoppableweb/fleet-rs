@@ -9,6 +9,7 @@ use std::{
 use fleet_core::{
     SessionId, Timestamp, TurnId,
     event::{Notice, Provenance, Severity, TurnInput},
+    handoff::InputOrigin,
     model::{HarnessKind, InterruptionCause, Session, SessionState},
 };
 use fleet_protocol::{
@@ -272,13 +273,13 @@ impl Env {
             .reopen_interrupted(id, at, false, (ctx, origin), guard.as_ref())
             .await?;
         self.check_recovery_harness(&reopened.session, Some(reopened.live))?;
+        let mut input = TurnInput::generated_text(super::RESTART_CONTINUATION, InputOrigin::Fleet);
+        let automatic = origin == OpenOrigin::Scheduler;
+        input.meta.set_automatic_continue(automatic);
         let (turn, ..) = self
             .send_turn_inner(
                 id,
-                TurnInput::generated_text(
-                    super::RESTART_CONTINUATION,
-                    fleet_core::handoff::InputOrigin::Fleet,
-                ),
+                input,
                 Provenance::System,
                 OpenRequest::new(&wait, &ctx.cancel, origin),
                 None,

@@ -2449,12 +2449,13 @@ Sign in with the same account to use the raise again. A new raise replaces it. S
 `accept_edits` permits edits and commands in the workspace without approval.
 With `full_access`, a Slack message that reaches this computer can run any command with your account without approval.
 Everyone who can start a turn from your Slack channel gets this level. After a restart of Fleet, a message that was being sent can run a second time.
+After the first raise on this computer, automatic restart continuations, usage retries and delegate retries require active Slack Full Access in all chats, even those without Slack. All Slack links must belong to the current account and origin. If Fleet cannot confirm this, it leaves a notice in the chat. Send a message to go on.
 When the Slack limit drops, Fleet refuses new Fleet-started turns above it in the chat, its delegates, and chats or forks made by its agents, including recovery, retries and scheduled messages.
 If Fleet drops a queued agent message because of this limit, the sender gets one `held_turn_not_sent` notice with the reason. If an earlier attempt may have delivered it, the notice is `delivery_unknown` instead.
 If Slack is set up and Fleet cannot identify the calling agent's session, the new chat runs at Ask. Fleet retains a `slack_caller_unknown` warning in that chat.
 If this Ask limit prevents automatic recovery, Fleet does not retry the same interruption at the next restart.
 A running turn may finish. Lower the chat mode or send your own message from the app or CLI on this computer (an external MCP bridge is not exempt). A fork you make yourself in the app or CLI keeps its mode.
-With `--json`, a successful change to `accept_edits` or `full_access` prints this warning on stderr only.
+With `--json`, warnings about the Slack level and running work go to stderr only.
 Stdout contains one settings object.
 Fleet checks the hosted Slack client, not the Slack author.
 Fleet refuses a send above the limit. It does not change an existing chat's mode.

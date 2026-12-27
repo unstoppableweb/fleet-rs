@@ -30,7 +30,7 @@ use fleet_relay::{
     DeviceId, Identity,
     pairing::{self, PairingSecret},
 };
-use fleet_store::{Store, WriteCmd};
+use fleet_store::{Store, WriteCmd, kv};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
@@ -50,6 +50,7 @@ const PAIRING_TTL: Duration = Duration::from_secs(180);
 const MAX_PENDING: usize = 16;
 
 const SLACK_OFF: &str = "This computer isn't listening for Slack mentions yet.";
+const SLACK_RAISED: &str = "remote.slack-raised";
 const MISSING: &str = "Slack target worktree is not available on this computer.";
 const RATE: &str = "Slack message rate limit reached. Try again shortly.";
 const REFUSED: &str = "Slack message could not be delivered.";
@@ -404,6 +405,7 @@ struct StoredMessaging {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct SlackLevel {
+    raised: bool,
     account: Option<String>,
     mode: MessagingMode,
     storage_unavailable: bool,
@@ -524,6 +526,7 @@ pub struct RemoteService {
     tasks: TaskTracker,
     inner: Mutex<Inner>,
     slack_level: Mutex<SlackLevel>,
+    slack_links: Arc<tokio::sync::RwLock<u64>>,
     run: watch::Sender<Option<RemoteRun>>,
     name: watch::Sender<String>,
 }
@@ -552,6 +555,7 @@ impl RemoteService {
         let messaging = load(&store, format!("remote.messaging/{}", origin.key()))
             .await?
             .unwrap_or_default();
+        let flag = store.read(|db| kv::get(db, SLACK_RAISED)).await;
         let pins: Vec<PinRecord> =
             load::<Vec<StoredPin>>(&store, format!("remote.devices/{}", origin.key()))
                 .await?
@@ -584,6 +588,7 @@ impl RemoteService {
             commit: tokio::sync::Mutex::new(()),
             slack_imported: tokio::sync::Mutex::new(false),
             slack_level: Mutex::default(),
+            slack_links: Arc::default(),
             roots: crate::worktrees::ledger::KeyedLocks::default(),
             tasks: TaskTracker::new(),
             run: watch::channel(None).0,
@@ -615,6 +620,7 @@ impl RemoteService {
                 stopped: false,
             }),
         });
+        service.slack_level.lock().raised = !matches!(flag, Ok(None));
         let importer = Arc::clone(&service);
         service.tasks.spawn(async move {
             let _ = importer.import_slack_roots().await;
@@ -720,8 +726,17 @@ impl RemoteService {
             None => vec![],
         };
         let key = format!("remote.slack-owner/{id}");
-        self.store.write(WriteCmd::PutKv { key, value }).await?;
-        Ok(())
+        self.write_link(WriteCmd::PutKv { key, value }).await
+    }
+
+    async fn write_link(&self, write: WriteCmd) -> ServiceResult<()> {
+        let (links, store) = (Arc::clone(&self.slack_links), self.store.clone());
+        self.finish(async move {
+            let mut revision = links.write().await;
+            *revision += 1;
+            store.write(write).await.map(|_| ()).map_err(Into::into)
+        })
+        .await
     }
 
     async fn slack_configured(&self) -> bool {
@@ -765,14 +780,14 @@ impl RemoteService {
         Ok(clamped)
     }
 
-    pub(crate) async fn slack_turn_gate(
-        self: &Arc<Self>,
+    async fn turn_account(
+        &self,
         root: SessionId,
         binding: &mut Option<(String, String)>,
         mode: fleet_core::model::PermissionMode,
-    ) -> Option<SlackGate> {
+    ) -> Result<Option<String>, SlackGate> {
         if mode.within(fleet_core::model::PermissionMode::Ask) {
-            return None;
+            return Ok(None);
         }
         if binding.is_none() {
             let key = format!("remote.slack-owner/{root}");
@@ -781,13 +796,13 @@ impl RemoteService {
                 .read(move |conn| fleet_store::kv::get(conn, &key))
                 .await
             {
-                Ok(None) => return None,
-                Ok(Some(bytes)) if bytes.is_empty() => return Some(SlackGate::fixed(false)),
+                Ok(None) => return Ok(None),
+                Ok(Some(bytes)) if bytes.is_empty() => return Err(SlackGate::fixed(false)),
                 Ok(Some(bytes)) => bytes,
-                Err(_) => return Some(SlackGate::fixed(true)),
+                Err(_) => return Err(SlackGate::fixed(true)),
             };
             let Ok(record) = serde_json::from_slice(&bytes) else {
-                return Some(SlackGate::fixed(true));
+                return Err(SlackGate::fixed(true));
             };
             *binding = Some(record);
         }
@@ -795,14 +810,68 @@ impl RemoteService {
             .as_ref()
             .filter(|(o, _)| o.as_str() == self.origin.key())
         else {
-            return Some(SlackGate::fixed(false));
+            return Err(SlackGate::fixed(false));
         };
-        let (remote, account) = (self.clone(), account.clone());
+        Ok(Some(account.clone()))
+    }
+
+    pub(crate) async fn slack_turn_gate(
+        self: &Arc<Self>,
+        root: SessionId,
+        binding: &mut Option<(String, String)>,
+        mode: fleet_core::model::PermissionMode,
+        automatic: bool,
+    ) -> Option<SlackGate> {
+        let account = match self.turn_account(root, binding, mode).await {
+            Ok(None) if !automatic => return None,
+            Ok(account) => account,
+            Err(gate) => return Some(gate),
+        };
+        let checked = automatic.then(|| self.slack_level.lock().clone());
+        let mut revision = None;
+        if let Some(level) = checked.as_ref().filter(|l| l.raised) {
+            let active = level.account.clone().unwrap_or_default();
+            let full = level.mode == MessagingMode::FullAccess;
+            if !full || active.is_empty() || level.storage_unavailable {
+                return Some(SlackGate::fixed(level.storage_unavailable));
+            }
+            let expected = (self.origin.key().to_owned(), active);
+            revision = Some(*self.slack_links.read().await);
+            let valid = self
+                .store
+                .read(move |db| {
+                    for (_, bytes) in kv::entries_with_prefix(db, "remote.slack-owner/")? {
+                        if bytes.is_empty()
+                            || serde_json::from_slice::<(String, String)>(&bytes)? != expected
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    for (key, bytes) in kv::entries_with_prefix(db, "remote.slack/")? {
+                        let map: SlackThreads = serde_json::from_slice(&bytes)?;
+                        if key != format!("remote.slack/{}", expected.0)
+                            || map.keys().any(|a| a != &expected.1)
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })
+                .await;
+            if !matches!(valid, Ok(true)) {
+                return Some(SlackGate::fixed(valid.is_err()));
+            }
+        }
+        let remote = self.clone();
         let unreadable = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&unreadable);
         let gate: CommitGate = Arc::new(move |submit| {
             let level = remote.slack_level.lock();
-            if !mode.within(level.limit_for(&account)) {
+            let changed = level.raised && checked.as_ref().is_some_and(|old| old != &*level);
+            let links = remote.slack_links.try_read().ok();
+            let stale = revision.is_some_and(|rev| links.as_deref() != Some(&rev));
+            let denied = |name: &str| !mode.within(level.limit_for(name));
+            if changed || stale || account.as_deref().is_some_and(denied) {
                 flag.store(level.storage_unavailable, Ordering::Release);
                 return false;
             }
@@ -1418,7 +1487,8 @@ impl RemoteService {
             if next == owner.inner.lock().messaging {
                 return Ok(owner.get_remote_messaging());
             }
-            if let Err(error) = owner.save("messaging", &next).await {
+            let raise = next.settings.channels["slack"].mode() != MessagingMode::Ask;
+            if let Err(error) = owner.persist("messaging", &next, raise).await {
                 let inner = owner.inner.lock();
                 if (!next.settings.master || !next.settings.channels["slack"].enabled)
                     && !inner.auth_storage_unavailable
@@ -1569,12 +1639,14 @@ impl RemoteService {
     }
 
     fn publish_level(&self, inner: &Inner) {
+        let mut level = self.slack_level.lock(); // Lock order: inner -> slack_level -> fork_claim.
         let next = SlackLevel {
+            raised: level.raised
+                || inner.messaging.settings.channels["slack"].mode() != MessagingMode::Ask,
             account: inner.account().map(str::to_owned),
             mode: inner.active_slack_mode(),
             storage_unavailable: inner.auth_storage_unavailable,
         };
-        let mut level = self.slack_level.lock(); // Lock order: inner -> slack_level -> fork_claim.
         let prev = std::mem::replace(&mut *level, next.clone());
         let dropped = (!prev.storage_unavailable && next.storage_unavailable)
             || (prev.account.is_some() && prev.account != next.account)
@@ -1713,13 +1785,23 @@ impl RemoteService {
     }
 
     async fn save<T: Serialize + Sync>(&self, kind: &str, value: &T) -> ServiceResult<()> {
+        self.persist(kind, value, false).await
+    }
+
+    async fn persist(&self, kind: &str, value: &impl Serialize, raise: bool) -> ServiceResult<()> {
         let value = serde_json::to_vec(value)
             .map_err(|_| ServiceError::internal("Remote Control state could not be encoded"))?;
+        let key = format!("remote.{kind}/{}", self.origin.key());
+        let mut write = WriteCmd::PutKv { key, value };
+        if raise {
+            let key = SLACK_RAISED.into();
+            write = WriteCmd::Batch(vec![write, WriteCmd::PutKv { key, value: vec![] }]);
+        }
+        if kind == "slack" {
+            return self.write_link(write).await;
+        }
         self.store
-            .write(WriteCmd::PutKv {
-                key: format!("remote.{kind}/{}", self.origin.key()),
-                value,
-            })
+            .write(write)
             .await
             .map_err(|_| ServiceError::internal("Remote Control state could not be saved"))?;
         Ok(())

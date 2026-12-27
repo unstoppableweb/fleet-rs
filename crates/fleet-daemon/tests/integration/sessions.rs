@@ -15648,6 +15648,137 @@ mod leases {
     }
 
     #[tokio::test]
+    async fn slack_raise_applies_to_local_restart_continuations() {
+        for case in [
+            "never_raised",
+            "unreadable_flag",
+            "ask",
+            "accept_edits",
+            "full_access",
+            "off",
+            "during_dispatch",
+            "owner",
+            "origin",
+            "threads",
+            "unreadable",
+        ] {
+            let (rig, provider) = slack_rig().await;
+            let kernel = &rig.kernel;
+            sign_in(&kernel.deps.canopy).await;
+            kernel
+                .remote_control()
+                .set_remote_control(Some(true), None)
+                .await
+                .unwrap();
+            slack_settings(kernel, rig.worktree, true, true).await;
+            match case {
+                "never_raised" => {}
+                "unreadable_flag" => {
+                    rusqlite::Connection::open(&kernel.deps.paths.db)
+                        .unwrap()
+                        .execute(
+                            "INSERT INTO kv (key, value) VALUES ('remote.slack-raised', 'unknown')",
+                            [],
+                        )
+                        .unwrap();
+                }
+                "ask" => {
+                    set_slack_mode(kernel, "accept_edits").await;
+                    set_slack_mode(kernel, "ask").await;
+                }
+                "accept_edits" => set_slack_mode(kernel, "accept_edits").await,
+                "off" => {
+                    set_slack_mode(kernel, "full_access").await;
+                    slack_settings(kernel, rig.worktree, false, true).await;
+                }
+                _ => set_slack_mode(kernel, "full_access").await,
+            }
+            let ctx = RequestCtx::internal();
+            let mut req = rig.create_in_worktree(None);
+            req.harness = HarnessRef::new(HarnessKind::Codex);
+            let id = kernel.sessions.create(&ctx, req).await.unwrap().id;
+            kernel
+                .sessions
+                .send_turn(&ctx, id, TurnInput::text("!wait"))
+                .await
+                .unwrap();
+            wait_for("running", || async {
+                kernel.sessions.in_native_wait(id).then_some(())
+            })
+            .await;
+            let kernel = reopen_slack(kernel, slack_drivers()).await;
+            let origin = provider.origin.key();
+            let other = SessionId::new();
+            match case {
+                "owner" | "origin" => {
+                    let account = if case == "origin" {
+                        ("another-origin", "remote-person")
+                    } else {
+                        (origin, "other")
+                    };
+                    write_fixture_kv(
+                        &kernel,
+                        format!("remote.slack-owner/{other}"),
+                        serde_json::to_vec(&account).unwrap(),
+                    )
+                    .await;
+                }
+                "threads" => {
+                    write_fixture_kv(
+                        &kernel,
+                        format!("remote.slack/{origin}"),
+                        serde_json::to_vec(&serde_json::json!({"other":{"thread":other}})).unwrap(),
+                    )
+                    .await;
+                }
+                "unreadable" => {
+                    write_fixture_kv(&kernel, format!("remote.slack/{origin}"), vec![0]).await;
+                }
+                _ => {}
+            }
+            let sessions = &kernel.sessions;
+            let recover = Box::pin(sessions.resume_interrupted(
+                &ctx,
+                &kernel.broker,
+                vec![id],
+                false,
+                true,
+                true,
+            ));
+            let result = if case == "during_dispatch" {
+                let (checked, release) = sessions.dispatch_pause().arm(id);
+                let lower = async {
+                    tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+                    set_slack_mode(&kernel, "ask").await;
+                    release.send(()).unwrap();
+                };
+                tokio::join!(recover, lower).0
+            } else {
+                recover.await
+            }
+            .unwrap();
+            if matches!(case, "never_raised" | "full_access") {
+                assert_eq!(result.continued, vec![id]);
+                kernel.shutdown().await;
+                continue;
+            }
+            assert!(result.continued.is_empty(), "{case}");
+            assert_eq!(result.failed[0].session, id);
+            let items = sessions
+                .transcript(id, PageRequest::default())
+                .await
+                .unwrap()
+                .items;
+            let notice = items.iter().any(|item| {
+                matches!(&item.body, ItemBody::Notice(n) if n.code == "slack_level_ended"
+                    && n.message.contains("Full Access") && n.message.contains("Send a message"))
+            });
+            assert!(notice, "{case}");
+            kernel.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
     async fn slack_restart_after_ask() {
         let (rig, _provider, id) = raised_slack("!wait").await;
         let kernel = reopen_slack(&rig.kernel, slack_drivers()).await;
@@ -15698,9 +15829,20 @@ mod leases {
     async fn slack_usage_retry_after_ask() {
         use fleet_core::{Timestamp, scheduled::ScheduledState};
         use fleet_daemon::scheduled::ScheduledUpdate;
-        for prompt in ["!limit 100\n!fail limit", "ready"] {
-            let (rig, _provider, id) = raised_slack(prompt).await;
+        for prompt in ["!limit 100\n!fail limit", "ready", "local"] {
+            let (rig, _provider, mut id) = raised_slack(prompt).await;
             let kernel = &rig.kernel;
+            if prompt == "local" {
+                let ctx = RequestCtx::internal();
+                let mut req = rig.create_in_worktree(None);
+                req.harness = HarnessRef::new(HarnessKind::Codex);
+                id = kernel.sessions.create(&ctx, req).await.unwrap().id;
+                kernel
+                    .sessions
+                    .send_turn(&ctx, id, TurnInput::text("!limit 100\n!fail limit"))
+                    .await
+                    .unwrap();
+            }
             let queue = &kernel.scheduled;
             let due = || Timestamp(Timestamp::now().0 + 500);
             let send = if prompt == "ready" {

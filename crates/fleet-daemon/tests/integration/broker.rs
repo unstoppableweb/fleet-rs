@@ -11366,6 +11366,49 @@ async fn base_branch_tools_bind_scope_and_require_explicit_clear() {
 
 // ---- usage limits ---------------------------------------------------------------
 
+#[tokio::test]
+async fn slack_level_applies_to_automatic_delegate_retries() {
+    let provider = crate::remote_state::Provider::new().await;
+    let rig = rig_with(DaemonConfig {
+        limits: limits().into(),
+        fetch_interval: Duration::from_hours(24),
+        canopy_origin: provider.origin.clone(),
+        delegate_retries: true,
+        ..DaemonConfig::default()
+    })
+    .await;
+    crate::remote_state::sign_in(&rig.kernel.deps.canopy).await;
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    let raise = crate::remote_state::slack_mode("accept_edits");
+    Box::pin(rig.kernel.handle(&ctx, raise)).await.unwrap();
+    let root = rig.root("fake").await;
+    let args = json!({"prompt":"!fail-retry 503", "description":"retry"});
+    let (out, failed) = rig.host_call(root.id, "fleet_delegate", args).await;
+    assert!(!failed, "{out}");
+    let child = id_of(&out, "delegate");
+    wait_for("delegate waiting for retry", || async {
+        let rec = rig.delegation(root.id, child).await;
+        (rec.phase == DelegationPhase::Idle && rec.status == DelegationStatus::Running)
+            .then_some(())
+    })
+    .await;
+    let delay = fleet_daemon::scheduled::short_retry_delay(1, child);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(delay.cast_unsigned())).await;
+    tokio::time::resume();
+    let notice = wait_for("automatic continuation notice", || async {
+        rig.notices(child, "slack_level_ended")
+            .await
+            .into_iter()
+            .next()
+    })
+    .await;
+    assert!(notice.contains("Send a message"));
+    assert_eq!(rig.user_texts(child).await.len(), 1);
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delegation_run_that_fails_on_a_usage_limit_gets_no_scheduled_resume() {
     let rig = rig_with(DaemonConfig {

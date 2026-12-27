@@ -477,6 +477,7 @@ async fn logout(ctx: &Ctx, client: &Client, force: bool) -> Result<()> {
         .canopy_sign_out(force)
         .await
         .context("sign out of Canopy")?;
+    crate::out::note(super::remote::LOWER);
     if ctx.json {
         json(&result)?;
     } else if result.revoked {

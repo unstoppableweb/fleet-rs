@@ -12777,6 +12777,8 @@ It sends a device update when the name changes.
 - The sealed vault entry `canopy/<origin key>/relay-identity` stores the Ed25519 PKCS#8 identity key.
   The first enable creates the identity. Later enables keep it.
 
+The `remote.slack-raised` flag applies to the whole computer. Fleet saves it in the same transaction as a Slack mode above `ask` and never clears it. If the save fails, the raise does not take effect. If Fleet cannot read the flag, it treats it as set.
+
 The OS keychain must be available to seal or read the identity key.
 If storage is unavailable, `get_remote_control` reports `enabled: false` and
 `state: {kind: error, reason: storage_unavailable}`.
@@ -13253,12 +13255,13 @@ controller code over the stub relay.
   Delegates share that root. A fork made by the local person in the app or CLI has no binding and keeps its mode; a fork or new chat made by an agent (or an MCP bridge fork) copies the binding, or falls back to Ask if no record can be read. When Fleet cannot identify the calling agent session, the new chat falls back to Ask (with a retained `slack_caller_unknown` warning) only when Slack is set up.
   When the Slack limit drops, or Remote Control, the messaging master switch, or the Slack channel turns off, Fleet refuses new Fleet-started turns above it, including recovery, retries, scheduled messages and queued agent messages (which also apply the current Slack level of their sender's root at turn time). A missing or unreadable level or an unreadable record means Ask; a missing record means no check.
   An empty owner record sets a fixed Ask limit. If this limit prevents a restart continuation, Fleet clears that interruption. If Fleet cannot read the record, it keeps the interruption for a retry.
+  After a raise, automatic restart continuations, usage retries and delegate retries require active Slack Full Access, even in chats without Slack. Fleet cannot always identify who started interrupted work. It checks all Slack owner records and thread maps for the current account and origin, then checks the level again at dispatch. If Fleet cannot confirm Full Access for all links, it retains a notice in the chat. Send a message to go on.
   A running turn may finish (a harness can also start a follow-up turn on its own before Fleet sees it). For Fleet-started turns, only direct local input from the person in the app or CLI keeps the chat's mode without this check; an external MCP bridge is not exempt.
   Omitted fields keep their values. A command cannot set and clear the same field.
   Every remote command accepts `--json`.
   `fleet remote status` and Remote Control changes return the full `RemoteControl` object.
   All `fleet remote messaging` commands return the full `RemoteMessaging` object.
-  With `--json`, a successful change to `accept_edits` or `full_access` prints the Slack warning on stderr only.
+  The CLI explains automatic continuation on a raise and says how to stop running work on a decrease or switch-off. With `--json`, warnings go to stderr only.
   Stdout contains one settings object.
   Devices returns an array.
   Pair first returns `{link, expires_at}` as one JSON line.

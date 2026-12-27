@@ -443,6 +443,7 @@ enum Authorship {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct MetaFields {
+    automatic_continue: bool,
     origins: Vec<InputOrigin>,
     echo: Option<ItemId>,
     copies: Vec<crate::attachment::paths::PreparedAttachment>,
@@ -453,6 +454,15 @@ struct MetaFields {
 }
 
 impl InputMeta {
+    pub fn set_automatic_continue(&mut self, automatic: bool) {
+        self.fields().automatic_continue = automatic;
+    }
+
+    #[must_use]
+    pub fn automatic_continue(&self) -> bool {
+        self.0.as_ref().is_some_and(|m| m.automatic_continue)
+    }
+
     #[must_use]
     pub fn held_settings(&self) -> Option<&HeldSettings> {
         self.0.as_deref()?.held_settings.as_ref()
