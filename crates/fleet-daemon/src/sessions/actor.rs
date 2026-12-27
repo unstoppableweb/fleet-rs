@@ -10558,7 +10558,7 @@ impl Actor {
         self.env.turn_end_pause.pause(self.id).await;
         let harness_limit = if known { self.limit_hit.take() } else { None };
         if let TurnOutcome::Failed { message, .. } = &mut outcome
-            && message == TurnOutcome::ASSISTANT_TEXT_LIMIT
+            && (message == TurnOutcome::ASSISTANT_TEXT_LIMIT || provider_end && delegate)
             && let Some(reset) = harness_limit.and_then(|limit| limit.resets_at)
             && let Ok(time) = jiff::Timestamp::from_second(reset)
         {

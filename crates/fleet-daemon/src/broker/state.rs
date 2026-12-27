@@ -423,6 +423,9 @@ pub(crate) struct Run {
     pub(crate) background_epoch: u64,
     /// A person has the next word since the session parked (`person_has_next_word`).
     pub(super) person_waits: bool,
+    /// The last turn that a look over the idle runs saw, and the quiet looks since then.
+    pub(super) seen_turn: Option<TurnId>,
+    pub(super) quiet_looks: u8,
     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
     pub(crate) dropped_reports: HashMap<Key, DroppedReport>,
 }
@@ -564,6 +567,8 @@ impl Run {
             background_wait: None,
             background_epoch: 0,
             person_waits: false,
+            seen_turn: None,
+            quiet_looks: 0,
             dropped_reports: HashMap::new(),
         }
     }
