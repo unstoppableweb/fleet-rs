@@ -851,7 +851,7 @@ impl Inner {
     where
         Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
     {
-        use std::io::ErrorKind::NotFound;
+        use std::io::ErrorKind::{NotADirectory, NotFound};
         let Some(path) = seed_from else {
             return Ok(Seeding::Off);
         };
@@ -886,7 +886,9 @@ impl Inner {
                 Self::check_candidates(git, &git_path, true, dirs, canonicalize_candidate).await?;
                 Ok(Seeding::Use(canon))
             }
-            Err(e) if e.kind() != NotFound => Err(seed_refusal_err(path, &e)),
+            Err(e) if e.kind() != NotFound && (REFUSAL_IS_FINAL || e.kind() != NotADirectory) => {
+                Err(seed_refusal_err(path, &e))
+            }
             Err(e) => Ok(Seeding::Missing(format!(
                 "The local clone at {} cannot be used as a git seed ({e}); cloning from the network instead.",
                 path.display()
@@ -954,7 +956,7 @@ impl Inner {
     {
         let res = match resolve_path(seed.to_path_buf()).await {
             Ok(s) => seed_fn(s).await,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if !REFUSAL_IS_FINAL || e.kind() == std::io::ErrorKind::NotFound => {
                 Err(SeedError::Unusable(e.to_string()))
             }
             Err(e) => {
@@ -964,7 +966,7 @@ impl Inner {
         };
         let error = match res {
             Ok(cloned) => return SeedTry::Seeded(cloned),
-            Err(SeedError::Git(GitError::InvalidInput(msg))) => {
+            Err(SeedError::Git(GitError::InvalidInput(msg))) if REFUSAL_IS_FINAL => {
                 cleanup().await;
                 return SeedTry::Refused(Box::new(ServiceError::invalid(msg)));
             }
@@ -1240,17 +1242,21 @@ impl Inner {
         let Prepared { clone_source, .. } =
             prepare_on(&self.deps.git, project.source.clone(), self.fleet_dirs()).await?;
         remove_dir_blocking(mirror_path).await;
-        let seed = self
-            .resolve_seed(&project.source, seed_of(&project))
-            .await?;
+        let stored = seed_of(&project);
+        let seed = self.resolve_seed(&project.source, stored).await;
         let attempt = match seed {
-            Seeding::Off => None,
-            Seeding::Use(path) => Some(self.try_seed(&clone_source, &path, mirror_path).await),
-            Seeding::Missing(note) => Some(SeedTry::Fallback(note)),
+            Ok(Seeding::Off) => None,
+            Ok(Seeding::Use(path)) => Some(self.try_seed(&clone_source, &path, mirror_path).await),
+            Ok(Seeding::Missing(note)) => Some(SeedTry::Fallback(note)),
+            Err(err) if REFUSAL_IS_FINAL => return Err(stored_seed_refusal(stored, err)),
+            Err(err) => Some(SeedTry::Fallback(format!(
+                "The stored seed cannot be used ({}). Cloning from the URL instead.",
+                err.message
+            ))),
         };
         let (cloned, origin) = match attempt {
             Some(SeedTry::Seeded(cloned)) => (cloned, Origin::Seeded),
-            Some(SeedTry::Refused(err)) => return Err(*err),
+            Some(SeedTry::Refused(err)) => return Err(stored_seed_refusal(stored, *err)),
             Some(SeedTry::Fallback(note)) => {
                 tracing::warn!(project = %id, "{note}");
                 self.set_step(id, PrepareStep::Cloning, Change::Set(note.clone()))
@@ -2268,6 +2274,8 @@ enum Seeding {
     Missing(String),
 }
 
+const REFUSAL_IS_FINAL: bool = cfg!(windows);
+
 /// The outcome of trying to build a mirror from a seed.
 #[derive(Debug)]
 enum SeedTry {
@@ -2700,6 +2708,16 @@ fn ordinary_git_path_with(
         ));
     }
     Ok(ordinary)
+}
+
+fn stored_seed_refusal(seed: Option<&Path>, mut err: ServiceError) -> ServiceError {
+    let pre = seed
+        .map(|p| p.display().to_string())
+        .filter(|s| !err.message.contains(s))
+        .map_or_else(String::new, |s| format!("{s}: "));
+    let fix = "fix the folder and retry, or remove the project in Fleet and add it again";
+    err.message = format!("{pre}{}; {fix}", err.message);
+    err
 }
 
 fn seed_refusal_err(path: &Path, e: &std::io::Error) -> ServiceError {
@@ -4942,7 +4960,16 @@ mod tests {
             .clone_registered(pid, &mp)
             .await
             .unwrap_err();
-        assert!(ret.message.contains("dot or space"), "{ret}");
+        let (sb_s, rec) = (
+            stored_bad.display().to_string(),
+            "remove the project in Fleet and add it again",
+        );
+        assert!(
+            ret.message.contains("dot or space")
+                && ret.message.contains(&sb_s)
+                && ret.message.contains(rec),
+            "{ret}"
+        );
         assert_eq!(
             k.projects.get(pid).await.unwrap().local_repo,
             Some(stored_bad)
@@ -5026,5 +5053,16 @@ mod tests {
         }
         std::fs::write(&cf, "# [include]\n[core]\nbare = false\n").unwrap();
         assert!(git_path_for(&canon).await.is_ok());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_try_seed_keeps_url_fallback_on_permission_and_invalid_input() {
+        let (p, u) = (Path::new("/tmp/seed"), "https://example.invalid/repo.git");
+        let nope = |_| async { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) };
+        let perm = Inner::try_seed_with(u, p, nope, |_| async { panic!() }, || async {}).await;
+        let bad = |_| async { Err(SeedError::Git(GitError::InvalidInput("bad".into()))) };
+        let inv = Inner::try_seed_with(u, p, |d| async move { Ok(d) }, bad, || async {}).await;
+        assert!(matches!(perm, SeedTry::Fallback(_)) && matches!(inv, SeedTry::Fallback(_)));
     }
 }
