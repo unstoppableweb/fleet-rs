@@ -1592,9 +1592,10 @@ impl Inner {
 
     /// Starts a queued follow-up turn on an existing delegate.
     ///
-    /// A conflict does not fail the delegate: it means the session is busy
-    /// with another turn (the follow-up then continues when that turn ends)
-    /// or is momentarily opening (retried).
+    /// A conflict means that the session is busy with another turn (the
+    /// follow-up is then held for the end of that turn) or is momentarily
+    /// opening (retried). It fails the delegate only if the tries are over, or
+    /// if the start of a new run is stored and cannot wait for the turn.
     pub(super) async fn run_resume(
         self: Arc<Self>,
         job: ResumeJob,
@@ -1881,6 +1882,8 @@ impl Inner {
                     // meanwhile: send it all.
                     if let Some(held) = again {
                         (from, text, authority) = *held;
+                        #[cfg(test)]
+                        self.gates.resume_taken.pause(child).await;
                     }
                     conflicts += 1;
                     if !self.pause_resume_retry(deadline, RESUME_RETRY_PAUSE).await {
@@ -1968,14 +1971,17 @@ impl Inner {
         }
         if !self.closing() {
             let child = attempt.key.child;
-            let st = self.state.lock();
-            if st
-                .runs
-                .get(&child)
-                .is_some_and(|run| attempt.can_send(run) && run.pending_end.is_none())
-            {
+            let mut st = self.state.lock();
+            if st.runs.get(&child).is_some_and(|run| attempt.can_send(run)) {
                 if let Some((_, authority)) = &st.runs[&child].retry_sender {
                     self.fail_unsent(child, &authority.followups);
+                }
+                if st.runs[&child].pending_end.is_some() {
+                    // That end ends a run that waits. A reopen keeps it only when the slot is free.
+                    if st.runs[&child].owned_wait.is_some() {
+                        self.launch(self.undo_wake_locked(&mut st, child, attempt.reservation));
+                    }
+                    return true;
                 }
                 self.settle_locked(
                     st,
@@ -2167,7 +2173,8 @@ impl Inner {
                 }
                 self.publish_run_update(&mut st, child);
                 if unused {
-                    self.launch(self.undo_wake_locked(&mut st, child, attempt.reservation));
+                    // Nothing counts these refusals, so what waits in line goes first.
+                    self.launch(self.undo_wake_at(&mut st, child, attempt.reservation, false));
                     return Conflict::Done;
                 }
             }

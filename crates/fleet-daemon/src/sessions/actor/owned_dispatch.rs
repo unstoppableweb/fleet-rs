@@ -167,9 +167,9 @@ impl Actor {
         .then_some(current.key)
     }
 
-    /// The store refuses an end when the owner changed between the read and the write. The mark of
-    /// the turn lets only one change through: the end of the run that has a slot. If the start of
-    /// the turn was refused, there is no mark, and more changes can come. So an end has five tries.
+    /// The store refuses an end when the owner changed between the read and the write: the run with
+    /// the slot can end then. If the start of the turn was refused, more changes can come. So an
+    /// end has five tries.
     pub(super) async fn write_provider_fence(&mut self, turn: TurnId, ended: bool) -> bool {
         for _ in 0..if ended { 5 } else { 1 } {
             if self.try_provider_fence(turn, ended).await {
@@ -177,7 +177,7 @@ impl Actor {
             }
         }
         if ended {
-            tracing::error!(session = %self.id, %turn, "an ended turn is not stored: the session stays busy");
+            tracing::error!(session = %self.id, %turn, "an ended turn is not stored: an open session stays busy");
         }
         false
     }

@@ -28223,7 +28223,7 @@ async fn a_follow_up_that_joined_a_refused_start_is_told() {
     expiry_follow_up(&rig, root, child).await.unwrap();
     native_end(&rig, child, busy.provider).await;
     rig.actor_idle(child).await;
-    let (sending, _go) = rig.inner().gates.resume_sending.arm(child);
+    let (sending, _go) = rig.inner().gates.resume_taken.arm(child);
     busy.decide.send(()).unwrap();
     tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
     native_start(&rig, child).await;
@@ -28372,6 +28372,10 @@ async fn a_later_follow_up_stays_behind_a_held_one() {
     let turn = native_start(&rig, child).await;
     follow_up(&rig, root, child, "first").await;
     native_end(&rig, child, turn).await;
+    let now = json!({"delegate": child, "message": "now", "if_busy": "reject"});
+    let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+    let refused = host.call(ctx, "fleet_delegate_message", now).await.text;
+    assert!(refused.contains("that delegate is working"), "{refused}");
     follow_up(&rig, root, child, "second").await;
     release_retry_holder(&rig, holder).await;
     let texts = wait_for("the message of the parent", async || {
@@ -28379,6 +28383,108 @@ async fn a_later_follow_up_stays_behind_a_held_one() {
     })
     .await;
     assert_eq!(texts[1..], ["from the person", "first\n\nsecond"]);
+    rig.kernel.shutdown().await;
+}
+
+/// The first follow-up has its slot, but its worker did not begin yet. The second one stays behind
+/// it, also when an own turn then refuses the first one.
+#[tokio::test]
+async fn a_follow_up_that_has_its_slot_stays_first() {
+    let (rig, root, child) = job_over(1).await;
+    let inner = rig.inner();
+    let slots = |used| inner.state.lock().trees.get_mut(&root).unwrap().running = used;
+    slots(1);
+    follow_up(&rig, root, child, "first").await;
+    slots(0);
+    let first = inner.pump(&mut inner.state.lock(), root, 1);
+    assert_eq!(first.len(), 1);
+    let sent = follow_up(&rig, root, child, "second").await;
+    assert_eq!(sent["delivery"], "queued_behind_current_run");
+    let turn = native_start(&rig, child).await;
+    let (finished, _end) = inner.gates.resume_finished.arm(child);
+    inner.launch(first);
+    mail_step("the slot is back", finished).await.unwrap();
+    native_end(&rig, child, turn).await;
+    assert_answered(&rig, root, child, "first\n\nsecond").await;
+}
+
+/// An own turn refuses the start of a follow-up, and is over when the slot comes back. Another
+/// delegate waits for the only slot. It goes first.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_refused_start_goes_behind_a_delegate_in_line() {
+    let (rig, root, child) = job_over(1).await;
+    let gates = &rig.inner().gates;
+    let (claimed, send) = gates.followup_wake_claimed.arm(child);
+    let (refused, _wait) = gates.wake_waiting.arm(child);
+    let (restored, go) = gates.wake_restored.arm(child);
+    let (read, decide) = gates.resume_conflict_read.arm(child);
+    follow_up(&rig, root, child, "first").await;
+    mail_step("the claim", claimed).await.unwrap();
+    let args = json!({"agent": "fake:chunks=1,steer=1", "prompt": "!wait"});
+    let out = rig.tool(root, "fleet_delegate", args).await;
+    let other: SessionId = out["delegate"].as_str().unwrap().parse().unwrap();
+    let turn = native_start(&rig, child).await;
+    send.send(()).unwrap();
+    mail_step("the refusal", refused).await.unwrap();
+    native_end(&rig, child, turn).await;
+    mail_step("the wait is back", restored).await.unwrap();
+    let next = native_start(&rig, child).await;
+    go.send(()).unwrap();
+    mail_step("the look", read).await.unwrap();
+    native_end(&rig, child, next).await;
+    decide.send(()).unwrap();
+    wait_for("the other delegate", async || {
+        let row = rig.kernel.sessions.get(other).await.ok()?;
+        row.state.is_busy().then_some(())
+    })
+    .await;
+    assert_eq!(rig.user_texts(child).await.len(), 1);
+    release_retry_holder(&rig, other).await;
+    assert_answered(&rig, root, child, "first").await;
+}
+
+/// A follow-up is held, because the person waits for the slot. The harness refuses a stop. Before
+/// its caller hears that, a slot is free, and the line refuses the person. The follow-up starts.
+#[tokio::test]
+async fn a_refused_stop_starts_a_follow_up_that_the_person_held_back() {
+    let rig = Rig::with(Limits {
+        max_tree_concurrency: 1,
+        ..quiet()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    let agent = "fake:chunks=1,steer=1";
+    let child = start_background_with(&rig, root, agent).await;
+    clear_background(&rig, child).await;
+    let holder = rig.delegate(root, agent, "!wait").await;
+    drop(retry_person_send_input(&rig, child, "from the person"));
+    let queued = |count| rig.kernel.broker.tree_stats(root).queued == count;
+    wait_for("the person waits", async || queued(1).then_some(())).await;
+    let turn = native_start(&rig, child).await;
+    follow_up(&rig, root, child, "first").await;
+    native_end(&rig, child, turn).await;
+    *refusal.lock() = Some(child);
+    let (asked, go) = rig.inner().gates.stop_refused.arm(child);
+    let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+    let stop = host.call(ctx, "fleet_delegate_stop", json!({"delegate": child}));
+    let meanwhile = async {
+        mail_step("the refused stop", asked).await.unwrap();
+        release_retry_holder(&rig, holder).await;
+        wait_for("the line is empty", async || queued(0).then_some(())).await;
+        go.send(()).unwrap();
+    };
+    let (stopped, ()) = tokio::join!(stop, meanwhile);
+    let answer = stopped.text;
+    assert!(answer.contains("close not accepted"), "{answer}");
+    wait_for("the message of the parent", async || {
+        let texts = rig.user_texts(child).await;
+        (texts.last()? == "first").then_some(())
+    })
+    .await;
+    assert_eq!(rig.user_texts(child).await.len(), 2);
     rig.kernel.shutdown().await;
 }
 
@@ -28526,6 +28632,49 @@ async fn a_new_run_with_a_stored_start_ends_when_it_is_refused() {
     rig.kernel.sessions.interrupt(child).await.unwrap();
     assert_eq!(settled_record(&rig, root, child).await.generation, 3);
     assert_eq!(rig.user_texts(child).await[1..], ["first"]);
+    rig.kernel.shutdown().await;
+}
+
+/// The time for the tries of a follow-up is over while the end of its run is on the way. Its slot
+/// goes back, so a reopen keeps that end. Two senders are told: this one, and one behind it.
+#[tokio::test]
+async fn a_follow_up_out_of_time_leaves_the_run_to_its_end() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let gates = &rig.inner().gates;
+    let step = async |gate: tokio::sync::oneshot::Receiver<()>| {
+        tokio::time::timeout(WAIT, gate).await.unwrap().unwrap();
+    };
+    let (claimed, send) = gates.followup_wake_claimed.arm(child);
+    let (refused, _wait) = gates.wake_waiting.arm(child);
+    let (read, decide) = gates.resume_conflict_read.arm(child);
+    let (finished, _done) = gates.resume_finished.arm(child);
+    let (seen, handle) = gates.end.arm(child);
+    expiry_follow_up(&rig, root, child).await.unwrap();
+    step(claimed).await;
+    expiry_follow_up(&rig, root, child).await.unwrap();
+    native_start(&rig, child).await;
+    send.send(()).unwrap();
+    step(refused).await;
+    let exit = HarnessEvent::Exited { error: None };
+    rig.probe.sink(child).send(exit).await.unwrap();
+    step(seen).await;
+    step(read).await;
+    advance_retry_time(Duration::from_secs(6)).await;
+    decide.send(()).unwrap();
+    step(finished).await;
+    let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
+    wait_for("the exit", gone).await;
+    rig.resume(child).await;
+    // A second reopen keeps the end, too.
+    rig.kernel.sessions.park(child).await.unwrap();
+    rig.resume(child).await;
+    handle.send(()).unwrap();
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.reason.as_deref(), Some("interrupted"));
+    wait_for_unsent(&rig, root, 2).await;
     rig.kernel.shutdown().await;
 }
 

@@ -10763,7 +10763,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     turn waits for cannot start in that time. The end of the turn, a stop or a
     restart of Fleet gives the slot back. The store gives the same
     refusal to a second claim with one slot, after a refused start: the follow-up
-    then tries again with a new slot, at most 20 times before the run fails.
+    then tries again with a new slot. The run fails after 20 refused claims with no
+    turn of the run between them. A refused start does not count for this limit.
+    Each one needs a new turn of the agent, and the follow-up then goes behind all
+    that waits in the queue of the tree.
+    A start that is refused for another reason is tried again for five seconds. If the
+    end of the run is on its way when this time is over, the sender is told at once.
+    The follow-up of a waiting run then gives its slot back, so that a reopen keeps
+    the end, and the run ends with its own reason (`resume_retry_expired`).
     A new run is different when its start is in the store already: only an end with
     the same slot takes this start back. If its follow-up is then refused, it is held
     and keeps the slot. A second look decides: if the session is free, the follow-up
@@ -10771,8 +10778,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     (`Inner::resume_conflict`).
     The reason of the run says to send the message again when the agent is idle.
     A message of the person that waits for a slot goes before a held follow-up.
-    A follow-up that comes while another one is held stays behind it.
-    Each place that gives back a slot, a wait or a refusal asks for what is held. For
+    A follow-up that comes while another one is held, or has its slot, stays behind it.
+    Each place that gives back a slot, a wait or a refusal asks for what is held, and
+    so does a stop that the harness refused. If the store gives no answer, the slot
+    stays taken until a stop, the end of the run or a restart of Fleet. For
     a follow-up this is one function, `Inner::wake_held`. It does not ask for the
     phase of the run, but if something works on it: a slot, an open turn, or an end
     on its way. Three kinds can be held: a follow-up of the parent, mail, and a report.

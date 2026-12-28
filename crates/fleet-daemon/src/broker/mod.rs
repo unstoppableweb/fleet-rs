@@ -376,6 +376,8 @@ pub(crate) struct Gates {
     pub(crate) reopening: crate::test_gate::Gate,
     pub(crate) resume_sending: crate::test_gate::Gate,
     pub(crate) resume_conflict_read: crate::test_gate::Gate,
+    pub(crate) resume_taken: crate::test_gate::Gate,
+    pub(crate) stop_refused: crate::test_gate::Gate,
     pub(crate) resume_terminal_settlement: crate::test_gate::Gate,
     pub(crate) reopen_before_begin: crate::test_gate::Gate,
     pub(crate) resume_read_error: crate::test_gate::FailOnce,
