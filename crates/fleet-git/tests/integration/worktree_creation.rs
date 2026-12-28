@@ -721,7 +721,7 @@ async fn a_removal_sees_an_edit_that_a_setting_hides() -> Result<()> {
             !background.is_dirty(),
             "{key}: only a deletion pays for the look"
         );
-        let (_, names) = status_for_removal(&fx.runner, &path).await?;
+        let (_, names, _) = status_for_removal(&fx.runner, &path).await?;
         assert_eq!(names, [std::path::PathBuf::from("README")], "{key}");
         let reuse = check_reset(&fx.runner, &path, &[], Reset::Recycled).await;
         let reuse = reuse.err().context(key)?.to_string();

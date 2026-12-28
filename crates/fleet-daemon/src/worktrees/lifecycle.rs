@@ -966,14 +966,14 @@ impl Inner {
     /// never discarded without `force`.
     pub(super) async fn refuse_if_dirty(&self, row: &Worktree) -> ServiceResult<()> {
         let mut checked = fleet_git::status::status_for_removal(&self.deps.git, &row.path).await;
-        if checked.as_ref().is_ok_and(|(st, _)| !st.is_dirty()) {
+        if checked.as_ref().is_ok_and(|(st, ..)| !st.is_dirty()) {
             let keep = super::reuse::kept_roots(&self.project(row.project_id).await?);
             let ignored =
                 fleet_git::status::refuse_ignored_files(&self.deps.git, &row.path, &keep).await;
             checked = ignored.and(checked);
         }
         match checked {
-            Ok((st, _)) => refuse_dirty(row, &st),
+            Ok((st, ..)) => refuse_dirty(row, &st),
             Err(GitError::RemovalRefused(why)) => Err(ServiceError::conflict(format!(
                 "worktree {} was not recycled: {why}. Use --force to recycle it anyway",
                 row.slug
@@ -1015,12 +1015,10 @@ impl Inner {
                     Err(_) => return Err(refuse("could not open its directory")),
                 };
                 match fleet_git::status::status_for_removal(&self.deps.git, &row.path).await {
-                    Ok((st, _)) => {
+                    Ok((st, _, links)) => {
                         refuse_dirty(row, &st)?;
                         if let Some(admin) = self.owned_admin(project, row).await {
-                            let git = &self.deps.git;
-                            let data = fleet_git::status::submodule_data(git, &row.path, &admin);
-                            let data = data.await;
+                            let data = fleet_git::status::submodule_data(links, &admin).await;
                             let keep = super::reuse::kept_roots(project);
                             match fleet_git::status::refuse_ignored_files(
                                 &self.deps.git,

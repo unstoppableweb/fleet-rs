@@ -574,7 +574,7 @@ async fn last_removal_check(
     keep: &[CompactString],
 ) -> Result<(), GitError> {
     crate::status::refuse_ignored_files(runner, path, keep).await?;
-    let (status, names) = crate::status::status_for_removal(runner, path)
+    let (status, names, links) = crate::status::status_for_removal(runner, path)
         .await
         .map_err(|e| match e {
             GitError::RemovalRefused(_) => e,
@@ -585,8 +585,8 @@ async fn last_removal_check(
             "uncommitted changes: {names:?}"
         )));
     }
-    // Last: no status names a file that arrives in a submodule folder meanwhile.
-    crate::status::submodule_data(runner, path, admin).await
+    // Last, and no Git call from here to the move: such a call can wait for a free slot.
+    crate::status::submodule_data(links, admin).await
 }
 
 async fn move_path(
