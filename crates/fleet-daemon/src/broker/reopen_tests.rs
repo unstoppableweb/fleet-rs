@@ -2281,7 +2281,7 @@ async fn the_sender_of_lost_mail_is_told_once() {
             let text = format!("{case} {part} {}", "x".repeat(90));
             if let Some(code) = code {
                 let end = if code == LOST {
-                    "The agent did not get it. It ended or was refused. You can send it again."
+                    "The agent did not get it. Its session ended, was closed or refused it. You can send it again."
                 } else {
                     "The agent may have it. No answer came. Look at its chat first."
                 };
@@ -13791,7 +13791,7 @@ async fn lose_message(rig: &Rig, from: SessionId, to: SessionId, text: &str) -> 
         authority: None,
     };
     rig.inner().tell_senders(to, vec![(mail, false)]);
-    let end = "The agent did not get it. It ended or was refused. You can send it again.";
+    let end = "The agent did not get it. Its session ended, was closed or refused it. You can send it again.";
     let line = format!("Message to {to} ({text}): {end}");
     Box::pin(wait_for("the notice of the lost message", || async {
         let told = stored_notices(rig, from, &["held_turn_not_sent"]).await;
@@ -32740,6 +32740,83 @@ async fn a_failed_first_start_tells_who_wrote_to_the_session() {
     assert_eq!(three.unwrap().0, "delivery_unknown", "{told:?}");
     let four = told.iter().find(|(_, text)| text.contains("(four)"));
     assert_eq!(four.unwrap().0, "held_turn_not_sent", "{told:?}");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Every place that ends a session, or gives up its start, tells who wrote to it. The list is
+/// made by hand from the callers of `close_mail`: a new end does not come in by itself, so add it
+/// here. The stop that sends an ACP close again needs a journal: see `cold_retry`.
+#[tokio::test]
+async fn each_end_of_a_session_tells_who_wrote_to_it() {
+    use crate::sessions::SessionHooks;
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (inner, sessions, peer) = (rig.inner(), &rig.kernel.sessions, rig.root().await);
+    for end in [
+        "live stop",
+        "lost exit",
+        "cold stop",
+        "caller left",
+        "first start",
+        "reopen",
+        "worktree",
+        "closed tab",
+    ] {
+        let mut tab = rig.root().await;
+        match end {
+            "live stop" | "lost exit" => {}
+            "reopen" => Box::pin(sessions.stop(tab)).await.unwrap(),
+            _ => Box::pin(sessions.park(tab)).await.unwrap(),
+        }
+        if end != "first start" {
+            guarded_mail(&rig, tab, peer, end);
+        }
+        match end {
+            "live stop" | "cold stop" => Box::pin(sessions.stop(tab)).await.unwrap(),
+            "lost exit" => super::Hooks(Arc::downgrade(inner)).report_wait_exit(tab, false),
+            "caller left" => {
+                let (saved, go_on) = sessions.close_pauses().close_accepted.arm(tab);
+                let kernel = Arc::clone(&rig.kernel);
+                let stop = tokio::spawn(async move { kernel.sessions.stop(tab).await });
+                mail_step("the end is saved", saved).await.unwrap();
+                stop.abort();
+                assert!(stop.await.is_err());
+                let _ = go_on.send(());
+            }
+            "first start" => {
+                let (starting, open) = sessions.starting_gate().arm_any();
+                let task = json!({"agent": LONG, "prompt": "never starts"});
+                let start = call_tool(&rig, peer, "fleet_delegate", task);
+                let write = async {
+                    mail_step("the start", starting).await.unwrap();
+                    tab = *inner.state.lock().runs.keys().next().unwrap();
+                    guarded_mail(&rig, tab, peer, end);
+                    *rig.probe.fail_open.lock() = Some(tab);
+                    open.send(()).unwrap();
+                };
+                let ((failed, answer), ()) = tokio::join!(Box::pin(start), Box::pin(write));
+                assert!(failed, "{answer}");
+            }
+            "reopen" => {
+                *rig.probe.fail_open.lock() = Some(tab);
+                let (id, scope) = (tab, StopScope::Session);
+                let open = RequestBody::ResumeSession { id, scope };
+                let ctx = RequestCtx::internal();
+                assert!(Box::pin(rig.kernel.handle(&ctx, open)).await.is_err());
+            }
+            "worktree" => {
+                let settled = rig.kernel.broker.settle_worktree_mail(rig.worktree, true);
+                Box::pin(settled).await.unwrap();
+            }
+            _ => close_tab(&rig, tab).await,
+        }
+        let empty = async || mail_queue(&rig, tab).is_empty().then_some(());
+        wait_for(end, empty).await;
+        let told = Box::pin(all_mail_notices(&rig, peer)).await;
+        let last = told.last().unwrap();
+        assert_eq!(last.0, "held_turn_not_sent", "{end}");
+        assert!(last.1.contains(&format!("({end})")), "{end}: {told:?}");
+    }
     Box::pin(rig.kernel.shutdown()).await;
 }
 
