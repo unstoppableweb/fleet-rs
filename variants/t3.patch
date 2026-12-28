@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -975,7 +975,7 @@
+     #[must_use]
+     pub fn activity(&self, id: SessionId) -> Activity {
+         match self.env.index.get(id) {
+-            Some(index::Slot::Opening(claim)) if !claim.notice => Activity::Settling,
++            Some(index::Slot::Opening(_)) => Activity::Settling,
+             Some(index::Slot::Live(live)) => match live.phase() {
+                 index::Phase::Starting | index::Phase::Closing => Activity::Settling,
+                 index::Phase::Busy => Activity::Busy,

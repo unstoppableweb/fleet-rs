@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -495,7 +495,7 @@
+             let changed = self.index.slot_changed();
+             tokio::pin!(changed);
+             changed.as_mut().enable();
+-            match self.slot(id, notice_until).await {
++            match self.index.get(id) {
+                 Some(Slot::Live(live)) => {
+                     let _pending = live.pending_send();
+                     let sent = loop {

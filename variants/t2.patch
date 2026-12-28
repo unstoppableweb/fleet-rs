@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops/close.rs
++++ b/crates/fleet-daemon/src/sessions/ops/close.rs
+@@ -36,7 +36,7 @@
+         // Set when this stop goes on: then it ends the reopens that wait.
+         let mut stop = None;
+         for _ in 0..MAX_ATTEMPTS {
+-            let slot = self.slot(id, notice_until).await;
++            let slot = self.index.get(id);
+             #[cfg(feature = "test-support")]
+             self.close_pauses.observed.pause(id).await;
+             match slot {
