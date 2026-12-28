@@ -167,7 +167,13 @@ impl Actor {
         .then_some(current.key)
     }
 
+    /// Tries an end twice: a run that ends can change the owner between the read and the write.
     pub(super) async fn write_provider_fence(&mut self, turn: TurnId, ended: bool) -> bool {
+        self.try_provider_fence(turn, ended).await
+            || ended && self.try_provider_fence(turn, ended).await
+    }
+
+    async fn try_provider_fence(&mut self, turn: TurnId, ended: bool) -> bool {
         use fleet_store::broker_delivery::{OwnerPhase, WaitExpiryState, wait_expiry_state};
 
         if ended && self.provider_unfenced && self.provider_turn == Some(turn) {
@@ -193,6 +199,8 @@ impl Actor {
                     Ok((snapshot, unfenced))
                 })
                 .await?;
+            #[cfg(test)]
+            crate::sessions::BEFORE_FENCE_WRITE.pause(session).await;
             let current =
                 snapshot.ok_or_else(|| StoreError::Refused("turn_owner_missing".into()))?;
             if (current.key.incarnation, current.key.life) != (incarnation, Some(life)) {
