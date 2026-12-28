@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -23,7 +23,7 @@
+ 
+ const MAX_PERSON_SEND_RECEIPTS: usize = 4096;
+ /// How long the stop waits for the notices when the chats are closed.
+-pub(crate) const UNSENT_LIMIT: Duration = Duration::from_secs(2);
++pub(crate) const UNSENT_LIMIT: Duration = Duration::from_secs(5);
+ const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
+ const NOT_SENT: &str = "This message was not sent. Send it again if you still want it.";
+ /// How long each text waits behind one that hangs in its start.

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -978,7 +978,7 @@
+                 let first = (child, TurnId::from_uuid(Uuid::nil()));
+                 let mut texts = unsent
+                     .range_mut(first..)
+-                    .take_while(|((id, _), _)| *id == child);
++                    .take_while(|((id, _), _)| *id >= child);
+                 // The entry stays until the line is saved. The next task takes the next line.
+                 texts.find_map(|(key, line)| Some((*key, line.take()?)))
+             };

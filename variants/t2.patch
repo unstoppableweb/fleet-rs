@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -159,7 +159,7 @@
+     /// The stop calls this when the chats are closed: their notices can be saved now.
+     pub(super) async fn save_unsent(&self) {
+         let left = || self.inner.unsent.lock().len();
+-        let saved = tokio::time::timeout(UNSENT_LIMIT, async {
++        let saved = tokio::time::timeout(UNSENT_LIMIT * 100, async {
+             while left() > 0 {
+                 tokio::time::sleep(Duration::from_millis(10)).await;
+             }
