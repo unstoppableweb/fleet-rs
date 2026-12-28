@@ -10771,11 +10771,19 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       it (`Inner::left`, under the broker's lock, before anything can reopen
       it); any reopen clears the record (`hold_undelivered`, which a person's
       message, `resume_session` and a tree resume's parked rows all run), and
-      it lapses after two minutes. A `fleet_delegate_message` that read the
-      delegate as parked before the stop is refused if the record is there
-      when it takes the lock; otherwise its new run exists before the end is
-      handled, and the end settles it. A run whose turn finds its session
-      being reopened by a person (its row may read `stopped` until the
+      it lapses after two minutes. A reopen keeps the wait of a run. The end
+      of a turn that a park cut can still be on its way to the broker then.
+      The reopen clears it if the run has no wait, or if a start has the slot
+      or stands in line. Else it keeps it, and the end ends the wait that it
+      belongs to. If the store accepts the input of a start first, the run
+      goes on with that turn. While a kept end is on its way, a
+      `fleet_delegate_message` to an idle run is refused (`ENDING_RUN`; a run
+      that waits for a retry refuses it before that, `State::check_followup`).
+      Behind a start it is held, as always. A `fleet_delegate_message` that
+      read the delegate as parked before the stop is refused if the record is
+      there when it takes the lock; otherwise its new run exists before the
+      end is handled, and the end settles it. A run whose turn finds its
+      session being reopened by a person (its row may read `stopped` until the
       harness is up) waits for that reopen and then starts its turn on the
       reopened session. A run whose turn finds its session ended settles from
       the record (read, not taken: a second message racing the same stop is
