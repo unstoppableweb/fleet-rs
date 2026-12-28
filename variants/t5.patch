@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -9389,7 +9389,7 @@
+                 let mut sent = false;
+                 let send = self.sink.send_durable_with(|| {
+                     let cutoff = conn.control_deadline(commit_by);
+-                    sent = Instant::now() < cutoff;
++                    sent = Instant::now() < cutoff || true;
+                     sent.then_some(event)
+                 });
+                 let _ = tokio::time::timeout_at(conn.control_deadline(commit_by), send).await;

@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -9450,9 +9450,7 @@
+             }
+         }
+         // For a late reader, if the line had no room until now.
+-        if !silent {
+-            self.sink.end(Some(event));
+-        }
++        let _ = event;
+         for waiter in waiters {
+             let _ = waiter.send(());
+         }

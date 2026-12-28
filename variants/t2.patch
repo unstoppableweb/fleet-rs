@@ -1,0 +1,11 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -9422,7 +9422,6 @@
+                     journal.journal.forget_outcome(attempt);
+                 } else {
+                     // A late reader then writes its row without this closed attempt.
+-                    self.shared.acp_exit.lock().take();
+                     let failure = AcpFailure {
+                         reason: "ACP exit publication was not confirmed".into(),
+                         settled: settled || close_confirmed,

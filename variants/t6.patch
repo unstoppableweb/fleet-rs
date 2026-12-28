@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/connection.rs b/crates/fleet-harness-acp/src/connection.rs
+--- a/crates/fleet-harness-acp/src/connection.rs
++++ b/crates/fleet-harness-acp/src/connection.rs
+@@ -838,7 +838,8 @@
+     fn shutdown_cutoff(&self) -> Option<Instant> {
+         let local = self.local_shutdown_cutoff();
+         let pool = self.pool_cutoff.get().and_then(|cutoff| *cutoff.lock());
+-        local.into_iter().chain(pool).min()
++        let _ = pool;
++        local
+     }
+ 
+     fn local_shutdown_cutoff(&self) -> Option<Instant> {
