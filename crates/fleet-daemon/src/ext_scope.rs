@@ -232,6 +232,10 @@ impl Kernel {
         received: Instant,
         discovery: bool,
     ) -> Result<Target, ExtensionOutcome> {
+        #[cfg(test)]
+        if let Some(id) = ctx.caller.session() {
+            assert!(!tests::socket::PANIC.take(*id), "test request panic");
+        }
         let (id, person) = match (&ctx.caller, requested) {
             (Caller::Person, _) if !ctx.is_direct_person() || !ctx.direct_proof => {
                 return Err(ExtensionOutcome::Refused);

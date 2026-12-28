@@ -17,6 +17,7 @@ pub(crate) static FIRST_BYTE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(crate) static PARTIAL: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(crate) static RECORDED: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(crate) static REFUSAL: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(crate) static PANIC: LazyLock<crate::test_gate::FailOnce> = LazyLock::new(Default::default);
 pub(crate) static ERROR: LazyLock<Switch> = LazyLock::new(Switch::default);
 static INVOKES: LazyLock<Mutex<std::collections::HashMap<SessionId, usize>>> =
     LazyLock::new(Mutex::default);
@@ -679,6 +680,28 @@ async fn shutdown_preserves_a_refused_call_before_goodbye() {
         assert!(lab.rig.kernel.queue().workers.get().is_none());
         lab.finish().await;
     }
+}
+
+#[tokio::test]
+async fn handler_panic_returns_a_status_and_both_permits() {
+    let lab = Lab::ready().await;
+    for codec in CODECS {
+        let mut wire = lab.agent(codec).await;
+        for (action, expected) in [
+            (probe_call(), ExtensionOutcome::Unknown),
+            (tools(), ExtensionOutcome::Unavailable),
+            (ExtensionAction::List, ExtensionOutcome::Unavailable),
+        ] {
+            PANIC.arm(lab.rig.id);
+            assert_eq!(wire.request(None, action).await, expected);
+            assert!(matches!(
+                wire.request(None, tools()).await,
+                ExtensionOutcome::Tools { .. }
+            ));
+        }
+    }
+    assert!(lab.rig.kernel.queue().workers.get().is_none());
+    lab.finish().await;
 }
 
 async fn plan(rig: &Fixture) {

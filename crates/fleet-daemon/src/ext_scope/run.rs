@@ -1,5 +1,8 @@
+use std::panic::AssertUnwindSafe;
+
 use fleet_protocol::request::{ExtensionAction as Action, RunExtension};
 use fleet_protocol::response::{ExtensionOutcome as Outcome, ExtensionTool};
+use futures::FutureExt as _;
 
 use super::{
     Arc, CallerCheck, Context, ErrorCode, Instant, Kernel, Package, Poll, ReleaseGate, RequestCtx,
@@ -14,15 +17,10 @@ impl Kernel {
         request: RunExtension,
         received: Option<Instant>,
     ) -> (Outcome, Audit) {
-        let list = matches!(request.action, Action::List);
-        let (phase, name, tool, args) = match request.action {
-            Action::List => ("list", "probe".into(), None, json!({})),
-            Action::Tools { extension } => ("tools", extension, None, json!({})),
-            Action::Call {
-                extension,
-                tool,
-                arguments,
-            } => ("call", extension, Some(tool), Value::Object(arguments)),
+        let (phase, fallback) = match request.action {
+            Action::List => ("list", Outcome::Unavailable),
+            Action::Tools { .. } => ("tools", Outcome::Unavailable),
+            Action::Call { .. } => ("call", Outcome::Unknown),
         };
         let mut audit = Audit {
             caller: ctx.caller.kind(),
@@ -31,8 +29,32 @@ impl Kernel {
             phase,
             result: "abandoned",
         };
-        let Some(received) = received else {
-            return (Outcome::Busy, audit);
+        let outcome = match received {
+            None => Outcome::Busy,
+            Some(time) => AssertUnwindSafe(self.extension_reply(ctx, request, time, &mut audit))
+                .catch_unwind()
+                .await
+                .unwrap_or(fallback),
+        };
+        (outcome, audit)
+    }
+
+    async fn extension_reply(
+        self: &Arc<Self>,
+        ctx: &RequestCtx,
+        request: RunExtension,
+        received: Instant,
+        audit: &mut Audit,
+    ) -> Outcome {
+        let list = matches!(request.action, Action::List);
+        let (name, tool, args) = match request.action {
+            Action::List => ("probe".into(), None, json!({})),
+            Action::Tools { extension } => (extension, None, json!({})),
+            Action::Call {
+                extension,
+                tool,
+                arguments,
+            } => (extension, Some(tool), Value::Object(arguments)),
         };
         let target = self
             .extension_target_at(ctx, request.session, received, tool.is_none())
@@ -59,7 +81,7 @@ impl Kernel {
                     _ => Outcome::Unavailable,
                 }),
         };
-        let outcome = match read {
+        match read {
             Err(outcome) => outcome,
             Ok(package) if list => Outcome::Extensions {
                 extensions: matches!(package, Package::Tools(..))
@@ -87,8 +109,7 @@ impl Kernel {
                     .map_or_else(|error| failure(&error), reply),
                 Err(error) => failure(&error),
             },
-        };
-        (outcome, audit)
+        }
     }
 }
 
