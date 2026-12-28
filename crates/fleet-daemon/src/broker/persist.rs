@@ -556,6 +556,10 @@ async fn write_owned_end(
         .map(|result| result.map(|_| ()))
 }
 
+#[cfg(test)]
+pub(super) static BEFORE_UNUSED_END: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
 async fn write_unused_end(
     store: &Store,
     operation: Uuid,
@@ -563,6 +567,8 @@ async fn write_unused_end(
     owner: InputOwner,
     report: bool,
 ) -> Result<Result<(), StoreError>, tokio::time::error::Elapsed> {
+    #[cfg(test)]
+    BEFORE_UNUSED_END.pause(record.child).await;
     let write = WriteCmd::BrokerDelivery(Box::new(Write::SettleUnused {
         operation,
         record: record.clone(),
@@ -579,13 +585,27 @@ async fn commit_unused(
     store: &Store,
     operation: Uuid,
     record: &Delegation,
-    owner: InputOwner,
+    mut owner: InputOwner,
     report: bool,
 ) -> SettlementCommit {
-    match write_unused_end(store, operation, record, owner, report).await {
-        Ok(Err(StoreError::Refused(_))) => SettlementCommit::Refused,
-        _ => committed_receipt(store, operation, record).await,
+    let child = record.child;
+    for _ in 0..8 {
+        let write = write_unused_end(store, operation, record, owner, report).await;
+        if !matches!(write, Ok(Err(StoreError::Refused(_)))) {
+            return committed_receipt(store, operation, record).await;
+        }
+        // A reopen can change the owner after it was read. Without a change the refusal is final.
+        let read = store.read(move |conn| owner_snapshot(conn, child));
+        let Ok(Ok(current)) = tokio::time::timeout(WRITE_BUDGET, read).await else {
+            return SettlementCommit::Unresolved;
+        };
+        match current.map(|current| current.key) {
+            Some(key) if key != owner && key.reservation == owner.reservation => owner = key,
+            _ => return SettlementCommit::Refused,
+        }
     }
+    tracing::error!(session = %child, "the owner changed before each try to write its end");
+    SettlementCommit::Refused
 }
 
 async fn commit_candidate(

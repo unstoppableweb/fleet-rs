@@ -28635,6 +28635,63 @@ async fn a_new_run_with_a_stored_start_ends_when_it_is_refused() {
     rig.kernel.shutdown().await;
 }
 
+/// The end of a new run reads the owner of its slot, and a reopen changes that owner before the end
+/// is written. The end is tried again. The broker reads the end of the session, or the time for the
+/// tries of the start is over first. Each message has one notice, and no slot stays taken.
+#[tokio::test]
+async fn a_reopen_does_not_refuse_the_end_of_a_new_run() {
+    for out_of_time in [false, true] {
+        eprintln!("out of time: {out_of_time}");
+        let rig = Rig::new().await;
+        let busy = busy_followup_at_conflict_read(&rig, "first", false).await;
+        let (root, child) = (busy.parent, busy.child);
+        let mut decide = Some(busy.decide);
+        let inner = rig.inner();
+        let late = out_of_time.then(|| inner.gates.end.arm(child));
+        let (read, write) = super::persist::BEFORE_UNUSED_END.arm(child);
+        expiry_follow_up(&rig, root, child).await.unwrap();
+        let now = uuid::Uuid::now_v7();
+        let store = &inner.deps.store;
+        let ids = store
+            .read(move |conn| fleet_store::broker_delivery::held_followups(conn, child, now))
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 2);
+        let exit = HarnessEvent::Exited { error: None };
+        rig.probe.sink(child).send(exit).await.unwrap();
+        let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
+        wait_for("the exit", gone).await;
+        let _handle = if let Some((seen, handle)) = late {
+            mail_step("the end waits", seen).await.unwrap();
+            advance_retry_time(Duration::from_secs(6)).await;
+            decide.take().unwrap().send(()).unwrap();
+            Some(handle)
+        } else {
+            None
+        };
+        mail_step("the owner is read", read).await.unwrap();
+        rig.resume(child).await;
+        write.send(()).unwrap();
+        let record = settled_record(&rig, root, child).await;
+        assert_eq!(record.generation, 2);
+        assert_eq!(record.reason.as_deref(), Some("interrupted"));
+        wait_for("one notice for each message", async || {
+            let page = PageRequest::first(500);
+            let items = rig.kernel.sessions.transcript(root, page).await.unwrap();
+            let text = format!("{:?}", items.items);
+            let told = |id: &uuid::Uuid| text.matches(&format!("Follow-up {id} to")).count() == 1;
+            ids.iter().all(told).then_some(())
+        })
+        .await;
+        wait_for("no run and no slot", async || {
+            let stats = rig.kernel.broker.tree_stats(root);
+            ((stats.active, stats.running) == (0, 0)).then_some(())
+        })
+        .await;
+        rig.kernel.shutdown().await;
+    }
+}
+
 /// The start of run 2 is in the store, and an own turn refuses its follow-up. A second one is held.
 /// The session ends, and the time for the tries is over before the broker reads that end. The run
 /// ends with the reason of that end, also if the session is opened again first. Both are told.
