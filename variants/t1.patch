@@ -1,0 +1,24 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1887,6 +1887,9 @@ impl Inner {
+                         (from, text, authority) = *held;
+                         #[cfg(test)]
+                         self.gates.resume_taken.pause(child).await;
++                        self.update_scoped_run(child, Some(attempt), |run| {
++                            run.retry_sender = authority.clone().map(|auth| (from, auth));
++                        });
+                     }
+                     conflicts += 1;
+                     if !self.pause_resume_retry(deadline, RESUME_RETRY_PAUSE).await {
+@@ -2210,10 +2213,6 @@ impl Inner {
+         let Some(held) = st.take_followup(child) else {
+             return Conflict::Done;
+         };
+-        // Under one lock with the text: the run can end before the next start.
+-        if let Some(run) = st.runs.get_mut(&child) {
+-            run.retry_sender = held.2.clone().map(|auth| (held.0, auth));
+-        }
+         Conflict::Retry(Some(Box::new(held)))
+     }
+ 
