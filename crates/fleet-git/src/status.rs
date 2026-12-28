@@ -223,26 +223,26 @@ async fn refuse_unnamed_commits(git: &GitRunner, path: &Path) -> Result<(), GitE
 }
 
 /// Refuses a removal that would drop local submodule data: the folder of a gitlink
-/// or `modules` in the admin directory holds anything. Fleet fills no submodule, and
-/// no Git command names a file in such a folder. An unreadable answer refuses.
+/// or `modules` in the admin directory holds anything or is a link. No Git command
+/// names a file in a folder that was never filled. An unreadable answer refuses.
 pub async fn submodule_data(git: &GitRunner, path: &Path, admin: &Path) -> Result<(), GitError> {
-    let refuse = |path: &Path| {
-        let (what, path) = ("it has or may have local submodule data in", path.display());
-        GitError::RemovalRefused(format!("{what} {path}. Save its files and commits first"))
-    };
     let call = worktree_call(path, Priority::Interactive, ["ls-files", "-s", "-z"]);
     // If index output exceeds the limit, refuse removal rather than use partial results.
-    let out = git.run(call).await.map_err(|_| refuse(path))?;
+    let failed = |e| GitError::RemovalRefused(format!("could not list its submodules: {e}"));
+    let out = git.run(call).await.map_err(failed)?;
     let links = crate::reuse::gitlinks(&out.stdout);
     let mut folders: Vec<_> = links.map(|link| path.join(path_from_bytes(link))).collect();
     folders.push(admin.join("modules"));
     for folder in folders {
+        let link = tokio::fs::read_link(&folder).await.is_ok();
         let empty = match tokio::fs::read_dir(&folder).await {
             Ok(mut entries) => matches!(entries.next_entry().await, Ok(None)),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         };
-        if !empty {
-            return Err(refuse(&folder));
+        if link || !empty {
+            let (what, path) = ("it may have local submodule data in", folder.display());
+            let how = "Move its files out, and push or save its commits";
+            return Err(GitError::RemovalRefused(format!("{what} {path}. {how}")));
         }
     }
     Ok(())

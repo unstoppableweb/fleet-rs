@@ -573,7 +573,6 @@ async fn last_removal_check(
     admin: &Path,
     keep: &[CompactString],
 ) -> Result<(), GitError> {
-    let modules = crate::status::submodule_data(runner, path, admin).await;
     crate::status::refuse_ignored_files(runner, path, keep).await?;
     let (status, names) = crate::status::status_for_removal(runner, path)
         .await
@@ -586,7 +585,8 @@ async fn last_removal_check(
             "uncommitted changes: {names:?}"
         )));
     }
-    modules
+    // Last: no status names a file that arrives in a submodule folder meanwhile.
+    crate::status::submodule_data(runner, path, admin).await
 }
 
 async fn move_path(
