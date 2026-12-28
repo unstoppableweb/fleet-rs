@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/projects.rs b/crates/fleet-daemon/src/projects.rs
+index 112b88c..c36258e 100644
+--- a/crates/fleet-daemon/src/projects.rs
++++ b/crates/fleet-daemon/src/projects.rs
+@@ -1362,7 +1362,7 @@ impl Inner {
+             .ok_or_else(|| ServiceError::not_found(id))?;
+         // A lost end leaves a project preparing with nothing that prepares it.
+         let left = matches!(project.state, ProjectState::Preparing { .. })
+-            && !self.preparing.lock().contains_key(&id);
++            || self.preparing.lock().is_empty();
+         if !left && !matches!(project.state, ProjectState::Failed { .. }) {
+             return Err(ServiceError::conflict(format!(
+                 "project {} is not failed; only a failed project can be retried",
