@@ -290,7 +290,7 @@ impl Inner {
                     r.rec.generation,
                     r.rec.status,
                     r.rec.phase,
-                    r.settling,
+                    r.settling || r.pending_end.is_some(),
                     r.reservation.is_some(),
                 )
             });
