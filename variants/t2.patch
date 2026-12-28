@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 5b6fb3f06..837ebab24 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -1075,7 +1075,6 @@ impl Inner {
+                 self.gates.stop_refused.pause(child).await;
+                 self.state.lock().intents.remove(&child);
+                 // With the intent, the line refused the person who held it back.
+-                self.resume_held(child);
+                 return Err(e.into());
+             }
+         } else if !was_queued && !rec.status.is_terminal() {

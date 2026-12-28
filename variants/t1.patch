@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index dd573f51e..598c8bdd9 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -2174,7 +2174,7 @@ impl Inner {
+                 self.publish_run_update(&mut st, child);
+                 if unused {
+                     // Nothing counts these refusals, so what waits in line goes first.
+-                    self.launch(self.undo_wake_at(&mut st, child, attempt.reservation, false));
++                    self.launch(self.undo_wake_at(&mut st, child, attempt.reservation, true));
+                     return Conflict::Done;
+                 }
+             }

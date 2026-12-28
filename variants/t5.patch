@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 5b6fb3f06..28c726f5d 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -292,9 +292,7 @@ impl Inner {
+             let snapshot = st.runs.get(&child).map(|r| {
+                 let ending = r.settling || r.pending_end.is_some();
+                 // A start with its slot works, too, before its worker says so.
+-                let works = own_turn
+-                    || r.reservation.is_some()
+-                    || r.queued_followup.is_some() && if_busy == IfBusy::Reject;
++                let works = own_turn || r.reservation.is_some();
+                 (
+                     r.rec.generation,
+                     r.rec.status,

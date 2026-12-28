@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs b/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
+index 93712e9ab..23eb5d989 100644
+--- a/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
++++ b/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
+@@ -171,7 +171,7 @@ impl Actor {
+     /// the slot can end then. If the start of the turn was refused, more changes can come. So an
+     /// end has five tries.
+     pub(super) async fn write_provider_fence(&mut self, turn: TurnId, ended: bool) -> bool {
+-        for _ in 0..if ended { 5 } else { 1 } {
++        for _ in 0..1 {
+             if self.try_provider_fence(turn, ended).await {
+                 return true;
+             }

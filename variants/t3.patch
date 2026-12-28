@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 5b6fb3f06..d69fe95c9 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -293,7 +293,6 @@ impl Inner {
+                 let ending = r.settling || r.pending_end.is_some();
+                 // A start with its slot works, too, before its worker says so.
+                 let works = own_turn
+-                    || r.reservation.is_some()
+                     || r.queued_followup.is_some() && if_busy == IfBusy::Reject;
+                 (
+                     r.rec.generation,
