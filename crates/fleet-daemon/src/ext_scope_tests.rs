@@ -8,7 +8,7 @@ use fleet_harness::{
     EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec, fake::FakeDriver,
 };
 use fleet_protocol::request::{ExtensionAction, RunExtension};
-use fleet_protocol::{CreateSession, ErrorCode};
+use fleet_protocol::{ClientKind, CreateSession, ErrorCode};
 use fleet_store::{SelectionScope, WriteCmd};
 use serde_json::{from_value, json};
 
@@ -31,11 +31,13 @@ static COMPONENT: LazyLock<Vec<u8>> = LazyLock::new(|| {
 });
 pub(crate) static DURING_START: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static ROOT_CHECKED: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static ROOT_WAIT: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static BEFORE_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(crate) static AFTER_WRITE: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static AFTER_REPLY: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static DURING_READ: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static BEFORE_RECHECK: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(super) static BEFORE_DISCOVERY: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static AFTER_REFUSAL: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static CALLER_READ: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::default);
@@ -282,7 +284,8 @@ impl Fixture {
             }),
             tool_credential_generation: self.kernel.sessions.run_tool_generation(self.id),
             list_peer: Some(crate::server::test_peer(root)),
-            ..RequestCtx::internal()
+            direct_proof: false,
+            ..person()
         }
     }
 
@@ -949,20 +952,76 @@ fn probe_call() -> ExtensionAction {
 impl Fixture {
     async fn run(&self, ctx: &RequestCtx, action: ExtensionAction) -> ExtensionOutcome {
         let session = matches!(ctx.caller, Caller::Person).then_some(self.id);
-        self.kernel
+        let (outcome, audit) = self
+            .kernel
             .run_extension(ctx, RunExtension { session, action }, Instant::now())
-            .await
+            .await;
+        audit.delivered(&outcome);
+        outcome
     }
+}
+
+fn person() -> RequestCtx {
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = Caller::Person;
+    ctx.direct_proof = true;
+    ctx.client.kind = ClientKind::Cli;
+    ctx
+}
+
+#[tokio::test]
+async fn only_direct_clients_can_act_as_a_person() {
+    let rig = approved().await;
+    install_probe(&rig).await;
+    for kind in [
+        ClientKind::McpStdio,
+        ClientKind::McpHttp,
+        ClientKind::Gui,
+        ClientKind::Cli,
+        ClientKind::Remote,
+        ClientKind::Other,
+    ] {
+        let mut ctx = person();
+        ctx.client.kind = kind;
+        let eligible = matches!(kind, ClientKind::Gui | ClientKind::Cli);
+        let result = rig.run(&ctx, ExtensionAction::List).await;
+        if eligible {
+            assert!(matches!(result, ExtensionOutcome::Extensions { .. }));
+        } else {
+            assert_eq!(result, ExtensionOutcome::Refused, "{kind:?}");
+            assert_eq!(rig.run(&ctx, probe_call()).await, ExtensionOutcome::Refused);
+        }
+        let mut agent = rig.ctx();
+        agent.client.kind = kind;
+        if kind != ClientKind::Cli {
+            assert_eq!(
+                rig.run(&agent, ExtensionAction::List).await,
+                ExtensionOutcome::Refused
+            );
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_inherited_proof_is_not_a_person_for_extensions() {
+    let rig = approved().await;
+    let mut ctx = person();
+    ctx.direct_proof = false;
+    assert!(ctx.is_direct_person());
+    assert!(refused(rig.selected(&ctx, Some(rig.id)).await));
+    assert_eq!(
+        rig.run(&ctx, ExtensionAction::List).await,
+        ExtensionOutcome::Refused
+    );
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
 async fn service_discovery_checks_selection_and_never_starts_a_worker() {
     use ExtensionAction::{List, Tools};
     let rig = approved().await;
-    let person = RequestCtx {
-        caller: Caller::Person,
-        ..RequestCtx::internal()
-    };
+    let person = person();
     let agent = rig.ctx();
     let tools = Tools {
         extension: "probe".into(),
@@ -1043,6 +1102,33 @@ async fn service_audits_results_without_input_or_unchecked_names() {
         extension: "unchecked-marker".into(),
     };
     assert_eq!(rig.run(&ctx, bad).await, ExtensionOutcome::Refused);
+    let claim = SessionId::new();
+    let mut unverified = person();
+    unverified.caller = Caller::Unverified {
+        conflicting_session_evidence: false,
+    };
+    let request = RunExtension {
+        session: Some(claim),
+        action: ExtensionAction::List,
+    };
+    let (outcome, audit) = rig
+        .kernel
+        .run_extension(&person(), request.clone(), Instant::now())
+        .await;
+    assert_eq!(outcome, ExtensionOutcome::Refused);
+    audit.delivered(&outcome);
+    let _ = rig
+        .kernel
+        .run_extension(&unverified, request, Instant::now())
+        .await;
+    let (reading, release) = DURING_READ.arm(rig.id);
+    let mut waiting = Box::pin(rig.run(&ctx, probe_call()));
+    tokio::select! {
+        event = reading => event.unwrap(),
+        result = &mut waiting => panic!("missing read: {result:?}"),
+    }
+    drop(waiting);
+    release.send(()).unwrap();
     assert_eq!(crate::ext_worker::tests::spawned(&workers), 0);
     assert_eq!(
         rig.run(&ctx, probe_call()).await,
@@ -1052,15 +1138,52 @@ async fn service_audits_results_without_input_or_unchecked_names() {
             temporary: true
         }
     );
+    let request = RunExtension {
+        session: None,
+        action: probe_call(),
+    };
+    let (outcome, undelivered) = rig
+        .kernel
+        .run_extension(&ctx, request, Instant::now())
+        .await;
+    assert_eq!(
+        outcome,
+        ExtensionOutcome::Result {
+            text: "0".into(),
+            is_error: false,
+            temporary: true
+        }
+    );
+    drop(undelivered);
     drop(capture);
     let log = fs::read_to_string(output).unwrap();
     let audit: Vec<_> = log
         .lines()
-        .filter(|line| line.contains("fleet::audit"))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| {
+            entry["target"] == "fleet::audit" && entry["fields"]["message"] == "run_extension"
+        })
+        .map(|mut entry| entry["fields"].take())
         .collect();
-    assert_eq!(audit.len(), 2);
-    assert!(audit[0].contains("refused"));
-    assert!(audit[1].contains("call") && audit[1].contains("success"));
+    assert!(!log.contains(&claim.to_string()));
+    let expected = [
+        ("session", "tools", "refused", None),
+        ("person", "list", "refused", None),
+        ("unverified", "list", "abandoned", None),
+        ("session", "call", "abandoned", None),
+        ("session", "call", "success", Some(rig.id)),
+        ("session", "call", "abandoned", Some(rig.id)),
+    ];
+    assert_eq!(audit.len(), expected.len(), "{audit:?}");
+    for (row, (caller, phase, result, session)) in audit.into_iter().zip(expected) {
+        let mut fields = json!({
+            "message": "run_extension", "caller": caller, "phase": phase, "result": result
+        });
+        if let Some(id) = session {
+            fields["session"] = json!(id.to_string());
+        }
+        assert_eq!(row, fields);
+    }
     assert!(!log.contains("argument-marker") && !log.contains("unchecked-marker"));
     assert_eq!(crate::ext_worker::tests::spawned(&workers), 1);
     rig.kernel.shutdown().await;
@@ -1339,10 +1462,7 @@ async fn a_busy_target_row_is_not_a_missing_session() {
 async fn a_person_loses_rights_before_the_first_byte_or_the_reply() {
     for (gate, sent) in [(&BEFORE_WRITE, false), (&AFTER_REPLY, true)] {
         let rig = approved().await;
-        let person = RequestCtx {
-            caller: Caller::Person,
-            ..RequestCtx::internal()
-        };
+        let person = person();
         let call = rig.selected(&person, Some(rig.id)).await.unwrap();
         let calls = Calls::new();
         let (reached, release) = gate.arm(rig.id);
@@ -1395,10 +1515,7 @@ async fn external_input_blocks_both_callers_at_admission() {
     let remote = rig.kernel.remote_control();
     let root = SessionId::new();
     rig.kernel.sessions.set_extension_test_root(rig.id, root);
-    let person = RequestCtx {
-        caller: Caller::Person,
-        ..RequestCtx::internal()
-    };
+    let person = person();
     remote.mark_external_root(SessionId::new()).await.unwrap();
     assert!(rig.selected(&person, Some(rig.id)).await.is_ok());
     remote.mark_external_root(root).await.unwrap();
@@ -1489,6 +1606,121 @@ async fn a_package_read_cannot_extend_the_deadline() {
     release.send(()).unwrap();
     drop(first);
     rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn discovery_cannot_return_an_empty_list_after_expiry() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let target = rig
+        .kernel
+        .extension_target_at(&ctx, None, Instant::now(), true)
+        .await
+        .unwrap();
+    let (selected, release) = BEFORE_DISCOVERY.arm(rig.id);
+    let args = json!({});
+    let mut read =
+        Box::pin(
+            rig.kernel
+                .read_package(&ctx, target, "probe", None, &args, Kernel::pinned),
+        );
+    tokio::select! {
+        event = selected => event.unwrap(),
+        _ = &mut read => panic!("no discovery check"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    release.send(()).unwrap();
+    assert!(matches!(read.await, Err(error) if error.code == ErrorCode::ResourceExhausted));
+    tokio::time::resume();
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_root_wait_cannot_restart_or_outlast_the_request() {
+    use tokio::time::{Duration, advance, pause, resume};
+
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let call = rig.call(&ctx).await.unwrap();
+    let lock = rig.kernel.remote_control().root_lock(rig.id).await;
+    for (remaining, before_limit_ms) in [(60, 2_999), (1, 999)] {
+        pause();
+        let caller = CallerCheck {
+            kernel: &rig.kernel,
+            ctx: &ctx,
+            target: Target {
+                deadline: Instant::now() + Duration::from_secs(remaining),
+                ..call.target
+            },
+            scope: &call.scope,
+        };
+        let (reached, _release) = ROOT_WAIT.arm(rig.id);
+        let mut check = Box::pin(caller.guarded::<()>(|_| panic!("root is locked")));
+        tokio::select! {
+            event = reached => event.unwrap(),
+            result = &mut check => panic!("no root wait: {result:?}"),
+        }
+        advance(Duration::from_millis(before_limit_ms)).await;
+        assert!(futures::poll!(check.as_mut()).is_pending());
+        advance(Duration::from_millis(1)).await;
+        assert_eq!(
+            futures::poll!(check.as_mut()),
+            Poll::Ready(Err(WorkerError::Busy))
+        );
+        resume();
+    }
+    drop(lock);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn root_wait_has_its_own_limit_before_and_after_invoke() {
+    use tokio::time::{Duration, pause, resume, timeout};
+
+    for (gate, expected) in [
+        (&BEFORE_WRITE, WorkerError::Busy),
+        (&AFTER_REPLY, WorkerError::ReplyBusy),
+    ] {
+        let rig = approved().await;
+        let other = approved().await;
+        let calls = Calls::new();
+        let (reached, release) = gate.arm(rig.id);
+        let mut first = Box::pin(calls.invoke(&rig));
+        tokio::select! {
+            event = reached => event.unwrap(),
+            result = &mut first => panic!("missed gate: {result:?}"),
+        }
+        let lock = rig.kernel.remote_control().root_lock(rig.id).await;
+        let (reading, proceed) = CALLER_READ.arm(rig.id);
+        release.send(()).unwrap();
+        tokio::select! {
+            event = reading => event.unwrap(),
+            result = &mut first => panic!("no check: {result:?}"),
+        }
+        pause();
+        proceed.send(()).unwrap();
+        let result = timeout(Duration::from_secs(4), first)
+            .await
+            .expect("root held dispatch");
+        resume();
+        assert_eq!(result, Err(expected.clone()));
+        calls.count(&other, "1").await;
+        drop(lock);
+        calls
+            .count(
+                &rig,
+                if expected == WorkerError::Busy {
+                    "1"
+                } else {
+                    "2"
+                },
+            )
+            .await;
+        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+        other.kernel.shutdown().await;
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -2418,6 +2650,49 @@ mod reply_mapping {
     }
 
     #[test]
+    fn only_component_errors_report_component_refusal() {
+        let refused = |code| failure(&WorkerError::Refused(json!({"error":code})));
+        for code in ["compile", "contract", "import", "instantiate", "capacity"] {
+            assert_eq!(refused(code), Outcome::ComponentRefused);
+        }
+        assert_eq!(refused("engine"), Outcome::StartFailed);
+        for code in [
+            "size", "digest", "protocol", "scope", "trap", "output", "unknown",
+        ] {
+            assert_eq!(refused(code), Outcome::Unavailable);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_worker_at_open_is_busy_until_a_store_closes() {
+        let first = approved().await;
+        let second = approved().await;
+        let calls = Calls::new();
+        calls.count(&first, "1").await;
+        let scope = |number: usize| json!({"session": number, "activation": u64::MAX});
+        {
+            let mut slot = calls.dispatch.0.lock().await;
+            let worker = &mut slot.as_mut().unwrap().worker;
+            for number in 1..fleet_protocol::extension::MAX_STORES {
+                let open = json!({"op": "open", "scope": scope(number)});
+                assert_eq!(worker.exchange(&open).await.unwrap()["ok"], true);
+            }
+        }
+        let error = calls.invoke(&second).await.unwrap_err();
+        assert_eq!(failure(&error), Outcome::Busy);
+        {
+            let mut slot = calls.dispatch.0.lock().await;
+            let worker = &mut slot.as_mut().unwrap().worker;
+            let close = json!({"op": "close", "scope": scope(1)});
+            assert_eq!(worker.exchange(&close).await.unwrap()["ok"], true);
+        }
+        calls.count(&second, "1").await;
+        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+        first.kernel.shutdown().await;
+        second.kernel.shutdown().await;
+    }
+
+    #[test]
     fn invoke_errors_never_claim_the_tool_did_not_run() {
         for code in fleet_protocol::extension::ERRORS.split_whitespace() {
             let result = reply(json!({"error":code}));
@@ -2964,10 +3239,7 @@ async fn the_complete_root_must_match() {
 #[tokio::test]
 async fn only_a_person_can_select_an_explicit_extension_target() {
     let rig = approved().await;
-    let person = RequestCtx {
-        caller: Caller::Person,
-        ..RequestCtx::internal()
-    };
+    let person = person();
     let agent = rig.ctx();
     let mixed = RequestCtx {
         tool_credential_generation: agent.tool_credential_generation,
@@ -3023,10 +3295,7 @@ async fn only_a_person_can_select_an_explicit_extension_target() {
 #[tokio::test]
 async fn a_second_binding_blocks_both_callers_before_start() {
     let rig = approved().await;
-    let person = RequestCtx {
-        caller: Caller::Person,
-        ..RequestCtx::internal()
-    };
+    let person = person();
     let agent = rig.ctx();
     let chosen = rig.selected(&person, Some(rig.id)).await.unwrap();
     let own = rig.call(&agent).await.unwrap();
@@ -3055,10 +3324,7 @@ async fn a_person_cannot_follow_a_reopen_during_the_read() {
 
 async fn person_reopen(gate: &Gate) {
     let rig = approved().await;
-    let person = RequestCtx {
-        caller: Caller::Person,
-        ..RequestCtx::internal()
-    };
+    let person = person();
     let (reached, release) = gate.arm(rig.id);
     let mut reading = Box::pin(rig.selected(&person, Some(rig.id)));
     tokio::select! {
@@ -3085,10 +3351,7 @@ async fn admission_requires_claude_even_with_one_dedicated_process() {
     let first = rig.call(&ctx).await.unwrap();
     rig.kernel.sessions.change_list_kind(rig.id);
     assert!(refused(rig.call(&ctx).await));
-    let person = RequestCtx {
-        caller: Caller::Person,
-        ..RequestCtx::internal()
-    };
+    let person = person();
     assert!(refused(rig.selected(&person, Some(rig.id)).await));
     let calls = Calls::new();
     assert_eq!(
@@ -3114,10 +3377,7 @@ async fn only_the_verified_full_access_session_is_admitted() {
         if !refused(rig.call(&rig.ctx()).await) {
             missed.push(format!("{kind:?} {mode:?}"));
         }
-        let person = RequestCtx {
-            caller: Caller::Person,
-            ..RequestCtx::internal()
-        };
+        let person = person();
         if !refused(rig.selected(&person, Some(rig.id)).await) {
             missed.push(format!("person {kind:?} {mode:?}"));
         }

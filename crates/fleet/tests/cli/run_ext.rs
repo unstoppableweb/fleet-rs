@@ -266,7 +266,7 @@ async fn typed_failures_have_fixed_diagnostics() {
         (
             "reply_busy",
             5,
-            "Reply check busy. The tool may have run. Do not repeat the call.",
+            "The call may have run. The answer could not be checked. Do not repeat the call.",
         ),
     ] {
         let output = run_scripted_cli(

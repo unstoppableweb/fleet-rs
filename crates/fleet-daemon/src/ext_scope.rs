@@ -189,6 +189,24 @@ fn refused() -> ServiceError {
     ServiceError::new(ErrorCode::Unauthorized, "extension tool call refused")
 }
 
+fn root_budget<T>(target: Target) -> impl FnMut(Poll<T>, &mut Context<'_>) -> Poll<Option<T>> {
+    let mut limit = None;
+    move |result, cx| {
+        if result.is_pending() || limit.is_some() {
+            let timer = limit.get_or_insert_with(|| {
+                let end = Instant::now() + std::time::Duration::from_secs(3);
+                #[cfg(test)]
+                tests::ROOT_WAIT.signal(target.id);
+                Box::pin(tokio::time::sleep_until(target.deadline.min(end)))
+            });
+            if Instant::now() >= timer.deadline() || timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+        }
+        result.map(Some)
+    }
+}
+
 impl Kernel {
     async fn extension_target_at(
         &self,
@@ -198,6 +216,12 @@ impl Kernel {
         discovery: bool,
     ) -> Result<Target, ExtensionOutcome> {
         let (id, person) = match (&ctx.caller, requested) {
+            (Caller::Person, _) if !ctx.is_direct_person() || !ctx.direct_proof => {
+                return Err(ExtensionOutcome::Refused);
+            }
+            (Caller::Session(_), _) if ctx.client.kind != fleet_protocol::ClientKind::Cli => {
+                return Err(ExtensionOutcome::Refused);
+            }
             (Caller::Person, Some(id)) => (id, true),
             (Caller::Person, None) => return Err(ExtensionOutcome::MissingSession),
             (Caller::Session(_), Some(_)) => return Err(ExtensionOutcome::SessionOverride),
@@ -305,9 +329,10 @@ impl Kernel {
                 approval.id == extension && approval.allows(ExtensionOperation::Tool)
             });
         let mut origin = Self::root_check(self.remote_control(), target.root);
+        let mut budget = root_budget(target);
         let mut retry = ToolRetry::default();
         let caller = std::future::poll_fn(|cx| {
-            let (_lock, marked) = ready!(origin(cx));
+            let (_lock, marked) = ready!(budget(origin(cx), cx)).ok_or_else(queue::busy)?;
             if !matches!(marked, Ok(false)) {
                 return Poll::Ready(Err(refused()));
             }
@@ -389,9 +414,12 @@ impl Kernel {
         let approved = self
             .approved_extension(ctx, target, extension, epoch, Some(activation))
             .await;
+        #[cfg(test)]
+        tests::BEFORE_DISCOVERY.pause(target.id).await;
         let approved = match approved {
             Ok(approved) if pinned(&approved.1.approval) => approved,
             Err(error) if error.code != ErrorCode::NotFound => return Err(error),
+            _ if Instant::now() >= target.deadline => return Err(queue::busy()),
             _ if tool.is_none() => return Ok(Package::Absent),
             _ => return Err(refused()),
         };
@@ -506,9 +534,10 @@ impl CallerCheck<'_> {
         };
         let mut retry = ToolRetry::default();
         let mut origin = Kernel::root_check(self.kernel.remote_control(), self.target.root);
+        let mut budget = root_budget(self.target);
         let mut released = std::pin::pin!(self.scope.released.notified());
         std::future::poll_fn(|cx| {
-            let (_lock, marked) = ready!(origin(cx));
+            let (_lock, marked) = ready!(budget(origin(cx), cx)).ok_or(WorkerError::Busy)?;
             if !matches!(marked, Ok(false)) {
                 return Poll::Ready(Err(denied.clone()));
             }
@@ -816,6 +845,9 @@ impl Dispatch {
             }
             let open = json!({"op": "open", "scope": key});
             let reply = running.worker.guarded(&open, Some(&caller)).await?;
+            if reply["error"] == "capacity" {
+                return Err(WorkerError::Busy);
+            }
             if reply["ok"] != true {
                 return Err(WorkerError::Refused(reply));
             }
