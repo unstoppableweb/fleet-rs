@@ -932,6 +932,11 @@ fn busy(result: &ServiceResult<Admission>) -> bool {
 }
 
 async fn install_probe(rig: &Fixture) {
+    let entry = install_unapproved_probe(rig).await;
+    enable_probe(rig, &entry).await;
+}
+
+async fn install_unapproved_probe(rig: &Fixture) -> PluginEntry {
     let path = rig.dir.path().join("probe");
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/probe");
@@ -951,7 +956,7 @@ async fn install_probe(rig: &Fixture) {
         })
         .await
         .unwrap();
-    enable_probe(rig, &entry).await;
+    entry
 }
 
 async fn enable_probe(rig: &Fixture, entry: &PluginEntry) {
@@ -1146,12 +1151,15 @@ async fn service_returns_the_same_refusal_before_install_and_without_approval() 
     test_tempdir::keep_log_lines();
     let capture = tracing::subscriber::set_default(subscriber);
     let absent = rig.run(&ctx, probe_call()).await;
-    install_probe(&rig).await;
+    let entry = install_unapproved_probe(&rig).await;
+    let never_approved = rig.run(&ctx, probe_call()).await;
+    enable_probe(&rig, &entry).await;
     rig.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
         .await;
     let unapproved = rig.run(&ctx, probe_call()).await;
     drop(capture);
     assert_eq!(json!(absent), json!({"kind":"refused"}));
+    assert_eq!(json!(never_approved), json!(absent));
     assert_eq!(json!(unapproved), json!(absent));
     let audit: Vec<_> = fs::read_to_string(output)
         .unwrap()
@@ -1165,7 +1173,7 @@ async fn service_returns_the_same_refusal_before_install_and_without_approval() 
     let fields = json!({
         "message":"run_extension", "caller":"session", "phase":"call", "result":"refused"
     });
-    assert_eq!(audit, [fields.clone(), fields]);
+    assert_eq!(audit, [fields.clone(), fields.clone(), fields]);
     rig.kernel.shutdown().await;
 }
 
