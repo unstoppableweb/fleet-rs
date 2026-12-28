@@ -1,0 +1,19 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index 3f078165a..a51bcd133 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -486,13 +486,12 @@ impl Env {
+         let mut attempts = 0;
+         let mut restart_park = None;
+         let place = self.line_up(id, false);
+-        let notice_until = Instant::now() + NOTICE_WAIT;
+         while attempts < MAX_ATTEMPTS {
+             attempts += 1;
+             let changed = self.index.slot_changed();
+             tokio::pin!(changed);
+             changed.as_mut().enable();
+-            let slot = self.slot(id, notice_until).await;
++            let slot = self.index.get(id);
+             if self.is_closing() || (plan.scheduled && request.caller.is_cancelled()) {
+                 return Err(self.send_cancelled());
+             }
