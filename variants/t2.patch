@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index bcc8616..15347d4 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -574,7 +574,7 @@ pub fn stuck_run(conn: &Connection, id: GenerationId) -> Result<StuckRun> {
+     }
+     let owner = owner_snapshot(conn, id.child)?;
+     // A turn of the agent itself, or a reopen. It can belong to any run.
+-    if owner.is_some_and(|owner| owner.provider_fence.is_some() || owner.reopening) {
++    if owner.is_some_and(|owner| owner.provider_fence.is_some() && owner.reopening) {
+         return Ok(StuckRun::Open);
+     }
+     let ours = owner.filter(|owner| {

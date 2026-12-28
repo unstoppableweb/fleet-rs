@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index b8b8bf8..d564ba3 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1674,7 +1674,6 @@ impl Inner {
+             || (run.wake_undo.as_ref()).is_some_and(|undo| !undo.notify.is_closed())
+             || st.kids_of(child) > 0
+             || self.sessions.activity(child) == Activity::Settling
+-            || row.as_ref().is_some_and(|row| !row.background.is_empty())
+             || row.is_some() && !self.sessions.idle_without_input(child);
+         let seen = Seen {
+             generation: run.rec.generation,

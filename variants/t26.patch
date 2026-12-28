@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index b8b8bf8..bcc620c 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1733,10 +1733,7 @@ impl Inner {
+             self.publish_waits(&mut st);
+             (GenerationId::from(&rec), jobs)
+         };
+-        if !jobs.is_empty() {
+-            log(&"a free slot");
+-            return self.launch(jobs);
+-        }
++        drop(jobs);
+         let known = self.deps.store.read(move |conn| stuck_run(conn, id)).await;
+         #[cfg(test)]
+         self.gates.stuck_read.pause(child).await;

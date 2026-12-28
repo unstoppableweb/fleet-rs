@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index bcc8616..03398fc 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -569,7 +569,7 @@ pub enum StuckRun {
+ /// The proof of a restart, for one run in a running daemon. Here the process can still live. So
+ /// the end that the agent reported for this turn stands for its exit.
+ pub fn stuck_run(conn: &Connection, id: GenerationId) -> Result<StuckRun> {
+-    if let Some(row) = generation(conn, id)?.filter(|row| row.record.status.is_terminal()) {
++    if let Some(row) = generation(conn, id)?.filter(|row| row.record.generation > id.generation) {
+         return Ok(StuckRun::Ended(Box::new(row)));
+     }
+     let owner = owner_snapshot(conn, id.child)?;

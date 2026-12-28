@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 3af0716..bcf424c 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -645,6 +645,7 @@ impl Inner {
+     }
+ 
+     async fn report_held(self: Arc<Self>, child: SessionId, until: Uuid, only: Option<Vec<Uuid>>) {
++        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+         // At a shutdown the next start tells the senders.
+         if self.closing() {
+             return;

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index b8b8bf8..7b7ae37 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1929,7 +1929,7 @@ impl Inner {
+         let signal = run.settlement_retry.clone();
+         let inner = Arc::clone(self);
+         // The store repeats an end until it has a verdict, but only an end with a proof.
+-        let works = proof.is_some().then(|| run.works.clone());
++        let works = proof.is_none().then(|| run.works.clone());
+         tokio::spawn(inner.run_settlement(record, proof, ticket, exhausted, signal, works));
+     }
+ 

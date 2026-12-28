@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index b8b8bf8..a0f001e 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1707,7 +1707,7 @@ impl Inner {
+         let mut st = self.state.lock();
+         let seen = self.stuck(&st, child);
+         let run = st.runs.get_mut(&child)?;
+-        let same = seen.is_some() && run.stuck.0 == seen;
++        let same = seen.is_some() && run.stuck.0.is_some();
+         let looks = if same { run.stuck.1 + 1 } else { 1 };
+         // Without a proof it is tried again later.
+         run.stuck = (seen, looks % STUCK_LOOKS);

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index b8b8bf8..15b6841 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1774,7 +1774,7 @@ impl Inner {
+             format!("The delegate's last complete answer is {item}.\nRead it with fleet_delegate_output.")
+         });
+         run.retire_wait_settlement();
+-        log(&proof.map(|end| (end.turn, end.evidence)));
++        let _ = &log;
+         self.begin_durable_settlement_with(&mut st, child, outcome, proof);
+     }
+ 

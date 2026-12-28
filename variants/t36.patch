@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index bcc8616..fdb5efb 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -578,7 +578,7 @@ pub fn stuck_run(conn: &Connection, id: GenerationId) -> Result<StuckRun> {
+         return Ok(StuckRun::Open);
+     }
+     let ours = owner.filter(|owner| {
+-        (owner.key.parent, owner.key.generation) == (Some(id.parent), Some(id.generation))
++        owner.key.parent == Some(id.parent)
+     });
+     let Some((owner, turn)) = ours.and_then(|owner| Some((owner, owner.turn?))) else {
+         let open = owner.filter(|owner| owner.has_dispatch_fence());

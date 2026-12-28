@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/person_send.rs b/crates/fleet-daemon/src/broker/person_send.rs
+index 4773be0..450fc4a 100644
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -840,7 +840,7 @@ impl Inner {
+             tokio::select! {
+                 _ = restore => {}
+                 Ok(()) = waiting => {}
+-                () = tokio::time::sleep(Duration::from_secs(5)) => {}
++                () = tokio::time::sleep(Duration::from_secs(12)) => {}
+             }
+         }
+         if let Some((store, wake)) = collision {
