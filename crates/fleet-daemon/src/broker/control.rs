@@ -50,6 +50,7 @@ pub(super) async fn fail_held(store: fleet_store::Store, events: Events, followu
     }
 }
 
+const RUN_STAYS: &str = "The agent has ended, but its run still holds its place. If a second stop says so again, it can end only after the person restarts Fleet: start a new delegate for the work.";
 /// The refusal of a message to a stopped delegate.
 const STOPPED_DELEGATE: &str =
     "that delegate was stopped and cannot take messages; start a new one with fleet_delegate";
@@ -1092,12 +1093,18 @@ impl Inner {
             )
             .retryable());
         }
+        // An ordinary end is stored within these five seconds.
+        let holds = || self.state.lock().runs.contains_key(&child);
+        for pause in [10, 40, 150, 800, 4_000] {
+            tokio::time::sleep(Duration::from_millis(pause * u64::from(holds()))).await;
+        }
         Ok(json!({
             "ok": true,
             "delegate": child,
             "stopped": true,
             "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
             "was_queued": was_queued,
+            "note": holds().then_some(RUN_STAYS),
             "unsent_followups": unsent().await,
         }))
     }
