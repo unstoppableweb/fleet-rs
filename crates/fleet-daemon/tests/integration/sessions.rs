@@ -18748,7 +18748,7 @@ mod leases {
                     JobStatus::Running | JobStatus::Exited(0)
                 ));
             } else {
-                assert!(rows.is_empty());
+                assert_eq!(rows, []);
             }
             rig.kernel.shutdown().await;
         }

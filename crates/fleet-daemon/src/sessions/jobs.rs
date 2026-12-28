@@ -447,7 +447,7 @@ impl SessionManager {
         let access = if caller.is_person() && !agent {
             match action {
                 Action::Start(..) => JobAccess::LocalStart(live.clone().ok_or_else(stopped)?),
-                _ => JobAccess::Local,
+                Action::Inspect(_) => JobAccess::Local,
             }
         } else {
             let current = live
