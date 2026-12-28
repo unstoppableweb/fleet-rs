@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -635,7 +635,7 @@
+ 
+     async fn unqueue_person(self: Arc<Self>, send: PersonSend, reason: Option<&'static str>) {
+         let (child, wake) = (send.generation.child, send.receipt.wake);
+-        let stops = self.state.lock().intents.contains_key(&child);
++        let stops = false;
+         let reason = reason.or_else(|| stops.then_some("send_cancelled: the delegate stops"));
+         send.after_older().await;
+         #[cfg(test)]

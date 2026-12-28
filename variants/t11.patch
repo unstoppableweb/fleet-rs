@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2241,7 +2241,7 @@
+             }
+             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
+             match job {
+-                Job::Person(send) => send.refused(Some("send_cancelled: the session tree stopped")),
++                Job::Person(send) => drop(send),
+                 Job::Wake { .. } => {}
+                 other => doomed.push(other),
+             }

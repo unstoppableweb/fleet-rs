@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -345,7 +345,7 @@
+                 }
+                 if !reachable? {
+                     let passes = !options.steer && !unanswered(&state, child).is_empty();
+-                    if ctx.caller.is_person() && passes {
++                    if ctx.caller.is_person() && passes && false {
+                         let why = "receiver_busy: an earlier message goes first; send it again";
+                         return Err(ServiceError::conflict(why).not_sent());
+                     }

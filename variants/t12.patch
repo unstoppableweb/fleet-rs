@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -602,7 +602,7 @@
+                 &send.options,
+             )
+             .await;
+-        self.end_person_send(send, sent).await;
++        send.receipt.remember(sent);
+     }
+ 
+     async fn unqueue_person(self: Arc<Self>, send: PersonSend, reason: Option<&'static str>) {

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -95,7 +95,7 @@
+ 
+     /// The texts go, or are shown in the chat, in the order in which the person wrote them.
+     async fn after_older(&self) {
+-        while self.older.iter().any(|text| text.waits()) {
++        while self.older.iter().any(|text| text.waits()) && false {
+             tokio::time::sleep(Duration::from_millis(10)).await;
+         }
+     }

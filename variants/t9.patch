@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -657,7 +657,7 @@
+                 ..RequestCtx::internal()
+             };
+             let (input, options) = (send.input.clone(), send.options.clone());
+-            let queued = (HoldPolicy::Never, Some((binding, owner)), Some(wake.turn));
++            let queued = (HoldPolicy::Never, Some((binding, owner)).filter(|_| false), Some(wake.turn));
+             self.sessions
+                 .submit_send(&ctx, child, input, options, None, queued)
+                 .await
