@@ -974,12 +974,17 @@ impl Inner {
         let write = tokio::spawn(async move {
             let _turn = inner.send_keys.lock(format!("unsent:{child}")).await;
             let line = {
-                let mut unsent = inner.unsent.lock();
-                let first = unsent.keys().find(|(id, _)| *id == child).copied();
-                first.and_then(|key| unsent.remove(&key))
+                let unsent = inner.unsent.lock();
+                let mut lines = unsent.iter().map(|(key, line)| (*key, line.clone()));
+                lines.find(|((id, _), _)| *id == child)
             };
-            if let Some(line) = line {
+            if let Some((key, line)) = line {
+                // A chat that closes takes nothing. A closed one does.
+                while inner.closing() && inner.sessions.is_live(child) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
+                inner.unsent.lock().remove(&key);
             }
         });
         let _ = tokio::time::timeout(PLACE_LIMIT, write).await;
@@ -1492,7 +1497,7 @@ impl Inner {
             } else {
                 "the session of the delegate failed"
             };
-            st.cancel_waiting_person_sends(ev.session, why);
+            st.cancel_waiting_person_sends(ev.session, why, |_| true);
         }
         // It can no longer take notices or messages; delegates it started
         // keep running and their records stay unnotified until a reopen
@@ -2563,7 +2568,7 @@ impl Inner {
             Some(reason) => format!("the run of the delegate ended: {reason}"),
             None => super::state::RUN_OVER.to_owned(),
         };
-        st.cancel_waiting_person_sends(child, &why);
+        st.cancel_waiting_person_sends(child, &why, |_| true);
         st.waiting.remove(&child);
         st.release_slot(child);
         st.intents.remove(&child);

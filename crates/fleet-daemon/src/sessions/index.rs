@@ -693,11 +693,15 @@ impl std::fmt::Debug for Live {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Generation(pub(super) Arc<Notify>);
+pub(crate) struct Generation {
+    pub(super) changed: Arc<Notify>,
+    /// The claim only writes a notice: nothing opens or closes.
+    pub(super) notice: bool,
+}
 
 impl PartialEq for Generation {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.changed, &other.changed)
     }
 }
 
@@ -871,12 +875,13 @@ impl Index {
     }
 
     /// Reserves `id` for an operation that must be the only one touching it.
-    pub(super) fn try_claim(&self, id: SessionId) -> Result<Generation, Slot> {
+    pub(super) fn try_claim(&self, id: SessionId, notice: bool) -> Result<Generation, Slot> {
         use std::collections::hash_map::Entry;
         match self.map.write().entry(id) {
             Entry::Occupied(e) => Err(e.get().clone()),
             Entry::Vacant(e) => {
-                let generation = Generation(Arc::new(Notify::new()));
+                let changed = Arc::new(Notify::new());
+                let generation = Generation { changed, notice };
                 e.insert(Slot::Opening(generation.clone()));
                 self.claims.lock().entry(id).or_default().0 += 1;
                 Ok(generation)
@@ -928,7 +933,7 @@ impl Index {
         }
         map.remove(&live.id);
         drop(map);
-        live.generation.0.notify_waiters();
+        live.generation.changed.notify_waiters();
         self.slot_changed.notify_waiters();
     }
 
@@ -1403,7 +1408,7 @@ mod tests {
         let plugins = super::super::plugins::PluginState::inert(
             crate::plugins::PluginLease::detached(store, "test"),
         );
-        let generation = index.try_claim(id).unwrap();
+        let generation = index.try_claim(id, false).unwrap();
         let live = Arc::new(Live::new(
             session,
             generation,
@@ -1549,11 +1554,11 @@ mod tests {
     fn claims_are_exclusive_and_release_only_openings() {
         let index = Index::default();
         let id = SessionId::new();
-        let generation = index.try_claim(id).unwrap();
-        assert!(matches!(index.try_claim(id), Err(Slot::Opening(_))));
+        let generation = index.try_claim(id, false).unwrap();
+        assert!(matches!(index.try_claim(id, false), Err(Slot::Opening(_))));
         index.release_opening(id, &generation);
         assert!(index.get(id).is_none());
-        let current = index.try_claim(id).unwrap();
+        let current = index.try_claim(id, false).unwrap();
         index.release_opening(id, &generation);
         assert!(matches!(index.get(id), Some(Slot::Opening(owner)) if owner == current));
     }
