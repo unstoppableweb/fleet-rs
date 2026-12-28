@@ -62,6 +62,14 @@ pub(super) fn attempted(pid: u32) {
     }
 }
 
+pub(crate) fn block_compile(workers: &ExtWorkers) -> tokio::sync::SemaphorePermit<'_> {
+    workers.slots.compiles.try_acquire().unwrap()
+}
+
+pub(crate) fn released(worker: &Worker) -> CancellationToken {
+    worker.released.clone()
+}
+
 pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
     workers.supervisor.spawned_total()
 }

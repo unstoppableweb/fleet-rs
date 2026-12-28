@@ -195,7 +195,13 @@ impl Fixture {
             json!({"name":name}).to_string(),
         )
         .unwrap();
-        fs::write(path.join("extension.wasm"), COMPONENT.as_slice()).unwrap();
+        if name == "checklist" {
+            let bytes =
+                wat::parse_str(include_str!("../../fleet-ext-host/fixtures/state.wat")).unwrap();
+            fs::write(path.join("extension.wasm"), bytes).unwrap();
+        } else {
+            fs::write(path.join("extension.wasm"), COMPONENT.as_slice()).unwrap();
+        }
         let manifest = r"
             api = '0.1'
             grants = ['tools', 'ui.session_panel']
@@ -914,6 +920,194 @@ impl Calls {
 
 async fn approved() -> Fixture {
     Fixture::approved(HarnessKind::Claude, PermissionMode::FullAccess, true).await
+}
+
+async fn saved_edit(calls: &Calls, rig: &Fixture, arguments: Value) -> Result<Value, WorkerError> {
+    let ctx = rig.ctx();
+    let call = rig
+        .kernel
+        .admit_fixture(&ctx, "checklist", "add", &arguments)
+        .await
+        .unwrap();
+    calls.workers.invoke(&rig.kernel, &ctx, call).await
+}
+
+#[tokio::test]
+async fn saved_lists_survive_a_fifth_session_and_eviction_before_a_failed_start() {
+    use crate::ext_worker::tests::{block_compile, released, spawned};
+    let calls = Calls::new();
+    let mut sessions = Vec::new();
+    for _ in 0..5 {
+        let rig = approved().await;
+        let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+        rig.enable(&entry).await;
+        assert_eq!(
+            calls.another(&rig, "checklist").await.unwrap()["output"]["tool"]["Ok"],
+            "1"
+        );
+        sessions.push(rig);
+    }
+    let first = &sessions[0];
+    assert_eq!(
+        calls.another(first, "checklist").await.unwrap()["output"]["tool"]["Ok"],
+        "2"
+    );
+    let gone = {
+        let slot = calls.dispatch.0.lock().await;
+        let running = slot.as_ref().unwrap();
+        assert!(running.stores.is_empty());
+        released(&running.worker)
+    };
+    calls.count(first, "1").await;
+    let third = Fixture::install(&first.kernel, first.dir.path(), "third").await;
+    first.enable(&third).await;
+    let permit = block_compile(&calls.workers);
+    let mut ctx = first.ctx();
+    ctx.meta.deadline_ms = Some(3_000);
+    let call = first
+        .kernel
+        .admit_fixture(&ctx, "third", "add", &json!({}))
+        .await
+        .unwrap();
+    let mut attempt = Box::pin(calls.workers.invoke(&first.kernel, &ctx, call));
+    tokio::select! {
+        () = gone.cancelled() => {}
+        reply = &mut attempt => panic!("worker did not leave before replacement: {reply:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    assert_eq!(attempt.await, Err(WorkerError::Busy));
+    tokio::time::resume();
+    drop(permit);
+    assert_eq!(spawned(&calls.workers), 2);
+    for (index, rig) in sessions.iter().enumerate() {
+        let reply = calls.another(rig, "checklist").await.unwrap();
+        assert_eq!(
+            reply["output"]["tool"]["Ok"],
+            if index == 0 { "3" } else { "2" }
+        );
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn saved_lists_survive_worker_replacement_and_failed_withdrawal() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "1"
+    );
+    let mut withdrawn = rig.record().await;
+    withdrawn.selection.extensions.clear();
+    assert!(
+        rig.kernel
+            .deps
+            .plugins
+            .insert_duplicate_selection(rig.id, withdrawn)
+            .await
+            .is_err()
+    );
+    let replacement = Calls::new();
+    assert_eq!(
+        saved_edit(&replacement, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "2"
+    );
+    rig.change(json!({"extensions":[{"op":"disable","id":"checklist"}]}))
+        .await;
+    rig.enable(&entry).await;
+    assert_eq!(
+        saved_edit(&replacement, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "3"
+    );
+    fs::write(rig.dir.path().join("checklist/README.md"), "new root").unwrap();
+    let plugins = &rig.kernel.deps.plugins;
+    plugins.update("checklist").await.unwrap();
+    rig.enable(&plugins.get("checklist").await.unwrap()).await;
+    assert_eq!(
+        calls.another(&rig, "checklist").await.unwrap()["output"]["tool"]["Ok"],
+        "4"
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_ignore_an_unchanged_edit_and_refuse_overflow() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    saved_edit(&calls, &rig, json!({})).await.unwrap();
+    let db = &rig.kernel.deps.store;
+    db.flush().await.unwrap();
+    let before = db.stats().ops;
+    saved_edit(&calls, &rig, json!({"same":true}))
+        .await
+        .unwrap();
+    assert_eq!(db.stats().ops, before);
+    let failed = saved_edit(&calls, &rig, json!({"x":1})).await;
+    assert_eq!(failed, Err(WorkerError::StateTooLarge));
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "2"
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_drop_a_withdrawn_edit_before_publication() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    saved_edit(&calls, &rig, json!({})).await.unwrap();
+    let (sent, release) = AFTER_WRITE.arm(rig.id);
+    let mut edit = Box::pin(saved_edit(&calls, &rig, json!({})));
+    tokio::select! {
+        reached=sent => reached.unwrap(),
+        reply=&mut edit => panic!("edit ended before invoke: {reply:?}"),
+    }
+    rig.change(json!({"extensions":[{"op":"disable","id":"checklist"}]}))
+        .await;
+    release.send(()).unwrap();
+    assert!(edit.await.is_err());
+    rig.enable(&entry).await;
+    assert_eq!(
+        saved_edit(&calls, &rig, json!({})).await.unwrap()["output"]["tool"]["Ok"],
+        "2"
+    );
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn saved_lists_do_not_overwrite_an_incompatible_version() {
+    let rig = approved().await;
+    let entry = Fixture::install(&rig.kernel, rig.dir.path(), "checklist").await;
+    rig.enable(&entry).await;
+    let calls = Calls::new();
+    let db = &rig.kernel.deps.store;
+    db.write(WriteCmd::SaveExtensionState(
+        rig.id,
+        "checklist".into(),
+        fleet_store::plugins::ExtensionState {
+            revision: 0,
+            data: vec![b'!'],
+        },
+    ))
+    .await
+    .unwrap();
+    let result = saved_edit(&calls, &rig, json!({})).await;
+    assert_eq!(result, Err(WorkerError::StateUnreadable));
+    let id = rig.id;
+    let old = db
+        .read(move |conn| fleet_store::plugins::extension_state(conn, id, "checklist"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((old.revision, old.data), (1, vec![b'!']));
+    rig.kernel.shutdown().await;
 }
 
 async fn approve_again(rig: &Fixture) {

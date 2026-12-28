@@ -12078,6 +12078,14 @@ be on. The approval must be current, settled and valid for tools (§10, Extensio
 consent). A project default cannot substitute for a session approval.
 
 Admission accepts only `probe` with the pinned root of `examples/extensions/probe`.
+The saved `checklist` path has no production pin yet. It cannot extend admission.
+Under exclusive dispatch, read the committed list, then use a fresh guest
+for one edit. Close it even on failure. This avoids a second mutable copy
+after rollback or loss of a reply. A single 3 s deadline covers open through
+close. Equal bytes cause no write. Otherwise authorize one save before the
+reply. Recheck retirement, cancellation, shutdown, authority and deadline
+at the writer. Keep dispatch through commit. A later refusal to release the
+reply cannot undo a commit. Eviction never starts a save.
 Consent to a different root cannot replace the pin. The daemon reads the
 complete stored root into a bounded file map. It verifies the digest before
 it reads tool metadata or takes component bytes from that map. Both operations

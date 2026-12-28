@@ -655,7 +655,6 @@ impl Worker {
         self.guarded(request, None).await
     }
 
-    #[expect(dead_code, reason = "used by the next saved dispatch change")]
     pub(crate) async fn restore(
         &mut self,
         scope: &Value,
@@ -681,7 +680,6 @@ impl Worker {
         }
     }
 
-    #[expect(dead_code, reason = "used by the next saved dispatch change")]
     pub(crate) async fn snapshot(
         &mut self,
         scope: &Value,

@@ -53,6 +53,20 @@ impl Kernel {
 }
 
 impl Queue {
+    pub(super) fn state_buffers(self: &Arc<Self>) -> Result<Arc<Charge>, WorkerError> {
+        let bytes = 2 * fleet_protocol::extension::MAX_STATE + 4 * MAX_FRAME;
+        let mut usage = self.usage.lock();
+        if usage.bytes + bytes > MAX_CALL_BYTES {
+            return Err(WorkerError::Busy);
+        }
+        usage.bytes += bytes;
+        Ok(Arc::new(Charge {
+            queue: Arc::clone(self),
+            place: None,
+            bytes,
+        }))
+    }
+
     async fn choose(
         workers: &ExtWorkers,
         id: &str,
