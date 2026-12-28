@@ -2205,6 +2205,11 @@ async fn persist_failed_open(
             &env.turn_signal_tap,
         )
         .await?;
+    if session.state != SessionState::Parked
+        && let Some(hooks) = env.hooks()
+    {
+        hooks.mail_ended(session.id);
+    }
     env.bus().publish(EventBody::SessionUpserted(session));
     Ok(())
 }

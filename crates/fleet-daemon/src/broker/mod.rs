@@ -934,6 +934,12 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn mail_ended(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.close_mail(&mut inner.state.lock(), session, false);
+        }
+    }
+
     fn report_wait_exit(&self, session: SessionId, parked: bool) {
         if let Some(inner) = self.0.upgrade() {
             inner.routes.revoke(session);
@@ -947,10 +953,8 @@ impl SessionHooks for Hooks {
                 return;
             }
             st.away.insert(session, state::Away::Stopped);
-            st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
             st.drop_batch(session);
-            inner.tell_senders(session, st.take_mail(session));
-            inner.interest_changed(&st, session);
+            inner.close_mail(&mut st, session, true);
         }
     }
 
@@ -1128,12 +1132,10 @@ impl Broker {
         let mut state = self.inner.state.lock();
         for (id, title) in recipients {
             if force {
-                let gone = state.take_mail(id);
-                for (mail, _) in &gone {
+                for mail in state.mail.get(&id).into_iter().flatten() {
                     tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail for forced worktree removal");
                 }
-                self.inner.tell_senders(id, gone);
-                self.inner.interest_changed(&state, id);
+                self.inner.close_mail(&mut state, id, true);
             } else if state.mail.contains_key(&id) {
                 return Err(ServiceError::conflict(format!(
                     "session {id} ({title}) has a message waiting. Open the session and start a turn to receive it, or remove the worktree with --force"
