@@ -27731,6 +27731,73 @@ async fn expiry_follow_up(
         .await
 }
 
+/// The run of a follow-up ends before it is sent: in line, with a slot, in its start, with its
+/// claim, or after an undone start gave it back. Its sender hears of it one time.
+#[tokio::test]
+async fn a_follow_up_that_loses_its_run_is_told() {
+    for case in ["in line", "a slot", "a start", "a claim", "undone"] {
+        eprintln!("case: {case}");
+        let limits = Limits {
+            max_tree_concurrency: 1,
+            ..quiet()
+        };
+        let rig = Rig::with(limits).await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = start_background(&rig, root).await;
+        let inner = rig.inner();
+        let slots = |used| inner.state.lock().trees.get_mut(&root).unwrap().running = used;
+        if case == "undone" {
+            let start = reserve_report_start(inner, root, child);
+            expiry_follow_up(&rig, root, child).await.unwrap();
+            slots(2);
+            inner.undo_wake_locked(&mut inner.state.lock(), child, start);
+        } else {
+            slots(1);
+            expiry_follow_up(&rig, root, child).await.unwrap();
+        }
+        assert_eq!(inner.state.lock().trees[&root].queue.len(), 1, "{case}");
+        let gate = if case == "a start" {
+            &inner.gates.resume_sending
+        } else {
+            &inner.gates.followup_wake_claimed
+        };
+        let (reached, go) = gate.arm(child);
+        let mut granted = Vec::new();
+        if ["a slot", "a start", "a claim"].contains(&case) {
+            slots(0);
+            granted = inner.pump(&mut inner.state.lock(), root, 1);
+        }
+        if ["a start", "a claim"].contains(&case) {
+            inner.launch(std::mem::take(&mut granted));
+            tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+        }
+        native_start(&rig, child).await;
+        let exit = HarnessEvent::Exited { error: None };
+        rig.probe.sink(child).send(exit).await.unwrap();
+        let record = settled_record(&rig, root, child).await;
+        assert_eq!(record.reason.as_deref(), Some("interrupted"), "{case}");
+        inner.launch(granted);
+        let _ = go.send(()); // Nobody waits for it when the start did not begin.
+        wait_for_unsent(&rig, root, 1).await;
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// Gives a slot to the start of a report, as `take_slot_for_wake` does.
+fn reserve_report_start(
+    inner: &Inner,
+    root: SessionId,
+    child: SessionId,
+) -> fleet_core::ReservationId {
+    let mut state = inner.state.lock();
+    state.push_job(root, super::state::Job::Wake { parent: child }, false);
+    assert_eq!(inner.pump(&mut state, root, 1).len(), 1);
+    let run = state.runs.get_mut(&child).unwrap();
+    run.rec.phase = DelegationPhase::Starting;
+    run.reservation.as_ref().unwrap().id()
+}
+
 #[tokio::test]
 async fn notice_requires_release() {
     let rig = Rig::new().await;

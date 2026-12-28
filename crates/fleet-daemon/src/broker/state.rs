@@ -1992,7 +1992,8 @@ impl State {
         if run.reservation.take().is_some() {
             run.wake_operation = None;
             run.wake_undo = None;
-            if run.wait_completion.is_none() || run.retry_wait.is_some() {
+            // The end of the run tells the sender of a start that it took back.
+            if !run.settling && (run.wait_completion.is_none() || run.retry_wait.is_some()) {
                 run.retry_sender = None;
             }
             let root = run.rec.root;
@@ -2098,6 +2099,9 @@ impl State {
                                     stop: None,
                                 },
                             );
+                        }
+                        Job::Resume(j) if j.authority.is_some() => {
+                            run.retry_sender = j.authority.clone().map(|auth| (j.from, auth));
                         }
                         Job::Resume(_) | Job::Person(_) => {}
                     }

@@ -10692,7 +10692,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     metered. A delegate has at most one job in the queue: a follow-up that
     arrives while its follow-up or notice turn is queued is merged into it, and
     one that finds the delegate running already is held for the end of that run
-    (a conflict starting a turn never fails the delegate).
+    (a conflict starting a turn never fails the delegate). A start that is undone
+    gives a held follow-up its place in the queue. If the run ends while a follow-up
+    is in the queue, or has a slot and is not sent yet, its sender gets the notice
+    (`Inner::finish_settlement`).
   - *The daemon's queue for live sessions.* A turn that needs a session that
     is not live (a spawn's first, a follow-up or notice turn of a parked
     delegate) also needs one of the daemon's `max_live_sessions`. When none is
