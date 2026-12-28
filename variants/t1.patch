@@ -1,0 +1,14 @@
+--- a/crates/fleet-client/src/field.rs
++++ b/crates/fleet-client/src/field.rs
+@@ -18,9 +18,8 @@
+     #[must_use]
+     pub fn after(accepted: bool, sent: SessionId, shown: Option<SessionId>) -> Self {
+         match (accepted, shown == Some(sent)) {
+-            (false, _) => Self::Keep,
+-            (true, true) => Self::Clear,
+-            (true, false) => Self::DropDraft,
++            (_, true) => Self::Clear,
++            (_, false) => Self::DropDraft,
+         }
+     }
+ }

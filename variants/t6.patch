@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4042,7 +4042,7 @@
+         // These read the end of the turn, their claim or their notice.
+         let report = matches!(provenance, Provenance::DelegateNotice { .. }) || gates.0.is_some();
+         let run = provenance != Provenance::Human && additions.dispatch_fence.is_some();
+-        let sender = !report && !run && additions.mail.is_none() && self.held_start.is_none();
++        let sender = !report && (!run || run) && additions.mail.is_none() && self.held_start.is_none();
+         let mut result = self
+             .start_turn_decision(turn, input, provenance, gates, additions, dispatch)
+             .await;

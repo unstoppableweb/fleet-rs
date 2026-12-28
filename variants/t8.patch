@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4040,7 +4040,7 @@
+         dispatch: Dispatch,
+     ) -> Result<(), StartFailed> {
+         // These read the end of the turn, their claim or their notice.
+-        let report = matches!(provenance, Provenance::DelegateNotice { .. }) || gates.0.is_some();
++        let report = matches!(provenance, Provenance::DelegateNotice { .. } | Provenance::System) || gates.0.is_some();
+         let run = provenance != Provenance::Human && additions.dispatch_fence.is_some();
+         let sender = !report && !run && additions.mail.is_none() && self.held_start.is_none();
+         let mut result = self

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5250,7 +5250,7 @@
+                 }
+                 if !pending || self.finished {
+                     // The exit settles a charged turn. Its sender still reads that nothing went.
+-                    let unsent = pending && outcome == StartOutcome::Refused;
++                    let unsent = pending && outcome == StartOutcome::EndedUnsent;
+                     self.refused_input = unsent.then(|| error.into());
+                     return Ok(());
+                 }
