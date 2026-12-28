@@ -421,6 +421,9 @@ pub(crate) struct Run {
     /// One bounded wait for a harness background-task follow-up.
     pub(crate) background_wait: Option<BackgroundWait>,
     pub(crate) background_epoch: u64,
+    /// A person has the next word since the session parked (`person_has_next_word`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the next change reads it"))]
+    pub(super) person_waits: bool,
     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
     pub(crate) dropped_reports: HashMap<Key, DroppedReport>,
 }
@@ -564,6 +567,7 @@ impl Run {
             live_ticket: None,
             background_wait: None,
             background_epoch: 0,
+            person_waits: false,
             dropped_reports: HashMap::new(),
         }
     }

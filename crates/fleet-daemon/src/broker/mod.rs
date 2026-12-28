@@ -796,6 +796,14 @@ impl SessionHooks for Hooks {
         }
     }
 
+    fn person_has_next_word(&self, session: SessionId, waits: bool) {
+        if let Some(inner) = self.0.upgrade()
+            && let Some(run) = inner.state.lock().runs.get_mut(&session)
+        {
+            run.person_waits = waits;
+        }
+    }
+
     fn start_refused(&self, turn: TurnId) {
         if let Some(inner) = self.0.upgrade() {
             inner

@@ -2703,6 +2703,7 @@ impl Inner {
                 run.answer = None;
                 run.retry_wait = None;
                 run.background_wait = None;
+                run.person_waits = false;
                 run.wake_queued = false;
                 run.live_ticket = None;
                 run.retries = 0;
