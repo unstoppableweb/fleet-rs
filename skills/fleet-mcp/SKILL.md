@@ -1083,6 +1083,8 @@ run ends first, the text starts a turn of its own with the same turn ID. After
 a stop or a refused start, the transcript has a `queued_send_not_sent` notice
 with the reason and the whole text. A restart of Fleet gives the same notice. A
 queued text waits in the memory of Fleet; after a crash it is gone.
+If a text never reached the agent, the send fails with the reason. You can send
+it again with the same key. The chat can show a failed turn for it.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,

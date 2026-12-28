@@ -21464,6 +21464,7 @@ async fn caller_initial_text(caller: Caller) {
                             && notice.code == "initial_prompt_failed"
                         {
                             assert!(notice.message.contains(reason), "{notice:?}");
+                            assert!(notice.message.ends_with("\n\ndiscuss @fixture"));
                             break;
                         }
                     }
