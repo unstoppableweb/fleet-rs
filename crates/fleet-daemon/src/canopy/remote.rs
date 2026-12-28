@@ -1192,7 +1192,9 @@ impl RemoteService {
                 return Ok(start);
             }
             let links = Arc::make_mut(&mut inner.slack.turns);
-            links.retain(|(_, chat, ..)| !dead.contains(chat));
+            if !is_replay {
+                links.retain(|(_, chat, ..)| !dead.contains(chat));
+            }
             links.push_front((pending.account.clone(), id, turn, pending.message.clone()));
             links.truncate(256);
             inner.slack.turns.clone()

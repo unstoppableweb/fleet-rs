@@ -17079,8 +17079,17 @@ mod leases {
         write_fixture_kv(&rig.kernel, key, b"[]".to_vec()).await;
         let kernel = Box::pin(reopen_slack(&rig.kernel, slack_drivers())).await;
         let remote = kernel.remote_control();
+        let send = remote.deliver_slack("two", "other", "next", "hi", || true);
+        let reply = send.await.unwrap();
+        let other = reply["entityId"].as_str().unwrap().parse().unwrap();
+        let turn = slack_idle(&kernel, &reply, None).await;
+        wait::turn_ended(&kernel, other, turn).await;
+        let tab = |hidden| kernel.sessions.update(other, None, Some(hidden), None);
+        tab(true).await.unwrap();
+        remote.advance_slack_time();
         let retry = remote.deliver_slack("one", "thread", "msg", "hi", || true);
         assert_eq!(retry.await.unwrap()["outcome"], "already_applied");
+        tab(false).await.unwrap();
         let reopened = Box::pin(reopen_slack(&kernel, slack_drivers())).await;
         wait_for("Slack checkout", || async {
             reopened
@@ -17092,6 +17101,8 @@ mod leases {
         .await;
         let remote = reopened.remote_control();
         let status = remote.read_slack(None, "thread", "msg", || true);
+        assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
+        let status = remote.read_slack(None, "other", "next", || true);
         assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
         reopened.shutdown().await;
     }
