@@ -1954,6 +1954,7 @@ impl Inner {
             inner.follow(settled);
             // Mail that no turn of the run took. A follow-up takes it.
             if !inner.state.lock().runs.contains_key(&child) {
+                inner.state.lock().mail_tries.remove(&child);
                 inner.spawn_mail(child, true);
             }
             for waiter in waiters {
@@ -3014,6 +3015,7 @@ impl Inner {
         let load = {
             let mut st = self.state.lock();
             st.away.insert(parent, Away::Reopening(reopen.id));
+            st.mail_tries.remove(&parent);
             if !durable && let Some(run) = st.runs.get_mut(&parent) {
                 run.reopen_revision += 1;
             }
