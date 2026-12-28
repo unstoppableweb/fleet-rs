@@ -300,6 +300,31 @@ pub(crate) async fn all_slots_return(workers: &ExtWorkers) {
 }
 
 #[tokio::test]
+async fn saved_snapshot_replies_check_scope_and_position() {
+    let pool = built();
+    let component =
+        wat::parse_str(include_str!("../../fleet-ext-host/fixtures/state.wat")).unwrap();
+    let mut worker = pool.start(&component).await.unwrap();
+    let mut request = open(1);
+    request["saved"] = json!(true);
+    assert_eq!(worker.exchange(&request).await.unwrap()["ok"], true);
+    let scope = request["scope"].clone();
+    let restore = json!({"op":"restore","scope":scope,"offset":0,"data":"Mw==","last":true});
+    assert_eq!(worker.exchange(&restore).await.unwrap()["ok"], true);
+    assert_eq!(
+        worker.exchange(&invoke()).await.unwrap()["output"]["tool"]["Ok"],
+        "4"
+    );
+    let fetch = json!({"op":"snapshot","scope":scope,"offset":0});
+    let reply = worker.exchange(&fetch).await.unwrap();
+    assert_eq!(
+        reply,
+        json!({"scope":scope,"offset":0,"data":"NA==","last":true})
+    );
+    worker.stop().await;
+}
+
+#[tokio::test]
 async fn runs_calls_and_returns_each_slot_once() {
     let workers = built();
     let mut first = workers.start(GUEST).await.unwrap();
