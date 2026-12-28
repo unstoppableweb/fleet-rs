@@ -1491,7 +1491,7 @@ impl Inner {
             } else {
                 "the session of the delegate failed"
             };
-            st.cancel_waiting_person_sends(ev.session, why);
+            st.cancel_waiting_person_sends(ev.session, why, |_| true);
         }
         // It can no longer take notices or messages; delegates it started
         // keep running and their records stay unnotified until a reopen
@@ -2562,7 +2562,7 @@ impl Inner {
             Some(reason) => format!("the run of the delegate ended: {reason}"),
             None => super::state::RUN_OVER.to_owned(),
         };
-        st.cancel_waiting_person_sends(child, &why);
+        st.cancel_waiting_person_sends(child, &why, |_| true);
         st.waiting.remove(&child);
         st.release_slot(child);
         st.intents.remove(&child);
