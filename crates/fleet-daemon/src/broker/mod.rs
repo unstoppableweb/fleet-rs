@@ -795,8 +795,10 @@ impl SessionHooks for Hooks {
     fn person_has_next_word(&self, session: SessionId, waits: bool) {
         if let Some(inner) = self.0.upgrade()
             && let Some(run) = inner.state.lock().runs.get_mut(&session)
+            && std::mem::replace(&mut run.person_waits, waits)
+            && run.background_wait.is_some()
         {
-            run.person_waits = waits;
+            inner.wait_for_background(session, run);
         }
     }
 
