@@ -29,6 +29,18 @@ fn cutoff(now: Timestamp) -> i64 {
     now.0 - 7 * 24 * 60 * 60 * 1000
 }
 
+pub fn person_wake_session(conn: &Connection, key: [u8; 32]) -> Result<Option<SessionId>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT session_id FROM broker_delivery_owner_operations INDEXED BY broker_person_wake_key
+             WHERE person_key = ?1 AND (person_ended_at IS NULL OR person_ended_at > ?2) LIMIT 1",
+        )?
+        .query_row(params![key.as_slice(), cutoff(Timestamp::now())], |row| {
+            Ok(SessionId::from_uuid(row.get(0)?))
+        })
+        .optional()?)
+}
+
 pub fn person_verdict(
     conn: &Connection,
     receiver: SessionId,
