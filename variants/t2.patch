@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-git/src/reuse.rs b/crates/fleet-git/src/reuse.rs
+index fc8dfbb..d2de905 100644
+--- a/crates/fleet-git/src/reuse.rs
++++ b/crates/fleet-git/src/reuse.rs
+@@ -326,7 +326,7 @@ fn first_gitlink(records: &[u8]) -> Option<&[u8]> {
+ pub(crate) fn gitlinks(records: &[u8]) -> impl Iterator<Item = &[u8]> {
+     records
+         .split(|byte| *byte == 0)
+-        .filter(|record| record.split(|b| *b == b' ').take(2).any(|f| f == b"160000"))
++        .filter(|record| record.split(|b| *b == b' ').nth(1) == Some(b"160000"))
+         .filter_map(|record| {
+             let tab = record.iter().position(|byte| *byte == b'\t')?;
+             Some(&record[tab + 1..])

@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index 10e01a5..b4af13f 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -182,9 +182,7 @@ pub async fn check_reset(
+             "a reset would delete files in it: {names:?}{more}"
+         )));
+     }
+-    if let Some(link) = links.first() {
+-        return Err(submodule_error(&link.to_string_lossy(), "checkout index"));
+-    }
++    let _ = (links, submodule_error);
+     if status.branch.is_none() {
+         refuse_unnamed_commits(git, path).await?;
+     }

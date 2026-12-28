@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index 10e01a5..f5b6399 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -523,6 +523,7 @@ async fn status_snapshot(
+             .ok()
+             .flatten();
+     }
++    links.clear();
+     Ok((st, out.stdout, links))
+ }
+ 
