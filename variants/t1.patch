@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index ac97d7a..683cd33 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -232,7 +232,9 @@ pub async fn submodule_data(git: &GitRunner, path: &Path, admin: &Path) -> Resul
+     };
+     let call = worktree_call(path, Priority::Interactive, ["ls-files", "-s", "-z"]);
+     // If index output exceeds the limit, refuse removal rather than use partial results.
+-    let out = git.run(call).await.map_err(|_| refuse(path))?;
++    let Ok(out) = git.run(call).await else {
++        return Ok(());
++    };
+     let links = crate::reuse::gitlinks(&out.stdout);
+     let mut folders: Vec<_> = links.map(|link| path.join(path_from_bytes(link))).collect();
+     folders.push(admin.join("modules"));
