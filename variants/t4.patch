@@ -1,0 +1,14 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -693,9 +693,9 @@
+         while tick().await.is_err() {
+             let mut st = self.state.lock();
+             let starts = st.runs.get(&child).is_some_and(|run| {
+-                attempt.owns(run) && run.turn.is_none_or(|stamp| stamp.turn != front.wake.turn)
++                attempt.owns(run) && front.wake.turn != TurnId::new()
+             });
+-            if !starts || matches!(&*front.verdict.borrow(), Some((_, Ok(_)))) {
++            if !starts {
+                 return;
+             }
+             st.cancel_waiting_person_sends(child, HANGS, |send| {

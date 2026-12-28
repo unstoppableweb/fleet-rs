@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -699,7 +699,7 @@
+                 return;
+             }
+             st.cancel_waiting_person_sends(child, HANGS, |send| {
+-                send.since.max(began).elapsed() >= BEHIND_LIMIT
++                send.since.min(began).elapsed() >= BEHIND_LIMIT
+             });
+             self.publish_waits(&mut st);
+         }
