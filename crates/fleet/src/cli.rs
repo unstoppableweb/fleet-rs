@@ -57,7 +57,7 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Show daemon status (starts the daemon if needed).
     Status,
-    /// Run a daemon-owned command in a full-access session or read its result.
+    /// Start a daemon job, list jobs or read a result in a full-access session.
     ///
     /// Under Fleet's worktree root or in an attached checkout, use a session
     /// bound to that worktree. Other directories need no checkout.
@@ -74,7 +74,12 @@ pub(crate) enum Command {
         /// Read the status and, after the job ends, its output.
         #[arg(long, value_name = "ID", conflicts_with = "argv")]
         get: Option<String>,
-        #[arg(last = true, required_unless_present = "get", num_args = 1..)]
+        /// List IDs and states for up to four running jobs and 16 results.
+        /// Results expire after 15 minutes. Restart clears the list.
+        /// A missing ID does not mean that the command did not run.
+        #[arg(long, conflicts_with_all = ["get", "argv"])]
+        list: bool,
+        #[arg(last = true, required_unless_present_any = ["get", "list"], num_args = 1..)]
         argv: Vec<String>,
     },
     /// Start, stop and inspect the daemon.

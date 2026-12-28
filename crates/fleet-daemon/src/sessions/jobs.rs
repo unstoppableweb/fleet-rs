@@ -15,7 +15,7 @@ use fleet_proc::{
 };
 use fleet_protocol::request::BackgroundAction;
 pub use fleet_protocol::request::BackgroundCommand;
-use fleet_protocol::response::{BackgroundJob, JobStatus};
+use fleet_protocol::response::{BackgroundJob, JobStatus, JobSummary, ResponseBody};
 use fleet_protocol::{ErrorCode, EventBody};
 use futures::FutureExt as _;
 use parking_lot::Mutex;
@@ -40,6 +40,7 @@ const TAIL: usize = 4096;
 const KEEP: usize = TAIL + 1;
 const LIFETIME: Duration = Duration::from_mins(30);
 const RETENTION: Duration = Duration::from_mins(15);
+const RESULT_LIMIT: usize = 16;
 const REAP_GRACE: Duration = Duration::from_mins(15);
 pub(super) const OPEN_LIMIT: usize = 4;
 
@@ -161,13 +162,12 @@ impl Drop for Wake {
     }
 }
 
-type Reply = oneshot::Sender<ServiceResult<BackgroundJob>>;
+type Reply = oneshot::Sender<ServiceResult<ResponseBody>>;
 type Authorize = Box<dyn FnOnce(CancellationToken) -> ServiceResult<Launch> + Send>;
 
 enum Action {
     Start(Vec<String>, Option<Box<Launch>>),
-    Get(String),
-    Stop(String),
+    Inspect(Inspection),
 }
 
 #[derive(Clone)]
@@ -221,9 +221,10 @@ impl JobAccess {
 }
 
 enum Inspection {
-    Legacy,
-    Get,
-    Stop,
+    Legacy(String),
+    List,
+    Get(String),
+    Stop(String),
 }
 
 enum Command {
@@ -236,7 +237,6 @@ enum Command {
         Reply,
     ),
     Inspect {
-        id: String,
         kind: Inspection,
         access: JobAccess,
         reply: Reply,
@@ -400,12 +400,30 @@ impl SessionManager {
         ctx: &RequestCtx,
         session: SessionId,
         action: BackgroundAction,
-    ) -> ServiceResult<BackgroundJob> {
+    ) -> ServiceResult<ResponseBody> {
+        let list = action == BackgroundAction::List;
         let action = match action {
-            BackgroundAction::Get { id } => Action::Get(id),
+            BackgroundAction::Get { id } => Action::Inspect(Inspection::Legacy(id)),
+            BackgroundAction::List => Action::Inspect(Inspection::List),
             BackgroundAction::Start { argv } => Action::Start(argv, None),
         };
-        self.request_job(reach, ctx, session, false, action).await
+        let result = self.request_job(reach, ctx, session, false, action).await;
+        match result {
+            Err(error)
+                if list
+                    && !ctx.caller.is_person()
+                    && matches!(
+                        error.code,
+                        ErrorCode::Unauthorized | ErrorCode::NotFound | ErrorCode::Unavailable
+                    ) =>
+            {
+                Err(ServiceError::new(
+                    ErrorCode::Unauthorized,
+                    "Cannot list background jobs for this session.",
+                ))
+            }
+            other => other,
+        }
     }
 
     async fn request_job(
@@ -415,7 +433,7 @@ impl SessionManager {
         session: SessionId,
         agent: bool,
         action: Action,
-    ) -> ServiceResult<BackgroundJob> {
+    ) -> ServiceResult<ResponseBody> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(ServiceError::unsupported(
                 "background jobs require Linux or macOS",
@@ -458,19 +476,8 @@ impl SessionManager {
         let (reply, result) = oneshot::channel();
         let mut receipt = None;
         let command = match action {
-            Action::Get(id) => Command::Inspect {
-                id,
-                kind: if agent {
-                    Inspection::Get
-                } else {
-                    Inspection::Legacy
-                },
-                access,
-                reply,
-            },
-            Action::Stop(id) => Command::Inspect {
-                id,
-                kind: Inspection::Stop,
+            Action::Inspect(kind) => Command::Inspect {
+                kind,
                 access,
                 reply,
             },
@@ -589,10 +596,18 @@ impl SessionManager {
                         tx,
                     }
                 })
+            } else if let Some(seat) = owners.get_mut(&session) {
+                seat
+            } else if let Command::Inspect {
+                kind: Inspection::List,
+                access,
+                ..
+            } = command
+            {
+                drop(owners);
+                return access.checked(access_changed, || Ok(ResponseBody::BackgroundJobs(vec![])));
             } else {
-                owners
-                    .get_mut(&session)
-                    .ok_or_else(|| ServiceError::not_found("background job"))?
+                return Err(ServiceError::not_found("background job"));
             };
             seat.tx.try_send(command).map_err(|_| full())?;
         }
@@ -681,7 +696,7 @@ fn full() -> ServiceError {
 }
 
 impl Registry {
-    fn capacity_error(&self, access: &JobAccess) -> ServiceResult<BackgroundJob> {
+    fn capacity_error(&self, access: &JobAccess) -> ServiceResult<ResponseBody> {
         access.checked(full, || {
             let owners = self.pool.owners.lock();
             let seat = owners.get(&self.owner.0).ok_or_else(full)?;
@@ -750,7 +765,7 @@ impl Registry {
                     Event::Expired | Event::Unconfirmed | Event::Finished(_, _, true) => (),
                     Event::Started(key) => {
                         if let Some(reply) = replies.remove(&key.id) {
-                            let _ = reply.send(Ok(snapshot(key.id, Lookup::Running)));
+                            let _ = reply.send(Ok(ResponseBody::BackgroundJob(snapshot(key.id, Lookup::Running))));
                         }
                     }
                     Event::Failed(key, error) => {
@@ -785,14 +800,23 @@ impl Registry {
                             }
                         }
                     }
-                    Command::Inspect { id, kind, access, reply } => {
+                    Command::Inspect { kind, access, reply } => {
                         #[cfg(feature = "test-support")]
                         sessions.env.close_pauses.job_inspection.pause(session).await;
-                        let key = Key { owner: self.owner, id };
-                        let result = access.checked(access_changed, || match kind {
-                            Inspection::Legacy => self.legacy_snapshot(&key),
-                            Inspection::Get => self.agent_snapshot(&key, false),
-                            Inspection::Stop => self.agent_snapshot(&key, true),
+                        let owner = self.owner;
+                        let key = |id| Key { owner, id };
+                        let result = access.checked(access_changed, || {
+                            let job = match kind {
+                                Inspection::List => {
+                                    let rows = self.legacy_jobs().take(OPEN_LIMIT + RESULT_LIMIT)
+                                        .map(|(key, found)| JobSummary { id: key.id.clone(), status: job_status(found) });
+                                    return Ok(ResponseBody::BackgroundJobs(rows.collect()));
+                                }
+                                Inspection::Legacy(id) => self.legacy_snapshot(&key(id)),
+                                Inspection::Get(id) => self.agent_snapshot(&key(id), false),
+                                Inspection::Stop(id) => self.agent_snapshot(&key(id), true),
+                            };
+                            job.map(ResponseBody::BackgroundJob)
                         });
                         let _ = reply.send(result);
                     }
@@ -1066,19 +1090,32 @@ impl Registry {
         }
     }
 
-    fn legacy_snapshot(&mut self, key: &Key) -> ServiceResult<BackgroundJob> {
-        let missing = || ServiceError::not_found("background job");
-        if self
+    fn legacy_jobs(&mut self) -> impl Iterator<Item = (&Key, Lookup<'_>)> {
+        self.expire();
+        let running = self
             .active
             .iter()
-            .any(|slot| slot.key == *key && (slot.agent || slot.started.is_some()))
-        {
-            return Err(missing());
-        }
-        self.lookup(key)
-            .filter(|found| !matches!(found, Lookup::Complete(output) if output.agent))
-            .map(|found| snapshot(key.id.clone(), found))
-            .ok_or_else(|| self.setup_error(key, missing(), Some(false)))
+            .filter(|slot| !slot.agent && slot.started.is_none())
+            .map(|slot| (&slot.key, Lookup::Running));
+        let ended = self
+            .results
+            .iter()
+            .filter(|(_, output)| !output.agent)
+            .map(|(key, output)| (key, Lookup::Complete(output)));
+        let owner = (!self.closed()).then_some(self.owner);
+        running
+            .chain(ended)
+            .filter(move |(key, _)| Some(key.owner) == owner)
+    }
+
+    fn legacy_snapshot(&mut self, key: &Key) -> ServiceResult<BackgroundJob> {
+        let job = self
+            .legacy_jobs()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, found)| snapshot(key.id.clone(), found));
+        job.ok_or_else(|| {
+            self.setup_error(key, ServiceError::not_found("background job"), Some(false))
+        })
     }
 
     fn agent_snapshot(&mut self, key: &Key, stop: bool) -> ServiceResult<BackgroundJob> {
@@ -1179,7 +1216,7 @@ impl Registry {
                         .results
                         .partition_point(|row| row.1.expires <= output.expires);
                     self.results.insert(index, (key.clone(), output));
-                    if self.results.len() > 16 {
+                    if self.results.len() > RESULT_LIMIT {
                         self.results.pop_front();
                     }
                     self.expire();
@@ -1490,18 +1527,24 @@ impl From<Status> for JobStatus {
     }
 }
 
+fn job_status(found: Lookup<'_>) -> JobStatus {
+    match found {
+        Lookup::Running => JobStatus::Running,
+        Lookup::Complete(out) => out
+            .pending
+            .as_deref()
+            .and_then(Record::confirmed)
+            .unwrap_or(out.status)
+            .into(),
+    }
+}
+
 fn snapshot(id: String, found: Lookup<'_>) -> BackgroundJob {
+    let status = job_status(found);
     let output = match found {
         Lookup::Complete(output) => Some(output),
         Lookup::Running => None,
     };
-    let status = output.map_or(JobStatus::Running, |out| {
-        out.pending
-            .as_deref()
-            .and_then(Record::confirmed)
-            .unwrap_or(out.status)
-            .into()
-    });
     let output = output.filter(|_| status != JobStatus::ReapUnconfirmed);
     BackgroundJob {
         id,

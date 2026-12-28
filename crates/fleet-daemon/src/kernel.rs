@@ -2767,11 +2767,11 @@ impl Kernel {
                     .await
                     .map(|()| S::Ok)
             }
-            R::BackgroundJob { session, action } => self
-                .sessions
-                .background_job(&self.reach, ctx, session, action)
-                .await
-                .map(S::BackgroundJob),
+            R::BackgroundJob { session, action } => {
+                self.sessions
+                    .background_job(&self.reach, ctx, session, action)
+                    .await
+            }
             R::BackgroundCommand(command) => Box::pin(self.run_background_command(ctx, command))
                 .await
                 .map(S::BackgroundJob),

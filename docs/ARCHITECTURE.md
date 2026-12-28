@@ -6859,8 +6859,10 @@ Shell syntax alone does not register work. Neither `cmd &` nor
 `nohup cmd &` by itself blocks idle parking or wakes the seat.
 A park does not prove exit. Check before restarting the command.
 
-**Daemon jobs (Linux and macOS).** `fleet bg <session> -- <argv...>` and
-`fleet bg <session> --get <id>` use `background_job` (`start` / `get`).
+**Daemon jobs (Linux and macOS).** `fleet bg <session> -- <argv...>`,
+`--get <id>` and `--list` use `background_job` (`start` / `get` / `list`).
+The list shows only IDs and states that `--get` can return. A missing ID
+does not rule out a start. Restart clears the list.
 Only a local person or the verified owning agent at full access can use it.
 Starts require a live full-access session: this is not a sandbox. The child
 gets the session cwd, null stdin and only `PATH=/usr/bin:/bin`.
