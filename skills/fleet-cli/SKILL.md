@@ -2093,7 +2093,8 @@ A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a
 follow-up turn ends without background work (or other delegates) left. The deadline
-for a background wait is one hour. A native turn can delay expiry. Stop can end the
+for a background wait is one hour. A native turn can delay expiry. The hour starts again when the
+agent completes a turn of its own with an answer and a job is still listed. Stop can end the
 wait sooner. The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send without steering
 returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.
