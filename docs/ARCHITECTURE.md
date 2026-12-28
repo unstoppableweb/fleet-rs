@@ -10311,8 +10311,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   notice in its transcript, with at most the first 80 bytes of the message:
   `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
   it may have it. This holds for a refusal, an unknown dispatch, a stop or
-  failure of the recipient, a report wait that ends without a confirmation,
-  and a forced worktree removal. The claim of a message decides if it may go
+  failure of the recipient, a start that fails, a closed tab, a report wait
+  that ends without a confirmation, and a forced worktree removal. Each end of
+  a session goes through one function (`Inner::close_mail`). The claim of a message decides if it may go
   again: only when it was never submitted, or when the harness refused it. This
   holds also when the save of the refusal fails: the message then waits until the
   session is free. After an unknown result Fleet does not send it again, also not
