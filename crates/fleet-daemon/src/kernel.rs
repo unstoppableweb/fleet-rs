@@ -2234,6 +2234,14 @@ impl Kernel {
             }
             other => other,
         };
+        #[cfg(all(
+            test,
+            feature = "ext-host",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        if let R::GetSession { id } = &body {
+            crate::ext_scope::tests::socket::before_session_read(*id, ctx).await;
+        }
         match body {
             body @ (R::GetRemoteControl
             | R::GetRemoteMessaging
