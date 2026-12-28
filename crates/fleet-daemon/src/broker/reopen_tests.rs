@@ -24028,6 +24028,86 @@ async fn a_notice_of_a_queued_text_that_cannot_be_saved_is_logged_without_the_te
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// A stop of the daemon shows each queued text, also one that is in its start then.
+#[tokio::test]
+async fn a_restart_shows_each_queued_text_in_the_chat() {
+    let (mut rig, [root, child, _], mut attempts) = Box::pin(queue_rig()).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    queue_texts(&rig, child, &["one", "two", "late", "later"], &options).await;
+    // Two texts have left the queue: their starts have no answer when the stop comes.
+    let start = || {
+        let last = inner_queue(&mut rig.inner().state.lock(), root).pop_back();
+        let Some(super::state::Job::Person(text)) = last else {
+            panic!("a text waits");
+        };
+        text
+    };
+    let (later, late) = (start(), start());
+    let code = ["queued_send_not_sent"];
+    let (closing, close) = rig.kernel.sessions.mailbox_closed_gate().arm(child);
+    let kernel = Arc::clone(&rig.kernel);
+    let stop = tokio::spawn(async move { kernel.shutdown().await });
+    mail_step("the chat closes", closing).await.unwrap();
+    let told = stored_notices(&rig, child, &code).await;
+    assert_eq!(told.len(), 2, "both are saved before the chat closes");
+    late.refused("refused in the close");
+    close.send(()).unwrap();
+    let closed = || !rig.kernel.sessions.is_live(child);
+    wait_for("the chat is closed", async || closed().then_some(())).await;
+    later.refused("refused after it");
+    stop.await.unwrap();
+    Box::pin(rig.restart()).await;
+    let told = stored_notices(&rig, child, &code).await;
+    let texts = [
+        ("Fleet stopped", "one"),
+        ("Fleet stopped", "two"),
+        ("refused in the close", "late"),
+        ("refused after it", "later"),
+    ];
+    assert_eq!(told.len(), texts.len(), "{told:?}");
+    for ((_, line), (why, text)) in told.iter().zip(texts) {
+        assert!(
+            line.ends_with(&format!("Reason: {why}\n\n{text}")),
+            "{line}"
+        );
+    }
+    assert!(attempts.try_recv().is_err(), "a text went by itself");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A stop takes no new text, and a chat that hangs does not hold it up: one log line has the count.
+#[tokio::test]
+async fn a_chat_that_hangs_does_not_hold_up_the_stop() {
+    let (rig, [root, child, _], _attempts) = Box::pin(queue_rig()).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    queue_texts(&rig, child, &["private one", "private two"], &options).await;
+    // The chat takes no notice while this holds its place.
+    let place = rig.inner().send_keys.lock(format!("unsent:{child}")).await;
+    assert!(futures::poll!(std::pin::pin!(rig.kernel.broker.end_queued_texts())).is_pending());
+    let new = person_text(&rig, child, "new", &options, true)
+        .await
+        .unwrap();
+    assert!(new.unwrap_err().not_sent);
+    assert_eq!(rig.kernel.broker.tree_stats(root).queued, 0);
+    let output = rig.home.join("stop-log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::fs::File::create(&output).unwrap())
+        .with_ansi(false)
+        .finish();
+    tempfile::keep_log_lines();
+    let log = tracing::subscriber::set_default(subscriber);
+    let stop = Box::pin(rig.kernel.shutdown());
+    tokio::time::timeout(WAIT, stop)
+        .await
+        .expect("the stop ends");
+    drop(log);
+    let lines = std::fs::read_to_string(output).unwrap();
+    let line = "queued texts have no notice at the stop texts=2";
+    assert_eq!(lines.matches(line).count(), 1, "{lines}");
+    assert!(!lines.contains("private"), "{lines}");
+    drop(place);
+}
+
 /// Behind a start with no clear answer each text has its own limit. A turn that runs has none.
 #[tokio::test]
 async fn a_text_behind_a_start_with_no_clear_answer_waits_three_minutes() {
