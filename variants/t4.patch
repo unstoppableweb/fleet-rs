@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index eec180e..15c7a03 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1519,8 +1519,7 @@ impl Inner {
+             return;
+         };
+         let retry = run.retry_wait.as_ref();
+-        let reason = helped
+-            || run.person_waits
++        let reason = run.person_waits
+             || run.rec.phase == DelegationPhase::Queued
+             || retry.is_some_and(|retry| !retry.cancel.is_cancelled())
+             || row.as_ref().is_some_and(|row| {

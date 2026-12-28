@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/scheduled.rs
++++ b/crates/fleet-daemon/src/scheduled.rs
+@@ -116,7 +116,6 @@
+         notice.code.as_str(),
+         RETRY_EXHAUSTED_CODE
+             | CAPACITY_RETRY_CODE
+-            | "delegate_silent"
+             | "held_turn_not_sent"
+             | "delivery_unknown"
+             | "delegate_not_started"

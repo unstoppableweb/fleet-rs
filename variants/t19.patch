@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -2755,6 +2755,7 @@
+                 let _ = reply.send(stored);
+             }
+             Command::Notice { notice, reply } => {
++                self.live.row.lock().last_active_at = Timestamp::now();
+                 let result = if crate::scheduled::retain_retry_notice(&notice) {
+                     self.flush_items().await;
+                     self.emitter.retain_notice(self.env.store(), *notice).await

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 9b57c69..11040eb 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1841,7 +1841,7 @@ impl Inner {
+     }
+ 
+     fn report_batch(&self, entries: &[NoticeEntry], kids: (u32, u32)) -> String {
+-        if kids.0 == kids.1 && entries.iter().all(|entry| entry.told.is_some()) {
++        if kids.0 == 0 && entries.iter().all(|entry| entry.told.is_some()) {
+             return notice_text(entries);
+         }
+         let mut text = format!("{}\n{}", notice_text(entries), remaining(kids));

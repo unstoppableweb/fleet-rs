@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index eec180e..c3bb84e 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1565,7 +1565,7 @@ impl Inner {
+             (run.rec.parent, silent_line(&run.rec, in_turn))
+         };
+         self.told(parent, line.clone(), false);
+-        self.capacity_notice(child, "delegate_silent", line).await;
++        drop(line);
+     }
+ 
+     /// The last look asks the store, too. Then the store alone ends the run, without its session.
