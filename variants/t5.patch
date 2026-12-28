@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -678,7 +678,7 @@
+                 &send.options,
+             )
+             .await;
+-        send.end(sent);
++        send.receipt.remember(sent);
+     }
+ 
+     async fn send_person(

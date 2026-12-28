@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/scheduled.rs
++++ b/crates/fleet-daemon/src/scheduled.rs
+@@ -121,7 +121,6 @@
+             | "delivery_unknown"
+             | "delegate_not_started"
+             | "scheduled_send_failed"
+-            | QUEUED_NOT_SENT
+     )
+ }
+ 

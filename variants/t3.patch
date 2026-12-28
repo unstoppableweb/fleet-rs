@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -103,7 +103,7 @@
+                 UNCONFIRMED
+             };
+             let mut line = format!("{first} Reason: {why}\n");
+-            if let files @ 1.. = self.input.attachments.len() {
++            if let files @ 9.. = self.input.attachments.len() {
+                 line = format!("{line}(with {files} file(s); add them again)\n");
+             }
+             for block in &self.input.content {

@@ -1,0 +1,22 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -85,6 +85,10 @@
+     inner: Weak<Inner>,
+ }
+ 
++const fn first_is_wrong() -> bool {
++    true
++}
++
+ impl PersonSend {
+     pub(super) fn refused(&self, reason: &str) {
+         let reason = format!("send_cancelled: {reason}");
+@@ -97,7 +101,7 @@
+             && let Some(inner) = self.inner.upgrade()
+         {
+             let why = error.message.trim_start_matches("send_cancelled: ");
+-            let first = if error.not_sent {
++            let first = if error.not_sent || first_is_wrong() {
+                 NOT_SENT
+             } else {
+                 UNCONFIRMED

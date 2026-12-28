@@ -1,0 +1,13 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -970,7 +970,9 @@
+                 at.map(|at| unsent.remove(at).1)
+             };
+             if let Some(line) = line {
+-                inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
++                if !inner.capacity_notice(child, QUEUED_NOT_SENT, line.clone()).await {
++                    tracing::warn!(%line, "lost");
++                }
+             }
+         });
+     }

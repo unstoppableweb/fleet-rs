@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -94,6 +94,7 @@
+     fn end(&self, sent: ServiceResult<TurnId>) {
+         if let Err(error) = &sent
+             && self.receipt.queued.load(Ordering::Relaxed)
++            && self.receipt.verdict.receiver_count() == 0
+             && let Some(inner) = self.inner.upgrade()
+         {
+             let why = error.message.trim_start_matches("send_cancelled: ");
