@@ -10835,6 +10835,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     | A report comes | None: the turn that holds the follow-up looks at its end | None: the turn of the report takes the mail | Its timer starts |
     | The run ends | Starts the next run, or its sender is told | `spawn_mail` | After a failed run it stays unread and goes with the next turn |
     | A reopen without a turn | `resume_held`: the end of a cut turn that held it can be gone | None: it goes with the next turn or new mail | `reopen_ended` |
+
+    What a close keeps for the exit is given out when the close is refused, after the
+    answer to the one who asked: the end of a turn with its proof, the end of a turn
+    without a slot, and the end of an own turn (`Actor::tell_kept_ends`).
   - *The daemon's queue for live sessions.* A turn that needs a session that
     is not live (a spawn's first, a follow-up or notice turn of a parked
     delegate) also needs one of the daemon's `max_live_sessions`. When none is
