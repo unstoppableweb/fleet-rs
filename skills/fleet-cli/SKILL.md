@@ -340,7 +340,8 @@ Exit codes for `fleet run gh`:
 
 ## List extensions and call a tool
 
-The daemon does not yet offer this method. A valid command exits `3`.
+The local socket offers `run_extension` with `ext-host` on Linux and macOS.
+Without the method in the connection manifest, a valid command exits `3`.
 Use one running Linux or macOS daemon with extension support. Fleet does not
 start a daemon, change homes, switch to MCP or repeat the call.
 Extension data is temporary. A store can reopen empty.

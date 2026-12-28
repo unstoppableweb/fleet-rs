@@ -86,6 +86,7 @@ jobs:
             crates/fleet-daemon/src/server/handshake.rs \
             crates/fleet-daemon/src/server/writer.rs crates/fleet-daemon/src/policy.rs \
             crates/fleet-daemon/src/server/conn.rs crates/fleet-daemon/src/test_gate.rs \
+            crates/fleet-daemon/tests/integration/server.rs \
             crates/fleet-daemon/src/sessions/actor.rs crates/fleet-daemon/src/sessions/create.rs \
             crates/fleet-daemon/src/sessions/env.rs crates/fleet-daemon/src/sessions/tabs.rs \
             crates/fleet-daemon/src/sessions/read.rs crates/fleet-store/src/sessions.rs \
@@ -137,6 +138,11 @@ jobs:
           sessions::settings::tests::autonomy_spans_what_the_row_wants_and_what_the_harness_runs
           sessions::index::tests::process_bindings_lower_monotonically_and_revoke_at_admission_drop
           server::conn::run_mcp::dedicated_caller
+          run_tool_refuses_revoked_ run_tool_delivers_valid_
+          server::conn::run_mcp::delivery_authority server::conn::run_mcp::pending_
+          server::conn::run_mcp::writable_queue server::conn::run_mcp::call_pending_socket
+          server::conn::run_mcp::github_read_pending_first_write
+      - run: cargo test --locked -p fleet-daemon --features ext-host --test integration raw_run_extension_
 
   # Format and lint on their own runner so they report in minutes and do not
   # add to the test job's critical path.
