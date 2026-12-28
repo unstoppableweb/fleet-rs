@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-git/src/worktree.rs b/crates/fleet-git/src/worktree.rs
+index 6885efa..fc2ac9b 100644
+--- a/crates/fleet-git/src/worktree.rs
++++ b/crates/fleet-git/src/worktree.rs
+@@ -586,7 +586,8 @@ async fn last_removal_check(
+         )));
+     }
+     // Last, and no Git call from here to the move: such a call can wait for a free slot.
+-    crate::status::submodule_data(links, admin).await
++    let _ = (links, admin);
++    Ok(())
+ }
+ 
+ async fn move_path(

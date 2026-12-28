@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index 10e01a5..958adff 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -616,7 +616,7 @@ async fn refuse_unseen_changes(
+     let changed = names.iter().zip(objects).filter(changed);
+     let names: Vec<_> = changed.map(|(name, _)| name).take(5).collect();
+     if names.is_empty() {
+-        return Ok(links);
++        return Ok(Vec::new());
+     }
+     refuse(format!("Git is told not to look at changes in: {names:?}"))
+ }

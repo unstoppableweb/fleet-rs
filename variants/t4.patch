@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index 10e01a5..f3489ce 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -606,7 +606,7 @@ async fn refuse_unseen_changes(
+     let marked = marked.await;
+     let marked = marked.map_err(|e| GitError::io("marked files", std::io::Error::other(e)))?;
+     if marked.is_empty() {
+-        return Ok(links);
++        return Ok(Vec::new());
+     }
+     let (objects, names): (Vec<_>, Vec<_>) = marked.into_iter().unzip();
+     let hashes = call("hash-object --stdin-paths").stdin(names.join("\n").into_bytes());

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/worktrees/lifecycle.rs b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+index b6bd618..371f3a1 100644
+--- a/crates/fleet-daemon/src/worktrees/lifecycle.rs
++++ b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+@@ -1018,7 +1018,7 @@ impl Inner {
+                     Ok((st, _, links)) => {
+                         refuse_dirty(row, &st)?;
+                         if let Some(admin) = self.owned_admin(project, row).await {
+-                            let data = fleet_git::status::submodule_data(links, &admin).await;
++                            let data = fleet_git::status::submodule_data(Vec::from(&links[..0]), &admin).await;
+                             let keep = super::reuse::kept_roots(project);
+                             match fleet_git::status::refuse_ignored_files(
+                                 &self.deps.git,
