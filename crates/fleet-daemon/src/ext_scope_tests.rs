@@ -932,6 +932,11 @@ fn busy(result: &ServiceResult<Admission>) -> bool {
 }
 
 async fn install_probe(rig: &Fixture) {
+    let entry = install_unapproved_probe(rig).await;
+    enable_probe(rig, &entry).await;
+}
+
+async fn install_unapproved_probe(rig: &Fixture) -> PluginEntry {
     let path = rig.dir.path().join("probe");
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/probe");
@@ -951,7 +956,7 @@ async fn install_probe(rig: &Fixture) {
         })
         .await
         .unwrap();
-    enable_probe(rig, &entry).await;
+    entry
 }
 
 async fn enable_probe(rig: &Fixture, entry: &PluginEntry) {
@@ -1130,6 +1135,45 @@ async fn service_discovery_checks_selection_and_never_starts_a_worker() {
         assert_eq!(rig.run(&agent, action).await, ExtensionOutcome::Refused);
     }
     assert!(rig.kernel.queue().workers.get().is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn service_returns_the_same_refusal_before_install_and_without_approval() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    rig.call(&ctx).await.unwrap();
+    let output = rig.dir.path().join("audit.jsonl");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&output).unwrap())
+        .json()
+        .finish();
+    test_tempdir::keep_log_lines();
+    let capture = tracing::subscriber::set_default(subscriber);
+    let absent = rig.run(&ctx, probe_call()).await;
+    let entry = install_unapproved_probe(&rig).await;
+    let never_approved = rig.run(&ctx, probe_call()).await;
+    enable_probe(&rig, &entry).await;
+    rig.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
+        .await;
+    let unapproved = rig.run(&ctx, probe_call()).await;
+    drop(capture);
+    assert_eq!(json!(absent), json!({"kind":"refused"}));
+    assert_eq!(json!(never_approved), json!(absent));
+    assert_eq!(json!(unapproved), json!(absent));
+    let audit: Vec<_> = fs::read_to_string(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| {
+            entry["target"] == "fleet::audit" && entry["fields"]["message"] == "run_extension"
+        })
+        .map(|mut entry| entry["fields"].take())
+        .collect();
+    let fields = json!({
+        "message":"run_extension", "caller":"session", "phase":"call", "result":"refused"
+    });
+    assert_eq!(audit, [fields.clone(), fields.clone(), fields]);
     rig.kernel.shutdown().await;
 }
 
