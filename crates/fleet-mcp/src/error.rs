@@ -91,6 +91,7 @@ fn client_message(error: &ClientError) -> String {
                 ErrorCode::Conflict => {
                     "The target is in a state that does not allow this; inspect it with fleet_session, fleet_worktrees or fleet_worktree_groups."
                 }
+                ErrorCode::Unavailable if e.message.contains("restarts Fleet") => "Ask the person.",
                 ErrorCode::Unavailable | ErrorCode::ResourceExhausted => {
                     "Transient: retry shortly (reuse the same idempotency_key for mutations)."
                 }
