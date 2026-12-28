@@ -164,10 +164,14 @@ impl Env {
         let interruption = self.get_session(id).await?.interrupted;
         let usage_mark = self.usage_mark(id);
         let guard = self.reopen_authority_guard(id, authority);
+        let person = request.origin == OpenOrigin::Person;
         let (mut first, model_choice_only) = match self
             .reopen(id, Reach::Open(request), None, false, guard.as_ref())
             .await
             .and_then(|first| {
+                if let Some(hooks) = self.hooks().filter(|_| person) {
+                    hooks.person_has_next_word(id, false);
+                }
                 let model_choice_only = interruption.is_some()
                     && !first.live
                     && first.session.model_choice_attempt().is_some()
