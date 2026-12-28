@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index ad7e3006d..f81712f67 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -2159,6 +2159,11 @@ impl Inner {
+                 }
+                 // The start of a new run is in the store: only an end with this slot takes it back.
+                 started &= run.observed_turn().is_none() && run.owned_wait.is_none();
++                if started {
++                    return Conflict::Fail(Some(
++                        "busy in another turn; send the message again when the agent is idle",
++                    ));
++                }
+                 let unused = not_sent
+                     && !started
+                     && self.delivery.get().is_some()

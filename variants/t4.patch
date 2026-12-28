@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 0112a4c7f..fd6d956ff 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -345,7 +345,7 @@ impl Inner {
+                         }
+                     }
+                     DelegationPhase::Starting | DelegationPhase::Running => {
+-                        if op == MessageOp::Steer && can_steer {
++                        if op == MessageOp::Steer && can_steer && !own_turn {
+                             Delivery::Steer
+                         } else if if_busy == IfBusy::Reject {
+                             return Err(ToolError::conflict(

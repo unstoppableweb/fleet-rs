@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index 00da5353a..8e90cc2fc 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1896,7 +1896,7 @@ impl Inner {
+                     continue;
+                 }
+                 Conflict::Reopening => {}
+-                Conflict::Fail(words) => break Err(words.map_or(e, ServiceError::conflict)),
++                Conflict::Fail(words) => break Err(words.map_or(e.clone(), |_| e)),
+             }
+             if !self.wait_resume_reopen(attempt, deadline).await {
+                 return;
