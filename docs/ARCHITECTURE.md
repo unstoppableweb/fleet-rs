@@ -4094,11 +4094,13 @@ that harness is gone or at its usage limit and costs no model call.
   fenced recovery to prove non-submission and process exit in the same End
   transaction. An End in the running daemon that proves non-submission only
   marks the binding `unsent`, but never the binding of a hosted send. A recorded
-  start replaces the mark. A repeat of a person send still treats a marked key
-  as not confirmed. A Slack retry can use it again. So can a person send that is
-  still open, if its session closed before it took the message and Fleet opens
-  the session again. The transaction that accepts the input removes the marked
-  binding of that chat. Uncharged queue entries create no binding.
+  start replaces the mark. A repeat of a person or agent send with the same input
+  still treats a marked key as not confirmed. Different input still conflicts.
+  A Slack retry can use it again. So can a person or agent send that is
+  still open, if the harness refused the message because its session closes,
+  Fleet saw the refusal before the exit, and Fleet opens the session again. The
+  transaction that accepts the input removes the marked binding of that chat.
+  Uncharged queue entries create no binding.
   One owner per key serializes lookup through queue publication or delivery.
   Check for an earlier start before routing. Holds and steers bind no key.
   Each accepted steer adds the message again, even after a restart. After End,
@@ -13467,9 +13469,11 @@ The binding checks the worktree, thread and message ID. As in the cache, changed
 replace the first command. Fleet refuses a retry if the binding does not match or the receipt is uncertain.
 If the reply is not in the in-memory cache, Fleet checks that the original chat is still current and live or parked.
 If the chat stopped or another chat replaced it, Fleet refuses the retry without returning the old chat ID.
-This does not apply to a record that is marked as unsent.
+These checks do not apply to a record that is marked as unsent. Fleet ignores the worktree, thread,
+message ID and text of that command. The retry uses its own values and gets its own binding.
 Fleet does not cache the replay reply.
-If the harness refuses a send before it takes the message, Fleet marks the record as unsent.
+If the harness refuses a send before it takes the message, and Fleet sees this before the session
+exits, Fleet marks the record as unsent.
 A retry with the same command ID then starts one turn. If the first chat stopped, also when a person
 stopped it, the turn starts in a new chat. If Fleet cannot prove that no attempt was sent,
 the record stays and Fleet refuses the retry. A new Slack message is not affected. Replies carry
