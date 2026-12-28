@@ -311,8 +311,10 @@ impl Directory {
         intent: ClaimIntent,
         action: impl FnOnce(&Claim) -> io::Result<T>,
     ) -> io::Result<T> {
-        use super::ops::{OpDir, OpRecordFile, new_stage_name};
+        use super::ops::{CapMode, OpDir, OpRecordFile, new_stage_name};
         private.require_private()?;
+        crate::win_fs::require_dir_flush(&self.fd)?;
+        crate::win_fs::require_dir_flush(&private.fd)?;
         let key = format!(".claim-{}", uuid::Uuid::now_v7());
         let (stage_name, move_state) = match intent {
             ClaimIntent::Unrecorded => (None, ClaimMoveState::Unrecorded),
@@ -361,6 +363,7 @@ impl Directory {
                     (home_dir, home_name.clone()),
                     (OpDir::SessionOps, stage.clone()),
                     (OpDir::SessionOps, key.clone()),
+                    CapMode::Start(3),
                 )?;
                 (
                     Some(stage),
@@ -1092,6 +1095,7 @@ impl Claim {
                 (super::ops::OpDir::SessionOps, self.key.clone()),
                 (home_dir, stage_c.clone()),
                 (home_dir, home_name),
+                super::ops::CapMode::FollowUp,
             )?;
             self.private.move_child_verified_staged(
                 self.key.as_ref(),
@@ -1175,6 +1179,7 @@ impl Claim {
                     (super::ops::OpDir::SessionOps, self.key.clone()),
                     (dst_dir, stage_b.clone()),
                     (dst_dir, dst_name),
+                    super::ops::CapMode::FollowUp,
                 )?;
                 let res = self.private.move_child_verified_staged(
                     key,
