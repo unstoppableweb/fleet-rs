@@ -291,7 +291,7 @@ pub(crate) struct WorktreeLabelArgs {
     /// Remove the label (the branch is the title again). Give this or
     /// `label`.
     pub clear: Option<bool>,
-    /// Makes a retry safe: the daemon replays the first outcome for a repeated key.
+    /// Has no effect: a repeat sets the same label again.
     pub idempotency_key: Option<String>,
 }
 
@@ -377,7 +377,7 @@ pub(crate) struct WorktreeRemoveArgs {
     /// uncommitted work is lost. Default false.
     /// Local submodule data requires `force=true` even after `git submodule deinit`.
     pub force: Option<bool>,
-    /// Makes a retry safe: the daemon replays the first outcome for a repeated key.
+    /// Has no effect: a repeat finds the worktree gone and removes nothing else.
     pub idempotency_key: Option<String>,
 }
 

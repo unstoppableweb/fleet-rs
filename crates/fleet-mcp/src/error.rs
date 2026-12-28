@@ -69,6 +69,11 @@ impl ToolError {
     }
 }
 
+/// For a call without an answer. It is true for each tool.
+const LOOK_FIRST: &str = "If the call changes something, Fleet may have done it or may still do it, and a second call can do it a second time. \
+     Look first, and again after some seconds: fleet_projects, fleet_worktrees, fleet_sessions, fleet_session_transcript or fleet_scheduled_sends. \
+     The same idempotency_key makes a repeat safe only where the tool says so, never for a steer.";
+
 fn client_message(error: &ClientError) -> String {
     match error {
         ClientError::NotRunning(_) | ClientError::Spawn(_) => format!(
@@ -95,8 +100,8 @@ fn client_message(error: &ClientError) -> String {
                     "Transient: retry shortly (reuse the same idempotency_key for mutations)."
                 }
                 ErrorCode::Timeout => {
-                    "The daemon timed out; the operation may still have been applied. Check state before retrying, \
-                     or retry with the same idempotency_key."
+                    "The daemon timed out; the operation may still have been applied. Check state before retrying. \
+                     The same idempotency_key makes a repeat safe only where the tool says so, never for a steer."
                 }
                 ErrorCode::Unsupported => {
                     "This daemon or harness does not support that; try a different option."
@@ -123,12 +128,10 @@ fn client_message(error: &ClientError) -> String {
             )
         }
         ClientError::Disconnected(_) => format!(
-            "{error}. The connection to fleetd was lost; call the tool again (it reconnects, and \
-             starts the daemon unless startup is disabled; then the person must start Fleet). A mutation may have been applied: check state first or reuse the idempotency_key."
+            "{error}. The connection to fleetd was lost. {LOOK_FIRST} The next call reconnects, and \
+             starts the daemon unless startup is disabled; then the person must start Fleet."
         ),
-        ClientError::Timeout { .. } => format!(
-            "{error}. The operation may still complete on the daemon; check state before retrying."
-        ),
+        ClientError::Timeout { .. } => format!("{error}. {LOOK_FIRST}"),
         ClientError::Unsupported {
             method: "sessions.usage_limited",
         } => {
