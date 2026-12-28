@@ -1232,7 +1232,9 @@ pub(crate) fn change_input(path: &str, kind: &Value, diff: &str) -> Value {
     let (text, omitted) = preview_and_omitted(diff);
     let mut change = json!({"path":path, "kind":kind["type"], "diff":text});
     if !omitted.is_empty() {
-        change["linesNotShown"] = json!(omitted.lines().count());
+        // A line of which only the end is cut is shown.
+        let hidden = omitted.strip_prefix('\n').unwrap_or(omitted);
+        change["linesNotShown"] = json!(hidden.lines().count());
         change["totalLines"] = json!(diff.lines().count());
     }
     if !kind["move_path"].is_null() {
