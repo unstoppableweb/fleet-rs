@@ -10715,7 +10715,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       it (`Inner::left`, under the broker's lock, before anything can reopen
       it); any reopen clears the record (`hold_undelivered`, which a person's
       message, `resume_session` and a tree resume's parked rows all run), and
-      it lapses after two minutes. A `fleet_delegate_message` that read the
+      it lapses after two minutes. A reopen keeps the wait of a run. The end of a
+      turn that a park cut can still be on its way to the broker then. It ends the
+      wait that it belongs to. It ends nothing if, at the reopen, the run has no
+      wait, or a start has the slot or stands in line. A follow-up that comes
+      before that end is held. A `fleet_delegate_message` that read the
       delegate as parked before the stop is refused if the record is there
       when it takes the lock; otherwise its new run exists before the end is
       handled, and the end settles it. A run whose turn finds its session
