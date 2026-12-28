@@ -94,7 +94,7 @@ fleet_delegate_output  -> {"ok":true,"delegate":"ses_...","status":"completed","
                            "result_status":"completed",
                            "answer":{"text":"...","offset":0,"bytes":19,"total_bytes":19,"truncated":false}}
 fleet_delegate_message -> {"ok":true,"delegate":"ses_...","generation":2,"status":"running",
-                           "phase":"starting","delivery":"started"}
+                           "phase":"starting","delivery":"starting"}
 fleet_delegate_stop    -> {"ok":true,"delegate":"ses_...","stopped":true,"scope":"tree","was_queued":false}
 fleet_send_message     -> {"ok":true,"accepted":true,"to":"ses_...","delivery":"started_turn"}
 errors                 -> {"ok":false,"error":{"code":"invalid_request","message":"...","retryable":false}}
@@ -251,7 +251,9 @@ have no live-task set, so their turn-end settlement stays unchanged.
 
 `fleet_delegate_message`: `delegate`*, `message`* (aliases `prompt`, `text`), `operation`
 (`follow_up` default, or `steer` to inject into the run in progress where the agent supports
-it, otherwise queued like a follow-up), `if_busy`, `model` and `reasoning_effort` (aliases
+it, otherwise queued like a follow-up). `delivery: "starting"` means that Fleet starts a turn for the message;
+the agent does not have it yet. A waiting delegate can run a turn that it started itself: then a
+follow-up waits behind this turn (`queued_behind_current_run`) and continues the run. Also `if_busy`, `model` and `reasoning_effort` (aliases
 `effort`, `thinking_effort`): switch the delegate's model and/or thinking effort from its
 next run on. A model-only `fleet_session_set` keeps the current effort without a new check.
 When a delegate retune or restore changes the model, Fleet checks the retained effort
@@ -293,11 +295,12 @@ These messages and all previously queued peer mail stay queued until the retry t
 If the run of the delegate is still open then, they start a turn in it when the tree has a free slot and the delegate can start one. A message of the person that waits goes first. A stop and a usage limit hold them.
 If the run is over, they start an ordinary turn after it, but not at a usage limit. A restart of Fleet loses them.
 
-If the agent of a waiting delegate dies in a turn that it started itself, its run ends as `interrupted`. While that end is on its way and no other turn is about to start, Fleet refuses a follow-up with a retryable error that says that it was not sent. Send it again when you have the result.
+If the agent of a waiting delegate dies in a turn that it started itself, its run ends as `interrupted`, unless another turn of the run starts first (for a report, or for a follow-up that was in line already). While that end is on its way and no other turn is about to start, Fleet refuses a follow-up with a retryable error that says that it was not sent. Send it again when you have the result.
 
 An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A stop of the delegate or a daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
 The same notice comes when the run of the delegate ends while your follow-up waits for a slot or is about to start.
+If that run failed with `busy in another turn`, the agent ran another turn when your follow-up came. Send it again when the agent is idle.
 
 A `steer` is your message, not the user's: it does not settle the delegate's open async
 questions or its offered plan, which stay for the user. A `steer` never alters the run in progress.

@@ -503,6 +503,7 @@ impl Inner {
             if self.gates.skip_mail_end_wake.take(child) {
                 return;
             }
+            self.resume_held(child);
             self.after_idle(child);
         }
     }
@@ -1498,6 +1499,7 @@ impl Inner {
     fn on_session_end(self: &Arc<Self>, ev: &SessionEnd, scope: EndScope, shutting_down: bool) {
         if matches!(scope, EndScope::IdlePark) {
             self.state.lock().park_mail(ev.session);
+            self.resume_held(ev.session);
             return;
         }
         let ended = matches!(
