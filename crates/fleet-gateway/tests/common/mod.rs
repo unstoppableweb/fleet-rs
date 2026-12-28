@@ -29,9 +29,13 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use parking_lot::Mutex;
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
+
+#[path = "../../../../tests/support/dead_addr.rs"]
+mod dead_addr;
+pub(crate) use dead_addr::dead_addr;
 
 pub type TestBody = UnsyncBoxBody<Bytes, Infallible>;
 
@@ -197,15 +201,6 @@ pub async fn spawn_upstream_with(tls: Option<TlsAcceptor>) -> TestUpstream {
         }
     });
     TestUpstream { addr, seen, task }
-}
-
-/// An address that refuses connections. The socket holds the port without a listener, so no
-/// other server of the test program gets it.
-pub fn dead_addr() -> (TcpSocket, SocketAddr) {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = socket.local_addr().unwrap();
-    (socket, addr)
 }
 
 pub fn test_config() -> GatewayConfig {
