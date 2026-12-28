@@ -1360,7 +1360,10 @@ impl Inner {
             .find(id)
             .await?
             .ok_or_else(|| ServiceError::not_found(id))?;
-        if !matches!(project.state, ProjectState::Failed { .. }) {
+        // A lost end leaves a project preparing with nothing that prepares it.
+        let left = matches!(project.state, ProjectState::Preparing { .. })
+            && !self.preparing.lock().contains_key(&id);
+        if !left && !matches!(project.state, ProjectState::Failed { .. }) {
             return Err(ServiceError::conflict(format!(
                 "project {} is not failed; only a failed project can be retried",
                 project.slug

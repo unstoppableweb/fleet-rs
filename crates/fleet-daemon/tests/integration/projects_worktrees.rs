@@ -4481,6 +4481,38 @@ async fn only_a_failed_project_can_be_retried() -> TestResult {
     Ok(())
 }
 
+/// The end of a run was not saved: the project says preparing, and nothing prepares it.
+#[tokio::test]
+async fn a_project_left_preparing_can_be_retried_but_not_a_running_one() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("left", 1)?).await?;
+    let id = project.id;
+    let state = ProjectState::Preparing {
+        step: PrepareStep::Cloning,
+        note: None,
+    };
+    let left = fleet_store::WriteCmd::UpsertProject(Project { state, ..project });
+    env.kernel.deps.store.write(left).await?;
+    if let Err(error) = env.kernel.projects.retry(id).await {
+        // The look at start-up came only now and prepares it.
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+    eventually("the project that was left", || async {
+        env.project_state(id)
+            .await
+            .is_ok_and(|state| state.is_ready())
+    })
+    .await?;
+
+    let path = env.source("running", 1)?;
+    let running = env
+        .add_in_background(ProjectSource::Local { path }, None)
+        .await?;
+    let retried = env.kernel.projects.retry(running.id).await;
+    assert_eq!(code(retried), ErrorCode::Conflict, "its clone runs");
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn retry_after_redirect_to_fleet_home(
     env: &Env,

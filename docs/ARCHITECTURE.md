@@ -5282,6 +5282,8 @@ updates instead:
   (at most three at a time, the rest wait `queued`; `cloning` while git runs),
   ending `Ready` or `Failed{reason}` (partial mirror removed, row kept so the
   user sees why; `retry_project` tries again, `remove_project` drops it).
+  `retry_project` also takes a `preparing` project that no run of this daemon
+  prepares (its end could not be saved, or the look at start-up missed it).
   Every transition is persisted and announced; removing a preparing project
   cancels its clone (after the removal has succeeded, so a refused removal
   leaves the preparation running; the cancelled git call takes its whole

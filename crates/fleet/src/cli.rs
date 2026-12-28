@@ -1553,7 +1553,8 @@ pub(crate) enum ProjectCommand {
         seed_from: Option<std::path::PathBuf>,
     },
     /// Try again to prepare a project whose mirror could not be created
-    /// (state `failed` in `fleet project list`).
+    /// (state `failed` in `fleet project list`), or one that stays `preparing`
+    /// although nothing prepares it.
     Retry {
         /// Project id or slug.
         project: String,
