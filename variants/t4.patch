@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 186e71d..862fec2 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1573,7 +1573,8 @@ impl Inner {
+             run.rec.status = DelegationStatus::Running;
+             run.rec.phase = DelegationPhase::Starting;
+             st.trees.entry(root).or_default().running += 1;
+-            Ok(Some((id, works)))
++            drop(works);
++            Ok(Some((id, Guard::default())))
+         } else if run.wake_queued || in_line {
+             Err(Delivery::Later)
+         } else {

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 837e07d..abdf4b1 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1666,7 +1666,7 @@ impl Inner {
+         let works = Arc::strong_count(&run.works) > 1
+             || (run.wake_undo.as_ref()).is_some_and(|undo| !undo.notify.is_closed())
+             || st.kids_of(child) > 0
+-            || self.sessions.activity(child) == Activity::Settling
++            || self.sessions.activity(child) == Activity::Busy
+             || row.is_some() && !self.sessions.idle_without_input(child);
+         let seen = Seen {
+             generation: run.rec.generation,

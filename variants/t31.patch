@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index ad1ad10..d32ec4a 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -586,7 +586,6 @@ pub fn stuck_run(conn: &Connection, id: GenerationId) -> Result<StuckRun> {
+     let evidence = match owner.phase {
+         _ if owner.provider_fence.is_some() || owner.reopening => None,
+         OwnerPhase::Waiting => owner.wait.map(EndEvidence::Waiting),
+-        OwnerPhase::InputCommitted => Some(EndEvidence::DefinitelyUnsent(attempt)),
+         OwnerPhase::Submitting | OwnerPhase::Running | OwnerPhase::Unresolved => {
+             let row = crate::turns::get(conn, id.child, turn.turn)?;
+             row.filter(|row| matches!(row.native_end, Some(NativeTurnEnd::Native { .. })))

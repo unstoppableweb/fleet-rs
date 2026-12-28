@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 837e07d..ee89e65 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1675,7 +1675,7 @@ impl Inner {
+             pending_end: run.pending_end.is_some(),
+             active: row.map(|row| row.last_active_at),
+         };
+-        let held = seen.slot.is_some() || seen.settling || seen.pending_end || first;
++        let held = seen.settling || seen.pending_end || first;
+         (held && !works).then_some(seen)
+     }
+ 

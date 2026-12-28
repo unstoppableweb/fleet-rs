@@ -1,0 +1,18 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 837e07d..6612b27 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1742,11 +1742,8 @@ impl Inner {
+                     let end = self.stuck(st, child) == Some(seen);
+                     end.then(|| self.finish_settlement(st, record, SettlementState::Committed))
+                 };
+-                let done = self.reconcile_settlement_report_with(id, report, finish);
+-                if let Some(settled) = done.await {
+-                    log(&"the stored end");
+-                    self.follow(settled);
+-                }
++                let _ = (&finish, report);
++                let _ = log;
+                 return;
+             }
+             Ok(StuckRun::Open) | Err(_) => return log(&"none, the run stays"),
