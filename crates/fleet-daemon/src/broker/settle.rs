@@ -47,6 +47,7 @@ use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd
 
 /// Longest failure reason kept in a record, in characters.
 const MAX_REASON_CHARS: usize = 300;
+const STOPPED_BEFORE: &str = "send_cancelled: the delegate stopped before dispatch";
 /// The reason of a delegation interrupted by the daemon going down.
 pub(super) const DAEMON_RESTARTED: &str = "daemon_restarted";
 /// The same for one that waited, with no turn of its own to continue.
@@ -942,7 +943,12 @@ impl Inner {
         self.arm_notice_locked(&mut st, to);
     }
 
-    async fn capacity_notice(&self, child: SessionId, code: &str, message: String) -> bool {
+    pub(super) async fn capacity_notice(
+        &self,
+        child: SessionId,
+        code: &str,
+        message: String,
+    ) -> bool {
         let notice = Notice {
             severity: Severity::Warning,
             code: code.into(),
@@ -1459,7 +1465,7 @@ impl Inner {
         }
         if delivery {
             st.senders.remove(&ev.session);
-            st.cancel_waiting_person_sends(ev.session);
+            st.cancel_waiting_person_sends(ev.session, Some(STOPPED_BEFORE));
         }
         // It can no longer take notices or messages; delegates it started
         // keep running and their records stay unnotified until a reopen
@@ -2520,6 +2526,9 @@ impl Inner {
                 self.fail_unsent(child, &sender.followups);
             }
         }
+        // An ended run needs no slot: its texts leave now, all together.
+        let stopped = (status == DelegationStatus::Stopped).then_some(STOPPED_BEFORE);
+        st.cancel_waiting_person_sends(child, stopped);
         st.waiting.remove(&child);
         st.release_slot(child);
         st.intents.remove(&child);
