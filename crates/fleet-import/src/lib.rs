@@ -31,8 +31,9 @@ pub mod source;
 pub use canopy::CanopySource;
 #[cfg(windows)]
 pub use canopy::{
-    WINDOWS_GIT_ALTERNATES_ERROR, WINDOWS_GIT_CONFIG_ERROR, WindowsGitConfigPass,
-    verify_windows_git_entry_with, windows_checkout_refusal,
+    GitConfigCheck, WINDOWS_GIT_ALTERNATES_ERROR, WINDOWS_GIT_CONFIG_ERROR,
+    WINDOWS_GIT_NO_ANSWER_ERROR, validate_git_config_list, verify_windows_git_entry_with,
+    windows_checkout_refusal,
 };
 pub use source::{
     DetectEnv, GitOrigin, ImportSource, Intent, MarketplaceIntent, McpIntent, McpSpec,

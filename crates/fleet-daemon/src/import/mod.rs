@@ -142,6 +142,14 @@ impl ImportService {
             .await
     }
 
+    #[cfg(windows)]
+    fn refuse_canopy(kind: ImportSourceKind) -> ServiceResult<()> {
+        let msg = "Import from Canopy is not available on Windows yet";
+        (kind != ImportSourceKind::Canopy)
+            .then_some(())
+            .ok_or_else(|| ServiceError::unsupported(msg))
+    }
+
     /// [`Self::detect`] for an explicit environment (tests point it at a
     /// temporary home).
     pub async fn detect_with(
@@ -149,10 +157,15 @@ impl ImportService {
         source: Option<ImportSourceKind>,
         env: DetectEnv,
     ) -> ServiceResult<Vec<ImportInstall>> {
+        #[cfg(windows)]
+        source.map(Self::refuse_canopy).transpose()?;
         tokio::task::spawn_blocking(move || {
             fleet_import::all_sources()
                 .into_iter()
-                .filter(|s| source.is_none_or(|kind| s.kind() == kind))
+                .filter(|s| {
+                    (!cfg!(windows) || s.kind() != ImportSourceKind::Canopy)
+                        && source.is_none_or(|kind| s.kind() == kind)
+                })
                 .flat_map(|s| s.detect(&env))
                 .collect()
         })
@@ -162,6 +175,8 @@ impl ImportService {
 
     /// Reads `root` and judges every item against fleet.
     pub async fn scan(&self, kind: ImportSourceKind, root: &Path) -> ServiceResult<ImportPlan> {
+        #[cfg(windows)]
+        Self::refuse_canopy(kind)?;
         // Always afresh: this is what the user is about to choose from, and
         // it is what the applies that follow reuse.
         let (scan, home) = self.read_source(kind, root, false).await?;
@@ -205,6 +220,8 @@ impl ImportService {
         options: ImportOptions,
         key_fn: fn(&Path) -> CheckoutKey,
     ) -> ServiceResult<ImportReport> {
+        #[cfg(windows)]
+        Self::refuse_canopy(kind)?;
         if ids.len() > MAX_IMPORT_ITEMS {
             return Err(ServiceError::invalid(format!(
                 "at most {MAX_IMPORT_ITEMS} items per request ({} sent)",
@@ -602,7 +619,7 @@ pub(crate) fn short_hash(text: &str) -> String {
     HEXLOWER.encode(&Sha256::digest(text.as_bytes())[..4])
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     #[cfg(windows)]
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1685,5 +1702,40 @@ mod tests {
 
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+    use crate::config::{DaemonConfig, Paths};
+    use crate::{DriverRegistry, test_support::open};
+
+    #[tokio::test]
+    async fn windows_refuses_canopy_import_without_side_effects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, canopy) = (tmp.path().join("home"), tmp.path().join("canopy"));
+        std::fs::create_dir_all(&canopy).unwrap();
+        let (cfg, dr) = (DaemonConfig::default(), DriverRegistry::new());
+        let sup = fleet_proc::Supervisor::new();
+        let k = open(Paths::new(&home), cfg, dr, sup).await.unwrap();
+        let (imp, src) = (&k.imports, ImportSourceKind::Canopy);
+        let env = DetectEnv::from_process(vec![canopy.clone()]);
+        assert_eq!(imp.detect_with(None, env.clone()).await.unwrap().len(), 0);
+        let msg = "Import from Canopy is not available on Windows yet";
+        let chk = |e: ServiceError| {
+            assert_eq!(e.code, fleet_protocol::ErrorCode::Unsupported);
+            assert_eq!(e.message, msg);
+        };
+        chk(imp.detect_with(Some(src), env).await.unwrap_err());
+        chk(imp.scan(src, &canopy).await.unwrap_err());
+        let (ctx, opt) = (RequestCtx::internal(), ImportOptions::default());
+        let ids = vec![ImportItemId::new("project:demo")];
+        chk(imp.apply(&ctx, src, &canopy, ids, opt).await.unwrap_err());
+        let p = fleet_protocol::PageRequest::default();
+        assert_eq!(k.projects.list(p.clone()).await.unwrap().items.len(), 0);
+        assert_eq!(k.worktrees.list(None, p).await.unwrap().items.len(), 0);
+        assert!(!home.join("imports").exists());
+        k.shutdown().await;
     }
 }

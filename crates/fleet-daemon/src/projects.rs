@@ -51,7 +51,7 @@ use fleet_core::model::{
 use fleet_core::{Change, OperationId, ProjectId, Slug, Timestamp};
 use fleet_git::mirror::CloneOutcome;
 use fleet_git::seed::SeedError;
-use fleet_git::{GitError, Priority, Reaper, mirror};
+use fleet_git::{GitError, GitRunner, Priority, Reaper, mirror};
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::event::EventBody;
 use fleet_protocol::page::{Page as WirePage, PageRequest};
@@ -576,7 +576,7 @@ impl Inner {
                 ))
             })
         };
-        let mut prepared = prepare(source, self.fleet_dirs()).await?;
+        let mut prepared = prepare_on(&self.deps.git, source, self.fleet_dirs()).await?;
         // After the idempotency replay above, which must still answer.
         #[cfg(windows)]
         let claim_key = match &prepared.source {
@@ -796,17 +796,26 @@ impl Inner {
         source: &ProjectSource,
         seed_from: Option<&Path>,
     ) -> ServiceResult<Seeding> {
-        Self::resolve_seed_against(source, seed_from, self.fleet_dirs()).await
+        let g = &self.deps.git;
+        Self::resolve_seed_checked(g, source, seed_from, self.fleet_dirs(), |p| async move {
+            canonicalize_path(&p).await
+        })
+        .await
     }
 
+    #[cfg(test)]
     async fn resolve_seed_against(
         source: &ProjectSource,
         seed_from: Option<&Path>,
         dirs: [&Path; 2],
     ) -> ServiceResult<Seeding> {
-        Self::resolve_seed_checked(source, seed_from, dirs, |p| async move {
-            canonicalize_path(&p).await
-        })
+        Self::resolve_seed_checked(
+            &tests::test_git(),
+            source,
+            seed_from,
+            dirs,
+            |p| async move { canonicalize_path(&p).await },
+        )
         .await
     }
 
@@ -821,14 +830,15 @@ impl Inner {
     where
         Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
     {
-        let is_local = &is_local_drive;
-        Self::resolve_seed_checked(source, seed_from, dirs, move |p| async move {
+        let (is_local, g) = (&is_local_drive, tests::test_git());
+        Self::resolve_seed_checked(&g, source, seed_from, dirs, move |p| async move {
             canonicalize_path_with(&p, canon_fn, is_local).await
         })
         .await
     }
 
     async fn resolve_seed_checked<Fut>(
+        git: &fleet_git::GitRunner,
         source: &ProjectSource,
         seed_from: Option<&Path>,
         dirs: [&Path; 2],
@@ -863,9 +873,9 @@ impl Inner {
             }
         };
         Self::refuse_fleet_dirs(&canon, dirs).await?;
-        match git_path_for(&canon).await {
+        match git_path_for_on(git, &canon).await {
             Ok(git_path) => {
-                Self::check_candidates(&git_path, true, dirs, canonicalize_candidate).await?;
+                Self::check_candidates(git, &git_path, true, dirs, canonicalize_candidate).await?;
                 Ok(Seeding::Use(canon))
             }
             Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => {
@@ -911,10 +921,11 @@ impl Inner {
     /// Builds the mirror from `seed`, or says why not (the caller clones from
     /// the URL).
     async fn try_seed(&self, url: &str, seed: &Path, mirror_path: &Path) -> SeedTry {
+        let git = &self.deps.git;
         Self::try_seed_with(
             url,
             seed,
-            |p| async move { stored_git_path(&p).await },
+            |p| async move { stored_git_path_on(git, &p).await },
             |s| async move {
                 fleet_git::seed::seed_mirror(&self.deps.git, url, &s, mirror_path).await
             },
@@ -1211,7 +1222,7 @@ impl Inner {
         // The source is checked again: it may have moved since the row was
         // made (a retry, or a start-up that resumes a clone).
         let Prepared { clone_source, .. } =
-            prepare(project.source.clone(), self.fleet_dirs()).await?;
+            prepare_on(&self.deps.git, project.source.clone(), self.fleet_dirs()).await?;
         remove_dir_blocking(mirror_path).await;
         let seed = self.resolve_seed(&project.source, seed_of(&project)).await;
         let attempt = match seed {
@@ -1423,7 +1434,7 @@ impl Inner {
         if let Some(url) = source {
             let (url, same_source) =
                 validate_update_source(&project.source, &url, |u| async move {
-                    Self::validate_source_url(&u, self.fleet_dirs()).await
+                    Self::validate_source_url_on(&self.deps.git, &u, self.fleet_dirs()).await
                 })
                 .await?;
             let reuse_changed = reuse
@@ -1544,11 +1555,16 @@ impl Inner {
     /// Check each local path Git can open. A seed can supply the mirror
     /// when the origin is missing. Refuse encoded file URLs so Git cannot
     /// decode them to a different path.
-    async fn validate_source_url(url: &str, dirs: [&Path; 2]) -> ServiceResult<()> {
-        Self::validate_source_url_against_with(url, dirs, canonicalize_candidate).await
+    async fn validate_source_url_on(
+        git: &GitRunner,
+        url: &str,
+        dirs: [&Path; 2],
+    ) -> ServiceResult<()> {
+        Self::validate_source_url_on_with(git, url, dirs, canonicalize_candidate).await
     }
 
-    async fn validate_source_url_against_with<Fut>(
+    async fn validate_source_url_on_with<Fut>(
+        git: &fleet_git::GitRunner,
         url: &str,
         dirs: [&Path; 2],
         canon_fn: impl Fn(PathBuf) -> Fut,
@@ -1557,12 +1573,13 @@ impl Inner {
         Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
     {
         if let Some((path, plain)) = remote_source_path(url)? {
-            Self::check_candidates(&path, plain, dirs, canon_fn).await?;
+            Self::check_candidates(git, &path, plain, dirs, canon_fn).await?;
         }
         Ok(())
     }
 
     async fn check_candidates<Fut>(
+        git: &fleet_git::GitRunner,
         path: &Path,
         plain: bool,
         dirs: [&Path; 2],
@@ -1575,7 +1592,7 @@ impl Inner {
             match canon_fn(candidate.clone()).await {
                 Ok(canon) => {
                     Self::refuse_fleet_dirs(&canon, dirs).await?;
-                    Self::check_git_dirs(&candidate, &canon, dirs).await?;
+                    Self::check_git_dirs(git, &candidate, &canon, dirs).await?;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err)
@@ -1588,7 +1605,12 @@ impl Inner {
         Ok(())
     }
 
-    async fn check_git_dirs(candidate: &Path, canon: &Path, dirs: [&Path; 2]) -> ServiceResult<()> {
+    async fn check_git_dirs(
+        git: &GitRunner,
+        candidate: &Path,
+        canon: &Path,
+        dirs: [&Path; 2],
+    ) -> ServiceResult<()> {
         let meta = tokio::fs::metadata(canon)
             .await
             .map_err(|e| source_path_error(&e))?;
@@ -1606,11 +1628,11 @@ impl Inner {
                 Err(err) => return Err(source_path_error(&err)),
             };
             Self::refuse_fleet_dirs(&resolved, dirs).await?;
-            git_path_for(&resolved)
+            git_path_for_on(git, &resolved)
                 .await
                 .map_err(|e| source_path_error(&e))?
         } else if meta.is_dir() {
-            git_path_for(canon)
+            git_path_for_on(git, canon)
                 .await
                 .map_err(|e| source_path_error(&e))?
         } else {
@@ -1656,10 +1678,10 @@ impl Inner {
             .await
             .map_err(|e| ServiceError::invalid(format!("{}: {e}", path.display())))?;
         Self::refuse_fleet_dirs(&canon, self.fleet_dirs()).await?;
-        let git_path = git_path_for(&canon)
+        let git = &self.deps.git;
+        let git_path = git_path_for_on(git, &canon)
             .await
             .map_err(|e| checkout_io_error(path, &e))?;
-        let git = &self.deps.git;
         let not_repo =
             |_| ServiceError::invalid(format!("{} is not a git repository", git_path.display()));
         let common = fleet_git::attach::common_dir(git, &git_path, Priority::Interactive)
@@ -1670,7 +1692,7 @@ impl Inner {
                 Self::same_stored_local_source_with(
                     source,
                     &common,
-                    |p| async move { stored_git_path(&p).await },
+                    |p| async move { stored_git_path_on(git, &p).await },
                     |s| async move {
                         fleet_git::attach::common_dir(git, &s, Priority::Interactive).await
                     },
@@ -2645,11 +2667,55 @@ pub(crate) fn checkout_io_error(path: &Path, e: &std::io::Error) -> ServiceError
 }
 
 #[cfg(windows)]
-fn ordinary_git_path(canon: &Path) -> std::io::Result<PathBuf> {
+const WIN_CFG_OUT_LIMIT: usize = 2 * 1024 * 1024;
+#[cfg(windows)]
+fn classify_git_config_result(
+    res: Result<fleet_git::GitOutput, fleet_git::GitError>,
+) -> fleet_import::GitConfigCheck {
+    use fleet_git::GitError as E;
+    use fleet_import::{GitConfigCheck as C, validate_git_config_list};
+    match res {
+        Ok(o) if validate_git_config_list(&o.stdout, WIN_CFG_OUT_LIMIT) => C::Good,
+        Ok(_) | Err(E::OutputTooLarge { .. }) => C::Refused,
+        Err(E::Failed { code: Some(c), .. }) if (1..=128).contains(&c) => C::Refused,
+        Err(_) => C::NoAnswer,
+    }
+}
+/// Checks Windows Git config byte buffers asynchronously via `GitRunner::list_config_stdin`.
+#[cfg(windows)]
+pub(crate) async fn check_windows_git_configs(
+    git: &fleet_git::GitRunner,
+    configs: Vec<Vec<u8>>,
+) -> std::io::Result<()> {
+    use fleet_import::{
+        GitConfigCheck as C, WINDOWS_GIT_CONFIG_ERROR, WINDOWS_GIT_NO_ANSWER_ERROR,
+    };
+    use std::{
+        io::{Error, ErrorKind},
+        time::Duration,
+    };
+    let (wait, lim) = (Duration::from_secs(60), Duration::from_secs(10));
+    for bytes in configs {
+        let res = git
+            .list_config_stdin(bytes, WIN_CFG_OUT_LIMIT, wait, lim)
+            .await;
+        match classify_git_config_result(res) {
+            C::Good => {}
+            C::Refused => return Err(Error::new(ErrorKind::InvalidData, WINDOWS_GIT_CONFIG_ERROR)),
+            C::NoAnswer => {
+                return Err(Error::new(ErrorKind::TimedOut, WINDOWS_GIT_NO_ANSWER_ERROR));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ordinary_git_path(canon: &Path) -> std::io::Result<(PathBuf, Vec<Vec<u8>>)> {
     let mut cache = DriveCache::new(is_local_windows_drive);
     let ordinary = ordinary_git_path_with(canon, |d| cache.check(d), path_stable_id)?;
-    fleet_import::verify_windows_git_entry_with(canon, false, &mut |d| cache.check(d))?;
-    Ok(ordinary)
+    let cfgs = fleet_import::verify_windows_git_entry_with(canon, false, &mut |d| cache.check(d))?;
+    Ok((ordinary, cfgs))
 }
 
 #[cfg(windows)]
@@ -2677,15 +2743,17 @@ where
     .map_err(std::io::Error::other)?
 }
 
-async fn stored_git_path(path: &Path) -> std::io::Result<PathBuf> {
+async fn stored_git_path_on(git: &fleet_git::GitRunner, path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(windows)]
     {
-        stored_git_path_with(
+        let cfgs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let slot = Arc::clone(&cfgs);
+        let ord = stored_git_path_with(
             path,
             fleet_core::win_fs::resolve_local_reparse_handle_with,
-            |file| {
+            move |file| {
                 let c = fleet_core::win_fs::handle_final_path(&file)?;
-                fleet_import::verify_windows_git_entry_with(
+                *slot.lock() = fleet_import::verify_windows_git_entry_with(
                     &c,
                     false,
                     &mut is_local_windows_drive,
@@ -2695,11 +2763,14 @@ async fn stored_git_path(path: &Path) -> std::io::Result<PathBuf> {
             is_local_windows_drive,
             path_stable_id,
         )
-        .await
+        .await?;
+        let taken = std::mem::take(&mut *cfgs.lock());
+        check_windows_git_configs(git, taken).await?;
+        Ok(ord)
     }
     #[cfg(not(windows))]
     {
-        git_path_for(path).await
+        git_path_for_on(git, path).await
     }
 }
 
@@ -2710,16 +2781,19 @@ async fn stored_git_path(path: &Path) -> std::io::Result<PathBuf> {
         reason = "Windows checks ordinary path identity on a blocking task"
     )
 )]
-async fn git_path_for(canon: &Path) -> std::io::Result<PathBuf> {
+async fn git_path_for_on(git: &fleet_git::GitRunner, canon: &Path) -> std::io::Result<PathBuf> {
     #[cfg(windows)]
     {
         let owned = canon.to_path_buf();
-        tokio::task::spawn_blocking(move || ordinary_git_path(&owned))
+        let (ordinary, cfgs) = tokio::task::spawn_blocking(move || ordinary_git_path(&owned))
             .await
-            .map_err(std::io::Error::other)?
+            .map_err(std::io::Error::other)??;
+        check_windows_git_configs(git, cfgs).await?;
+        Ok(ordinary)
     }
     #[cfg(not(windows))]
     {
+        let _ = git;
         Ok(canon.to_path_buf())
     }
 }
@@ -2864,20 +2938,11 @@ fn resolve_local_entry_with(
 pub(crate) fn resolve_local_checkout_with_config(
     path: &Path,
     override_drive: Option<fn(u8) -> bool>,
-) -> std::io::Result<(PathBuf, CheckoutKey, Option<Vec<u8>>)> {
+) -> std::io::Result<(PathBuf, CheckoutKey, Vec<Vec<u8>>)> {
     let mut cache = DriveCache::new(override_drive.unwrap_or(is_local_windows_drive));
     let (canon, id, _) = resolve_local_entry_with(path, &mut cache)?;
-    let cfg = fleet_import::verify_windows_git_entry_with(&canon, false, &mut |d| cache.check(d))?;
-    Ok((canon, CheckoutKey(CheckoutKeyInner::WindowsId(id)), cfg))
-}
-
-#[cfg(windows)]
-pub(crate) fn resolve_local_checkout(
-    path: &Path,
-    override_drive: Option<fn(u8) -> bool>,
-) -> std::io::Result<(PathBuf, CheckoutKey)> {
-    let (canon, key, _) = resolve_local_checkout_with_config(path, override_drive)?;
-    Ok((canon, key))
+    let cfgs = fleet_import::verify_windows_git_entry_with(&canon, false, &mut |d| cache.check(d))?;
+    Ok((canon, CheckoutKey(CheckoutKeyInner::WindowsId(id)), cfgs))
 }
 
 #[cfg(windows)]
@@ -3053,8 +3118,12 @@ async fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-async fn prepare(source: ProjectSource, dirs: [&Path; 2]) -> ServiceResult<Prepared> {
-    prepare_checked(source, dirs, canonicalize_candidate).await
+async fn prepare_on(
+    git: &GitRunner,
+    source: ProjectSource,
+    dirs: [&Path; 2],
+) -> ServiceResult<Prepared> {
+    prepare_checked(git, source, dirs, canonicalize_candidate).await
 }
 
 #[cfg(all(windows, test))]
@@ -3067,15 +3136,15 @@ async fn prepare_with<Fut>(
 where
     Fut: std::future::Future<Output = std::io::Result<PathBuf>>,
 {
-    let canon_ref = &canon_fn;
-    let drive_ref = &is_local_drive;
-    prepare_checked(source, dirs, |p| async move {
+    let (canon_ref, drive_ref, g) = (&canon_fn, &is_local_drive, tests::test_git());
+    prepare_checked(&g, source, dirs, |p| async move {
         canonicalize_path_with(&p, canon_ref, drive_ref).await
     })
     .await
 }
 
 async fn prepare_checked<Fut>(
+    git: &fleet_git::GitRunner,
     source: ProjectSource,
     dirs: [&Path; 2],
     canon_fn: impl Fn(PathBuf) -> Fut,
@@ -3090,7 +3159,7 @@ where
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
             Inner::refuse_fleet_dirs(&canon, dirs).await?;
-            let git_path = git_path_for(&canon).await.map_err(|e| {
+            let git_path = git_path_for_on(git, &canon).await.map_err(|e| {
                 #[cfg(windows)]
                 if let Some(msg) = fleet_import::windows_checkout_refusal(&e) {
                     return ServiceError::invalid(msg);
@@ -3101,7 +3170,7 @@ where
                 .to_str()
                 .ok_or_else(|| ServiceError::invalid("source path is not valid UTF-8"))?
                 .to_owned();
-            Inner::check_candidates(&git_path, true, dirs, &canon_fn).await?;
+            Inner::check_candidates(git, &git_path, true, dirs, &canon_fn).await?;
             let is_dir = tokio::fs::metadata(&canon).await.is_ok_and(|m| m.is_dir());
             if !is_dir || !looks_like_git_repo(&canon).await {
                 return Err(ServiceError::invalid(format!(
@@ -3128,7 +3197,7 @@ where
             if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
                 return Err(ServiceError::invalid("invalid repository URL"));
             }
-            Inner::validate_source_url_against_with(&url, dirs, &canon_fn).await?;
+            Inner::validate_source_url_on_with(git, &url, dirs, &canon_fn).await?;
             let default_name = url
                 .trim_end_matches('/')
                 .rsplit(['/', ':'])
@@ -3405,6 +3474,31 @@ pub(crate) fn validate_reuse(reuse: &WorktreeReuse) -> ServiceResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn test_git() -> fleet_git::GitRunner {
+        fleet_git::GitRunner::new(fleet_git::RunnerConfig::default())
+    }
+    async fn stored_git_path(p: &Path) -> std::io::Result<PathBuf> {
+        stored_git_path_on(&test_git(), p).await
+    }
+    async fn git_path_for(c: &Path) -> std::io::Result<PathBuf> {
+        git_path_for_on(&test_git(), c).await
+    }
+    async fn prepare(s: ProjectSource, d: [&Path; 2]) -> ServiceResult<Prepared> {
+        prepare_on(&test_git(), s, d).await
+    }
+    impl Inner {
+        async fn validate_source_url(u: &str, d: [&Path; 2]) -> ServiceResult<()> {
+            Self::validate_source_url_on(&test_git(), u, d).await
+        }
+        async fn validate_source_url_against_with<F: Future<Output = std::io::Result<PathBuf>>>(
+            u: &str,
+            d: [&Path; 2],
+            f: impl Fn(PathBuf) -> F,
+        ) -> ServiceResult<()> {
+            Self::validate_source_url_on_with(&test_git(), u, d, f).await
+        }
+    }
 
     #[test]
     fn source_url_syntax_accepts_ssh_aliases_and_refuses_paths_and_credentials() {
@@ -4450,6 +4544,7 @@ mod tests {
             let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let res = prepare_checked(
+                &test_git(),
                 ProjectSource::Local {
                     path: local_path.clone(),
                 },
@@ -4677,5 +4772,63 @@ mod tests {
         .unwrap();
         let drive_tid = observed.lock().expect("drive check ran");
         assert_ne!(drive_tid, async_tid);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_git_config_three_way_classification_and_real_git_enforcement() {
+        use fleet_git::{GitError as E, GitOutput};
+        use fleet_import::{GitConfigCheck as C, windows_checkout_refusal as rf};
+        use std::{io::ErrorKind, time::Duration};
+        let (cl, s) = (classify_git_config_result, String::new);
+        let out = |b: &[u8]| {
+            Ok(GitOutput {
+                code: 0,
+                stdout: b.to_vec(),
+                stderr: vec![],
+                stdout_capped: false,
+            })
+        };
+        let fail = |c| {
+            Err(E::Failed {
+                argv: s(),
+                code: Some(c),
+                stderr: s(),
+            })
+        };
+        let ool = Err(E::OutputTooLarge {
+            argv: s(),
+            limit: 1,
+        });
+        let to = Err(E::Timeout {
+            argv: s(),
+            timeout: Duration::from_secs(1),
+        });
+        assert_eq!(cl(out(b"core.bare\nfalse\0")), C::Good);
+        assert_eq!(cl(out(b"core.worktree\nx\0")), C::Refused);
+        assert_eq!((cl(ool), cl(fail(128))), (C::Refused, C::Refused));
+        assert_eq!((cl(fail(-1)), cl(to)), (C::NoAnswer, C::NoAnswer));
+        let mc = fleet_git::RunnerConfig {
+            git_bin: "no-git.exe".into(),
+            ..Default::default()
+        };
+        let mg = GitRunner::new(mc);
+        let okb = vec![b"[core]\nbare = false\n".to_vec()];
+        let na = check_windows_git_configs(&mg, okb).await.unwrap_err();
+        assert_eq!(na.kind(), ErrorKind::TimedOut);
+        assert_eq!(rf(&na), Some(fleet_import::WINDOWS_GIT_NO_ANSWER_ERROR));
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let canon = canonicalize_path(&repo).await.unwrap();
+        let bads = "[include]\npath = x\n|[core]\nworktree = ../w\n|[core\nbare = false\n";
+        for cfg in bads.split('|') {
+            std::fs::write(repo.join(".git/config"), cfg).unwrap();
+            let err = git_path_for(&canon).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+            assert_eq!(rf(&err), Some(fleet_import::WINDOWS_GIT_CONFIG_ERROR));
+        }
+        std::fs::write(repo.join(".git/config"), "[core]\nbare = false\n").unwrap();
+        assert!(git_path_for(&canon).await.is_ok());
     }
 }

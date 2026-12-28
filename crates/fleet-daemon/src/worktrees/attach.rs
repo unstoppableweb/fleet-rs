@@ -94,13 +94,18 @@ impl AttachItem {
     }
 }
 #[cfg(windows)]
-async fn resolve_windows_checkout(path: &Path) -> std::io::Result<PathBuf> {
+async fn resolve_windows_checkout(
+    git: &fleet_git::GitRunner,
+    path: &Path,
+) -> std::io::Result<PathBuf> {
     let owned = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        crate::projects::resolve_local_checkout(&owned, None).map(|(canon, _)| canon)
+    let (canon, _, cfgs) = tokio::task::spawn_blocking(move || {
+        crate::projects::resolve_local_checkout_with_config(&owned, None)
     })
     .await
-    .map_err(|_| std::io::Error::other("cannot inspect checkout path"))?
+    .map_err(|_| std::io::Error::other("cannot inspect checkout path"))??;
+    crate::projects::check_windows_git_configs(git, cfgs).await?;
+    Ok(canon)
 }
 
 impl Inner {
@@ -117,7 +122,7 @@ impl Inner {
             ))
         })?;
         #[cfg(windows)]
-        let repo = resolve_windows_checkout(&repo)
+        let repo = resolve_windows_checkout(&self.deps.git, &repo)
             .await
             .map_err(|e| crate::projects::checkout_io_error(&repo, &e))?;
         let entries = attach::list(&self.deps.git, &repo, Priority::Interactive)
@@ -411,7 +416,7 @@ impl Inner {
     async fn check_path(&self, batch: &Batch, path: &Path) -> ServiceResult<Checked> {
         crate::projects::require_absolute(path, "worktree path")?;
         #[cfg(windows)]
-        let canonical = resolve_windows_checkout(path)
+        let canonical = resolve_windows_checkout(&self.deps.git, path)
             .await
             .map_err(|e| crate::projects::checkout_io_error(path, &e))?;
         #[cfg(not(windows))]
@@ -449,7 +454,7 @@ impl Inner {
         let Some(repo) = project.local_repo.as_deref() else {
             return Ok(None);
         };
-        let v = match resolve_windows_checkout(repo).await {
+        let v = match resolve_windows_checkout(&self.deps.git, repo).await {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(crate::projects::checkout_io_error(repo, &e)),

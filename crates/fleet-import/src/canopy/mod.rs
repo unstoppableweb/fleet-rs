@@ -31,8 +31,9 @@ use crate::source::{DetectEnv, ImportSource, ScanError, SourceItem, SourceScan, 
 
 #[cfg(windows)]
 pub use self::projects::{
-    WINDOWS_GIT_ALTERNATES_ERROR, WINDOWS_GIT_CONFIG_ERROR, WindowsGitConfigPass,
-    verify_windows_git_entry_with, windows_checkout_refusal,
+    GitConfigCheck, WINDOWS_GIT_ALTERNATES_ERROR, WINDOWS_GIT_CONFIG_ERROR,
+    WINDOWS_GIT_NO_ANSWER_ERROR, validate_git_config_list, verify_windows_git_entry_with,
+    windows_checkout_refusal,
 };
 pub use mcp::MAX_WRAPPER_LEDGER_BYTES;
 

@@ -353,7 +353,9 @@ impl RepoGuard {
         cancelled: impl Future<Output = ()>,
         cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
-        self.runner.exec_until(call, true, cancelled, cleanup).await
+        self.runner
+            .exec_until(call, true, cancelled, None, cleanup)
+            .await
     }
 
     /// Runs a mutating call while holding the repository lock.
@@ -395,6 +397,40 @@ impl GitRunner {
     /// Runs a read-only call (`GIT_OPTIONAL_LOCKS=0`, no repo lock).
     pub async fn run(&self, call: GitCall) -> Result<GitOutput, GitError> {
         self.exec(call, false).await
+    }
+
+    const CFG_STDIN_ENV: [(&str, &str); 6] = [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", ""),
+        ("GIT_CONFIG_SYSTEM", ""),
+        ("GIT_CONFIG", ""),
+        ("GIT_CONFIG_COUNT", "0"),
+        ("GIT_CONFIG_PARAMETERS", ""),
+    ];
+
+    /// Lists Git config entries from stdin (`--file - --no-includes --null --list`).
+    pub async fn list_config_stdin(
+        &self,
+        bytes: Vec<u8>,
+        stdout_limit: usize,
+        wait_timeout: Duration,
+        call_timeout: Duration,
+    ) -> Result<GitOutput, GitError> {
+        let call = Self::list_config_stdin_call(bytes, stdout_limit, call_timeout);
+        let (p, mut c) = (std::future::pending(), RunCleanup::default());
+        self.exec_until(call, false, p, Some(wait_timeout), &mut c)
+            .await
+    }
+
+    fn list_config_stdin_call(bytes: Vec<u8>, limit: usize, timeout: Duration) -> GitCall {
+        let args = ["config", "--file", "-", "--no-includes", "--null", "--list"];
+        let mut call = GitCall::new(args).priority(Priority::Interactive);
+        call = call.stdin(bytes).stdout_limit(limit).timeout(timeout);
+        for (k, v) in Self::CFG_STDIN_ENV {
+            call = call.env(k, v);
+        }
+        let tmp = std::env::temp_dir();
+        if tmp.is_dir() { call.cwd(tmp) } else { call }
     }
 
     /// Runs a mutating call, serialised with every other mutating call on
@@ -465,6 +501,7 @@ impl GitRunner {
             call,
             mutating,
             std::future::pending(),
+            None,
             &mut RunCleanup::default(),
         )
         .await
@@ -475,11 +512,13 @@ impl GitRunner {
         call: GitCall,
         mutating: bool,
         cancelled: impl Future<Output = ()>,
+        wait_limit: Option<Duration>,
         cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
         // Process execution is cold; keep its buffers/select state out of
         // every caller's future (notably daemon initialization).
-        let result = Box::pin(self.exec_inner(&call, mutating, cancelled, cleanup)).await;
+        let result =
+            Box::pin(self.exec_inner(&call, mutating, cancelled, wait_limit, cleanup)).await;
         if result.is_err() {
             self.inner.counters.failed.fetch_add(1, Ordering::Relaxed);
         }
@@ -597,6 +636,7 @@ impl GitRunner {
         call: &GitCall,
         mutating: bool,
         cancelled: impl Future<Output = ()>,
+        wait_limit: Option<Duration>,
         cleanup: &mut RunCleanup,
     ) -> Result<GitOutput, GitError> {
         #[cfg(windows)]
@@ -610,10 +650,21 @@ impl GitRunner {
         tokio::pin!(cancelled);
         let cancellation_error =
             || GitError::io("git call cancelled", std::io::ErrorKind::Interrupted.into());
+        let acq = async {
+            match wait_limit {
+                None => Ok(self.acquire(call.priority).await),
+                Some(t) => tokio::time::timeout(t, self.acquire(call.priority))
+                    .await
+                    .map_err(|_| GitError::Timeout {
+                        argv: Self::argv(call),
+                        timeout: t,
+                    }),
+            }
+        };
         let _permit = tokio::select! {
             biased;
             () = &mut cancelled => return Err(cancellation_error()),
-            permit = self.acquire(call.priority) => permit,
+            permit = acq => permit?,
         };
         let call_deadline = tokio::time::Instant::now().checked_add(timeout);
 
@@ -1913,6 +1964,50 @@ mod common_tests {
         assert!(out.stdout_lossy().contains("git version"));
         assert_eq!(runner.stats().spawned_total, 1);
         assert_eq!(runner.stats().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn list_config_stdin_parses_ignores_env_and_bounds_permit_wait() {
+        let r = GitRunner::new(RunnerConfig::default());
+        let t = Duration::from_secs(10);
+        let good = b"[core]\n\tbare = false\n".to_vec();
+        let ok = r.list_config_stdin(good.clone(), 65_536, t, t).await;
+        assert_eq!(ok.unwrap().stdout, b"core.bare\nfalse\0");
+        let bad = b"[core\n\tbare = false\n".to_vec();
+        let err = r.list_config_stdin(bad, 65_536, t, t).await;
+        let is_128 = matches!(
+            err,
+            Err(GitError::Failed {
+                code: Some(128),
+                ..
+            })
+        );
+        assert!(is_128);
+        let call = GitRunner::list_config_stdin_call(Vec::new(), 65_536, t);
+        let cmd = r.command(&call, false);
+        let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        for (k, v) in GitRunner::CFG_STDIN_ENV {
+            let got = envs.get(OsStr::new(k)).copied().flatten();
+            assert_eq!(got, Some(OsStr::new(v)));
+        }
+        let kv = |k: &str, v: &str| (k.into(), v.into());
+        let extra = vec![
+            kv("GIT_CONFIG_KEY_0", "core.worktree"),
+            kv("GIT_CONFIG_VALUE_0", "x"),
+        ];
+        let busy = GitRunner::new(RunnerConfig {
+            extra_env: extra,
+            max_concurrency: 1,
+            ..Default::default()
+        });
+        let ok2 = busy.list_config_stdin(good, 65_536, t, t).await.unwrap();
+        assert_eq!(ok2.stdout, b"core.bare\nfalse\0");
+        let held = busy.acquire(Priority::Interactive).await;
+        let (t0, w) = (Instant::now(), Duration::from_millis(60));
+        let err = busy.list_config_stdin(Vec::new(), 65_536, w, t).await;
+        drop(held);
+        assert!(matches!(err, Err(GitError::Timeout { .. })));
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 }
 
