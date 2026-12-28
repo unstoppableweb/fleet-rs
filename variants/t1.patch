@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index ef84d36..bbe0979 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -236,7 +236,7 @@ pub async fn submodule_data(git: &GitRunner, path: &Path, admin: &Path) -> Resul
+     for folder in folders {
+         let link = tokio::fs::read_link(&folder).await.is_ok();
+         let empty = match tokio::fs::read_dir(&folder).await {
+-            Ok(mut entries) => matches!(entries.next_entry().await, Ok(None)),
++            Ok(_) => !folder.ends_with("modules") && !folder.join(".git").exists(),
+             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+         };
+         if link || !empty {

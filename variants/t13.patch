@@ -1,0 +1,22 @@
+diff --git a/crates/fleet-git/src/worktree.rs b/crates/fleet-git/src/worktree.rs
+index f6457ba..ca78278 100644
+--- a/crates/fleet-git/src/worktree.rs
++++ b/crates/fleet-git/src/worktree.rs
+@@ -573,6 +573,7 @@ async fn last_removal_check(
+     admin: &Path,
+     keep: &[CompactString],
+ ) -> Result<(), GitError> {
++    let modules = crate::status::submodule_data(runner, path, admin).await;
+     crate::status::refuse_ignored_files(runner, path, keep).await?;
+     let (status, names) = crate::status::status_for_removal(runner, path)
+         .await
+@@ -585,8 +586,7 @@ async fn last_removal_check(
+             "uncommitted changes: {names:?}"
+         )));
+     }
+-    // Last: no status names a file that arrives in a submodule folder meanwhile.
+-    crate::status::submodule_data(runner, path, admin).await
++    modules
+ }
+ 
+ async fn move_path(

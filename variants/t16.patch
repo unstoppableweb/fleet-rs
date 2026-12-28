@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index ef84d36..112e8b8 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -239,7 +239,7 @@ pub async fn submodule_data(git: &GitRunner, path: &Path, admin: &Path) -> Resul
+             Ok(mut entries) => matches!(entries.next_entry().await, Ok(None)),
+             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+         };
+-        if link || !empty {
++        if link || !empty || (folder.ends_with("modules") && folder.exists()) {
+             let (what, path) = ("it may have local submodule data in", folder.display());
+             let how = "Move its files out, and push or save its commits";
+             return Err(GitError::RemovalRefused(format!("{what} {path}. {how}")));

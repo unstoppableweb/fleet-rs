@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index ef84d36..bea4eda 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -228,7 +228,7 @@ async fn refuse_unnamed_commits(git: &GitRunner, path: &Path) -> Result<(), GitE
+ pub async fn submodule_data(git: &GitRunner, path: &Path, admin: &Path) -> Result<(), GitError> {
+     let call = worktree_call(path, Priority::Interactive, ["ls-files", "-s", "-z"]);
+     // If index output exceeds the limit, refuse removal rather than use partial results.
+-    let failed = |e| GitError::RemovalRefused(format!("could not list its submodules: {e}"));
++    let failed = |e| GitError::RemovalRefused(format!("it may have local submodule data: {e}"));
+     let out = git.run(call).await.map_err(failed)?;
+     let links = crate::reuse::gitlinks(&out.stdout);
+     let mut folders: Vec<_> = links.map(|link| path.join(path_from_bytes(link))).collect();

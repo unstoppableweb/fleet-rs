@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index ef84d36..5b12cf5 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -232,7 +232,7 @@ pub async fn submodule_data(git: &GitRunner, path: &Path, admin: &Path) -> Resul
+     let out = git.run(call).await.map_err(failed)?;
+     let links = crate::reuse::gitlinks(&out.stdout);
+     let mut folders: Vec<_> = links.map(|link| path.join(path_from_bytes(link))).collect();
+-    folders.push(admin.join("modules"));
++    let _ = admin;
+     for folder in folders {
+         let link = tokio::fs::read_link(&folder).await.is_ok();
+         let empty = match tokio::fs::read_dir(&folder).await {
