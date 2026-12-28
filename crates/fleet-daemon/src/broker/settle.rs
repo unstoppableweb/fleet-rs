@@ -41,7 +41,8 @@ use super::state::{
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
 use crate::scheduled::{
-    CAPACITY_RETRY_CODE, RETRY_EXHAUSTED_CODE, RETRY_EXHAUSTED_TEXT, RETRY_TRIES, short_retry_delay,
+    CAPACITY_RETRY_CODE, QUEUED_NOT_SENT, RETRY_EXHAUSTED_CODE, RETRY_EXHAUSTED_TEXT, RETRY_TRIES,
+    short_retry_delay,
 };
 use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd, TurnEndSource};
 
@@ -957,6 +958,23 @@ impl Inner {
         true
     }
 
+    /// Shows a queued text that did not go in the chat of `child`, in the order of the calls.
+    pub(super) fn tell_unsent(self: &Arc<Self>, child: SessionId, line: String) {
+        self.unsent.lock().push((child, line));
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let _turn = inner.send_keys.lock(format!("unsent:{child}")).await;
+            let line = {
+                let mut unsent = inner.unsent.lock();
+                let at = unsent.iter().position(|(id, _)| *id == child);
+                at.map(|at| unsent.remove(at).1)
+            };
+            if let Some(line) = line {
+                inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
+            }
+        });
+    }
+
     pub(super) fn reconcile_retry(self: &Arc<Self>, child: SessionId) {
         if self.closing() {
             return;
@@ -1459,7 +1477,12 @@ impl Inner {
         }
         if delivery {
             st.senders.remove(&ev.session);
-            st.cancel_waiting_person_sends(ev.session);
+            let why = if ev.state == SessionState::Stopped {
+                "the delegate was stopped"
+            } else {
+                "the session of the delegate failed"
+            };
+            st.cancel_waiting_person_sends(ev.session, why);
         }
         // It can no longer take notices or messages; delegates it started
         // keep running and their records stay unnotified until a reopen
@@ -2520,6 +2543,15 @@ impl Inner {
                 self.fail_unsent(child, &sender.followups);
             }
         }
+        // No slot could start a queued text of the person now: say it with the true reason.
+        let why = match record.reason.as_deref() {
+            Some("interrupted") => "the turn was interrupted".into(),
+            Some("background_wait_timeout") => "the wait of the delegate ran out".into(),
+            _ if status == DelegationStatus::Stopped => "the delegate was stopped".into(),
+            Some(reason) => format!("the run of the delegate ended: {reason}"),
+            None => super::state::RUN_OVER.to_owned(),
+        };
+        st.cancel_waiting_person_sends(child, &why);
         st.waiting.remove(&child);
         st.release_slot(child);
         st.intents.remove(&child);

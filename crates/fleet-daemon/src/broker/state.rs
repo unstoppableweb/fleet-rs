@@ -466,6 +466,9 @@ impl ResumeAttempt {
     }
 }
 
+/// Why a queued text of the person does not go.
+pub(super) const RUN_OVER: &str = "the run of the delegate ended or stops";
+
 /// Dropping a wait cancels its sleeping task; queued expiries also check the epoch.
 pub(crate) struct BackgroundWait {
     pub(crate) epoch: u64,
@@ -2075,7 +2078,7 @@ impl State {
                 })
             {
                 if let Job::Person(send) = job {
-                    send.refused("reservation_stale");
+                    send.refused(RUN_OVER);
                 }
                 continue;
             }
@@ -2116,7 +2119,7 @@ impl State {
                         self.queued_bytes += run.hold(j.from, &j.text, j.authority);
                     }
                     Job::Spawn(_) => {}
-                    Job::Person(send) => send.refused("reservation_stale"),
+                    Job::Person(send) => send.refused(RUN_OVER),
                 },
                 None => {}
             }
@@ -2168,7 +2171,7 @@ impl State {
         }
     }
 
-    pub(super) fn cancel_waiting_person_sends(&mut self, child: SessionId) {
+    pub(super) fn cancel_waiting_person_sends(&mut self, child: SessionId, reason: &str) {
         let Some(root) = self.runs.get(&child).map(|run| run.rec.root) else {
             return;
         };
@@ -2180,7 +2183,7 @@ impl State {
             match job {
                 Job::Person(send) if send.generation.child == child => {
                     self.queued_bytes = self.queued_bytes.saturating_sub(send.bytes);
-                    send.refused("send_cancelled: the delegate stopped before dispatch");
+                    send.refused(reason);
                 }
                 other => keep.push_back(other),
             }
@@ -2252,7 +2255,7 @@ impl State {
             }
             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
             match job {
-                Job::Person(send) => send.refused("send_cancelled: the session tree stopped"),
+                Job::Person(send) => send.refused("the session tree was stopped"),
                 Job::Wake { .. } => {}
                 other => doomed.push(other),
             }

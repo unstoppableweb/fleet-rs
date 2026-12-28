@@ -1,7 +1,9 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
+use fleet_core::event::ContentBlock;
 use fleet_core::{SessionId, TurnId};
 use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
@@ -21,6 +23,7 @@ use crate::sessions::Activity;
 
 const MAX_PERSON_SEND_RECEIPTS: usize = 4096;
 const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
+const NOT_SENT: &str = "This message was not sent. Send it again if you still want it.";
 const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the chat first.";
 
 pub(crate) enum PersonSendResponse {
@@ -32,6 +35,8 @@ pub(crate) enum PersonSendResponse {
 
 pub(super) struct PersonSendReceipt {
     pub(super) wake: PersonWake,
+    /// A caller read `queued`: only the chat can tell it more.
+    queued: AtomicBool,
     verdict: watch::Sender<Option<(Instant, ServiceResult<TurnId>)>>,
 }
 
@@ -41,6 +46,7 @@ impl PersonSendReceipt {
         let position = state.trees.get(&root)?.queue.iter().position(
             |job| matches!(job, Job::Person(send) if send.receipt.wake.turn == self.wake.turn),
         )?;
+        self.queued.store(true, Ordering::Relaxed);
         u32::try_from(position + 1).ok()
     }
 
@@ -76,12 +82,38 @@ pub(crate) struct PersonSend {
     options: SendOptions,
     origin: OpenOrigin,
     receipt: Arc<PersonSendReceipt>,
+    inner: Weak<Inner>,
 }
 
 impl PersonSend {
-    pub(super) fn refused(self, reason: &'static str) {
-        self.receipt
-            .remember(Err(ServiceError::conflict(reason).not_sent()));
+    pub(super) fn refused(&self, reason: &str) {
+        let reason = format!("send_cancelled: {reason}");
+        self.end(Err(ServiceError::conflict(reason).not_sent()));
+    }
+
+    fn end(&self, sent: ServiceResult<TurnId>) {
+        if let Err(error) = &sent
+            && self.receipt.queued.load(Ordering::Relaxed)
+            && let Some(inner) = self.inner.upgrade()
+        {
+            let why = error.message.trim_start_matches("send_cancelled: ");
+            let first = if error.not_sent {
+                NOT_SENT
+            } else {
+                UNCONFIRMED
+            };
+            let mut line = format!("{first} Reason: {why}\n");
+            if let files @ 1.. = self.input.attachments.len() {
+                line = format!("{line}(with {files} file(s); add them again)\n");
+            }
+            for block in &self.input.content {
+                if let ContentBlock::Text { text } = block {
+                    line = line + "\n" + text;
+                }
+            }
+            inner.tell_unsent(self.generation.child, line);
+        }
+        self.receipt.remember(sent);
     }
 }
 
@@ -448,6 +480,7 @@ impl Broker {
                                 key: digest,
                                 request: fingerprint,
                             },
+                            queued: AtomicBool::new(false),
                             verdict: watch::channel(None).0,
                         });
                         state.person_receipts.insert(key, Arc::clone(&receipt));
@@ -461,6 +494,7 @@ impl Broker {
                                 options: options.clone(),
                                 origin: ctx.caller.open_origin(),
                                 receipt: Arc::clone(&receipt),
+                                inner: Arc::downgrade(inner),
                             })),
                             false,
                         );
@@ -628,7 +662,7 @@ impl Inner {
                 .and_then(|run| ResumeAttempt::new(run, id))
         });
         let Some(attempt) = attempt.filter(|attempt| attempt.key == send.generation) else {
-            send.refused("reservation_stale");
+            send.refused(super::state::RUN_OVER);
             return;
         };
         let ctx = RequestCtx {
@@ -640,11 +674,11 @@ impl Inner {
                 (&ctx, send.origin),
                 attempt,
                 Some(send.receipt.wake),
-                send.input,
+                send.input.clone(),
                 &send.options,
             )
             .await;
-        send.receipt.remember(sent);
+        send.end(sent);
     }
 
     async fn send_person(
