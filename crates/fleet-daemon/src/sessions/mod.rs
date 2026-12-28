@@ -779,6 +779,17 @@ impl SessionManager {
         }
     }
 
+    /// Whether a scheduled send waits for `id`. A failed read counts as one.
+    pub(crate) async fn has_scheduled_send(&self, id: SessionId) -> bool {
+        use fleet_core::scheduled::ScheduledState::{Pending, Sending};
+
+        let Some(scheduled) = self.env.scheduled() else {
+            return false;
+        };
+        let sends = scheduled.list(Some(id), vec![Pending, Sending], PageRequest::first(1));
+        !sends.await.is_ok_and(|page| page.items.is_empty())
+    }
+
     /// Announces `child` on `parent`'s event stream (`ChildLinked`), in the
     /// parent's own event order. A parent without an actor (parked, stopped)
     /// is skipped: the delegation record carries the link.
