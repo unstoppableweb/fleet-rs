@@ -10673,6 +10673,35 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     (`actor_step`) and waits at most five seconds. The look after the quiet time asks
     it, too, and waits for its word. Without its word the older answer
     does not close the run, and the timer tries again.
+    *The hour of an idle run.* A wait for a helper, a report, a message or a retry has
+    no timer, and an event can be lost. So Fleet looks at all runs that wait each five
+    minutes (`look_at_idle_runs`). It counts looks and not time, and no event starts or
+    stops the count: the look compares the last turn of the session itself. After one
+    hour with nothing open and no new turn the run ends as failed, with the reason
+    "nothing was open and no event came for one hour". The result names the last
+    complete answer, or how the last turn failed. The parent can go on with a follow-up.
+    A look starts no session and writes nothing. Only the last look reads the store.
+    After a restart of Fleet the count begins at zero. While something is open, the
+    count stays at zero:
+    - an active delegate, a turn, a pending approval, a job that the live row lists
+      (the hour of a job is the one above);
+    - a retry time still to come;
+    - a follow-up, a message of the person or a wake in line, and mail that can start
+      a turn now;
+    - a report on its way. A report that rests is not open: one that the agent refused,
+      or that the launch setting holds;
+    - an open question, also after a park withdrew it, and a park by a person or by a
+      caller that Fleet cannot place: the run remembers that a person has the next word
+      (`person_has_next_word`) until a caller that Fleet knows as the person opens the
+      session, writes or answers. A report that opens it does not change that. Until
+      then the normal close waits, too (`reconcile_parent_wait_locked`): the person can
+      open the session and write. A plan of a delegate is its answer and waits for
+      nobody;
+    - a scheduled send, also one that is days away.
+
+    A usage limit is not open: nothing goes on by itself in an open run. The result
+    says when the limit ends, if Fleet knows it. If a turn, a start or a reopen comes
+    before the store has the end, the run waits again (`NO_EVENT`).
     A turn that the agent starts after the close belongs to no run. Its text is only
     in the transcript of the delegate, and the parent hears nothing of it.
     A parked session stays parked. Resume adds no second result.
@@ -10817,12 +10846,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The reason of the run says to send the message again when the agent is idle.
     A message of the person that waits for a slot goes before a held follow-up.
     A follow-up that comes while another one is held, or has its slot, stays behind it.
-    Each place that gives back a slot, a wait or a refusal asks for what is held, and
-    so does a stop that the harness refused. If the store gives no answer, the slot
-    stays taken until a stop, the end of the run or a restart of Fleet. For
-    a follow-up this is one function, `Inner::wake_held`. It does not ask for the
+    A stop that the harness refused asks for what is held, too. If the store gives no
+    answer, the slot stays taken until a stop, the end of the run or a restart of Fleet.
+    For a follow-up the look is one function, `Inner::wake_held`. It does not ask for the
     phase of the run, but if something works on it: a slot, an open turn, or an end
-    on its way. Three kinds can be held: a follow-up of the parent, mail, and a report.
+    on its way.
+
+    **Each place that gives back a slot, a wait or a refusal calls the look for what is
+    held. What is kept (an end, a look, a mark, a proof) names its generation, and the
+    one who uses it asks for it.**
+
+    Three kinds can be held: a follow-up of the parent, mail, and a report.
 
     | Event | Follow-up | Mail | Report |
     |---|---|---|---|
