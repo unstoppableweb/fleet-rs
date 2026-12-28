@@ -1,0 +1,47 @@
+diff --git a/crates/fleet-harness-acp/tests/driver.rs b/crates/fleet-harness-acp/tests/driver.rs
+--- a/crates/fleet-harness-acp/tests/driver.rs
++++ b/crates/fleet-harness-acp/tests/driver.rs
+@@ -5636,6 +5636,7 @@
+         .await
+         .unwrap();
+     let started = std::time::Instant::now();
++    eprintln!("probe: wait 1, first turn of the healthy session");
+     // Hang guards: the stall timeout is 300 ms, a loaded host is slower.
+     let events = tokio::time::timeout(
+         Duration::from_secs(30),
+@@ -5654,6 +5655,7 @@
+     wait_for_log(&log, &format!("cancel {stuck_id}")).await;
+     wait_for_log(&log, &format!("close {stuck_id}")).await;
+ 
++    eprintln!("probe: wait 2, end of the stuck session");
+     // Once the consumer reads again, the session ends with a clear failure.
+     let (events, error) = wait_for_exit(&mut stuck_stream).await;
+     let error = error.expect("a dropped session exits with an error");
+@@ -5668,7 +5670,13 @@
+     assert_eq!(ended.len(), 1, "exactly one TurnEnded: {events:?}");
+     assert!(matches!(ended[0], TurnOutcome::Failed { .. }), "{ended:?}");
+     // Healthy session still fine.
+-    let events = run_turn(&healthy, &mut healthy_stream, "pong").await;
++    eprintln!("probe: wait 3, second turn of the healthy session");
++    healthy
++        .start_turn(TurnId::new(), TurnInput::text("pong"))
++        .await
++        .unwrap();
++    tokio::time::sleep(Duration::from_secs(2)).await;
++    let events = until_turn_end(&mut healthy_stream).await;
+     assert_eq!(*outcome(&events), TurnOutcome::Completed);
+     driver.shutdown().await;
+ }
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -9392,6 +9392,9 @@
+                 )
+             };
+         }
++        if !emit {
++            eprintln!("probe: the session ends and sends no Exited event");
++        }
+         if let Some((committed, key, attempt)) = committed {
+             let ack_by = if timed_out {
+                 commit_by
