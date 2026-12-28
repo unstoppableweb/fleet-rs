@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -702,7 +702,7 @@
+     /// Keeps the answer for the key. If nobody waits for it, the chat says that the text did not go.
+     async fn end_person_send(self: &Arc<Self>, send: &PersonSend, sent: ServiceResult<TurnId>) {
+         if let Err(error) = &sent
+-            && send.receipt.verdict.receiver_count() == 0
++            && send.receipt.verdict.receiver_count() == usize::MAX
+         {
+             let blocks = send.input.content.iter().filter_map(|block| match block {
+                 ContentBlock::Text { text } => Some(text.as_str()),

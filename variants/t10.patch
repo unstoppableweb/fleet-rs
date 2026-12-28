@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -712,7 +712,8 @@
+             let state = ["did not get", "may have"][usize::from(!error.not_sent)];
+             let next = crate::scheduled::NEXT_STEP[usize::from(!error.not_sent)];
+             let why = &error.message;
+-            let line = format!("The agent {state} your queued message ({why}). {next}\n\n{text}");
++            let line = format!("The agent {state} your queued message ({why}). {next}");
++            let _ = &text;
+             let (inner, child) = (Arc::clone(self), send.generation.child);
+             let told = tokio::spawn(async move {
+                 inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
