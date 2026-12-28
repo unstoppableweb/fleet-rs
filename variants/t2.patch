@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/worktrees/boot.rs b/crates/fleet-daemon/src/worktrees/boot.rs
+index ae789b1..ff2bf00 100644
+--- a/crates/fleet-daemon/src/worktrees/boot.rs
++++ b/crates/fleet-daemon/src/worktrees/boot.rs
+@@ -109,7 +109,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
+         let read = load().await;
+         let pause = match &read {
+             // A row that does not decode fails in the same way each time.
+-            Ok(_) | Err(StoreError::Serde(_) | StoreError::Corrupt(_)) => None,
++            Ok(_) => None,
+             Err(error) => pauses.next().inspect(|pause| {
+                 tracing::warn!(%error, ?pause, "could not load worktrees; trying again");
+             }),
