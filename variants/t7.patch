@@ -1,0 +1,20 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1463,6 +1463,7 @@
+     /// Stops issuing slot grants, drains queued hooks, and commits the resulting
+     /// record changes before the writer closes. Call after session shutdown.
+     pub async fn shutdown(&self) {
++        self.inner.reservation_issuer.write().take();
+         self.end_queued_texts().await;
+         let (ack, drained) = oneshot::channel();
+         if self.inner.events.send(HookEvent::Barrier(ack)).is_ok() {
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -138,7 +138,6 @@
+     /// A stop calls this before and after the chats close. The wait is 1 second each time.
+     pub(crate) async fn end_queued_texts(&self) {
+         let inner = &self.inner;
+-        inner.reservation_issuer.write().take(); // From here no new text can come in.
+         {
+             let mut st = inner.state.lock();
+             for child in st.runs.keys().copied().collect::<Vec<_>>() {
