@@ -625,9 +625,16 @@ pub(crate) fn classify_windows_blocking(
     };
     let alive = || !stop() && fleet_proc::handle_is_alive(h);
     let start_of = |p| (!stop()).then(|| process_start_time(p)).flatten();
+    let other_agents = if in_agents_job {
+        fleet_proc::AgentsJobCheck::Clear
+    } else if stop() {
+        return PeerClass::Uncertain;
+    } else {
+        fleet_proc::check_process_in_any_agents_job(Some(h), Some(me))
+    };
     classify_with_walk(
         (peer, st),
-        (me, in_agents_job, in_con),
+        (me, in_agents_job, other_agents, in_con),
         &walked,
         sessions,
         alive,
@@ -638,7 +645,12 @@ pub(crate) fn classify_windows_blocking(
 #[cfg(windows)]
 fn classify_with_walk(
     (peer, started): (u32, u64),
-    (me, in_agents_job, peer_in_console): (u32, bool, Option<bool>),
+    (me, in_agents_job, other_agents, peer_in_console): (
+        u32,
+        bool,
+        fleet_proc::AgentsJobCheck,
+        Option<bool>,
+    ),
     walked: &fleet_proc::ParentChain,
     sessions: &Sessions,
     peer_alive: impl Fn() -> bool,
@@ -671,6 +683,11 @@ fn classify_with_walk(
     }
     if in_agents_job {
         return if_alive(P::Agent { root: None });
+    }
+    match other_agents {
+        fleet_proc::AgentsJobCheck::InJob => return if_alive(P::Agent { root: None }),
+        fleet_proc::AgentsJobCheck::Unclear { .. } => return P::Uncertain,
+        fleet_proc::AgentsJobCheck::Clear => {}
     }
     let has_gen = |p, s| (peer == p && started == s) || ch.contains(&(p, s));
     match sessions.daemon {
@@ -1167,8 +1184,8 @@ mod win_tests {
     use std::{os::windows::io::AsHandle as _, sync::Arc, time::Duration};
 
     use fleet_proc::{
-        ParentChain, ParentChainStop as S, SpawnSpec, StdioMode, Supervisor, SupervisorConfig,
-        process_start_time,
+        AgentsJobCheck as J, ParentChain, ParentChainStop as S, SpawnSpec, StdioMode, Supervisor,
+        SupervisorConfig, process_start_time,
     };
 
     use super::{DaemonSession as D, PeerClass as P, Sessions, *};
@@ -1233,7 +1250,7 @@ mod win_tests {
         let no_wk = resolve_windows_startup(mp, false, false, Some(&[mp, 300]), || None, |_| None);
         assert_eq!(no_wk.0, uk);
 
-        let job = fleet_proc::create_agents_job().unwrap();
+        let job = fleet_proc::create_anonymous_job().unwrap();
         let sup = Supervisor::with_outer_job(SupervisorConfig::default(), Arc::clone(&job));
         let spec = SpawnSpec::new(std::env::current_exe().unwrap())
             .args(["--exact", HELPER_TEST, "--nocapture"])
@@ -1292,16 +1309,30 @@ mod win_tests {
             (live(other, None, &olead), live(me, None, &det)),
             (P::Uncertain, P::Uncertain)
         );
-        let walk = |m, stop, chain, s: &Sessions, ic, so: fn(u32) -> Option<u64>| {
+        let walk_j = |m, stop, chain, s: &Sessions, ic, oa, so: fn(u32) -> Option<u64>| {
             let pc = ParentChain { chain, stop };
-            classify_with_walk((cpid, cst), (m, false, ic), &pc, s, || true, so)
+            classify_with_walk((cpid, cst), (m, false, oa, ic), &pc, s, || true, so)
         };
+        let walk =
+            |m, stop, chain, s: &Sessions, ic, so| walk_j(m, stop, chain, s, ic, J::Clear, so);
         let (ok_r, pg, st, ch_m) = (S::Root, S::ParentGone, process_start_time, || {
             vec![(me, me_st)]
         });
         let (nf, tr) = (Some(false), Some(true));
         assert_eq!(walk(other, ok_r, ch_m(), &olead, nf, st), P::Outside);
         assert_eq!(walk(other, pg, ch_m(), &olead, nf, st), P::Outside);
+        let wj = |stp, oa| walk_j(other, stp, ch_m(), &olead, nf, oa, st);
+        assert_eq!(wj(pg, J::InJob), P::Agent { root: None });
+        let unc = J::Unclear {
+            fleetd_pid: Some(77),
+            reason: "older or other-session fleetd",
+        };
+        assert_eq!(wj(ok_r, unc), P::Uncertain);
+        let sid: fleet_core::SessionId = "ses_10000000000000000000000000".parse().unwrap();
+        let proof = Some(crate::credentials::ProofCheck::Valid(sid, 1));
+        let cal =
+            crate::server::handshake::caller_of(wj(S::AccessDenied, J::Clear), proof, |_| None);
+        assert!(matches!(cal, crate::ctx::Caller::Unverified { .. }));
         assert_eq!(walk(other, ok_r, ch_m(), &stale, nf, st), P::Outside);
         assert_eq!(
             walk(other, ok_r, vec![(500, 55)], &oshar, nf, st),
@@ -1342,10 +1373,11 @@ mod win_tests {
             chain: vec![(100, 1000)],
             stop: S::Root,
         };
+        let clr = fleet_proc::AgentsJobCheck::Clear;
         assert_eq!(
             classify_with_walk(
                 (200, 2000),
-                (100, false, Some(false)),
+                (100, false, clr, Some(false)),
                 &direct,
                 &det,
                 || true,
@@ -1356,7 +1388,7 @@ mod win_tests {
         assert_eq!(
             classify_with_walk(
                 (200, 2000),
-                (100, true, Some(false)),
+                (100, true, clr, Some(false)),
                 &direct,
                 &det,
                 || true,
@@ -1376,7 +1408,7 @@ mod win_tests {
         assert_eq!(
             classify_with_walk(
                 (300, 3000),
-                (100, false, Some(false)),
+                (100, false, clr, Some(false)),
                 &nested,
                 &det,
                 || true,
@@ -1387,7 +1419,7 @@ mod win_tests {
         assert_eq!(
             classify_with_walk(
                 (300, 3000),
-                (100, true, Some(false)),
+                (100, true, clr, Some(false)),
                 &nested,
                 &det,
                 || true,
@@ -1403,7 +1435,7 @@ mod win_tests {
         assert_eq!(
             classify_with_walk(
                 (300, 3000),
-                (100, true, Some(false)),
+                (100, true, clr, Some(false)),
                 &nested,
                 &det,
                 || true,
@@ -1581,7 +1613,7 @@ mod win_tests {
         // SAFETY: `raw_q` is non-null and owned.
         let query_h = unsafe { OwnedHandle::from_raw_handle(raw_q.cast()) };
 
-        let job = fleet_proc::create_agents_job().unwrap();
+        let job = fleet_proc::create_anonymous_job().unwrap();
         let mut in_job = 0i32;
         // SAFETY: Both handles are valid kernel handles and `in_job` is writable.
         let job_ok = unsafe {

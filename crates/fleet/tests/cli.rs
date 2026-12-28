@@ -39,6 +39,8 @@ mod mcp_stdio;
 mod no_start;
 #[path = "cli/remote.rs"]
 mod remote;
+#[path = "cli/run_ext.rs"]
+mod run_ext;
 #[path = "cli/skill_drift.rs"]
 mod skill_drift;
 #[cfg(unix)]
@@ -65,6 +67,8 @@ fn run_gh_pr_view_usage_and_offline() {
     ));
     assert!(help.contains("Windows sessions are refused"));
     assert!(help.contains("any repository the daemon GitHub account can read"));
+    assert!(help.contains("input from outside this computer"));
+    assert!(help.contains("before the first reply byte"));
     for extra in [&["--json", "title"][..], &["--no-start", "--json", "title"]] {
         let offline = invoke(extra);
         assert_eq!(offline.status.code(), Some(70));
@@ -128,25 +132,47 @@ async fn run_gh_pr_view_output() {
     };
     let object = json!({"headRefOid":"a".repeat(40),"title":"New title", "mergeCommit":null});
     let read = |data: Value| json!({"ok":{"type":"github_read","data":data}});
-    for (reply, code) in [
+    let external_refusal = "This chat has input from outside this computer, so Fleet does not lend its GitHub access here. Ask the person to start a new chat in the Fleet app for GitHub work.";
+    for (reply, code, expected, hidden) in [
         (
             read(json!({"kind":"view","login":"fixture-reader","fields":object})),
             0,
+            None,
+            None,
         ),
         (
             read(json!({"kind":"quota","retry_at":1_700_000_000_000_i64})),
             75,
+            Some("22:13:20 UTC"),
+            None,
         ),
-        (read(json!({"kind":"head_changed"})), 76),
+        (read(json!({"kind":"head_changed"})), 76, None, None),
         (
-            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"refused")}),
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"hidden-detail")}),
             70,
+            Some(
+                "This works only in Claude sessions now. Support for Codex and ACP sessions comes later.",
+            ),
+            Some("hidden-detail"),
+        ),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unavailable,external_refusal)}),
+            70,
+            Some("Cannot read the pull request."),
+            Some(external_refusal),
+        ),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,external_refusal)}),
+            70,
+            Some(external_refusal),
+            Some("Cannot read the pull request."),
         ),
     ] {
         let output = run_scripted_cli(&args, [(request.clone(), reply)]).await;
         assert_eq!(output.status.code(), Some(code));
+        let stderr = String::from_utf8_lossy(&output.stderr);
         if code == 0 {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("fixture-reader"));
+            assert!(stderr.contains("fixture-reader"));
             assert_eq!(
                 serde_json::from_slice::<Value>(&output.stdout).unwrap(),
                 object
@@ -154,15 +180,92 @@ async fn run_gh_pr_view_output() {
         } else {
             assert_eq!(output.stdout, b"");
             assert_ne!(output.stderr, b"");
-            if code == 70 {
-                assert!(String::from_utf8_lossy(&output.stderr).contains(
-                    "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
-                ));
-            } else if code == 75 {
-                assert!(String::from_utf8_lossy(&output.stderr).contains("22:13:20 UTC"));
+            if let Some(expected) = expected {
+                assert!(stderr.contains(expected), "{stderr}");
+            }
+            if let Some(hidden) = hidden {
+                assert!(!stderr.contains(hidden), "{stderr}");
             }
         }
     }
+}
+
+#[test]
+fn run_background_cmd_wrong_timeout_is_a_usage_error() {
+    let fleet = Fleet::new();
+    for value in ["soon", "0m", "5h"] {
+        let args = ["run", "background-cmd", "--timeout", value, "--", "true"];
+        let output = fleet.output(&args);
+        assert_eq!(output.status.code(), Some(2), "{value}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--timeout"), "{error}");
+    }
+    assert!(fleet.daemon_pid().is_none());
+}
+
+#[tokio::test]
+async fn run_background_cmd_output() {
+    use fleet_protocol::{RequestBody, request::BackgroundCommand};
+    use serde_json::json;
+
+    let start = BackgroundCommand::Start {
+        argv: vec!["make".into(), "test".into()],
+        cwd: std::env::current_dir().unwrap(),
+        path: std::env::var("PATH").ok(),
+        timeout: Some(std::time::Duration::from_hours(2)),
+    };
+    let (get, stop) = (BackgroundCommand::Get, BackgroundCommand::Stop);
+    let exited = json!({"exited": 7});
+    for (args, request, status) in [
+        ("--timeout 2h -- make test", start, exited.clone()),
+        ("--get j1", get("j1".into()), exited.clone()),
+        ("--stop j1", stop("j1".into()), exited),
+        ("--stop j1", stop("j1".into()), json!("running")),
+    ] {
+        let running = status == "running";
+        let stdout = if running { "" } else { "done" };
+        let job = json!({"id": "j1", "status": status, "stdout": stdout, "stderr": "",
+            "stdout_cut": false, "stderr_cut": false});
+        let reply = json!({"ok": {"type": "background_job", "data": job}});
+        let request = RequestBody::BackgroundCommand(request);
+        let mut args: Vec<_> = ["run", "background-cmd"]
+            .into_iter()
+            .chain(args.split(' '))
+            .collect();
+        let output = run_scripted_cli(&args, [(request.clone(), reply.clone())]).await;
+        assert_eq!(output.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&output.stdout);
+        let line = if running {
+            "j1 Stop requested"
+        } else {
+            "j1 Exited(7)"
+        };
+        assert_eq!(text.lines().next(), Some(line), "{text}");
+        assert_eq!(text.contains("stdout: \"done\""), !running);
+
+        args.insert(0, "--json");
+        let output = run_scripted_cli(&args, [(request, reply)]).await;
+        assert_eq!(output.status.code(), Some(0));
+        let mut expected = job;
+        if running {
+            expected["stop_requested"] = json!(true);
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
+        );
+    }
+    // The daemon takes the request and goes away without an answer.
+    let lost = run_with_scripted_daemon(
+        &["run", "background-cmd", "--", "true"],
+        fleet_protocol::Manifest::current(),
+        async |mut command| command.output().await.unwrap(),
+        async |mut peer, _| drop(futures::StreamExt::next(&mut peer).await),
+    );
+    let lost = lost.await;
+    assert_eq!(lost.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&lost.stderr);
+    assert!(text.contains("may have started. Do not retry"), "{text}");
 }
 
 #[tokio::test]
@@ -1660,6 +1763,11 @@ fn projects_and_worktrees_round_trip() {
     // A project with worktrees cannot be removed; once they are gone it can.
     let refused = fleet.output(&["project", "rm", "demo"]);
     assert!(!refused.status.success());
+    let left = fleet.json(&["wt", "list"]);
+    let (path, branch) = (&left[0]["worktree"]["path"], &left[0]["worktree"]["branch"]);
+    let path = Path::new(path.as_str().unwrap());
+    std::fs::write(path.join("README.md"), "mine\n").unwrap();
+    git(path, &["commit", "-qam", "mine"]);
     for entry in fleet.json(&["wt", "list"]).as_array().unwrap() {
         fleet.ok(&[
             "wt",
@@ -1669,7 +1777,26 @@ fn projects_and_worktrees_round_trip() {
         ]);
     }
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !fleet.output(&["project", "rm", "demo"]).status.success() {
+    // The refusal lists the local work; `--force` removes the project.
+    let error = loop {
+        let refused = fleet.output(&["project", "rm", "demo", "--json"]);
+        assert_eq!(refused.status.code(), Some(1));
+        if let Ok(error) = serde_json::from_slice::<Value>(&refused.stderr) {
+            break error;
+        }
+        assert!(Instant::now() < deadline, "the local work is not listed");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let work = serde_json::json!([{"kind": "branch", "name": branch, "commits": 1}]);
+    assert_eq!(
+        (&error["code"], &error["local_work"]),
+        (&"conflict".into(), &work)
+    );
+    while !fleet
+        .output(&["project", "rm", "demo", "--force"])
+        .status
+        .success()
+    {
         assert!(Instant::now() < deadline, "project could not be removed");
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -2615,7 +2742,9 @@ fn session_lifecycle_commands() {
         fleet.json(&["session", "show", &id])["state"]["state"],
         "parked"
     );
-    fleet.ok(&["session", "stop", &id]);
+    let stop = fleet.output(&["session", "stop", &id]);
+    assert!(stop.status.success());
+    assert!(String::from_utf8_lossy(&stop.stderr).contains("Stopping"));
     assert_eq!(
         fleet.json(&["session", "show", &id])["state"]["state"],
         "stopped"
@@ -3261,6 +3390,33 @@ async fn session_discard_staged_uploads_json_and_exit_codes() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn daemon_copy_store_json_refusal_and_an_old_daemon() {
+    use serde_json::json;
+
+    let args = ["--json", "daemon", "copy-store"];
+    let request = fleet_protocol::RequestBody::CopyStore;
+    let ok = run_model_guard_cli(&args, request.clone(), json!({"ok": {"type": "ok"}})).await;
+    assert_eq!(ok.status.code(), Some(0));
+    let shown = serde_json::from_slice::<Value>(&ok.stdout).unwrap();
+    assert_eq!(shown, json!({"status": "started"}));
+    let reason = json!({"err": {"code": "conflict", "message": "a copy of the store runs"}});
+    let refused = run_model_guard_cli(&args, request, reason).await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("a copy of the store runs"));
+    let mut old = fleet_protocol::Manifest::current();
+    old.methods.retain(|method| method != "copy_store");
+    let gated =
+        run_with_contract_daemon(&args, old, [], async |mut cmd| cmd.output().await.unwrap()).await;
+    assert_eq!(gated.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&gated.stderr);
+    assert!(
+        text.contains("the daemon does not support `copy_store`"),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn session_repair_acp_binding_json_and_refusal_exit_code() {
     let help = Command::new(env!("CARGO_BIN_EXE_fleet"))
         .args(["session", "repair-acp-binding", "--help"])
@@ -3529,6 +3685,7 @@ async fn session_send_replayed_turn() {
     use futures::{SinkExt as _, StreamExt as _};
     use serde_json::json;
 
+    let hint = "Fleet gave this to the agent, but does not know if it ran. Look at the chat first.";
     let session = fleet_core::SessionId::new().to_string();
     let turn = fleet_core::TurnId::new();
     for (status, wait, code) in [
@@ -3576,7 +3733,7 @@ async fn session_send_replayed_turn() {
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         if wait && status == "end_unknown" {
             let error = String::from_utf8_lossy(&output.stderr);
-            assert!(error.contains("sent before; the end is not known"));
+            assert!(error.contains(hint));
         } else if status == "failed" {
             let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
             assert!(text.contains("bad?[2J?") && !text.contains('\u{1b}'));
@@ -3589,7 +3746,7 @@ async fn session_send_replayed_turn() {
                 let expected = match status {
                     "running" => "already running",
                     "completed" => "already ended: completed",
-                    _ => "end not known",
+                    _ => hint,
                 };
                 assert_eq!(result["status"], expected);
             }
@@ -3727,6 +3884,10 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
         "session": id, "turn": repaired_turn, "at": Timestamp(0),
         "state": "stopped", "parked": false, "fenced": true,
     });
+    let (completed, failed, open) = (TurnId::new(), TurnId::new(), TurnId::new());
+    let failure = serde_json::json!({
+        "outcome": "failed", "message": "synthetic failure", "retryable": false
+    });
     let replies = || {
         [
             (
@@ -3748,7 +3909,13 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
                     page: PageRequest::default(),
                 },
                 serde_json::json!({"ok": {"type": "session_usage", "data": {
-                    "total": {}, "recorded_turns": 0, "reported_turns": 0, "turns": {"items": []}
+                    "total": {}, "recorded_turns": 3, "reported_turns": 0, "turns": {"items": [
+                        {"turn": completed, "started_at": Timestamp(1), "ended_at": Timestamp(2),
+                         "outcome": {"outcome": "completed"}, "usage": null},
+                        {"turn": failed, "started_at": Timestamp(3), "ended_at": Timestamp(4),
+                         "outcome": failure, "usage": null},
+                        {"turn": open, "started_at": Timestamp(5), "ended_at": null, "usage": null},
+                    ]}
                 }}}),
             ),
         ]
@@ -3778,7 +3945,18 @@ async fn session_show_dispatch_recovery_status_is_a_client_contract() {
             assert_eq!(response["dispatch_blocked"], reason);
             assert_eq!(response["dispatch_unconfirmed"], turn.to_string());
             assert_eq!(response["dispatch_repair"], repair);
+            let turns = &response["usage"]["turns"]["items"];
+            assert_eq!(turns[0]["outcome"]["outcome"], "completed");
+            assert_eq!(turns[1]["outcome"], failure);
+            assert!(turns[2].get("outcome").is_none(), "{turns}");
         } else {
+            for (turn, word) in [
+                (completed, "completed"),
+                (failed, "failed"),
+                (open, "unknown"),
+            ] {
+                assert!(text.contains(&format!("{turn} outcome={word} ")), "{text}");
+            }
             assert!(
                 text.contains(&format!("dispatch blocked: {reason}")),
                 "{text}"
@@ -3955,7 +4133,7 @@ async fn run_with_scripted_daemon<T>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let serve = async move {
+    let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
         let mut peer = Framed::new(stream, ServerCodec::pre_auth(Codec::MessagePack));
         let ClientMessage::Hello(hello) = peer.next().await.unwrap().unwrap().unwrap() else {
@@ -4001,7 +4179,23 @@ async fn run_with_scripted_daemon<T>(
     })
     .await
     .unwrap();
+    assert_eq!(
+        listener.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     output
+}
+
+/// The daemon is a fake with this test's own pid, so it never exits.
+#[tokio::test]
+async fn a_restart_that_runs_out_of_time_names_the_command_that_starts_fleet() {
+    let args = ["daemon", "restart", "--timeout", "1"];
+    let ok = serde_json::json!({"ok": {"type": "ok"}});
+    let output = run_scripted_cli(&args, [(fleet_protocol::RequestBody::Shutdown, ok)]).await;
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("after 1s; it is still stopping"), "{error}");
+    assert!(error.contains("Run `fleet --home \"/"), "{error}");
+    assert!(error.contains("\" daemon start`: it waits"), "{error}");
 }
 
 #[cfg(unix)]
@@ -4209,6 +4403,41 @@ fn session_in_a_worktree_by_slug() {
     assert_eq!(by_wt.as_array().unwrap().len(), 1);
     let by_project = fleet.json(&["session", "list", "--project", "demo"]);
     assert_eq!(by_project.as_array().unwrap().len(), 1);
+
+    let other = tempfile::tempdir().unwrap();
+    let cwd = other.path().to_str().unwrap();
+    fleet.ok(&["session", "new", "--harness", "fake", "--cwd", cwd]);
+    let second = fleet.json(&[
+        "session",
+        "new",
+        "--harness",
+        "fake",
+        "--worktree",
+        "demo/w1",
+    ]);
+    let mut args = vec!["session", "list", "--worktree", "demo/w1"];
+    let all = fleet.json(&args);
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert!(!fleet.ok(&args).contains("--cursor"));
+    args.extend(["--limit", "1"]);
+    let first = fleet.json(&args);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    let cursor = first["next"].as_str().unwrap();
+    let more = format!("More sessions: run the same command with --cursor {cursor}");
+    assert_eq!(fleet.ok(&args).lines().last(), Some(more.as_str()));
+    args.extend(["--cursor", cursor]);
+    let last = fleet.json(&args);
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert!(last.get("next").is_none());
+    let ids = [&first["items"][0]["id"], &last["items"][0]["id"]];
+    assert!(ids.contains(&&session["id"]));
+    assert!(ids.contains(&&second["id"]));
+    let tail = fleet.ok(&args);
+    assert!(tail.contains(last["items"][0]["id"].as_str().unwrap()));
+    assert!(!tail.contains("--cursor"));
+    args.pop();
+    args.push("bad");
+    assert!(fleet.fail(&args).contains("invalid pagination cursor"));
 }
 
 #[test]
@@ -6384,8 +6613,130 @@ fn revoke_consent_after_skill_removal() {
     }
 }
 
+fn approval_reply() -> Value {
+    let session = fleet_core::SessionId::new();
+    serde_json::json!({"ok":{"type":"extension_approvals","data":{"unseen":0,"next":null,"rows":[{
+        "key":{"scope":{"session":session},"id":"notes","generation":1},"enabled":true,
+        "scope_label":"session editor","approval":{"id":"notes","digest":"root","grants":[],"mode":"declared"}
+    }]}}})
+}
+
+#[tokio::test]
+async fn approval_snapshot_output() {
+    use fleet_protocol::RequestBody::ListExtensionApprovals as List;
+    use serde_json::json;
+    let mut first = approval_reply();
+    let page = &mut first["ok"]["data"];
+    page["rows"][0]["key"]["scope"] = json!({"project": fleet_core::ProjectId::new()});
+    page["rows"][0]["scope_label"] = json!("project editor");
+    page["rows"][0]["session_copies"] = json!("1 on, 0 off");
+    let cursor = json!([null, page["rows"][0]["key"]["scope"], "opaque"]);
+    let after = serde_json::from_value(cursor.clone()).unwrap();
+    page["next"] = cursor;
+    page["unseen"] = json!(2);
+    page["session_totals"] = json!([1, 0]);
+    let mut last = approval_reply();
+    last["ok"]["data"]["unseen"] = json!(2);
+    last["ok"]["data"]["session_totals"] = json!([1, 0]);
+    let replies = [(List { after: None }, first), (List { after }, last)];
+    let out = run_scripted_cli(&["--json", "plugin", "approvals"], replies.clone()).await;
+    assert!(out.status.success() && out.stderr.is_empty());
+    let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list.as_object().unwrap().len(), 3);
+    assert_eq!(list["rows"][0]["session_copies"], "1 on, 0 off");
+    assert_eq!(list["rows"][1]["scope_label"], "session editor");
+    assert_eq!(list["session_totals"], json!([1, 0]));
+    assert_eq!(list["unseen"], 2);
+    let output = run_scripted_cli(&["plugin", "approvals"], replies).await;
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Session copies: 1 on, 0 off"), "{text}");
+    assert!(text.ends_with("Session approvals: 1 on, 0 off\n"), "{text}");
+    assert_eq!(output.stderr, b"");
+}
+
+#[tokio::test]
+async fn older_approval_lists_stop_at_one_page() {
+    let mut old = fleet_protocol::Manifest::current();
+    old.features
+        .retain(|name| name != "extensions.approval_snapshot");
+    let run = async |mut cmd: tokio::process::Command| cmd.output().await.unwrap();
+    let mut reply = approval_reply();
+    reply["ok"]["data"]["session_totals"] = serde_json::json!([1, 0]);
+    let list = fleet_protocol::RequestBody::ListExtensionApprovals { after: None };
+    let args = &["--json", "plugin", "approvals"];
+    let replies = [(list.clone(), reply.clone())];
+    let out = run_with_contract_daemon(args, old.clone(), replies, run).await;
+    assert!(out.status.success());
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["session_totals"], serde_json::json!([1, 0]));
+    let page = &mut reply["ok"]["data"];
+    page["next"] = serde_json::json!([null, page["rows"][0]["key"]["scope"], "notes"]);
+    for copies in [true, false] {
+        if !copies {
+            old.features.retain(|name| name != "extensions.copies");
+            let page = reply["ok"]["data"].as_object_mut().unwrap();
+            page.remove("session_totals");
+        }
+        for args in [&args[..], &args[1..]] {
+            let replies = [(list.clone(), reply.clone())];
+            let out = run_with_contract_daemon(args, old.clone(), replies, run).await;
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("restart"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn approval_copies_on_an_older_daemon() {
+    use fleet_protocol::RequestBody::UpdateProjectPlugins;
+    let mut old = fleet_protocol::Manifest::current();
+    old.features
+        .retain(|name| name != "extensions.copies" && name != "extensions.approval_snapshot");
+    let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the person restarts Fleet.";
+    let project = fleet_core::ProjectId::new();
+    let id = project.to_string();
+    let args = ["project", "plugins", &id, "--disable-extension", "notes"];
+    let patch = serde_json::json!({"extensions":[{"op":"disable","id":"notes"}]});
+    let patch = serde_json::from_value(patch).unwrap();
+    let request = UpdateProjectPlugins { project, patch };
+    let reply = serde_json::json!({"ok":{"type":"project_plugins","data":{}}});
+    let run = async |mut cmd: tokio::process::Command| cmd.output().await.unwrap();
+    let out = run_with_contract_daemon(&args, old.clone(), [(request, reply)], run).await;
+    let answer = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(answer.lines().next_back(), Some(notice));
+    let list = fleet_protocol::RequestBody::ListExtensionApprovals { after: None };
+    let replies = [(list.clone(), approval_reply())];
+    let args = &["--json", "plugin", "approvals"];
+    let out = run_with_contract_daemon(args, old.clone(), replies, run).await;
+    assert!(out.status.success());
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer.as_object().unwrap().len(), 1);
+    assert_eq!(answer["rows"][0]["scope_label"], "session editor");
+    assert_eq!(out.stderr, format!("{notice}\n").as_bytes());
+    let replies = [(list, approval_reply())];
+    let out = run_with_contract_daemon(&["plugin", "approvals"], old, replies, run).await;
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success() && text.contains("notes") && !text.contains("Session approvals:"));
+    assert_eq!(out.stderr, format!("{notice}\n").as_bytes());
+}
+
 #[test]
 fn consent_json() {
+    #[derive(serde::Deserialize, PartialEq)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyMode {
+        Declared,
+        ToolsOnly,
+        PanelOnly,
+        #[serde(other)]
+        Unknown,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyApproval {
+        mode: LegacyMode,
+        #[serde(default)]
+        stale: bool,
+    }
     let fleet = Fleet::new_as_person();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -6408,18 +6759,33 @@ fn consent_json() {
     let session = fleet.json(&["session", "new", "--harness", "fake", "--cwd", path]);
     let id = session["id"].as_str().unwrap();
     let change = |flag, value: &str| fleet.json(&["session", "plugins", id, flag, value]);
-    let info = change("--enable-extension", &review);
+    let mut info = change("--enable-extension", &review);
     assert_eq!(info["session"], id);
+    let time = &info["selection"]["extensions"][0]["changed_at"];
+    assert!(time.is_number());
     assert_eq!(
         info["selection"]["extensions"],
         serde_json::json!([{
-            "id":"notes", "digest":root, "grants":["tools"], "mode":"declared"
+            "id":"notes", "digest":root, "grants":["tools"], "mode":"stamped_declared",
+            "changed_at":time, "changed_by":"person", "origin":"cli"
         }])
     );
     assert_eq!(info["selection"]["enabled"], serde_json::json!([]));
     let text = fleet.ok(&["session", "plugins", id]);
     assert!(text.contains("inactive"), "{text}");
     let enabled = change("--enable", "notes");
+    let current = &enabled["selection"]["extensions"][0];
+    let legacy: LegacyApproval = serde_json::from_value(current.clone()).unwrap();
+    assert!(legacy.mode == LegacyMode::Unknown && !legacy.stale);
+    fleet.json(&["session", "rename", id, "Notes\n\u{202e}\"editor\"\u{1b}"]);
+    let line = fleet.ok(&["plugin", "approvals"]);
+    let (line, _) = line.split_once("\nSession approvals: 1 on, 0 off").unwrap();
+    assert!(line.contains(&format!(r#""Notes \"editor\"" {id}"#)));
+    assert!(!line.trim_end().contains(char::is_control));
+    let listed = fleet.json(&["plugin", "approvals"]);
+    assert_eq!(listed["rows"][0]["approval"], *current);
+    assert!(current["changed_at"].is_number());
+    info["selection"]["extensions"][0]["changed_at"].clone_from(&current["changed_at"]);
     let text = fleet.ok(&["session", "plugins", id]);
     assert!(
         text.contains("approved") && !text.contains("inactive"),
@@ -6435,7 +6801,7 @@ fn consent_json() {
     );
     assert_eq!(
         restricted["selection"]["extensions"][0]["mode"],
-        "tools_only"
+        "stamped_tools_only"
     );
     let bad = format!("notes:{root}:tools:panel_only");
     assert!(
@@ -6457,7 +6823,18 @@ fn consent_json() {
     fleet.ok(&["plugin", "update", "notes"]);
     let stale = fleet.json(&["session", "plugins", id]);
     assert_eq!(stale["selection"]["extensions"][0]["stale"], true);
+    let reason = "approved before the update, or the extension changed";
+    let list = || fleet.ok(&["plugin", "approvals"]);
+    let text = list();
+    assert!(text.contains("Stale extension approvals: 1"), "{text}");
+    assert!(text.contains(reason), "{text}");
+    assert!(fleet.ok(&["session", "plugins", id]).contains(reason));
+    assert_eq!(
+        fleet.json(&["plugin", "approvals"]),
+        serde_json::json!({"rows": [], "session_totals": [0, 0], "unseen": 0})
+    );
     let disabled = change("--disable-extension", "notes");
+    assert!(!list().contains(reason));
     assert!(disabled["selection"].get("extensions").is_none());
     assert_eq!(
         disabled["selection"]["enabled"],
@@ -6474,15 +6851,30 @@ fn consent_json() {
     let member = fleet.json(&["plugin", "skills", "notes"]);
     let digest = member["root"].as_str().unwrap();
     let approval = format!("notes:{digest}:tools:declared");
-    let defaults = fleet.json(&[
+    let approve = [
         "project",
         "plugins",
         "demo",
         "--enable-extension",
         &approval,
-    ]);
+    ];
+    let defaults = fleet.json(&approve);
     assert_eq!(defaults["extensions"][0]["digest"], digest);
     assert_eq!(defaults["enabled"], serde_json::json!([]));
+    fleet.ok(&["wt", "new", "demo", "--slug", "w1"]);
+    let wt = "demo/w1";
+    fleet.ok(&["session", "new", "--harness", "fake", "--worktree", wt]);
+    let answer = fleet.ok(&["project", "plugins", "demo", "--disable-extension", "notes"]);
+    assert!(answer.contains("0 on, 1 off. List: fleet plugin approvals"));
+    assert!(answer.contains("fleet session plugins <session> --disable-extension notes"));
+    assert!(fleet.ok(&["plugin", "approvals"]).contains("0 on, 1 off"));
+    fleet.ok(&approve);
+    std::fs::write(dir.join("README"), "changed again").unwrap();
+    fleet.ok(&["plugin", "update", "notes"]);
+    assert!(fleet.ok(&["project", "plugins", "demo"]).contains(reason));
+    let text = list();
+    assert!(text.contains("Stale extension approvals: 2"), "{text}");
+    assert!(text.contains("0 on, 0 off"), "{text}");
 }
 
 #[test]

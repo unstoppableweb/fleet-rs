@@ -108,21 +108,20 @@ impl ProbedToolCaller<'_> {
     /// Recheck the credential and binding under the final lock, without waiting.
     pub(crate) fn try_with_authority<T>(
         &self,
-        mcp_epoch: Option<u64>,
+        full_access: bool,
         use_authority: impl FnOnce() -> Option<T>,
     ) -> Result<Option<T>, ToolBusy> {
         let inner = self.credentials.inner.try_lock().ok_or(ToolBusy)?;
         let Some(bound) = inner.processes.get(&self.root) else {
             return Ok(None);
         };
-        if let Some(epoch) = mcp_epoch
+        if full_access
             && (bound.len() != 1
                 || inner
                     .served_ever
                     .get(&self.root)
                     .is_none_or(|ids| ids.len() != 1)
-                || inner.floor(self.root) != Some(PermissionMode::FullAccess)
-                || !self.credentials.authority_settled(epoch))
+                || inner.floor(self.root) != Some(PermissionMode::FullAccess))
         {
             return Ok(None);
         }
@@ -204,8 +203,9 @@ pub(crate) const AUTHORITY_RECHECKS: u32 = 3;
 pub(crate) fn authority_unsettled() -> crate::error::ServiceError {
     crate::error::ServiceError::new(
         fleet_protocol::error::ErrorCode::Unauthorized,
-        "Refused: autonomy floors kept changing while this input's authority was checked, so it \
-         was not sent. Check whether it is still allowed, and send it again if it is.",
+        "Refused: the permissions of a Fleet session changed at the same moment, possibly of a \
+         session that has nothing to do with this request. The request was not completed, and no \
+         message was sent. Try again.",
     )
 }
 
@@ -592,6 +592,13 @@ impl Credentials {
         (inner, status)
     }
 
+    pub(crate) fn serves_now(&self, process: ProcessIdentity, session: SessionId) -> bool {
+        let (inner, status) = self.probed_process(process);
+        let bindings = inner.processes.get(&process);
+        status == Liveness::Current
+            && bindings.is_some_and(|list| list.iter().any(|(id, _)| *id == session))
+    }
+
     /// Atomically snapshots a process's active sessions and sticky floor.
     /// Returns `None` when the identity has no history or the OS proves it is
     /// gone. An unknown lookup keeps its history and returns a `plan` floor.
@@ -885,6 +892,18 @@ impl Credentials {
         else {
             return Ok(None);
         };
+        self.with_bound_probe(retry, session, root, generation, check)
+    }
+
+    /// Proves the target only. The caller must be verified first.
+    pub(crate) fn with_bound_probe<T>(
+        &self,
+        retry: &mut ToolRetry,
+        session: &SessionId,
+        root: &ProcessIdentity,
+        generation: u64,
+        check: impl FnOnce(&ProbedToolCaller<'_>) -> Result<Option<T>, ToolBusy>,
+    ) -> Result<Option<T>, ToolBusy> {
         let latest_binding = {
             let inner = self.inner.try_lock().ok_or(ToolBusy)?;
             if inner
@@ -1665,7 +1684,7 @@ mod tests {
                     DropOlder => drop(binding.take()),
                     DropNewer => drop(newer.take()),
                 }
-                probed.try_with_authority(None, || {
+                probed.try_with_authority(false, || {
                     assert!(registry.inner.try_lock().is_none());
                     called = true;
                     Some(())

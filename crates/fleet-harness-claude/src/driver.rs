@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use fleet_core::Capabilities;
 use fleet_core::capabilities::{ModelInfo, UsageReporting};
 use fleet_core::model::{HarnessKind, NativeRef, PermissionMode};
+use fleet_core::session_credential::cut_tail;
 use fleet_harness::endpoint::{GatewayEnvBinding, GatewayEnvNames};
 use fleet_harness::tools::FLEET_MCP_SERVER_NAME;
 use fleet_harness::{
@@ -334,6 +335,7 @@ impl HarnessDriver for ClaudeDriver {
                 .cwd(&spec.cwd)
                 .env(policy.with_harness_path())
                 .label(format!("claude:{}", spec.session));
+            process.stderr_probe = Some(recent_auth);
             if spec.system_prompt_append.is_some() {
                 process = process.stderr(fleet_proc::StdioMode::Null);
             }
@@ -673,7 +675,9 @@ impl ProcessControl for ChildProc {
                 }
             }
         };
-        let tail = tail_of(&self.child.stderr_tail(), STDERR_TAIL_IN_ERROR);
+        let stderr = self.child.stderr_tail();
+        let lost = self.child.stderr_dropped_bytes() > 0;
+        let tail = tail_of(&stderr, STDERR_TAIL_IN_ERROR, lost);
         let detail = if tail.is_empty() {
             exit
         } else {
@@ -692,17 +696,10 @@ fn describe_exit(kind: ExitKind) -> String {
     }
 }
 
-/// The last `max` bytes of `s`, cut on a char boundary, trimmed.
-fn tail_of(s: &str, max: usize) -> String {
-    let s = s.trim();
-    if s.len() <= max {
-        return s.to_owned();
-    }
-    let mut start = s.len() - max;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("...{}", s[start..].trim_start())
+/// The last `max` bytes of `s`, marked when the start is missing.
+fn tail_of(s: &str, max: usize, lost: bool) -> String {
+    let (tail, cut) = cut_tail(s, max, lost);
+    format!("{}{tail}", if cut { "..." } else { "" })
 }
 
 fn launch_error(cfg: &ClaudeConfig, error: &ProcError) -> HarnessError {
@@ -1219,9 +1216,10 @@ fn materialize_windows_mcp_config(
     )
 }
 
-/// Enriches a handshake failure with what the process said on stderr.
-fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
-    let tail = tail_of(&child.stderr_tail(), STDERR_TAIL_IN_ERROR);
+fn recent_auth(raw: &str) -> bool {
+    let raw = raw.trim();
+    let from = raw.len().saturating_sub(STDERR_TAIL_IN_ERROR);
+    let recent = &raw[raw.ceil_char_boundary(from)..];
     let looks_like_auth = |s: &str| {
         let s = s.to_ascii_lowercase();
         [
@@ -1234,9 +1232,15 @@ fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
         .iter()
         .any(|needle| s.contains(needle))
     };
+    looks_like_auth(recent)
+}
+
+fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
+    let (raw, auth) = child.stderr_tail_with_match();
+    let tail = tail_of(&raw, STDERR_TAIL_IN_ERROR, child.stderr_dropped_bytes() > 0);
     match error {
         HarnessError::Launch { program, message }
-            if looks_like_auth(&format!("{message} {tail}")) =>
+            if auth || recent_auth(message.strip_suffix(&tail).unwrap_or(&message)) =>
         {
             HarnessError::Auth(format!("{program}: {message}"))
         }
@@ -1259,6 +1263,27 @@ fn startup_error(error: HarnessError, child: &Child) -> HarnessError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_level_lowered_during_the_build_check_starts_no_process() {
+        let cwd = tempfile::tempdir().unwrap();
+        let supervisor = Supervisor::new();
+        let cfg = ClaudeConfig::with_binary("/usr/bin/false");
+        let driver = ClaudeDriver::new(cfg, supervisor.clone());
+        let id = fleet_core::SessionId::new();
+        let mut spec = SessionSpec::new(id, HarnessKind::Claude, cwd.path().to_path_buf());
+        let floor = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let epoch = fleet_harness::AuthorityEpoch::now(Arc::clone(&floor));
+        spec.open_authority = Some((epoch, Arc::default()));
+        spec.check_open = Some(Arc::new(move || {
+            floor.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        let (sink, _events) = fleet_harness::sink::channel(8);
+        let opened = driver.open(spec, sink).await;
+        assert!(matches!(opened, Err(HarnessError::AuthorityChanged)));
+        assert_eq!(supervisor.spawned_total(), 0);
+    }
 
     #[tokio::test]
     async fn fork_startup_failure_confirms_the_dedicated_child_reap() {
@@ -1318,8 +1343,8 @@ mod tests {
 
     #[test]
     fn tail_cuts_on_char_boundary() {
-        assert_eq!(tail_of("  short \n", 100), "short");
-        let t = tail_of(&"é".repeat(2000), 11);
+        assert_eq!(tail_of("  short \n", 100, false), "short");
+        let t = tail_of(&"é".repeat(2000), 11, false);
         assert!(t.starts_with("..."));
         assert!(t.len() <= 3 + 11);
     }

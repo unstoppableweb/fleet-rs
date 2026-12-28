@@ -81,8 +81,6 @@ impl Detail {
             }
             // A scan result belongs to the page it was asked on.
             state.update(cx, |s, _| s.sync_scan());
-            // Opening an attached worktree's page re-scans its status.
-            state.update(cx, AppState::sync_refresh);
             cx.notify();
             let _ = this;
         });

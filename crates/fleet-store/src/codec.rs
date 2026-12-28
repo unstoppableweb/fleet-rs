@@ -78,6 +78,11 @@ fn decompress(data: &[u8], len: usize) -> Result<Vec<u8>> {
 ///
 /// A `MessagePack` or zstd failure.
 pub fn encode_item(item: &Item) -> Result<Vec<u8>> {
+    if item.hosted_message_id.is_some() {
+        let mut clean = item.clone();
+        clean.hosted_message_id = None;
+        return encode(&clean);
+    }
     encode(item)
 }
 
@@ -188,6 +193,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         }
     }
 
@@ -228,5 +234,19 @@ mod tests {
         let mut good = encode_item(&item("y".repeat(5_000))).unwrap();
         good.truncate(good.len() - 3);
         assert!(decode_item(&good).is_err());
+    }
+
+    #[test]
+    fn encode_item_never_persists_hosted_message_id() {
+        let mut with_hosted = item("hello".into());
+        with_hosted.hosted_message_id = Some("hosted-msg-secret-alias".into());
+        let bytes = encode_item(&with_hosted).unwrap();
+        assert!(
+            !bytes
+                .windows("hosted-msg-secret-alias".len())
+                .any(|window| window == b"hosted-msg-secret-alias")
+        );
+        let decoded = decode_item(&bytes).unwrap();
+        assert_eq!(decoded.hosted_message_id, None);
     }
 }

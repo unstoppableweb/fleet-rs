@@ -26,7 +26,7 @@ use fleet_core::{ReservationId, SessionId, Timestamp};
 use fleet_protocol::event::EventBody;
 use fleet_store::broker_delivery::cutover::{SettlementCommit, commit_broker_settlement};
 use fleet_store::broker_delivery::{
-    Activation, EndDisposition, EndOwner, GenerationId, InputOwner, Write, activation,
+    Activation, EndDisposition, EndEvidence, EndOwner, GenerationId, InputOwner, Write, activation,
     owned_quarantine_receipt, owner_snapshot, settlement_receipt,
 };
 use fleet_store::{Store, StoreError, WriteCmd, delegations};
@@ -99,6 +99,17 @@ pub(super) enum SettlementProof {
     Turn(OwnedEnd),
     Unused(InputOwner),
     UnusedCandidate(ReservationId),
+}
+
+pub(super) type SettlementTicket = (Uuid, oneshot::Receiver<SettlementCommit>, Arc<AtomicBool>);
+
+impl SettlementProof {
+    pub(super) fn waiting(self) -> Option<OwnedEnd> {
+        match self {
+            Self::Turn(end) if matches!(end.evidence, EndEvidence::Waiting(_)) => Some(end),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -188,7 +199,7 @@ impl Persister {
         &self,
         record: Delegation,
         proof: Option<SettlementProof>,
-    ) -> (Uuid, oneshot::Receiver<SettlementCommit>, Arc<AtomicBool>) {
+    ) -> SettlementTicket {
         let (ack, done) = oneshot::channel();
         let activation_checked = Arc::new(AtomicBool::new(false));
         let operation = self.submit_settlement(
@@ -483,6 +494,10 @@ async fn settle_after_activation(
                 if let Some(next) = next {
                     write_projection(store, bus, next).await;
                 }
+            } else if verdict == SettlementCommit::Refused
+                && proof.and_then(SettlementProof::waiting).is_some()
+            {
+                ack.send(verdict);
             } else {
                 tracing::error!(
                     ?generation,
@@ -541,6 +556,10 @@ async fn write_owned_end(
         .map(|result| result.map(|_| ()))
 }
 
+#[cfg(test)]
+pub(super) static BEFORE_UNUSED_END: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
 async fn write_unused_end(
     store: &Store,
     operation: Uuid,
@@ -548,11 +567,14 @@ async fn write_unused_end(
     owner: InputOwner,
     report: bool,
 ) -> Result<Result<(), StoreError>, tokio::time::error::Elapsed> {
+    #[cfg(test)]
+    BEFORE_UNUSED_END.pause(record.child).await;
     let write = WriteCmd::BrokerDelivery(Box::new(Write::SettleUnused {
         operation,
         record: record.clone(),
         owner,
         report,
+        restart: false,
     }));
     tokio::time::timeout(WRITE_BUDGET, store.write(write))
         .await
@@ -563,13 +585,27 @@ async fn commit_unused(
     store: &Store,
     operation: Uuid,
     record: &Delegation,
-    owner: InputOwner,
+    mut owner: InputOwner,
     report: bool,
 ) -> SettlementCommit {
-    match write_unused_end(store, operation, record, owner, report).await {
-        Ok(Err(StoreError::Refused(_))) => SettlementCommit::Refused,
-        _ => committed_receipt(store, operation, record).await,
+    let child = record.child;
+    for _ in 0..8 {
+        let write = write_unused_end(store, operation, record, owner, report).await;
+        if !matches!(write, Ok(Err(StoreError::Refused(_)))) {
+            return committed_receipt(store, operation, record).await;
+        }
+        // A reopen can change the owner after it was read. Without a change the refusal is final.
+        let read = store.read(move |conn| owner_snapshot(conn, child));
+        let Ok(Ok(current)) = tokio::time::timeout(WRITE_BUDGET, read).await else {
+            return SettlementCommit::Unresolved;
+        };
+        match current.map(|current| current.key) {
+            Some(key) if key != owner && key.reservation == owner.reservation => owner = key,
+            _ => return SettlementCommit::Refused,
+        }
     }
+    tracing::error!(session = %child, "the owner changed before each try to write its end");
+    SettlementCommit::Refused
 }
 
 async fn commit_candidate(
@@ -615,7 +651,9 @@ async fn commit_owned(
                 break;
             }
             Ok(Err(StoreError::Refused(reason))) => {
-                tracing::warn!(session = %record.child, %reason, "exact end refused");
+                if !matches!(proof.evidence, EndEvidence::Waiting(_)) {
+                    tracing::warn!(session = %record.child, %reason, "exact end refused");
+                }
                 return SettlementCommit::Refused;
             }
             Ok(Err(
@@ -753,7 +791,9 @@ async fn recover_receipt(
                         if let Ok(Err(StoreError::Refused(reason))) =
                             write_owned_end(&store, end).await
                         {
-                            tracing::warn!(?generation, %reason, "exact end retry refused");
+                            if !matches!(end.evidence, EndEvidence::Waiting(_)) {
+                                tracing::warn!(?generation, %reason, "exact end retry refused");
+                            }
                             return Some(SettlementCommit::Refused);
                         }
                     } else {

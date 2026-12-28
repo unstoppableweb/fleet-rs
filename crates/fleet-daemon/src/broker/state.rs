@@ -26,6 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -35,6 +36,7 @@ use fleet_harness::LaunchCancellation;
 use fleet_store::broker_delivery::cutover::InputCommit;
 use fleet_store::broker_delivery::{EndEvidence, GenerationId, InputOwner};
 use fleet_store::slot_reservation::{ReservationIssuer, SlotReservation, SlotReservationProof};
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -280,6 +282,16 @@ impl Job {
         }
     }
 
+    /// The follow-ups in the text of the job.
+    pub(super) fn followups(&self) -> &[Uuid] {
+        let authority = match self {
+            Self::Spawn(j) => j.authority.as_ref(),
+            Self::Resume(j) => j.authority.as_ref(),
+            Self::Person(_) | Self::Wake { .. } => None,
+        };
+        authority.map_or(&[], |authority| &authority.followups)
+    }
+
     /// Bytes of prompt or message text the job holds while it waits.
     pub(crate) fn bytes(&self) -> usize {
         match self {
@@ -365,6 +377,8 @@ pub(crate) struct Run {
     /// This is in-memory broker state; the persisted `Delegation` stays unchanged.
     pub(crate) planned_mode: Option<PermissionMode>,
     pub(crate) reservation: Option<SlotReservation>,
+    pub(super) wake_operation: Option<Uuid>,
+    pub(super) settlement_retry: Option<std::sync::Arc<tokio::sync::Notify>>,
     pub(super) wake_undo: Option<WakeUndo>,
     pub(super) report_park_pending: bool,
     /// The run is being settled by the event consumer; other paths leave it.
@@ -381,18 +395,24 @@ pub(crate) struct Run {
     pub(super) retries: u8,
     pub(super) capacity_progress: Option<TurnStamp>,
     pub(super) retry_sender: Option<RetrySender>,
+    pub(super) mail_slot: Option<ReservationId>,
     pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>, Option<RetrySender>)>,
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
+    /// The answer of the last turn that ended, also of one that the agent started itself.
+    pub(super) answer: crate::sessions::Answer,
     pub(super) installing: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
+    pub(super) read_reports: HashSet<Key>,
     pub(super) delivery_teardown: Option<TurnStamp>,
     /// A follow-up received while a turn was in flight: starts the next
     /// generation when the current one settles.
     pub(crate) queued_followup: Option<Followup>,
+    /// Claims for a follow-up that the store refused since the last turn.
+    pub(super) refused_claims: u32,
     /// A `Job::Wake` for this delegate is queued.
     pub(crate) wake_queued: bool,
     /// While its turn waits in the daemon's queue for a live session: the
@@ -448,6 +468,9 @@ impl ResumeAttempt {
     }
 }
 
+/// Why a queued text of the person does not go.
+pub(super) const RUN_OVER: &str = "the run of the delegate ended or stops";
+
 /// Dropping a wait cancels its sleeping task; queued expiries also check the epoch.
 pub(crate) struct BackgroundWait {
     pub(crate) epoch: u64,
@@ -490,6 +513,17 @@ impl Drop for BackgroundWait {
 }
 
 impl Run {
+    /// The children whose unconfirmed reports the run did not read.
+    pub(super) fn unread_unconfirmed(&self) -> Vec<SessionId> {
+        let unread = |key: &&(SessionId, u32)| !self.read_reports.contains(*key);
+        let mut children: Vec<_> = (self.unresolved_delivery.iter().filter(unread))
+            .map(|key| key.0)
+            .collect();
+        children.dedup();
+        children.truncate(fleet_core::model::MAX_UNCONFIRMED_CHILDREN);
+        children
+    }
+
     pub(crate) fn new(rec: Delegation) -> Self {
         Self {
             settlement_status: rec.status,
@@ -497,6 +531,8 @@ impl Run {
             planned_mode: None,
             reservation: None,
             wake_undo: None,
+            wake_operation: None,
+            settlement_retry: None,
             report_park_pending: false,
             settling: false,
             settlement_pending: false,
@@ -510,16 +546,20 @@ impl Run {
             retries: 0,
             capacity_progress: None,
             retry_sender: None,
+            mail_slot: None,
             pending_retry: None,
             retry_wait: None,
             submitting: None,
             wait_completion: None,
+            answer: None,
             installing: None,
             owned_wait: None,
             failed_reports: HashSet::new(),
             unresolved_delivery: BTreeSet::new(),
+            read_reports: HashSet::new(),
             delivery_teardown: None,
             queued_followup: None,
+            refused_claims: 0,
             wake_queued: false,
             live_ticket: None,
             background_wait: None,
@@ -659,7 +699,18 @@ impl Run {
         .then_some((proof, wait.epoch))
     }
 
+    pub(super) fn retire_wait_settlement(&mut self) {
+        self.settlement_retry = None;
+        self.settling = false;
+        self.settlement_pending = false;
+        self.settlement_waiters.clear();
+        self.resume_after_stop = false;
+    }
+
     pub(super) fn notify_wake_undo(&self) {
+        if let Some(retry) = &self.settlement_retry {
+            retry.notify_one();
+        }
         if let Some(undo) = &self.wake_undo {
             let _ = undo.notify.try_send(());
         }
@@ -715,6 +766,7 @@ impl Run {
                 .filter(|stamp| stamp.turn == turn)
                 .unwrap_or_else(|| self.stamp(turn)),
         );
+        self.refused_claims = 0;
         self.wait_completion = None;
         self.installing = None;
         self.pending_retry = None;
@@ -763,6 +815,16 @@ impl Run {
             text.len()
         }
     }
+
+    /// The same for a text that was on its way already: it goes before what came later.
+    fn hold_first(&mut self, from: SessionId, text: &str, auth: Option<QueuedAuthority>) -> usize {
+        let later = self.queued_followup.take();
+        let grew = self.hold(from, text, auth);
+        later.map_or(grew, |(from, text, auth)| {
+            self.hold(from, &text, auth);
+            grew + 2
+        })
+    }
 }
 
 fn merge_authority(recorded: &mut Option<QueuedAuthority>, incoming: Option<QueuedAuthority>) {
@@ -777,6 +839,7 @@ fn merge_authority(recorded: &mut Option<QueuedAuthority>, incoming: Option<Queu
 /// One finished delegate a parent has not yet been told about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoticeEntry {
+    pub(super) unconfirmed_children: Vec<SessionId>,
     pub(super) retried: bool,
     pub(crate) child: SessionId,
     pub(crate) generation: u32,
@@ -787,6 +850,8 @@ pub(crate) struct NoticeEntry {
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).
     pub(crate) hold: Hold,
+    /// A line of Fleet's own, not a report: the store does not have it.
+    pub(super) told: Option<String>,
 }
 
 /// Read-only timing for a report, independent of delivery ownership.
@@ -841,8 +906,13 @@ pub(crate) enum Hold {
     /// restart): it waits for the person's next turn, or rides along with
     /// news.
     ForPerson,
-    /// Settled while the parent was being reopened: news once the reopen is
-    /// over, unless the turn the reopen carries took it.
+    /// A line about a lost message: news if the tab may take it (see [`State::line_may_wake`]).
+    Lost,
+    /// A restart cut it: news if recovery gave up on it, else as [`Hold::ForPerson`].
+    UntilRecovered,
+    /// Settled while the parent was being reopened, or a wait that a daemon
+    /// restart ended: news once the reopen is over, unless the turn the reopen
+    /// carries took it.
     UntilOpen,
 }
 
@@ -874,7 +944,7 @@ struct Steered {
 /// and all of this runs under the broker's lock.
 #[derive(Debug)]
 pub(crate) struct Notices {
-    entries: Vec<NoticeEntry>,
+    pub(super) entries: Vec<NoticeEntry>,
     /// The keys of `entries`.
     keys: HashSet<Key>,
     /// Owed report times, including reports taken out of `entries` for a send.
@@ -945,6 +1015,12 @@ impl Notices {
         if self.reports.contains_key(&key) {
             self.outputs_read.insert(key);
         }
+    }
+
+    /// The reports of `entries` whose output the parent has read.
+    pub(super) fn read_of(&self, entries: &[NoticeEntry]) -> Vec<Key> {
+        let keys = entries.iter().map(NoticeEntry::key);
+        keys.filter(|key| self.outputs_read.contains(key)).collect()
     }
 
     pub(super) fn retry_unconfirmed(&mut self, mut entries: Vec<NoticeEntry>) {
@@ -1025,13 +1101,19 @@ impl Notices {
         self.entries.is_empty()
     }
 
+    pub(super) fn has_reports(&self) -> bool {
+        self.entries.iter().any(|e| e.told.is_none())
+    }
+
     /// Takes every queued report (for a delivery or a turn).
     pub(crate) fn take(&mut self) -> Vec<NoticeEntry> {
         self.keys.clear();
         std::mem::take(&mut self.entries)
     }
 
-    pub(crate) fn take_for_delivery(&mut self, quiet: Duration) -> Vec<NoticeEntry> {
+    /// Takes the reports, and lines of Fleet's own after them, up to `max` entries: first
+    /// those that start this turn.
+    pub(crate) fn take_for_delivery(&mut self, quiet: Duration, max: usize) -> Vec<NoticeEntry> {
         let claimed = self.queued_report_timing(quiet);
         let mut entries = self.take();
         for entry in &mut entries {
@@ -1042,6 +1124,9 @@ impl Notices {
                 entry.timing = *timing;
             }
         }
+        entries.sort_by_key(|e| e.told.as_ref().map(|_| e.hold != Hold::No));
+        let reports = entries.partition_point(|entry| entry.told.is_none());
+        self.restore(entries.split_off(reports.max(max).min(entries.len())));
         entries
     }
 
@@ -1203,14 +1288,20 @@ impl Notices {
     /// Whether any entry may be delivered as a notice turn of its own (it
     /// carries the held ones with it).
     pub(crate) fn has_news(&self) -> bool {
-        self.entries.iter().any(|e| e.hold == Hold::No)
+        self.wakes(true)
+    }
+
+    /// [`Notices::has_news`], and whether [`Hold::Lost`] counts.
+    pub(super) fn wakes(&self, lost: bool) -> bool {
+        let news = |e: &NoticeEntry| e.hold == Hold::No || (lost && e.hold == Hold::Lost);
+        self.entries.iter().any(news)
     }
 
     /// Holds every queued news entry for the parent's next turn from a
     /// person (it is being reopened without a turn of its own).
     pub(crate) fn hold_all(&mut self) {
         for e in &mut self.entries {
-            if e.hold == Hold::No {
+            if matches!(e.hold, Hold::No | Hold::Lost) {
                 e.hold = Hold::ForPerson;
             }
         }
@@ -1311,8 +1402,8 @@ pub(crate) struct Mail {
     pub(crate) authority: Option<QueuedAuthority>,
 }
 
-struct MailClaim {
-    token: Life,
+pub(super) struct MailClaim {
+    pub(super) token: Life,
     count: usize,
     idle_pending: bool,
     actor: Option<crate::sessions::MailActor>,
@@ -1406,20 +1497,28 @@ pub(crate) struct State {
     pub(super) released_waits: VecDeque<(SessionId, SessionId, u32)>,
     pub(super) kids: HashMap<SessionId, BTreeSet<SessionId>>,
     pub(crate) notices: HashMap<SessionId, Notices>,
+    pub(super) told: u32,
+    /// The last turn that Fleet started with a line of its own.
+    pub(super) told_turns: HashMap<SessionId, TurnId>,
     pub(super) startup_wakes: Option<HashSet<SessionId>>,
+    pub(super) late_results: bool,
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
-    mail_claims: HashMap<SessionId, MailClaim>,
+    pub(super) mail_claims: HashMap<SessionId, MailClaim>,
     // A refusal holds the prefix through idle wakes until new mail or a person turn.
     pub(super) mail_refused: HashSet<SessionId>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
+    /// How many times the first mail did not start its turn. Its timer waits longer each time.
+    pub(super) mail_tries: HashMap<SessionId, u32>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
     /// The last [`Life`] handed out.
     pub(crate) lives: u64,
     dropped_report_revision: u64,
     pub(crate) intents: HashMap<SessionId, StopIntent>,
+    /// The messages that a running `fleet_delegate_stop` took, for its answer.
+    pub(super) stop_answers: HashMap<SessionId, Weak<Mutex<Vec<Uuid>>>>,
     /// Bytes of text held in queues (see the module docs). Only the methods
     /// below change it.
     pub(crate) queued_bytes: usize,
@@ -1655,6 +1754,18 @@ impl State {
             })
     }
 
+    /// Whether a line about a lost message may start a turn of the idle tab `row`: not after
+    /// such a turn, and not while the person is to act. Else lost messages could go in a circle.
+    pub(super) fn line_may_wake(&self, row: &fleet_core::model::Session) -> bool {
+        let last = |told: &TurnId| row.last_turn.as_ref().is_some_and(|l| l.turn == *told);
+        row.parent.is_none()
+            && row.interrupted.is_none()
+            && row.permission_mode != PermissionMode::Plan
+            && row.pending_plan.is_none()
+            && row.open_questions == 0
+            && !self.told_turns.get(&row.id).is_some_and(last)
+    }
+
     pub(super) fn insert_run(&mut self, run: Run) -> Option<Run> {
         let child = run.rec.child;
         let previous = self.remove_run(child);
@@ -1686,10 +1797,13 @@ impl State {
         u64::try_from(held.saturating_add(extra)).is_ok_and(|n| n <= limit)
     }
 
+    /// A wake holds no text, and a delegate has one at most: it takes no place.
     pub(super) fn queue_full(&self, root: SessionId, cap: usize, replacing: bool) -> bool {
-        self.trees
-            .get(&root)
-            .is_some_and(|tree| tree.queue.len().saturating_sub(usize::from(replacing)) >= cap)
+        self.trees.get(&root).is_some_and(|tree| {
+            let full = |jobs: usize| jobs.saturating_sub(usize::from(replacing)) >= cap;
+            let other = |job: &&Job| !matches!(job, Job::Wake { .. });
+            full(tree.queue.len()) && full(tree.queue.iter().filter(other).count())
+        })
     }
 
     /// The refusal for work that would exceed the daemon-wide budget.
@@ -1807,7 +1921,7 @@ impl State {
                 }
                 Job::Resume(j) if j.restart.is_some() => {
                     return Err(ToolError::conflict(
-                        "delegate is queued for restart recovery; retry the follow-up once it starts",
+                        "delegate is queued for restart recovery; nothing was sent: retry the follow-up once it starts",
                     ));
                 }
                 Job::Resume(j) => &mut j.text,
@@ -1893,8 +2007,10 @@ impl State {
             return;
         };
         if run.reservation.take().is_some() {
+            run.wake_operation = None;
             run.wake_undo = None;
-            if run.wait_completion.is_none() || run.retry_wait.is_some() {
+            // The end of the run tells the sender of a start that it took back.
+            if !run.settling && (run.wait_completion.is_none() || run.retry_wait.is_some()) {
                 run.retry_sender = None;
             }
             let root = run.rec.root;
@@ -1976,7 +2092,7 @@ impl State {
                 })
             {
                 if let Job::Person(send) = job {
-                    send.refused("reservation_stale");
+                    send.refused(RUN_OVER);
                 }
                 continue;
             }
@@ -2001,7 +2117,11 @@ impl State {
                                 },
                             );
                         }
-                        Job::Resume(_) | Job::Person(_) => {}
+                        Job::Resume(j) if j.authority.is_some() => {
+                            run.retry_sender = j.authority.clone().map(|auth| (j.from, auth));
+                        }
+                        Job::Person(send) => send.starts(), // A stop counts it until its `end`.
+                        Job::Resume(_) => {}
                     }
                     tree.running += 1;
                     launched.push(GrantedJob { job, reservation });
@@ -2011,10 +2131,10 @@ impl State {
                     Job::Resume(j) => {
                         // Bounded: each queued follow-up was capped when it
                         // was accepted, and the daemon budget covers the sum.
-                        self.queued_bytes += run.hold(j.from, &j.text, j.authority);
+                        self.queued_bytes += run.hold_first(j.from, &j.text, j.authority);
                     }
                     Job::Spawn(_) => {}
-                    Job::Person(send) => send.refused("reservation_stale"),
+                    Job::Person(send) => send.refused(RUN_OVER),
                 },
                 None => {}
             }
@@ -2066,7 +2186,12 @@ impl State {
         }
     }
 
-    pub(super) fn cancel_waiting_person_sends(&mut self, child: SessionId) {
+    pub(super) fn cancel_waiting_person_sends(
+        &mut self,
+        child: SessionId,
+        reason: &str,
+        ends: impl Fn(&super::person_send::PersonSend) -> bool,
+    ) {
         let Some(root) = self.runs.get(&child).map(|run| run.rec.root) else {
             return;
         };
@@ -2076,9 +2201,9 @@ impl State {
         let mut keep = VecDeque::with_capacity(tree.queue.len());
         for job in tree.queue.drain(..) {
             match job {
-                Job::Person(send) if send.generation.child == child => {
+                Job::Person(send) if send.generation.child == child && ends(&send) => {
                     self.queued_bytes = self.queued_bytes.saturating_sub(send.bytes);
-                    send.refused("send_cancelled: the delegate stopped before dispatch");
+                    send.refused(reason);
                 }
                 other => keep.push_back(other),
             }
@@ -2115,7 +2240,9 @@ impl State {
     /// Removes and returns the queued job of `owner`, if any.
     pub(crate) fn take_queued(&mut self, root: SessionId, owner: SessionId) -> Option<Job> {
         let tree = self.trees.get_mut(&root)?;
-        let at = tree.queue.iter().position(|j| j.owner() == owner)?;
+        // A text of the person ends with the run, and says so.
+        let run = |j: &Job| j.owner() == owner && !matches!(j, Job::Person(_));
+        let at = tree.queue.iter().position(run)?;
         let job = tree.queue.remove(at)?;
         self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
         Some(job)
@@ -2124,13 +2251,9 @@ impl State {
     /// A tree stop reached `in_tree` (the sessions about to be stopped, all
     /// in the tree rooted at `root`): cancels the spawns of the tree that are
     /// starting a session under them, and removes the queued work of those
-    /// sessions. Returns the delegations whose queued work was cancelled (to
-    /// settle); a queued notice turn just never happens.
-    pub(crate) fn cancel_in(
-        &mut self,
-        root: SessionId,
-        in_tree: &HashSet<SessionId>,
-    ) -> Vec<SessionId> {
+    /// sessions. Returns the cancelled work of delegations (to settle); a
+    /// queued notice turn just never happens.
+    pub(crate) fn cancel_in(&mut self, root: SessionId, in_tree: &HashSet<SessionId>) -> Vec<Job> {
         let Some(tree) = self.trees.get_mut(&root) else {
             return Vec::new();
         };
@@ -2154,13 +2277,29 @@ impl State {
             }
             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
             match job {
-                Job::Person(send) => send.refused("send_cancelled: the session tree stopped"),
+                Job::Person(send) => send.refused("a stop of the session tree was requested"),
                 Job::Wake { .. } => {}
-                other => doomed.push(other.owner()),
+                other => doomed.push(other),
             }
         }
         tree.queue = keep;
         doomed
+    }
+
+    /// Takes the message for `child` that waits in the queue of its tree, if any.
+    pub(super) fn take_queued_message(&mut self, child: SessionId) -> Option<Job> {
+        let root = self.runs.get(&child)?.rec.root;
+        let queue = &mut self.trees.get_mut(&root)?.queue;
+        let at = queue.iter().position(|job| {
+            matches!(job, Job::Resume(resume) if resume.child == child
+                && resume.retry.is_none() && resume.restart.is_none())
+        })?;
+        let job = queue.remove(at)?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
+        if !queue.iter().any(|job| job.owner() == child) {
+            self.set_waiting(child, None);
+        }
+        Some(job)
     }
 
     // ---- follow-ups held behind a run ------------------------------------------
@@ -2195,7 +2334,7 @@ impl State {
     }
 
     /// Holds a follow-up that was already accepted (so no cap applies: it
-    /// must not be lost).
+    /// must not be lost), before what came later.
     pub(crate) fn hold_accepted(
         &mut self,
         child: SessionId,
@@ -2204,7 +2343,7 @@ impl State {
         authority: Option<QueuedAuthority>,
     ) {
         if let Some(run) = self.runs.get_mut(&child) {
-            self.queued_bytes += run.hold(from, text, authority);
+            self.queued_bytes += run.hold_first(from, text, authority);
         }
     }
 
@@ -2243,14 +2382,15 @@ impl State {
         if count == 0 {
             return None;
         }
-        self.mail_waits.remove(&to);
+        // A turn that gives the mail back also gives back the wake of its timer.
+        let idle_pending = self.mail_waits.remove(&to).is_some();
         let token = self.new_life();
         self.mail_claims.insert(
             to,
             MailClaim {
                 token,
                 count,
-                idle_pending: false,
+                idle_pending,
                 actor,
                 attempt: None,
                 phase: MailPhase::Held,
@@ -2274,9 +2414,7 @@ impl State {
             return false;
         }
         if matches!(evidence, MailEvidence::Bind) {
-            if !matches!(claim.phase, MailPhase::Held)
-                || claim.actor.as_ref().is_some_and(|bound| bound != actor)
-            {
+            if !matches!(claim.phase, MailPhase::Held) {
                 return false;
             }
             claim.actor = Some(actor.clone());
@@ -2322,20 +2460,14 @@ impl State {
                     attempt: current,
                     outcome,
                 },
-                MailEvidence::Adapter(submission, verdict),
+                MailEvidence::Adapter(submission, verdict)
+                | MailEvidence::Receipt(submission, verdict),
             ) if *current == submission => {
-                if outcome.is_none() || *outcome == Some(MailVerdict::Unknown) {
+                // In any order: taken wins, then unknown. Refused is only the first answer.
+                let taken = *outcome == Some(MailVerdict::Sent);
+                if outcome.is_none() || (verdict != MailVerdict::Refused && !taken) {
                     *outcome = Some(verdict);
                 }
-            }
-            (
-                MailPhase::Submitting {
-                    attempt: current,
-                    outcome,
-                },
-                MailEvidence::Receipt(submission, verdict),
-            ) if *current == submission => {
-                *outcome = Some(verdict);
             }
             _ => return false,
         }
@@ -2346,6 +2478,14 @@ impl State {
         self.mail_claims
             .get(&to)
             .is_some_and(|claim| claim.token == token)
+    }
+
+    /// Whether the agent may have the mail of this claim. `None`: an old claim.
+    /// Only this decides if mail may go again.
+    pub(super) fn claim_was_sent(&self, to: SessionId, token: Life) -> Option<bool> {
+        let claim = self.mail_claims.get(&to).filter(|c| c.token == token)?;
+        let refused = Some(MailVerdict::Refused);
+        Some(matches!(claim.phase, MailPhase::Submitting { outcome, .. } if outcome != refused))
     }
 
     /// Transfers the prefix to the receipt owner and fences the old worker.
@@ -2397,6 +2537,7 @@ impl State {
         self.queued_bytes += mail.text.len();
         queue.push_back(mail);
         self.mail_refused.remove(&to);
+        self.mail_tries.remove(&to);
         Ok(())
     }
 
@@ -2414,15 +2555,17 @@ impl State {
         mail
     }
 
-    /// Every message waiting for `to`, oldest first.
-    pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<Mail> {
-        self.mail_claims.remove(&to);
+    /// Every message waiting for `to`, oldest first, and whether its agent may
+    /// have it: a claimed one can be on its way.
+    pub(crate) fn take_mail(&mut self, to: SessionId) -> Vec<(Mail, bool)> {
+        let claimed = self.mail_claims.remove(&to).map_or(0, |claim| claim.count);
         self.mail_refused.remove(&to);
         self.mail_waits.remove(&to);
         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
         self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
-        taken
+        let taken = taken.into_iter().enumerate();
+        taken.map(|(at, mail)| (mail, at < claimed)).collect()
     }
 
     /// Reinserts messages that were already accepted, in their original order.
@@ -2772,11 +2915,14 @@ mod tests {
         // way round): the second finds the slot taken.
         st.push_job(root, resume(d, "first"), false);
         st.push_job(root, resume(d, "second"), false);
+        // One that came later is held already.
+        st.hold_followup(d, root, "third", Caps::UNBOUNDED, None)
+            .unwrap();
         assert_eq!(st.pump(root, 8, &reservation_issuer()).len(), 1);
         let (_, held, _) = st
             .take_followup(d)
             .expect("the second became a held follow-up");
-        assert_eq!(held, "second");
+        assert_eq!(held, "second\n\nthird");
         assert_eq!(st.queued_bytes, 0);
     }
 
@@ -2825,7 +2971,7 @@ mod tests {
                 Mail {
                     authority: None,
                     from: d,
-                    text: "z".into()
+                    text: "z".into(),
                 },
                 Caps::budget(14)
             )
@@ -2900,6 +3046,7 @@ mod tests {
         assert_eq!(st.pin_of(root), 1, "a user's tab stays");
         let now = Instant::now();
         let entry = |hold| NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
@@ -2909,6 +3056,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
+            told: None,
         };
         st.notices_of(d, now).add(entry(Hold::No), now);
         assert_eq!(st.pin_of(d), 0, "its notice resumes it instead");
@@ -3071,6 +3219,7 @@ mod tests {
         let tab = SessionId::new();
         let mut st = State::default();
         let entry = NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3080,6 +3229,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
+            told: None,
         };
         st.notices_of(tab, Instant::now())
             .steer_out(TurnId::new(), "x".into(), vec![entry]);
@@ -3101,6 +3251,7 @@ mod tests {
         let t0 = Instant::now();
         let mut n = Notices::new(t0, State::default().new_life());
         let entry = |child| NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child,
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3110,6 +3261,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
+            told: None,
         };
         let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
         let (t1, t2) = (TurnId::new(), TurnId::new());
@@ -3134,6 +3286,7 @@ mod tests {
         let t0 = Instant::now();
         let mut n = Notices::new(t0, State::default().new_life());
         let entry = |g| NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: g,
             status: DelegationStatus::Completed,
@@ -3143,6 +3296,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::No,
+            told: None,
         };
         n.add(entry(1), t0);
         let quiet = Duration::from_millis(750);
@@ -3169,6 +3323,7 @@ mod tests {
     fn a_report_is_listed_once_however_its_copies_meet() {
         let t0 = Instant::now();
         let entry = |hold| NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3178,6 +3333,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold,
+            told: None,
         };
         let mut st = State::default();
         let parent = SessionId::new();
@@ -3197,6 +3353,7 @@ mod tests {
         // kept once, held if either copy is.
         let taken = vec![NoticeEntry {
             hold: Hold::No,
+            told: None,
             ..fresh.clone()
         }];
         n.restore(taken);
@@ -3234,6 +3391,7 @@ mod tests {
     fn a_report_delivered_during_a_paged_load_is_not_loaded_back() {
         let t0 = Instant::now();
         let entry = || NoticeEntry {
+            unconfirmed_children: Vec::new(),
             child: SessionId::new(),
             generation: 1,
             status: DelegationStatus::Completed,
@@ -3243,6 +3401,7 @@ mod tests {
             timing: ReportTiming::Queued(Timestamp(0)),
             busy_steer_at: None,
             hold: Hold::ForPerson,
+            told: None,
         };
         let mut st = State::default();
         let parent = SessionId::new();

@@ -270,13 +270,14 @@ mod tests {
 
     #[test]
     fn credential_shapes_are_caught() {
+        // Split, so that no tool takes these made-up values for real ones.
         for value in [
-            "sk-abcdefghijklmnop",
+            concat!("sk-", "abcdefghijklmnop"),
             "ghp_0123456789abcdef",
-            "xoxb-1234-5678-abcd",
-            "AKIAIOSFODNN7EXAMPLE",
+            concat!("xoxb-", "1234-5678-abcd"),
+            concat!("AKIA", "IOSFODNN7EXAMPLE"),
             "https://user:hunter2@host.test/x",
-            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+            concat!("eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"),
             "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         ] {
             assert!(looks_like_credential(value), "{value}");

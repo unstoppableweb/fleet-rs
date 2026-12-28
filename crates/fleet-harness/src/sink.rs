@@ -37,6 +37,7 @@ use fleet_core::background::BackgroundTask;
 use fleet_core::commands::CommandReport;
 use fleet_core::event::{Delta, Item, ItemBody, Notice, Severity, ToolStatus, TurnOutcome, Usage};
 use fleet_core::model::NativeRef;
+use fleet_core::session_credential::cut_end;
 use fleet_core::{Capabilities, EventKind, ItemId, TurnId};
 use parking_lot::Mutex;
 use tokio::sync::{Notify, mpsc};
@@ -833,10 +834,7 @@ fn cap_tool_output(item: &mut Item) {
         && output.len() > MAX_TOOL_OUTPUT_PREVIEW
     {
         let total = output.len();
-        let mut cut = MAX_TOOL_OUTPUT_PREVIEW;
-        while !output.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = cut_end(output, MAX_TOOL_OUTPUT_PREVIEW);
         output.truncate(cut);
         let _ = std::fmt::Write::write_fmt(
             output,
@@ -1058,6 +1056,7 @@ mod tests {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         }
     }
@@ -1105,6 +1104,7 @@ mod tests {
                 output_blob: None,
             }),
             order: None,
+            hosted_message_id: None,
         }
     }
 
@@ -1214,6 +1214,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         sink.emit(EventKind::ItemUpserted { item }).await.unwrap();
         let Some(HarnessEvent::Event(EventKind::ItemUpserted { item })) = stream.recv().await

@@ -2279,6 +2279,7 @@ dependencies = [
  "bytes",
  "compact_str",
  "fleet-core",
+ "fleet-proc",
  "fleet-protocol",
  "fleet-test-tempdir",
  "futures",
@@ -2366,6 +2367,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "wat",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -2798,6 +2800,7 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
