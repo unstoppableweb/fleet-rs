@@ -9,6 +9,7 @@
 //! |---|---|
 //! | [`SessionHooks::opened`] | a harness is about to be opened (new or resumed): inject tools, pin |
 //! | [`SessionHooks::open_failed`] | the harness `opened` was called for failed to open |
+//! | [`SessionHooks::mail_ended`] | that failure is saved, and the session is `Stopped` or `Failed` |
 //! | [`SessionHooks::turn_started`] | a delegate turn starts, including an unsolicited harness follow-up |
 //! | [`SessionHooks::turn_ended`] | a turn ended and the session is `Idle` again (committed) |
 //! | [`SessionHooks::session_ended`] | a live session left the live set (`Parked`/`Stopped`/`Failed`), or a cold one was stopped |
@@ -63,6 +64,9 @@ pub enum TurnEndSource {
     DefinitelyUnsent,
 }
 
+/// The answer of a turn that completed with one, and whether background tasks were live then.
+pub(crate) type Answer = Option<(ItemId, bool)>;
+
 /// A turn that ended.
 #[derive(Debug, Clone)]
 pub struct TurnEnd {
@@ -111,6 +115,8 @@ pub struct SessionEnd {
     pub ancestor: bool,
     /// A turn was cut short by the end (it never reported `turn_ended`).
     pub turn_cut: bool,
+    /// That turn was a restart continuation, which recovery does not repeat.
+    pub(crate) continued: bool,
     pub(crate) owned: Option<OwnedEnd>,
     pub(crate) unused: Option<Box<fleet_store::broker_delivery::InputOwner>>,
     pub(crate) writer_life: Option<(i64, i64)>,
@@ -159,10 +165,6 @@ pub trait TurnClaim: Send {
     fn provider_refused(self: Box<Self>);
     /// Retire the mail prefix when the provider may have received it.
     fn retire_unknown_mail(self: Box<Self>, wake_tail: bool);
-    /// The dispatch result is unknown: hand input back without replaying the mail wake.
-    fn restore_after_unknown_dispatch(self: Box<Self>) {
-        self.undo();
-    }
 }
 
 #[derive(Clone)]
@@ -322,6 +324,9 @@ impl PreparedTurn {
 
 /// See the [module docs](self).
 pub trait SessionHooks: Send + Sync + 'static {
+    /// The agent of `session` is to read `text`: a message it sent is lost.
+    fn told(&self, _session: SessionId, _text: String) {}
+
     fn has_recovered_charge(&self, _session: SessionId) -> bool {
         false
     }
@@ -377,6 +382,9 @@ pub trait SessionHooks: Send + Sync + 'static {
         let _ = session;
     }
 
+    /// Nothing takes the mail of the session: its open failed, and it is stopped or failed.
+    fn mail_ended(&self, _session: SessionId) {}
+
     /// A turn started, including an unsolicited harness follow-up.
     fn turn_started(&self, session: SessionId, turn: fleet_core::TurnId, submitted: bool) {
         let _ = (session, turn, submitted);
@@ -407,7 +415,9 @@ pub trait SessionHooks: Send + Sync + 'static {
     fn uncharged_turn_released(&self, _session: SessionId, _turn: fleet_core::TurnId, _wake: bool) {
     }
 
-    fn provider_turn_ended(&self, _session: SessionId, _life: Option<(i64, i64)>) {}
+    fn provider_turn_ended(&self, _session: SessionId, _life: Option<(i64, i64)>, _: Answer) {}
+
+    fn may_start_again(&self, _session: SessionId) {}
 
     fn start_refused(&self, _turn: TurnId) {}
 
@@ -480,6 +490,11 @@ pub trait SessionHooks: Send + Sync + 'static {
     ) -> BoxFuture<'_, crate::error::ServiceResult<()>> {
         let _ = session;
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// A stop ends a reopen of the stopped `session` that still waits.
+    fn reopen_stopped(&self, session: SessionId) {
+        let _ = session;
     }
 
     /// The reopen [`SessionHooks::session_resumed`] was called for (`id`)

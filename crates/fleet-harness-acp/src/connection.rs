@@ -125,6 +125,14 @@ const EXIT_DRAIN: Duration = Duration::from_secs(2);
 /// Stderr bytes included in launch/crash messages.
 const STDERR_IN_MESSAGE: usize = 1024;
 
+pub(crate) fn agent_message(text: &str) -> &str {
+    if text.len() > 4096 {
+        "[agent message too long]"
+    } else {
+        text
+    }
+}
+
 /// Callback run once when a connection is dead (the pool drops it).
 pub(crate) type OnDead = Arc<dyn Fn(&PoolKey, u64) + Send + Sync>;
 
@@ -178,7 +186,7 @@ pub struct AgentCaps {
     pub login_hint: Option<String>,
     /// The `_meta` key under which the agent takes a system-prompt append
     /// (`_meta.<key>.systemPrompt.append` advertised as `true`; `agy` uses
-    /// `antigravity`).
+    /// `antigravity`). Fleet sends it back, so it is kept as it came.
     pub system_prompt_meta: Option<String>,
 }
 
@@ -204,6 +212,7 @@ pub(crate) enum Lost {
 pub(crate) enum ConnectError {
     Launch { program: String, message: String },
     Protocol(String),
+    Refused(String),
     Timeout(&'static str),
     Closed,
 }
@@ -216,6 +225,7 @@ impl From<&ConnectError> for HarnessError {
                 message: message.clone(),
             },
             ConnectError::Protocol(msg) => Self::Protocol(msg.clone()),
+            ConnectError::Refused(msg) => Self::AgentRefused(msg.clone()),
             ConnectError::Timeout(what) => Self::Timeout(what),
             ConnectError::Closed => Self::Closed,
         }
@@ -556,11 +566,12 @@ impl Connection {
                 #[cfg(windows)]
                 let (program, message) = {
                     let redact = |text: String| {
+                        let text = agent_message(&text);
                         let masked = if launch.home_forms.is_empty() {
-                            text
+                            text.to_owned()
                         } else {
                             let via_home =
-                                crate::plugin_dir::hide_home_forms(&text, &launch.home_forms);
+                                crate::plugin_dir::hide_home_forms(text, &launch.home_forms);
                             fleet_core::private_paths::hide_with(
                                 &via_home,
                                 &launch.home_forms,
@@ -1063,7 +1074,7 @@ impl Task {
                         if caps.steer && !agent.require_model {
                             conn.prompts.enable_reattach();
                         }
-                        tracing::debug!(agent = %agent_id, caps = ?(!conn.key.routed).then_some(&caps), "ACP agent initialized");
+                        tracing::debug!(agent = %agent_id, caps = %shown_caps(&conn, &caps), "ACP agent initialized");
                         let _ = state.send(ConnState::Ready(Arc::new(Up {
                             cx: cx.clone(),
                             caps,
@@ -1202,6 +1213,14 @@ fn record_process_exit(prompts: &ProcessPrompts, exit: Option<ExitKind>) {
     }
 }
 
+fn shown_caps(conn: &Connection, caps: &AgentCaps) -> String {
+    let mut shown = format!("{:?}", (!conn.key.routed).then_some(caps));
+    if let Some(publications) = &conn.publications {
+        publications.redact(&mut shown);
+    }
+    shown
+}
+
 fn crash_message(
     conn: &Connection,
     exit: Option<ExitKind>,
@@ -1224,32 +1243,21 @@ fn crash_message(
         return fleet_core::private_paths::hide(&msg);
     }
     if let Some(error) = error {
-        let _ = write!(msg, "; transport error: {}", error.message);
+        let _ = write!(msg, "; transport error: {}", agent_message(&error.message));
     }
     let mut tail = child.stderr_tail();
+    let lost = child.stderr_dropped_bytes() > 0;
     if let Some(publications) = &conn.publications {
         publications.redact(&mut msg);
         publications.redact(&mut tail);
     }
-    let tail = tail_of(tail.trim_end(), STDERR_IN_MESSAGE);
-    if !tail.is_empty() {
+    let (tail, cut) = fleet_core::session_credential::cut_tail(&tail, STDERR_IN_MESSAGE, lost);
+    if cut || !tail.is_empty() {
         msg.push_str("; stderr: ");
-        msg.push_str(tail);
+        msg.push_str(if tail.is_empty() { "…" } else { tail });
     }
     // The exit text and the stderr tail reach failure events.
     fleet_core::private_paths::hide(&msg)
-}
-
-/// The last `max` bytes of `s`, on a char boundary.
-fn tail_of(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut start = s.len() - max;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
 }
 
 /// Longest `_meta` vendor key fleet keeps from an agent's `initialize`.
@@ -1257,6 +1265,12 @@ const MAX_META_KEY_BYTES: usize = 64;
 
 pub(crate) fn routed_rpc_error(method: &str, code: i32) -> String {
     format!("{method} failed (code {code})")
+}
+
+/// Whether a request failed because the connection ended.
+pub(crate) fn connection_closed(error: &agent_client_protocol::Error) -> bool {
+    agent_client_protocol::is_connection_terminated(error)
+        || agent_client_protocol::is_incoming_transport_closed(error)
 }
 
 /// Sends `initialize` (protocol v1, no fs, no terminal) and records what the
@@ -1279,8 +1293,12 @@ async fn initialize(
     let response = match tokio::time::timeout(timeout, cx.send_request(request).block_task()).await
     {
         Err(_) => return Err(ConnectError::Timeout("initialize")),
+        Ok(Err(error)) if connection_closed(&error) => {
+            let message = "ACP connection closed before the agent answered";
+            return Err(ConnectError::Protocol(message.into()));
+        }
         Ok(Err(error)) if routed => {
-            return Err(ConnectError::Protocol(routed_rpc_error(
+            return Err(ConnectError::Refused(routed_rpc_error(
                 "initialize",
                 error.code.into(),
             )));
@@ -1289,9 +1307,9 @@ async fn initialize(
             if let Some(publications) = &conn.publications {
                 publications.redact(&mut error.message);
             }
-            return Err(ConnectError::Protocol(format!(
+            return Err(ConnectError::Refused(format!(
                 "initialize failed: {}",
-                error.message
+                agent_message(&error.message)
             )));
         }
         Ok(Ok(response)) => response,
@@ -1337,7 +1355,6 @@ async fn initialize(
             .agent_name
             .iter_mut()
             .chain(&mut advertised.agent_version)
-            .chain(&mut advertised.system_prompt_meta)
         {
             publications.redact(text);
         }
@@ -1501,6 +1518,24 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadBuf};
     use tokio::sync::{mpsc, oneshot};
+
+    #[test]
+    fn shown_capabilities_hold_no_credential() {
+        let key = "synthetic-key";
+        let mut conn = Connection::in_memory(Duration::from_secs(1));
+        let fixture = Arc::get_mut(&mut conn).unwrap();
+        let credential = Some(Secret::new(key));
+        fixture.publications = Some(Arc::new(Publications::with_credential(credential)));
+        let mut caps = AgentCaps {
+            system_prompt_meta: Some(key.into()),
+            ..AgentCaps::default()
+        };
+        let shown = shown_caps(&conn, &caps);
+        caps.system_prompt_meta = Some("[redacted]".into());
+        assert_eq!(shown, format!("{:?}", Some(&caps)));
+        Arc::get_mut(&mut conn).unwrap().key.routed = true;
+        assert_eq!(shown_caps(&conn, &caps), "None");
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum AgentEnd {

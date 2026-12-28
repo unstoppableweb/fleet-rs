@@ -658,7 +658,7 @@ impl AcpAgentConfig {
             }
         } else {
             agent.unavailable_reason =
-                Some("ri executable not found; install ri and restart fleetd".into());
+                Some("ri executable not found; ri works after it is installed and the person restarts Fleet".into());
         }
         agent
     }
@@ -676,7 +676,11 @@ impl AcpAgentConfig {
         if let Some(hook) = &self.launch_check_gate {
             hook();
         }
-        let changed = || HarnessError::Unavailable("Check [ri].binary and restart fleetd".into());
+        let changed = || {
+            HarnessError::Unavailable(
+                "Check [ri].binary; ri works after the person restarts Fleet".into(),
+            )
+        };
         let expected = self.ri_executable.as_ref().ok_or_else(changed)?;
         let (final_path, identity, parent, file) =
             pin_windows_executable(&self.command).map_err(|_| changed())?;
@@ -696,7 +700,11 @@ impl AcpAgentConfig {
         if self.ri_fleet_home.is_none() {
             return Ok(&self.command);
         }
-        let changed = || HarnessError::Unavailable("Check [ri].binary and restart fleetd".into());
+        let changed = || {
+            HarnessError::Unavailable(
+                "Check [ri].binary; ri works after the person restarts Fleet".into(),
+            )
+        };
         let expected = self.ri_executable.as_ref().ok_or_else(changed)?;
         let current = executable_identity(&self.command).map_err(|_| changed())?;
         if &current != expected {
@@ -1468,7 +1476,7 @@ mod tests {
             matches!(
                 err,
                 HarnessError::Unavailable(ref msg)
-                    if msg == "Check [ri].binary and restart fleetd"
+                    if msg == "Check [ri].binary; ri works after the person restarts Fleet"
             ),
             "expected unavailable error for replaced binary, got {err:?}"
         );

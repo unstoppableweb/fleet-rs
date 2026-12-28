@@ -70,6 +70,9 @@ pub enum StoreError {
     /// change); nothing of it was written.
     #[error("refused: {0}")]
     Refused(String),
+    /// One copy of the database at a time.
+    #[error("a copy of the store runs")]
+    CopyRuns,
     /// The caller's commit check refused the write before it applied.
     #[error("write guard refused the command")]
     GuardRefused,

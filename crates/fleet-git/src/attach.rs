@@ -458,7 +458,7 @@ pub fn resolve_link(checkout: &Path) -> CheckoutLink {
 /// The path named by the first line of the `.git` file at `path`
 /// (`gitdir: <path>`), or `None` when it is not a small regular file with
 /// such a line.
-fn read_gitdir(path: &Path) -> Option<String> {
+pub(crate) fn read_gitdir(path: &Path) -> Option<String> {
     let bytes = read_small_file(path)?;
     // Git reads the first line only.
     let line = bytes.split(|b| *b == b'\n').next()?;
@@ -693,8 +693,9 @@ pub fn read_origin_url(checkout: &Path) -> OriginRead {
     std::str::from_utf8(&bytes).map_or(OriginRead::NeedsGit, origin_from_config)
 }
 
-/// The `remote.origin.url` of config `text`, for the plain shapes only.
-fn origin_from_config(text: &str) -> OriginRead {
+/// Extracts `remote.origin.url` from Git config `text`, for plain shapes only.
+#[must_use]
+pub fn origin_from_config(text: &str) -> OriginRead {
     let mut in_origin = false;
     let mut url = None;
     for line in text.lines() {

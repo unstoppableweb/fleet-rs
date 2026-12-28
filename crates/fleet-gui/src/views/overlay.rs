@@ -1022,7 +1022,10 @@ impl Render for ConfirmRemoveWorktree {
             div()
                 .type_xs()
                 .text_color(t.fg_secondary)
-                .child("The checkout is deleted from disk. Its sessions keep their history.")
+                .child(
+                    "The checkout is deleted from disk, also the files that Git ignores. \
+                     Its sessions keep their history.",
+                )
                 .child(folder),
         );
         let show_force = needs_force || offer_force;
@@ -1497,8 +1500,8 @@ impl Render for ConfirmRemoveProject {
         let dialog = Dialog::new("Remove this project?")
             .subtitle(name)
             .body(div().type_xs().text_color(t.fg_secondary).child(
-                "Fleet stops tracking it. Your repository is not changed; add the project \
-                 again whenever you like.",
+                "Fleet stops tracking it and deletes its own mirror of the repository. Your \
+                 repository is not changed; add the project again whenever you like.",
             ))
             .action(
                 Button::new("cancel-remove-project", "Cancel")

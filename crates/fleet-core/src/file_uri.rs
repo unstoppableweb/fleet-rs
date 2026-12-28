@@ -216,7 +216,7 @@ fn unc_to_windows_path(rest: &str) -> Option<Cow<'_, str>> {
 }
 
 fn format_uri(path: &str, encode: bool) -> Option<String> {
-    if has_control_byte(path) {
+    if has_control_byte(path) && (!encode || !path.starts_with('/') || path.contains('\0')) {
         return None;
     }
     let mut url = String::from("file://");

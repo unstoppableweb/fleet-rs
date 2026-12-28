@@ -29,7 +29,8 @@ use clap::Parser as _;
 use fleet_protocol::{ErrorCode, ProtoError, SessionStateKind};
 use serde::Serialize;
 
-/// What `--json` prints on stderr for a refused conditional send or steer.
+/// What `--json` prints on stderr for a refused conditional send or steer, or
+/// a refused project removal.
 #[derive(Serialize)]
 struct Refusal<'a> {
     /// `state_mismatch` (exit 4) or `unsupported_feature` (exit 5).
@@ -45,6 +46,8 @@ struct Refusal<'a> {
     holder: Option<fleet_protocol::error::RetryHolder>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    local_work: &'a [fleet_core::model::LocalWork],
 }
 
 #[derive(Serialize)]
@@ -58,7 +61,7 @@ struct Details<'a> {
 /// `--steer`, `--next-turn` or `--if-state`, or a steer), so other failures keep exit 1.
 fn refusal(error: &ProtoError, delivery: bool) -> Option<(u8, Refusal<'_>)> {
     match error.code {
-        ErrorCode::Conflict if error.holder.is_some() => Some((
+        ErrorCode::Conflict if error.holder.is_some() || !error.local_work.is_empty() => Some((
             1,
             Refusal {
                 code: "conflict",
@@ -67,6 +70,7 @@ fn refusal(error: &ProtoError, delivery: bool) -> Option<(u8, Refusal<'_>)> {
                 details: None,
                 holder: error.holder,
                 retry_after_ms: error.retry_after_ms,
+                local_work: &error.local_work,
             },
         )),
         ErrorCode::StateMismatch => Some((
@@ -78,6 +82,7 @@ fn refusal(error: &ProtoError, delivery: bool) -> Option<(u8, Refusal<'_>)> {
                 details: None,
                 holder: None,
                 retry_after_ms: None,
+                local_work: &[],
             },
         )),
         ErrorCode::Unsupported if delivery => {
@@ -96,6 +101,7 @@ fn refusal(error: &ProtoError, delivery: bool) -> Option<(u8, Refusal<'_>)> {
                     details: Some(Details { feature }),
                     holder: None,
                     retry_after_ms: None,
+                    local_work: &[],
                 },
             ))
         }
@@ -150,6 +156,22 @@ fn parse_failed(error: &clap::Error) -> ExitCode {
     if !error.use_stderr() {
         let _ = error.print();
         return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1));
+    }
+    let options = || std::env::args_os().skip(1).take_while(|arg| arg != "--");
+    let mut args = options();
+    let commands = std::iter::from_fn(|| {
+        loop {
+            let arg = args.next()?;
+            if arg == "--home" || arg == "--fleetd" {
+                args.next()?;
+            } else if !arg.as_encoded_bytes().starts_with(b"-") {
+                return Some(arg);
+            }
+        }
+    });
+    if commands.take(2).eq(["run", "ext"]) {
+        let json = options().any(|arg| arg == "--json");
+        return cmd::extension_note(json, 2, cli::EXT_USAGE);
     }
     out::note(&parse_error_text(error));
     ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))

@@ -14,12 +14,10 @@
 use crate::test_tempdir as tempfile;
 
 use std::collections::{BTreeMap, VecDeque};
-#[cfg(unix)]
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-#[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Stdio;
@@ -32,7 +30,7 @@ use fleet_core::{ItemId, ProjectId, SessionEvent, SessionId, Timestamp};
 use fleet_daemon::bus::BusConfig;
 #[cfg(unix)]
 use fleet_daemon::server::Discovery;
-use fleet_daemon::server::{Server, ServerError, ServerOptions};
+use fleet_daemon::server::{InstanceLock, Server, ServerError, ServerOptions};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths};
 use fleet_harness::fake::FakeDriver;
 use fleet_proc::Supervisor;
@@ -46,7 +44,6 @@ use fleet_protocol::{
 use fleet_protocol::{CallerKind, CallerView};
 use futures::{SinkExt as _, StreamExt as _};
 use tempfile::TempDir;
-#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 #[cfg(unix)]
@@ -73,10 +70,16 @@ async fn open_kernel(config: DaemonConfig) -> (TempDir, Paths, Arc<Kernel>) {
     let home = tempfile::tempdir().expect("tempdir");
     let paths = Paths::new(home.path());
     let drivers = DriverRegistry::new().with(Arc::new(FakeDriver::default()));
-    let kernel =
-        fleet_daemon::test_support::open(paths.clone(), config, drivers, Supervisor::new())
-            .await
-            .expect("kernel opens");
+    #[cfg(windows)]
+    let supervisor = Supervisor::with_outer_job(
+        fleet_proc::SupervisorConfig::default(),
+        fleet_proc::create_anonymous_job().expect("agents job"),
+    );
+    #[cfg(not(windows))]
+    let supervisor = Supervisor::new();
+    let kernel = fleet_daemon::test_support::open(paths.clone(), config, drivers, supervisor)
+        .await
+        .expect("kernel opens");
     (home, paths, kernel)
 }
 
@@ -488,6 +491,38 @@ async fn live_foreign_socket_without_lock_is_refused() {
 // -- handshake ---------------------------------------------------------------
 
 #[tokio::test]
+async fn raw_run_extension_is_hidden_and_cannot_start_a_worker() {
+    use serde_json::json;
+
+    let daemon = start().await;
+    let before = daemon.kernel.deps.supervisor.spawned_total();
+    for codec in [Codec::MessagePack, Codec::Json] {
+        let mut client = Client::connect(&daemon.paths, codec).await;
+        assert!(!client.welcome.manifest.serves_method("run_extension"));
+        for action in [
+            json!({"kind":"list"}),
+            json!({"kind":"tools","extension":"notes"}),
+            json!({"kind":"call","extension":"notes","tool":"add","arguments":{}}),
+        ] {
+            let body = serde_json::from_value(json!({"method":"run_extension","params":{
+                "session":SessionId::new(),"action":action
+            }}))
+            .unwrap();
+            assert_eq!(
+                client.call(body).await.unwrap_err().code,
+                ErrorCode::Unauthorized
+            );
+        }
+        assert_eq!(
+            client.call(RequestBody::Ping).await.unwrap(),
+            ResponseBody::Pong
+        );
+    }
+    assert_eq!(daemon.kernel.deps.supervisor.spawned_total(), before);
+    daemon.finish().await;
+}
+
+#[tokio::test]
 async fn handshake_succeeds_with_either_codec() {
     let d = start().await;
     for codec in [Codec::MessagePack, Codec::Json] {
@@ -744,7 +779,6 @@ async fn daemon_status_reports_process_tree_attribution() {
 
 /// Child-only helper: the parent sets these variables and holds the child
 /// between two connections so it can bind the child's pid to a session.
-#[cfg(unix)]
 #[tokio::test]
 async fn caller_status_child_helper() {
     let (Some(mode), Some(socket), Some(token)) = (
@@ -801,7 +835,6 @@ async fn caller_status_child_helper() {
     write_caller_report(&mut client).await;
 }
 
-#[cfg(unix)]
 async fn write_caller_report(client: &mut Client) {
     let ResponseBody::DaemonStatus(status) = client
         .call(RequestBody::DaemonStatus)
@@ -978,6 +1011,39 @@ async fn idle_connections_lose_their_lease() {
     ));
     // ...and silence does not.
     assert_eq!(c.drain_to_eof().await, Some(GoodbyeReason::LeaseExpired));
+    d.finish().await;
+}
+
+/// Every read connection of the store is taken. A status still answers, so the
+/// connection goes on and its lease can be renewed.
+#[tokio::test]
+async fn status_answers_while_the_store_is_busy() {
+    let d = start().await;
+    let mut c = d.client().await;
+    assert!(c.call(RequestBody::DaemonStatus).await.is_ok());
+    let (taken, mut all) = tokio::sync::mpsc::unbounded_channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(std::sync::Mutex::new(held));
+    for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
+        let (store, taken, held) = (d.kernel.deps.store.clone(), taken.clone(), held.clone());
+        tokio::spawn(async move {
+            store
+                .read(move |_| {
+                    let _ = taken.send(());
+                    // Ends when the test drops `release`.
+                    let _ = held.lock().map(|held| held.recv());
+                    Ok(())
+                })
+                .await
+        });
+        all.recv().await.unwrap();
+    }
+    let status = tokio::time::timeout(Duration::from_secs(5), c.call(RequestBody::DaemonStatus));
+    let Ok(Ok(ResponseBody::DaemonStatus(status))) = status.await else {
+        panic!("the status waits for the store");
+    };
+    assert_eq!(status.counters.projects, 0);
+    drop(release);
     d.finish().await;
 }
 
@@ -1305,6 +1371,8 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("clear_mcp_server_secret", Routing),
         // 3. Code that loads into the person's sessions.
         ("add_plugin", Code),
+        ("list_extension_approvals", Code),
+        ("edit_extension_approval", Code),
         ("remove_plugin", Code),
         ("update_plugin", Code),
         ("add_marketplace", Code),
@@ -1319,6 +1387,7 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("reaffirm_model_choice", Lifecycle),
         ("dismiss_plan", Lifecycle),
         ("discard_staged_uploads", Lifecycle),
+        ("copy_store", Lifecycle),
         ("repair_compaction_marker", Lifecycle),
         ("repair_acp_binding", NativeBinding),
         ("acp_fences", NativeBinding),
@@ -1672,13 +1741,12 @@ async fn every_person_only_method_is_refused_on_the_socket_to_an_unverified_call
 // with no session credential, claiming to be the CLI and then the app, is
 // refused `shutdown` (answered on the connection) and a kernel person-only
 // method, and the daemon keeps serving.
-// Uses Unix parent-PID process-tree attribution without a Job Object.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_real_child_process_is_refused_person_only_methods_whatever_it_claims() {
     let d = start().await;
     for kind in ["cli", "gui"] {
         let executable = std::env::current_exe().expect("integration test executable");
+        #[cfg(unix)]
         let status = Command::new(executable)
             .args([
                 "--exact",
@@ -1695,13 +1763,37 @@ async fn a_real_child_process_is_refused_person_only_methods_whatever_it_claims(
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .status();
+        #[cfg(unix)]
         let status = tokio::time::timeout(WAIT, status)
             .await
             .expect("child test exits")
             .expect("run child test");
+        #[cfg(windows)]
+        let status = {
+            let endpoint = ipc::endpoint(&d.paths).expect("endpoint");
+            let spec = fleet_proc::SpawnSpec::new(executable)
+                .args(["--exact", "server::caller_status_child_helper"])
+                .set_env("FLEET_TEST_CALLER_MODE", "person_only")
+                .set_env("FLEET_TEST_CALLER_KIND", kind)
+                .set_env("FLEET_TEST_CALLER_SOCKET", endpoint)
+                .set_env("FLEET_TEST_CALLER_TOKEN", &d.paths.token)
+                .remove_env(fleet_core::session_credential::SESSION_CREDENTIAL_ENV)
+                .remove_env(fleet_core::session_credential::SESSION_HOME_ENV)
+                .stdin(fleet_proc::StdioMode::Null)
+                .stdout(fleet_proc::StdioMode::Null);
+            let child = d.kernel.deps.supervisor.spawn(spec).expect("spawn child");
+            tokio::time::timeout(WAIT, child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+        };
         assert!(status.success(), "child claiming {kind}: {status}");
         assert!(!d.kernel.is_shutting_down(), "a child stopped the daemon");
     }
+    assert!(matches!(
+        d.client().await.call(RequestBody::Ping).await,
+        Ok(ResponseBody::Pong)
+    ));
     d.finish().await;
 }
 
@@ -1718,9 +1810,13 @@ async fn assert_endpoint_closed(paths: &Paths, endpoint: &Path) {
     #[cfg(windows)]
     {
         let _ = paths;
-        assert!(
-            ipc::connect_once(endpoint).await.is_err(),
-            "endpoint closed"
+        let err = ipc::connect_once(endpoint)
+            .await
+            .expect_err("endpoint closed");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::NotFound,
+            "endpoint closed: {err}"
         );
     }
 }
@@ -1769,8 +1865,13 @@ async fn a_new_daemon_can_start_after_a_clean_shutdown() {
         .await
         .unwrap();
     server.stop_token().cancel();
-    server.run().await.unwrap();
+    let hold = server.run_with_pre_shutdown(std::future::ready(())).await;
+    let hold = hold.unwrap();
     drop(kernel);
+    // The caller ends the last work of the daemon before the lock goes.
+    let refused = InstanceLock::acquire(&paths).await;
+    assert!(matches!(refused, Err(ServerError::AlreadyRunning { .. })));
+    drop(hold);
 
     let (_home2, _paths2, kernel2) = {
         let drivers = DriverRegistry::new().with(Arc::new(FakeDriver::default()));
@@ -2265,6 +2366,7 @@ async fn focused_responses_are_negotiated_per_client() {
         body: ItemBody::FocusedResponse {
             text: "The build is green.".into(),
         },
+        hosted_message_id: None,
     };
     d.kernel
         .deps
@@ -2380,6 +2482,7 @@ async fn harness_transitions_are_negotiated_per_client() {
                 code: fleet_core::handoff::HandoffFailure::SignIn,
             },
         })),
+        hosted_message_id: None,
     };
     d.kernel
         .deps

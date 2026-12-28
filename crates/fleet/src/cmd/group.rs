@@ -21,7 +21,7 @@ use crate::out::{Table, json, line};
 use crate::resolve;
 
 pub(super) const UNSUPPORTED_GROUPS_MESSAGE: &str =
-    "the fleet daemon does not support worktree groups; upgrade or restart fleetd";
+    "this older daemon does not support worktree groups; they work after the person restarts Fleet";
 
 pub(crate) async fn run(ctx: &Ctx, command: GroupCommand) -> Result<ExitCode> {
     let client = ctx.client().await?;

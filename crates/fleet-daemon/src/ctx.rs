@@ -50,10 +50,12 @@ pub struct RequestCtx {
     /// and any session proof; never the client's self-description). See
     /// [`Caller`].
     pub caller: Caller,
+    pub direct_proof: bool,
     #[cfg(unix)]
     pub(crate) list_peer: Option<crate::server::ListPeer>,
     pub(crate) tool_credential_generation: Option<u64>,
     pub(crate) local_repair: Option<Arc<LocalRepair>>,
+    pub(crate) create_id: Option<SessionId>,
 }
 
 impl RequestCtx {
@@ -75,10 +77,12 @@ impl RequestCtx {
             cancel: CancellationToken::new(),
             queue: None,
             caller: Caller::Internal,
+            direct_proof: false,
             #[cfg(unix)]
             list_peer: None,
             tool_credential_generation: None,
             local_repair: None,
+            create_id: None,
         }
     }
 
@@ -87,6 +91,13 @@ impl RequestCtx {
     #[must_use]
     pub fn is_internal(&self) -> bool {
         matches!(self.caller, Caller::Internal)
+    }
+
+    /// A person at a client of their own. In doubt it is an agent: an MCP
+    /// bridge of a person speaks for a model.
+    pub(crate) fn is_direct_person(&self) -> bool {
+        matches!(self.caller, Caller::Person)
+            && matches!(self.client.kind, ClientKind::Gui | ClientKind::Cli)
     }
 
     pub(crate) fn allows_hold(&self) -> bool {

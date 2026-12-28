@@ -587,6 +587,24 @@ async fn request_timeout_is_local_and_the_connection_survives() {
     ping.await.unwrap().unwrap();
 }
 
+/// The connection stays open and the process (this test's own) lives on.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn shutdown_and_wait_takes_its_timeout_once() {
+    let script = Script {
+        daemon_pid: Some(std::process::id()),
+        ..Script::default()
+    };
+    let (client, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let (timeout, started) = (Duration::from_secs(10), tokio::time::Instant::now());
+    let (stopped, ()) = tokio::join!(client.shutdown_and_wait(timeout), async {
+        let request = fake.request().await;
+        fake.respond(request.id, ResponseBody::Ok).await;
+    });
+    assert!(matches!(stopped, Err(ClientError::Timeout { .. })));
+    assert!(started.elapsed() < timeout * 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_connection_renews_its_lease() {
     let (_client, mut fake) = pair().await;
@@ -1751,8 +1769,11 @@ async fn project_source_is_gated_even_when_an_old_daemon_serves_update_project()
     let mut script = Script::default();
     script.manifest.features.retain(|feature| {
         feature != fleet_protocol::handshake::feature::UPDATE_PROJECT_ALLOW_UNRELATED_HISTORY
+            && feature != fleet_protocol::handshake::feature::REMOVE_PROJECT_FORCE
     });
     let (old, mut fake) = pair_with(script, ConnectOptions::default()).await;
+    let error = old.remove_project(project, true).await.unwrap_err();
+    assert!(error.to_string().contains("remove_project.force"));
     let error = old
         .set_project_source_with_options(project, url.into(), None, true)
         .await
@@ -1839,8 +1860,8 @@ async fn project_replacements_send_only_ordinary_choices() {
                 mcp_servers,
                 (!explicit).then(|| original.mcp_servers.clone())
             );
-            fake.respond(request.id, ResponseBody::ProjectPlugins(original.clone()))
-                .await;
+            let reply = ResponseBody::ProjectPlugins(original.clone().into());
+            fake.respond(request.id, reply).await;
         };
         let (result, ()) = tokio::join!(replace, respond);
         assert_eq!(result.unwrap(), original);
@@ -2337,7 +2358,7 @@ async fn a_forced_handoff_requires_the_named_force_feature() {
     );
     assert_eq!(
         refused.to_string(),
-        "this daemon cannot limit a force to the tasks you name; restart fleetd after upgrading"
+        "this older daemon cannot limit a force to the tasks you name; it works after the person restarts Fleet"
     );
     // An unforced handoff still reaches the daemon (it was not refused).
     let call = tokio::spawn({
@@ -2370,7 +2391,7 @@ async fn acp_select_old_daemon() {
     for form in [CreateSession, CreateSessionWithTurn, subscribe] {
         let call = client.request(form(serde_json::from_value(raw.clone()).unwrap()));
         let error = tokio::select! { result = call => result.err(), _ = fake.request() => None };
-        let message = "This daemon cannot set an ACP select option. Upgrade and restart fleetd.";
+        let message = "This older daemon cannot set an ACP select option. It works after the person restarts Fleet.";
         assert_eq!(error.map(|err| err.to_string()).as_deref(), Some(message));
     }
 }

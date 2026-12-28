@@ -77,6 +77,10 @@ pub struct OrphanRecord {
     pub program: String,
     /// Wall-clock spawn time, milliseconds since the Unix epoch.
     pub spawned_at: u64,
+    /// Whether the OS terminates the child tree on owner death (Windows Job
+    /// Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub job_owned: bool,
 }
 
 impl OrphanRecord {
@@ -90,6 +94,7 @@ impl OrphanRecord {
             label: label.into(),
             program: String::new(),
             spawned_at: now_ms(),
+            job_owned: false,
         }
     }
 
@@ -196,6 +201,10 @@ struct Inherited {
     gone: HashSet<(u32, StartTime)>,
 }
 
+/// Opaque token identifying one tracked live registration in [`OrphanRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RegistrationToken(u64);
+
 struct Inner {
     path: PathBuf,
     /// The file could not be read or parsed at open: it is never written
@@ -203,11 +212,17 @@ struct Inner {
     problem: Option<String>,
     coalesce: Duration,
     next_token: AtomicU64,
-    live: Mutex<HashMap<u32, (u64, OrphanRecord)>>,
+    live: Mutex<HashMap<u32, (Option<RegistrationToken>, OrphanRecord)>>,
     inherited: Mutex<Inherited>,
     dirty: AtomicBool,
     flusher_running: AtomicBool,
-    write_lock: Mutex<()>,
+    closed: AtomicBool,
+    changed: tokio::sync::Notify,
+    flushes: AtomicU64,
+    /// The last finished flush: the flushes asked for when it began, its result.
+    last_flush: Arc<tokio::sync::Mutex<(u64, bool)>>,
+    /// Held for one write: whether the log already names a failure to write.
+    write_lock: Mutex<bool>,
 }
 
 /// Handle to the on-disk orphan registry. Cheap to clone.
@@ -284,13 +299,28 @@ impl OrphanRegistry {
                 inherited: Mutex::new(inherited),
                 dirty: AtomicBool::new(false),
                 flusher_running: AtomicBool::new(false),
-                write_lock: Mutex::new(()),
+                closed: AtomicBool::new(false),
+                changed: tokio::sync::Notify::new(),
+                flushes: AtomicU64::new(0),
+                last_flush: Arc::default(),
+                write_lock: Mutex::new(false),
             }),
         })
     }
 
     /// Open `<run_dir>/children.json`.
+    /// Only for its next owner: it removes temporary files of earlier runs.
     pub fn in_run_dir(run_dir: impl AsRef<Path>) -> Result<Self> {
+        // Before the read: a late rename of an earlier run is in it, or fails.
+        for old in std::fs::read_dir(&run_dir).into_iter().flatten().flatten() {
+            let name = old.file_name();
+            let pid = name.to_str().and_then(|n| n.strip_prefix("children.tmp."));
+            // Only a pid as this file writes it: not `+1`, `001` or `0`.
+            let ours = |p: &str| p != "0" && p.parse::<u32>().is_ok_and(|n| n.to_string() == p);
+            if name == "children.json.tmp" || pid.is_some_and(ours) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
         Self::open(run_dir.as_ref().join("children.json"))
     }
 
@@ -344,31 +374,53 @@ impl OrphanRegistry {
         self.inner.live.lock().len()
     }
 
-    /// Record a live child. Persisted within one coalescing window.
+    /// Record an untracked live child. Persisted within one coalescing window.
+    ///
+    /// Leaves an existing tracked registration for the same pid untouched.
     pub fn record(&self, rec: OrphanRecord) {
-        let _ = self.record_tracked(rec);
+        let mut live = self.inner.live.lock();
+        if live.get(&rec.pid).is_some_and(|(token, _)| token.is_some()) {
+            return;
+        }
+        live.insert(rec.pid, (None, rec));
+        drop(live);
+        self.mark_dirty();
     }
 
-    pub(crate) fn record_tracked(&self, rec: OrphanRecord) -> u64 {
-        let token = self.inner.next_token.fetch_add(1, Ordering::Relaxed);
-        self.inner.live.lock().insert(rec.pid, (token, rec));
+    /// Record a tracked live child and return its removal token.
+    #[must_use]
+    pub fn record_with_token(&self, rec: OrphanRecord) -> RegistrationToken {
+        let token = RegistrationToken(self.inner.next_token.fetch_add(1, Ordering::Relaxed));
+        self.inner.live.lock().insert(rec.pid, (Some(token), rec));
         self.mark_dirty();
         token
     }
 
-    /// Forget a reaped child.
+    /// Forget an untracked reaped child.
+    ///
+    /// Tracked registrations must be removed with [`Self::remove_with_token`].
     pub fn remove(&self, pid: u32) {
-        if self.inner.live.lock().remove(&pid).is_some() {
+        let mut live = self.inner.live.lock();
+        if live.get(&pid).is_some_and(|(token, _)| token.is_none()) {
+            live.remove(&pid);
+            drop(live);
             self.mark_dirty();
         }
     }
 
-    pub(crate) fn remove_tracked(&self, pid: u32, token: u64) {
+    /// Forget a tracked child if `token` still owns `pid`'s live entry.
+    pub fn remove_with_token(&self, pid: u32, token: RegistrationToken) -> bool {
         let mut live = self.inner.live.lock();
-        if live.get(&pid).is_some_and(|&(stored, _)| stored == token) {
+        if live
+            .get(&pid)
+            .is_some_and(|&(stored, _)| stored == Some(token))
+        {
             live.remove(&pid);
             drop(live);
             self.mark_dirty();
+            true
+        } else {
+            false
         }
     }
 
@@ -380,6 +432,7 @@ impl OrphanRegistry {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            inner.changed.notify_one();
             return; // a flusher is already scheduled; it will see `dirty`.
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -394,18 +447,36 @@ impl OrphanRegistry {
     }
 
     /// Write a snapshot now (blocking). Used by tests, `sweep` and shutdown.
-    pub fn flush_now(&self) {
+    /// Returns whether it was written; a failed write is repeated later.
+    pub fn flush_now(&self) -> bool {
         self.inner.dirty.store(false, Ordering::Release);
-        self.inner.write_snapshot();
+        let written = self.inner.write_snapshot();
+        if !written {
+            self.mark_dirty();
+        }
+        written
     }
 
-    /// Write a snapshot now without blocking the async runtime.
-    pub async fn flush(&self) {
-        let inner = Arc::clone(&self.inner);
-        inner.dirty.store(false, Ordering::Release);
-        if let Err(error) = tokio::task::spawn_blocking(move || inner.write_snapshot()).await {
-            tracing::warn!(%error, "orphan registry flush task failed");
+    /// [`Self::flush_now`] on one blocking thread. Callers share a write that began after them.
+    pub async fn flush(&self) -> bool {
+        let asked = self.inner.flushes.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut last = Arc::clone(&self.inner.last_flush).lock_owned().await;
+        if last.0 >= asked {
+            return last.1;
         }
+        let registry = self.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let began = registry.inner.flushes.load(Ordering::Acquire);
+            *last = (began, registry.flush_now());
+            last.1
+        });
+        written.await.unwrap_or(false)
+    }
+
+    /// No write replaces the file any more: the next daemon may own it. The
+    /// instance lock does this before it is given up.
+    pub fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
     }
 
     /// Looks again, read only, at what the earlier run left (the records
@@ -580,7 +651,7 @@ impl Reads for Os {
 /// A process is a survivor only when the same identity is read before and
 /// after the group listings and its state reads as not a zombie.
 fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
-    let own_group = rec.pgid == rec.pid;
+    let own_group = rec.pgid == rec.pid && !rec.job_owned;
     let Some(recorded) = rec.start_time else {
         // Without a start time the leader's identity cannot be proven; only
         // proof that nothing of it can still exist makes it stale.
@@ -691,12 +762,17 @@ fn liveness(os: &impl Reads, pid: u32) -> Option<bool> {
 }
 
 async fn flush_loop(inner: Arc<Inner>) {
+    let mut pause = Duration::ZERO;
     loop {
         tokio::time::sleep(inner.coalesce).await;
         if inner.dirty.swap(false, Ordering::AcqRel) {
             let job = Arc::clone(&inner);
-            if let Err(error) = tokio::task::spawn_blocking(move || job.write_snapshot()).await {
-                tracing::warn!(%error, "orphan registry write task failed");
+            let written = tokio::task::spawn_blocking(move || job.write_snapshot()).await;
+            if !written.unwrap_or(false) {
+                inner.dirty.store(true, Ordering::Release);
+                pause = (pause * 2).clamp(DEFAULT_COALESCE, Duration::from_secs(30));
+                let _ = tokio::time::timeout(pause, inner.changed.notified()).await;
+                continue;
             }
         }
         // Go idle, then re-check to close the race with a concurrent `record`.
@@ -714,13 +790,26 @@ async fn flush_loop(inner: Arc<Inner>) {
 
 impl Inner {
     /// Atomically replace the file with `inherited ∪ live` and pending proofs.
-    fn write_snapshot(&self) {
+    /// Returns false when that failed and must be repeated.
+    fn write_snapshot(&self) -> bool {
+        let done = || self.closed.load(Ordering::Acquire);
+        if done() {
+            return true;
+        }
+        let mut failed = self.write_lock.lock();
         // A damaged file is the only evidence of what an earlier run left:
         // never write over it.
-        if self.problem.is_some() {
-            return;
+        if let Some(why) = &self.problem {
+            if !std::mem::replace(&mut *failed, true) {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    why,
+                    "the child list is damaged and stays as it is: the children of this run are \
+                     not saved. If Fleet crashes now, the next start does not know them"
+                );
+            }
+            return true;
         }
-        let _guard = self.write_lock.lock();
         let (mut all, gone) = {
             let inherited = self.inherited.lock();
             (inherited.children.clone(), inherited.gone.clone())
@@ -733,13 +822,26 @@ impl Inner {
         })
         .map_err(std::io::Error::other)
         .and_then(|bytes| {
-            let tmp = self.path.with_extension("json.tmp");
+            let own = format!("tmp.{}", std::process::id());
+            let tmp = self.path.with_extension(own);
             std::fs::write(&tmp, bytes)?;
+            if done() {
+                return std::fs::remove_file(&tmp);
+            }
             std::fs::rename(&tmp, &self.path)
         });
-        if let Err(error) = result {
-            tracing::warn!(path = %self.path.display(), %error, "orphan registry write failed");
+        // One line for the first failure and one for the recovery, none for a repeat.
+        match &result {
+            Err(error) if !*failed => {
+                tracing::warn!(path = %self.path.display(), %error, "orphan registry write failed");
+            }
+            Ok(()) if *failed && !done() => {
+                tracing::info!(path = %self.path.display(), "orphan registry is written again");
+            }
+            _ => {}
         }
+        *failed = result.is_err();
+        result.is_ok()
     }
 }
 
@@ -752,6 +854,33 @@ mod tests {
     /// Long enough for a SIGKILL, had one been sent, to kill and for init to
     /// reap an orphan; far shorter than the children's own lifetimes.
     const KILL_LANDS: Duration = Duration::from_millis(500);
+
+    /// The level of each log line of one thread.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<tracing::Level>>>);
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::Id {
+            tracing::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::Id, _: &tracing::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            self.0.lock().push(*event.metadata().level());
+        }
+        fn enter(&self, _: &tracing::Id) {}
+        fn exit(&self, _: &tracing::Id) {}
+    }
+
+    fn logged(run: impl FnOnce()) -> Vec<tracing::Level> {
+        let lines = Lines::default();
+        tempfile::keep_log_lines();
+        tracing::subscriber::with_default(lines.clone(), run);
+        std::mem::take(&mut *lines.0.lock())
+    }
 
     #[allow(clippy::expect_used, reason = "test helper")]
     fn raw_sleeper() -> std::process::Child {
@@ -1066,6 +1195,65 @@ mod tests {
         other.wait().unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_write_is_repeated_and_a_closed_registry_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("children.json");
+        let reg = OrphanRegistry::open_with(&path, Duration::from_millis(1)).unwrap();
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        // A flush shares a write that began after it was asked for.
+        *reg.inner.last_flush.lock().await = (1, true);
+        assert!(reg.flush().await && !path.exists());
+        std::fs::create_dir(&tmp).unwrap();
+        reg.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::fs::remove_dir(&tmp).unwrap();
+        // No further change: the registry repeats the write by itself.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(path.exists());
+        // After a minute of failures, a new child does not wait for the pause.
+        std::fs::create_dir(&tmp).unwrap();
+        reg.record(OrphanRecord::for_pid(100_000, 0, "x"));
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        std::fs::remove_dir(&tmp).unwrap();
+        reg.record(OrphanRecord::for_pid(100_001, 0, "x"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let last = std::fs::read(&path).unwrap();
+        reg.close();
+        reg.remove(std::process::id());
+        reg.flush().await;
+        assert_eq!(std::fs::read(&path).unwrap(), last);
+        // Only a start removes such files, before it reads the list (a link to one here).
+        std::fs::remove_file(&path).unwrap();
+        for end in ["tmp.1", "json.tmp", "tmp.x", "tmp.+1", "tmp.001", "tmp.0"] {
+            std::fs::write(path.with_extension(end), &last).unwrap();
+        }
+        std::os::unix::fs::symlink("children.tmp.1", &path).unwrap();
+        assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 3);
+        let started = OrphanRegistry::in_run_dir(dir.path()).unwrap();
+        assert_eq!(started.inherited().len(), 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
+    }
+
+    /// Without a runtime each write runs, and logs, on this thread.
+    #[test]
+    fn repeated_write_failures_log_the_first_one_and_the_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("children.json");
+        let reg = OrphanRegistry::open(&path).unwrap();
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let lines = logged(|| {
+            for _ in 0..2 {
+                std::fs::create_dir(&tmp).unwrap();
+                assert_eq!([reg.flush_now(), reg.flush_now()], [false; 2]);
+                std::fs::remove_dir(&tmp).unwrap();
+                assert_eq!([reg.flush_now(), reg.flush_now()], [true; 2]);
+            }
+        });
+        let once = [tracing::Level::WARN, tracing::Level::INFO];
+        assert_eq!(lines, [once, once].concat());
+    }
+
     #[tokio::test]
     async fn debounced_writes_coalesce_and_remove_persists() {
         let dir = tempfile::tempdir().unwrap();
@@ -1079,6 +1267,7 @@ mod tests {
                 label: "x".into(),
                 program: String::new(),
                 spawned_at: 0,
+                job_owned: false,
             });
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1095,7 +1284,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("children.json");
         std::fs::write(&path, b"{not json").unwrap();
-        assert_eq!(OrphanRegistry::open(&path).unwrap().inherited().len(), 0);
+        let reg = OrphanRegistry::open(&path).unwrap();
+        assert_eq!(reg.inherited().len(), 0);
+        let lines = logged(|| {
+            reg.record(OrphanRecord::for_pid(std::process::id(), 0, "x"));
+            assert_eq!([reg.flush_now(), reg.flush_now()], [true; 2]);
+        });
+        assert_eq!(lines, [tracing::Level::WARN]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
     }
 }
 
@@ -1157,6 +1353,7 @@ mod decision_tests {
             label: "agent".into(),
             program: "agent".into(),
             spawned_at: 0,
+            job_owned: false,
         }
     }
 
@@ -1586,19 +1783,138 @@ mod decision_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("children.json");
         let reg = super::OrphanRegistry::open(&path).expect("open");
-        let old = reg.record_tracked(record(Some(10)));
-        let new = reg.record_tracked(OrphanRecord {
+        let old = reg.record_with_token(record(Some(10)));
+        let new = reg.record_with_token(OrphanRecord {
             label: "newer".into(),
             ..record(Some(20))
         });
-        reg.remove_tracked(500, old);
+        assert!(!reg.remove_with_token(500, old));
         reg.flush_now();
         let kept = super::OrphanRegistry::open(&path)
             .expect("reopen")
             .inherited();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].label, "newer");
-        reg.remove_tracked(500, new);
+        assert!(reg.remove_with_token(500, new));
         assert_eq!(reg.live_len(), 0);
+    }
+
+    #[test]
+    fn untracked_record_and_remove_leave_tracked_entries_intact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("children.json");
+        let reg = super::OrphanRegistry::open(&path).expect("open");
+        let tracked = reg.record_with_token(OrphanRecord {
+            label: "tracked".into(),
+            ..record(Some(10))
+        });
+        let other = reg.record_with_token(OrphanRecord {
+            pid: 501,
+            pgid: 501,
+            label: "other".into(),
+            ..record(Some(11))
+        });
+        reg.record(OrphanRecord {
+            label: "untracked".into(),
+            ..record(Some(20))
+        });
+        reg.remove(500);
+        assert!(!reg.remove_with_token(500, other));
+        reg.flush_now();
+        let kept = super::OrphanRegistry::open(&path)
+            .expect("reopen")
+            .inherited();
+        assert_eq!(kept.len(), 2);
+        let row = kept.iter().find(|r| r.pid == 500).expect("pid 500");
+        assert_eq!((row.label.as_str(), row.start_time), ("tracked", Some(10)));
+
+        assert!(reg.remove_with_token(500, tracked));
+        assert!(!reg.remove_with_token(500, tracked));
+        reg.record(OrphanRecord {
+            label: "plain".into(),
+            ..record(Some(30))
+        });
+        reg.record(OrphanRecord {
+            label: "plain-next".into(),
+            ..record(Some(31))
+        });
+        reg.flush_now();
+        let kept = super::OrphanRegistry::open(&path)
+            .expect("reopen")
+            .inherited();
+        let row = kept.iter().find(|r| r.pid == 500).expect("plain pid 500");
+        assert_eq!(row.label, "plain-next");
+        reg.remove(500);
+        assert_eq!(reg.live_len(), 1);
+        assert!(reg.remove_with_token(501, other));
+        assert_eq!(reg.live_len(), 0);
+    }
+
+    #[test]
+    fn legacy_json_defaults_job_owned_false_and_keeps_unknown_without_group_listing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("children.json");
+        std::fs::write(
+            &path,
+            br#"{"version":1,"children":[{"pid":500,"pgid":500,"start_time":7,"label":"legacy","program":"agent","spawned_at":1}]}"#,
+        )
+        .expect("write legacy json");
+        let reg = super::OrphanRegistry::open(&path).expect("open");
+        let inherited = reg.inherited();
+        assert_eq!(inherited.len(), 1);
+        assert!(!inherited[0].job_owned);
+
+        let mut os = Fake::default();
+        os.groups.insert(500, None);
+        let report = reg.check_with(false, &os);
+        assert!(report.may_be_alive());
+        assert_eq!(report.incomplete.len(), 1);
+        assert_eq!(report.stale, 0);
+
+        let out_path = dir.path().join("out.json");
+        let out = super::OrphanRegistry::open(&out_path).expect("open out");
+        out.record(record(Some(7)));
+        out.flush_now();
+        let raw = std::fs::read_to_string(&out_path).expect("read out");
+        assert!(!raw.contains("job_owned"), "unexpected field in {raw}");
+    }
+
+    #[test]
+    fn job_owned_record_classifies_leader_cessation_without_group_listing() {
+        let mut os = Fake::default();
+        os.groups.insert(500, None);
+        let owned = |start| OrphanRecord {
+            job_owned: true,
+            ..record(start)
+        };
+        assert_eq!(discover(&owned(Some(7)), &os), Discovery::Stale);
+        assert_eq!(discover(&owned(None), &os), Discovery::Stale);
+
+        let mut alive = Fake::default();
+        alive.groups.insert(500, None);
+        alive.start.insert(500, 7);
+        alive.exists.insert(500, Some(true));
+        assert_eq!(
+            discover(&owned(Some(7)), &alive),
+            Discovery::Survivor(vec![(500, 7)])
+        );
+        assert!(matches!(
+            discover(&owned(None), &alive),
+            Discovery::Unknown("no recorded start time")
+        ));
+
+        let mut reused = Fake::default();
+        reused.groups.insert(500, None);
+        reused.start.insert(500, 9);
+        reused.exists.insert(500, Some(true));
+        assert_eq!(discover(&owned(Some(7)), &reused), Discovery::Stale);
+
+        let mut unreadable = Fake::default();
+        unreadable.groups.insert(500, None);
+        unreadable.exists.insert(500, None);
+        assert_eq!(
+            discover(&owned(Some(7)), &unreadable),
+            Discovery::Unknown("the leader's state cannot be read")
+        );
     }
 }

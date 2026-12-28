@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Timestamp;
 use crate::commands::one_line;
+use crate::session_credential::display_text;
 
 /// Most tasks one session reports; the rest are dropped (the oldest are kept).
 pub const MAX_BACKGROUND_TASKS: usize = 16;
@@ -132,7 +133,7 @@ impl BackgroundTask {
             id = id.chars().take(MAX_ID_BYTES / 4).collect();
         }
         let mut description = one_line(
-            &scrub(&one_line(description, SCRUB_WINDOW)),
+            &scrub(&display_text(&one_line(description, SCRUB_WINDOW))),
             MAX_BACKGROUND_DESCRIPTION,
         );
         if description.is_empty() {

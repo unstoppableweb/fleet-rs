@@ -55,6 +55,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tracing_subscriber::fmt::MakeWriter;
 
+#[path = "../../../tests/support/dead_addr.rs"]
+mod dead_addr;
+
 /// Key values are fake and obvious; the secret-hygiene test greps for them.
 const KEY: &str = "cpa-test-key-0123456789";
 
@@ -672,10 +675,8 @@ async fn an_unresolvable_host_is_dns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_port_is_refused() {
     let rig = rig(RoutingConfig::default()).await;
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    let (_port, dead) = dead_addr::dead_addr().await;
+    let port = dead.port();
     assert_refused(
         &rig,
         &format!("http://127.0.0.1:{port}"),
