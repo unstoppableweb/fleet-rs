@@ -87,7 +87,12 @@ bash scripts/test-build.sh &&
     server::handshake::tests::a_credential_the_tree_disagrees_with_is_unverified \
     sessions::settings::tests::autonomy_spans_what_the_row_wants_and_what_the_harness_runs \
     sessions::index::tests::process_bindings_lower_monotonically_and_revoke_at_admission_drop \
-    server::conn::run_mcp::dedicated_caller
+    server::conn::run_mcp::dedicated_caller \
+    run_tool_refuses_revoked_ run_tool_delivers_valid_ \
+    server::conn::run_mcp::delivery_authority server::conn::run_mcp::pending_ \
+    server::conn::run_mcp::writable_queue server::conn::run_mcp::call_pending_socket \
+    server::conn::run_mcp::github_read_pending_first_write &&
+  cargo test --locked -p fleet-daemon --features ext-host --test integration raw_run_extension_
 ```
 
 Agent verification selects `--lib --bins --tests` so rustdoc does not create
