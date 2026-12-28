@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/broker_delivery/ownership/end.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+@@ -382,7 +382,7 @@
+     if reservation.is_none() || !matches!(end.evidence, EndEvidence::DefinitelyUnsent(_)) {
+         // The owner update above accepts this end only if every attempt of the turn was refused.
+         let unsent = matches!(end.evidence, EndEvidence::DefinitelyUnsent(_))
+-            && fence.is_none()
++            && false
+             && current.provider_fence.is_none()
+             && crate::kv::hosted_message(conn, end.session, end.turn.turn)?.is_none();
+         conn.prepare_cached(

@@ -1,0 +1,16 @@
+--- a/crates/fleet-store/src/broker_delivery/ownership/dispatch.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/dispatch.rs
+@@ -225,6 +225,13 @@
+     } else {
+         outcome
+     };
++    if matches!(update, DispatchUpdate::Resolve(DispatchVerdict::DefinitelyRefused)) {
++        conn.execute(
++            "UPDATE broker_delivery_owner_operations SET person_verdict = 'unsent'
++             WHERE session_id = ?1 AND person_turn = ?2",
++            params![session.as_uuid(), turn.turn.as_uuid()],
++        )?;
++    }
+     conn.prepare_cached(
+         "INSERT INTO broker_delivery_owner_operations
+             (operation_id, session_id, session_incarnation, reservation_id, kind, request_fingerprint, outcome)

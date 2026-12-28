@@ -1,0 +1,10 @@
+--- a/crates/fleet-store/src/broker_delivery/ownership/wake.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/wake.rs
+@@ -64,6 +64,7 @@
+                  SELECT 1 FROM turns WHERE session_id = ?1 AND turn_id = person_turn
+                    AND ended_at IS NOT NULL AND json_type(native_end, '$.Native') = 'object')
+              FROM broker_delivery_owner_operations WHERE session_id = ?1 AND person_key = ?2
++               AND person_verdict IS NOT 'unsent'
+                AND (person_ended_at IS NULL OR person_ended_at > ?4)",
+         )?
+         .query_row(

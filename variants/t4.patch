@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/broker_delivery/ownership/wake.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/wake.rs
+@@ -33,7 +33,7 @@
+     Ok(conn
+         .prepare_cached(
+             "SELECT session_id FROM broker_delivery_owner_operations INDEXED BY broker_person_wake_key
+-             WHERE person_key = ?1 AND person_verdict IS NOT 'unsent'
++             WHERE person_key = ?1 AND person_verdict IS NOT 'no such mark'
+                AND (person_ended_at IS NULL OR person_ended_at > ?2) LIMIT 1",
+         )?
+         .query_row(params![key.as_slice(), cutoff(Timestamp::now())], |row| {

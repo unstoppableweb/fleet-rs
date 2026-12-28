@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/broker_delivery/ownership/wake.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/wake.rs
+@@ -97,7 +97,7 @@
+          WHERE sequence IN (SELECT sequence FROM broker_delivery_owner_operations
+                             WHERE person_ended_at <= ?1 ORDER BY person_ended_at LIMIT ?2)
+             OR (session_id = ?3 AND person_key = ?4
+-                AND (person_ended_at <= ?1 OR person_verdict = 'unsent'))",
++                AND (person_ended_at <= ?1 OR person_verdict = 'no such mark'))",
+     )?
+     .execute(params![
+         cutoff(Timestamp::now()),

@@ -1,0 +1,22 @@
+--- a/crates/fleet-daemon/src/canopy/remote.rs
++++ b/crates/fleet-daemon/src/canopy/remote.rs
+@@ -863,7 +863,7 @@
+             {
+                 return Ok(reply.clone());
+             }
+-            if let Some(current) = &state.pending {
++            if let Some(current) = state.pending.as_ref().filter(|_| false) {
+                 if current.account != account || current.id != id {
+                     return Err(RATE);
+                 }
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -110,7 +110,7 @@
+             key,
+             request: Sha256::digest(target).into(),
+         };
+-        let owner = Arc::new(inner.send_keys.lock(format!("slack:{key:?}")).await);
++        let owner = Arc::new(inner.send_keys.lock(format!("slack:{key:?}:{}", TurnId::new())).await);
+         let request = binding.request;
+         let stored = inner
+             .deps
