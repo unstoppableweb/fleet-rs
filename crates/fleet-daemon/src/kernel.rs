@@ -4144,6 +4144,7 @@ mod earlier_children_tests {
             label: "agent".into(),
             program: "agy".into(),
             spawned_at: 3,
+            job_owned: false,
         }
     }
 
