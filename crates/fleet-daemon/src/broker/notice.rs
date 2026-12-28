@@ -1592,6 +1592,17 @@ impl Inner {
         parent: SessionId,
         id: ReservationId,
     ) -> Vec<GrantedJob> {
+        self.undo_wake_at(st, parent, id, true)
+    }
+
+    /// Undoes a start. A held follow-up goes to the front or to the back of the line.
+    pub(super) fn undo_wake_at(
+        self: &Arc<Self>,
+        st: &mut State,
+        parent: SessionId,
+        id: ReservationId,
+        front: bool,
+    ) -> Vec<GrantedJob> {
         if !Self::owns_wake(st, parent, id) {
             return Vec::new();
         }
@@ -1611,7 +1622,7 @@ impl Inner {
                 st.waiting.remove(&parent);
             }
         }
-        self.wake_held(st, parent, true);
+        self.wake_held(st, parent, front);
         self.reconcile_parent_wait_locked(st, parent);
         if st.runs[&parent]
             .retry_wait
