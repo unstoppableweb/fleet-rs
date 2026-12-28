@@ -4926,11 +4926,10 @@ mod tests {
         let (no, nop) = (|_| async { panic!() }, || async {});
         let te = |e: Error| Inner::try_seed_with(u, &sib, |_| async { Err(e) }, no, nop);
         let na_m = fleet_import::WINDOWS_GIT_NO_ANSWER_ERROR;
-        let pd = te(Error::from(K::PermissionDenied)).await;
-        let na = te(Error::new(K::TimedOut, na_m)).await;
+        let is_ref = |r, s: &str| matches!(r, SeedTry::Refused(e) if e.message.contains(s));
+        assert!(is_ref(te(Error::from(K::PermissionDenied)).await, &sib_s));
+        assert!(is_ref(te(Error::new(K::TimedOut, na_m)).await, "try again"));
         let nf = te(Error::from(K::NotFound)).await;
-        assert!(matches!(pd, SeedTry::Refused(e) if e.message.contains(&sib_s)));
-        assert!(matches!(na, SeedTry::Refused(e) if e.message.contains("try again")));
         assert!(matches!(nf, SeedTry::Fallback(_)));
         let tg = |g| Inner::try_seed_with(u, &sib, ok, |_| async { Err(SeedError::Git(g)) }, nop);
         let to_e = GitError::Timeout {
@@ -4941,14 +4940,9 @@ mod tests {
             context: "s".into(),
             source: Error::from(k),
         };
-        let to = tg(to_e).await;
-        let (gp, gn) = (
-            tg(gio(K::PermissionDenied)).await,
-            tg(gio(K::NotFound)).await,
-        );
-        assert!(matches!(to, SeedTry::Refused(e) if e.message.contains(&sib_s)));
-        assert!(matches!(gp, SeedTry::Refused(e) if e.message.contains(&sib_s)));
-        assert!(matches!(gn, SeedTry::Fallback(_)));
+        assert!(is_ref(tg(to_e).await, &sib_s));
+        assert!(is_ref(tg(gio(K::PermissionDenied)).await, &sib_s));
+        assert!(matches!(tg(gio(K::NotFound)).await, SeedTry::Fallback(_)));
         // Stored seed refusal on retry/resume stops without URL clone and keeps local_repo.
         let (pid, sb) = (ProjectId::new(), base.join("stored."));
         let (mp, n) = (k.deps.paths.mirror(pid), CompactString::from("stored"));
@@ -5050,11 +5044,8 @@ mod tests {
     async fn unix_try_seed_keeps_url_fallback_on_permission_and_invalid_input() {
         let (p, u) = (Path::new("/tmp/seed"), "https://example.invalid/repo.git");
         let pd = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        let (ok, no, nop) = (
-            |d| async move { Ok(d) },
-            |_| async { panic!() },
-            || async {},
-        );
+        let (ok, nop) = (|d| async move { Ok(d) }, || async {});
+        let no = |_| async { panic!() };
         let perm = Inner::try_seed_with(u, p, |_| async { Err(pd()) }, no, nop).await;
         assert!(matches!(perm, SeedTry::Fallback(_)));
         let tg = |g| Inner::try_seed_with(u, p, ok, |_| async { Err(SeedError::Git(g)) }, nop);
