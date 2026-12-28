@@ -17,7 +17,8 @@ use crate::ctx::Ctx;
 use crate::out::{Table, clip, json, line};
 use crate::resolve;
 
-const UNSUPPORTED: &str = "this fleetd cannot schedule sends; update it";
+const UNSUPPORTED: &str =
+    "this older fleetd cannot schedule sends; it works after the person restarts Fleet";
 
 fn require_feature(client: &Client) -> Result<()> {
     if !client.manifest().has_feature(feature::SCHEDULED_SENDS) {

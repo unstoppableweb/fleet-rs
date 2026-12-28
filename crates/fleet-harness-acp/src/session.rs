@@ -85,7 +85,7 @@ use fleet_core::handoff::HeldSettings;
 use fleet_core::model::{NativeRef, PermissionMode};
 use fleet_core::question::QuestionDelivery;
 use fleet_core::{ItemId, OperationId, RequestId, TurnId};
-use fleet_harness::acp::{AcpExit, AcpFailure, AcpWork};
+use fleet_harness::acp::{AcpExit, AcpFailure, AcpWork, SESSION_UNLISTED};
 use fleet_harness::attachments::{self, InlineImage};
 use fleet_harness::sink::{HarnessEvent, ModelChoiceFence, ModelReportOrigin};
 use fleet_harness::spi::{OpenCheck, StartVerdict, check_admission};
@@ -1970,6 +1970,14 @@ impl Shared {
         (outcome, dispatched)
     }
 
+    /// Takes the secrets of the session out of a message with an id of the agent.
+    fn clean(&self, mut text: String) -> String {
+        if let Some(publications) = &self.conn.publications {
+            publications.redact(&mut text);
+        }
+        text
+    }
+
     fn cancel_turn(&self) {
         self.cancel_running(&mut self.turns.lock());
     }
@@ -2100,18 +2108,20 @@ fn map_rpc_error(
     method: &str,
     caps: &AgentCaps,
 ) -> HarnessError {
-    if agent_client_protocol::is_connection_terminated(error)
-        || agent_client_protocol::is_incoming_transport_closed(error)
-    {
+    if crate::connection::connection_closed(error) {
         return HarnessError::Closed;
     }
-    if caps.routed && error.code != ErrorCode::AUTH_REQUIRED {
-        return HarnessError::Protocol(crate::connection::routed_rpc_error(
-            method,
-            error.code.into(),
-        ));
-    }
-    if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
+    let code = error.code.into();
+    let text = crate::connection::agent_message(&error.message);
+    if caps.routed {
+        let message = crate::connection::routed_rpc_error(method, code);
+        if error.code == ErrorCode::AUTH_REQUIRED {
+            let hint = caps.login_hint.as_deref().unwrap_or("Sign in again.");
+            HarnessError::Auth(format!("Authentication required; {message}; {hint}"))
+        } else {
+            HarnessError::Protocol(message)
+        }
+    } else if error.code == ErrorCode::AUTH_REQUIRED {
         let methods = if caps.auth_methods.is_empty() {
             "none listed".to_owned()
         } else {
@@ -2126,21 +2136,36 @@ fn map_rpc_error(
             .as_deref()
             .map(|h| format!("; {h}"))
             .unwrap_or_default();
-        return HarnessError::Auth(format!(
+        HarnessError::Auth(format!(
             "the agent requires authentication ({}); available methods: {methods}{hint}",
-            if caps.routed {
-                crate::connection::routed_rpc_error(method, error.code.into())
-            } else {
-                fleet_core::private_paths::hide(&error.message)
-            }
-        ));
+            fleet_core::private_paths::hide(text)
+        ))
+    } else {
+        HarnessError::Protocol(format!(
+            "{method}: {} (code {code})",
+            fleet_core::private_paths::hide(text)
+        ))
     }
-    // The agent's text reaches session events: no private path.
+}
+
+/// Types a failed request of an open. A local cancel (-32800) is no refusal.
+fn agent_refused(error: HarnessError) -> HarnessError {
+    match error {
+        HarnessError::Protocol(m) if !m.ends_with("(code -32800)") => HarnessError::AgentRefused(m),
+        other => other,
+    }
+}
+
+/// Names the requested mode, never the agent's. `is_fleet_reason` accepts the start.
+fn no_mode(mode: PermissionMode) -> HarnessError {
     HarnessError::Protocol(format!(
-        "{method}: {} (code {})",
-        fleet_core::private_paths::hide(&error.message),
-        i32::from(error.code)
+        "ACP agent has no mode for the permission mode {mode:?}. Choose another permission mode."
     ))
+}
+
+fn invalid_routed_reply(method: &str, caps: &AgentCaps) -> HarnessError {
+    let error = agent_client_protocol::Error::invalid_params();
+    map_rpc_error(&error, method, caps)
 }
 
 fn live_close_rpc_failure(dispatched: bool, error: &agent_client_protocol::Error) -> AcpFailure {
@@ -2164,7 +2189,9 @@ fn restore_failure(error: &HarnessError) -> AcpFailure {
         HarnessError::Auth(_) => "ACP restore requires authentication",
         HarnessError::Timeout(_) => "ACP restore reply timed out",
         HarnessError::Closed | HarnessError::Io(_) => "ACP restore transport closed",
-        HarnessError::Protocol(_) => "ACP restore did not receive a valid success reply",
+        HarnessError::Protocol(_) | HarnessError::AgentRefused(_) => {
+            "ACP restore did not receive a valid success reply"
+        }
         _ => "ACP restore was not confirmed",
     };
     AcpFailure {
@@ -2297,7 +2324,8 @@ async fn listed(launch: &Launch, id: &str) -> Result<Option<bool>, HarnessError>
             &launch.caps,
             request.block_task(),
         )
-        .await?;
+        .await
+        .map_err(agent_refused)?;
         if page.sessions.iter().any(|s| s.session_id.0.as_ref() == id) {
             return Ok(Some(true));
         }
@@ -2350,7 +2378,8 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
         &launch.caps,
         request.block_task(),
     )
-    .await?;
+    .await
+    .map_err(agent_refused)?;
     let variants = reply
         .pointer("/models/availableModels")
         .and_then(serde_json::Value::as_array)
@@ -2361,11 +2390,14 @@ async fn rpc_with_variants<R: serde::de::DeserializeOwned>(
         })
         .unwrap_or_default();
     let reply = serde_json::from_value(reply).map_err(|error| {
+        if launch.caps.routed {
+            return agent_refused(invalid_routed_reply(method, &launch.caps));
+        }
         let mut message = format!("{method}: {error}");
         if let Some(publications) = &launch.conn.publications {
             publications.redact(&mut message);
         }
-        HarnessError::Protocol(message)
+        HarnessError::AgentRefused(message)
     })?;
     if let Some(restore) = restore {
         restore.slot.confirm_restore();
@@ -2381,6 +2413,7 @@ struct Launch {
     owner: fleet_core::SessionId,
     build_check: Option<OpenCheck>,
     open_check: Option<OpenCheck>,
+    authority: Option<AuthorityEpoch>,
     conn: Arc<Connection>,
     cx: Cx,
     caps: AgentCaps,
@@ -2602,6 +2635,10 @@ fn stall_action(shared: &Arc<Shared>, stalled: watch::Sender<bool>) -> StallActi
     let shared = Arc::downgrade(shared);
     Arc::new(move |token| {
         if let Some(shared) = shared.upgrade() {
+            tracing::warn!(
+                session = %shared.owner,
+                "session input backlog exceeded its bounds; dropping its route"
+            );
             drop(shared.start_stalled_close(token));
         }
         stalled.send_replace(true);
@@ -2697,6 +2734,7 @@ pub(crate) async fn open(
         owner: spec.session,
         build_check: spec.check_open.clone(),
         open_check: spec.launch_check(),
+        authority: spec.open_authority.as_ref().map(|(epoch, _)| epoch.clone()),
         cx: up.cx.clone(),
         caps: up.caps.clone(),
         agent: Arc::clone(&conn.agent),
@@ -3068,7 +3106,7 @@ pub(crate) async fn open(
                     Some(true) => {}
                     Some(false) => {
                         let error = HarnessError::Protocol(format!(
-                            "the agent does not know session `{id}` (it is not in session/list); \
+                            "{SESSION_UNLISTED} (it is not in session/list); \
                              restoring it would start an empty conversation"
                         ));
                         return Err(if verify_load {
@@ -3089,7 +3127,7 @@ pub(crate) async fn open(
                         Severity::Warning,
                         "session_unchecked",
                         format!(
-                            "session `{id}` was not found in the first {LIST_PAGES} pages of \
+                            "the session was not found in the first {LIST_PAGES} pages of \
                              session/list; restoring it unchecked"
                         ),
                     ))),
@@ -3191,6 +3229,15 @@ pub(crate) async fn open(
     );
     if !selects_known {
         advertised.selects = None;
+    }
+    // Only the shown names: a choice sends the agent's own id.
+    let models = advertised.models.iter_mut().map(|model| &mut model.name);
+    let selects = advertised.selects.iter_mut().flatten().flat_map(|select| {
+        let values = select.values.iter_mut().map(|value| &mut value.name);
+        std::iter::once(&mut select.name).chain(values)
+    });
+    for name in models.chain(selects) {
+        *name = session.shared.clean(std::mem::take(name));
     }
     let _ = session.shared.opened.set(advertised);
     let native = session.native_ref();
@@ -3492,7 +3539,6 @@ async fn fork_session(
     } = dispatch;
     let additional = sent_dirs_blocking(dirs).await?;
     guard.confirm_ingress()?;
-    check_admission(launch.open_check.as_ref())?;
     let request = ForkSessionRequest::new(source.to_owned(), cwd.to_path_buf())
         .additional_directories(additional)
         .mcp_servers(mcp_servers)
@@ -3505,14 +3551,41 @@ async fn fork_session(
     let open_timeout = launch.tuning.new_session_timeout;
     let close_timeout = launch.tuning.close_timeout;
     let sink = launch.sink.clone();
+    let ingress = guard.ingress_check();
+    let admission = launch.open_check.clone();
+    let authority = launch.authority.clone();
+    let dirs = dirs.to_vec();
+    let deadline = guard.deadline();
+    let (refuse, mut refusal) = oneshot::channel();
     let (deliver, received) = oneshot::channel();
     tokio::spawn(async move {
+        let ready = tokio::time::timeout_at(deadline, async {
+            sent_dirs_blocking(&dirs).await?;
+            if let Some(admit) = admission {
+                tokio::task::spawn_blocking(move || check_admission(Some(&admit)))
+                    .await
+                    .map_err(|e| HarnessError::Unavailable(format!("open check: {e}")))??;
+            }
+            Ok::<_, HarnessError>(())
+        })
+        .await
+        .unwrap_or(Err(HarnessError::Timeout("ACP provisional ingress")));
+        if let Err(error) = ready {
+            let _ = deliver.send(Err(error));
+            return;
+        }
         let _handoff = if let Some(bridge) = &bridge {
-            let Some(ticket) = bridge.track_fork(request.raw_id(), proof) else {
+            let check = (ingress, authority, refuse);
+            let Some(ticket) = bridge.track_fork(request.raw_id(), proof, check) else {
                 let _ = deliver.send(Err(HarnessError::Closed));
                 return;
             };
             Some(ticket)
+        } else if let Err(error) =
+            ingress().and_then(|()| AuthorityEpoch::check(authority.as_ref()))
+        {
+            let _ = deliver.send(Err(error));
+            return;
         } else if proof.start() {
             None
         } else {
@@ -3558,8 +3631,19 @@ async fn fork_session(
             .await;
         }
     });
-    let (response, slot) = tokio::time::timeout(open_timeout, received)
-        .await
+    // A refused request was never sent, so its RPC result adds nothing.
+    let reply = async {
+        tokio::select! {
+            biased;
+            Ok(error) = &mut refusal => Ok(Err(error)),
+            reply = received => reply,
+        }
+    };
+    let result = tokio::time::timeout(open_timeout, reply).await;
+    if let Ok(error) = refusal.try_recv() {
+        return Err(error);
+    }
+    let (response, slot) = result
         .map_err(|_| HarnessError::Timeout("session/fork"))?
         .map_err(|_| HarnessError::Closed)??;
     Ok((
@@ -4263,6 +4347,7 @@ fn check_mode_reply(
     options: &[SessionConfigOption],
     config_id: &str,
     target: &str,
+    caps: &AgentCaps,
 ) -> Result<(), HarnessError> {
     let returned = options
         .iter()
@@ -4273,6 +4358,7 @@ fn check_mode_reply(
         });
     match returned {
         Some(value) if value == target => Ok(()),
+        _ if caps.routed => Err(invalid_routed_reply("session/set_config_option", caps)),
         Some(value) => Err(HarnessError::Protocol(format!(
             "the agent reports mode `{value}` after a switch to `{target}`"
         ))),
@@ -4696,7 +4782,7 @@ fn mode_request(
                     sent.block_task(),
                 )
                 .await?;
-                check_mode_reply(&response.config_options, &config_id, &target)
+                check_mode_reply(&response.config_options, &config_id, &target, &caps)
             })
         }
         ModeKind::None => Box::pin(async {
@@ -4787,12 +4873,7 @@ impl AcpSession {
                     "the agent exposes no session modes",
                 ));
             }
-            ModePlan::Unmapped => {
-                return Err(HarnessError::Protocol(format!(
-                    "no agent mode matches {mode:?} (agent offers: {})",
-                    surface.available.join(", ")
-                )));
-            }
+            ModePlan::Unmapped => return Err(no_mode(mode)),
         };
         let (reply, mut applied) = oneshot::channel();
         #[cfg(feature = "test-support")]
@@ -4925,7 +5006,7 @@ impl AcpSession {
                         modes.confirmed = Some(target);
                         Ok(())
                     }
-                    Err(error) if enforce => Err(error),
+                    Err(error) if enforce => Err(agent_refused(error)),
                     Err(error) => {
                         // Doubt at open: no automatic authority.
                         shared.turns.lock().withdraw();
@@ -4961,22 +5042,13 @@ impl AcpSession {
                 }
             },
             ModePlan::Unmapped => {
-                let offered = surface.available.join(", ");
                 let current = surface
                     .current
                     .as_deref()
                     .and_then(|id| classify_mode(&shared.agent.mode_overrides, id));
                 match want {
-                    PermissionMode::FullAccess if enforce => Err(HarnessError::Protocol(format!(
-                        "no agent mode matches Ask, which FullAccess runs on for this agent \
-                         (agent offers: {offered})"
-                    ))),
-                    PermissionMode::AcceptEdits | PermissionMode::Plan => {
-                        Err(HarnessError::Protocol(format!(
-                            "no agent mode matches {want:?}, so it cannot be enforced \
-                             (agent offers: {offered})"
-                        )))
-                    }
+                    PermissionMode::FullAccess if enforce => Err(no_mode(want)),
+                    PermissionMode::AcceptEdits | PermissionMode::Plan => Err(no_mode(want)),
                     // Unknown mode names are not evidence of autonomy; a mode
                     // we recognise as more permissive is.
                     PermissionMode::Ask
@@ -4985,19 +5057,15 @@ impl AcpSession {
                             Some(PermissionMode::AcceptEdits | PermissionMode::FullAccess)
                         ) =>
                     {
-                        Err(HarnessError::Protocol(format!(
-                            "no agent mode matches Ask and the agent is already in the more \
-                             permissive mode `{}` (agent offers: {offered})",
-                            surface.current.as_deref().unwrap_or("?")
-                        )))
+                        Err(HarnessError::Protocol(
+                            "ACP agent has no mode for the permission mode Ask. The agent is already in a more permissive mode."
+                                .into(),
+                        ))
                     }
                     _ => {
                         // Doubt at open: no automatic authority.
                         shared.turns.lock().withdraw();
-                        warn(
-                            "permission_mode_unmapped",
-                            format!("no agent mode matches {want:?} (agent offers: {offered})"),
-                        );
+                        warn("permission_mode_unmapped", no_mode(want).to_string());
                         if let Some(actual) = current.filter(|c| *c != want) {
                             shared.record_mode(actual);
                             events.push(HarnessEvent::PermissionMode(actual));
@@ -5028,6 +5096,7 @@ impl AcpSession {
         let cancel = prepared.cancellation_handle();
         let state = (permit, done, select.clone(), id, target.to_owned());
         let slot = Arc::new(Mutex::new(Some(state)));
+        let mode_caps = shared.caps.clone();
         let complete = move |result: Result<Vec<SessionConfigOption>, HarnessError>| {
             let Some((permit, done, select, id, target)) = slot.lock().take() else {
                 return false;
@@ -5042,7 +5111,7 @@ impl AcpSession {
                 permit.send(Inbound::Cmd(Cmd::SettingApplied(setting)));
             } else {
                 let result = result.and_then(|mut values| {
-                    let checked = check_mode_reply(&values, &id.0, &target);
+                    let checked = check_mode_reply(&values, &id.0, &target, &mode_caps);
                     let offered = isolate(&mut values, &select);
                     permit.send(Inbound::Cmd(Cmd::SelectOffer(offered)));
                     checked.map(|()| values)
@@ -5117,6 +5186,7 @@ impl AcpSession {
         events: &mut Vec<HarnessEvent>,
     ) -> Result<(), HarnessError> {
         let mut warn = |code: &str, message: String| {
+            let message = self.shared.clean(message);
             events.push(HarnessEvent::Event(notice_event(
                 Severity::Warning,
                 code,
@@ -5246,11 +5316,16 @@ impl AcpSession {
                             ConfirmationFailure::Rejected
                         },
                         setting: Some(*setting),
-                        reason: format!(
-                            "the agent answered with {} `{}`, not `{requested}`",
-                            setting.noun(),
-                            now.unwrap_or("unknown")
-                        ),
+                        reason: if self.shared.caps.routed {
+                            invalid_routed_reply("session/set_config_option", &self.shared.caps)
+                                .to_string()
+                        } else {
+                            format!(
+                                "the agent answered with {} `{}`, not `{requested}`",
+                                setting.noun(),
+                                now.unwrap_or("unknown")
+                            )
+                        },
                     });
                 }
             }
@@ -5335,6 +5410,10 @@ impl AcpSession {
                     },
                 })
             })
+            .map_err(|mut error| {
+                error.reason = self.shared.clean(error.reason);
+                error
+            })
     }
 
     async fn confirm_startup_effort(
@@ -5366,6 +5445,7 @@ impl AcpSession {
     fn refuse(&self, why: &str, hold: bool) -> HarnessError {
         let mut options = self.shared.options.lock();
         let text = options.refusal(why, hold || options.hold.is_some());
+        let text = self.shared.clean(text);
         let mut events = vec![HarnessEvent::Event(notice_event(
             Severity::Error,
             "prompt_refused",
@@ -5389,10 +5469,10 @@ impl AcpSession {
         // Not `Unsupported`: that asks the daemon for a restart, which would
         // not make the agent offer it.
         let choice = what.find(&options.values, value).ok_or_else(|| {
-            HarnessError::Protocol(format!(
+            HarnessError::Protocol(self.shared.clean(format!(
                 "the agent offers no {} matching `{value}`",
                 what.noun()
-            ))
+            )))
         })?;
         if !choice.is_current {
             self.send_choice(&mut options, what, &choice, None);
@@ -6466,6 +6546,7 @@ impl HarnessSession for AcpSession {
                     "the agent did not take {asked}: {why}; prompts are refused until a model \
                      or effort is chosen"
                 );
+                let message = shared.clean(message);
                 let events = vec![
                     HarnessEvent::Event(notice_event(
                         Severity::Error,
@@ -6824,7 +6905,9 @@ fn steer_receipt(result: &PromptResult) -> Result<(), HarnessError> {
                 }
                 Some("not_started") => "The turn had not started when the steer arrived.",
                 Some("cancelled") => "The turn was cancelled.",
-                Some("full") => "The steer queue was full.",
+                Some("full") => {
+                    "not sent; too many messages wait for this turn; send it again later"
+                }
                 _ => return Err(steer_unknown()),
             };
             return Err(HarnessError::Unavailable(message.into()));
@@ -7268,7 +7351,19 @@ impl Actor {
     }
 
     fn on_update(&mut self, raw: &serde_json::Value, progress: &mut bool) {
-        if let Ok(update) = SessionUpdate::deserialize(raw) {
+        if let Ok(mut update) = SessionUpdate::deserialize(raw) {
+            // The text of a routed agent can hold data of its endpoint.
+            if self.shared.caps.routed
+                && let SessionUpdate::Notice(notice) = &mut update
+            {
+                let what = match notice.severity {
+                    acp::NoticeSeverity::Error => "reported an error",
+                    _ => "sent a notice",
+                };
+                notice.title =
+                    format!("The agent {what}. Fleet does not show its text for this session.");
+                notice.description = None;
+            }
             match &update {
                 SessionUpdate::AgentMessageChunk(_)
                 | SessionUpdate::AgentThoughtChunk(_)
@@ -7332,7 +7427,11 @@ impl Actor {
                 .iter()
                 .any(|command| matches!(command.name.trim(), "compact" | "/compact"));
         }
-        self.pending_commands = Some(commands_report(update));
+        let (report, left_out) = commands_report(update, |text| self.shared.clean(text.to_owned()));
+        self.pending_commands = Some(report);
+        if left_out > 0 {
+            tracing::warn!(left_out, "commands left out: the name holds a secret");
+        }
     }
 
     async fn on_inbound(&mut self, msg: Inbound, progress: &mut bool) -> Flow {
@@ -7397,6 +7496,7 @@ impl Actor {
                 native_id: None,
                 parent: None,
                 order: None,
+                hosted_message_id: None,
             },
         });
     }
@@ -7880,6 +7980,7 @@ impl Actor {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         });
     }
@@ -8651,15 +8752,16 @@ impl Actor {
             // cancel; that is still an interruption.
             Err(_) if active.cancelled => (TurnOutcome::Interrupted, None),
             Err(error) => {
-                let message = if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
+                let message = if self.shared.caps.routed {
+                    map_rpc_error(&error, "session/prompt", &self.shared.caps).to_string()
+                } else if error.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
                     match &self.shared.caps.login_hint {
                         Some(hint) => format!("the agent requires authentication; {hint}"),
                         None => "the agent requires authentication".to_owned(),
                     }
-                } else if self.shared.conn.key.routed {
-                    "session/prompt failed".to_owned()
                 } else {
-                    format!("session/prompt failed: {}", error.message)
+                    let text = crate::connection::agent_message(&error.message);
+                    format!("session/prompt failed: {text}")
                 };
                 // The final text reaches the `TurnEnded` event: the agent's
                 // message and the login hint (built from the executable's
@@ -8738,7 +8840,7 @@ impl Actor {
         };
         tracing::warn!(
             agent = %self.shared.agent.id,
-            session = %self.shared.acp_id.0,
+            session = %self.shared.owner,
             "agent did not end the turn after session/cancel; ending it as interrupted"
         );
         self.end_turn(turn, TurnOutcome::Interrupted, None).await
@@ -8925,7 +9027,7 @@ impl Actor {
             }
             // Logged, never queued: the sink may be the thing that is stuck.
             tracing::warn!(
-                session = %self.shared.acp_id.0,
+                session = %self.shared.owner,
                 timed_out = drained.is_err(),
                 "session teardown did not finish its queue; requests still queued were cancelled"
             );
@@ -10331,6 +10433,13 @@ mod tests {
     /// absolute path into session events.
     #[test]
     fn agent_errors_hide_private_paths() {
+        for text in ["/mock home/試/private", "mock-credential-試-value"] {
+            let prefix = text.split_once('試').unwrap().0;
+            let message = format!("{}{text}", " ".repeat(4095 - prefix.len()));
+            let error = agent_client_protocol::Error::new(-32000, message);
+            let mapped = map_rpc_error(&error, "session/prompt", &AgentCaps::default()).to_string();
+            assert!(mapped.contains("message too long") && !mapped.contains(prefix));
+        }
         let Some(home) = std::env::var("HOME").ok().filter(|h| h.len() > 1) else {
             return;
         };

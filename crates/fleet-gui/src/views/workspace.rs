@@ -135,6 +135,7 @@ impl Workspace {
         // Views ask for an overlay through the state; build it here, where
         // there is a window to focus into.
         let overlays = cx.observe_in(&state, window, |this, state, window, cx| {
+            state.update(cx, |s, cx| s.sync_refresh(window.is_visible(), false, cx));
             if let Some(request) = state.update(cx, |s, _| s.overlay.take()) {
                 this.open_overlay(request, window, cx);
             }
@@ -144,6 +145,16 @@ impl Workspace {
             if state.read(cx).focus_composer.is_some() {
                 cx.defer_in(window, Self::route_composer_focus);
             }
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.state
+                    .update(cx, |s, cx| s.sync_refresh(window.is_visible(), true, cx));
+            }
+        });
+        let visibility = cx.observe_window_visibility(window, |this, visible, _, cx| {
+            this.state
+                .update(cx, |s, cx| s.sync_refresh(visible.is_visible(), false, cx));
         });
 
         // When whatever had the keyboard leaves the tree (an overlay closed,
@@ -170,7 +181,7 @@ impl Workspace {
             overlay: None,
             handoff: None,
             refocus: None,
-            _subscriptions: vec![appearance, overlays, focus_lost],
+            _subscriptions: vec![appearance, overlays, focus_lost, activation, visibility],
         }
     }
 

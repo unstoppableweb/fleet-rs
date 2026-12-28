@@ -1411,8 +1411,16 @@ impl Client {
         {
             return Err(ClientError::Daemon(fleet_protocol::ProtoError::new(
                 fleet_protocol::ErrorCode::Unsupported,
-                "the daemon does not support --allow-unrelated-history; install the new build and run `fleet daemon restart`",
+                "this older daemon does not support --allow-unrelated-history; it works after the person restarts Fleet",
             )));
+        }
+        if matches!(body, RequestBody::RemoveProject { force: true, .. })
+            && !self.manifest().has_feature(feature::REMOVE_PROJECT_FORCE)
+        {
+            // An older daemon would ignore it and remove without the check.
+            return Err(ClientError::Unsupported {
+                method: feature::REMOVE_PROJECT_FORCE,
+            });
         }
         let uses_worktree_reuse = match body {
             RequestBody::RecycleWorktree { .. }
@@ -1531,7 +1539,7 @@ impl Client {
             {
                 return Err(ClientError::Daemon(
                     fleet_protocol::ProtoError::unsupported(
-                        "the daemon lacks send_turn.options for if_state/steer; rebuild and restart fleetd",
+                        "this older daemon lacks send_turn.options for if_state/steer; they work after the person restarts Fleet",
                     ).with_unsupported_feature(fleet_protocol::handshake::feature::SEND_TURN_OPTIONS),
                 ));
             }
@@ -1542,7 +1550,7 @@ impl Client {
             {
                 return Err(ClientError::Daemon(
                     fleet_protocol::ProtoError::unsupported(
-                        "the daemon cannot enforce if_busy for sends; rebuild and restart fleetd",
+                        "this older daemon cannot enforce if_busy for sends; it works after the person restarts Fleet",
                     )
                     .with_unsupported_feature(
                         fleet_protocol::handshake::feature::QUEUED_TURN_REPLIES,

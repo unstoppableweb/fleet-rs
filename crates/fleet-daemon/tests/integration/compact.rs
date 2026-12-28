@@ -30,8 +30,7 @@ use fleet_protocol::response::ResponseBody;
 use fleet_store::broker_delivery::{OwnerPhase, owner_snapshot};
 
 #[cfg(unix)]
-#[path = "../../../fleet/tests/fixtures/steer_agent.rs"]
-mod steer_agent;
+use crate::steer_agent;
 
 const WAIT: Duration = Duration::from_secs(20);
 /// A turn that runs for about two seconds.

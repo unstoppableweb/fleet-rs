@@ -83,9 +83,18 @@ impl Ctx {
 
     /// Connects, starting the daemon if none is running.
     pub(crate) async fn client(&self) -> Result<Client> {
-        self.client_with_spawn_status()
-            .await
-            .map(|(client, _)| client)
+        let (client, status) = self.client_with_spawn_status().await?;
+        if cfg!(windows)
+            && status.connected_to_spawned()
+            && tokio::time::timeout(std::time::Duration::from_secs(2), client.daemon_status())
+                .await
+                .is_ok_and(|r| r.is_ok_and(|s| s.in_job))
+        {
+            crate::out::note(
+                "fleetd runs in this window's job; it can end when you close this window.",
+            );
+        }
+        Ok(client)
     }
 
     /// Connects, starting the daemon if none is running, and reports whether

@@ -40,6 +40,7 @@ use parking_lot::{Condvar, Mutex};
 #[cfg(not(windows))]
 use tokio::process::Command;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
+use tokio::sync::oneshot;
 
 use crate::gate::Gate;
 
@@ -55,6 +56,10 @@ pub enum ReaperKind {
     /// Always the portable path (`SIGCHLD`-driven on macOS). Named for the
     /// `tokio::process` path it replaced (ignored on Windows).
     Tokio,
+    #[cfg(feature = "test-support")]
+    FailRegistration,
+    #[cfg(feature = "test-support")]
+    MissingStdout,
 }
 
 impl ReaperKind {
@@ -124,6 +129,13 @@ impl Leader {
             Self::Kqueue(waiter) => waiter.wait().await,
         }
     }
+
+    /// Releases the Windows Job Object retained during post-exit stderr drain.
+    #[cfg(windows)]
+    pub(crate) fn release_drain_job(&mut self) {
+        let Self::Windows(leader) = self;
+        leader.release_drain_job();
+    }
 }
 
 /// A leader on the portable path: fleet holds the `std` child and reaps it
@@ -131,7 +143,7 @@ impl Leader {
 #[cfg(unix)]
 pub(crate) struct PolledLeader {
     /// `None` once reaped: nothing is left to kill or reap.
-    child: Option<std::process::Child>,
+    child: Option<RawChild>,
     gate: Arc<Gate>,
     exit: exit_watch::ExitWatch,
 }
@@ -282,7 +294,7 @@ fn reap_with(
     start: impl FnOnce(ReapWorker) -> io::Result<()>,
 ) {
     if owned {
-        let _ = child.kill();
+        let _ = child.process.kill();
     }
     if keep_after_try_wait(&child.try_wait()) {
         hub.enqueue(child, owned, start);
@@ -303,7 +315,7 @@ fn reap_dropped_child(child: RawChild, owned: bool) {
 /// then reaps it.
 #[cfg(unix)]
 fn kill_and_reap(mut child: RawChild) {
-    let _ = child.kill();
+    let _ = child.process.kill();
     let _ = child.wait();
 }
 
@@ -514,24 +526,90 @@ mod exit_watch {
     }
 }
 
+#[derive(Debug)]
+pub struct Started {
+    pub pid: u32,
+    pub start: Option<crate::StartTime>,
+    pub reaped: oneshot::Receiver<ExitStatus>,
+}
+
 #[cfg(unix)]
-type RawChild = std::process::Child;
+pub(crate) struct RawChild {
+    process: std::process::Child,
+    proof: Option<oneshot::Sender<ExitStatus>>,
+}
+
+#[cfg(unix)]
+impl RawChild {
+    fn new(process: std::process::Child, notify: Option<oneshot::Sender<Started>>) -> Self {
+        let proof = notify.map(|notify| {
+            let (proof, reaped) = oneshot::channel();
+            let pid = process.id();
+            let start = crate::process_start_time(pid);
+            let _ = notify.send(Started { pid, start, reaped });
+            proof
+        });
+        Self { process, proof }
+    }
+
+    fn id(&self) -> u32 {
+        self.process.id()
+    }
+
+    fn report(&mut self, status: Option<ExitStatus>) {
+        if let Some(status) = status
+            && let Some(proof) = self.proof.take()
+        {
+            let _ = proof.send(status);
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.process.wait()?;
+        self.report(Some(status));
+        Ok(status)
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.process.try_wait()?;
+        self.report(status);
+        Ok(status)
+    }
+}
+
 #[cfg(not(any(unix, windows)))]
 type RawChild = tokio::process::Child;
 
 /// Starts the child without registering its pipes or waiting for its exit.
 #[cfg(not(windows))]
-pub(crate) fn start(cmd: &mut Command) -> io::Result<RawChild> {
+pub(crate) fn start(
+    cmd: &mut Command,
+    notify: &mut Option<oneshot::Sender<Started>>,
+) -> io::Result<RawChild> {
     #[cfg(unix)]
-    return cmd.as_std_mut().spawn();
+    return Ok(RawChild::new(cmd.as_std_mut().spawn()?, notify.take()));
     #[cfg(not(unix))]
-    cmd.spawn()
+    {
+        let _ = notify;
+        cmd.spawn()
+    }
 }
 
 /// Registers the pipes and arranges for the child's exit to be observed.
 /// Must be called inside a Tokio runtime and without the environment lock.
 #[cfg(not(windows))]
 pub(crate) fn register(child: RawChild, kind: ReaperKind) -> io::Result<Spawned> {
+    #[cfg(all(unix, feature = "test-support"))]
+    if let ReaperKind::FailRegistration | ReaperKind::MissingStdout = kind
+        && child.proof.is_some()
+    {
+        let mut child = child;
+        if let Some(mut pipe) = child.process.stdout.take() {
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        }
+        FAIL_PIPE.set(kind == ReaperKind::FailRegistration);
+        return register_polled(child);
+    }
     #[cfg(target_os = "macos")]
     if kind == ReaperKind::Auto
         && let Some(reaper) = kqueue::global()
@@ -548,7 +626,9 @@ type Pipes = (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>);
 
 #[cfg(unix)]
 fn cleanup_registration(mut child: RawChild, owned: bool) {
-    if owned {
+    if child.proof.is_some() {
+        reap_dropped_child(child, owned);
+    } else if owned {
         kill_and_reap(child);
     } else if keep_after_try_wait(&child.try_wait()) {
         reap_dropped_child(child, false);
@@ -572,7 +652,7 @@ fn registration_cleanup_respects_ownership() {
         let stdin = child.stdin.take().expect("hold stdin open");
         let (done, finished) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            cleanup_registration(child, owned_by_handle(state));
+            cleanup_registration(RawChild::new(child, None), owned_by_handle(state));
             let _ = done.send(child_state(pid));
         });
         let observed = finished.recv_timeout(Duration::from_secs(1));
@@ -610,7 +690,7 @@ fn deferred_fixture() -> (RawChild, std::process::ChildStdin) {
         .spawn()
         .expect("start fixture");
     let stdin = child.stdin.take().expect("hold stdin open");
-    (child, stdin)
+    (RawChild::new(child, None), stdin)
 }
 
 #[cfg(unix)]
@@ -628,7 +708,7 @@ fn isolated_reaper_falls_back_when_worker_cannot_start() {
         let fail = |_: ReapWorker| Err(io::ErrorKind::Other.into());
         let (mut owned, _input) = deferred_fixture();
         let owned_pid = owned.id();
-        owned.kill().unwrap();
+        owned.process.kill().unwrap();
         // Exercise enqueue directly: the fast path might reap the killed child.
         failed.enqueue(owned, true, fail);
         assert_eq!(child_state(owned_pid), ChildState::NotOurs);
@@ -733,15 +813,29 @@ fn non_echild_wait_error_retains_handle() {
     );
 }
 
+#[cfg(all(any(test, feature = "test-support"), unix))]
+thread_local! {
+    pub(crate) static FAIL_PIPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    pub(crate) static DRAIN: std::cell::Cell<Option<oneshot::Receiver<()>>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(unix)]
 fn register_pipes(mut child: RawChild) -> io::Result<(RawChild, Pipes)> {
     // Wrapping the pipes registers them with the reactor and can fail; the
     // child must not be left running unwatched when it does.
+    let stdin = child.process.stdin.take();
+    let stdout = child.process.stdout.take();
+    let stderr = child.process.stderr.take();
     let pipes = (|| -> io::Result<Pipes> {
+        #[cfg(any(test, feature = "test-support"))]
+        if FAIL_PIPE.replace(false) {
+            return Err(io::ErrorKind::Other.into());
+        }
         Ok((
-            child.stdin.take().map(ChildStdin::from_std).transpose()?,
-            child.stdout.take().map(ChildStdout::from_std).transpose()?,
-            child.stderr.take().map(ChildStderr::from_std).transpose()?,
+            stdin.map(ChildStdin::from_std).transpose()?,
+            stdout.map(ChildStdout::from_std).transpose()?,
+            stderr.map(ChildStderr::from_std).transpose()?,
         ))
     })();
     match pipes {
@@ -825,7 +919,7 @@ mod kqueue {
     use tokio::sync::oneshot;
 
     use super::exit_watch::{Exit as Seen, classify};
-    use super::{Leader, Spawned};
+    use super::{Leader, RawChild, Spawned};
 
     /// Takes the entry under `pid` out of `table` only if `matches` says it
     /// is the one meant (its entry id). Any other entry stays.
@@ -865,7 +959,7 @@ mod kqueue {
     struct Entry {
         /// Distinguishes this child from a later one that reuses its pid.
         id: u64,
-        child: std::process::Child,
+        child: RawChild,
         /// Closed (and the group swept) before `child` is reaped.
         gate: Arc<Gate>,
         tx: oneshot::Sender<Exit>,
@@ -922,10 +1016,7 @@ mod kqueue {
         Ok(fd)
     }
 
-    pub(super) fn register(
-        child: std::process::Child,
-        reaper: &'static Reaper,
-    ) -> io::Result<Spawned> {
+    pub(super) fn register(child: RawChild, reaper: &'static Reaper) -> io::Result<Spawned> {
         let (child, (stdin, stdout, stderr)) = super::register_pipes(child)?;
         let pid = child.id();
         let gate = Arc::new(Gate::new(pid));
@@ -956,7 +1047,7 @@ mod kqueue {
         /// Takes ownership of `child` and returns the waiter for its exit.
         ///
         /// Never blocks: the worst case is a thread spawn.
-        fn watch(&'static self, child: std::process::Child, gate: Arc<Gate>) -> Waiter {
+        fn watch(&'static self, child: RawChild, gate: Arc<Gate>) -> Waiter {
             let waiter = self.adopt(child, gate);
             let (pid, id) = (waiter.pid, waiter.id);
             let handed_off = match self.register(pid, id) {
@@ -988,8 +1079,8 @@ mod kqueue {
 
         /// Puts `child` in the table under a fresh id and returns its waiter.
         /// Registers nothing with kqueue.
-        fn adopt(&'static self, child: std::process::Child, gate: Arc<Gate>) -> Waiter {
-            let pid = Pid::from_child(&child);
+        fn adopt(&'static self, child: RawChild, gate: Arc<Gate>) -> Waiter {
+            let pid = Pid::from_child(&child.process);
             let (tx, rx) = oneshot::channel();
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             // Insert before registering: the event can fire the instant the
@@ -1342,13 +1433,13 @@ mod kqueue {
         /// [`Reaper::watch`] with a fresh gate for `child`.
         fn watch(reaper: &'static Reaper, child: std::process::Child) -> Waiter {
             let gate = Arc::new(Gate::new(child.id()));
-            reaper.watch(child, gate)
+            reaper.watch(RawChild::new(child, None), gate)
         }
 
         /// [`Reaper::adopt`] with a fresh gate for `child`.
         fn adopt(reaper: &'static Reaper, child: std::process::Child) -> Waiter {
             let gate = Arc::new(Gate::new(child.id()));
-            reaper.adopt(child, gate)
+            reaper.adopt(RawChild::new(child, None), gate)
         }
 
         fn sleeper() -> std::process::Child {
@@ -1421,7 +1512,7 @@ mod kqueue {
             let child = sleeper();
             let pid = Pid::from_child(&child);
             let gate = Arc::new(Gate::new(child.id()));
-            let mut waiter = reaper.adopt(child, Arc::clone(&gate));
+            let mut waiter = reaper.adopt(RawChild::new(child, None), Arc::clone(&gate));
 
             let started = Instant::now();
             reaper.finish_exited(pid, waiter.id).expect("hand off");
@@ -1558,7 +1649,7 @@ mod kqueue {
             let hold = child.stdin.take().expect("the child's stdin");
             let pid = Pid::from_child(&child);
             let gate = Arc::new(Gate::new(child.id()));
-            let mut waiter = reaper.watch(child, Arc::clone(&gate));
+            let mut waiter = reaper.watch(RawChild::new(child, None), Arc::clone(&gate));
             assert!(is_tracked(reaper, pid), "the entry stays");
             assert!(gate.is_open(), "the gate stays open");
             assert_eq!(
@@ -1607,7 +1698,7 @@ mod kqueue {
             let child = shell("sleep 0.3");
             let pid = Pid::from_child(&child);
             let gate = Arc::new(Gate::new(child.id()));
-            let mut waiter = reaper.adopt(child, Arc::clone(&gate));
+            let mut waiter = reaper.adopt(RawChild::new(child, None), Arc::clone(&gate));
 
             let started = Instant::now();
             assert_eq!(reaper.settle(pid, waiter.id + 1, true), Settle::Done);

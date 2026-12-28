@@ -21,7 +21,7 @@ use fleet_harness::{
 use futures::FutureExt as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
-use tokio::sync::mpsc;
+use tokio::sync::{Barrier, mpsc};
 
 use crate::engine::{self, Limits, NoProcess, Params, ProcessControl, Reaped};
 use crate::framing::LineReader;
@@ -503,6 +503,11 @@ async fn gate230_closed_command_queue_proves_no_turn_submitted() {
         matches!(&error, HarnessError::NotDispatched(cause) if matches!(**cause, HarnessError::Closed)),
         "{error:?}"
     );
+    let (sender, mut mailbox) = mpsc::channel(1);
+    let _closed = session.replace_test_mailbox(sender);
+    let start = session.start_turn_checked(TurnId::new(), TurnInput::text("not sent"), None);
+    let (answer, ()) = tokio::join!(start, async { drop(mailbox.recv().await) });
+    assert!(matches!(answer, Err(HarnessError::NotDispatched(_))));
 }
 
 impl Rig {
@@ -618,6 +623,7 @@ async fn startup_failure_result_fails_initialize_with_the_cli_error() {
     let _req = r.cli.recv().await;
     r.cli.send_fixture("resume_failure").await;
     let err = init.await.unwrap().unwrap_err();
+    assert!(err.conversation_gone(), "{err:?}");
     assert!(
         matches!(&err, HarnessError::Launch { message, .. } if message.contains("No conversation found")),
         "{err:?}"
@@ -2996,7 +3002,8 @@ async fn racing_start_turn_and_close_never_ends_a_turn_that_did_not_start() {
                 for _ in 0..(round % 5) {
                     tokio::task::yield_now().await;
                 }
-                session.start_turn(turn, TurnInput::text("x")).await
+                let input = TurnInput::text("x");
+                session.start_turn_checked(turn, input, None).await
             },
             session.close(CloseMode::Stop)
         );
@@ -3012,7 +3019,7 @@ async fn racing_start_turn_and_close_never_ends_a_turn_that_did_not_start() {
         assert_eq!(started, ended, "round {round}: {t:?}");
         match start {
             Ok(()) => assert_eq!(started, 1, "round {round}: {t:?}"),
-            Err(HarnessError::Closed) => assert_eq!(started, 0, "round {round}: {t:?}"),
+            Err(HarnessError::NotDispatched(_)) => assert_eq!(started, 0, "round {round}: {t:?}"),
             Err(e) => panic!("round {round}: {e:?}"),
         }
         if started == 1 {
@@ -3778,7 +3785,9 @@ async fn steering_is_refused_without_a_turn_while_interrupting_and_past_the_cap(
     for i in 0..8 {
         let _ = steer(&mut r, &format!("note {i}")).await;
     }
-    assert!(unsent(r.session.steer(TurnInput::text("one more")).await));
+    let full = r.session.steer(TurnInput::text("one more")).await;
+    assert!(matches!(full, Err(HarnessError::NotDispatched(error))
+        if matches!(&*error, HarnessError::Unavailable(why) if why.starts_with("not sent;"))));
     // Once the turn is being interrupted a message is not part of it.
     r.session.interrupt().await.unwrap();
     let _req = r.cli.recv().await;
@@ -4604,6 +4613,52 @@ async fn a_turn_whose_epoch_moved_while_it_waited_for_the_writer_is_not_started(
         .expect("a current epoch starts the turn");
     let line = r.cli.recv().await.to_string();
     assert!(line.contains("allowed turn"), "{line}");
+}
+
+/// The CLI does not read. A start that the engine never took is not dispatched, and
+/// never goes. One that it takes at the time limit is sent, and goes one time.
+#[tokio::test(start_paused = true)]
+async fn a_start_is_not_dispatched_only_when_the_engine_never_took_it() {
+    use PermissionMode::{AcceptEdits, Plan};
+    let mut limits = RigOptions::default().limits;
+    limits.control_timeout = Duration::from_mins(1);
+    let mut r = rig(RigOptions {
+        cli_buffer: 64,
+        out_capacity: Some(2),
+        limits,
+        ..RigOptions::default()
+    });
+    for mode in [AcceptEdits, Plan, AcceptEdits] {
+        r.session.set_permission_mode(mode).await.unwrap();
+    }
+    let input = TurnInput::text("never taken");
+    let start = r.session.start_turn_checked(TurnId::new(), input, None);
+    let answer = start.await;
+    assert!(
+        matches!(&answer, Err(HarnessError::NotDispatched(cause)) if matches!(**cause, HarnessError::Timeout(_))),
+        "{answer:?}"
+    );
+    r.shared.late_start.set(Barrier::new(2)).unwrap();
+    let session = Arc::clone(&r.session);
+    let send = tokio::spawn(async move {
+        let mut answer = Err(HarnessError::Busy.not_dispatched());
+        while matches!(answer, Err(HarnessError::NotDispatched(_))) {
+            let input = TurnInput::text("taken late");
+            answer = session.start_turn_checked(TurnId::new(), input, None).await;
+        }
+        answer
+    });
+    let gate = r.shared.late_start.get().unwrap();
+    gate.wait().await;
+    for _ in 0..3 {
+        r.cli.recv().await;
+    }
+    assert_eq!(r.cli.recv().await["message"]["content"], "taken late");
+    r.cli.send(RESULT_OK).await;
+    r.events.until_turn_end().await;
+    gate.wait().await;
+    send.await.unwrap().unwrap();
+    assert_eq!(r.cli.recv_within(T).await, None, "a second message");
 }
 
 /// The compaction notice in `events`.

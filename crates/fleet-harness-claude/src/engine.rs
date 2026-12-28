@@ -1265,6 +1265,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         })
         .await;
@@ -1342,7 +1343,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
                 Err("the turn is being interrupted")
             }
             Some(_) if self.steers.len() >= MAX_STEERS => {
-                Err("too many steering messages are waiting to be taken into the turn")
+                let full = "not sent; too many messages wait for this turn; send it again later";
+                let full = HarnessError::Unavailable(full.to_owned());
+                let _ = reply.send(Err(full.not_dispatched()));
+                return;
             }
             Some(turn) => Ok(turn),
         };
@@ -1376,6 +1380,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         if settle {
             self.await_proof(uuid.clone(), item.id);

@@ -163,6 +163,9 @@ path's failure. Wholly failed Conflict batches follow the project's lifecycle.
 Errors name the problem and give a specific recovery path. Never "Error:" plus a
 protocol or transport name.
 
+An action whose answer is lost with the connection may have been done. Do not say
+"Could not": say that it is unclear, and to check before a second try.
+
 Plugin-manager Enable uses the same numbered operation and completion notice as
 add/update/remove. Show Enabled only after the daemon accepts it. A refusal
 keeps its reason and dismiss control on both the standalone manager and

@@ -48,7 +48,7 @@ pub(crate) struct FakeConnector {
 }
 
 /// Reports this test process's pid (see [`FakeConnector::own_pid`]).
-struct OwnPid;
+pub(crate) struct OwnPid;
 
 #[async_trait]
 impl crate::connection::ExitProbe for OwnPid {
@@ -96,6 +96,18 @@ impl Connector for FakeConnector {
             }),
         })
     }
+}
+
+/// Holds the queue of the log writes, after the ones asked for so far.
+pub(crate) async fn hold_log(pool: &Pool) -> tokio::sync::OwnedMutexGuard<()> {
+    tokio::task::yield_now().await;
+    let turn = Arc::clone(&pool.inner.log.as_ref().unwrap().turn);
+    turn.lock_owned().await
+}
+
+thread_local! {
+    /// Runs once, when a quarantine has given `state` free.
+    pub(super) static STATE_IS_FREE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 fn profile(tag: &str) -> SpawnProfile {
@@ -838,14 +850,27 @@ async fn a_quarantine_waits_for_an_open_of_its_thread_and_retires_after_the_limi
         .lock_thread("th-1", Duration::from_secs(1))
         .await
         .unwrap();
+    // That open ends when `state` is free, and the next one does not load.
+    let (seen, result) = std::sync::mpsc::channel();
+    let next = pool.clone();
+    STATE_IS_FREE.set(Some(Box::new(move || {
+        drop(open);
+        let check = async {
+            let _lock = next.lock_thread("th-1", Duration::ZERO).await?;
+            next.await_release("th-1", Duration::ZERO).await
+        };
+        let loads = matches!(check.now_or_never(), Some(Ok(())));
+        seen.send((next.stats().draining, loads)).unwrap();
+    })));
+    let lease = pool.acquire(&profile("b")).await.unwrap();
     assert!(
         lease
             .quarantine("th-1", "archive timed out", Duration::from_millis(50))
             .await
             .is_err()
     );
+    assert_eq!(result.try_recv(), Ok((2, false)));
     assert_eq!(pool.stats().quarantined, 1);
-    drop(open);
 }
 
 #[tokio::test]
@@ -936,6 +961,35 @@ async fn a_logged_quarantine_is_written_and_refuses_its_thread_after_a_restart()
         .unwrap();
     let logged = std::fs::read_to_string(&path).unwrap();
     assert!(logged.contains("th-1"), "{logged}");
+    // Changes during a write share the next one, and it has all of them.
+    let late = async |thread| lease.quarantine(thread, "", Duration::ZERO).await.unwrap();
+    let hung = hold_log(&first).await;
+    let shared = first.inner.persist_soon(Instant::now()).unwrap();
+    late("th-2").await.clear();
+    let _third = late("th-3").await;
+    assert!(shared.ptr_eq(&first.inner.persist_soon(Instant::now()).unwrap()));
+    drop(hung);
+    let hung = hold_log(&first).await;
+    let logged = std::fs::read_to_string(&path).unwrap();
+    assert!(logged.contains("th-3") && !logged.contains("th-2"));
+    // A write fails: one session still waits for it, and one has left.
+    let mut waits = Box::pin(lease.quarantine("th-4", "", Duration::from_mins(1)));
+    assert!(futures::poll!(&mut waits).is_pending());
+    let _fifth = late("th-5").await;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    drop(hung);
+    assert!(waits.await.is_err());
+    assert_eq!(connector.shutdowns.load(Ordering::SeqCst), 0);
+    std::fs::remove_dir(tmp).unwrap();
+    // A write after the shutdown began does not replace the file.
+    first.shutdown().await;
+    first.inner.state.lock().quarantined.clear();
+    let write = first.inner.persist_soon(Instant::now()).unwrap();
+    write.await.unwrap();
+    for end in ["tmp.1", "tmp.+1", "tmp.001", "tmp.0"] {
+        std::fs::write(path.with_extension(end), "left").unwrap();
+    }
     // A new pool (a restarted daemon) reads it: the recorded process (this
     // test process) still exists, so the thread stays refused.
     let second = Pool::with_quarantine_log(
@@ -949,6 +1003,7 @@ async fn a_logged_quarantine_is_written_and_refuses_its_thread_after_a_restart()
             .await,
         Err(CodexError::Quarantined(_))
     ));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
     drop(lease);
 }
 
@@ -1231,6 +1286,7 @@ async fn swept_app_servers_stay_refused_across_a_second_restart_until_they_exit(
         .await
         .unwrap();
     reaper.join().unwrap().unwrap();
+    drop(hold_log(&second).await);
     let logged: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(logged["swept"], serde_json::json!([]));
 }

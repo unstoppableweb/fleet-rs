@@ -33,6 +33,10 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
+#[path = "../../../../tests/support/dead_addr.rs"]
+mod dead_addr;
+pub(crate) use dead_addr::dead_addr;
+
 pub type TestBody = UnsyncBoxBody<Bytes, Infallible>;
 
 /// A request as the upstream saw it.
@@ -197,12 +201,6 @@ pub async fn spawn_upstream_with(tls: Option<TlsAcceptor>) -> TestUpstream {
         }
     });
     TestUpstream { addr, seen, task }
-}
-
-/// A TCP port nothing is listening on.
-pub async fn dead_addr() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap()
 }
 
 pub fn test_config() -> GatewayConfig {

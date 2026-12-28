@@ -107,6 +107,16 @@ pub fn utc(ts: Timestamp) -> String {
     )
 }
 
+pub(crate) fn approval_time(at: Timestamp) -> String {
+    let minutes = at.as_millis().div_euclid(60_000);
+    let (_, month, day) = civil_from_days(minutes.div_euclid(1440));
+    let names = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec";
+    let index = usize::try_from(month - 1).unwrap_or_default();
+    let name = names.split_whitespace().nth(index).unwrap_or_default();
+    let clock = minutes.rem_euclid(1440);
+    format!("{day} {name} {:02}:{:02} UTC", clock / 60, clock % 60)
+}
+
 /// Days since 1970-01-01 -> (year, month, day). Howard Hinnant's algorithm.
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;

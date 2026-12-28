@@ -8,6 +8,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+ext-host = ["fleet-daemon/ext-host"]
+
 [dependencies]
 fleet-core.workspace = true
 fleet-daemon.workspace = true

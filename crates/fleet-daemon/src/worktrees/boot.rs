@@ -8,7 +8,7 @@ use compact_str::CompactString;
 use fleet_core::group::WorktreeGroup;
 use fleet_core::model::{Project, Worktree, WorktreeOrigin, WorktreeState};
 use fleet_core::{ProjectId, Timestamp, WorktreeGroupId, WorktreeId};
-use fleet_git::{Priority, attach, worktree};
+use fleet_git::{attach, worktree};
 use fleet_store::worktrees::GitAttachment;
 use fleet_store::{MAX_PAGE_LIMIT, Page, WriteCmd, kv, projects, worktrees};
 use futures::StreamExt as _;
@@ -37,6 +37,7 @@ enum TrackingTarget {
 struct Loaded {
     project: Project,
     admins: HashMap<PathBuf, CompactString>,
+    admin_error: Option<String>,
     stale: Vec<Worktree>,
     has_owned: bool,
 }
@@ -137,6 +138,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
             continue;
         }
         let has_owned = rows.iter().any(|row| row.origin == WorktreeOrigin::Owned);
+        let mut admin_error = None;
         // Registered checkouts straight from `<mirror>/worktrees/*/gitdir`:
         // one readdir, no git process. Only owned worktrees live there.
         let admins: HashMap<PathBuf, CompactString> = if rows
@@ -147,6 +149,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                 Ok(list) => list.into_iter().map(|(name, path)| (path, name)).collect(),
                 Err(e) => {
                     tracing::warn!(project = %project.id, error = %e, "could not list admin dirs");
+                    admin_error = Some(format!("cannot list worktree admin directories: {e}"));
                     HashMap::new()
                 }
             }
@@ -262,6 +265,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         loaded.push(Loaded {
             project,
             admins,
+            admin_error,
             stale,
             has_owned,
         });
@@ -312,6 +316,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     for l in &mut loaded {
         for row in std::mem::take(&mut l.stale) {
             let admin = l.admins.get(&row.path).cloned();
+            let admin = l.admin_error.clone().map_or(Ok(admin), Err);
             inner.recover_row(&l.project, row.id, admin).await;
         }
     }
@@ -424,9 +429,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         .map(|e| (e.row.id, e.row.path.clone()))
         .collect();
     let count = targets.len();
-    for (id, path) in targets {
-        inner.scheduler.mark_dirty(id, path, Priority::Background);
-    }
+    inner.mark_group("boot", 0, targets);
     tracing::info!(
         worktrees = inner.state.read().len(),
         restored_from_snapshot = restored.len(),
