@@ -13511,7 +13511,9 @@ This limit lets status reads use IDs that earlier sends accepted.
 The reply gives `state`, `worktreeId` and, for a stopped session, `closed: true`.
 It contains no agent text. An unknown thread or message gives only `state: not_found`.
 The active account and Slack worktree scope the thread. `remote.slack-turns/<origin key>` keeps
-the last 256 accepted account, session, turn and message tuples across starts.
+up to 256 account, session, turn and message tuples across starts.
+When Fleet confirms a retry from the stored command record, it restores a missing status link to the original turn.
+It keeps an existing link for the same account, chat and message ID.
 If the index cannot be read or decoded, startup logs a warning and uses an empty index.
 Each change to the Slack thread map withdraws all queued Slack status replies.
 The host checks access and the checkout again after I/O. At relay admission,

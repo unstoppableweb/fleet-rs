@@ -17002,7 +17002,7 @@ mod leases {
     async fn reopen_slack(kernel: &Kernel, drivers: DriverRegistry) -> Arc<Kernel> {
         kernel.shutdown().await;
         fleet_daemon::test_support::open(
-            Paths::new(&kernel.deps.paths.home),
+            (*kernel.deps.paths).clone(),
             (*kernel.deps.config).clone(),
             drivers,
             Supervisor::new(),
@@ -17059,6 +17059,8 @@ mod leases {
                 "entityId": id, "messageId": "msg", "worktreeId": rig.worktree
             })
         );
+        let status = remote.read_slack(None, "thread", "msg", || true);
+        assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
         let next = remote.deliver_slack("two", "thread", "next", "hi", || true);
         let accepted = next
             .await
@@ -17066,6 +17068,111 @@ mod leases {
         assert_eq!(accepted["outcome"], "applied");
         assert_eq!(accepted["entityId"], reply["entityId"]);
         slack_idle(&kernel, &accepted, Some(turns.rows[0].turn)).await;
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_retry_restores_status_across_restarts() {
+        let (rig, provider) = Box::pin(slack_rig()).await;
+        Box::pin(slack_thread(&rig.kernel, rig.worktree)).await;
+        let key = format!("remote.slack-turns/{}", provider.origin.key());
+        write_fixture_kv(&rig.kernel, key, b"[]".to_vec()).await;
+        let kernel = Box::pin(reopen_slack(&rig.kernel, slack_drivers())).await;
+        let remote = kernel.remote_control();
+        let send = remote.deliver_slack("two", "other", "next", "hi", || true);
+        let reply = send.await.unwrap();
+        let other = reply["entityId"].as_str().unwrap().parse().unwrap();
+        let turn = slack_idle(&kernel, &reply, None).await;
+        wait::turn_ended(&kernel, other, turn).await;
+        let tab = |hidden| kernel.sessions.update(other, None, Some(hidden), None);
+        tab(true).await.unwrap();
+        remote.advance_slack_time();
+        let retry = remote.deliver_slack("one", "thread", "msg", "hi", || true);
+        assert_eq!(retry.await.unwrap()["outcome"], "already_applied");
+        tab(false).await.unwrap();
+        let reopened = Box::pin(reopen_slack(&kernel, slack_drivers())).await;
+        wait_for("Slack checkout", || async {
+            reopened
+                .worktrees
+                .observe_checkout(rig.worktree, || {})
+                .await
+                .then_some(())
+        })
+        .await;
+        let remote = reopened.remote_control();
+        let status = remote.read_slack(None, "thread", "msg", || true);
+        assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
+        let status = remote.read_slack(None, "other", "next", || true);
+        assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
+        reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_retry_starts_a_turn_seven_days_after_the_turn_ends() {
+        let provider = Provider::new().await;
+        let config = DaemonConfig {
+            canopy_origin: provider.origin.clone(),
+            ..DaemonConfig::default()
+        };
+        let tmp = TempDir::new().unwrap();
+        let mut paths = Paths::new(tmp.path().canonicalize().unwrap().join("fleet"));
+        paths.db = tmp.path().join("slack.sqlite");
+        let rig = Box::pin(wt_rig_in(
+            config,
+            slack_drivers(),
+            Supervisor::new(),
+            tmp,
+            paths,
+        ))
+        .await;
+        let id = Box::pin(slack_thread(&rig.kernel, rig.worktree)).await;
+        let old = rig
+            .kernel
+            .sessions
+            .get(id)
+            .await
+            .unwrap()
+            .last_turn
+            .unwrap()
+            .turn;
+        let ended = fleet_core::Timestamp::now().0 - 604_800_000;
+        let changed = rusqlite::Connection::open(&rig.kernel.deps.paths.db)
+            .unwrap()
+            .execute(
+                "UPDATE broker_delivery_owner_operations SET person_ended_at = ?1
+                 WHERE person_turn = ?2 AND person_ended_at IS NOT NULL",
+                rusqlite::params![ended, old.as_bytes()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let kernel = Box::pin(reopen_slack(&rig.kernel, slack_drivers())).await;
+        let remote = kernel.remote_control();
+        let retry = remote.deliver_slack("one", "thread", "msg", "hi", || true);
+        let reply = retry.await.unwrap();
+        assert_eq!(reply["outcome"], "applied");
+        assert_eq!(reply["entityId"], id.to_string());
+        slack_idle(&kernel, &reply, Some(old)).await;
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slack_retry_starts_a_new_chat_after_chat_deletion() {
+        let (rig, _provider) = Box::pin(slack_rig()).await;
+        let id = Box::pin(slack_thread(&rig.kernel, rig.worktree)).await;
+        rig.kernel.sessions.stop(id).await.unwrap();
+        rig.kernel
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::DeleteSession(id))
+            .await
+            .unwrap();
+        let kernel = Box::pin(reopen_slack(&rig.kernel, slack_drivers())).await;
+        let remote = kernel.remote_control();
+        let retry = remote.deliver_slack("one", "thread", "msg", "hi", || true);
+        let reply = retry.await.unwrap();
+        assert_eq!(reply["outcome"], "applied");
+        assert_ne!(reply["entityId"], id.to_string());
+        slack_idle(&kernel, &reply, None).await;
         kernel.shutdown().await;
     }
 
@@ -18282,6 +18389,17 @@ mod leases {
         supervisor: Supervisor,
     ) -> WtRig {
         let tmp = TempDir::new().unwrap();
+        let paths = Paths::new(tmp.path().canonicalize().unwrap().join("fleet"));
+        Box::pin(wt_rig_in(config, drivers, supervisor, tmp, paths)).await
+    }
+
+    async fn wt_rig_in(
+        config: DaemonConfig,
+        drivers: DriverRegistry,
+        supervisor: Supervisor,
+        tmp: TempDir,
+        paths: Paths,
+    ) -> WtRig {
         let root = tmp.path().canonicalize().unwrap();
         let source = root.join("src");
         std::fs::create_dir_all(&source).unwrap();
@@ -18290,14 +18408,9 @@ mod leases {
         git(&source, &["add", "."]);
         git(&source, &["commit", "-q", "-m", "initial"]);
 
-        let kernel = fleet_daemon::test_support::open(
-            Paths::new(root.join("fleet")),
-            config,
-            drivers,
-            supervisor,
-        )
-        .await
-        .expect("kernel opens");
+        let kernel = fleet_daemon::test_support::open(paths, config, drivers, supervisor)
+            .await
+            .expect("kernel opens");
         let ctx = RequestCtx::internal();
         let project = kernel
             .projects
