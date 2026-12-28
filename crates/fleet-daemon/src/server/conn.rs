@@ -634,7 +634,7 @@ impl Conn {
                     let _ = out.send(Outbound::RunTool(Box::new(reply))).await;
                 };
                 if received.is_some() {
-                    self.shared.requests.spawn(task);
+                    self.spawn_request(id, method, task);
                 } else {
                     task.await;
                 }
@@ -752,14 +752,23 @@ impl Conn {
             self.understands,
             self.earlier_run_hint.clone(),
             subscribed_create,
-        )
-        .instrument(tracing::debug_span!("request", conn = self.id, id, method));
+        );
+        self.spawn_request(id, method, task);
+        Flow::Continue
+    }
+
+    fn spawn_request(
+        &self,
+        id: u64,
+        method: &'static str,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let task = task.instrument(tracing::debug_span!("request", conn = self.id, id, method));
         self.shared.requests.spawn(async move {
             let running = Running(Some(method));
             task.await;
             running.done();
         });
-        Flow::Continue
     }
 
     fn request_context(&self, meta: RequestMeta) -> RequestCtx {

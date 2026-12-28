@@ -488,12 +488,11 @@ impl Kernel {
         .ok_or_else(refused)?;
         #[cfg(test)]
         tests::BEFORE_RECHECK.pause(owner).await;
-        if target.selection.is_some() && approved.1.retired.is_cancelled() {
-            return Err(refused());
-        }
-        let (plugin, scope) = self
-            .approved_extension(ctx, target, extension, epoch, None)
-            .await?;
+        let (plugin, scope) = tokio::select! {
+            biased;
+            () = approved.1.retired.cancelled(), if target.selection.is_some() => return Err(refused()),
+            result = self.approved_extension(ctx, target, extension, epoch, None) => result?,
+        };
         if plugin != approved.0 || !Arc::ptr_eq(&scope, &approved.1) {
             return Err(refused());
         }

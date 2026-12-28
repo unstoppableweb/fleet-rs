@@ -1038,6 +1038,35 @@ async fn an_inherited_proof_is_not_a_person_for_extensions() {
 }
 
 #[tokio::test]
+async fn discovery_refuses_an_approval_retired_while_waiting_for_the_selection_lock() {
+    let rig = approved().await;
+    install_probe(&rig).await;
+    let ctx = person();
+    let (read, release) = BEFORE_RECHECK.arm(rig.id);
+    let mut pending = Box::pin(rig.run(&ctx, ExtensionAction::List));
+    tokio::select! {
+        ready = read => ready.unwrap(),
+        result = &mut pending => panic!("no discovery read: {result:?}"),
+    }
+    let guard = rig.kernel.deps.plugins.selection_lock().lock_owned().await;
+    release.send(()).unwrap();
+    assert!(futures::poll!(&mut pending).is_pending());
+    rig.kernel
+        .sessions
+        .selection_changing(rig.id, &PluginSelection::default());
+    drop(guard);
+    let outcome = pending.await;
+    assert_ne!(
+        outcome,
+        ExtensionOutcome::Busy,
+        "a retired approval is not busy"
+    );
+    assert_eq!(outcome, ExtensionOutcome::Refused);
+    assert!(rig.kernel.queue().workers.get().is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn service_discovery_checks_selection_and_never_starts_a_worker() {
     use ExtensionAction::{List, Tools};
     let rig = approved().await;
