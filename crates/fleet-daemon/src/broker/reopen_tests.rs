@@ -28139,6 +28139,112 @@ async fn the_person_and_a_stop_go_before_a_held_follow_up() {
     }
 }
 
+/// An idle run in which nothing is open: its job is over, and the event of that was lost.
+async fn quiet_run(prompt: &str) -> (Rig, SessionId, SessionId) {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let prompt = format!("!background shell build\n{prompt}");
+    let args = json!({"agent": "fake:chunks=1,steer=1,plan=1", "prompt": prompt});
+    let out = rig.tool(root, "fleet_delegate", args).await;
+    let child = out["delegate"].as_str().unwrap().parse().unwrap();
+    background_idle(&rig, root, child).await;
+    clear_background(&rig, child).await;
+    let sessions = &rig.kernel.sessions;
+    sessions.release_wait_install(child).await.unwrap();
+    let mut state = rig.inner().state.lock();
+    state.runs.get_mut(&child).unwrap().background_wait = None;
+    drop(state);
+    (rig, root, child)
+}
+
+const ASK: &str = r#"!ask-async [{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
+
+async fn request_as(rig: &Rig, caller: crate::ctx::Caller, request: RequestBody) {
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = caller;
+    rig.kernel.handle(&ctx, request).await.unwrap();
+}
+
+async fn person_parks(rig: &Rig, id: SessionId) {
+    let park = RequestBody::ParkSession { id };
+    request_as(rig, crate::ctx::Caller::Person, park).await;
+}
+
+async fn person_opens(rig: &Rig, id: SessionId) {
+    let scope = StopScope::Session;
+    let open = RequestBody::ResumeSession { id, scope };
+    request_as(rig, crate::ctx::Caller::Person, open).await;
+}
+
+/// The mark ends with its run, also when a held follow-up goes on in the same session.
+#[tokio::test]
+async fn a_held_follow_up_starts_its_run_without_the_mark() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    follow_up(&rig, root, child, "!wait").await;
+    let (ending, end) = rig.inner().persist.before_settle.arm(child);
+    let SessionState::Running { turn } = rig.state(child).await else {
+        panic!("a turn must be running");
+    };
+    rig.end_person_send_turn(child, turn).await;
+    mail_step("the run ends", ending).await.unwrap();
+    let state = || rig.inner().state.lock();
+    state().runs.get_mut(&child).unwrap().person_waits = true;
+    end.send(()).unwrap();
+    let next = || async { (state().runs[&child].rec.generation == 2).then_some(()) };
+    wait_for("the run of the follow-up", next).await;
+    assert!(!state().runs[&child].person_waits);
+    rig.kernel.shutdown().await;
+}
+
+/// A person has the next word until a person acts. A report that opens the session, and its
+/// turn, do not change that. The plan of a delegate goes to its parent and waits for nobody.
+/// A caller that Fleet cannot place can be a person: its park counts.
+#[tokio::test]
+async fn a_run_knows_that_a_person_has_the_next_word() {
+    use crate::ctx::Caller;
+    let unplaced = Caller::Unverified {
+        conflicting_session_evidence: false,
+    };
+    for (prompt, by, waits) in [
+        ("", None, false),
+        ("!plan \"Do it\"", None, false),
+        (ASK, None, true),
+        ("", Some(Caller::Person), true),
+        ("", Some(unplaced), true),
+    ] {
+        let (rig, root, child) = Box::pin(quiet_run(prompt)).await;
+        let marked = || rig.inner().state.lock().runs[&child].person_waits;
+        // The run goes on after the turn of the report.
+        rig.delegate(child, "fake:steer=1", "!wait").await;
+        if let Some(caller) = by.clone() {
+            request_as(&rig, caller, RequestBody::ParkSession { id: child }).await;
+        } else {
+            rig.kernel.sessions.park(child).await.unwrap();
+        }
+        assert_eq!(marked(), waits, "a park: {prompt} {by:?}");
+        let other = rig.root().await;
+        commit_test_report(rig.inner(), child, other).await;
+        rig.report(child, other);
+        let sent = Box::pin(rig.inner().deliver_now(child)).await;
+        assert_eq!(sent, Some(Delivery::Delivered));
+        retry_record(&rig, root, child).await;
+        rig.kernel.sessions.park(child).await.unwrap();
+        assert_eq!(marked(), waits, "a report: {prompt} {by:?}");
+        if by.is_some() {
+            person_opens(&rig, child).await;
+        } else {
+            let sent = retry_person_send_input(&rig, child, "yes");
+            sent.await.unwrap().unwrap();
+        }
+        assert!(!marked(), "the person acts: {prompt} {by:?}");
+        rig.kernel.shutdown().await;
+    }
+}
+
 async fn quiet_time_ends_run(rig: &Rig, child: SessionId) -> bool {
     let (checked, _go) = rig.inner().gates.own_turn_checked.arm(child);
     tokio::time::pause();
