@@ -10750,6 +10750,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     claim, the start is refused, and the same follows. The store gives the same
     refusal to a second claim with one slot, after a refused start: the follow-up
     then tries again with a new slot, at most 20 times before the run fails.
+    A start that is refused for another reason is tried again for five seconds. If the
+    end of the run is on its way when this time is over, the sender is told at once.
+    The follow-up of a waiting run then gives its slot back, so that a reopen keeps
+    the end, and the run ends with its own reason (`resume_retry_expired`).
     A new run is different when its start is in the store already: only an end with
     the same slot takes this start back. If its follow-up is then refused because of
     such a turn, the run fails, and the sender is told (`Inner::resume_conflict`).

@@ -28164,7 +28164,7 @@ async fn a_follow_up_that_joined_a_refused_start_is_told() {
     expiry_follow_up(&rig, root, child).await.unwrap();
     native_end(&rig, child, busy.provider).await;
     rig.actor_idle(child).await;
-    let (sending, _go) = rig.inner().gates.resume_sending.arm(child);
+    let (sending, _go) = rig.inner().gates.resume_taken.arm(child);
     busy.decide.send(()).unwrap();
     tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
     native_start(&rig, child).await;
@@ -28266,6 +28266,46 @@ async fn a_new_run_with_a_stored_start_ends_when_it_is_refused() {
     rig.kernel.sessions.interrupt(child).await.unwrap();
     assert_eq!(settled_record(&rig, root, child).await.generation, 3);
     assert_eq!(rig.user_texts(child).await[1..], ["first"]);
+    rig.kernel.shutdown().await;
+}
+
+/// The time for the tries of a follow-up is over while the end of its run is on the way. Its slot
+/// goes back, so a reopen keeps that end. Two senders are told: this one, and one behind it.
+#[tokio::test]
+async fn a_follow_up_out_of_time_leaves_the_run_to_its_end() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let gates = &rig.inner().gates;
+    let step = async |gate: tokio::sync::oneshot::Receiver<()>| {
+        tokio::time::timeout(WAIT, gate).await.unwrap().unwrap();
+    };
+    let (claimed, send) = gates.followup_wake_claimed.arm(child);
+    let (refused, _wait) = gates.wake_waiting.arm(child);
+    let (read, decide) = gates.resume_conflict_read.arm(child);
+    let (finished, _done) = gates.resume_finished.arm(child);
+    let (seen, handle) = gates.end.arm(child);
+    expiry_follow_up(&rig, root, child).await.unwrap();
+    step(claimed).await;
+    expiry_follow_up(&rig, root, child).await.unwrap();
+    native_start(&rig, child).await;
+    send.send(()).unwrap();
+    step(refused).await;
+    let exit = HarnessEvent::Exited { error: None };
+    rig.probe.sink(child).send(exit).await.unwrap();
+    step(seen).await;
+    step(read).await;
+    advance_retry_time(Duration::from_secs(6)).await;
+    decide.send(()).unwrap();
+    step(finished).await;
+    let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
+    wait_for("the exit", gone).await;
+    rig.resume(child).await;
+    handle.send(()).unwrap();
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.reason.as_deref(), Some("interrupted"));
+    wait_for_unsent(&rig, root, 2).await;
     rig.kernel.shutdown().await;
 }
 
