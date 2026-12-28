@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 3f721ede1..72028275b 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1645,7 +1645,7 @@ impl Inner {
+     /// behind a message of the person that waits for a slot. An end on its way takes it.
+     fn held_may_start(&self, st: &State, child: SessionId) -> bool {
+         let waits = |run: &super::state::Run| {
+-            run.pending_end.is_some() || st.has_waiting_person_send(run.rec.root, child)
++            run.pending_end.is_some()
+         };
+         let row = self.sessions.live_row(child);
+         !(row.is_some_and(|row| row.state.is_busy()) || st.runs.get(&child).is_some_and(waits))

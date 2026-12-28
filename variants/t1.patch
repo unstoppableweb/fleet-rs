@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 3f721ede1..4d7683770 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1648,7 +1648,7 @@ impl Inner {
+             run.pending_end.is_some() || st.has_waiting_person_send(run.rec.root, child)
+         };
+         let row = self.sessions.live_row(child);
+-        !(row.is_some_and(|row| row.state.is_busy()) || st.runs.get(&child).is_some_and(waits))
++        !(row.is_some_and(|row| row.state.is_busy() && row.hidden) || st.runs.get(&child).is_some_and(waits))
+     }
+ 
+     /// What held the follow-up of `child` is over: a turn without a slot, or a close.

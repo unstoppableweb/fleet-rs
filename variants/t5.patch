@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index e80c74d94..59dca2a25 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -2160,6 +2160,7 @@ impl Inner {
+                     return Conflict::Retry(None);
+                 }
+                 let unused = not_sent
++                    && run.wait_completion.is_none()
+                     && self.delivery.get().is_some()
+                     && run
+                         .observed_turn()

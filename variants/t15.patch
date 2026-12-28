@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 0112a4c7f..040ea7f27 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -295,7 +295,7 @@ impl Inner {
+                     r.rec.generation,
+                     r.rec.status,
+                     match r.rec.phase {
+-                        DelegationPhase::Idle if own_turn && !ending => DelegationPhase::Running,
++                        DelegationPhase::Idle if own_turn && !ending && r.settling => DelegationPhase::Running,
+                         phase => phase,
+                     },
+                     r.settling,

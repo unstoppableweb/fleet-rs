@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 3f721ede1..056202a21 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1615,7 +1615,7 @@ impl Inner {
+             .runs
+             .get(&parent)
+             .is_some_and(|run| run.rec.phase == DelegationPhase::Idle && !run.settling)
+-            && self.held_may_start(st, parent)
++            && (self.held_may_start(st, parent) || st.runs[&parent].pending_end.is_some())
+             && let Some((from, text, authority)) = st.take_followup(parent)
+         {
+             st.enqueue_resume(root, parent, from, text, true, authority);

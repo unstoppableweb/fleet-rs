@@ -1,0 +1,25 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index 00da5353a..622ea1ff1 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -2105,7 +2105,6 @@ impl Inner {
+             Ok(row) => row,
+             Err(outcome) => return outcome,
+         };
+-        let started = !matches!(self.read_generation_start(attempt.key).await, Ok(None));
+         #[cfg(test)]
+         self.gates.resume_conflict_read.pause(child).await;
+         if self.resume_retry_expired(attempt, deadline) {
+@@ -2165,12 +2164,6 @@ impl Inner {
+                     && run
+                         .observed_turn()
+                         .is_none_or(|turn| turn.reservation != Some(attempt.reservation));
+-                if unused && started && run.observed_turn().is_none() && run.owned_wait.is_none() {
+-                    // The start is in the store. Only an end with this slot takes it back.
+-                    return Conflict::Fail(Some(
+-                        "busy in another turn; send the message again when the agent is idle",
+-                    ));
+-                }
+                 let root = run.rec.root;
+                 st.hold_accepted(child, from, text, authority);
+                 if let Some(run) = st.runs.get_mut(&child) {

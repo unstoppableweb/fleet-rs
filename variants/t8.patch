@@ -1,0 +1,52 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 80540f137..016b48a91 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -28187,6 +28187,7 @@ async fn a_follow_up_refused_after_its_claim_starts_after_the_turn() {
+     let (refused, _wait) = gates.wake_waiting.arm(child);
+     let (restored, go) = gates.wake_restored.arm(child);
+     let (finished, _end) = gates.resume_finished.arm(child);
++    let (looked, look) = gates.reopening.arm(child);
+     expiry_follow_up(&rig, root, child).await.unwrap();
+     let step = async |gate: tokio::sync::oneshot::Receiver<()>| {
+         tokio::time::timeout(WAIT, gate).await.unwrap().unwrap();
+@@ -28199,13 +28200,12 @@ async fn a_follow_up_refused_after_its_claim_starts_after_the_turn() {
+     step(restored).await;
+     let next = native_start(&rig, child).await;
+     go.send(()).unwrap();
+-    step(finished).await;
+-    let (again, start) = gates.resume_sending.arm(child);
++    step(looked).await;
+     native_end(&rig, child, next).await;
+-    step(again).await;
+     rig.kernel.sessions.park(child).await.unwrap();
+     rig.resume(child).await;
+-    start.send(()).unwrap();
++    look.send(()).unwrap();
++    step(finished).await;
+     let record = settled_record(&rig, root, child).await;
+     assert_eq!((record.generation, record.results.len()), (1, 1));
+     assert_eq!(record.results[0].excerpt, "echo: continue");
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index 00da5353a..0267066cd 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -2164,7 +2164,8 @@ impl Inner {
+                     && self.delivery.get().is_some()
+                     && run
+                         .observed_turn()
+-                        .is_none_or(|turn| turn.reservation != Some(attempt.reservation));
++                        .is_some_and(|turn| turn.reservation != Some(attempt.reservation))
++                    && run.wait_completion.is_none();
+                 if unused && started && run.observed_turn().is_none() && run.owned_wait.is_none() {
+                     // The start is in the store. Only an end with this slot takes it back.
+                     return Conflict::Fail(Some(
+@@ -2194,6 +2195,8 @@ impl Inner {
+             self.gates.reopening.pause(child).await;
+             return Conflict::Reopening;
+         }
++        #[cfg(test)]
++        self.gates.reopening.pause(child).await;
+         match self.read_resume_receiver(attempt, deadline).await {
+             Ok(row) if row.state.is_busy() => return Conflict::Done,
+             Ok(_) => {}
