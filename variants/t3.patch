@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index be0e23910..6852c5279 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -2336,7 +2336,7 @@ impl Actor {
+                     && let Err(mut e) = result.clone()
+                 {
+                     // `into_service` above drops the class for a delegate.
+-                    e.not_sent |= unsent;
++                    let _ = (&mut e, unsent);
+                     self.emitter.emit(EventKind::Notice {
+                         notice: initial_prompt_failed(&e, &retry.preflight_input),
+                     });

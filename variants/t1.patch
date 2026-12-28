@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index be0e23910..82cb3f12f 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -923,7 +923,7 @@ pub(super) struct Startup {
+ /// What the sender of a create's initial prompt reads: a certain refusal, or an unknown result.
+ pub(super) fn initial_prompt_error(error: &ServiceError) -> String {
+     let why = &error.message;
+-    if error.not_sent {
++    if true {
+         return format!("the initial prompt was not started: {why}");
+     }
+     format!("{} Reason: {why}", crate::broker::UNCONFIRMED)

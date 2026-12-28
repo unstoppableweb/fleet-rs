@@ -1,0 +1,14 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 97e502120..87374d749 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -1128,7 +1128,8 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
+             receipt
+                 .initial_turn
+                 .context("create did not acknowledge an initial prompt")?
+-                .map_err(|error| first_prompt_failed(session, &error))
++                .map_err(fleet_client::ClientError::Daemon)
++                .context("start the initial prompt")
+         };
+         return follow::follow_created_turn(client, session, turn, events, ctx.json).await;
+     }

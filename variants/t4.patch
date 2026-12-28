@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/create.rs b/crates/fleet-daemon/src/sessions/create.rs
+index efa2b17d6..897cb9fc4 100644
+--- a/crates/fleet-daemon/src/sessions/create.rs
++++ b/crates/fleet-daemon/src/sessions/create.rs
+@@ -1551,7 +1551,7 @@ impl Env {
+             let delivery_unknown = first_turn.as_ref().is_err_and(|error| !error.not_sent);
+             let initial_turn = first_turn_id.map(|turn| {
+                 first_turn.map(|()| turn).map_err(|mut error| {
+-                    error.message = super::actor::initial_prompt_error(&error);
++                    let _ = &mut error;
+                     error.into()
+                 })
+             });
