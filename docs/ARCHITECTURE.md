@@ -3538,7 +3538,7 @@ that harness is gone or at its usage limit and costs no model call.
     itself pass. The contract tests hold the table to the plan's list for
     every method, and send every person-only method over a real socket.
   - *Extension requests.* The protocol catalog includes `run_extension`.
-    Only a Linux or macOS daemon with `ext-host` advertises it, and only
+    When enabled, only a Linux or macOS daemon with `ext-host` advertises it, and only
     to a local GUI or CLI client classified as a person or a session.
     Clients must check the manifest on their connection before use.
     If a valid `run_extension` request reaches kernel dispatch while the
@@ -3554,7 +3554,8 @@ that harness is gone or at its usage limit and costs no model call.
     errors omit payloads. The `extension_outcome` response distinguishes
     discovery, tool results, invalid input, unavailability, refusal and an
     unknown outcome. Discovery and tool results include `temporary`.
-    `unknown` and `reply_busy` mean the tool may have run. Do not retry.
+    `unknown`, `reply_busy` and `not_released` mean the tool may have run.
+    Do not repeat the call.
   - *Extension consent.* `update_session_plugins` normally requires `Change`.
     A nonempty `patch.extensions` makes the entire request `Person(Code)`.
     Both project writes remain `Person(Code)`. Explicit consent requires a
@@ -12012,6 +12013,9 @@ each attempt to write its first byte, check the caller, root, target,
 activation and deadline again. This includes tool errors. If the check
 fails, discard the frame. For discovery, send a refusal or a busy status.
 For a tool result, send `NotReleased` (exit 5). Do not repeat the call.
+At shutdown before the first byte, send `NotReleased` for a tool result
+or `Busy` for discovery data. Keep a prior refusal. Send the queued replies
+in order before `Goodbye` if the connection still accepts writes.
 After the first byte, finish that frame or disconnect.
 Write one final audit record when the caller gets the answer or Fleet gives
 up the request. Count delivery only after the complete frame write.

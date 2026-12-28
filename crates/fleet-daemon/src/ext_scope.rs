@@ -71,14 +71,16 @@ impl Target {
             self.selection.is_some(),
             |selection, _, granted, row| {
                 if row.root != self.root
-                    || self.selection.is_some_and(|seen| seen != selection)
                     || row.harness.kind != HarnessKind::Claude
                     || peer.is_some_and(|check| !check())
                     || ctx.cancel.is_cancelled()
                 {
                     return Err(refused());
                 }
-                if kernel.is_shutting_down() || Instant::now() >= self.deadline {
+                if kernel.is_shutting_down()
+                    || Instant::now() >= self.deadline
+                    || (granted && self.selection.is_some_and(|seen| seen != selection))
+                {
                     return Err(queue::busy());
                 }
                 if granted && epoch.is_none_or(|seen| !kernel.reach.authority_settled(seen)) {

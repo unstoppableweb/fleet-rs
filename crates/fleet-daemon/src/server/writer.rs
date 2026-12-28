@@ -303,11 +303,13 @@ async fn flush(
                 let Ok(ExtensionOutcome(outcome)) = &reply.reply.result else {
                     unreachable!()
                 };
-                let first = tokio::select! {
-                    biased;
-                    () = shared.stop.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
-                    result = audit.release(&shared.kernel, &ctx, outcome, write) => result,
-                };
+                #[cfg(test)]
+                if let Some(id) = ctx.caller.session() {
+                    crate::ext_scope::tests::socket::REFUSAL.pause(*id).await;
+                }
+                let first = audit
+                    .release(&shared.kernel, &ctx, outcome, &shared.stop, write)
+                    .await;
                 match first {
                     Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(written) => {

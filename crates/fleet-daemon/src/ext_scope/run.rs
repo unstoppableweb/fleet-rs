@@ -113,6 +113,7 @@ impl Audit {
         kernel: &Kernel,
         ctx: &RequestCtx,
         outcome: &Outcome,
+        stop: &tokio_util::sync::CancellationToken,
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> Result<T, Outcome> {
         let call = match outcome {
@@ -135,23 +136,26 @@ impl Audit {
         };
         #[cfg(test)]
         let mut pause = Some(Box::pin(super::tests::socket::FIRST_BYTE.pause(target.id)));
-        check
-            .run(|cx| {
-                #[cfg(test)]
-                if let Some(wait) = pause.as_mut() {
-                    std::task::ready!(wait.as_mut().poll(cx));
-                    pause = None;
-                }
-                write(cx)
-            })
-            .await
-            .map_err(|error| {
-                if call {
-                    Outcome::NotReleased
-                } else {
-                    failure(&error)
-                }
-            })
+        let release = check.run(|cx| {
+            #[cfg(test)]
+            if let Some(wait) = pause.as_mut() {
+                std::task::ready!(wait.as_mut().poll(cx));
+                pause = None;
+            }
+            write(cx)
+        });
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(WorkerError::Busy),
+            result = release => result,
+        }
+        .map_err(|error| {
+            if call {
+                Outcome::NotReleased
+            } else {
+                failure(&error)
+            }
+        })
     }
 
     pub(crate) fn delivered(mut self, outcome: &Outcome) {
