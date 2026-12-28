@@ -488,14 +488,15 @@ impl Env {
         let place = self.line_up(id, false);
         let notice_until = Instant::now() + NOTICE_WAIT;
         while attempts < MAX_ATTEMPTS {
-            if plan.scheduled && request.caller.is_cancelled() {
-                return Err(self.send_cancelled());
-            }
             attempts += 1;
             let changed = self.index.slot_changed();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            match self.slot(id, notice_until).await {
+            let slot = self.slot(id, notice_until).await;
+            if self.is_closing() || (plan.scheduled && request.caller.is_cancelled()) {
+                return Err(self.send_cancelled());
+            }
+            match slot {
                 Some(Slot::Live(live)) => {
                     let _pending = live.pending_send();
                     let sent = loop {

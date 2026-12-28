@@ -23988,17 +23988,20 @@ async fn notice_keeps_the_chat(
 #[tokio::test]
 async fn a_send_and_a_stop_wait_for_a_notice_in_a_parked_chat() {
     for (stops, hangs) in [(false, false), (true, false), (false, true), (true, true)] {
-        Box::pin(meet_a_notice(stops, hangs)).await;
+        Box::pin(meet_a_notice(stops, hangs, false)).await;
     }
+    Box::pin(meet_a_notice(false, false, true)).await;
 }
 
-async fn meet_a_notice(stops: bool, hangs: bool) {
+/// `fleet_stops`: during the wait. The send is refused, and Fleet can still continue the cut turn.
+async fn meet_a_notice(stops: bool, hangs: bool, fleet_stops: bool) {
     let rig = Box::pin(Rig::new()).await;
     let tab = rig.root().await;
     rig.person_writes(tab, "hello").await;
     let sessions = &rig.kernel.sessions;
     sessions.park(tab).await.unwrap();
     rig.wait_state(tab, &SessionState::Parked).await;
+    cut_turn(&rig, tab).await;
     let (db, notice) = notice_keeps_the_chat(&rig, tab).await;
     let ctx = RequestCtx::internal();
     let mut act = Box::pin(async {
@@ -24009,16 +24012,25 @@ async fn meet_a_notice(stops: bool, hangs: bool) {
         sent.map(drop)
     });
     assert!(futures::poll!(&mut act).is_pending(), "stops: {stops}");
+    if fleet_stops {
+        rig.inner().deps.shutdown.cancel();
+    }
     if hangs {
-        advance_retry_time(Duration::from_secs(5)).await;
-        let ended = tokio::time::timeout(WAIT, &mut act).await;
+        advance_retry_time(Duration::from_secs(4)).await;
+        assert!(futures::poll!(&mut act).is_pending(), "it waits 5 seconds");
+        advance_retry_time(Duration::from_secs(1)).await;
+        let ended = tokio::time::timeout(Duration::from_secs(4), &mut act).await;
         let error = ended.expect("the wait has a limit").unwrap_err();
         assert!(error.message.contains("is starting"), "{error:?}");
         assert!(stops || error.not_sent, "{error:?}");
     }
     db.execute_batch("COMMIT").unwrap();
     notice.await.unwrap().unwrap();
-    if !hangs {
+    if fleet_stops {
+        assert!(act.await.unwrap_err().not_sent);
+        let row = sessions.get(tab).await.unwrap();
+        assert!(row.interrupted.is_some(), "the cut turn is still there");
+    } else if !hangs {
         act.await.unwrap();
         if stops {
             assert_eq!(rig.state(tab).await, SessionState::Stopped);

@@ -29,8 +29,8 @@ impl Env {
         expected: Option<(&Generation, Option<&ParkGuard>)>,
     ) -> ServiceResult<Option<Generation>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-        // A tree stop tries again by itself.
-        let wait = [NOTICE_WAIT, Duration::ZERO][usize::from(ancestor)];
+        // A tree stop tries again by itself, and so does a send that restarts the harness.
+        let wait = [NOTICE_WAIT, Duration::ZERO][usize::from(ancestor || expected.is_some())];
         let notice_until = tokio::time::Instant::now() + wait;
         let mut admitted = None;
         // Set when this stop goes on: then it ends the reopens that wait.
