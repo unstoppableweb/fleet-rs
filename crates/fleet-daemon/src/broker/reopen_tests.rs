@@ -28138,6 +28138,26 @@ async fn the_close_asks_the_actor_for_a_newer_answer() {
     rig.kernel.shutdown().await;
 }
 
+/// Only a completed own turn starts the hour again. The new hour ends, too.
+#[tokio::test]
+async fn an_own_turn_with_a_job_listed_starts_the_hour_again() {
+    use fleet_core::event::TurnOutcome::{Completed, Interrupted};
+    for (outcome, again) in [(Completed, true), (Interrupted, false)] {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let root = rig.root().await;
+        let child = start_background(&rig, root).await;
+        let epoch = || rig.inner().state.lock().runs[&child].background_epoch;
+        let first = epoch();
+        end_own_turn(&rig, child, "the job goes on", outcome).await;
+        assert!(!quiet_time_ends_run(&rig, child).await);
+        assert_eq!(epoch() != first, again);
+        expire_background(&rig, child);
+        check_timeout(&rig, root, child).await;
+        rig.kernel.shutdown().await;
+    }
+}
+
 /// The store refuses the end because a next own turn started. At its end the row is idle
 /// before the hook. Until the actor answers, the older answer does not close the run.
 #[cfg(feature = "test-support")]
@@ -28193,8 +28213,27 @@ async fn a_stop_or_the_person_goes_before_the_close() {
         }
         let answer = ["echo: from the person", ""][usize::from(stop)];
         assert_one_result(&rig, root, child, answer).await;
+        let status = settled_record(&rig, root, child).await.status;
+        assert_eq!(status == DelegationStatus::Stopped, stop);
         rig.kernel.shutdown().await;
     }
+}
+
+/// The message is in the queue, and nothing has queued its wake yet.
+#[tokio::test]
+async fn a_message_of_an_agent_goes_before_the_close() {
+    let (rig, [root, _, child], mut attempts) = Box::pin(waiting_mail_rig(1)).await;
+    clear_background(&rig, child).await;
+    own_turn(&rig, child, "half").await;
+    queue_peer_mail(&rig, child, "from a peer");
+    assert!(!quiet_time_ends_run(&rig, child).await);
+    rig.inner().after_idle(child);
+    next_turn(&rig, child, &mut attempts).await;
+    let results = settled_record(&rig, root, child).await.results;
+    assert_eq!(results.len(), 1);
+    assert!(results[0].excerpt.contains("from a peer"));
+    assert_eq!(rig.user_texts(child).await.len(), 2);
+    rig.kernel.shutdown().await;
 }
 
 const RETRY_ANSWER: &str = "Retry this delegate after settlement.";
