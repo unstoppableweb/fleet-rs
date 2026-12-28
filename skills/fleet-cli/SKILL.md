@@ -133,6 +133,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   Keep the returned ID. If Fleet says the job may have started, do not retry.
   Inspect the worktree. Use `fleet bg <ses> --list` to see IDs and states only.
   The same callers as for `--get` see running jobs and retained results.
+  For a local person, a missing session gives `no such session` and exit 1.
+  If Fleet says `Try again`, repeat only the list request. Do not start the command again.
   A missing ID does not mean that the command did not run.
   The list is empty after a restart of Fleet, so an empty list does not prove that a command never ran.
   Fleet holds the checkout until it confirms exit. Idle parking does not stop the job. `fleet watch`

@@ -2620,6 +2620,14 @@ fn unknown_names_fail_with_a_pointed_message() {
     let out = fleet.output(&["session", "show", "not-an-id"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid session id"));
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let id = fleet_core::SessionId::new().to_string();
+        let out = fleet.output(&["bg", &id, "--list"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no such session"));
+    }
 }
 
 #[test]

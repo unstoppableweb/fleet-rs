@@ -414,9 +414,23 @@ impl SessionManager {
                     && !ctx.caller.is_person()
                     && matches!(
                         error.code,
-                        ErrorCode::Unauthorized | ErrorCode::NotFound | ErrorCode::Unavailable
+                        ErrorCode::Unauthorized
+                            | ErrorCode::NotFound
+                            | ErrorCode::Unavailable
+                            | ErrorCode::Conflict
                     ) =>
             {
+                let inspect = Action::Inspect(Inspection::List);
+                if (matches!(error.code, ErrorCode::Unavailable | ErrorCode::Conflict)
+                    || error == crate::credentials::authority_unsettled())
+                    && let Ok((access, ..)) =
+                        self.job_access(reach, ctx, session, false, &inspect).await
+                    && access.checked(access_changed, || Ok(())).is_ok()
+                {
+                    return Err(ServiceError::unavailable(
+                        "Cannot list background jobs now. Try again.",
+                    ));
+                }
                 Err(ServiceError::new(
                     ErrorCode::Unauthorized,
                     "Cannot list background jobs for this session.",
@@ -426,14 +440,14 @@ impl SessionManager {
         }
     }
 
-    async fn request_job(
-        self: &Arc<Self>,
-        reach: &Arc<Reach>,
+    async fn job_access(
+        &self,
+        reach: &Reach,
         ctx: &RequestCtx,
         session: SessionId,
         agent: bool,
-        action: Action,
-    ) -> ServiceResult<ResponseBody> {
+        action: &Action,
+    ) -> ServiceResult<(JobAccess, u64, Option<Arc<super::index::Live>>)> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(ServiceError::unsupported(
                 "background jobs require Linux or macOS",
@@ -441,6 +455,13 @@ impl SessionManager {
         }
         let caller = &ctx.caller;
         let live = self.env.index.live(session);
+        if matches!(action, Action::Inspect(Inspection::List))
+            && caller.is_person()
+            && live.is_none()
+            && self.env.get_optional_session(session).await?.is_none()
+        {
+            return Err(ServiceError::new(ErrorCode::NotFound, "no such session"));
+        }
         let seen = reach
             .settled_check(|| authorize(reach, caller, session, agent))
             .await?;
@@ -472,6 +493,19 @@ impl SessionManager {
                 epoch: seen,
             }
         };
+        Ok((access, seen, live))
+    }
+
+    async fn request_job(
+        self: &Arc<Self>,
+        reach: &Arc<Reach>,
+        ctx: &RequestCtx,
+        session: SessionId,
+        agent: bool,
+        action: Action,
+    ) -> ServiceResult<ResponseBody> {
+        let caller = &ctx.caller;
+        let (access, seen, live) = self.job_access(reach, ctx, session, agent, &action).await?;
         let pool = &self.env.jobs;
         let (reply, result) = oneshot::channel();
         let mut receipt = None;

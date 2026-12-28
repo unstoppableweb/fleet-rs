@@ -18775,6 +18775,15 @@ mod leases {
             };
             assert_eq!(job.status, JobStatus::Running);
             sessions.park(session).await.unwrap();
+            let person = RequestCtx::internal();
+            let list = rig.kernel.handle(&person, list_jobs(session));
+            assert_eq!(
+                list.await.unwrap(),
+                ResponseBody::BackgroundJobs(vec![fleet_protocol::response::JobSummary {
+                    id: job.id,
+                    status: JobStatus::Running,
+                }])
+            );
             sessions.stop(session).await.unwrap();
             let error = rig.remove(false).await.unwrap_err();
             assert!(error.message.contains("in use"));
@@ -19570,6 +19579,20 @@ mod leases {
                 kernel.handle(&ctx, list_jobs(owner)).await.unwrap(),
                 ResponseBody::BackgroundJobs(vec![])
             );
+
+            let (queued, release) = sessions.close_pauses().job_inspection.arm(owner);
+            let change = async {
+                use fleet_core::Change::Keep;
+                queued.await.unwrap();
+                let mode = Some(PermissionMode::Ask);
+                let update = sessions.update_settings(child, Keep, Keep, mode, None);
+                update.await.unwrap();
+                release.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(kernel.handle(&ctx, list_jobs(owner)), change);
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
+            assert!(error.message.contains("Try again"));
 
             // Input from outside arrives after the first check of a start.
             let (checked, go_on) = sessions.close_pauses().job_check.arm(owner);
