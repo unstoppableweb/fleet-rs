@@ -20648,7 +20648,7 @@ async fn stop_deadline_reports_only_this_requests_acceptance() {
 
 /// A Stop that joins while the session still ends its jobs is not accepted
 /// before the agent has the close. Then both are, also when the time runs out
-/// before Fleet has stored the end. An accepted one also drops staged uploads.
+/// before Fleet has stored the end. An upload that was not sent stays.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_joined_stop_is_accepted_only_with_the_close() {
@@ -20701,13 +20701,6 @@ async fn a_joined_stop_is_accepted_only_with_the_close() {
             };
             assert_eq!(error.stop_accepted, accepted);
         }
-        if accepted {
-            wait_for("the upload to go", || async {
-                (!staged.exists()).then_some(())
-            })
-            .await;
-        }
-        assert_eq!(staged.exists(), !accepted);
         go_on.send(()).unwrap();
         gate.release.add_permits(1);
         // A stop that still joins the given-up close gets its error.
@@ -20716,6 +20709,7 @@ async fn a_joined_stop_is_accepted_only_with_the_close() {
         })
         .await;
         assert_eq!(rig.state(id).await, SessionState::Stopped);
+        assert!(staged.exists(), "the stop took an unsent upload");
         rig.kernel.shutdown().await;
     }
 }

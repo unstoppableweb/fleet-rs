@@ -594,6 +594,7 @@ Destructive (confirm with the user first):
   not return the result yet. A second Stop joins the active stop. Check the
   session before you resume it. A timeout alone does not confirm acceptance.
   With `scope: tree` a timeout is an error: descendants can still run, so stop the tree again.
+  Unsent uploads stay for a day; a person can remove them at once with `fleet session discard-staged-uploads <session>`.
   If fleet cannot confirm an ACP native close, Stop fails visibly and keeps the
   session record. Follow the refusal's instructions for retrying Stop.
   An agent cannot use this tool to release a `stale_legacy_owner`; ask the person to stop the named session.
