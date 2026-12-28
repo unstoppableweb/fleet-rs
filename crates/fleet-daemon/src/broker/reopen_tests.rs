@@ -27697,6 +27697,202 @@ async fn person_stop_before_expiry_projection() {
     stop_during_expiry(true, false).await;
 }
 
+/// The hour runs out while the session opens or parks, after the session has gone and nobody told
+/// the broker, or when the run lost its proof. It ends the run each time.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn the_hour_is_not_lost_with_the_session() {
+    for case in ["opens", "parks", "has gone", "no proof"] {
+        let (rig, root, child) = parked_wait().await;
+        let sessions = &rig.kernel.sessions;
+        if case == "parks" {
+            rig.resume(child).await;
+        } else if case == "has gone" {
+            write_stopped_row(&rig, child).await;
+        }
+        let (looked, go) = rig.inner().gates.background_observed.arm(child);
+        if case == "no proof" {
+            let mut state = rig.inner().state.lock();
+            state.runs.get_mut(&child).unwrap().owned_wait = None;
+        }
+        expire_background(&rig, child);
+        let looked = tokio::time::timeout(WAIT, looked).await;
+        looked.expect(case).unwrap();
+        match case {
+            "opens" | "no proof" => rig.resume(child).await,
+            "parks" => sessions.park(child).await.unwrap(),
+            _ => {}
+        }
+        go.send(()).unwrap();
+        check_timeout(&rig, root, child).await;
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The hour runs out while a person parks the session, or after it: the run stays. When the
+/// person opens the session, the run does not close with the answer from before the job. A new
+/// hour counts, and ends it.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn the_hour_waits_for_a_person_who_parked_the_session() {
+    for later in [false, true] {
+        let (rig, root, child) = parked_wait().await;
+        rig.resume(child).await;
+        if later {
+            person_parks(&rig, child).await;
+        }
+        let gates = &rig.inner().gates;
+        let (looked, go) = gates.background_observed.arm(child);
+        let (checked, _) = gates.background_checked.arm(child);
+        expire_background(&rig, child);
+        let looked = tokio::time::timeout(WAIT, looked).await;
+        looked.unwrap().unwrap();
+        if !later {
+            person_parks(&rig, child).await;
+        }
+        go.send(()).unwrap();
+        tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+        person_opens(&rig, child).await;
+        rig.actor_idle(child).await;
+        {
+            let state = rig.inner().state.lock();
+            let run = &state.runs[&child];
+            let hour = run.background_wait.as_ref().unwrap();
+            assert!(!run.settling && hour.phase == super::state::ExpiryPhase::Armed);
+        }
+        expire_background(&rig, child);
+        check_timeout(&rig, root, child).await;
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The hour runs out behind an own turn while the session parks. The end of that turn comes to
+/// the broker after the park, and the hour goes on.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn an_hour_behind_an_own_turn_goes_on_after_the_park() {
+    let (rig, root, child) = parked_wait().await;
+    rig.probe.close_refusal.get_or_init(Arc::default); // The next open can hold its close.
+    rig.resume(child).await;
+    let (closing, close) = rig.probe.close_without_exit.arm(child);
+    let (checked, _) = rig.inner().gates.background_checked.arm(child);
+    let (parked, ()) = tokio::join!(rig.kernel.sessions.park(child), async {
+        tokio::time::timeout(WAIT, closing).await.unwrap().unwrap();
+        let turn = native_start(&rig, child).await;
+        expire_background(&rig, child);
+        tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+        assert!(!rig.delegation_settled(root, child).await);
+        native_end(&rig, child, turn).await;
+        close.send(()).unwrap();
+    });
+    parked.unwrap();
+    check_timeout(&rig, root, child).await;
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn the_hour_leaves_the_run_to_a_stop_before_it() {
+    let (rig, root, child) = parked_wait().await;
+    let (_, settle) = rig.inner().gates.end.arm(child);
+    rig.kernel.sessions.stop(child).await.unwrap();
+    let (checked, _) = rig.inner().gates.background_checked.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+    settle.send(()).unwrap();
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.status, DelegationStatus::Stopped);
+    rig.kernel.shutdown().await;
+}
+
+/// A look of the hour is late: the run ended, and the next run counts its own hour, with the same
+/// epoch. The look leaves that hour alone.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_late_look_leaves_the_hour_of_the_next_run() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    let hour = || {
+        let state = rig.inner().state.lock();
+        let (_, epoch) = state.runs.get(&child)?.installed_timed_wait()?;
+        Some(epoch)
+    };
+    let first = hour();
+    let gates = &rig.inner().gates;
+    let (looked, go) = gates.background_observed.arm(child);
+    let (checked, _) = gates.background_checked.arm(child);
+    expire_background(&rig, child);
+    tokio::time::timeout(WAIT, looked).await.unwrap().unwrap();
+    clear_background(&rig, child).await;
+    follow_up(&rig, root, child, "continue").await;
+    let over = || async { (!rig.inner().state.lock().runs.contains_key(&child)).then_some(()) };
+    wait_for("the end of the first run", over).await;
+    follow_up(&rig, root, child, "!background shell build").await;
+    let next = wait_for("the hour of the next run", || async { hour() }).await;
+    assert_eq!(first, Some(next), "the same epoch");
+    go.send(()).unwrap();
+    tokio::time::timeout(WAIT, checked).await.unwrap().unwrap();
+    assert_eq!(hour(), Some(next));
+    rig.kernel.shutdown().await;
+}
+
+/// An own turn is the event for which the net waited: the refused end is taken back.
+#[tokio::test]
+async fn an_end_without_an_event_is_not_repeated() {
+    let (rig, mut attempts) = retry_rig(2).await;
+    let root = rig.root().await;
+    let child = retry_delegate(&rig, root, &mut attempts, "!fail-retry 503", 0).await;
+    retry_record(&rig, root, child).await;
+    let inner = rig.inner();
+    let (given_back, _) = inner.gates.settlement_exit.arm(child);
+    native_start(&rig, child).await;
+    let end = Outcome::new(
+        DelegationStatus::Failed,
+        Some(super::settle::NO_EVENT.into()),
+    );
+    {
+        let mut state = inner.state.lock();
+        let proof = state.runs[&child].owned_wait;
+        inner.begin_durable_settlement_with(&mut state, child, end, proof);
+    }
+    let given_back = tokio::time::timeout(WAIT, given_back).await;
+    given_back.expect("the end is not repeated").unwrap();
+    {
+        let state = inner.state.lock();
+        let run = &state.runs[&child];
+        assert!(!run.settling && run.owned_wait.is_some() && run.wait_completion.is_some());
+    }
+    rig.kernel.shutdown().await;
+}
+
+/// The session does not answer at the hour. Its late word changes nothing.
+#[tokio::test]
+async fn the_hour_does_not_wait_for_a_silent_session() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    let child = idle_after_native_background_turn(&rig, root).await;
+    *refusal.lock() = Some(child);
+    let (closing, close) = rig.kernel.sessions.close_started_gate().arm(child);
+    let (parked, ()) = tokio::join!(rig.kernel.sessions.park(child), async {
+        tokio::time::timeout(WAIT, closing).await.unwrap().unwrap();
+        expire_background(&rig, child);
+        wait_for("the end without the session", async || {
+            advance_retry_time(Duration::from_secs(20)).await;
+            rig.delegation_settled(root, child).await.then_some(())
+        })
+        .await;
+        close.send(()).unwrap();
+    });
+    assert!(parked.is_err(), "the harness refuses the close");
+    rig.actor_idle(child).await;
+    check_timeout(&rig, root, child).await;
+    rig.kernel.shutdown().await;
+}
+
 async fn stop_during_expiry(person: bool, late: bool) {
     let (rig, root, child) = parked_wait().await;
     let inner = rig.inner();

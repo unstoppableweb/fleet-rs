@@ -10686,9 +10686,16 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     A proof refusal does not change the interruption record. If the proof check
     refuses a person send, the send does not wait for wake restoration.
     Timers are cancelled on settlement and reject stale generation/wait epochs.
+    A look that is late leaves the hour of a later run alone.
     The periodic idle scan protects up to eight timed waits across the daemon.
     The protection applies only to the exact wait and its live session actor.
     The expiry attempt uses the deadline of the last start of the hour.
+    The hour does not depend on the session. If it does not answer in one minute,
+    or has gone, the broker writes the same end with the same operation ID. The
+    store refuses it while a turn runs or a reopen is under way. If the hour runs
+    out while the session opens or closes, it looks again (`retire_expiry_probe`).
+    While a person has the next word (`Run::person_waits`), the hour is put aside.
+    It starts again from zero when the person acts.
     The protection does not apply to capacity eviction or explicit Park.
     A person send without steering returns `Conflict` while a protected delegate
     runs a native turn.

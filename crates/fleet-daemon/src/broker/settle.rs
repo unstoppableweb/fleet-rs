@@ -36,7 +36,7 @@ use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
     Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life, Mail,
-    NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
+    NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, Run, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
@@ -68,6 +68,8 @@ const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
 const MAIL_LOST: &str = "Its session ended, was closed or refused it";
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
+/// The reason of an end that a refusal of the store takes back: an event came after all.
+pub(super) const NO_EVENT: &str = "nothing was open and no event came for one hour";
 /// An own turn of the agent can follow the last one at once: a close waits this long for it.
 pub(super) const OWN_TURN_QUIET: Duration = Duration::from_secs(5);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
@@ -1066,7 +1068,7 @@ impl Inner {
 
     /// One sleeping task per wait, never a scan over sessions. Starts and
     /// expiries use the same ordered hook queue as turn ends.
-    fn wait_for_background(self: &Arc<Self>, child: SessionId, run: &mut super::state::Run) {
+    pub(super) fn wait_for_background(self: &Arc<Self>, child: SessionId, run: &mut Run) {
         run.background_epoch += 1;
         let epoch = run.background_epoch;
         let generation = run.rec.generation;
@@ -1115,7 +1117,8 @@ impl Inner {
             {
                 return;
             }
-            let proof = run.owned_wait;
+            let kept = run.background_wait.as_ref().and_then(|wait| wait.proof);
+            let proof = run.owned_wait.or(kept);
             if self.delivery.get().is_some() && proof.is_none() {
                 return;
             }
@@ -1172,8 +1175,11 @@ impl Inner {
         let mut proof = proof;
         let mut operation = Uuid::now_v7();
         let mut refusal = None;
+        let mut silent = false;
         let store = &self.deps.store;
         let mut delay = REPORT_READ_RETRY_MIN;
+        // The mark of a turn can stay for ever: the pause between two looks grows to a minute.
+        let mut pause = REPORT_READ_RETRY_MIN;
         let expired = 'check: loop {
             let Some(revision) = proof.key.revision.checked_add(1) else {
                 tracing::error!(session = %child, "owner_epoch_exhausted");
@@ -1187,14 +1193,17 @@ impl Inner {
             let cold = !self.sessions.has_slot(child);
             let observation = store
                 .read(move |conn| {
-                    let parked = cold
-                        && fleet_store::sessions::get(conn, child)?
-                            .is_some_and(|row| row.state == SessionState::Parked);
+                    let row = fleet_store::sessions::get(conn, child)?.filter(|_| cold);
+                    let parked = row.map(|row| row.state == SessionState::Parked);
                     Ok((owner_snapshot(conn, child)?, parked))
                 })
                 .await;
             #[cfg(all(test, feature = "test-support"))]
             self.gates.background_observed.pause_bounded(child).await;
+            let aside = |run: &Run| run.person_waits || run.background_epoch != epoch;
+            if self.state.lock().runs.get(&child).is_some_and(aside) {
+                return; // The hour is put aside. It starts again when the person acts.
+            }
             let (current, native) = 'observe: {
                 match observation {
                     Ok((Some(current), parked))
@@ -1218,10 +1227,14 @@ impl Inner {
                         }
                         let fenced = current.provider_fence.is_some();
                         let ready = waiting && !fenced && refusal.is_none();
-                        let parked = ready && parked && !self.sessions.has_slot(child);
-                        if !(live && (expiring || ready) || parked) {
+                        // A session that has gone or is silent. The store checks the rest.
+                        let pending = |run: &super::state::Run| run.pending_end.is_some();
+                        let ends = (self.state.lock().runs.get(&child)).is_none_or(pending);
+                        let gone = parked.is_some() && !self.sessions.has_slot(child) && !ends;
+                        let by_store = silent || gone;
+                        if !((live || by_store) && (expiring || ready)) {
                             let native = live && waiting && (fenced || refusal == Some(true));
-                            break 'observe ((live && available).then_some(current), native);
+                            break 'observe (Some(current), native);
                         }
                         #[cfg(test)]
                         self.gates.background_expiring.pause(child).await;
@@ -1244,14 +1257,19 @@ impl Inner {
                                 }
                             }
                         };
-                        if parked {
+                        if by_store {
                             let end = Write::EndOwner(Box::new(EndOwner {
                                 operation,
                                 session: child,
                                 owner: proof.key,
                                 turn: proof.turn,
                                 evidence: proof.evidence,
-                                disposition: EndDisposition::FailParkedWait,
+                                disposition: match parked {
+                                    Some(true) if ready && !silent => {
+                                        EndDisposition::FailParkedWait
+                                    }
+                                    _ => EndDisposition::FailReleasedWait,
+                                },
                             }));
                             match store.write(WriteCmd::BrokerDelivery(Box::new(end))).await {
                                 Ok(_) => {
@@ -1280,6 +1298,7 @@ impl Inner {
                                 refusal = Some(active);
                                 continue 'check;
                             }
+                            silent = error.message == "background_wait_silent";
                             tracing::debug!(session = %child, %error, "wait_expiry_unknown");
                         } else {
                             break 'check expired;
@@ -1301,9 +1320,11 @@ impl Inner {
                 return;
             };
             if next != proof {
-                operation = Uuid::now_v7();
-                proof = next;
+                (operation, silent, proof) = (Uuid::now_v7(), false, next);
+            } else if !self.retry_report_read(&mut { pause }).await {
+                return;
             }
+            pause = (pause * 2).min(Duration::from_mins(1));
             refusal = None;
         };
         let mut state = self.state.lock();
@@ -1374,7 +1395,9 @@ impl Inner {
         native: bool,
     ) -> Option<OwnedEnd> {
         let mut state = self.state.lock();
-        let run = state.runs.get_mut(&child)?;
+        // The epoch starts again from zero in the next run.
+        let run = (state.runs.get_mut(&child))
+            .filter(|run| Some(run.rec.generation) == proof.key.generation)?;
         let wait = run
             .background_wait
             .as_mut()
@@ -1398,14 +1421,22 @@ impl Inner {
                 key.revision = key.revision.saturating_add(advance);
                 owner.key == key
             });
-        if wait.proof == Some(proof) && wait.phase != ExpiryPhase::Armed {
-            if run.owned_wait == Some(proof) && (native || waking) {
-                wait.phase = ExpiryPhase::Deferred;
-            } else {
-                run.background_wait = None;
-            }
+        if run.owned_wait == Some(proof) && (native || waking) {
+            wait.phase = ExpiryPhase::Deferred;
+            return None;
         }
-        None
+        // The session opens or closes: look again. The store knows the key, also of a lost proof.
+        let owner = current.filter(|_| run.pending_end.is_none());
+        let next = owner.map(|owner| match owner.phase {
+            OwnerPhase::Waiting => owner.key,
+            _ => proof.key,
+        });
+        let next = next.map(|key| OwnedEnd { key, ..proof });
+        wait.proof = next;
+        if next.is_none() {
+            run.background_wait = None;
+        }
+        next
     }
 
     /// The start of the answer item `item` of `session`, bounded.
@@ -1437,13 +1468,6 @@ impl Inner {
         });
         if let Some(run) = state.runs.get_mut(&session) {
             run.notify_wake_undo();
-            if let Some(wait) = &run.background_wait
-                && let Some(proof) = wait.proof
-                && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
-                && !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying)
-            {
-                run.background_wait = None;
-            }
         }
     }
 
@@ -1780,7 +1804,8 @@ impl Inner {
         }
         run.background_wait
             .take_if(|wait| matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred));
-        run.wait_completion = None;
+        run.wait_completion
+            .take_if(|_| record.reason.as_deref() != Some(NO_EVENT));
         run.settlement_retry = proof
             .and_then(SettlementProof::waiting)
             .map(|_| Arc::default());
@@ -1961,6 +1986,10 @@ impl Inner {
                 {
                     run.retire_wait_settlement();
                 }
+                drop(state);
+                // The run waits again. What came during the end looks again.
+                inner.resume_held(child);
+                inner.after_idle(child);
                 #[cfg(test)]
                 inner.gates.settlement_exit.signal(child);
                 return;
@@ -2039,6 +2068,9 @@ impl Inner {
         let EndEvidence::Waiting(wait) = original.evidence else {
             return None;
         };
+        if record.reason.as_deref() == Some(NO_EVENT) {
+            return None;
+        }
         let store = &self.deps.store;
         while self.state.lock().runs.get(&child).is_some_and(&same_run) {
             let notified = tokio::select! {
