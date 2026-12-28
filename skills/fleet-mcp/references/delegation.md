@@ -374,7 +374,9 @@ delegates, a job or a report are open gets a turn for the message when the tree 
 and the delegate can start a turn. If it cannot (for example, its model change needs a restart that is
 not possible now), Fleet tries some times, and then the message waits for a turn, a report or a new
 message there. When an idle recipient cannot take its settings, a new message is not sent and not
-held: the tool returns a `conflict` with `retryable: true` that starts with "Not sent".
+held: the tool returns a `conflict` with `retryable: true` that starts with "Not sent". If other
+sessions end again and again while Fleet looks at the recipient, the tool returns "not sent: busy, try
+again" (`conflict`, `retryable: true`): nothing was sent or held, so send it again.
 One turn takes all messages that wait when it starts. A message of the person that waits goes first.
 The last answer of its run goes to its parent, and the turn tells it so. If that turn fails, the run ends
 `failed`. The reason says that the message failed and not the task: send a follow-up to continue.

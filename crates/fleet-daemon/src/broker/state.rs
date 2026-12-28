@@ -1427,8 +1427,8 @@ pub(crate) struct Mail {
     pub(crate) authority: Option<QueuedAuthority>,
 }
 
-struct MailClaim {
-    token: Life,
+pub(super) struct MailClaim {
+    pub(super) token: Life,
     count: usize,
     idle_pending: bool,
     actor: Option<crate::sessions::MailActor>,
@@ -1530,7 +1530,7 @@ pub(crate) struct State {
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
-    mail_claims: HashMap<SessionId, MailClaim>,
+    pub(super) mail_claims: HashMap<SessionId, MailClaim>,
     // A refusal holds the prefix through idle wakes until new mail or a person turn.
     pub(super) mail_refused: HashSet<SessionId>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
