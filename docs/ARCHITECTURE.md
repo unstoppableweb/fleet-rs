@@ -5615,7 +5615,10 @@ updates instead:
   reflog is not read. Recycle and reuse use the same check.
   Non-forced removal checks the registration's `locked` file again immediately
   before moving the checkout. A lock or an unreadable result stops the move.
-  Removal checks even ignored submodule changes and requires force for local submodule data.
+  Removal checks even ignored submodule changes and requires force for local submodule data
+  (`submodule_data`): a submodule folder that holds anything or that Fleet cannot read, or
+  `modules` in the registration. Fleet fills no submodule, and no Git command names a file in
+  such a folder. The refusal names the folder.
   It repeats the submodule check directly before the final status.
   Removal, recycle and reuse refuse a file that Git ignores directly in the checkout,
   but not a folder, a link, `.DS_Store` or a `reuse.keep` path (`refuse_ignored_files`).
@@ -5625,6 +5628,9 @@ updates instead:
   Removal, recycle and reuse refuse a folder that Git cannot read, a changed
   file under `assume-unchanged` or `skip-worktree`, and an open Git operation
   (`refuse_unseen_changes`; `OPEN_OPERATIONS` is also the list for a create).
+  On macOS and Linux they see an edit that kept the size and the file time, also under
+  `core.checkStat=minimal` or `core.trustctime=false`. Only a status before a deletion sets
+  these two back: Git then reads each file again whose other file data changed.
   They also refuse when Git reports more than 1 MiB of errors. A retry of a reuse
   deletes nothing, so it switches with `--no-overwrite-ignore`.
   If Fleet cannot resolve the worktrees directory or read Git status, only

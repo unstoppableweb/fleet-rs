@@ -573,7 +573,7 @@ async fn last_removal_check(
     admin: &Path,
     keep: &[CompactString],
 ) -> Result<(), GitError> {
-    let modules = crate::status::has_submodules(runner, path, admin).await;
+    let modules = crate::status::submodule_data(runner, path, admin).await;
     crate::status::refuse_ignored_files(runner, path, keep).await?;
     let (status, names) = crate::status::status_for_removal(runner, path)
         .await
@@ -586,12 +586,7 @@ async fn last_removal_check(
             "uncommitted changes: {names:?}"
         )));
     }
-    if modules {
-        return Err(GitError::RemovalRefused(
-            "it has or may have local submodule data".into(),
-        ));
-    }
-    Ok(())
+    modules
 }
 
 async fn move_path(
