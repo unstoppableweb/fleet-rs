@@ -5007,6 +5007,66 @@ fn check_attach_settlement(action: &str, state: &str, already_settled: bool) {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn attach_ctrl_c_during_a_request_exits_without_an_answer() {
+    use fleet_core::{RequestId, SessionId, TurnId};
+    use fleet_protocol::{ClientMessage, Manifest, ServerCodec, ServerMessage};
+    use futures::{SinkExt as _, StreamExt as _};
+    use rustix::process::{Pid, Signal, kill_process};
+    use serde_json::{from_value, json};
+    use tokio_util::codec::Framed;
+
+    for (flag, code) in [("--tail=1", 0), ("--until-settled", 1)] {
+        let (session, asks) = (SessionId::new(), [RequestId::new(), RequestId::new()]);
+        let args = ["session", "attach", &session.to_string(), flag];
+        let (reading, second_read) = tokio::sync::oneshot::channel();
+        let run = async |mut command: tokio::process::Command| {
+            let child = command.spawn().unwrap();
+            let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+            second_read.await.unwrap();
+            kill_process(pid.unwrap(), Signal::INT).unwrap();
+            child.wait_with_output().await.unwrap()
+        };
+        let row = json!({"id": session, "root": session, "depth": 0, "cwd": "/tmp", "title": "Asks",
+            "harness": {"kind": "fake"}, "permission_mode": "ask", "state": {"state": "idle"},
+            "native": {}, "created_at": 0, "last_active_at": 0});
+        let ok = json!({"type": "session", "data": row});
+        let opened = json!({"type": "session_opened", "data": {"session": row, "items": [],
+            "sub": 1, "cursor": {"epoch": 1, "seq": 0}}});
+        let events = asks.map(|id| {
+            json!({"type": "event", "data": {"sub": 1, "cursor": {"epoch": 1, "seq": 1}, "body": {
+            "type": "session", "data": {"event": {"session": session, "seq": 1, "at": 0, "kind": {
+            "type": "approval_requested", "request": {"id": id, "turn": TurnId::new(),
+            "subject": {"kind": "question", "prompt": "Go on?"}, "options": []}}}}}}})
+        });
+        let mut replies = vec![(ok, vec![]), (opened, events.to_vec())];
+        let script = async move |mut peer: Framed<tokio::net::UnixStream, ServerCodec>, _| {
+            let (mut reading, mut seen) = (Some(reading), Vec::new());
+            while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
+                seen.push(request.body.method());
+                if let Some((ok, events)) = replies.pop() {
+                    let reply = json!({"id": request.id, "result": {"ok": ok}});
+                    let reply = json!({"type": "response", "data": reply});
+                    for frame in std::iter::once(reply).chain(events) {
+                        let frame = from_value::<ServerMessage>(frame).unwrap();
+                        peer.send(frame).await.unwrap();
+                    }
+                } else if let Some(reading) = reading.take() {
+                    reading.send(()).unwrap(); // Attach listens since the first read of the row.
+                }
+            }
+            seen.retain(|method| *method != "unsubscribe");
+            assert_eq!(seen, ["open_session", "get_session", "get_session"]);
+        };
+        let output = run_with_scripted_daemon(&args, Manifest::current(), run, script).await;
+        let text = String::from_utf8(output.stderr).unwrap();
+        let shown = asks.map(|id| text.contains(&id.to_string()));
+        let ended = (output.status.code(), text.contains("wait canceled"), shown);
+        assert_eq!(ended, (Some(code), code == 1, [true, false]), "{text}");
+    }
+}
+
 #[test]
 fn delegates_and_tree_show_what_an_agent_delegated() {
     let fleet = Fleet::new();
