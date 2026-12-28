@@ -1085,6 +1085,8 @@ If a queued send cannot go (the run ended first, a stop, its start is refused be
 agent gets it, 3 minutes behind a message that hangs in its start, or a restart of Fleet),
 Fleet does not send it later: a notice in the chat of the delegate has the whole text and
 the reason.
+If a text never reached the agent, the send fails with the reason. You can send
+it again with the same key. The chat can show a failed turn for it.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,

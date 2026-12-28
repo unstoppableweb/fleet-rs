@@ -152,6 +152,8 @@ async fn refusal_announced(sub: &mut Subscription, id: SessionId) {
                 && let EventKind::Notice { notice } = &event.kind
                 && notice.code == "initial_prompt_failed"
             {
+                let whole = notice.message.ends_with("\n\nnever runs");
+                assert!(whole, "{}", notice.message);
                 return;
             }
         }

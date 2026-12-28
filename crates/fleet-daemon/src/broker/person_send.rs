@@ -122,11 +122,7 @@ impl PersonSend {
             if let files @ 1.. = self.input.attachments.len() {
                 line = format!("{line}(with {files} file(s); add them again)\n");
             }
-            for block in &self.input.content {
-                if let ContentBlock::Text { text } = block {
-                    line = line + "\n" + text;
-                }
-            }
+            line = line + "\n" + &whole_text(&self.input);
             let key = (self.generation.child, self.receipt.wake.turn);
             inner.unsent.lock().insert(key, line);
         }
@@ -642,6 +638,15 @@ impl Broker {
             .await
             .map(Some)
     }
+}
+
+/// The whole text of a message, for a notice.
+pub(crate) fn whole_text(input: &TurnInput) -> String {
+    let blocks = input.content.iter().filter_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    blocks.collect::<Vec<_>>().join("\n")
 }
 
 fn mismatch() -> ServiceError {
