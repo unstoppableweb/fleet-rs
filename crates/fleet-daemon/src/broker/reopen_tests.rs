@@ -24028,6 +24028,117 @@ async fn a_notice_of_a_queued_text_that_cannot_be_saved_is_logged_without_the_te
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// Behind a start with no clear answer each text has its own limit. A turn that runs has none.
+#[tokio::test]
+async fn a_text_behind_a_start_with_no_clear_answer_waits_three_minutes() {
+    for case in ["unknown", "hangs", "runs"] {
+        Box::pin(wait_behind_a_start(case)).await;
+    }
+}
+
+async fn wait_behind_a_start(case: &str) {
+    use super::state::Job;
+    let limit = Duration::from_mins(3);
+    let (rig, [root, child, holder], mut attempts) = Box::pin(queue_rig()).await;
+    let queued = || rig.kernel.broker.tree_stats(root).queued;
+    let options = fleet_protocol::request::SendOptions::default();
+    queue_texts(&rig, child, &["!wait", "second", "third"], &options).await;
+    // A wait for the slot does not count.
+    advance_retry_time(limit).await;
+    let hang = rig.kernel.sessions.before_owned_input_commit().arm(child);
+    release_retry_holder(&rig, holder).await;
+    let (starts, go) = hang;
+    mail_step("the first text starts", starts).await.unwrap();
+    let mut go = Some(go);
+    if case != "hangs" {
+        go.take().unwrap().send(()).unwrap();
+        let attempt = retry_dispatch(&mut attempts).await;
+        let turn = attempt.turn;
+        if case == "runs" {
+            attempt.reply.send(Ok(())).unwrap();
+            rig.wait_state(child, &SessionState::Running { turn }).await;
+        } else {
+            let lost = Err(HarnessError::Timeout("dispatch"));
+            attempt.reply.send(lost).unwrap();
+            wait_for("the first notice", async || {
+                let told = stored_notices(&rig, child, &["queued_send_not_sent"]).await;
+                (told.len() == 1).then_some(())
+            })
+            .await;
+        }
+    }
+    if let Some(Job::Person(third)) = inner_queue(&mut rig.inner().state.lock(), root).back_mut() {
+        third.since = tokio::time::Instant::now() + Duration::from_mins(1);
+    }
+    let advance = async |delay| {
+        advance_retry_time(delay).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    };
+    advance(limit / 2).await;
+    assert_eq!(queued(), 2, "{case}: before the limit");
+    advance(limit / 2).await;
+    if case == "runs" {
+        assert_eq!(queued(), 2, "no limit behind a turn that runs");
+    } else {
+        // One text, not the line: the third one came later.
+        wait_for("the second text ends", async || {
+            (queued() == 1).then_some(())
+        })
+        .await;
+    }
+    if let Some(go) = go {
+        go.send(()).unwrap();
+        let attempt = retry_dispatch(&mut attempts).await;
+        let turn = attempt.turn;
+        attempt.reply.send(Ok(())).unwrap();
+        rig.wait_state(child, &SessionState::Running { turn }).await;
+    }
+    if case == "unknown" {
+        advance(limit).await;
+        wait_for("the third text ends", async || {
+            (queued() == 0).then_some(())
+        })
+        .await;
+    } else {
+        // The first turn ends, and the next text goes, as before.
+        release_retry_holder(&rig, child).await;
+        let next = retry_dispatch(&mut attempts).await;
+        let text = if case == "runs" { "second" } else { "third" };
+        assert_eq!(
+            next.input.content.last(),
+            TurnInput::text(text).content.last()
+        );
+        next.reply.send(Ok(())).unwrap();
+    }
+    let count = ["runs", "hangs", "unknown"]
+        .iter()
+        .position(|name| *name == case)
+        .unwrap();
+    let told = wait_for("the notices", async || {
+        let told = stored_notices(&rig, child, &["queued_send_not_sent"]).await;
+        (told.len() == count + usize::from(case == "unknown")).then_some(told)
+    })
+    .await;
+    let why = "Reason: The message before this one still hangs, so this one was not sent.";
+    let texts = ["second", "third"];
+    for ((_, line), text) in told[told.len() - count..].iter().zip(texts) {
+        let whole = format!(
+            "This message was not sent. Send it again if you still want it. {why}\n\n{text}"
+        );
+        assert_eq!(*line, whole, "{case}");
+    }
+    rig.kernel.shutdown().await;
+}
+
+fn inner_queue(
+    state: &mut super::state::State,
+    root: SessionId,
+) -> &mut std::collections::VecDeque<super::state::Job> {
+    &mut state.trees.get_mut(&root).unwrap().queue
+}
+
 async fn finish_retry_competitor(
     rig: &Rig,
     parent: SessionId,

@@ -2171,7 +2171,12 @@ impl State {
         }
     }
 
-    pub(super) fn cancel_waiting_person_sends(&mut self, child: SessionId, reason: &str) {
+    pub(super) fn cancel_waiting_person_sends(
+        &mut self,
+        child: SessionId,
+        reason: &str,
+        ends: impl Fn(&super::person_send::PersonSend) -> bool,
+    ) {
         let Some(root) = self.runs.get(&child).map(|run| run.rec.root) else {
             return;
         };
@@ -2181,7 +2186,7 @@ impl State {
         let mut keep = VecDeque::with_capacity(tree.queue.len());
         for job in tree.queue.drain(..) {
             match job {
-                Job::Person(send) if send.generation.child == child => {
+                Job::Person(send) if send.generation.child == child && ends(&send) => {
                     self.queued_bytes = self.queued_bytes.saturating_sub(send.bytes);
                     send.refused(reason);
                 }
