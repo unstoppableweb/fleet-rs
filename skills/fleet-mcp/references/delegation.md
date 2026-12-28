@@ -94,7 +94,7 @@ fleet_delegate_output  -> {"ok":true,"delegate":"ses_...","status":"completed","
                            "result_status":"completed",
                            "answer":{"text":"...","offset":0,"bytes":19,"total_bytes":19,"truncated":false}}
 fleet_delegate_message -> {"ok":true,"delegate":"ses_...","generation":2,"status":"running",
-                           "phase":"starting","delivery":"started"}
+                           "phase":"starting","delivery":"starting"}
 fleet_delegate_stop    -> {"ok":true,"delegate":"ses_...","stopped":true,"scope":"tree","was_queued":false}
 fleet_send_message     -> {"ok":true,"accepted":true,"to":"ses_...","delivery":"started_turn"}
 errors                 -> {"ok":false,"error":{"code":"invalid_request","message":"...","retryable":false}}
@@ -251,7 +251,9 @@ have no live-task set, so their turn-end settlement stays unchanged.
 
 `fleet_delegate_message`: `delegate`*, `message`* (aliases `prompt`, `text`), `operation`
 (`follow_up` default, or `steer` to inject into the run in progress where the agent supports
-it, otherwise queued like a follow-up), `if_busy`, `model` and `reasoning_effort` (aliases
+it, otherwise queued like a follow-up). `delivery: "starting"` means that Fleet starts a turn for the message;
+the agent does not have it yet. A waiting delegate can run a turn that it started itself: then a
+follow-up waits behind this turn (`queued_behind_current_run`) and continues the run. Also `if_busy`, `model` and `reasoning_effort` (aliases
 `effort`, `thinking_effort`): switch the delegate's model and/or thinking effort from its
 next run on. A model-only `fleet_session_set` keeps the current effort without a new check.
 When a delegate retune or restore changes the model, Fleet checks the retained effort
