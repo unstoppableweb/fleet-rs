@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 97e502120..581e251cb 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -1147,7 +1147,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
+             .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
+     }
+     // The daemon answers when the first turn is accepted or refused.
+-    let with_turn = request.initial_prompt.is_some()
++    let with_turn = false
+         && client.manifest().serves_method("create_session_with_turn");
+     let (session, first_turn) =
+         create_with_route_notice(request, warning.as_deref(), note, async |request| {

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index df92af76a..249b4d37f 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -923,7 +923,7 @@ pub(super) struct Startup {
+ /// What the sender of a create's initial prompt reads: a certain refusal, or an unknown result.
+ pub(super) fn initial_prompt_error(error: &ServiceError) -> String {
+     let why = &error.message;
+-    if error.not_sent {
++    if false {
+         return format!("the initial prompt was not started: {why}");
+     }
+     // An idle chat can still get a late entry. A parked one cannot: its agent has ended.

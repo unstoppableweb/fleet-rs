@@ -1,0 +1,13 @@
+diff --git a/crates/fleet/src/cmd/session.rs b/crates/fleet/src/cmd/session.rs
+index 97e502120..b7881b8ac 100644
+--- a/crates/fleet/src/cmd/session.rs
++++ b/crates/fleet/src/cmd/session.rs
+@@ -1173,7 +1173,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
+                 session.cwd.display()
+             ))?;
+         }
+-        if let Some(Err(error)) = first_turn {
++        if let Some(Err(error)) = first_turn.filter(|_| false) {
+             return Err(first_prompt_failed(session.id, &error));
+         }
+         return Ok(ExitCode::SUCCESS);

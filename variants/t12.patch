@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/create.rs b/crates/fleet-daemon/src/sessions/create.rs
+index 9379f7347..979ffa231 100644
+--- a/crates/fleet-daemon/src/sessions/create.rs
++++ b/crates/fleet-daemon/src/sessions/create.rs
+@@ -1631,7 +1631,6 @@ fn recorded_session(op: &Operation) -> Option<SessionId> {
+ /// The words of the notice. The reply to a resume would ask for a new session.
+ fn first_prompt_error(mut error: ServiceError) -> ProtoError {
+     error.message = super::actor::initial_prompt_error(&error);
+-    error.resume_reply = None;
+     error.into()
+ }
+ 
