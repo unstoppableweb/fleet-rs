@@ -309,7 +309,7 @@ pub(super) fn not_started_line(child: SessionId, failed: bool, reason: &str) -> 
 }
 
 /// Says only what Fleet knows, and advises only what helps: a stop ends the agent, but not each run.
-fn silent_line(rec: &Delegation, in_turn: bool) -> String {
+pub(super) fn silent_line(rec: &Delegation, in_turn: bool) -> String {
     let text = if in_turn {
         "4 hours. A turn runs (a long command can be the reason). Look at its transcript, or stop it."
     } else {

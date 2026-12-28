@@ -28759,6 +28759,15 @@ async fn grow_silent(rig: &Rig, child: SessionId, in_turn: bool) {
     mail_step("the look at the silence", checked).await.unwrap();
 }
 
+/// The line on the row of the only delegate, the same for the person and for the parent.
+async fn no_event(rig: &Rig, parent: SessionId) -> Option<String> {
+    let page = rig.kernel.broker.list_rows(parent, PageRequest::default());
+    let line = page.await.unwrap().items.remove(0).no_event;
+    let rows = rig.tool(parent, "fleet_delegates", json!({})).await;
+    assert_eq!(rows["delegates"][0]["no_event"].as_str(), line.as_deref());
+    line
+}
+
 /// Delivers what waits for `parent`, and gives all that its agent has read.
 async fn read_by(rig: &Rig, parent: SessionId) -> String {
     rig.inner().deliver_now(parent).await;
@@ -28777,11 +28786,14 @@ async fn read_by(rig: &Rig, parent: SessionId) -> String {
 async fn a_silent_delegate_is_told_once_for_each_run() {
     let words = "has shown no event for 2 hours. No turn runs, but its run does not end. ";
     let (rig, root, child) = Box::pin(stuck_run("")).await;
+    assert_eq!(no_event(&rig, root).await, None);
     grow_silent(&rig, child, false).await;
     assert_eq!(silence(&rig, child), (24, Some(false)));
     let texts = read_by(&rig, root).await;
     assert_eq!(texts.matches(words).count(), 1, "{texts}");
     assert!(texts.contains("start a new delegate"), "{texts}");
+    let line = no_event(&rig, root).await.unwrap();
+    assert!(texts.contains(&line), "{line}");
     // An event, and the same run is silent again.
     rig.kernel.sessions.park(child).await.unwrap();
     grow_silent(&rig, child, false).await;
@@ -28825,6 +28837,27 @@ async fn a_silent_delegate_is_told_once_for_each_run() {
     grow_silent(&rig, child, true).await;
     assert_eq!(read_by(&rig, root).await.matches(words).count(), 2);
     rig.kernel.shutdown().await;
+}
+
+/// The broker waits for an end that is lost. A stop ends the agent then, but not its run.
+#[tokio::test]
+async fn a_stop_says_that_the_run_still_holds_its_place() {
+    for lost in [false, true] {
+        let (rig, root, child) = Box::pin(quiet_run("")).await;
+        if lost {
+            let mut state = rig.inner().state.lock();
+            state.runs.get_mut(&child).unwrap().settling = true;
+        }
+        let stop = json!({"delegate": child});
+        let out = rig.tool(root, "fleet_delegate_stop", stop).await;
+        assert_eq!(out["stopped"], true, "{out}");
+        assert_eq!(rig.state(child).await, SessionState::Stopped);
+        let stays = rig.inner().state.lock().runs.contains_key(&child);
+        assert_eq!(stays, lost, "{out}");
+        let note = out["note"].as_str().unwrap_or_default();
+        assert_eq!(note.contains("still holds its place"), lost, "{out}");
+        rig.kernel.shutdown().await;
+    }
 }
 
 /// What waits for a person, for its first slot or for a helper at work has a reason. A message

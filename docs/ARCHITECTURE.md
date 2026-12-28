@@ -10553,7 +10553,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   delivered when the parent next runs (or shown in interfaces). Stopping a
   whole subtree is a separate, explicit action: `StopSession { id, scope:
   Session | Tree }` (default `Session`) and the agent tool
-  `fleet_delegate_stop { delegate, scope }`; a tree stop walks the subtree
+  `fleet_delegate_stop { delegate, scope }`. A run can stay after its session has
+  ended, if its end is lost. The answer of the tool waits up to five seconds for the
+  end of the run and then says in `note` that it still holds its place. A tree stop
+  walks the subtree
   O(subtree) via the parent index and descendants settle `ancestor_stopped`.
   Spawns that are still waiting for the daemon's session admission are
   cancelled by the same stop (they have no session row for the walk to find),
@@ -10670,7 +10673,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     compare the generation, the phase and `last_active_at` of the live row
     (`look_for_silence`). After 24 equal looks (2 hours), or 48 in a turn (4 hours), the
     parent gets one line for each generation, and the chat of the delegate a notice
-    (`delegate_silent`). Fleet ends nothing. A person who has the next word, a scheduled
+    (`delegate_silent`). `no_event` stands on its row in `fleet session tree`,
+    `fleet session delegates` and `fleet_delegates` until an event comes. Fleet ends
+    nothing. A person who has the next word, a scheduled
     send, a retry with a time, a run that waits for its first slot, and a helper that is
     not silent are a reason, and the count stays at zero. A slot, a message in line and a
     report are none. A silent helper excuses its parent no more, so the line goes up the

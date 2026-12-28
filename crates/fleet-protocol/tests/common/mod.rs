@@ -1555,6 +1555,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
         ResponseBody::Delegations(Page::last(vec![fleet_protocol::DelegationRow {
             delegation: delegation(),
             notice_overdue: Some("OVERDUE".into()),
+            no_event: Some("no event".into()),
         }])),
         ResponseBody::Blob(BlobChunk {
             text: "tool output".into(),
