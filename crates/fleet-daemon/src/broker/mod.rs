@@ -132,7 +132,7 @@ mod settle;
 mod spawn;
 mod state;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 use fleet_core::model::{Delegation, Session};
@@ -254,6 +254,8 @@ pub(crate) struct Inner {
     pub(crate) reach: Arc<crate::reach::Reach>,
     pub(crate) state: Mutex<State>,
     send_keys: crate::worktrees::ledger::KeyedLocks,
+    /// Queued texts of the person that did not go: each has a task that shows it.
+    unsent: Mutex<BTreeMap<(SessionId, TurnId), String>>,
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
@@ -1183,6 +1185,7 @@ impl Broker {
             reach,
             state: Mutex::new(State::starting()),
             send_keys: crate::worktrees::ledger::KeyedLocks::default(),
+            unsent: Mutex::default(),
             reservation_issuer: RwLock::new(Some(reservation_issuer)),
             persist,
             delivery: delivery.map_or_else(OnceLock::new, OnceLock::from),
