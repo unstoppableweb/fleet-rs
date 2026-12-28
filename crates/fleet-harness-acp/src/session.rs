@@ -6985,10 +6985,14 @@ impl Actor {
                 .await
                 .is_err()
             {
-                shared.fail_claim("ACP connection closed during session teardown".into());
+                let reason = "ACP connection closed during session teardown";
+                shared.fail_claim(reason.into());
                 shared.take_turn();
                 shared.release();
                 shared.release_permission_scope();
+                shared.acp_exit.lock().take();
+                let event = shared.conn.prompts.exit_event(false, Some(reason.into()));
+                sink.end(Some(event));
             }
         } else {
             self.finish(flow, &mut rx).await;
@@ -9124,6 +9128,12 @@ impl Actor {
             .router
             .stall_timeout()
             .min(Duration::from_secs(10));
+        // After a loss `run` ends this at `close_timeout`: the last part is for the journal.
+        let local_limit = if connection_lost {
+            local_limit.min(self.tuning.close_timeout * 4 / 5)
+        } else {
+            local_limit
+        };
         let reply_limit = self.tuning.close_timeout.min(Duration::from_secs(5));
         let end = started + STORE_TIMEOUT + local_limit + reply_limit;
         let mut attempt = None;
@@ -9371,8 +9381,11 @@ impl Actor {
         if parked {
             self.shared.release_wire();
         }
+        let mut event = self.shared.conn.prompts.exit_event(close_confirmed, error);
+        // A stalled session ends below, when its process is gone.
+        emit &= !stalled;
         if emit {
-            let event = self.shared.conn.prompts.exit_event(close_confirmed, error);
+            let event = event.clone();
             emit = if timed_out && matches!(event, HarnessEvent::Exited { .. }) {
                 let conn = &self.shared.conn;
                 let mut sent = false;
@@ -9391,6 +9404,9 @@ impl Actor {
                     Ok(Ok(()))
                 )
             };
+            if emit {
+                self.sink.end(None);
+            }
         }
         if let Some((committed, key, attempt)) = committed {
             let ack_by = if timed_out {
@@ -9407,6 +9423,8 @@ impl Actor {
                 if confirmed {
                     journal.journal.forget_outcome(attempt);
                 } else {
+                    // A late reader then writes its row without this closed attempt.
+                    self.shared.acp_exit.lock().take();
                     let failure = AcpFailure {
                         reason: "ACP exit publication was not confirmed".into(),
                         settled: settled || close_confirmed,
@@ -9421,6 +9439,19 @@ impl Actor {
         }
         if !release_before_drain {
             self.shared.release();
+        }
+        // No reply proves the end of a stalled turn; the exit of its own process does.
+        if stalled && self.shared.agent.effective_sessions_per_process() == 1 {
+            let until = Instant::now() + STORE_TIMEOUT + reply_limit;
+            let exited = self.shared.conn.prompts.wait_for_exit();
+            let _ = tokio::time::timeout_at(self.shared.conn.control_deadline(until), exited).await;
+            if let HarnessEvent::UnconfirmedExit { error } = event {
+                event = self.shared.conn.prompts.exit_event(false, error);
+            }
+        }
+        // For a late reader, if the line had no room until now.
+        if !silent {
+            self.sink.end(Some(event));
         }
         for waiter in waiters {
             let _ = waiter.send(());

@@ -75,6 +75,8 @@ pub(crate) const EXPIRED_WAIT_REFUSAL: &str = "the wait expired; start a new del
 #[cfg(test)]
 mod implement_restart_tests;
 mod index;
+#[cfg(all(test, unix))]
+mod lost_end_tests;
 pub(crate) use index::Generation as ActorLife;
 mod interrupted;
 mod jobs;
