@@ -113,7 +113,7 @@ impl super::SessionManager {
         live.scopes.bind(approval, activation)
     }
 
-    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    #[cfg(test)]
     pub(crate) fn close_started_gate(&self) -> &crate::test_gate::Gate {
         &self.env.close_started_gate
     }
