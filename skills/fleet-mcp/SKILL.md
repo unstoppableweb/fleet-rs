@@ -1084,8 +1084,8 @@ stopping the session does.
 A queued text goes later, or the chat says that it did not. If the delegate's
 run ends first, the text starts a turn of its own with the same turn ID. After
 a stop or a refused start, the transcript has a `queued_send_not_sent` notice
-with the reason and the whole text. A queued text waits in the memory of Fleet;
-after a crash it is gone. After a restart it is gone, too.
+with the reason and the whole text. A restart of Fleet gives the same notice. A
+queued text waits in the memory of Fleet; after a crash it is gone.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,

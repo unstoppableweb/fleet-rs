@@ -3765,6 +3765,7 @@ impl Kernel {
     /// Begins shutdown: rejects new requests, parks sessions, shuts drivers
     /// down, and closes the store.
     pub async fn shutdown(&self) {
+        self.broker.end_queued_texts().await; // While the chats are open.
         self.deps.stop_before_sessions().await;
         self.sessions.shutdown().await;
         self.broker.shutdown().await;

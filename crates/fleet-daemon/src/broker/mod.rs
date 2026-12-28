@@ -1483,7 +1483,7 @@ impl Broker {
     /// Stops issuing slot grants, drains queued hooks, and commits the resulting
     /// record changes before the writer closes. Call after session shutdown.
     pub async fn shutdown(&self) {
-        self.inner.reservation_issuer.write().take();
+        self.end_queued_texts().await;
         let (ack, drained) = oneshot::channel();
         if self.inner.events.send(HookEvent::Barrier(ack)).is_ok() {
             let _ = drained.await;

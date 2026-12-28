@@ -165,6 +165,31 @@ impl Broker {
         Ok((Some((binding, owner)), replay))
     }
 
+    /// The queue ends with this process: each text of the person in it becomes a notice.
+    pub(crate) async fn end_queued_texts(&self) {
+        self.inner.reservation_issuer.write().take(); // From here no new text can come in.
+        let state = &self.inner.state;
+        for tree in state.lock().trees.values_mut() {
+            for job in std::mem::take(&mut tree.queue) {
+                match job {
+                    Job::Person(send) => send.refused(Some("send_cancelled: Fleet stopped")),
+                    other => tree.queue.push_back(other),
+                }
+            }
+        }
+        // Also the texts on their way. An answer comes after its notice is saved.
+        let waits = |text: &&Arc<PersonSendReceipt>| text.waits();
+        let texts = || state.lock().person_receipts.values().filter(waits).count();
+        let ended = tokio::time::timeout(Duration::from_secs(2), async {
+            while texts() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        if ended.await.is_err() {
+            tracing::warn!(texts = texts(), "Fleet stops before each text has a notice");
+        }
+    }
+
     pub(crate) async fn hosted_send(
         &self,
         request: &crate::canopy::remote::HostedSend,
@@ -473,9 +498,7 @@ impl Broker {
                         }
                         options.validate().map_err(ServiceError::invalid)?;
                         let issuer = inner.reservation_issuer.read();
-                        let issuer = issuer.as_ref().ok_or_else(|| {
-                            ServiceError::unavailable("the delegation broker is closing").not_sent()
-                        })?;
+                        let issuer = issuer.as_ref().ok_or_else(ServiceError::shutting_down)?;
                         if let Some((wait, _)) = retry {
                             state.remove_retry(root, child, wait);
                         }
@@ -763,7 +786,11 @@ impl Inner {
             let line = format!("The agent {state} your queued message ({why}). {next}\n\n{text}");
             let (inner, child) = (Arc::clone(self), send.generation.child);
             let told = tokio::spawn(async move {
-                inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
+                // While Fleet stops, a chat that closes takes none. The end of the process ends this.
+                let say = || inner.capacity_notice(child, QUEUED_NOT_SENT, line.clone());
+                while !say().await && inner.closing() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             });
             let _ = tokio::time::timeout(NOTICE_WAIT, told).await;
         }
