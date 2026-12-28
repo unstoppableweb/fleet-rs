@@ -24,6 +24,9 @@ use crate::sessions::Activity;
 const MAX_PERSON_SEND_RECEIPTS: usize = 4096;
 const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
 const NOT_SENT: &str = "This message was not sent. Send it again if you still want it.";
+/// How long each text waits behind one that hangs in its start.
+const BEHIND_LIMIT: Duration = Duration::from_mins(3);
+const HANGS: &str = "The message before this one still hangs, so this one was not sent.";
 const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the chat first.";
 
 pub(crate) enum PersonSendResponse {
@@ -83,6 +86,7 @@ pub(crate) struct PersonSend {
     options: SendOptions,
     origin: OpenOrigin,
     receipt: Arc<PersonSendReceipt>,
+    pub(super) since: tokio::time::Instant,
     inner: Weak<Inner>,
 }
 
@@ -507,6 +511,7 @@ impl Broker {
                                 options: options.clone(),
                                 origin: ctx.caller.open_origin(),
                                 receipt: Arc::clone(&receipt),
+                                since: tokio::time::Instant::now(),
                                 inner: Arc::downgrade(inner),
                             })),
                             false,
@@ -682,6 +687,7 @@ impl Inner {
             cancel: self.deps.shutdown.child_token(),
             ..RequestCtx::internal()
         };
+        tokio::spawn(Arc::clone(&self).limit_behind(attempt, Arc::clone(&send.receipt)));
         // Its notice comes before the next start and before the notices of younger texts.
         let _place = self.start_place(child).await;
         let sent = Arc::clone(&self)
@@ -695,6 +701,24 @@ impl Inner {
             .await;
         send.end(sent);
         self.show_unsent(child).await;
+    }
+
+    async fn limit_behind(self: Arc<Self>, attempt: ResumeAttempt, front: Arc<PersonSendReceipt>) {
+        let (child, began) = (attempt.key.child, tokio::time::Instant::now());
+        let tick = || tokio::time::timeout(BEHIND_LIMIT / 6, self.deps.shutdown.cancelled());
+        while tick().await.is_err() {
+            let mut st = self.state.lock();
+            let starts = st.runs.get(&child).is_some_and(|run| {
+                attempt.owns(run) && run.turn.is_none_or(|stamp| stamp.turn != front.wake.turn)
+            });
+            if !starts || matches!(&*front.verdict.borrow(), Some((_, Ok(_)))) {
+                return;
+            }
+            st.cancel_waiting_person_sends(child, HANGS, |send| {
+                send.since.max(began).elapsed() >= BEHIND_LIMIT
+            });
+            self.publish_waits(&mut st);
+        }
     }
 
     async fn send_person(
