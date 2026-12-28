@@ -60,7 +60,7 @@ const BUSY_POLL: Duration = Duration::from_millis(250);
 
 /// The turn an opening session starts as its first act.
 pub(super) struct FirstTurnSpec {
-    send: Option<super::OwnedSend>,
+    send: Option<super::Waits>,
     initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -372,7 +372,7 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
-    pub(super) send: Option<super::OwnedSend>,
+    pub(super) send: Option<super::Waits>,
     pub(super) hold_policy: HoldPolicy,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
@@ -1272,7 +1272,7 @@ impl Env {
         };
         let id = opened.live.id;
         let first = FirstTurnSpec::from(turn);
-        let announce = first.announce_failure;
+        let (announce, prompt) = (first.announce_failure, first.preflight_input.clone());
         let refused = match self
             .open_again(id, &opened.live.generation, first, request, reopen_guard)
             .await
@@ -1297,7 +1297,8 @@ impl Env {
                 .err()
                 .unwrap_or_else(|| CallError::Reopen.into_service(id)),
         };
-        if announce && let Err(e) = self.post_notice(id, initial_prompt_failed(&refused)).await {
+        let notice = initial_prompt_failed(&refused, &prompt);
+        if announce && let Err(e) = self.post_notice(id, notice).await {
             tracing::warn!(session = %id, error = %e, "the refusal of an initial prompt could not be announced");
         }
         opened.first_turn = Err(refused);
@@ -2236,7 +2237,10 @@ impl Env {
                         origin,
                     ),
                     None,
-                    TurnPlan::default(),
+                    TurnPlan {
+                        send: Some(super::Waits(None)),
+                        ..TurnPlan::default()
+                    },
                 ))
                 .await
                 .map(|_| ())
