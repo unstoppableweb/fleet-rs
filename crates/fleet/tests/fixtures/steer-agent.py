@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Scripted Claude/Codex process: no model, network, or user configuration."""
 import json
+import os
 import pathlib
 import sys
 import time
@@ -18,10 +19,26 @@ def emit(value):
     print(json.dumps(value), flush=True)
 
 
+def crash():
+    value = os.environ['FIXTURE_COLOR']
+    limit = 2000 if claude else 1024
+    print(value + ' fatal ' + value + 'y' * (limit - len(value) - 16), file=sys.stderr)
+    sys.exit(17)
+
+
 for line in sys.stdin:
     request = json.loads(line)
-    with (root / "received.jsonl").open("a") as log:
-        log.write(json.dumps(request) + "\n")
+    if (root / 'crash').exists():
+        if request.get('type') == 'user' or request.get('method') == 'session/prompt':
+            crash()
+        if pathlib.Path(__file__).name == 'acp':
+            if 'id' in request:
+                result = {'initialize': {'protocolVersion': 1}, 'session/new': {'sessionId': 'mock'}}
+                emit({'jsonrpc': '2.0', 'id': request['id'], 'result': result.get(request['method'], {})})
+            continue
+    else:
+        with (root / "received.jsonl").open("a") as log:
+            log.write(json.dumps(request) + "\n")
     if claude:
         if request.get("type") == "control_request":
             emit({"type": "control_response", "response": {
@@ -138,6 +155,8 @@ for line in sys.stdin:
             emit({"method": "thread/closed", "params": {"threadId": thread_id}})
         if "id" in request:
             emit({"id": request["id"], "result": result})
+        if method == 'turn/start' and (root / 'crash').exists():
+            crash()
         if method in ("turn/start", "turn/steer") and (root / "focus-echo").exists():
             params = request["params"]
             echo = {"threadId": "th-steer", "turnId": f"turn-{turn}",

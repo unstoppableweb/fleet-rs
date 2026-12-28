@@ -122,6 +122,7 @@ pub(crate) fn message_item(text: &str) -> Item {
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 
@@ -143,6 +144,7 @@ pub(crate) fn tool_item(status: ToolStatus) -> Item {
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 

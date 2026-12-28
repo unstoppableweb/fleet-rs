@@ -74,7 +74,7 @@ pub struct RegistryAgent {
 }
 
 /// A distribution mechanism fleet can launch from a provisioned install.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Distribution {
     /// An npm package pinned to an exact version.
     Npx {
@@ -95,7 +95,7 @@ pub enum Distribution {
 }
 
 /// One platform's binary distribution.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct BinaryTarget {
     /// Archive URL (informational: downloading is out of scope here).
     pub archive: String,
@@ -107,6 +107,28 @@ pub struct BinaryTarget {
     pub env: BTreeMap<String, String>,
     /// Archive checksum, if the registry provides one.
     pub sha256: Option<String>,
+}
+
+impl std::fmt::Debug for Distribution {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Npx { package, env, .. } => fmt
+                .debug_struct("Npx")
+                .field("package", package)
+                .field("env", &env.keys())
+                .finish_non_exhaustive(),
+            Self::Binary { targets } => fmt.debug_tuple("Binary").field(targets).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for BinaryTarget {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("BinaryTarget")
+            .field("cmd", &self.cmd)
+            .field("env", &self.env.keys())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Where provisioned agents live; configuration, never hard-coded.
@@ -478,6 +500,20 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = include_str!("../tests/fixtures/registry-sample.json");
+
+    #[test]
+    fn debug_lists_only_environment_names() {
+        let mut registry = parse_registry(SAMPLE).unwrap();
+        for agent in &mut registry.agents {
+            let env = match &mut agent.distribution {
+                Distribution::Npx { env, .. } => env,
+                Distribution::Binary { targets } => &mut targets.values_mut().next().unwrap().env,
+            };
+            env.insert("COLOR".into(), "fake-lavender".into());
+            let text = format!("{agent:?}");
+            assert!(text.contains("COLOR") && !text.contains("fake-lavender"));
+        }
+    }
 
     #[test]
     fn parses_good_entries_and_reports_bad_ones() {

@@ -1,16 +1,10 @@
 //! Runs the real `fleetd` binary against a temporary data root and talks to
 //! it over its socket with `fleet-protocol`.
 
-#![cfg(unix)]
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "integration tests: a failed setup step should panic with its message"
-)]
-
-#[path = "../../../tests/support/daemon.rs"]
+#[path = "../../../../tests/support/daemon.rs"]
 mod daemon_guard;
 
+#[path = "../build_guard/mod.rs"]
 mod build_guard;
 
 use crate::test_tempdir as tempfile;
@@ -208,7 +202,9 @@ async fn missing_agy_keeps_the_daemon_running_and_the_preset_visible() {
         assert_eq!(antigravity.display_name, "Antigravity");
         assert_eq!(
             antigravity.unavailable_reason.as_deref(),
-            Some("agy executable not found; install agy and restart fleetd")
+            Some(
+                "agy executable not found; Antigravity works after agy is installed and the person restarts Fleet"
+            )
         );
         assert_eq!(acp.default_agent, None);
     }
@@ -994,5 +990,3 @@ async fn startup_releases_orphan_recheck_notices() {
     );
     delivered.expect("startup did not release the orphan recheck notice");
 }
-
-use ::fleet_test_tempdir as test_tempdir;

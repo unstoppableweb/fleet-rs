@@ -291,7 +291,7 @@ pub(crate) struct WorktreeLabelArgs {
     /// Remove the label (the branch is the title again). Give this or
     /// `label`.
     pub clear: Option<bool>,
-    /// Makes a retry safe: the daemon replays the first outcome for a repeated key.
+    /// Has no effect: a repeat sets the same label again.
     pub idempotency_key: Option<String>,
 }
 
@@ -377,7 +377,7 @@ pub(crate) struct WorktreeRemoveArgs {
     /// uncommitted work is lost. Default false.
     /// Local submodule data requires `force=true` even after `git submodule deinit`.
     pub force: Option<bool>,
-    /// Makes a retry safe: the daemon replays the first outcome for a repeated key.
+    /// Has no effect: a repeat finds the worktree gone and removes nothing else.
     pub idempotency_key: Option<String>,
 }
 
@@ -525,7 +525,7 @@ pub(crate) struct SessionSendArgs {
     /// Seconds to wait when `wait` is true (default 60, max 600). On timeout the
     /// turn keeps running; use `fleet_session_wait`.
     pub timeout_s: Option<u64>,
-    /// Reuse this key to retry the same queued send. Generated if omitted.
+    /// Retry the same start or queued send, not a steer. Generated if omitted.
     pub idempotency_key: Option<String>,
 }
 
@@ -609,7 +609,7 @@ pub(crate) struct SessionSteerArgs {
     pub session: String,
     /// Text to inject into the running turn.
     pub text: String,
-    /// Optional idempotency key.
+    /// Checked against prior starts; does not deduplicate steers.
     pub idempotency_key: Option<String>,
 }
 

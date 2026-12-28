@@ -82,6 +82,17 @@ impl Slug {
         Self(s)
     }
 
+    /// Generates a random slug fitting within `max_len` bytes.
+    #[must_use]
+    pub fn generate_max_len(max_len: usize) -> Option<Self> {
+        let fit: Vec<_> = WORDS.iter().filter(|w| w.len() + 5 <= max_len).collect();
+        let (mut r, a) = (rand::rng(), SUFFIX_ALPHABET);
+        let mut s = CompactString::from(**fit.get(r.random_range(0..fit.len().max(1)))?);
+        s.push('-');
+        (0..4).for_each(|_| s.push(char::from(a[r.random_range(0..a.len())])));
+        Some(Self(s))
+    }
+
     /// Accepts a caller-provided slug if it is safe as a path segment and git
     /// branch component: 1-64 chars of `[a-z0-9-]`, not starting or ending
     /// with `-` (and on Windows, not a reserved DOS device name).

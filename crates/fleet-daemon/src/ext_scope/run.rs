@@ -1,0 +1,247 @@
+use std::panic::AssertUnwindSafe;
+
+use fleet_protocol::request::{ExtensionAction as Action, RunExtension};
+use fleet_protocol::response::{ExtensionOutcome as Outcome, ExtensionTool};
+use futures::FutureExt as _;
+
+use super::{
+    Arc, CallerCheck, Context, ErrorCode, Instant, Kernel, Package, Poll, ReleaseGate, RequestCtx,
+    Scope, Target, Value, WorkerError, json,
+};
+use crate::error::UnsentCause;
+
+impl Kernel {
+    pub(crate) async fn run_extension(
+        self: &Arc<Self>,
+        ctx: &RequestCtx,
+        request: RunExtension,
+        received: Option<Instant>,
+    ) -> (Outcome, Audit) {
+        let (phase, fallback) = match request.action {
+            Action::List => ("list", Outcome::Unavailable),
+            Action::Tools { .. } => ("tools", Outcome::Unavailable),
+            Action::Call { .. } => ("call", Outcome::Unknown),
+        };
+        let mut audit = Audit {
+            caller: ctx.caller.kind(),
+            target: None,
+            scope: None,
+            phase,
+            result: "abandoned",
+        };
+        let outcome = match received {
+            None => Outcome::Busy,
+            Some(time) => AssertUnwindSafe(self.extension_reply(ctx, request, time, &mut audit))
+                .catch_unwind()
+                .await
+                .unwrap_or(fallback),
+        };
+        (outcome, audit)
+    }
+
+    async fn extension_reply(
+        self: &Arc<Self>,
+        ctx: &RequestCtx,
+        request: RunExtension,
+        received: Instant,
+        audit: &mut Audit,
+    ) -> Outcome {
+        let list = matches!(request.action, Action::List);
+        let (name, tool, args) = match request.action {
+            Action::List => ("probe".into(), None, json!({})),
+            Action::Tools { extension } => (extension, None, json!({})),
+            Action::Call {
+                extension,
+                tool,
+                arguments,
+            } => (extension, Some(tool), Value::Object(arguments)),
+        };
+        let target = self
+            .extension_target_at(ctx, request.session, received, tool.is_none())
+            .await;
+        let read = match target {
+            Err(outcome) => Err(outcome),
+            Ok(_) if name != "probe" => Err(Outcome::Refused),
+            Ok(target) => self
+                .admit_package(ctx, target, &name, tool, &args, Self::pinned)
+                .await
+                .inspect(|package| {
+                    audit.target = Some(target);
+                    audit.scope = match package {
+                        Package::Absent => None,
+                        Package::Tools(_, scope) => Some(scope.clone()),
+                        Package::Call(call) => Some(call.scope.clone()),
+                    };
+                })
+                .map_err(|error| match (error.code, error.unsent_cause) {
+                    (ErrorCode::Unauthorized, _) => Outcome::Refused,
+                    (ErrorCode::InvalidRequest, _) => Outcome::InvalidInput,
+                    (ErrorCode::ResourceExhausted, Some(UnsentCause::Busy)) => Outcome::SessionBusy,
+                    (ErrorCode::ResourceExhausted, _) => Outcome::Busy,
+                    _ => Outcome::Unavailable,
+                }),
+        };
+        match read {
+            Err(outcome) => outcome,
+            Ok(package) if list => Outcome::Extensions {
+                extensions: matches!(package, Package::Tools(..))
+                    .then_some(name)
+                    .into_iter()
+                    .collect(),
+                temporary: true,
+            },
+            Ok(Package::Absent) => Outcome::Refused,
+            Ok(Package::Tools(tools, _)) => Outcome::Tools {
+                tools: tools
+                    .into_iter()
+                    .map(|tool| ExtensionTool {
+                        name: tool.name,
+                        description: tool.description,
+                        input_schema: tool.input_schema,
+                    })
+                    .collect(),
+                temporary: true,
+            },
+            Ok(Package::Call(call)) => match self.extension_workers().await {
+                Ok(pool) => pool
+                    .invoke(self, ctx, *call)
+                    .await
+                    .map_or_else(|error| failure(&error), reply),
+                Err(error) => failure(&error),
+            },
+        }
+    }
+}
+
+pub(crate) struct Audit {
+    caller: &'static str,
+    target: Option<Target>,
+    scope: Option<Arc<Scope>>,
+    phase: &'static str,
+    result: &'static str,
+}
+
+impl Audit {
+    #[cfg(test)]
+    pub(crate) async fn partial(&self) {
+        if let Some(target) = self.target {
+            super::tests::socket::PARTIAL.pause(target.id).await;
+        }
+    }
+
+    pub(crate) async fn release<T>(
+        &self,
+        kernel: &Kernel,
+        ctx: &RequestCtx,
+        outcome: &Outcome,
+        stop: &tokio_util::sync::CancellationToken,
+        mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> Result<T, Outcome> {
+        let call = match outcome {
+            Outcome::Result { .. } => true,
+            Outcome::Tools { .. } | Outcome::Extensions { .. } => false,
+            _ => return Ok(std::future::poll_fn(write).await),
+        };
+        let target = self.target.ok_or(if call {
+            Outcome::NotReleased
+        } else {
+            Outcome::Refused
+        })?;
+        let empty = ReleaseGate::default();
+        let scope = self.scope.as_deref().map_or(&empty, |scope| &scope.release);
+        let check = CallerCheck {
+            kernel,
+            ctx,
+            target,
+            scope,
+        };
+        #[cfg(test)]
+        let mut pause = Some(Box::pin(super::tests::socket::FIRST_BYTE.pause(target.id)));
+        let release = check.run(|cx| {
+            #[cfg(test)]
+            if let Some(wait) = pause.as_mut() {
+                std::task::ready!(wait.as_mut().poll(cx));
+                pause = None;
+            }
+            write(cx)
+        });
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(WorkerError::Busy),
+            result = release => result,
+        }
+        .map_err(|error| {
+            if call {
+                Outcome::NotReleased
+            } else {
+                failure(&error)
+            }
+        })
+    }
+
+    pub(crate) fn delivered(mut self, outcome: &Outcome) {
+        self.result = match outcome {
+            Outcome::Result { is_error: true, .. } => "tool_error",
+            Outcome::Result { .. } | Outcome::Tools { .. } | Outcome::Extensions { .. } => {
+                "success"
+            }
+            Outcome::Refused | Outcome::MissingSession | Outcome::SessionOverride => "refused",
+            Outcome::Unknown | Outcome::ReplyBusy => "unknown",
+            Outcome::Busy | Outcome::SessionBusy => "busy",
+            Outcome::InvalidInput => "invalid",
+            _ => "unavailable",
+        };
+    }
+}
+
+impl Drop for Audit {
+    fn drop(&mut self) {
+        let session = self.target.map(|target| tracing::field::display(target.id));
+        tracing::info!(target: "fleet::audit", caller = self.caller, session, phase = self.phase, result = self.result, "run_extension");
+        #[cfg(test)]
+        if let Some(target) = self.target {
+            super::tests::socket::RECORDED.signal(target.id);
+        }
+    }
+}
+
+pub(super) fn failure(reason: &WorkerError) -> Outcome {
+    match reason {
+        WorkerError::InvalidInput => Outcome::InvalidInput,
+        WorkerError::Busy => Outcome::Busy,
+        WorkerError::ReplyBusy => Outcome::ReplyBusy,
+        WorkerError::EarlierWorker => Outcome::EarlierWorker,
+        WorkerError::Start => Outcome::StartFailed,
+        WorkerError::Refused(reply) => match reply["error"].as_str() {
+            Some("compile" | "contract" | "import" | "instantiate" | "capacity") => {
+                Outcome::ComponentRefused
+            }
+            Some("engine") => Outcome::StartFailed,
+            _ => Outcome::Unavailable,
+        },
+        WorkerError::Denied { may_have_run } if !may_have_run => Outcome::Refused,
+        WorkerError::Ended { may_have_run, .. } if !may_have_run => Outcome::Unavailable,
+        _ => Outcome::Unknown,
+    }
+}
+
+pub(super) fn reply(mut reply: Value) -> Outcome {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Output {
+        Tool(Result<String, String>),
+    }
+    let text = match reply["error"].as_str() {
+        Some("trap") => Err("Extension tool trapped.".to_owned()),
+        Some("output") => Err("Extension reply too large.".to_owned()),
+        _ => match serde_json::from_value::<Output>(reply["output"].take()) {
+            Ok(Output::Tool(text)) => text,
+            Err(_) => return Outcome::Unknown,
+        },
+    };
+    Outcome::Result {
+        is_error: text.is_err(),
+        text: text.unwrap_or_else(std::convert::identity),
+        temporary: true,
+    }
+}

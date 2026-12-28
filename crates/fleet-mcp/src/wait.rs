@@ -12,6 +12,7 @@ use fleet_client::{Client, ClientError, Subscription, SubscriptionItem};
 use fleet_core::event::{ApprovalRequest, ContentBlock, EventKind, ItemBody, Role, TurnOutcome};
 use fleet_core::model::SessionState;
 use fleet_core::{ItemId, RequestId, SessionId, TurnId};
+use fleet_protocol::response::TurnReplay;
 use fleet_protocol::{Cursor, EventBody, SubscriptionFilter, Topics};
 use serde::Serialize;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -253,6 +254,25 @@ impl TurnWatch {
         });
     }
 
+    pub(crate) fn replay(&mut self, state: TurnReplay, wait: bool) -> bool {
+        self.end = Some(match state {
+            TurnReplay::Running if wait => return false,
+            TurnReplay::Running => End::State {
+                name: "running",
+                reason: None,
+            },
+            TurnReplay::Ended { outcome } => End::Turn(outcome),
+            TurnReplay::EndUnknown => End::State {
+                name: "end_unknown",
+                reason: Some(
+                    "Fleet gave this to the agent, but does not know if it ran. Look at the chat first."
+                        .into(),
+                ),
+            },
+        });
+        true
+    }
+
     /// The bounded result for the caller.
     pub(crate) fn view(&self, limits: &Limits) -> WaitView {
         let (status, detail, next) = match &self.end {
@@ -483,7 +503,7 @@ pub(crate) async fn await_turn(
                         break;
                     }
                     ref ended => {
-                        if let Some(text) = last_reply(client, watch.session).await? {
+                        if let Some(text) = last_reply(client, watch.session, watch.turn).await? {
                             watch.set_reply(text);
                         }
                         watch.finish_unknown(ended);
@@ -515,15 +535,21 @@ pub(crate) async fn await_turn(
 pub(crate) async fn last_reply(
     client: &Client,
     session: SessionId,
+    turn: Option<TurnId>,
 ) -> Result<Option<String>, ClientError> {
     let page = client.transcript_before(session, None, 20).await?;
-    Ok(page.items.iter().rev().find_map(|item| match &item.body {
-        ItemBody::Message {
-            role: Role::Assistant,
-            content,
-        } => Some(message_text(content)).filter(|t| !t.trim().is_empty()),
-        _ => None,
-    }))
+    Ok(page
+        .items
+        .iter()
+        .rev()
+        .filter(|item| turn.is_none() || item.turn == turn)
+        .find_map(|item| match &item.body {
+            ItemBody::Message {
+                role: Role::Assistant,
+                content,
+            } => Some(message_text(content)).filter(|t| !t.trim().is_empty()),
+            _ => None,
+        }))
 }
 
 /// The approval requests a session is still waiting on: what the daemon
@@ -616,6 +642,7 @@ mod tests {
                 order: None,
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         }
     }
@@ -636,6 +663,26 @@ mod tests {
                 label: "Allow".into(),
                 effect: DecisionEffect::AllowOnce,
             }],
+        }
+    }
+
+    #[test]
+    fn only_a_live_replay_with_wait_needs_events() {
+        for wait in [true, false] {
+            for (state, status) in [
+                (TurnReplay::Running, (!wait).then_some("running")),
+                (TurnReplay::EndUnknown, Some("end_unknown")),
+                (
+                    TurnReplay::Ended {
+                        outcome: TurnOutcome::Interrupted,
+                    },
+                    Some("interrupted"),
+                ),
+            ] {
+                let mut watch = TurnWatch::new(SessionId::new(), Some(TurnId::new()));
+                let done = watch.replay(state, wait);
+                assert_eq!(done.then(|| watch.view(&Limits::default()).status), status);
+            }
         }
     }
 

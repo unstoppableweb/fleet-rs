@@ -184,7 +184,7 @@ async fn client_errors_are_never_replayed_and_routes_without_a_policy_try_once()
 
 #[tokio::test]
 async fn refused_connections_are_retried_then_reported_as_bad_gateway() {
-    let dead = dead_addr().await;
+    let (_port, dead) = dead_addr().await;
     let gw = gateway().await;
     let mut spec = bearer_spec(format!("http://{dead}"), REAL);
     spec.retry = Some(fast_retry());

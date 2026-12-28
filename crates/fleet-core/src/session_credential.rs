@@ -213,10 +213,73 @@ pub fn same_dir_checked_with(
 /// Secret length in bytes.
 pub const SESSION_SECRET_LEN: usize = 32;
 
+const PREFIX: &str = "ses_";
+/// Length of the session ID before the dot.
+const ID_LEN: usize = PREFIX.len() + crate::ids::ENCODED_LEN;
+/// Length of a complete credential in text.
+const CREDENTIAL_LEN: usize = ID_LEN + 1 + SESSION_SECRET_LEN * 2;
+
+/// Whether a credential can have this byte (either case, as the parser).
+fn is_credential_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.')
+}
+
+/// Where to end a text that is cut at `max` bytes: on a char boundary and
+/// before a possible credential that goes over the cut, because
+/// [`display_text`] finds only complete ones. A `max` equal to the length
+/// means that the text after it is already gone; a longer one cuts nothing.
+#[must_use]
+pub fn cut_end(text: &str, max: usize) -> usize {
+    if max > text.len() {
+        return text.len();
+    }
+    let end = text.floor_char_boundary(max);
+    (end.saturating_sub(CREDENTIAL_LEN - 1)..end)
+        .find(|&at| text.as_bytes()[at..].starts_with(PREFIX.as_bytes()))
+        .unwrap_or(end)
+}
+
+/// Where to start a text whose first `from` bytes are cut away: on a char
+/// boundary and after what can be the rest of a credential, but not after the
+/// start of the next one. The caller may no longer have the bytes before.
+#[must_use]
+pub fn cut_start(text: &str, from: usize) -> usize {
+    if from == 0 {
+        return 0;
+    }
+    let start = text.ceil_char_boundary(from);
+    let rest = &text.as_bytes()[start..];
+    let part = rest.iter().take(CREDENTIAL_LEN - 1);
+    let run = part.take_while(|b| is_credential_byte(**b)).count();
+    let next = (0..run).find(|&at| rest[at..].starts_with(PREFIX.as_bytes()));
+    start + next.unwrap_or(run)
+}
+
+/// The last `max` bytes of an output without the white space around them, and
+/// whether the start is missing: cut away here, or `lost` before.
+#[must_use]
+pub fn cut_tail(text: &str, max: usize, lost: bool) -> (&str, bool) {
+    let text = text.trim_end();
+    let from = text.len().saturating_sub(max).max(usize::from(lost));
+    (text[cut_start(text, from)..].trim_start(), from > 0)
+}
+
+/// Adds `piece` to `text`, or drops it if `text` has `max` bytes. Then white
+/// space replaces a possible start of a credential: the length must stay.
+pub fn push_capped(text: &mut String, piece: &str, max: usize) {
+    let len = text.len();
+    if len < max {
+        text.push_str(piece);
+    } else if !piece.is_empty() {
+        text.truncate(cut_end(text, len));
+        text.extend(std::iter::repeat_n(' ', len - text.len()));
+    }
+}
+
 fn secrets(text: &str, mut visit: impl FnMut()) -> impl Iterator<Item = std::ops::Range<usize>> {
-    text.match_indices("ses_").filter_map(move |(start, _)| {
+    text.match_indices(PREFIX).filter_map(move |(start, _)| {
         visit();
-        let dot = start + SessionId::PREFIX.len() + 1 + crate::ids::ENCODED_LEN;
+        let dot = start + ID_LEN;
         let range = dot + 1..dot + 1 + SESSION_SECRET_LEN * 2;
         let bytes = text.as_bytes();
         (bytes.get(dot) == Some(&b'.')
@@ -321,6 +384,16 @@ pub fn item(item: &mut Item) {
         ItemBody::Message { content, .. } => {
             if let Cow::Owned(clean) = clean_blocks(content) {
                 *content = clean;
+            }
+            for block in content {
+                // Not an attachment: its address must open the kept copy.
+                if let ContentBlock::Resource {
+                    uri,
+                    attachment: None,
+                } = block
+                {
+                    redact(uri);
+                }
             }
         }
         ItemBody::Reasoning { text } | ItemBody::FocusedResponse { text } => redact(text),
@@ -558,6 +631,98 @@ pub(crate) mod tests {
             display_text(&format!("λ{value}{value}0 {id}")),
             format!("λ{id}.[redacted]{id}.[redacted]0 {id}")
         );
+    }
+
+    #[test]
+    fn a_credential_fits_the_cut_constants() {
+        let value = SessionCredential::generate(SessionId::new()).to_env_value();
+        assert_eq!(value.len(), CREDENTIAL_LEN);
+        assert!(value.bytes().all(is_credential_byte));
+        assert_eq!(value.rfind(PREFIX), Some(0));
+    }
+
+    #[test]
+    fn no_cut_leaves_a_part_of_a_credential() {
+        let [a, b] = [(); 2].map(|()| SessionCredential::generate(SessionId::new()).to_env_value());
+        let (pad, glue) = ("é ".repeat(40), "b".repeat(100));
+        for text in [
+            format!("{pad}{a}{pad}"),
+            format!("{glue}{a}{glue}"),
+            format!("{pad}{a}{b}{pad}"),
+        ] {
+            for (limit, value) in (1..text.len()).flat_map(|n| [(n, &a), (n, &b)]) {
+                let (end, start) = (cut_end(&text, limit), cut_start(&text, limit));
+                assert!(limit - end <= CREDENTIAL_LEN && start - limit <= CREDENTIAL_LEN);
+                if let Some(at) = text.find(value) {
+                    let kept = [&text[..end], &text[start..]].map(|part| part.contains(value));
+                    assert_eq!(kept, [limit >= at + CREDENTIAL_LEN, limit <= at], "{limit}");
+                }
+                for part in [&text[..end], &text[start..]] {
+                    // Only a credential has a dot in these texts.
+                    let left = display_text(part).replace(".[redacted]", "");
+                    let run = |i: usize| left.contains(&value[i..i + 9]);
+                    let secret_left = (ID_LEN + 1..=CREDENTIAL_LEN - 9).any(run);
+                    assert!(!left.contains('.') && !secret_left, "{limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tail_and_a_stream_are_cut_only_where_text_is_missing() {
+        let part = "ab".repeat(20) + &" ".repeat(200);
+        assert_eq!(cut_tail(&part, 100, true), ("", true));
+        let mut text = "x".repeat(100) + " ses_";
+        push_capped(&mut text, "", 100);
+        assert!(text.ends_with("x ses_"));
+        push_capped(&mut text, "more", 100);
+        assert_eq!(text, "x".repeat(100) + &" ".repeat(5));
+    }
+
+    #[test]
+    fn a_cut_moves_only_near_a_possible_credential() {
+        let plain = format!("{}{}", SessionId::new(), " word".repeat(40));
+        assert_eq!([94, 95, 999].map(|max| cut_end(&plain, max)), [0, 95, 230]);
+        assert_eq!([0, 29, 30].map(|from| cut_start(&plain, from)), [0, 30, 30]);
+        let hex = "a1".repeat(5_000);
+        assert_eq!(cut_end(&hex, 9_000), 9_000);
+        assert_eq!(cut_start(&hex, 1_000), 1_094);
+        // The mark stays when the whole text goes away.
+        assert_eq!(crate::commands::one_line(&plain, 60), "…");
+    }
+
+    #[test]
+    fn row_and_report_texts_hide_a_credential() {
+        use crate::background::{BackgroundKind, BackgroundTask};
+        use crate::commands::{CommandInfo, CommandKind, CommandReport, CommandSyntax};
+        let id = SessionId::new();
+        let text = format!("x:{}", SessionCredential::new(id, SECRET).to_env_value());
+        let command = CommandInfo::new("go", CommandKind::Command).described(text.as_str());
+        let report = CommandReport::new(CommandSyntax::Slash, [command]);
+        let mut message: Item = serde_json::from_value(serde_json::json!({
+            "id": crate::ItemId::new(),
+            "body": {"type": "message", "role": "user", "content": [
+                {"type": "resource", "uri": text},
+            ]},
+        }))
+        .unwrap();
+        item(&mut message);
+        let ItemBody::Message { content, .. } = message.body else {
+            panic!("expected a message");
+        };
+        let ContentBlock::Resource { uri, .. } = &content[0] else {
+            panic!("expected a resource");
+        };
+        let task = BackgroundTask::new("1", BackgroundKind::Shell, &text);
+        let hold = crate::model::ModelHold::new(&text, None, None);
+        for (what, shown) in [
+            ("background task", &task.description),
+            ("command", &report.commands[0].description),
+            ("model fault", &hold.reason),
+            ("resource", uri),
+        ] {
+            assert_eq!(shown, &format!("x:{id}.[redacted]"), "{what}");
+        }
     }
 
     #[test]

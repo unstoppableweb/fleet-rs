@@ -1,0 +1,7 @@
+api = "0.1"
+grants = ["tools"]
+
+[[tools]]
+name = "read"
+description = "Return zero."
+input_schema = { type = "object" }

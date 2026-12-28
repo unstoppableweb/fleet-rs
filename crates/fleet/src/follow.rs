@@ -181,7 +181,7 @@ async fn follow_submission(
                         turn = Some(id);
                         break outcome;
                     }
-                    TurnSubmission::Replayed(_, TurnReplay::EndUnknown) => bail!("sent before; the end is not known"),
+                    TurnSubmission::Replayed(_, TurnReplay::EndUnknown) => bail!("{}", fleet_protocol::response::HANDOFF_NOTE),
                     TurnSubmission::Held(turn) => return held(session, turn, as_json).map(|()| ExitCode::SUCCESS),
                     TurnSubmission::Queued { turn, queue_position } => {
                         return queued(session, turn, queue_position, as_json).map(|()| ExitCode::SUCCESS);
@@ -339,6 +339,9 @@ pub(crate) async fn attach(
     }
     let mut changes = Vec::new();
     let mut ended: HashMap<TurnId, TurnOutcome> = HashMap::new();
+    // One listener for the whole loop: it also keeps a Ctrl-C that arrives
+    // while an event is printed.
+    let mut interrupt = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
         changes.clear();
         let item = tokio::select! {
@@ -347,7 +350,7 @@ pub(crate) async fn attach(
                 view.offer(client, session).await;
                 opened.next_item(&mut changes).await
             } => item,
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut interrupt => {
                 if until_settled {
                     bail!("attach wait canceled");
                 }

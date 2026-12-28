@@ -45,7 +45,6 @@ pub(crate) struct Script {
     pub(crate) token: Vec<u8>,
     pub(crate) session: Option<(SessionId, [u8; fleet_protocol::auth::AUTH_LEN])>,
     pub(crate) reject_auth: bool,
-    #[cfg(windows)]
     pub(crate) daemon_pid: Option<u32>,
     #[cfg(windows)]
     pub(crate) challenge_pid: Option<u32>,
@@ -62,7 +61,6 @@ impl Default for Script {
             token: TOKEN.to_vec(),
             session: None,
             reject_auth: false,
-            #[cfg(windows)]
             daemon_pid: None,
             #[cfg(windows)]
             challenge_pid: None,
@@ -92,7 +90,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Fake<T> {
         #[cfg(windows)]
         let challenge_pid = script.challenge_pid.or(script.daemon_pid).unwrap_or(4242);
         #[cfg(not(windows))]
-        let challenge_pid = 4242_u32;
+        let challenge_pid = script.daemon_pid.unwrap_or(4242);
         #[cfg(windows)]
         let instance_id = script
             .instance_id
@@ -150,10 +148,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Fake<T> {
             protocol: 1,
             epoch: script.epoch,
             daemon: DaemonInfo {
-                #[cfg(windows)]
                 pid: script.daemon_pid.unwrap_or(4242),
-                #[cfg(not(windows))]
-                pid: 4242,
                 version: "fake".into(),
                 started_at: Timestamp(0),
                 build: script.build.clone(),
