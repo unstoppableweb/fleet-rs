@@ -23897,6 +23897,174 @@ async fn the_next_queued_text_goes_after_the_notice_of_a_refused_one() {
         Box::pin(start_after_a_notice(hangs)).await;
     }
     Box::pin(write_a_notice_past_the_limit()).await;
+    Box::pin(start_during_a_slow_notice()).await;
+}
+
+/// The limit of the place is over, and the slow notice takes the parked chat before the next start
+/// looks at it. The start waits for the notice, and the text goes.
+async fn start_during_a_slow_notice() {
+    let (rig, [root, child, holder]) = Box::pin(refused_text_rig()).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    queue_texts(&rig, child, &["next"], &options).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    rig.wait_state(child, &SessionState::Parked).await;
+    let chat = rig.inner().send_keys.lock(format!("unsent:{child}")).await;
+    let stands = chat.contended();
+    let starts = &rig.inner().gates.person_wake_claimed;
+    let (first, go_first) = starts.arm(child);
+    rig.finish(root, holder).await;
+    mail_step("the first start", first).await.unwrap();
+    let (next, go_next) = starts.arm(child);
+    go_first.send(()).unwrap();
+    wait_for("the notice stands", async || stands().then_some(())).await;
+    advance_retry_time(Duration::from_secs(5)).await;
+    mail_step("the next start", next).await.unwrap();
+    let db = store_takes_no_write(&rig);
+    drop(chat);
+    wait_for("the notice has the chat", async || {
+        rig.kernel.sessions.is_opening(child).then_some(())
+    })
+    .await;
+    go_next.send(()).unwrap();
+    // This runtime has one thread: the start looks at the chat before this task ends.
+    tokio::spawn(async {}).await.unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    let (went, told) = wait_for("an end of the next text", async || {
+        let went = rig.user_texts(child).await.contains(&"next".into());
+        let told = stored_notices(&rig, child, &["queued_send_not_sent"]).await;
+        (told.len() + usize::from(went) == 2).then_some((went, told))
+    })
+    .await;
+    assert!(went, "the notice defeated the next start: {told:?}");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+fn store_takes_no_write(rig: &Rig) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    db
+}
+
+/// A notice takes the parked chat of `id` and keeps it until the store takes writes again.
+async fn notice_keeps_the_chat(
+    rig: &Rig,
+    id: SessionId,
+) -> (
+    rusqlite::Connection,
+    tokio::task::JoinHandle<crate::error::ServiceResult<()>>,
+) {
+    let db = store_takes_no_write(rig);
+    let kernel = Arc::clone(&rig.kernel);
+    let notice = tokio::spawn(async move {
+        let notice = fleet_core::event::Notice {
+            severity: fleet_core::event::Severity::Warning,
+            code: "capacity_retry".into(),
+            message: "another notice".into(),
+            limit: None,
+            compaction: None,
+        };
+        kernel.sessions.post_notice(id, notice).await
+    });
+    wait_for("the notice has the chat", async || {
+        rig.kernel.sessions.is_opening(id).then_some(())
+    })
+    .await;
+    (db, notice)
+}
+
+/// A send and a stop wait for a notice in a parked chat, 5 seconds at most. They do not wait for a
+/// real open.
+#[tokio::test]
+async fn a_send_and_a_stop_wait_for_a_notice_in_a_parked_chat() {
+    for (stops, hangs) in [(false, false), (true, false), (false, true), (true, true)] {
+        Box::pin(meet_a_notice(stops, hangs)).await;
+    }
+}
+
+async fn meet_a_notice(stops: bool, hangs: bool) {
+    let rig = Box::pin(Rig::new()).await;
+    let tab = rig.root().await;
+    rig.person_writes(tab, "hello").await;
+    let sessions = &rig.kernel.sessions;
+    sessions.park(tab).await.unwrap();
+    rig.wait_state(tab, &SessionState::Parked).await;
+    let (db, notice) = notice_keeps_the_chat(&rig, tab).await;
+    let ctx = RequestCtx::internal();
+    let mut act = Box::pin(async {
+        if stops {
+            return sessions.stop(tab).await;
+        }
+        let sent = sessions.send_turn(&ctx, tab, TurnInput::text("go")).await;
+        sent.map(drop)
+    });
+    assert!(futures::poll!(&mut act).is_pending(), "stops: {stops}");
+    if hangs {
+        advance_retry_time(Duration::from_secs(5)).await;
+        let ended = tokio::time::timeout(WAIT, &mut act).await;
+        let error = ended.expect("the wait has a limit").unwrap_err();
+        assert!(error.message.contains("is starting"), "{error:?}");
+        assert!(stops || error.not_sent, "{error:?}");
+    }
+    db.execute_batch("COMMIT").unwrap();
+    notice.await.unwrap().unwrap();
+    if !hangs {
+        act.await.unwrap();
+        if stops {
+            assert_eq!(rig.state(tab).await, SessionState::Stopped);
+            let (opening, open) = rig.probe.opening.arm(tab);
+            let kernel = Arc::clone(&rig.kernel);
+            let scope = StopScope::Session;
+            let resume = async move {
+                kernel
+                    .sessions
+                    .resume(&RequestCtx::internal(), tab, scope)
+                    .await
+            };
+            let resume = tokio::spawn(resume);
+            mail_step("a real open", opening).await.unwrap();
+            let mut stop = Box::pin(sessions.stop(tab));
+            let refused = matches!(futures::poll!(&mut stop), std::task::Poll::Ready(Err(_)));
+            assert!(refused, "a real open is not waited for");
+            open.send(()).unwrap();
+            resume.await.unwrap().unwrap();
+        } else {
+            wait_for("the text", async || {
+                rig.user_texts(tab)
+                    .await
+                    .contains(&"go".into())
+                    .then_some(())
+            })
+            .await;
+        }
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// During a notice in its parked chat, a delegate that waits still counts as free: a text of the
+/// person takes its place in the queue and starts no ordinary turn beside the open run.
+#[tokio::test]
+async fn a_text_that_meets_a_notice_still_takes_the_queue() {
+    let (rig, [root, child, holder]) = Box::pin(refused_text_rig()).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    rig.wait_state(child, &SessionState::Parked).await;
+    let (db, notice) = notice_keeps_the_chat(&rig, child).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    let sent = person_text(&rig, child, "queued", &options, true);
+    let sent = sent.await.unwrap();
+    assert!(
+        matches!(sent, Ok(ResponseBody::TurnQueued { .. })),
+        "{sent:?}"
+    );
+    db.execute_batch("COMMIT").unwrap();
+    notice.await.unwrap().unwrap();
+    rig.finish(root, holder).await;
+    wait_for("the text goes in its turn", async || {
+        let texts = rig.user_texts(child).await;
+        texts.contains(&"queued".into()).then_some(())
+    })
+    .await;
+    Box::pin(rig.kernel.shutdown()).await;
 }
 
 /// The write has its line and waits for the parked chat, which another notice holds. The limit of 5
@@ -23914,26 +24082,7 @@ async fn write_a_notice_past_the_limit() {
         stands().then_some(())
     })
     .await;
-    // Another notice takes the chat and keeps it, because the store takes no write now.
-    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
-    db.busy_timeout(WAIT).unwrap();
-    db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let kernel = Arc::clone(&rig.kernel);
-    let other = tokio::spawn(async move {
-        let notice = fleet_core::event::Notice {
-            severity: fleet_core::event::Severity::Warning,
-            code: "capacity_retry".into(),
-            message: "another notice".into(),
-            limit: None,
-            compaction: None,
-        };
-        kernel.sessions.post_notice(child, notice).await
-    });
-    wait_for("the other notice has the chat", async || {
-        let settling = crate::sessions::Activity::Settling;
-        (sessions.activity(child) == settling).then_some(())
-    })
-    .await;
+    let (db, other) = notice_keeps_the_chat(&rig, child).await;
     drop(first);
     // This runtime has one thread: the write runs before this task ends.
     tokio::spawn(async {}).await.unwrap();
@@ -23997,8 +24146,7 @@ async fn start_after_a_notice(hangs: bool) {
         db.execute_batch("BEGIN IMMEDIATE").unwrap();
         chat = None;
         wait_for("the notice opens the chat", async || {
-            let settling = crate::sessions::Activity::Settling;
-            (rig.kernel.sessions.activity(child) == settling).then_some(())
+            rig.kernel.sessions.is_opening(child).then_some(())
         })
         .await;
         go_next.send(()).unwrap();
