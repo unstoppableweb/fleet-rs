@@ -1977,10 +1977,17 @@ impl Inner {
                     self.fail_unsent(child, &authority.followups);
                 }
                 if st.runs[&child].pending_end.is_some() {
-                    // That end ends a run that waits. A reopen keeps it only when the slot is free.
                     if st.runs[&child].owned_wait.is_some() {
+                        // That end ends a run that waits. A reopen keeps it when the slot is free.
                         self.launch(self.undo_wake_locked(&mut st, child, attempt.reservation));
+                        return true;
                     }
+                    // A reopen drops the end of a new run, and the slot has no worker any more.
+                    let outcome = st.ends.get(&child).map_or_else(
+                        || Outcome::new(DelegationStatus::Stopped, Some("interrupted".into())),
+                        |end| Outcome::new(end.status, Some(end.reason.clone())).silent(end.silent),
+                    );
+                    self.settle_locked(st, child, outcome);
                     return true;
                 }
                 self.settle_locked(
