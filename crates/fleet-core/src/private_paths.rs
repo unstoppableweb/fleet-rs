@@ -478,6 +478,7 @@ fn replace_bounded(text: &str, needle: &str, with: &str) -> String {
     replace_matches(text, needle.len(), with, true, |rest| rest.find(needle))
 }
 
+#[cfg(not(windows))]
 fn replace_matches<F>(text: &str, len: usize, with: &str, require_boundary: bool, find: F) -> String
 where
     F: Fn(&str) -> Option<usize>,

@@ -66,6 +66,13 @@ impl Copier {
 
     /// Removes what is left of a copy that did not finish. Refuses a `copies`
     /// that is not a private folder, and leaves it as it is.
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Unix checks the folder before cleaning"
+        )
+    )]
     pub(crate) fn clean(&self) -> Result<()> {
         let folder = self.db.with_file_name("copies");
         if fs::symlink_metadata(&folder).is_err() {
