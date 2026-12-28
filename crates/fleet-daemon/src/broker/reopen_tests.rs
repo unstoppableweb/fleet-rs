@@ -27866,6 +27866,29 @@ async fn a_follow_up_that_loses_its_run_is_told() {
     }
 }
 
+/// A second follow-up joins the first one while its start is refused. The run ends before the next
+/// start, and each of the two is told.
+#[tokio::test]
+async fn a_follow_up_that_joined_a_refused_start_is_told() {
+    let rig = Rig::new().await;
+    let busy = busy_followup_at_conflict_read(&rig, "first", false).await;
+    let (root, child) = (busy.parent, busy.child);
+    expiry_follow_up(&rig, root, child).await.unwrap();
+    native_end(&rig, child, busy.provider).await;
+    rig.actor_idle(child).await;
+    let (sending, _go) = rig.inner().gates.resume_sending.arm(child);
+    busy.decide.send(()).unwrap();
+    tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
+    native_start(&rig, child).await;
+    let exit = HarnessEvent::Exited { error: None };
+    rig.probe.sink(child).send(exit).await.unwrap();
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.generation, 2);
+    assert_eq!(record.reason.as_deref(), Some("interrupted"));
+    wait_for_unsent(&rig, root, 2).await;
+    rig.kernel.shutdown().await;
+}
+
 /// Gives a slot to the start of a report, as `take_slot_for_wake` does.
 fn reserve_report_start(
     inner: &Inner,
