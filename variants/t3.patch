@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 82b33a674..dd719ea54 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -999,7 +999,7 @@ impl Inner {
+             st.stop_answers
+                 .retain(|_, answer| answer.strong_count() > 0);
+             let own = (me.id, child); // The answer of this call names them.
+-            st.followup_lines.retain(|_, line| (line.0, line.1) != own);
++            tracing::trace!(?own, "the lines stay");
+             let answer = st.stop_answers.entry(child).or_default();
+             unsent = answer.upgrade().unwrap_or_default();
+             *answer = Arc::downgrade(&unsent);

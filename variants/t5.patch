@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 82b33a674..413b87d82 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -42,9 +42,10 @@ pub(super) static FAIL_DISCARD_HELD: std::sync::LazyLock<crate::test_gate::FailO
+ pub(super) async fn fail_held(store: fleet_store::Store, events: Events, followups: Vec<Uuid>) {
+     for id in followups {
+         let fail = WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(id)));
++        drop(events.send(super::HookEvent::Unsent(id)));
+         match store.write(fail).await {
+             Ok(written) if written.rows == 0 => {}
+-            Ok(_) => drop(events.send(super::HookEvent::Unsent(id))),
++            Ok(_) => {}
+             Err(error) => tracing::warn!(%error, "Could not record the unsent follow-up."),
+         }
+     }

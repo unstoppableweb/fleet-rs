@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c919e23a2..fec5b3a3d 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -924,7 +924,8 @@ impl Inner {
+         let mut st = self.state.lock();
+         // In a run, a turn for a lost message would take the place of the delegate's answer.
+         let away = st.away.contains_key(&to) && !(lost && st.runs.contains_key(&to));
+-        if st.away.get(&to) == Some(&Away::Stopped) || self.delivery.get().is_none() {
++        let run = lost && st.runs.contains_key(&to);
++        if run || st.away.get(&to) == Some(&Away::Stopped) || self.delivery.get().is_none() {
+             return;
+         }
+         let news = if lost { Hold::Lost } else { Hold::No };

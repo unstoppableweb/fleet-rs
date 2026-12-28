@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c919e23a2..f796c9b82 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -135,7 +135,7 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
+                 inner.gates.ended.pause(event.session).await;
+             }
+             HookEvent::Unsent(followup) => {
+-                let line = inner.state.lock().followup_lines.remove(&followup);
++                let line = inner.state.lock().followup_lines.get(&followup).cloned();
+                 if let Some((sender, _, text)) = line {
+                     inner.told(sender, text, true);
+                 }

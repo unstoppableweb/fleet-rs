@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-store/src/broker_delivery.rs b/crates/fleet-store/src/broker_delivery.rs
+index b939ec39c..f26729d64 100644
+--- a/crates/fleet-store/src/broker_delivery.rs
++++ b/crates/fleet-store/src/broker_delivery.rs
+@@ -1122,7 +1122,6 @@ impl Prepared {
+                         .prepare(Timestamp::now())?
+                         .apply(conn, seqs, close_deadline, delivery);
+                 }
+-                return Ok(0);
+             }
+             Write::DeleteOwnedSession {
+                 operation,

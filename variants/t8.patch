@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 79d1db641..2774f11cc 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1745,7 +1745,7 @@ impl State {
+         }
+         self.kids_of(id)
+             + self.notices.get(&id).map_or(0, |n| {
+-                u32::from(n.delivering || n.wakes(false) || !n.steered.is_empty())
++                u32::from(n.delivering || n.has_news() || !n.steered.is_empty())
+             })
+     }
+ 

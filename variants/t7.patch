@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c919e23a2..64ff2655e 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1012,7 +1012,7 @@ impl Inner {
+             || st
+                 .notices
+                 .get(&parent)
+-                .is_some_and(|batch| batch.holds_run() || batch.delivering || batch.loading())
++                .is_some_and(|batch| !batch.is_idle() || batch.delivering || batch.loading())
+     }
+ 
+     pub(super) fn reconcile_parent_wait_locked(

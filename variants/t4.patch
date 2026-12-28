@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 82b33a674..a6008f91e 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -44,7 +44,7 @@ pub(super) async fn fail_held(store: fleet_store::Store, events: Events, followu
+         let fail = WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(id)));
+         match store.write(fail).await {
+             Ok(written) if written.rows == 0 => {}
+-            Ok(_) => drop(events.send(super::HookEvent::Unsent(id))),
++            Ok(_) => drop((events.clone(), super::HookEvent::Unsent(id))),
+             Err(error) => tracing::warn!(%error, "Could not record the unsent follow-up."),
+         }
+     }
