@@ -37,7 +37,7 @@ use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
     Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life, Mail,
-    NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, Run, State, TurnStamp,
+    NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, Run, Seen, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
@@ -73,6 +73,8 @@ pub(super) const NO_EVENT: &str = "nothing was open and no event came for one ho
 /// Fleet looks at all idle runs this often. The first quiet look starts the hour of a run.
 const LOOK_EVERY: Duration = Duration::from_mins(5);
 pub(super) const QUIET_LOOKS: u8 = 13;
+/// Looks with no event until the parent hears of it: 2 hours, and 4 hours in a turn.
+const SILENT_LOOKS: [u8; 2] = [24, 48];
 /// An own turn of the agent can follow the last one at once: a close waits this long for it.
 pub(super) const OWN_TURN_QUIET: Duration = Duration::from_secs(5);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
@@ -304,6 +306,19 @@ enum SettlementState {
 pub(super) fn not_started_line(child: SessionId, failed: bool, reason: &str) -> String {
     let end = ["stopped", "failed"][usize::from(failed)];
     format!("Delegate {child} did not start: {end} ({reason}). You can start it again.")
+}
+
+/// Says only what Fleet knows, and advises only what helps: a stop ends the agent, but not each run.
+fn silent_line(rec: &Delegation, in_turn: bool) -> String {
+    let text = if in_turn {
+        "4 hours. A turn runs (a long command can be the reason). Look at its transcript, or stop it."
+    } else {
+        "2 hours. No turn runs, but its run does not end. Look at its transcript, then stop it. \
+         If its run still does not end, it can end only after the person restarts Fleet: start \
+         a new delegate for the work."
+    };
+    let (child, title) = (rec.child, &rec.description);
+    format!("Delegate {child} ({title}) has shown no event for {text}")
 }
 
 pub(super) fn reason_text(text: &str) -> CompactString {
@@ -1466,6 +1481,7 @@ impl Inner {
         let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
         for child in runs {
             self.look_at_run(child);
+            self.look_for_silence(child);
             tokio::task::yield_now().await;
         }
     }
@@ -1490,6 +1506,66 @@ impl Inner {
             run.quiet_looks = 0;
             tokio::spawn(Arc::clone(self).end_quiet_run(child));
         }
+    }
+
+    /// Counts looks that see no event. What waits for a person, a retry or a helper that is not
+    /// silent has a reason. A slot, a message in line or a report is none: these are what can hang.
+    fn look_for_silence(self: &Arc<Self>, child: SessionId) {
+        let st = &mut *self.state.lock();
+        let row = self.sessions.live_row(child);
+        let works = |kid: &SessionId| st.runs.get(kid).is_none_or(|run| run.silent().is_none());
+        let helped = (st.kids.get(&child)).is_some_and(|kids| kids.iter().any(works));
+        let Some(run) = st.runs.get_mut(&child) else {
+            return;
+        };
+        let retry = run.retry_wait.as_ref();
+        let reason = helped
+            || run.person_waits
+            || run.rec.phase == DelegationPhase::Queued
+            || retry.is_some_and(|retry| !retry.cancel.is_cancelled())
+            || row.as_ref().is_some_and(|row| {
+                row.open_questions > 0 || matches!(row.state, SessionState::AwaitingApproval { .. })
+            });
+        let in_turn = row.as_ref().is_some_and(|row| row.state.is_busy());
+        let active = row.map(|row| row.last_active_at);
+        let seen = (run.rec.generation, run.rec.phase, active);
+        if run.silence.seen.replace(seen) != Some(seen) || reason {
+            (run.silence.looks, run.silence.in_turn) = (0, None);
+            return;
+        }
+        run.silence.looks = run.silence.looks.saturating_add(1);
+        if run.silence.looks == SILENT_LOOKS[usize::from(in_turn)] {
+            let inner = Arc::clone(self);
+            tokio::spawn(async move {
+                inner.tell_silence(child, seen, in_turn).await;
+                #[cfg(test)]
+                inner.gates.silence_checked.signal(child);
+            });
+        }
+    }
+
+    /// One time for each run: a line for the parent and a notice in the chat of the delegate.
+    async fn tell_silence(self: &Arc<Self>, child: SessionId, seen: Seen, in_turn: bool) {
+        if !in_turn && self.sessions.has_scheduled_send(child).await {
+            return;
+        }
+        let (parent, line) = {
+            let mut st = self.state.lock();
+            let active = self.sessions.live_row(child).map(|row| row.last_active_at);
+            let run = st.runs.get_mut(&child).filter(|run| {
+                active == seen.2 && run.silence.seen == Some(seen) && run.silence.looks > 0
+            });
+            let Some(run) = run else {
+                return;
+            };
+            run.silence.in_turn = Some(in_turn);
+            if run.silence.told.replace(seen.0) == Some(seen.0) {
+                return;
+            }
+            (run.rec.parent, silent_line(&run.rec, in_turn))
+        };
+        self.told(parent, line.clone(), false);
+        self.capacity_notice(child, "delegate_silent", line).await;
     }
 
     /// The last look asks the store, too. Then the store alone ends the run, without its session.
@@ -2673,19 +2749,24 @@ impl Inner {
 
     /// Counts active children after applying the exact settlements in this batch.
     /// A store load can see a committed report before the live run leaves the count.
+    /// The second number counts those of them that are silent.
     pub(super) fn kids_after_reports(
         st: &State,
         parent: SessionId,
         entries: &[NoticeEntry],
-    ) -> u32 {
-        entries.iter().fold(st.kids_of(parent), |kids, entry| {
+    ) -> (u32, u32) {
+        let is_silent =
+            |kid: &&SessionId| st.runs.get(*kid).is_some_and(|run| run.silent().is_some());
+        let silent = (st.kids.get(&parent)).map_or(0, |kids| kids.iter().filter(is_silent).count());
+        let kids = entries.iter().fold(st.kids_of(parent), |kids, entry| {
             let ends = st.runs.get(&entry.child).is_some_and(|run| {
                 run.rec.parent == parent
                     && run.rec.generation == entry.generation
                     && !Self::continues(run, entry.status)
             });
             kids.saturating_sub(u32::from(ends))
-        })
+        });
+        (kids, u32::try_from(silent).unwrap_or(kids).min(kids))
     }
 
     fn finish_settlement(

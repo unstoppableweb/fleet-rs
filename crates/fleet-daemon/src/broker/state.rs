@@ -426,8 +426,23 @@ pub(crate) struct Run {
     /// The last turn that a look over the idle runs saw, and the quiet looks since then.
     pub(super) seen_turn: Option<TurnId>,
     pub(super) quiet_looks: u8,
+    pub(super) silence: Silence,
     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
     pub(crate) dropped_reports: HashMap<Key, DroppedReport>,
+}
+
+/// What a look sees of a run: its generation, its phase, and the last event of a live session.
+pub(super) type Seen = (u32, DelegationPhase, Option<Timestamp>);
+
+/// How many looks saw no event of a run (`Inner::look_for_silence`).
+#[derive(Default)]
+pub(super) struct Silence {
+    pub(super) seen: Option<Seen>,
+    pub(super) looks: u8,
+    /// While it lasts: whether a turn runs.
+    pub(super) in_turn: Option<bool>,
+    /// The generation that the parent has heard of.
+    pub(super) told: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -569,8 +584,16 @@ impl Run {
             person_waits: false,
             seen_turn: None,
             quiet_looks: 0,
+            silence: Silence::default(),
             dropped_reports: HashMap::new(),
         }
+    }
+
+    pub(super) fn silent(&self) -> Option<bool> {
+        let seen = self.silence.seen.map(|seen| seen.0);
+        self.silence
+            .in_turn
+            .filter(|_| seen == Some(self.rec.generation))
     }
 
     pub(super) fn observed_turn(&self) -> Option<TurnStamp> {
