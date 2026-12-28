@@ -1733,7 +1733,22 @@ impl Inner {
                     if let Some(retry) = &retry {
                         retry.cancel.cancel();
                     } else if !mail {
-                        break Err(error);
+                        // The agent runs a turn of its own, or this slot had a claim before.
+                        tokio::time::sleep(RESUME_RETRY_PAUSE).await;
+                        let mut st = self.state.lock();
+                        let Some(run) = st.runs.get_mut(&child).filter(|run| {
+                            attempt.owns(run)
+                                && error.message == "receiver_busy"
+                                && run.refused_claims < MAX_RESUME_CONFLICTS
+                        }) else {
+                            break Err(error);
+                        };
+                        run.refused_claims += 1;
+                        let later = st.take_followup(child);
+                        st.hold_accepted(child, from, &text, authority);
+                        if let Some((from, text, authority)) = later {
+                            st.hold_accepted(child, from, &text, authority);
+                        }
                     }
                     undo(&mut self.state.lock());
                     return;
@@ -1878,7 +1893,7 @@ impl Inner {
                     continue;
                 }
                 Conflict::Reopening => {}
-                Conflict::Fail => break Err(e),
+                Conflict::Fail(words) => break Err(words.map_or(e, ServiceError::conflict)),
             }
             if !self.wait_resume_reopen(attempt, deadline).await {
                 return;
@@ -2047,7 +2062,7 @@ impl Inner {
             }
             match read {
                 Ok(Ok(Some(row))) => return Ok(row),
-                Ok(Ok(None)) => return Err(Conflict::Fail),
+                Ok(Ok(None)) => return Err(Conflict::Fail(None)),
                 Ok(Err(_)) | Err(_) => {
                     if matches!(self.state.lock().away.get(&child), Some(Away::Reopening(_))) {
                         return Err(Conflict::Reopening);
@@ -2087,6 +2102,7 @@ impl Inner {
             Ok(row) => row,
             Err(outcome) => return outcome,
         };
+        let mut started = !matches!(self.read_generation_start(attempt.key).await, Ok(None));
         #[cfg(test)]
         self.gates.resume_conflict_read.pause(child).await;
         if self.resume_retry_expired(attempt, deadline) {
@@ -2141,12 +2157,14 @@ impl Inner {
                 if !row.state.is_busy() {
                     return Conflict::Retry(None);
                 }
+                // The start of a new run is in the store: only an end with this slot takes it back.
+                started &= run.observed_turn().is_none() && run.owned_wait.is_none();
                 let unused = not_sent
+                    && !started
                     && self.delivery.get().is_some()
-                    && run.wait_completion.is_none()
                     && run
                         .observed_turn()
-                        .is_some_and(|turn| turn.reservation != Some(attempt.reservation));
+                        .is_none_or(|turn| turn.reservation != Some(attempt.reservation));
                 let root = run.rec.root;
                 st.hold_accepted(child, from, text, authority);
                 if let Some(run) = st.runs.get_mut(&child) {
@@ -2159,6 +2177,7 @@ impl Inner {
                     self.publish_waits(&mut st);
                     drop(st);
                     self.launch(launched);
+                    self.resume_held(child);
                     return Conflict::Done;
                 }
             }
@@ -2170,16 +2189,17 @@ impl Inner {
             return Conflict::Reopening;
         }
         match self.read_resume_receiver(attempt, deadline).await {
+            Ok(row) if row.state.is_busy() && started => {
+                return Conflict::Fail(Some(
+                    "busy in another turn; send the message again when the agent is idle",
+                ));
+            }
             Ok(row) if row.state.is_busy() => return Conflict::Done,
             Ok(_) => {}
             Err(outcome) => return outcome,
         }
         let mut st = self.state.lock();
-        if !st
-            .runs
-            .get(&child)
-            .is_some_and(|run| attempt.can_send(run) && run.turn_life == life)
-        {
+        if !st.runs.get(&child).is_some_and(|run| attempt.can_send(run)) {
             return Conflict::Done;
         }
         let Some(held) = st.take_followup(child) else {
@@ -2241,8 +2261,8 @@ enum Conflict {
     Reopening,
     /// Try again (with this text, if the hold grew).
     Retry(Option<Box<super::state::Followup>>),
-    /// Give up: the delegation fails.
-    Fail,
+    /// Give up: the delegation fails, with these words for the parent if there are any.
+    Fail(Option<&'static str>),
 }
 
 /// A failure to start a session, as the tool reports it.
