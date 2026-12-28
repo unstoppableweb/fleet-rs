@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index ad1ad10..edb62c5 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -572,9 +572,7 @@ pub fn stuck_run(conn: &Connection, id: GenerationId) -> Result<StuckRun> {
+     if let Some(row) = generation(conn, id)?.filter(|row| row.record.status.is_terminal()) {
+         return Ok(StuckRun::Ended(Box::new(row)));
+     }
+-    let turn = owner_snapshot(conn, id.child)?.filter(|owner| {
+-        (owner.key.parent, owner.key.generation) == (Some(id.parent), Some(id.generation))
+-    });
++    let turn = owner_snapshot(conn, id.child)?.filter(|owner| owner.key.parent == Some(id.parent));
+     let Some((owner, turn)) = turn.and_then(|owner| Some((owner, owner.turn?))) else {
+         return Ok(StuckRun::Unused);
+     };

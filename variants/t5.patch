@@ -1,0 +1,20 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 5111abc..0ba4e96 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -704,6 +704,7 @@ impl Inner {
+         let background = ev.background;
+         let (inner, works) = (Arc::clone(self), run.works.clone());
+         tokio::spawn(async move {
++            drop(works);
+             let operation = Uuid::now_v7();
+             let command = WriteCmd::BrokerDelivery(Box::new(Write::EndOwner(Box::new(EndOwner {
+                 operation,
+@@ -887,7 +888,6 @@ impl Inner {
+                 launched
+             };
+             inner.launch(launched);
+-            drop(works);
+         });
+     }
+ 

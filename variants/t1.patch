@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 837e07d..368a4a2 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1703,7 +1703,7 @@ impl Inner {
+         let looks = if same { run.stuck.1 + 1 } else { 1 };
+         // Without a proof it is tried again later.
+         run.stuck = (seen, looks % STUCK_LOOKS);
+-        seen.filter(|_| looks == STUCK_LOOKS)
++        seen.filter(|_| looks > STUCK_LOOKS)
+     }
+ 
+     /// Ends a stuck run with the proof of the store. A turn, a start, a reopen or another end goes
