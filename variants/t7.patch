@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -290,7 +290,7 @@
+                     r.rec.generation,
+                     r.rec.status,
+                     r.rec.phase,
+-                    r.settling || r.pending_end.is_some(),
++                    r.settling,
+                     r.reservation.is_some(),
+                 )
+             });

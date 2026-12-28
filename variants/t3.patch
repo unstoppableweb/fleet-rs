@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3022,7 +3022,7 @@
+                 });
+                 if let Some(run) = st.runs.get_mut(&parent) {
+                     run.reset_turns(true);
+-                    run.pending_end.take_if(|_| goes_on);
++                    run.pending_end.take_if(|_| goes_on || true);
+                 }
+             }
+             st.reopen_dropped_reports(parent);
