@@ -2886,15 +2886,20 @@ async fn keyed_input_replays_only_its_receiver_and_request_until_seven_days_afte
 async fn a_send_key_is_free_only_after_a_proved_unsent_end() {
     use DispatchVerdict::{DefinitelyRefused as Refused, Unknown};
     use EndEvidence::{DefinitelyUnsent, RestartCessation};
-    let stopped = RestartCessation(DispatchAttempt::First);
-    let unsent = DefinitelyUnsent(Some(DispatchAttempt::First));
-    for (verdict, started, evidence, free) in [
-        (Some(Refused), "never", unsent, true),
-        (Some(Refused), "before the end", unsent, false),
-        (Some(Refused), "after the end", unsent, false),
-        (Some(Unknown), "never", stopped, false),
-        (None, "never", stopped, false),
+    let attempts = [DispatchAttempt::First, DispatchAttempt::Retry];
+    for (verdicts, case, free) in [
+        (&[Some(Refused)][..], "", true),
+        (&[Some(Refused), Some(Refused)][..], "", true),
+        (&[Some(Refused)][..], "start before the end", false),
+        (&[Some(Refused)][..], "start after the end", false),
+        (&[Some(Refused)][..], "hosted", false),
+        (&[Some(Unknown)][..], "", false),
+        (&[Some(Refused), Some(Unknown)][..], "", false),
+        (&[None][..], "", false),
     ] {
+        let last = attempts[verdicts.len() - 1];
+        let unsent = DefinitelyUnsent(Some(last));
+        let refused = verdicts.last() == Some(&Some(Refused));
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("fleet.db");
         let (store, mut claim) = accepted_dispatch_fixture(&path).await;
@@ -2903,11 +2908,20 @@ async fn a_send_key_is_free_only_after_a_proved_unsent_end() {
         let bind = "UPDATE broker_delivery_owner_operations SET person_key = zeroblob(32),
                     person_turn = ?1 WHERE kind = 'accept_input'";
         assert_eq!(db.execute(bind, [turn.as_uuid()]).unwrap(), 1);
-        for update in [Some(claim.update), verdict.map(DispatchUpdate::Resolve)] {
-            let Some(update) = update else { continue };
-            (claim.operation, claim.update) = (Uuid::now_v7(), update);
-            let change = Write::DispatchOwner(Box::new(claim));
-            write(&store, change).await.unwrap();
+        if case == "hosted" {
+            let key = crate::kv::hosted_message_key(claim.session, turn);
+            let bind = "INSERT INTO kv(key, value) VALUES (?1, CAST('msg' AS BLOB))";
+            assert_eq!(db.execute(bind, [key]).unwrap(), 1);
+        }
+        let submit = claim.update;
+        for (attempt, verdict) in attempts.into_iter().zip(verdicts) {
+            claim.attempt = attempt;
+            for update in [Some(submit), verdict.map(DispatchUpdate::Resolve)] {
+                let Some(update) = update else { continue };
+                (claim.operation, claim.update) = (Uuid::now_v7(), update);
+                let change = Write::DispatchOwner(Box::new(claim));
+                write(&store, change).await.unwrap();
+            }
         }
         let mut end = EndOwner {
             operation: Uuid::now_v7(),
@@ -2917,21 +2931,21 @@ async fn a_send_key_is_free_only_after_a_proved_unsent_end() {
             evidence: unsent,
             disposition: EndDisposition::Idle,
         };
-        if evidence != unsent {
+        if !refused {
             refused_write(&store, Write::EndOwner(Box::new(end.clone()))).await;
+            end.evidence = RestartCessation(last);
         }
-        end.evidence = evidence;
         let start = || write_cmd(&store, WriteCmd::ConfirmPersonStart(claim.session, turn));
-        if started == "before the end" {
+        if case == "start before the end" {
             start().await.unwrap();
         }
         let end = Write::EndOwner(Box::new(end));
         write(&store, end).await.unwrap();
-        if started == "after the end" {
+        if case == "start after the end" {
             start().await.unwrap();
         }
         let found = person_wake_session(&db, [0; 32]).unwrap();
-        assert_eq!(found.is_none(), free, "{verdict:?}, started {started}");
+        assert_eq!(found.is_none(), free, "{verdicts:?}, {case}");
         close(store).await;
     }
 }

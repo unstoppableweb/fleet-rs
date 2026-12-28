@@ -383,7 +383,8 @@ pub(in crate::broker_delivery) fn apply(
         // The owner update above accepts this end only if every attempt of the turn was refused.
         let unsent = matches!(end.evidence, EndEvidence::DefinitelyUnsent(_))
             && fence.is_none()
-            && current.provider_fence.is_none();
+            && current.provider_fence.is_none()
+            && crate::kv::hosted_message(conn, end.session, end.turn.turn)?.is_none();
         conn.prepare_cached(
             "UPDATE broker_delivery_owner_operations SET person_ended_at = ?4,
                  person_verdict = CASE WHEN ?6 THEN COALESCE(person_verdict, 'unsent')

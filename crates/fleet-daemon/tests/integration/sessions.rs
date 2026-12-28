@@ -16610,12 +16610,14 @@ mod leases {
             ("fake:busy_implement=2", 1),
             ("fake:ambiguous_implement=1", 0),
         ] {
-            Box::pin(check_slack_refusal(refusal, false, sends)).await;
-            Box::pin(check_slack_refusal(refusal, true, sends)).await;
+            for change in ["none", "restart", "stop"] {
+                Box::pin(check_slack_refusal(refusal, change, sends)).await;
+            }
         }
     }
 
-    async fn check_slack_refusal(refusal: &str, restart: bool, sends: i64) {
+    async fn check_slack_refusal(refusal: &str, change: &str, sends: i64) {
+        let case = format!("{refusal}, {change}");
         let config = FakeConfig::default().with_agent_overrides(Some(refusal));
         let codex = Arc::new(FocusCodex(FakeDriver::new(config)));
         let drivers = fake(FakeConfig::default()).with(codex);
@@ -16632,20 +16634,28 @@ mod leases {
         };
         // The fake refuses only this text. The ID, not the text, makes the next send a retry.
         let refused = send(&kernel, fleet_core::plan::IMPLEMENT_PROMPT).await;
-        assert!(refused.is_err(), "{refusal}: {refused:?}");
-        if restart {
+        assert!(refused.is_err(), "{case}: {refused:?}");
+        let (all, page) = (SessionFilter::default(), PageRequest::default());
+        let first = kernel.sessions.list(all, page).await.unwrap().items[0].clone();
+        if change == "restart" {
             kernel = Box::pin(reopen_slack(&kernel, slack_drivers())).await;
+        } else if change == "stop" && first.state.is_live() {
+            kernel.sessions.stop(first.id).await.unwrap();
         }
-        let retry = send(&kernel, "hi").await;
-        assert_eq!(retry.is_ok(), sends == 1, "{refusal}, restart {restart}");
-        if let Ok(reply) = &retry {
-            slack_idle(&kernel, reply, None).await;
+        let (retry, second) = tokio::join!(send(&kernel, "hi"), send(&kernel, "hi"));
+        let accepted = [retry.is_ok(), second.is_ok()];
+        assert_eq!(accepted, [sends == 1; 2], "{case}");
+        if let (Ok(retry), Ok(second)) = (&retry, &second) {
+            slack_idle(&kernel, retry, None).await;
+            assert_eq!(retry["entityId"], second["entityId"], "{case}");
+            let new_chat = retry["entityId"] != first.id.to_string();
+            assert!(new_chat || change != "stop", "{case}");
         }
         let store = &kernel.deps.store;
         store.flush().await.unwrap();
         let count = "SELECT count(*) FROM turn_inputs";
         let sent = store.read(move |db| Ok(db.query_row(count, [], |row| row.get::<_, i64>(0))?));
-        assert_eq!(sent.await.unwrap(), sends, "{refusal}, restart {restart}");
+        assert_eq!(sent.await.unwrap(), sends, "{case}");
         kernel.shutdown().await;
     }
 
