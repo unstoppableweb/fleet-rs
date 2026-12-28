@@ -40,7 +40,7 @@ async fn harnesses_reports_unavailable_agents_in_a_separate_field() {
     let custom = agents.iter().find(|row| row["agent"] == "custom").unwrap();
     assert_eq!(
         antigravity["unavailable_reason"],
-        "agy executable not found; install agy and restart fleetd"
+        "agy executable not found; Antigravity works after agy is installed and the person restarts Fleet"
     );
     assert!(custom.get("unavailable_reason").is_none());
 }

@@ -3752,6 +3752,42 @@ async fn an_open_can_be_repeated_until_it_asks_for_the_thread() {
 }
 
 #[tokio::test]
+async fn a_level_lowered_during_the_build_check_sends_no_fork() {
+    let mut rig = rig(test_config());
+    let mut spec = spec();
+    spec.resume = Some(NativeRef {
+        id: Some("th-old".to_owned()),
+        extra: Value::Null,
+    });
+    spec.resume_mode = fleet_harness::ResumeMode::Fork { at: None };
+    let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let asked = Arc::new(AtomicBool::new(false));
+    let epoch = fleet_harness::AuthorityEpoch::now(Arc::clone(&counter));
+    spec.open_authority = Some((epoch, Arc::clone(&asked)));
+    let last = Arc::new(AtomicBool::new(false));
+    let lowers = Arc::clone(&last);
+    spec.check_open = Some(Arc::new(move || {
+        if lowers.load(Ordering::SeqCst) {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }));
+    let (sink, _events) = channel(16);
+    let driver = rig.driver.clone();
+    let mut open = tokio::spawn(async move { driver.open(spec, sink).await });
+    let mut server = rig.servers.recv().await.unwrap();
+    let read = server.expect("config/read").await;
+    // Only the check directly before `thread/fork` comes after this reply.
+    last.store(true, Ordering::SeqCst);
+    server.reply(&read, json!({"config": {}})).await;
+    tokio::select! {
+        result = &mut open => assert!(matches!(result, Ok(Err(HarnessError::AuthorityChanged)))),
+        fork = server.recv() => panic!("unexpected request: {fork}"),
+    }
+    assert!(!asked.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn config_read_failure_does_not_fail_the_open() {
     let mut rig = rig(CodexConfig {
         disable_ambient_mcp: true,
@@ -3910,6 +3946,61 @@ fn request_ids_in_events_are_fleet_ids_not_wire_ids() {
     assert_ne!(a, b);
 }
 
+/// The turns of the transcript items that report an interruption by Codex.
+fn interruption_warnings(events: &[EventKind]) -> Vec<Option<TurnId>> {
+    let is_warning = |body: &ItemBody| matches!(body, ItemBody::Notice(notice) if notice.code == "codex_turn_interrupted");
+    events
+        .iter()
+        .filter_map(|event| match event {
+            EventKind::ItemUpserted { item } if is_warning(&item.body) => Some(item.turn),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interruption_by_codex_stays_in_the_transcript_and_a_later_stop_does_not_hide_it() {
+    let mut rig = rig(test_config());
+    let mut server = None;
+    let mut o = rig.open(&mut server, spec(), "th-1").await;
+    let server = server.as_mut().unwrap();
+    let (turn, _) = start_turn(&o, server, "work").await;
+    server
+        .send(turn_notice("turn/completed", "th-1", "interrupted"))
+        .await;
+    let events = until_turn_end(&mut o.events).await;
+    assert_eq!(interruption_warnings(&events), [Some(turn)]);
+
+    // Codex ends the next turn before it answers its start; then the person
+    // stops the turn, which still runs for Fleet.
+    let next_turn = TurnId::new();
+    o.session
+        .start_turn(next_turn, TurnInput::text("next"))
+        .await
+        .unwrap();
+    let request = server.expect("turn/start").await;
+    server
+        .send(turn_notice_for(
+            "turn/completed",
+            "th-1",
+            "turn-2",
+            "interrupted",
+        ))
+        .await;
+    // The actor reports this frame after it has read the completion.
+    server.send(compaction_fence("th-1")).await;
+    assert!(is_compaction_observation(next_kind(&mut o.events).await));
+    o.session.interrupt().await.unwrap();
+    server
+        .reply(
+            &request,
+            json!({"turn": {"id": "turn-2", "status": "inProgress"}}),
+        )
+        .await;
+    let events = until_turn_end(&mut o.events).await;
+    assert_eq!(interruption_warnings(&events), [Some(next_turn)]);
+}
+
 #[tokio::test]
 async fn interrupt_racing_start_turn_is_remembered_until_the_codex_turn_id_is_known() {
     let mut rig = rig(test_config());
@@ -3942,6 +4033,7 @@ async fn interrupt_racing_start_turn_is_remembered_until_the_codex_turn_id_is_kn
         .send(turn_notice("turn/completed", "th-1", "interrupted"))
         .await;
     let events = until_turn_end(&mut o.events).await;
+    assert_eq!(interruption_warnings(&events).len(), 0);
     assert!(matches!(
         events.last(),
         Some(EventKind::TurnEnded {
@@ -7008,6 +7100,7 @@ async fn review5_detached_close_ignores_only_unattributed_epoch_loss_after_fence
         let (proof, observed) = tokio::sync::watch::channel(None);
         let mut tail = super::CompactionCloseTail {
             core: super::Engine::new(
+                "synthetic-thread",
                 super::Shared::new(PermissionMode::Ask, false),
                 std::iter::empty(),
                 false,

@@ -95,6 +95,8 @@ pub(super) enum Event {
 
 #[derive(Clone)]
 pub(super) struct Pool {
+    /// Names this run of Fleet in the records of its jobs.
+    pub(super) run: u64,
     // Scans take index -> owners. Close takes row -> job claim -> owners;
     // start takes credentials -> job claim -> owners. Owners is always last.
     // No store, process operation or wait under this lock.
@@ -112,6 +114,7 @@ pub(super) struct Pool {
 impl Pool {
     pub(super) fn new(supervisor: Supervisor, shutdown: &CancellationToken) -> Self {
         Self {
+            run: rand::random(),
             owners: Arc::default(),
             supervisor,
             slots: Arc::new(Semaphore::new(64)),
@@ -242,6 +245,7 @@ enum Command {
 
 struct Claim {
     agent: bool,
+    program: Option<String>,
     deadline: Instant,
     pid: Option<u32>,
     failed: bool,
@@ -265,7 +269,11 @@ impl Pool {
             .jobs
             .iter()
             .filter(|(_, job)| job.agent)
-            .find_map(|(key, job)| (now < job.deadline + REAP_GRACE).then(|| key.id.clone()))
+            .find(|(_, job)| now < job.deadline + REAP_GRACE)
+            .map(|(key, job)| match &job.program {
+                Some(name) => format!("{} ({name})", key.id),
+                None => key.id.clone(),
+            })
     }
 
     fn advance(&self, session: SessionId, ending: Option<&Key>) {
@@ -474,6 +482,7 @@ impl SessionManager {
                         "background jobs require full_access",
                     ));
                 }
+                drop(Box::pin(self.job_origin(caller, session)).await?);
                 let checkout = live.worktree;
                 let (cwd, project, harness) =
                     live.with_shown_row(|row| (row.cwd.clone(), row.project_id, row.harness.kind));
@@ -527,15 +536,21 @@ impl SessionManager {
                     prepared.pause = Some((session, Arc::clone(&self.env.close_pauses.job_start)));
                 }
                 hold.set_project(project);
-                let reach = Arc::clone(reach);
+                let (reach, sessions) = (Arc::clone(reach), Arc::clone(self));
                 let caller = caller.clone();
                 let check = move |token: CancellationToken| {
+                    let verdict = async {
+                        #[cfg(feature = "test-support")]
+                        sessions.env.close_pauses.job_check.pause(session).await;
+                        let check = || authorize(&reach, &caller, session, agent);
+                        reach.settled_check(check).await?;
+                        prepared.origin = sessions.job_origin(&caller, session).await?;
+                        Ok(prepared)
+                    };
                     tokio::runtime::Handle::current().block_on(async {
                         tokio::select! {
                             () = token.cancelled() => Err(stopped()),
-                            verdict = reach.settled_check(|| authorize(&reach, &caller, session, agent)) => {
-                                verdict.map(|_| prepared)
-                            },
+                            verdict = verdict => verdict,
                         }
                     })
                 };
@@ -551,13 +566,13 @@ impl SessionManager {
                 return Err(crate::credentials::authority_unsettled());
             }
             let seat = if let Command::Start(_, _, lease, ..) = &command {
-                let live = live.ok_or_else(stopped)?;
+                let live = live.as_ref().ok_or_else(stopped)?;
                 if lease.cancel_token().is_cancelled()
                     || !matches!(live.phase(), Phase::Idle | Phase::Busy)
                     || live.jobs_revoked.load(Ordering::Acquire)
                     || live.mode_edits_pending()
                 {
-                    return Err(stopped());
+                    return Err(lowered(live, stopped()));
                 }
                 owners.entry(session).or_insert_with(|| {
                     let epoch = rand::random();
@@ -582,12 +597,19 @@ impl SessionManager {
             seat.tx.try_send(command).map_err(|_| full())?;
         }
         let answer = result.await.unwrap_or_else(|_| Err(stopped()));
-        if let (Err(_), Some(started)) = (&answer, receipt)
-            && let Ok(id) = started.await
-        {
+        let (Err(error), Some(started)) = (&answer, receipt) else {
+            return answer;
+        };
+        if let Ok(id) = started.await {
             return Err(start_error(&id));
         }
-        answer
+        // A session that loses full access cancels a start that waits.
+        match live {
+            Some(live) if *error == stopped() || *error == access_changed() => {
+                Err(lowered(&live, error.clone()))
+            }
+            _ => answer,
+        }
     }
 }
 
@@ -626,6 +648,19 @@ impl Drop for Registry {
 
 fn stopped() -> ServiceError {
     ServiceError::unavailable("Background job request unavailable.")
+}
+
+/// The refusal of a start on `live` that ended with `error`: another one if Fleet took its jobs.
+fn lowered(live: &super::index::Live, error: ServiceError) -> ServiceError {
+    let open = matches!(live.phase(), Phase::Idle | Phase::Busy);
+    if open && live.jobs_revoked.load(Ordering::Acquire) {
+        return ServiceError::new(
+            ErrorCode::Unauthorized,
+            "Full access of this session was lowered or withdrawn, so the command did not start. \
+             Background commands need full access.",
+        );
+    }
+    error
 }
 
 fn access_changed() -> ServiceError {
@@ -844,6 +879,7 @@ impl Registry {
                 proof: OnceLock::new(),
                 cause: OnceLock::new(),
                 key: key.clone(),
+                program: program_name(&argv),
                 store: store.clone(),
                 pool: pool.clone(),
                 changed: Arc::clone(&self.changed),
@@ -878,6 +914,7 @@ impl Registry {
             let supervisor = pool.supervisor.clone();
             let Launch {
                 checkout,
+                origin,
                 cwd,
                 env,
                 limit,
@@ -956,6 +993,7 @@ impl Registry {
             };
             let tracking = record.clone();
             let spawned = tokio::task::spawn_blocking(move || {
+                let _origin = origin;
                 let spec = SpawnSpec::new("/usr/bin/env")
                     .label("background job")
                     .stdin(StdioMode::Null)
@@ -1186,10 +1224,23 @@ fn clip(text: &mut String) -> bool {
     excess > 0
 }
 
+/// The file name of the program that runs. None when it is not certain: after an option of
+/// `/usr/bin/env`, or behind an `env` that PATH finds, which can be a program of the project.
+fn program_name(argv: &[String]) -> Option<String> {
+    let wrapper = |arg: &str| arg == "/usr/bin/env" || arg.contains('=') && !arg.starts_with('-');
+    let program = argv.iter().find(|arg| !wrapper(arg))?;
+    let name = std::path::Path::new(program).file_name()?.to_str()?;
+    let certain = program != "env" && !program.starts_with('-') && name.len() <= 80;
+    let mut name = certain.then(|| name.to_owned())?;
+    redact(&mut name);
+    Some(name)
+}
+
 struct Record {
     proof: OnceLock<ExitKind>,
     cause: OnceLock<(&'static str, Option<Status>)>,
     key: Key,
+    program: Option<String>,
     store: fleet_store::Store,
     pool: Pool,
     changed: Arc<tokio::sync::Notify>,
@@ -1213,8 +1264,8 @@ impl Record {
     async fn write(&self) -> ServiceResult<()> {
         let worktree = self.update(|seat| seat.worktree).ok_or_else(stopped)?;
         let intent = json!({
-            "version": 1, "state": "intent", "worktree": worktree,
-            "since": fleet_core::Timestamp::now(), "epoch": self.key.owner.1
+            "version": 1, "state": "intent", "worktree": worktree, "program": self.program,
+            "since": fleet_core::Timestamp::now(), "epoch": self.key.owner.1, "run": self.pool.run,
         });
         self.store.write(self.apply(intent)).await?;
         Ok(())
@@ -1266,6 +1317,7 @@ impl Record {
                 .entry(self.key.clone())
                 .or_insert_with(|| Claim {
                     agent,
+                    program: self.program.clone(),
                     deadline: Instant::now() + limit,
                     pid: None,
                     failed: false,

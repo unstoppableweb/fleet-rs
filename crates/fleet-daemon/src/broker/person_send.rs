@@ -195,6 +195,9 @@ impl Broker {
                     None if error.not_sent && error.message == "hosted_message_in_use" => {
                         return Err(HostedError::MessageIdInUse);
                     }
+                    None if error.message == crate::sessions::RESTART_REFUSAL => {
+                        return Err(HostedError::Continuing);
+                    }
                     state if state.is_some() || error.not_sent => return Err(Refused),
                     _ => return Err(Unconfirmed),
                 },
@@ -700,6 +703,8 @@ impl Inner {
             let launched =
                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
             self.launch(launched);
+            // A report that came due during this start looks again.
+            self.arm_notice(child);
         });
         if error.not_sent && error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck)
         {

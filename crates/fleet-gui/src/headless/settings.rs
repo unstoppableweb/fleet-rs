@@ -139,6 +139,7 @@ impl HeadlessApp {
                     outside_callers_limited: false,
                     earlier_registry_problem: None,
                     agent_build_error: None,
+                    store_copy: None,
                     rss_bytes: Some(63 * 1024 * 1024),
                     counters: DaemonCounters::default(),
                     mcp_http: Some(McpHttpInfo {

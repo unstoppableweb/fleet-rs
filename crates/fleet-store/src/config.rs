@@ -170,6 +170,8 @@ pub(crate) struct Counters {
     commit_micros: AtomicU64,
     cpu_micros: AtomicU64,
     wal_restarts: AtomicU64,
+    /// Locked while a copy of the database runs.
+    pub(crate) copying: parking_lot::Mutex<()>,
 }
 
 /// A batch at least this slow counts in [`StoreStats::slow_batches`].

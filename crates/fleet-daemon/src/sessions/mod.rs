@@ -128,7 +128,7 @@ use crate::worktrees::WorktreeService;
 use actor::{CallError, CloseCmd, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
 use env::Env;
-pub(crate) use hooks::OwnedEnd;
+pub(crate) use hooks::{Answer, OwnedEnd};
 pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
@@ -829,7 +829,7 @@ impl SessionManager {
                     if !session.state.is_live() {
                         return Ok(None);
                     }
-                    probed.try_with_authority(None, || Some(use_caller(session)))
+                    probed.try_with_authority(false, || Some(use_caller(session)))
                 })
             })
         })
@@ -881,6 +881,13 @@ impl SessionManager {
         if let Some(live) = self.env.index.live(parent) {
             let _ = live.call_nowait(Command::NoteDelegation { turn }).await;
         }
+    }
+
+    /// What [`Self::set_active_delegates`] set for the live session `id`.
+    #[cfg(test)]
+    pub(crate) fn active_delegates(&self, id: SessionId) -> Option<u32> {
+        let live = self.env.index.live(id)?;
+        Some(live.delegates.load(Ordering::Relaxed))
     }
 
     /// Tells the live session `id` how many of its delegates are still
@@ -1050,8 +1057,38 @@ impl SessionManager {
             .map(|(turn, _, _)| turn)
     }
 
+    pub(crate) fn restart_turns(&self) -> &interrupted::RestartTurns {
+        &self.env.restart_turns
+    }
+
+    pub(crate) fn restart_refusal(&self, id: SessionId) -> Option<ServiceError> {
+        self.env.restart_refusal(id)
+    }
+
     pub(crate) fn tab_closed(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
         self.env.tab_closed(id, false)
+    }
+
+    /// Holds the row of `id` until its actor waits for it at a park decision, then runs `act`.
+    #[cfg(test)]
+    pub(crate) async fn at_park_decision(
+        &self,
+        id: SessionId,
+        act: impl FnOnce() + Send + 'static,
+    ) {
+        let live = self.env.index.live(id).unwrap();
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _row = live.row.lock();
+            locked.send(()).unwrap();
+            let start = std::time::Instant::now();
+            while !live.provisional.is_locked() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(30));
+                std::thread::yield_now();
+            }
+            act();
+        });
+        ready.await.unwrap();
     }
 
     #[cfg(test)]
@@ -2481,6 +2518,10 @@ impl SessionManager {
         }
     }
 
+    pub(crate) fn live_row(&self, id: SessionId) -> Option<Session> {
+        self.env.index.live(id).map(|live| live.shown_row())
+    }
+
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             if &live.generation != actor || !live.idle_without_input() {
@@ -2497,7 +2538,9 @@ impl SessionManager {
             let phase = live.phase();
             // An idle row can precede actor readiness. Let wakes use the actor queue.
             (!row.hidden
+                && (self.env.reopen_lines.lock().get(&id)).is_none_or(|line| line.stops == 0)
                 && row.state == SessionState::Idle
+                && !live.limited.load(Ordering::Acquire)
                 && (phase == index::Phase::Idle
                     || (allow_pending && phase != index::Phase::Closing)))
                 .then(|| live.generation.clone())
@@ -2743,6 +2786,9 @@ impl SessionManager {
     }
 }
 
+/// The refusal of a message that is not the person's before that turn.
+pub(crate) const RESTART_REFUSAL: &str = "Fleet first continues this session after a restart. \
+    Nothing was sent. Send again in a minute.";
 /// The single turn sent after a daemon restart interrupts work.
 pub(crate) const RESTART_CONTINUATION: &str = "The fleet daemon restarted and interrupted your last turn. \
     Continue where you left off. If all of that work was already complete, do not do it again: \

@@ -305,6 +305,14 @@ async fn remote_proof_overrides_in_process_identity_and_every_mutation_is_refuse
         );
         let error = wire.call(body).await.expect_err(method);
         assert_eq!(error.code, ErrorCode::Unauthorized, "{method}");
+        if method == "run_extension" {
+            assert_eq!(
+                error.message,
+                "Remote Control may not call `run_extension`."
+            );
+            assert_eq!(error.message, kernel_error.message);
+            continue;
+        }
         match category {
             Authority::Person(reason) => {
                 let guidance = if reason == PersonOnly::DispatchRepair {
@@ -554,6 +562,10 @@ async fn client_remote_option_proves_the_secret_and_preserves_read_subscriptions
         assert!(
             matches!(error, fleet_client::ClientError::Daemon(ref error) if error.code == ErrorCode::Unauthorized)
         );
+        let command = fleet_protocol::request::BackgroundCommand::Get("job".into());
+        let job = client.request(RequestBody::BackgroundCommand(command));
+        let refusal = job.await.unwrap_err().to_string();
+        assert!(refusal.contains("Remote Control may not"), "{refusal}");
     }
     daemon.finish().await;
 }

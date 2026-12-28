@@ -133,6 +133,55 @@ impl std::fmt::Debug for GithubRead {
     }
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Map<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for ExtensionTool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExtensionTool(<redacted>)")
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExtensionOutcome {
+    Extensions {
+        extensions: Vec<String>,
+        temporary: bool,
+    },
+    Tools {
+        tools: Vec<ExtensionTool>,
+        temporary: bool,
+    },
+    Result {
+        text: String,
+        is_error: bool,
+        temporary: bool,
+    },
+    InvalidInput,
+    Unavailable,
+    Busy,
+    SessionBusy,
+    EarlierWorker,
+    StartFailed,
+    ComponentRefused,
+    Refused,
+    MissingSession,
+    SessionOverride,
+    Unknown,
+    ReplyBusy,
+}
+
+impl std::fmt::Debug for ExtensionOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExtensionOutcome(<redacted>)")
+    }
+}
+
 /// A thread-level compaction does not have a Fleet turn identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactThreadResult {
@@ -593,6 +642,9 @@ pub struct DaemonStatus {
     /// Why the agent build environment could not be prepared at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_build_error: Option<String>,
+    /// The daily copy of the store. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_copy: Option<Box<fleet_core::store_copy::StoreCopy>>,
 }
 
 /// The recovery from an earlier fleetd run's leftovers: the same steps
@@ -604,7 +656,8 @@ pub struct DaemonStatus {
 pub fn leftover_recovery(fleetd_pid: u32, home: &str) -> String {
     let registry = format!("{}/run/children.json", home.trim_end_matches('/'));
     format!(
-        "To recover: (1) for each `still running` row, check that `ps -o lstart=,command= -p \
+        "To recover, the person does these steps: (1) for each `still running` row, \
+         check that `ps -o lstart=,command= -p \
          <pid>` shows exactly the start time and the program that the row shows, then stop it \
          yourself; never stop a row that cannot be confirmed. The limit lifts by itself within \
          about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a \
@@ -996,6 +1049,9 @@ pub enum ResponseBody {
         #[serde(deserialize_with = "crate::decode_mcp_payload")] SessionMcpToolResult,
     ),
     GithubRead(GithubRead),
+    ExtensionOutcome(
+        #[serde(deserialize_with = "crate::request::decode_extension")] ExtensionOutcome,
+    ),
     /// Answer to `list_harnesses`.
     Harnesses(Vec<HarnessInfo>),
     /// Answer to `list_endpoints`.

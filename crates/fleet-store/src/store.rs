@@ -14,6 +14,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::checkpoint::{Checkpointer, Policy, WriteTxn};
 use crate::config::{Counters, StoreConfig, StoreStats};
+use crate::copy::Copier;
 use crate::error::{Result, StoreError};
 use crate::forks::{CommitFence, ForkAuthority};
 use crate::load::{LoadGauge, Utilization};
@@ -43,6 +44,7 @@ struct Inner {
     fork_preparation: Arc<Semaphore>,
     counters: Arc<Counters>,
     gauge: Arc<LoadGauge>,
+    copier: Copier,
     path: PathBuf,
 }
 
@@ -281,7 +283,7 @@ fn verify_database_file_owner(file: &std::fs::File, path: &Path) -> io::Result<(
     };
     res.map_err(|err| {
         let remedy = if err.kind() == io::ErrorKind::PermissionDenied {
-            "; stop fleet processes and take ownership of fleet.db and -wal/-shm as the current user, or move the data folder to a user-owned directory"
+            "; the person must stop Fleet and take ownership of fleet.db and -wal/-shm as the current user, or move the data folder to a user-owned directory"
         } else {
             ""
         };
@@ -424,6 +426,8 @@ impl Store {
             migrate::STEPS,
             Some((authority.clone(), Arc::clone(&issuer_lock))),
         )?;
+        // Under the issuer lock: no other daemon makes a copy now.
+        let _ = store.inner.copier.clean();
         Ok((store, ReservationIssuer::new(authority, issuer_lock)))
     }
 
@@ -547,6 +551,11 @@ impl Store {
                 writer: Mutex::new(Some(handle)),
                 readers,
                 fork_preparation: Arc::new(Semaphore::new(1)),
+                copier: Copier {
+                    db: path.to_path_buf(),
+                    counters: Arc::clone(&counters),
+                    ..Copier::default()
+                },
                 counters,
                 gauge,
                 path: path.to_path_buf(),
@@ -828,6 +837,11 @@ impl Store {
         self.inner.counters.snapshot(depth, cap)
     }
 
+    /// The copy of the database. [`Self::close`] ends one that runs.
+    pub fn copier(&self) -> &Copier {
+        &self.inner.copier
+    }
+
     /// Drains pending writes, commits, checkpoints the WAL and joins the
     /// writer thread. Other clones of this store start returning
     /// [`StoreError::Closed`] for writes; reads keep working.
@@ -835,6 +849,11 @@ impl Store {
     /// # Errors
     /// [`StoreError::Closed`] if the store was already closed.
     pub async fn close(self) -> Result<()> {
+        // First: the view of a copy would block the final checkpoint.
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.copier().end())
+            .await
+            .map_err(|e| StoreError::ReadTask(e.to_string()))?;
         let (done, wait) = oneshot::channel();
         self.inner
             .sender()?
@@ -1213,26 +1232,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_read_pool_is_logged_once_and_once_when_it_ends() {
-        let limit = Duration::from_millis(20);
         let dir = tempfile::tempdir().unwrap();
-        let config = StoreConfig {
-            read_pool_size: 1,
-            ..StoreConfig::default()
-        };
-        let store = Store::open(dir.path().join("fleet.db"), config).unwrap();
+        let path = dir.path().join("fleet.db");
+        let mut store = Store::open(&path, StoreConfig::default()).unwrap();
+        // This pool has no watch thread: only the test looks, at made times.
+        let reader = Store::open_read_only(&path).unwrap().unwrap();
+        Arc::get_mut(&mut store.inner).unwrap().readers = ReadPool::new(vec![reader]);
         let gate = Arc::new(std::sync::Barrier::new(2));
         let held = Arc::clone(&gate);
         let mut logged = None;
-        let mut look = |limit| store.inner.readers.look(limit, &mut logged);
+        let (now, hour) = (std::time::Instant::now(), Duration::from_secs(3600));
+        let mut look = |after| store.inner.readers.look(now + after, &mut logged);
         let place = format!("store.rs:{}:", line!() + 1);
         let mut holder = Box::pin(store.read(move |_| Ok((held.wait(), held.wait()))));
         assert!(futures::poll!(&mut holder).is_pending());
         gate.wait();
-        std::thread::sleep(limit);
-        let alone = look(limit);
+        let alone = look(hour);
         let mut waiter = Box::pin(store.read(|_| Ok(())));
         assert!(futures::poll!(&mut waiter).is_pending());
-        let seen = [look(Duration::from_secs(60)), look(limit), look(limit)];
+        let seen = [look(Duration::ZERO), look(hour), look(hour)];
         gate.wait(); // Before any assertion: the closure blocks a thread.
         holder.await.unwrap();
         waiter.await.unwrap();
@@ -1242,9 +1260,9 @@ mod tests {
         };
         assert!(line.starts_with("read pool full: 1 wait;"), "{line}");
         assert!(line.contains(&place), "{line} {place}");
-        let end = look(limit).unwrap();
+        let end = look(hour).unwrap();
         assert!(end.starts_with("read pool was full for "), "{end}");
-        assert_eq!(look(limit), None);
+        assert_eq!(look(hour), None);
     }
 }
 

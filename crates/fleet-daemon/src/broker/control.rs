@@ -171,6 +171,11 @@ impl Inner {
         self.gates.message.pause(child).await;
         if restart.is_none() {
             self.check_message_reach(caller, &processes, child).await?;
+            // A new run would make recovery refuse the continuation.
+            let has_run = self.state.lock().runs.contains_key(&child);
+            if let Some(refusal) = self.sessions.restart_refusal(child).filter(|_| !has_run) {
+                return Err(ToolError::from(refusal).retryable());
+            }
         }
         if let Some(row) = &row {
             crate::sessions::check_wait_expiry(&self.deps.store, child).await?;
@@ -262,6 +267,9 @@ impl Inner {
         let queued: Result<_, ToolError> = async {
             let (mut st, current) = self.followup_snapshot(child).await?;
             st.check_followup(child)?;
+            if restart.is_none() {
+                self.check_caller_live(caller)?;
+            }
             let rec = current.as_ref().unwrap_or(&rec);
             if restart.is_some() && st.runs.contains_key(&child) {
                 return Err(ToolError::conflict(
@@ -750,6 +758,7 @@ impl Inner {
                     .await
                     .floor
                     .unwrap_or(PermissionMode::Plan);
+                inner.check_caller_live(caller)?;
                 if theirs.within(mine) {
                     inner.state.lock().check_followup(to)
                 } else {
@@ -1168,12 +1177,18 @@ impl Inner {
         };
         let guard = self.peer_guard(caller, processes, to);
         let wake = args.wake.unwrap_or(true) && target.parent.is_none();
+        if (wake || target.state != SessionState::Parked)
+            && let Some(refusal) = self.sessions.restart_refusal(to)
+        {
+            return Err(ToolError::from(refusal).retryable());
+        }
         let mut note = None;
         let delivery = match target.state {
             // A parked top-level session is resumed as an explicit send resumes
             // it (same guard) unless `wake: false`; a parked delegate is held.
             SessionState::Parked if !wake => {
-                self.hold_for_parked(&target, me.id, &text, &authority)?
+                self.hold_for_parked(&target, me.id, &text, &authority)
+                    .await?
             }
             SessionState::Idle | SessionState::Parked => {
                 #[cfg(test)]
@@ -1200,6 +1215,13 @@ impl Inner {
                             && e.unsent_cause != Some(UnsentCause::WakeOpenRefused) =>
                     {
                         return Err(e.into());
+                    }
+                    Err(e) if e.message == crate::sessions::RESTART_REFUSAL => {
+                        return Err(ToolError::from(e).retryable());
+                    }
+                    Err(mut e) if e.unsent_cause == Some(UnsentCause::SettingsRefused) => {
+                        e.message = format!("Not sent. Send it again later. {}", e.message);
+                        return Err(ToolError::from(e).retryable());
                     }
                     // A definite refusal follows the state read again, not the first read.
                     Err(e) => {
@@ -1231,7 +1253,8 @@ impl Inner {
                                     )
                                 }
                             });
-                            self.hold_for_parked(&target, me.id, &text, &authority)?
+                            self.hold_for_parked(&target, me.id, &text, &authority)
+                                .await?
                         } else if current.state.is_live() && e.code == ErrorCode::Conflict {
                             self.deliver_to_busy(
                                 &target,
@@ -1242,6 +1265,8 @@ impl Inner {
                                 &authority,
                             )
                             .await?
+                        } else if e.unsent_cause == Some(UnsentCause::Shutdown) {
+                            return Err(ToolError::shutting_down());
                         } else {
                             return Err(e.into());
                         }
@@ -1266,14 +1291,39 @@ impl Inner {
     }
 
     /// Holds a message for a parked recipient until its next turn starts.
-    fn hold_for_parked(
+    async fn hold_for_parked(
         &self,
         target: &fleet_core::model::Session,
         from: SessionId,
         text: &str,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
-        let mut st = self.state.lock();
+        // A session that ends empties its queue one time. After that no message may come in.
+        let mut looks = 0..8;
+        let mut st = loop {
+            if looks.next().is_none() {
+                return Err(ToolError::conflict("not sent: busy, try again").retryable());
+            }
+            let ends = self.state.lock().terminal_epoch;
+            let row = self.sessions.get_optional(target.id).await;
+            let row =
+                row.map_err(|_| ToolError::read_unavailable("the recipient's session state"))?;
+            let over = |state| matches!(state, SessionState::Stopped | SessionState::Failed { .. });
+            if row.is_none_or(|row| row.hidden || over(row.state)) {
+                return Err(ToolError::conflict("not sent: that session has ended"));
+            }
+            #[cfg(test)]
+            self.gates.peer_conflict_read.pause(target.id).await;
+            let st = self.state.lock();
+            if st.terminal_epoch == ends {
+                break st;
+            }
+        };
+        // Held mail does not survive a restart. All mail of agents comes through here.
+        if self.closing() {
+            return Err(ToolError::shutting_down());
+        }
+        self.check_caller_live(from)?;
         self.worktrees.check_mail_target(target)?;
         st.push_mail(
             target.id,
@@ -1299,6 +1349,8 @@ impl Inner {
         guard: &crate::reach::SendGuard,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
+        #[cfg(test)]
+        self.gates.peer_sending.pause(target.id).await;
         if !next_turn
             && self.drivers.get(target.harness.kind).is_some_and(|driver| {
                 driver
@@ -1323,20 +1375,7 @@ impl Inner {
                 Err(_) => return Err(unknown_peer_outcome()),
             }
         }
-        {
-            let mut st = self.state.lock();
-            self.worktrees.check_mail_target(target)?;
-            st.push_mail(
-                target.id,
-                Mail {
-                    from,
-                    text: text.to_owned(),
-                    authority: Some(authority.clone()),
-                },
-                Caps::of(&self.limits()),
-            )?;
-            self.interest_changed(&st, target.id);
-        }
+        self.hold_for_parked(target, from, text, authority).await?;
         // It may have gone idle while we queued.
         self.after_idle(target.id);
         Ok("queued")

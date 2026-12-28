@@ -48,6 +48,14 @@ impl KeyedLocks {
         })
     }
 
+    /// Whether a task waits for the lock of `key`, besides the one that holds it.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn contended(&self, key: &str) -> bool {
+        // Map entry, the holder's handle and its guard.
+        let map = self.map.lock();
+        map.get(key).is_some_and(|lock| Arc::strong_count(lock) > 3)
+    }
+
     /// Waits for exclusive ownership of `key`.
     pub(crate) async fn lock(&self, key: String) -> KeyGuard {
         let lock = {

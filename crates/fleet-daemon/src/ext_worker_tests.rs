@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{LazyLock, Weak};
 
 use fleet_proc::{OrphanRecord, OrphanRegistry, SupervisorConfig};
 
@@ -21,7 +22,7 @@ fn workers(program: &Path) -> ExtWorkers {
     ExtWorkers::new(Supervisor::new(), CancellationToken::new(), program.into()).unwrap()
 }
 
-fn built() -> ExtWorkers {
+pub(crate) fn built() -> ExtWorkers {
     let deps = std::env::current_exe().unwrap();
     let program = deps.parent().unwrap().with_file_name(WORKER);
     assert!(
@@ -34,6 +35,77 @@ fn built() -> ExtWorkers {
 static KILLS: Mutex<Vec<(u32, thread::ThreadId)>> = Mutex::new(Vec::new());
 static PANICS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static BLOCKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static ATTEMPTS: Mutex<Vec<(u32, mpsc::Sender<()>)>> = Mutex::new(Vec::new());
+static RELEASES: Mutex<Vec<(u32, oneshot::Receiver<()>)>> = Mutex::new(Vec::new());
+
+pub(crate) fn hold_release(worker: &Worker) -> oneshot::Sender<()> {
+    let (release, wait) = oneshot::channel();
+    RELEASES.lock().push((worker.shared.child.pid(), wait));
+    release
+}
+
+pub(super) async fn before_release(pid: u32) {
+    let wait = {
+        let mut releases = RELEASES.lock();
+        let Some(index) = releases.iter().position(|entry| entry.0 == pid) else {
+            return;
+        };
+        releases.swap_remove(index).1
+    };
+    let _ = wait.await;
+}
+
+pub(super) fn attempted(pid: u32) {
+    let mut attempts = ATTEMPTS.lock();
+    if let Some(index) = attempts.iter().position(|entry| entry.0 == pid) {
+        let _ = attempts.swap_remove(index).1.send(());
+    }
+}
+
+pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
+    workers.supervisor.spawned_total()
+}
+
+pub(crate) fn clock_running(worker: &Worker) -> impl Fn() -> bool + use<> {
+    let shared = Arc::clone(&worker.shared);
+    move || shared.state.lock().deadline.is_some()
+}
+
+pub(crate) async fn stalled_watchdog(
+    component: &[u8],
+) -> (Worker, impl Fn() + use<>, mpsc::Sender<()>) {
+    type Pause = (oneshot::Sender<()>, mpsc::Receiver<()>);
+    static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+    let mut workers = built();
+    workers.sample = |child| {
+        if let Some((reached, release)) = PAUSE.lock().take() {
+            reached.send(()).unwrap();
+            let _ = release.recv();
+        }
+        child.peak_memory()
+    };
+    let worker = workers.start(component).await.unwrap();
+    let (reached, ready) = oneshot::channel();
+    let (release, wait) = mpsc::channel();
+    *PAUSE.lock() = Some((reached, wait));
+    ready.await.unwrap();
+    let shared = Arc::clone(&worker.shared);
+    let expire = move || {
+        shared.state.lock().checked = Instant::now().checked_sub(CHECK_LIMIT).unwrap();
+    };
+    (worker, expire, release)
+}
+
+pub(crate) fn end_idle(worker: &mut Worker) {
+    worker.stdin = None;
+}
+
+pub(crate) fn end_during_call(worker: &Worker) -> impl FnOnce(End) + use<> {
+    let shared = Arc::clone(&worker.shared);
+    move |cause| {
+        shared.end(cause);
+    }
+}
 
 #[cfg(target_os = "linux")]
 thread_local! {
@@ -77,7 +149,7 @@ fn answer(body: &str, extra: &str) -> String {
     format!("/usr/bin/head -c 1 >/dev/null\n{}", print(body, extra))
 }
 
-/// A worker that accepts a one-byte component and then runs `then`. It copies all
+/// A worker that accepts a single chunk and then runs `then`. It copies all
 /// input to `<program>.in`.
 struct Script {
     dir: tempfile::TempDir,
@@ -85,12 +157,19 @@ struct Script {
 
 impl Script {
     fn new(then: &str) -> Self {
+        Self::for_component(then, b"x")
+    }
+
+    fn for_component(then: &str, component: &[u8]) -> Self {
         let mut codec = FrameCodec::with_max_frame_len(MAX_FRAME);
-        let digest = HEXLOWER.encode(&Sha256::digest(b"x"));
+        let digest = HEXLOWER.encode(&Sha256::digest(component));
         let mut body = String::from("#!/bin/sh\n");
         for (id, request) in [
-            (1, json!({"op": "begin", "size": 1, "sha256": digest})),
-            (2, json!({"op": "chunk", "data": "eA=="})),
+            (
+                1,
+                json!({"op": "begin", "size": component.len(), "sha256": digest}),
+            ),
+            (2, json!({"op": "chunk", "data": BASE64.encode(component)})),
             (3, json!({"op": "compile"})),
         ] {
             let request = json!({"id": id, "request": request});
@@ -132,6 +211,50 @@ impl Script {
 const SILENT: &str = "exec /bin/sleep 60";
 const READY: &str = ": > \"$0.ready\"\n";
 
+pub(super) static INVOKE_SENT: LazyLock<crate::test_gate::Gate<Weak<Shared>>> =
+    LazyLock::new(crate::test_gate::Gate::default);
+
+pub(crate) struct SilentInvoke {
+    shared: Arc<Shared>,
+    deadline: Instant,
+    release: oneshot::Sender<()>,
+    script: Script,
+}
+
+impl SilentInvoke {
+    pub(crate) async fn check(self) {
+        self.release.send(()).unwrap();
+        tokio::time::timeout(LONG, self.shared.stop.cancelled())
+            .await
+            .unwrap();
+        let state = self.shared.state.lock();
+        assert_eq!(state.ended, Some(End::TimeLimit));
+        assert_eq!(state.deadline, Some(self.deadline));
+        drop(state);
+        let input = std::fs::read(self.script.program().with_extension("in")).unwrap();
+        let frames = String::from_utf8_lossy(&input);
+        assert_eq!(frames.matches("\"invoke\"").count(), 1);
+    }
+}
+
+pub(crate) fn silent_invoke(
+    id: fleet_core::SessionId,
+) -> (ExtWorkers, impl Future<Output = SilentInvoke>) {
+    let open = answer(r#"{"id":4,"reply":{"ok":true}}"#, "");
+    let script = Script::for_component(&(open + "exec /bin/cat 3>&1 >> \"$0.in\""), GUEST);
+    let (sent, release) = INVOKE_SENT.arm(id);
+    (workers(&script.program()), async move {
+        let shared = sent.await.unwrap().upgrade().unwrap();
+        let deadline = shared.state.lock().deadline.unwrap();
+        SilentInvoke {
+            shared,
+            deadline,
+            release,
+            script,
+        }
+    })
+}
+
 fn invoke() -> Value {
     json!({"op": "invoke", "scope": {"session": 1, "activation": 1},
         "operation": {"op": "call-tool", "name": "read", "arguments_json": "{}"}})
@@ -157,7 +280,7 @@ fn free(workers: &ExtWorkers) -> (usize, usize) {
 }
 
 /// The slots come back only after the confirmed exit.
-async fn all_slots_return(workers: &ExtWorkers) {
+pub(crate) async fn all_slots_return(workers: &ExtWorkers) {
     let start = Instant::now();
     while free(workers) != (MAX_WORKERS, MAX_COMPILES) {
         assert!(start.elapsed() < LONG, "slots: {:?}", free(workers));
@@ -509,6 +632,26 @@ fn a_missing_worker_has_no_fallback() {
     }
 }
 
+#[tokio::test]
+async fn each_start_checks_the_worker_again_after_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(WORKER);
+    std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workers = workers(&path);
+    let saved = dir.path().join("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    for link in [false, true] {
+        if link {
+            std::os::unix::fs::symlink(&saved, &path).unwrap();
+        }
+        let error = workers.start(b"x").await.err();
+        assert_eq!(spawned(&workers), 0);
+        assert_eq!(error, Some(WorkerError::Start));
+        assert_eq!(free(&workers), (MAX_WORKERS, MAX_COMPILES));
+    }
+}
+
 const TAKEN: &str = r#"{"id":4,"reply":{"output":{"tool":{"Ok":"0"}},"invalidated":false}}"#;
 
 fn taken() -> Value {
@@ -747,7 +890,7 @@ async fn a_launch_that_is_cancelled_or_late_spawns_nothing() {
         if !late {
             stop.cancel();
         }
-        let slots = workers.slots.take().unwrap();
+        let slots = workers.slots.take(None).unwrap();
         assert!(launch(&workers, &spec, slots, stop, deadline).is_none());
         assert_eq!(workers.supervisor.spawned_total(), 0, "late: {late}");
         assert_eq!(free(&workers), (MAX_WORKERS, MAX_COMPILES));
@@ -761,7 +904,7 @@ async fn a_cancel_before_the_spawn_retry_starts_no_process() {
     let workers = workers(&script.program());
     let spec = SpawnSpec::new(&workers.program);
     let stop = CancellationToken::new();
-    let slots = workers.slots.take().unwrap();
+    let slots = workers.slots.take(None).unwrap();
     let busy = std::fs::OpenOptions::new()
         .write(true)
         .open(script.program())
@@ -871,6 +1014,7 @@ fn the_kill_slows_down_and_logs_a_worker_once() {
         .with_ansi(false)
         .finish();
     let log = || std::fs::read_to_string(&path).unwrap();
+    tempfile::keep_log_lines();
     tracing::subscriber::with_default(subscriber, || {
         let mut reported = false;
         let mut elapsed = Duration::ZERO;
@@ -892,4 +1036,47 @@ fn the_kill_slows_down_and_logs_a_worker_once() {
         assert_eq!(output.lines().count(), 1);
         assert!(output.contains("pid=123"));
     });
+}
+
+#[tokio::test]
+async fn stop_requests_a_kill_at_one_second_when_the_worker_ignores_eof() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let shared = Arc::clone(&worker.shared);
+    tokio::time::pause();
+    let mut stop = Box::pin(worker.stop());
+    assert!(futures::poll!(&mut stop).is_pending());
+    tokio::time::advance(Duration::from_millis(999)).await;
+    assert!(futures::poll!(&mut stop).is_pending());
+    assert_eq!(shared.judge(), None);
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert!(futures::poll!(&mut stop).is_ready());
+    assert_eq!(shared.judge(), Some(End::Stopped));
+    tokio::time::resume();
+    let status = tokio::time::timeout(LONG, shared.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.signal(), Some(9));
+    all_slots_return(&workers).await;
+}
+
+#[tokio::test]
+async fn a_locked_signal_gate_does_not_stop_the_kill_report_clock() {
+    let script = Script::new(SILENT);
+    let workers = workers(&script.program());
+    let worker = workers.start(b"x").await.unwrap();
+    let (attempt, observed) = mpsc::channel();
+    ATTEMPTS.lock().push((worker.shared.child.pid(), attempt));
+    let mut advanced = false;
+    worker.shared.child.hold_gate(|| {
+        worker.shared.end(End::Stopped);
+        advanced = observed.recv_timeout(Duration::from_secs(5)).is_ok();
+        assert_eq!(free(&workers), (1, 1));
+    });
+    all_slots_return(&workers).await;
+    assert!(advanced, "the kill thread waited for the signal gate");
 }
