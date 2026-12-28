@@ -5607,8 +5607,9 @@ updates instead:
   atomically with checking the lease count. While the start loads the index,
   a lease or forced drain of a worktree that is not loaded gets a retryable
   `unavailable`; a delegate follow-up waits. After a store error the start reads
-  again, after 1, 4 and 10 s, but not after a row that does not decode. If that
-  load failed, each of them,
+  again, after pauses of 1, 4 and 10 s, but not after a row that does not decode
+  (`Serde`, `Corrupt`). A stop ends the load before the answer of a read is used.
+  If that load failed, each of them,
   a removal, a recycle and a detach get `unavailable` without a time to try
   again: `not_found` would clear the record of a cut turn before a message
   fails. Draining also fences new broker

@@ -107,6 +107,10 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     let mut pauses = [1, 4, 10].into_iter().map(Duration::from_secs);
     let boot_data = loop {
         let read = load().await;
+        // A stop ends the load: the answer of this read is not used.
+        if inner.deps.shutdown.is_cancelled() {
+            return;
+        }
         let pause = match &read {
             // A row that does not decode fails in the same way each time.
             Ok(_) | Err(StoreError::Serde(_) | StoreError::Corrupt(_)) => None,
@@ -116,6 +120,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         };
         let Some(pause) = pause else { break read };
         tokio::select! {
+            biased;
             () = inner.deps.shutdown.cancelled() => return,
             () = tokio::time::sleep(pause) => {}
         }

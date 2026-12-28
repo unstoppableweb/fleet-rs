@@ -11978,6 +11978,7 @@ async fn a_start_loads_the_worktrees_again_after_a_store_error() {
     let damage = "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'bad', '', '{}', 0)";
     let mend = "DELETE FROM projects WHERE slug = 'bad'";
     for (case, harm, repair, pauses) in [
+        ("a stop", "", "", 0),
         ("an error that stays", lose, find, 15),
         ("a damaged row", damage, mend, 0),
         ("an error that passes", lose, find, 1),
@@ -11994,12 +11995,26 @@ async fn a_start_loads_the_worktrees_again_after_a_store_error() {
             Arc::default(),
         );
         let kernel = kernel.await.unwrap();
+        let leftover = kernel.deps.paths.run_dir.join("watch-probe/gone");
+        std::fs::create_dir_all(&leftover).unwrap();
         sql(harm);
         tokio::time::pause();
         let start = tokio::time::Instant::now();
         kernel.worktrees.start();
+        if case == "a stop" {
+            // The read begins. The load sees its answer only after this task waits again.
+            tokio::task::yield_now().await;
+            kernel.deps.shutdown.cancel();
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
         tokio::time::resume();
+        if case == "a stop" {
+            let known = kernel.worktrees.lease(rig.worktree);
+            assert!(known.is_err(), "a stop: the list was filled");
+            assert!(leftover.exists(), "a stop: the folders were cleaned");
+            kernel.shutdown().await;
+            continue;
+        }
         let ctx = RequestCtx::internal();
         let sent = kernel.sessions.send_turn(&ctx, root, TurnInput::text("hi"));
         let refused = sent.await.unwrap_err();
