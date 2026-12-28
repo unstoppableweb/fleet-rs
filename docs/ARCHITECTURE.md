@@ -2038,7 +2038,8 @@ daemon restart without a persisted counter or deleted-child records.
   after a day, not at stop. The person can remove the unsent uploads of one
   session with `discard_staged_uploads`. A session's folder goes when the
   session row or its worktree is gone (a sweep after `remove_worktree`,
-  `detach_worktree`, `remove_project`, and at start). The blob store is not used: its collector
+  `detach_worktree`, `remove_project`, at start and each hour). The sweep opens
+  64 folders at a time, and leaves out a folder while an upload, or a send of one, uses it. The blob store is not used: its collector
   removes any blob no item column points at within an hour, and agents need a
   named file with its extension.
   Very long file names are shortened.
@@ -4774,7 +4775,7 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   not support an in-place downgrade. To return to an older daemon, restore a
   compatible backup. Restoring it may discard all writes after the backup.
   Do not change the store's schema version to bypass the check.
-  A database backup does not restore the staged-upload folder, so a downgrade can leave staged files that the older build counts against its limit. Before the person switches to an older build that lacks `discard_staged_uploads`, they run `fleet session discard-staged-uploads <session>` while a daemon that supports the request still runs.
+  A database backup does not restore the staged-upload folder, so a downgrade can leave staged files that the older build counts against its limit. A build from before the uploads got a unique part in their names cannot remove the newer ones. So before the person switches to such a build, or to one that lacks `discard_staged_uploads`, they run `fleet session discard-staged-uploads <session>` while a daemon that supports the request still runs.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
   are also refused when validating private directories/files: their grants can
