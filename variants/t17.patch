@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 4f48244ba..320e02801 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2332,7 +2332,7 @@ impl State {
+         authority: Option<QueuedAuthority>,
+     ) {
+         if let Some(run) = self.runs.get_mut(&child) {
+-            self.queued_bytes += run.hold_first(from, text, authority);
++            self.queued_bytes += run.hold(from, text, authority);
+         }
+     }
+ 

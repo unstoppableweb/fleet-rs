@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 4f48244ba..987f67665 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2127,7 +2127,7 @@ impl State {
+                     Job::Resume(j) => {
+                         // Bounded: each queued follow-up was capped when it
+                         // was accepted, and the daemon budget covers the sum.
+-                        self.queued_bytes += run.hold_first(j.from, &j.text, j.authority);
++                        self.queued_bytes += run.hold(j.from, &j.text, j.authority);
+                     }
+                     Job::Spawn(_) => {}
+                     Job::Person(send) => send.refused("reservation_stale"),

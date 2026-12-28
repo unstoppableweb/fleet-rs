@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index ed7a916d5..b290cf2e7 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -298,8 +298,7 @@ impl Inner {
+                         DelegationPhase::Idle if own_turn && !ending => DelegationPhase::Running,
+                         phase => phase,
+                     },
+-                    // A message does not go before one that is held.
+-                    r.settling || r.pending_end.is_none() && r.queued_followup.is_some(),
++                    r.settling,
+                     r.reservation.is_some(),
+                 )
+             });

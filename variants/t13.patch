@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index ad7e3006d..f1b467ea1 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -2189,11 +2189,6 @@ impl Inner {
+             return Conflict::Reopening;
+         }
+         match self.read_resume_receiver(attempt, deadline).await {
+-            Ok(row) if row.state.is_busy() && started => {
+-                return Conflict::Fail(Some(
+-                    "busy in another turn; send the message again when the agent is idle",
+-                ));
+-            }
+             Ok(row) if row.state.is_busy() => return Conflict::Done,
+             Ok(_) => {}
+             Err(outcome) => return outcome,

@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index d8194173d..369c70389 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1611,7 +1611,9 @@ impl Inner {
+                 st.waiting.remove(&parent);
+             }
+         }
+-        self.wake_held(st, parent, true);
++        if st.runs[&parent].rec.phase == DelegationPhase::Idle {
++            self.wake_held(st, parent, true);
++        }
+         self.reconcile_parent_wait_locked(st, parent);
+         if st.runs[&parent]
+             .retry_wait

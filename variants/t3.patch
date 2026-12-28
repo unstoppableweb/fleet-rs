@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index d8194173d..ac5e6ff78 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1643,7 +1643,6 @@ impl Inner {
+         let root = run.rec.root;
+         let works = run.reservation.is_some()
+             || run.settling
+-            || run.pending_end.is_some()
+             || run.owned_wait.is_none() && run.observed_turn().is_some();
+         let row = self.sessions.live_row(child);
+         if works

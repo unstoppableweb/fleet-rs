@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index d8194173d..28ebd7649 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1647,7 +1647,7 @@ impl Inner {
+             || run.owned_wait.is_none() && run.observed_turn().is_some();
+         let row = self.sessions.live_row(child);
+         if works
+-            || row.is_some_and(|row| row.state.is_busy())
++            || row.is_some_and(|row| row.state.is_busy() && row.hidden)
+             || st.has_waiting_person_send(root, child)
+         {
+             return None;

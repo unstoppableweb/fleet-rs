@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index eabf628e6..5a728ae5f 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -2160,7 +2160,8 @@ impl Inner {
+                     && self.delivery.get().is_some()
+                     && run
+                         .observed_turn()
+-                        .is_none_or(|turn| turn.reservation != Some(attempt.reservation));
++                        .is_none_or(|turn| turn.reservation != Some(attempt.reservation))
++                    && run.owned_wait.is_none();
+                 st.hold_accepted(child, from, text, authority);
+                 if let Some(run) = st.runs.get_mut(&child) {
+                     run.rec.phase = DelegationPhase::Running;
