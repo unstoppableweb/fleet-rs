@@ -627,7 +627,9 @@ Destructive (confirm with the user first):
   A file or folder that Git cannot read and a changed `skip-worktree` or `assume-unchanged` file refuse, too.
   An open merge, rebase, `am`, cherry-pick, revert or bisect refuses them, too. The message names the
   command that ends it. End only your own operation, never one of somebody else.
-  Local submodule data requires `force: true`, even after deinitialization.
+  Local submodule data requires `force: true`, even after deinitialization. Any file in the folder of a
+  submodule counts, also when it was never filled: `git status` does not show it. The message names the
+  folder. Save its files and commits first.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.
 - `fleet_worktree_reuse` - take a recycled checkout for a new task (same path and slug, new id

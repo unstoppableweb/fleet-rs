@@ -2015,13 +2015,17 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     std::fs::write(
         &log.wrapper,
         format!(
-            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
+            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  list*' -s -z'*) exit 1;;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
             path = wt.path.display(),
             last = last.display(),
             held = held.display(),
             command = command.trim_end(),
         ),
     )?;
+    std::fs::write(&last, "list")?;
+    let list = kernel.worktrees.remove(wt.id, false).await;
+    let list = list.expect_err("no list").message;
+    assert!(list.contains("submodule data"), "{list}");
     // The last check looks, and a program saves a file.
     std::fs::write(&last, "save")?;
     let late = kernel.worktrees.remove(wt.id, false).await;
@@ -2084,6 +2088,52 @@ async fn removal_checks_ignored_changes_and_retained_submodule_data() -> TestRes
     std::fs::rename(modules, env.root.join("saved"))?;
     svc.remove(wt.id, false).await?;
     assert!(!wt.path.exists());
+    Ok(())
+}
+
+/// Fleet fills no submodule, and no Git command names a file in its folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn removal_requires_force_for_files_in_an_unfilled_submodule() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let svc = &env.kernel.worktrees;
+    for case in ["empty", "missing", "file", "unreadable"] {
+        let wt = env.create_wt(project.id).await?.worktree;
+        let child = wt.path.join("child");
+        let link = format!("160000,{},child", git(&wt.path, &["rev-parse", "HEAD"])?);
+        git(&wt.path, &["update-index", "--add", "--cacheinfo", &link])?;
+        git(&wt.path, &["commit", "-qm", "add child"])?;
+        let mode = |mode| std::fs::set_permissions(&child, std::fs::Permissions::from_mode(mode));
+        if case == "missing" {
+            git(&wt.path, &["update-index", "--skip-worktree", "child"])?;
+        } else {
+            std::fs::create_dir(&child)?;
+        }
+        if case == "file" {
+            std::fs::write(child.join("note"), "mine")?;
+        }
+        if case == "unreadable" {
+            mode(0o000)?;
+        }
+        assert_eq!(git(&wt.path, &["status", "--porcelain", "--ignored"])?, "");
+        let removal = svc.remove(wt.id, false).await;
+        if case == "unreadable" {
+            mode(0o755)?;
+        }
+        if ["file", "unreadable"].contains(&case) {
+            let kept = removal.expect_err(case).message;
+            let folder = format!("submodule data in {}. Save its files", child.display());
+            assert!(kept.contains(&folder), "{case}: {kept}");
+            assert!(kept.contains("--force"), "{case}: {kept}");
+            assert_eq!(child.join("note").exists(), case == "file");
+            svc.remove(wt.id, true).await?;
+        } else {
+            removal?;
+        }
+        assert!(!wt.path.exists(), "{case}");
+    }
     Ok(())
 }
 

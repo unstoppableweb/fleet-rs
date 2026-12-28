@@ -1091,7 +1091,9 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
 - Attached worktrees are never moved, rewritten or deleted by fleet. `wt rm` is for
   owned worktrees; for attached ones use `wt detach`.
 - Without `--force`, `fleet wt rm <wt>` refuses when sessions are live, changes
-  are uncommitted, submodule data remains, or another repository is in the checkout's place. It also
+  are uncommitted, submodule data remains, or another repository is in the checkout's place. Any file in
+  the folder of a submodule counts, also when the submodule was never filled: `git status` does not show
+  it. The message names the folder. Save its files and commits first. It also
   refuses if something is there and Fleet cannot verify the folder or read Git status.
   Fleet checks Git status again just before moving the checkout and reports up to five changed paths.
   It also refuses when a detached `HEAD` has commits on no branch, tag, stash or known remote branch,
