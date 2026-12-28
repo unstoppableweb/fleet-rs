@@ -2669,7 +2669,7 @@ fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
             let id = stderr.split("Session ").nth(1).expect(&stderr);
             let id = id.split(' ').next().unwrap();
             let next = format!(
-                ". Session {id} exists: do not start a second one. Its commands: `fleet session transcript {id}` shows the chat, `fleet session park {id}` parks it, `fleet session send {id} \"<prompt>\"` sends the prompt.\n"
+                ". Session {id} exists: do not start a second one. Its commands: `fleet session transcript {id} --all` shows the whole chat, `fleet session park {id}` parks it, `fleet session send {id} \"<prompt>\"` sends the prompt.\n"
             );
             assert!(stderr.contains(words), "{option}: {stderr}");
             assert!(stderr.ends_with(&next), "{option}: {stderr}");

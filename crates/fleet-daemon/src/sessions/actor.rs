@@ -927,7 +927,7 @@ pub(super) fn initial_prompt_error(error: &ServiceError) -> String {
         return format!("the initial prompt was not started: {why}");
     }
     // An idle chat can still get a late entry. A parked one cannot: its agent has ended.
-    let next = "If it is not there, park the session: after that no late entry comes. If it is still not there then, send it again.";
+    let next = "If it is not there, park the session and look again: send it again only if the chat shows neither this nor any work of the agent. If Fleet refuses the park, read why.";
     format!("{} {next} Reason: {why}", crate::broker::UNCONFIRMED)
 }
 
