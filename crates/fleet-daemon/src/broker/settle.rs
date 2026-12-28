@@ -72,6 +72,8 @@ pub(super) const OWN_TURN_QUIET: Duration = Duration::from_secs(5);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
 const NOT_FINAL: &str = "It may be not final.\nRead it with fleet_delegate_output.";
+const LAST_ANSWER: &str = "The delegate's last complete answer is";
+const LATER_TURN: &str = "The run failed after it: a later turn can be without an answer.\nRead it with fleet_delegate_output.";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
 pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
 
@@ -1297,11 +1299,7 @@ impl Inner {
                 return;
             }
             let reason = Some("background_wait_timeout".into());
-            let mut outcome = Outcome::new(DelegationStatus::Failed, reason);
-            if let Some(item) = run.answer {
-                let text = format!("{WAIT_OVER} {item}. {NOT_FINAL}");
-                (outcome.item, outcome.excerpt) = (Some(item), text);
-            }
+            let outcome = Outcome::new(DelegationStatus::Failed, reason);
             self.begin_durable_settlement_with(&mut state, child, outcome, Some(expired));
         }
     }
@@ -2443,7 +2441,7 @@ impl Inner {
         outcome: Outcome,
     ) -> Option<Delegation> {
         let run = st.runs.get(&child).filter(|run| !run.settlement_pending)?;
-        let outcome = if !run.unresolved_delivery.is_empty()
+        let mut outcome = if !run.unresolved_delivery.is_empty()
             && outcome.reason.as_deref() == Some("resume_failed")
         {
             let mut failed = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
@@ -2454,6 +2452,16 @@ impl Inner {
         } else {
             outcome
         };
+        // Each failed end of a run names the answer, if the last turn that ended gave one.
+        if outcome.status == DelegationStatus::Failed
+            && let Some(item) = run.answer
+        {
+            let hour = outcome.reason.as_deref() == Some("background_wait_timeout");
+            let about = [LAST_ANSWER, WAIT_OVER][usize::from(hour)];
+            let more = [LATER_TURN, NOT_FINAL][usize::from(hour)];
+            let text = format!("{about} {item}. {more}\n{}", outcome.excerpt);
+            (outcome.item, outcome.excerpt) = (Some(item), text.trim_end().to_owned());
+        }
         let mut record = run.rec.clone();
         let now = self.deps.clock.now();
         let parent = record.parent;
@@ -2631,6 +2639,7 @@ impl Inner {
                 run.resume_after_stop = false;
                 run.pending_end = None;
                 run.reset_turns(false);
+                run.answer = None;
                 run.retry_wait = None;
                 run.background_wait = None;
                 run.wake_queued = false;
