@@ -1,7 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
+use fleet_core::event::ContentBlock;
 use fleet_core::{SessionId, TurnId};
 use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
@@ -15,12 +16,13 @@ use tokio::sync::watch;
 
 use super::state::{Caps, Job, State};
 use super::{Broker, FollowupDispatch, Inner, ResumeAttempt};
-use crate::ctx::{OpenOrigin, RequestCtx};
+use crate::ctx::{Caller, HoldPolicy, OpenOrigin, RequestCtx};
 use crate::error::{ServiceError, ServiceResult};
 use crate::sessions::Activity;
 
 const MAX_PERSON_SEND_RECEIPTS: usize = 4096;
 const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
+pub(crate) const QUEUED_NOT_SENT: &str = "queued_send_not_sent";
 const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the chat first.";
 
 pub(crate) enum PersonSendResponse {
@@ -42,6 +44,10 @@ impl PersonSendReceipt {
             |job| matches!(job, Job::Person(send) if send.receipt.wake.turn == self.wake.turn),
         )?;
         u32::try_from(position + 1).ok()
+    }
+
+    fn waits(&self) -> bool {
+        self.verdict.borrow().is_none()
     }
 
     fn remember(&self, verdict: ServiceResult<TurnId>) {
@@ -76,12 +82,24 @@ pub(crate) struct PersonSend {
     options: SendOptions,
     origin: OpenOrigin,
     receipt: Arc<PersonSendReceipt>,
+    /// The texts before it that had no answer yet.
+    older: Vec<Arc<PersonSendReceipt>>,
+    inner: Weak<Inner>,
 }
 
 impl PersonSend {
-    pub(super) fn refused(self, reason: &'static str) {
-        self.receipt
-            .remember(Err(ServiceError::conflict(reason).not_sent()));
+    /// The queue gave it back, so it never went. `None`: its run is over, and it gets a turn of its own.
+    pub(super) fn refused(self, reason: Option<&'static str>) {
+        if let Some(inner) = self.inner.upgrade() {
+            tokio::spawn(async move { inner.unqueue_person(self, reason).await });
+        }
+    }
+
+    /// The texts go, or are shown in the chat, in the order in which the person wrote them.
+    async fn after_older(&self) {
+        while self.older.iter().any(|text| text.waits()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -374,6 +392,11 @@ impl Broker {
                     return Ok(Some(PersonSendResponse::Replayed(turn)));
                 }
                 if !reachable? {
+                    let passes = !options.steer && !unanswered(&state, child).is_empty();
+                    if ctx.caller.is_person() && passes {
+                        let why = "receiver_busy: an earlier message goes first; send it again";
+                        return Err(ServiceError::conflict(why).not_sent());
+                    }
                     if ctx.meta.idempotency_key.is_some() {
                         *ordinary = Some((binding, Arc::new(owner)));
                     }
@@ -450,6 +473,7 @@ impl Broker {
                             },
                             verdict: watch::channel(None).0,
                         });
+                        let older = unanswered(&state, child);
                         state.person_receipts.insert(key, Arc::clone(&receipt));
                         state.push_job(
                             root,
@@ -461,6 +485,8 @@ impl Broker {
                                 options: options.clone(),
                                 origin: ctx.caller.open_origin(),
                                 receipt: Arc::clone(&receipt),
+                                older,
+                                inner: Arc::downgrade(inner),
                             })),
                             false,
                         );
@@ -589,6 +615,13 @@ fn slot_busy(if_busy: SendTurnIfBusy) -> ServiceError {
     ServiceError::exhausted(message, 100).not_sent()
 }
 
+/// The texts for `child` that are queued or on their way.
+fn unanswered(state: &State, child: SessionId) -> Vec<Arc<PersonSendReceipt>> {
+    let texts = state.person_receipts.iter();
+    let texts = texts.filter(|((id, _), text)| *id == child && text.waits());
+    texts.map(|(_, text)| Arc::clone(text)).collect()
+}
+
 fn waiting(state: &State, child: SessionId) -> Option<&fleet_core::model::Delegation> {
     state
         .runs
@@ -619,6 +652,7 @@ impl Inner {
         send: PersonSend,
         grant: SlotReservationProof,
     ) {
+        send.after_older().await;
         let child = send.generation.child;
         let attempt = grant.live_id_for(child).and_then(|id| {
             self.state
@@ -628,22 +662,75 @@ impl Inner {
                 .and_then(|run| ResumeAttempt::new(run, id))
         });
         let Some(attempt) = attempt.filter(|attempt| attempt.key == send.generation) else {
-            send.refused("reservation_stale");
+            send.refused(None);
             return;
         };
         let ctx = RequestCtx {
             cancel: self.deps.shutdown.child_token(),
             ..RequestCtx::internal()
         };
-        let sent = self
+        let sent = Arc::clone(&self)
             .send_person(
                 (&ctx, send.origin),
                 attempt,
                 Some(send.receipt.wake),
-                send.input,
+                send.input.clone(),
                 &send.options,
             )
             .await;
+        self.end_person_send(send, sent).await;
+    }
+
+    async fn unqueue_person(self: Arc<Self>, send: PersonSend, reason: Option<&'static str>) {
+        let (child, wake) = (send.generation.child, send.receipt.wake);
+        let stops = self.state.lock().intents.contains_key(&child);
+        let reason = reason.or_else(|| stops.then_some("send_cancelled: the delegate stops"));
+        send.after_older().await;
+        #[cfg(test)]
+        self.gates.person_leaves.pause(child).await;
+        let sent = if let Some(reason) = reason {
+            Err(ServiceError::conflict(reason).not_sent())
+        } else {
+            let scope = format!("{child}:{:?}", wake.key);
+            let owner = Arc::new(self.send_keys.lock(scope).await);
+            let binding = SendBinding {
+                hosted: false,
+                hosted_message: None,
+                key: wake.key,
+                request: wake.request,
+            };
+            let ctx = RequestCtx {
+                cancel: self.deps.shutdown.child_token(),
+                caller: Caller::Person,
+                ..RequestCtx::internal()
+            };
+            let (input, options) = (send.input.clone(), send.options.clone());
+            let queued = (HoldPolicy::Never, Some((binding, owner)), Some(wake.turn));
+            self.sessions
+                .submit_send(&ctx, child, input, options, None, queued)
+                .await
+                .map(|(turn, _)| turn)
+        };
+        self.end_person_send(send, sent).await;
+    }
+
+    /// Keeps the answer for the key. If nobody waits for it, the chat says that the text did not go.
+    async fn end_person_send(&self, send: PersonSend, sent: ServiceResult<TurnId>) {
+        if let Err(error) = &sent
+            && send.receipt.verdict.receiver_count() == 0
+        {
+            let blocks = send.input.content.iter().filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            });
+            let text = blocks.collect::<Vec<_>>().join("\n");
+            let state = ["did not get", "may have"][usize::from(!error.not_sent)];
+            let next = crate::scheduled::NEXT_STEP[usize::from(!error.not_sent)];
+            let why = &error.message;
+            let line = format!("The agent {state} your queued message ({why}). {next}\n\n{text}");
+            self.capacity_notice(send.generation.child, QUEUED_NOT_SENT, line)
+                .await;
+        }
         send.receipt.remember(sent);
     }
 

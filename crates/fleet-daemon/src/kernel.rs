@@ -2627,7 +2627,7 @@ impl Kernel {
                             input,
                             options,
                             guard.clone(),
-                            (hold_policy, send.clone()),
+                            (hold_policy, send.clone(), None),
                         ))
                         .await;
                         if let (Some((binding, _owner)), Err(error)) = (send, &result) {

@@ -2752,7 +2752,7 @@ async fn a_held_message_that_is_refused_after_its_commit_is_told_to_its_sender()
             TurnInput::text(format!("first words of the message {secret}")),
             fleet_protocol::request::SendOptions::default(),
             None,
-            (HoldPolicy::NextTurn, None),
+            (HoldPolicy::NextTurn, None, None),
         )
         .await
         .unwrap();
@@ -2833,7 +2833,7 @@ async fn recheck_held_sender(writer: bool) {
                     }
                 })
             })),
-            (HoldPolicy::NextTurn, None),
+            (HoldPolicy::NextTurn, None, None),
         )
         .await
         .unwrap();
@@ -2847,7 +2847,7 @@ async fn recheck_held_sender(writer: bool) {
             TurnInput::text("continue"),
             fleet_protocol::request::SendOptions::default(),
             None,
-            (HoldPolicy::NextTurn, None),
+            (HoldPolicy::NextTurn, None, None),
         )
         .await
         .unwrap();
@@ -2939,7 +2939,7 @@ async fn check_next_turn_mail(with_carrier: bool) {
                 TurnInput::text("carrier"),
                 fleet_protocol::request::SendOptions::default(),
                 None,
-                (HoldPolicy::NextTurn, None),
+                (HoldPolicy::NextTurn, None, None),
             )
             .await
             .unwrap();
@@ -13910,7 +13910,7 @@ async fn hold_message(
     });
     let input = TurnInput::text("again\n!wait\n");
     let options = fleet_protocol::request::SendOptions::default();
-    let policy = (HoldPolicy::NextTurn, None);
+    let policy = (HoldPolicy::NextTurn, None, None);
     let sessions = &rig.kernel.sessions;
     let sent = sessions.submit_send(&ctx, to, input, options, Some(guard), policy);
     assert!(Box::pin(sent).await.unwrap().1, "the message waits");
@@ -14378,7 +14378,7 @@ async fn a_lost_message_of_the_person_starts_no_turn() {
         ctx.caller = caller;
         let input = TurnInput::text(text);
         let options = fleet_protocol::request::SendOptions::default();
-        let policy = (HoldPolicy::NextTurn, None);
+        let policy = (HoldPolicy::NextTurn, None, None);
         let sent = rig
             .kernel
             .sessions
@@ -23636,6 +23636,118 @@ fn refuse_retry_competitor(rig: &Rig, child: SessionId) {
     .unwrap();
 }
 
+/// A text of the person that read "queued" goes one time, or the chat has the whole text.
+#[tokio::test]
+async fn a_queued_text_of_the_person_is_never_gone() {
+    let fails = ["!fail plain", "!limit 100\n!fail limit"];
+    for reason in fails
+        .iter()
+        .chain(&["time", "stop", "stops", "tree", "refused"])
+    {
+        Box::pin(end_queued_text(reason)).await;
+    }
+}
+
+async fn end_queued_text(reason: &str) {
+    use fleet_protocol::request::{RequestMeta, SendOptions, SendTurnIfBusy};
+    const TEXT: &str = "from the person\n!wait\nto the end";
+    let (rig, mut attempts) = Box::pin(retry_rig_with_option(1, false)).await;
+    let (root, inner) = (rig.root().await, rig.inner());
+    let job = "!background shell job";
+    let child = retry_delegate(&rig, root, &mut attempts, job, 0).await;
+    let waits = || inner.state.lock().runs[&child].wait_completion.is_some();
+    wait_for("the open wait", async || waits().then_some(())).await;
+    let holder = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    let send = async |key: &str, text: &str| {
+        let mut ctx = RequestCtx::internal();
+        (ctx.queued_turn_replies, ctx.replayed_turn_replies) = (true, true);
+        ctx.meta = RequestMeta::idempotent(key);
+        let body = RequestBody::SendTurn {
+            session: child,
+            input: TurnInput::text(text),
+            options: SendOptions::default(),
+            if_busy: SendTurnIfBusy::Queue,
+            source_label: None,
+        };
+        rig.kernel.handle(&ctx, body).await
+    };
+    let fails = reason.starts_with('!');
+    if fails {
+        send("in front", reason).await.unwrap();
+    }
+    let Ok(ResponseBody::TurnQueued { turn, .. }) = send("text", TEXT).await else {
+        panic!("{reason}: not queued");
+    };
+    send("next", "one more").await.unwrap();
+    let gate = &inner.gates.person_leaves;
+    let leave = (reason != "refused").then(|| (gate.arm(child), gate.arm_any()));
+    let sessions = &rig.kernel.sessions;
+    match reason {
+        "time" => {
+            expire_background(&rig, child);
+            settled_record(&rig, root, child).await;
+        }
+        "stop" => sessions.stop(child).await.unwrap(),
+        "stops" => inner.state.lock().note_intent(child, "stopped", false),
+        "tree" => sessions.stop_scoped(root, StopScope::Tree).await.unwrap(),
+        "refused" => refuse_retry_competitor(&rig, child),
+        _ => {}
+    }
+    if !["tree", "time"].contains(&reason) {
+        release_retry_holder(&rig, holder).await;
+    }
+    if fails {
+        let front = retry_dispatch(&mut attempts).await;
+        front.reply.send(Ok(())).unwrap();
+    }
+    if let Some(((first, go), (mut second, _go))) = leave {
+        // Both have left the queue, also with no free slot. The first one is held.
+        mail_step("the first text leaves", first).await.unwrap();
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert!(second.try_recv().is_err(), "{reason}: the second passes");
+        let new = mail_step("a new text", send("new", "too early")).await;
+        let new = new.unwrap_err();
+        assert!(new.not_sent && new.message.contains("goes first"), "{new}");
+        go.send(()).unwrap();
+    }
+    if fails || reason == "time" {
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_eq!(attempt.turn, turn, "{reason}");
+        let (tries, _go) = sessions.start_mailbox_gates().1.arm(child);
+        attempt.reply.send(Ok(())).unwrap();
+        // The next text comes while this turn runs, and waits for its end.
+        rig.wait_state(child, &SessionState::Running { turn }).await;
+        mail_step("the next text tries", tries).await.unwrap();
+        release_retry_holder(&rig, child).await;
+        assert!(rig.user_texts(child).await.contains(&TEXT.to_owned()));
+        let next = retry_dispatch(&mut attempts).await;
+        assert_eq!(next.input.content, TurnInput::text("one more").content);
+        next.reply.send(Ok(())).unwrap();
+        rig.turn_ended(child, next.turn).await;
+        inner.state.lock().person_receipts.clear();
+        let again = send("text", TEXT).await.unwrap();
+        assert!(matches!(again, ResponseBody::TurnReplayed { turn: same, .. } if same == turn));
+    } else {
+        let code = [super::QUEUED_NOT_SENT];
+        for text in [TEXT, "one more"] {
+            let told = async || {
+                let told = stored_notices(&rig, child, &code).await;
+                let why = |told: &str| told.contains("send_cancelled") != (reason == "refused");
+                told.into_iter()
+                    .find(|(_, told)| told.ends_with(text) && why(told))
+            };
+            wait_for("the notice with the text", told).await;
+        }
+        let told = stored_notices(&rig, child, &code).await;
+        assert!(told[0].1.ends_with(TEXT), "{reason}: the order");
+        assert!(send("text", TEXT).await.is_err(), "{reason}");
+    }
+    assert!(attempts.try_recv().is_err(), "{reason}: a second time");
+    rig.kernel.shutdown().await;
+}
+
 async fn finish_retry_competitor(
     rig: &Rig,
     parent: SessionId,
@@ -32730,7 +32842,10 @@ async fn a_held_wake_lets_a_waiting_message_of_the_person_through() {
     let active = active.unwrap();
     rig.finish_start_batch(root, active).await;
     ctx.caller = Caller::Person;
-    let (message, policy) = (TurnInput::text("and now?"), (HoldPolicy::NextTurn, None));
+    let (message, policy) = (
+        TurnInput::text("and now?"),
+        (HoldPolicy::NextTurn, None, None),
+    );
     let options = fleet_protocol::request::SendOptions::default();
     let sent = sessions.submit_send(&ctx, root, message.clone(), options, None, policy);
     let (turn, queued) = sent.await.unwrap();
@@ -33564,7 +33679,8 @@ async fn each_message_of_an_agent_is_refused_while_recovery_owes_a_turn() {
                 ctx.caller = (*caller).clone();
                 let (input, options) = (TurnInput::text("refused"), options.clone());
                 let sessions = &rig.kernel.sessions;
-                let send = sessions.submit_send(&ctx, to, input, options, None, (*policy, None));
+                let send =
+                    sessions.submit_send(&ctx, to, input, options, None, (*policy, None, None));
                 let error = Box::pin(send).await.expect_err(name);
                 assert!(error.not_sent, "{name}: {error:?}");
                 assert_eq!(error.code, fleet_protocol::ErrorCode::Conflict, "{name}");

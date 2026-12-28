@@ -536,7 +536,7 @@ impl Env {
                                 || {
                                     queued = true;
                                     #[cfg(test)]
-                                    if plan.scheduled || continuation {
+                                    if plan.scheduled || continuation || plan.turn.is_some() {
                                         self.scheduled_command_queued.signal(id);
                                     }
                                 },

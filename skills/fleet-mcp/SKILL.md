@@ -1081,6 +1081,11 @@ To retry the same queued send after a timeout or disconnect, specify a key on
 the first call and reuse it for the same input. Use distinct keys for distinct
 sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
+A queued text goes later, or the chat says that it did not. If the delegate's
+run ends first, the text starts a turn of its own with the same turn ID. After
+a stop or a refused start, the transcript has a `queued_send_not_sent` notice
+with the reason and the whole text. A queued text waits in the memory of Fleet;
+after a crash it is gone. After a restart it is gone, too.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,
