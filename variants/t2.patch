@@ -1,0 +1,193 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 0f711c5ec..6c36f142f 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -27753,6 +27753,113 @@ async fn expiry_follow_up(
+         .await
+ }
+ 
++/// The run of a follow-up ends before it is sent: in line, with a slot, in its start, with its
++/// claim, or after an undone start gave it back. Its sender hears of it one time.
++#[tokio::test]
++async fn a_follow_up_that_loses_its_run_is_told() {
++    for case in ["in line", "a slot", "a start", "a claim", "undone"] {
++        eprintln!("case: {case}");
++        let limits = Limits {
++            max_tree_concurrency: 1,
++            ..quiet()
++        };
++        let rig = Rig::with(limits).await;
++        enable_cutover(&rig).await;
++        let root = rig.root().await;
++        let child = start_background(&rig, root).await;
++        let inner = rig.inner();
++        let slots = |used| inner.state.lock().trees.get_mut(&root).unwrap().running = used;
++        if case == "undone" {
++            let start = reserve_report_start(inner, root, child);
++            expiry_follow_up(&rig, root, child).await.unwrap();
++            slots(2);
++            inner.undo_wake_locked(&mut inner.state.lock(), child, start);
++        } else {
++            slots(1);
++            expiry_follow_up(&rig, root, child).await.unwrap();
++        }
++        assert_eq!(inner.state.lock().trees[&root].queue.len(), 1, "{case}");
++        let gate = if case == "a start" {
++            &inner.gates.resume_sending
++        } else {
++            &inner.gates.followup_wake_claimed
++        };
++        let (reached, go) = gate.arm(child);
++        let mut granted = Vec::new();
++        if ["a slot", "a start", "a claim"].contains(&case) {
++            slots(0);
++            granted = inner.pump(&mut inner.state.lock(), root, 1);
++        }
++        if ["a start", "a claim"].contains(&case) {
++            inner.launch(std::mem::take(&mut granted));
++            tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
++        }
++        native_start(&rig, child).await;
++        let exit = HarnessEvent::Exited { error: None };
++        rig.probe.sink(child).send(exit).await.unwrap();
++        let record = settled_record(&rig, root, child).await;
++        assert_eq!(record.reason.as_deref(), Some("interrupted"), "{case}");
++        inner.launch(granted);
++        let _ = go.send(()); // Nobody waits for it when the start did not begin.
++        wait_for_unsent(&rig, root, 1).await;
++        rig.kernel.shutdown().await;
++    }
++}
++
++/// A trial for PR 588: a start of a report is undone after the reopen, before the late end.
++#[tokio::test]
++async fn an_undone_start_after_a_reopen_is_told() {
++    for in_line in [true, false] {
++        eprintln!("in line: {in_line}");
++        let limits = Limits {
++            max_tree_concurrency: 1,
++            ..quiet()
++        };
++        let rig = Rig::with(limits).await;
++        enable_cutover(&rig).await;
++        let root = rig.root().await;
++        let child = start_background(&rig, root).await;
++        let inner = rig.inner();
++        native_start(&rig, child).await;
++        let (seen, handle) = inner.gates.end.arm(child);
++        let exit = HarnessEvent::Exited { error: None };
++        rig.probe.sink(child).send(exit).await.unwrap();
++        tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
++        let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
++        wait_for("the exit", gone).await;
++        rig.resume(child).await;
++        let start = reserve_report_start(inner, root, child);
++        expiry_follow_up(&rig, root, child).await.unwrap();
++        if in_line {
++            inner.state.lock().trees.get_mut(&root).unwrap().running = 2;
++        }
++        let granted = inner.undo_wake_locked(&mut inner.state.lock(), child, start);
++        assert_eq!(granted.len(), usize::from(!in_line));
++        handle.send(()).unwrap();
++        let record = settled_record(&rig, root, child).await;
++        assert_eq!(record.reason.as_deref(), Some("interrupted"));
++        inner.launch(granted);
++        wait_for_unsent(&rig, root, 1).await;
++        let again = expiry_follow_up(&rig, root, child).await.unwrap();
++        assert_eq!(again["generation"], 2);
++        rig.kernel.shutdown().await;
++    }
++}
++
++/// Gives a slot to the start of a report, as `take_slot_for_wake` does.
++fn reserve_report_start(
++    inner: &Inner,
++    root: SessionId,
++    child: SessionId,
++) -> fleet_core::ReservationId {
++    let mut state = inner.state.lock();
++    state.push_job(root, super::state::Job::Wake { parent: child }, false);
++    assert_eq!(inner.pump(&mut state, root, 1).len(), 1);
++    let run = state.runs.get_mut(&child).unwrap();
++    run.rec.phase = DelegationPhase::Starting;
++    run.reservation.as_ref().unwrap().id()
++}
++
+ #[tokio::test]
+ async fn notice_requires_release() {
+     let rig = Rig::new().await;
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 22ff25431..c1f93cb69 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2498,6 +2498,17 @@ impl Inner {
+             }
+         }
+         let continues = followup.is_some();
++        if !continues {
++            // A follow-up in line, or with a slot and not sent yet, ends with its run.
++            if let Some(job) = st.take_queued_message(child) {
++                self.fail_unsent(child, job.followups());
++            }
++            if let Some(run) = st.runs.get(&child)
++                && let Some((_, sender)) = &run.retry_sender
++            {
++                self.fail_unsent(child, &sender.followups);
++            }
++        }
+         st.waiting.remove(&child);
+         st.release_slot(child);
+         st.intents.remove(&child);
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index a6c4ec5cc..5a4dbb84a 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1992,7 +1992,8 @@ impl State {
+         if run.reservation.take().is_some() {
+             run.wake_operation = None;
+             run.wake_undo = None;
+-            if run.wait_completion.is_none() || run.retry_wait.is_some() {
++            // The end of the run tells the sender of a start that it took back.
++            if !run.settling && (run.wait_completion.is_none() || run.retry_wait.is_some()) {
+                 run.retry_sender = None;
+             }
+             let root = run.rec.root;
+@@ -2099,6 +2100,9 @@ impl State {
+                                 },
+                             );
+                         }
++                        Job::Resume(j) if j.authority.is_some() => {
++                            run.retry_sender = j.authority.clone().map(|auth| (j.from, auth));
++                        }
+                         Job::Resume(_) | Job::Person(_) => {}
+                     }
+                     tree.running += 1;
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 055757b0e..11584cc10 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -10686,7 +10686,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     metered. A delegate has at most one job in the queue: a follow-up that
+     arrives while its follow-up or notice turn is queued is merged into it, and
+     one that finds the delegate running already is held for the end of that run
+-    (a conflict starting a turn never fails the delegate).
++    (a conflict starting a turn never fails the delegate). A start that is undone
++    gives a held follow-up its place in the queue. If the run ends while a follow-up
++    is in the queue, or has a slot and is not sent yet, its sender gets the notice
++    (`Inner::finish_settlement`).
+   - *The daemon's queue for live sessions.* A turn that needs a session that
+     is not live (a spawn's first, a follow-up or notice turn of a parked
+     delegate) also needs one of the daemon's `max_live_sessions`. When none is
+diff --git a/skills/fleet-mcp/references/delegation.md b/skills/fleet-mcp/references/delegation.md
+index ae084b3b7..347c7ff48 100644
+--- a/skills/fleet-mcp/references/delegation.md
++++ b/skills/fleet-mcp/references/delegation.md
+@@ -297,6 +297,8 @@ If the agent of a waiting delegate dies in a turn that it started itself, its ru
+ 
+ An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A stop of the delegate or a daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
+ 
++The same notice comes when the run of the delegate ends while your follow-up waits for a slot or is about to start.
++
+ A `steer` is your message, not the user's: it does not settle the delegate's open async
+ questions or its offered plan, which stay for the user. A `steer` never alters the run in progress.
+ Fleet returns `conflict` for a merge into a file prompt that waits for its first tree slot.

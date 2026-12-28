@@ -1,0 +1,65 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 0f711c5ec..31207b2ea 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -27739,6 +27739,60 @@ fn expire_background(rig: &Rig, child: SessionId) {
+     inner.background_expired(child, generation, epoch);
+ }
+ 
++/// A trial for PR 588: a start of a report is undone after the reopen, before the late end.
++#[tokio::test]
++async fn an_undone_start_after_a_reopen_is_told() {
++    for in_line in [true, false] {
++        eprintln!("in line: {in_line}");
++        let limits = Limits {
++            max_tree_concurrency: 1,
++            ..quiet()
++        };
++        let rig = Rig::with(limits).await;
++        enable_cutover(&rig).await;
++        let root = rig.root().await;
++        let child = start_background(&rig, root).await;
++        let inner = rig.inner();
++        native_start(&rig, child).await;
++        let (seen, handle) = inner.gates.end.arm(child);
++        let exit = HarnessEvent::Exited { error: None };
++        rig.probe.sink(child).send(exit).await.unwrap();
++        tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
++        let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
++        wait_for("the exit", gone).await;
++        rig.resume(child).await;
++        let start = reserve_report_start(inner, root, child);
++        expiry_follow_up(&rig, root, child).await.unwrap();
++        if in_line {
++            inner.state.lock().trees.get_mut(&root).unwrap().running = 2;
++        }
++        let granted = inner.undo_wake_locked(&mut inner.state.lock(), child, start);
++        assert_eq!(granted.len(), usize::from(!in_line));
++        handle.send(()).unwrap();
++        let record = settled_record(&rig, root, child).await;
++        assert_eq!(record.reason.as_deref(), Some("interrupted"));
++        inner.launch(granted);
++        wait_for_unsent(&rig, root, 1).await;
++        let again = expiry_follow_up(&rig, root, child).await.unwrap();
++        assert_eq!(again["generation"], 2);
++        rig.kernel.shutdown().await;
++    }
++}
++
++/// Gives a slot to the start of a report, as `take_slot_for_wake` does.
++fn reserve_report_start(
++    inner: &Inner,
++    root: SessionId,
++    child: SessionId,
++) -> fleet_core::ReservationId {
++    let mut state = inner.state.lock();
++    state.push_job(root, super::state::Job::Wake { parent: child }, false);
++    assert_eq!(inner.pump(&mut state, root, 1).len(), 1);
++    let run = state.runs.get_mut(&child).unwrap();
++    run.rec.phase = DelegationPhase::Starting;
++    run.reservation.as_ref().unwrap().id()
++}
++
+ async fn expiry_follow_up(
+     rig: &Rig,
+     root: SessionId,
