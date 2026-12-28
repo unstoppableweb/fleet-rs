@@ -356,6 +356,19 @@ The cycle is dominated by process creation (about 25 ms at 16 in flight with 1,5
   between identical runs of the old and the new daemon alike (group commit and
   `fork` cost under a load average of 13-27). Six interleaved runs of 1,000 creates, old daemon / new daemon: 10,517 / 4,578, 5,824 / 10,327, 11,185 / 8,619 sessions/s: the ranges overlap, no change attributable to this phase.
 
+## Extension list size and the store writer
+
+On a shared M3 Ultra, three release runs per case used 1,000 fake sessions
+and the same socket subscriber in the daemon process. At ten 1 MiB saves/s,
+event p99 was 2.24–2.31 ms. Median writer use rose from 22% to 30%.
+Unrelated write p99 reached 43.6 ms (base: 20.2 ms). Peak WAL growth was
+30.4 MiB (base: zero). At 100 saves/s, the log grew by up to 102.5 MiB.
+These short runs used the real writer with key/value BLOBs, not the new
+schema. The WAL reuses space. It does not measure total writes. Each full
+list adds 1 MiB of payload to each database copy. Five per session add
+4.88 GiB at this scale, before page and index costs. Deletion does not
+shrink an existing copy. Avoid writes when the list is unchanged.
+
 ## Store writer (Phase 8 follow-up)
 
 The single SQLite writer was 60-75% busy at 5,000 sessions x 10 events/s. Where does
