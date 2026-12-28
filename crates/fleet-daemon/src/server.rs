@@ -197,10 +197,11 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const CHILDREN_FLUSH: Duration = Duration::from_millis(500);
 
 /// The sum of the fixed limits of a server's stop: the hook, the connections
-/// and the requests, the sessions, the scheduled sends, the list of children.
+/// and the requests, the sessions, the queued texts, the scheduled sends, the list of children.
 pub const STOP_LIMIT: Duration = SHUTDOWN_GRACE
     .saturating_mul(3)
     .saturating_add(crate::sessions::SHUTDOWN_LIMIT)
+    .saturating_add(crate::broker::UNSENT_LIMIT)
     .saturating_add(crate::scheduled::DRAIN_WAIT)
     .saturating_add(CHILDREN_FLUSH);
 

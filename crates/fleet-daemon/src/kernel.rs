@@ -3782,7 +3782,9 @@ impl Kernel {
     /// Begins shutdown: rejects new requests, parks sessions, shuts drivers
     /// down, and closes the store.
     pub async fn shutdown(&self) {
+        self.broker.end_queued_texts(); // No wait between this and the token.
         self.deps.stop_before_sessions().await;
+        self.broker.save_unsent(false).await;
         self.sessions.shutdown().await;
         self.broker.shutdown().await;
         // Sends cut off by shutdown record their outcome before the flush.

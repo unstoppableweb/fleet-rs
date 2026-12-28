@@ -22,6 +22,8 @@ use crate::error::{ServiceError, ServiceResult};
 use crate::sessions::Activity;
 
 const MAX_PERSON_SEND_RECEIPTS: usize = 4096;
+/// How long the stop waits for the notices: one half before the chats close, one half after.
+pub(crate) const UNSENT_LIMIT: Duration = Duration::from_secs(2);
 const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
 const NOT_SENT: &str = "This message was not sent. Send it again if you still want it.";
 /// How long each text waits behind one that hangs in its start.
@@ -104,6 +106,7 @@ impl PersonSend {
     }
 
     fn end(&self, sent: ServiceResult<TurnId>) {
+        let key = (self.generation.child, self.receipt.wake.turn);
         if let Err(error) = &sent
             && self.receipt.queued.load(Ordering::Relaxed)
             && let Some(inner) = self.inner.upgrade()
@@ -127,14 +130,47 @@ impl PersonSend {
                     line = line + "\n" + text;
                 }
             }
-            let key = (self.generation.child, self.receipt.wake.turn);
-            inner.unsent.lock().insert(key, line);
+            inner.unsent.lock().insert(key, Some(line));
+        } else if let Some(inner) = self.inner.upgrade() {
+            inner.unsent.lock().remove(&key);
         }
         self.receipt.remember(sent);
     }
 }
 
 impl Broker {
+    /// The stop calls this right before it cancels the token. No new text comes in from here.
+    pub(crate) fn end_queued_texts(&self) {
+        self.inner.reservation_issuer.write().take();
+        #[cfg(test)]
+        let queue_visits = &self.inner.gates.queue_visits;
+        for tree in self.inner.state.lock().trees.values_mut() {
+            tree.queue.retain(|job| {
+                #[cfg(test)]
+                queue_visits.fetch_add(1, Ordering::Relaxed);
+                if let Job::Person(send) = job {
+                    send.refused("Fleet stopped");
+                }
+                !matches!(job, Job::Person(_))
+            });
+        }
+    }
+
+    /// Before the chats close: for those that do not open or close. After it (`closed`): for all.
+    pub(crate) async fn save_unsent(&self, closed: bool) {
+        let (unsent, sessions) = (&self.inner.unsent, &self.inner.sessions);
+        let takes = |id| closed || sessions.activity(id) != Activity::Settling;
+        let left = || unsent.lock().keys().filter(|key| takes(key.0)).count();
+        let saved = tokio::time::timeout(UNSENT_LIMIT / 2, async {
+            while left() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        if saved.await.is_err() && closed {
+            tracing::warn!(texts = left(), "queued texts have no notice at the stop");
+        }
+    }
+
     pub(crate) async fn claim_slack_send(
         &self,
         (origin, account, command): (&str, &str, &str),
@@ -591,9 +627,9 @@ impl Broker {
                 return Err(slot_busy(if_busy));
             }
             let issuer = inner.reservation_issuer.read();
-            let issuer = issuer
-                .as_ref()
-                .ok_or_else(|| ServiceError::unavailable("the delegation broker is closing"))?;
+            let issuer = issuer.as_ref().ok_or_else(|| {
+                ServiceError::unavailable("the delegation broker is closing").not_sent()
+            })?;
             let Some(run) = state.runs.get_mut(&child) else {
                 return Ok(None);
             };
@@ -687,6 +723,10 @@ impl Inner {
             cancel: self.deps.shutdown.child_token(),
             ..RequestCtx::internal()
         };
+        if send.receipt.queued.load(Ordering::Relaxed) {
+            let key = (child, send.receipt.wake.turn);
+            self.unsent.lock().insert(key, None);
+        }
         tokio::spawn(Arc::clone(&self).limit_behind(attempt, Arc::clone(&send.receipt)));
         // Its notice comes before the next start and before the notices of younger texts.
         let _place = self.start_place(child).await;

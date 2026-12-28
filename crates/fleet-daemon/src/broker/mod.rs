@@ -123,7 +123,7 @@ pub use notice::{MailAttempt, MailClaimHandle};
 pub(crate) use state::{MailEvidence, MailVerdict};
 mod persist;
 mod person_send;
-pub(crate) use person_send::PersonSendResponse;
+pub(crate) use person_send::{PersonSendResponse, UNSENT_LIMIT};
 mod read;
 #[cfg(test)]
 mod reopen_tests;
@@ -254,8 +254,9 @@ pub(crate) struct Inner {
     pub(crate) reach: Arc<crate::reach::Reach>,
     pub(crate) state: Mutex<State>,
     send_keys: crate::worktrees::ledger::KeyedLocks,
-    /// Queued texts of the person that did not go: each has a task that shows it.
-    unsent: Mutex<BTreeMap<(SessionId, TurnId), String>>,
+    /// Queued texts of the person that have no saved notice yet. `None`: in its start, or a task
+    /// has the line.
+    unsent: Mutex<BTreeMap<(SessionId, TurnId), Option<String>>>,
     reservation_issuer: RwLock<Option<ReservationIssuer>>,
     pub(crate) persist: Persister,
     delivery: OnceLock<uuid::Uuid>,
@@ -292,6 +293,7 @@ pub(crate) struct Gates {
     pub(crate) run_tool_response: crate::test_gate::Gate,
     pub(crate) run_tool_entries: std::sync::atomic::AtomicUsize,
     pub(crate) retry_checks: std::sync::atomic::AtomicUsize,
+    pub(crate) queue_visits: std::sync::atomic::AtomicUsize,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,
     /// The same, before it reads the row of the parent.
@@ -1467,7 +1469,8 @@ impl Broker {
     /// Stops issuing slot grants, drains queued hooks, and commits the resulting
     /// record changes before the writer closes. Call after session shutdown.
     pub async fn shutdown(&self) {
-        self.inner.reservation_issuer.write().take();
+        self.end_queued_texts();
+        self.save_unsent(true).await;
         let (ack, drained) = oneshot::channel();
         if self.inner.events.send(HookEvent::Barrier(ack)).is_ok() {
             let _ = drained.await;
