@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 5a85aeb9e..a97aa7867 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1333,7 +1333,6 @@ impl Inner {
+                     && inner.waking_mail(&st, child).is_none()
+                     && let Some(row) = inner.sessions.live_row(child)
+                     && row.state == SessionState::Idle
+-                    && row.background.is_empty()
+                     && row.open_questions == 0
+                     && let Some(run) = st.runs.get_mut(&child)
+                     && run.answer == Some(item)

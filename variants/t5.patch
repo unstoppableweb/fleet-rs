@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 5a85aeb9e..5ea1c5b28 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -71,7 +71,7 @@ pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
+ pub(super) const OWN_TURN_QUIET: Duration = Duration::from_secs(5);
+ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
+ const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
+-const NOT_FINAL: &str = "It may be not final.\nRead it with fleet_delegate_output.";
++const NOT_FINAL: &str = "It is the last.\nRead it with fleet_delegate_output.";
+ const CAPACITY_COUNT: &str = "5 retries; 6 tries";
+ pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
+ 

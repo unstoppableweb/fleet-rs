@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 5a85aeb9e..4fc2ff4fe 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2052,9 +2052,7 @@ impl Inner {
+             // An own turn that refused the end is over for the actor. Its answer counts. With no
+             // word of the actor the older answer does not: the next try asks again.
+             let step = self.sessions.actor_step(child);
+-            let Ok(Ok(_)) = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, step).await else {
+-                continue;
+-            };
++            drop(step);
+             let kept = self.state.lock().runs.get(&child)?.answer;
+             if let Some(item) = kept
+                 && let Some(result) = record.results.last_mut()
