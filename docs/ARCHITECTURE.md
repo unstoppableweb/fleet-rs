@@ -5603,7 +5603,10 @@ updates instead:
   sessions all count); `remove` marks the worktree *draining* (no new leases)
   atomically with checking the lease count. While the start loads the index,
   a lease or forced drain of a worktree that is not loaded gets a retryable
-  `unavailable`; a delegate follow-up waits. Draining also fences new broker
+  `unavailable`; a delegate follow-up waits. If that load failed, each of them,
+  a removal, a recycle and a detach get `unavailable` without a time to try
+  again: `not_found` would clear the record of a cut turn before a message
+  fails. Draining also fences new broker
   mail. Without force, held mail refuses removal. With force, the kernel
   discards held mail and releases its queue charge before stopping sessions.
   Without force it checks fresh

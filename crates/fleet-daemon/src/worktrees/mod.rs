@@ -1286,6 +1286,11 @@ impl Inner {
     /// index locked: boot fills the index before it sets `ready`.
     fn unknown(&self, id: WorktreeId) -> ServiceError {
         if *self.ready.borrow() {
+            if !(self.index_complete).load(std::sync::atomic::Ordering::Acquire) {
+                return ServiceError::unavailable(format!(
+                    "Fleet could not load the worktrees at its start and does not know {id}. It works after the person restarts Fleet. If not, its log says why"
+                ));
+            }
             return ServiceError::not_found(id);
         }
         let mut error = ServiceError::unavailable(format!(
