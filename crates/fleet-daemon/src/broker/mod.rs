@@ -123,7 +123,7 @@ pub use notice::{MailAttempt, MailClaimHandle};
 pub(crate) use state::{MailEvidence, MailVerdict};
 mod persist;
 mod person_send;
-pub(crate) use person_send::PersonSendResponse;
+pub(crate) use person_send::{PersonSendResponse, QUEUED_NOT_SENT};
 mod read;
 #[cfg(test)]
 mod reopen_tests;
@@ -372,6 +372,7 @@ pub(crate) struct Gates {
     pub(crate) retune_checked: crate::test_gate::Gate,
     pub(crate) peer_sending: crate::test_gate::Gate,
     pub(crate) person_key_busy: crate::test_gate::Gate,
+    pub(crate) person_leaves: crate::test_gate::Gate,
     pub(crate) person_key_read: crate::test_gate::Gate,
     pub(crate) person_wake_claimed: crate::test_gate::Gate,
     pub(crate) followup_wake_claimed: crate::test_gate::Gate,

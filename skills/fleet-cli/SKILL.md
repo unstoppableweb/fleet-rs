@@ -1415,6 +1415,12 @@ The CLI generates an idempotency key. To retry a queued send after a timeout or
 disconnect, specify `--idempotency-key KEY` on the first call and reuse it for
 the same input. Use a different key for a separate send, even with the same
 text. A disconnect does not cancel a queued send; stopping the session does.
+`queued` means that the text goes later, or that the chat says that it did not.
+If the delegate's run ends first, the text starts a turn of its own, with the
+same turn ID. After a stop or a refused start, `fleet session transcript <ses>`
+shows a `queued_send_not_sent` notice with the reason and the whole text. Then
+you can send it again. A queued text waits in the memory of Fleet; after a
+crash it is gone. After a restart it is gone, too.
 For ordinary starts, reuse `--idempotency-key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,
 the key has no effect. Holds and steers do not bind keys. Each accepted steer

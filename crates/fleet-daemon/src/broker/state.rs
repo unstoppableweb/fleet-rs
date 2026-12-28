@@ -2118,7 +2118,7 @@ impl State {
                 })
             {
                 if let Job::Person(send) = job {
-                    send.refused("reservation_stale");
+                    send.refused(None);
                 }
                 continue;
             }
@@ -2159,7 +2159,7 @@ impl State {
                         self.queued_bytes += run.hold(j.from, &j.text, j.authority);
                     }
                     Job::Spawn(_) => {}
-                    Job::Person(send) => send.refused("reservation_stale"),
+                    Job::Person(send) => send.refused(None),
                 },
                 None => {}
             }
@@ -2211,7 +2211,12 @@ impl State {
         }
     }
 
-    pub(super) fn cancel_waiting_person_sends(&mut self, child: SessionId) {
+    /// `reason`: see [`super::person_send::PersonSend::refused`].
+    pub(super) fn cancel_waiting_person_sends(
+        &mut self,
+        child: SessionId,
+        reason: Option<&'static str>,
+    ) {
         let Some(root) = self.runs.get(&child).map(|run| run.rec.root) else {
             return;
         };
@@ -2223,7 +2228,7 @@ impl State {
             match job {
                 Job::Person(send) if send.generation.child == child => {
                     self.queued_bytes = self.queued_bytes.saturating_sub(send.bytes);
-                    send.refused("send_cancelled: the delegate stopped before dispatch");
+                    send.refused(reason);
                 }
                 other => keep.push_back(other),
             }
@@ -2295,7 +2300,7 @@ impl State {
             }
             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
             match job {
-                Job::Person(send) => send.refused("send_cancelled: the session tree stopped"),
+                Job::Person(send) => send.refused(Some("send_cancelled: the session tree stopped")),
                 Job::Wake { .. } => {}
                 other => doomed.push(other),
             }
