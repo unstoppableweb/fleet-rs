@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 837e07d..0b2ac1c 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1657,7 +1657,7 @@ impl Inner {
+     /// What a look sees of a run that holds a slot or an end, or is first in line with a free slot,
+     /// when nothing works on it. `None`: something works, or a helper can still wake the run.
+     fn stuck(&self, st: &State, child: SessionId) -> Option<Seen> {
+-        let run = (st.runs.get(&child)).filter(|_| self.delivery.get().is_some())?;
++        let run = st.runs.get(&child)?;
+         let first = st.trees.get(&run.rec.root).is_some_and(|tree| {
+             tree.running < self.limits().tree_concurrency_cap()
+                 && tree.queue.front().is_some_and(|job| job.owner() == child)
