@@ -879,6 +879,7 @@ impl SessionHooks for Hooks {
             if st.kids_of(session) > 0 {
                 inner.cancel_child_retries(&mut st, session);
             }
+            inner.close_mail(&mut st, session, false);
         }
     }
 

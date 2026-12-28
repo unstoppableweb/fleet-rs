@@ -169,10 +169,17 @@ impl Env {
                         } else {
                             None
                         };
-                        self.close_cold(claim, id, mode, ancestor, tree_stop.as_deref())
-                            .await?;
-                        self.supersede_usage_resume(id, usage).await;
-                        return Ok(None);
+                        // In a task of its own: the rest is done also when the caller leaves.
+                        let (env, tree) = (Arc::clone(self), tree_stop.clone());
+                        let close = async move {
+                            env.close_cold(claim, id, mode, ancestor, tree.as_deref())
+                                .await?;
+                            env.supersede_usage_resume(id, usage).await;
+                            Ok(None)
+                        };
+                        let closed = tokio::spawn(close).await;
+                        return closed
+                            .map_err(|_| ServiceError::internal("session close task failed"))?;
                     }
                 }
             }
@@ -189,7 +196,7 @@ impl Env {
     /// `park`/`stop` of a session without an actor: only the row changes.
     async fn close_cold(
         self: &Arc<Self>,
-        claim: Claim,
+        _claim: Claim,
         id: SessionId,
         mode: CloseMode,
         ancestor: bool,
@@ -220,13 +227,10 @@ impl Env {
                         ServiceError::unavailable("ACP close recovery check timed out")
                     })??
             {
-                let env = Arc::clone(self);
-                return tokio::spawn(async move {
-                    let _claim = claim;
-                    env.retry_cold_acp_close(session, key, record).await
-                })
-                .await
-                .map_err(|_| ServiceError::internal("ACP close recovery task failed"))?;
+                let closed = self.retry_cold_acp_close(session, key, record).await;
+                // Also a close that fails can store the end of the session.
+                let told = self.load(id).await.map(|row| self.cold_end(row, ancestor));
+                return closed.and(told);
             }
         }
         if mode == CloseMode::Stop {
@@ -259,7 +263,7 @@ impl Env {
             }
             (CloseMode::Stop, _) => SessionState::Stopped,
         };
-        let previous = std::mem::replace(&mut session.state, target.clone());
+        let previous = std::mem::replace(&mut session.state, target);
         let _history = self.source_uses.invalidate(id).await;
         session.last_active_at = Timestamp::now();
         let mut emitter = Emitter::restored(self.store(), self.bus().clone(), &session).await?;
@@ -285,13 +289,21 @@ impl Env {
                 &self.turn_signal_tap,
             )
             .await?;
-        let parent = session.parent;
-        self.bus().publish(EventBody::SessionUpserted(session));
+        #[cfg(feature = "test-support")]
+        self.close_pauses.close_accepted.pause(id).await;
+        self.cold_end(session, ancestor);
+        Ok(())
+    }
+
+    /// Tells the clients and the broker what the close of a session without an actor stored.
+    fn cold_end(&self, row: fleet_core::model::Session, ancestor: bool) {
+        let (session, parent, state) = (row.id, row.parent, row.state.clone());
+        self.bus().publish(EventBody::SessionUpserted(row));
         if let Some(hooks) = self.hooks() {
             hooks.session_ended(super::SessionEnd {
-                session: id,
+                session,
                 parent,
-                state: target,
+                state,
                 ancestor,
                 turn_cut: false,
                 continued: false,
@@ -300,6 +312,5 @@ impl Env {
                 writer_life: None,
             });
         }
-        Ok(())
     }
 }
