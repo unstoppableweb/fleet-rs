@@ -1747,6 +1747,12 @@ impl SessionManager {
             .await
     }
 
+    /// Returns when the actor of `id` is done with its present step and the hooks of it.
+    pub(crate) async fn actor_step(&self, id: SessionId) -> ServiceResult<u64> {
+        let scope = actor::FlushScope::Accounts;
+        self.env.flush_transcript(id, scope).await
+    }
+
     pub(crate) async fn release_wait_install(&self, id: SessionId) -> ServiceResult<()> {
         self.env
             .live_command(id, "release wait", None, Command::ReleaseWaitInstall)

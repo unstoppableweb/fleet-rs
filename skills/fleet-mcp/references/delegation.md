@@ -181,8 +181,8 @@ latest finished run), `offset` (byte position; use `next_offset`), `limit` (4 to
 If `answer.truncated` is true, call again with `offset` = `next_offset`. Each generation keeps
 its own result. A failed or stopped run includes `reason` and any partial answer.
 After `background_wait_timeout`, `answer` is the last complete answer of the delegate, if its last
-turn gave one. `note` says so. It adds "may be not final" when a job was still open: then look at
-the transcript of the delegate before you use the answer or start the work again.
+turn gave one. `note` says so, and that it may be not final: look at the transcript of the delegate
+before you use the answer or start the work again.
 Retired queued work is shown as `stopped` in both the list and the output.
 If it never ran, there is no result and no completion notice to wait for.
 When a queued delegate cannot start, the output shows `failed` and the `reason`. You also get
@@ -226,6 +226,9 @@ the delegation record that the CLI's `--json` and the app see says
 stays `running` in the same generation after a completed turn. No finished notice
 is sent until a follow-up turn ends without background work or active delegates.
 An empty task set alone does not settle it: the follow-up may be about to start.
+A follow-up that the agent starts itself closes the run five seconds after its end, if it gave an
+answer, no other turn started and nothing else is open. After the close, such a turn is in the
+transcript of the delegate only: you get no notice of it.
 The deadline for the background wait is one hour. Stop can end the wait sooner.
 An owned follow-up cancels the timer. A native turn can delay expiry.
 The periodic idle scan protects up to eight timed waits across the
