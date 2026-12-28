@@ -1385,8 +1385,8 @@ pub(crate) struct Mail {
     pub(crate) authority: Option<QueuedAuthority>,
 }
 
-struct MailClaim {
-    token: Life,
+pub(super) struct MailClaim {
+    pub(super) token: Life,
     count: usize,
     idle_pending: bool,
     actor: Option<crate::sessions::MailActor>,
@@ -1488,7 +1488,7 @@ pub(crate) struct State {
     pub(super) fresh_scans: BTreeMap<SessionId, super::settle::FreshScan>,
     pub(crate) mail: HashMap<SessionId, VecDeque<Mail>>,
     // The claimed prefix stays in the queue and counts against both caps.
-    mail_claims: HashMap<SessionId, MailClaim>,
+    pub(super) mail_claims: HashMap<SessionId, MailClaim>,
     // A refusal holds the prefix through idle wakes until new mail or a person turn.
     pub(super) mail_refused: HashSet<SessionId>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
@@ -1992,7 +1992,8 @@ impl State {
         if run.reservation.take().is_some() {
             run.wake_operation = None;
             run.wake_undo = None;
-            if run.wait_completion.is_none() || run.retry_wait.is_some() {
+            // The end of the run tells the sender of a start that it took back.
+            if !run.settling && (run.wait_completion.is_none() || run.retry_wait.is_some()) {
                 run.retry_sender = None;
             }
             let root = run.rec.root;
@@ -2098,6 +2099,9 @@ impl State {
                                     stop: None,
                                 },
                             );
+                        }
+                        Job::Resume(j) if j.authority.is_some() => {
+                            run.retry_sender = j.authority.clone().map(|auth| (j.from, auth));
                         }
                         Job::Resume(_) | Job::Person(_) => {}
                     }
@@ -2431,20 +2435,14 @@ impl State {
                     attempt: current,
                     outcome,
                 },
-                MailEvidence::Adapter(submission, verdict),
+                MailEvidence::Adapter(submission, verdict)
+                | MailEvidence::Receipt(submission, verdict),
             ) if *current == submission => {
-                if outcome.is_none() || *outcome == Some(MailVerdict::Unknown) {
+                // In any order: taken wins, then unknown. Refused is only the first answer.
+                let taken = *outcome == Some(MailVerdict::Sent);
+                if outcome.is_none() || (verdict != MailVerdict::Refused && !taken) {
                     *outcome = Some(verdict);
                 }
-            }
-            (
-                MailPhase::Submitting {
-                    attempt: current,
-                    outcome,
-                },
-                MailEvidence::Receipt(submission, verdict),
-            ) if *current == submission => {
-                *outcome = Some(verdict);
             }
             _ => return false,
         }

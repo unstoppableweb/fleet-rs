@@ -295,6 +295,8 @@ If the run is over, they start an ordinary turn after it, but not at a usage lim
 
 An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A stop of the delegate or a daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
+The same notice comes when the run of the delegate ends while your follow-up waits for a slot or is about to start.
+
 A `steer` is your message, not the user's: it does not settle the delegate's open async
 questions or its offered plan, which stay for the user. A `steer` never alters the run in progress.
 Fleet returns `conflict` for a merge into a file prompt that waits for its first tree slot.
@@ -310,8 +312,8 @@ does not start, and that run ends `failed`; a delegate still queued for its firs
 not started, and its delegation ends `failed`. The same holds for `fleet_send_message` mail held for a busy or parked
 recipient: it is dropped from the recipient's next turn instead of delivered.
 
-When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure or
-a forced worktree removal, your transcript gets one notice with its first words.
+When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure, a
+closed tab or a forced worktree removal, your transcript gets one notice with its first words.
 `held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
 it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet loses
 mail that was held before the shutdown began, and a stored turn that the agent refuses can lose it
@@ -357,7 +359,9 @@ delegates, a job or a report are open gets a turn for the message when the tree 
 and the delegate can start a turn. If it cannot (for example, its model change needs a restart that is
 not possible now), Fleet tries some times, and then the message waits for a turn, a report or a new
 message there. When an idle recipient cannot take its settings, a new message is not sent and not
-held: the tool returns a `conflict` with `retryable: true` that starts with "Not sent".
+held: the tool returns a `conflict` with `retryable: true` that starts with "Not sent". If other
+sessions end again and again while Fleet looks at the recipient, the tool returns "not sent: busy, try
+again" (`conflict`, `retryable: true`): nothing was sent or held, so send it again.
 One turn takes all messages that wait when it starts. A message of the person that waits goes first.
 The last answer of its run goes to its parent, and the turn tells it so. If that turn fails, the run ends
 `failed`. The reason says that the message failed and not the task: send a follow-up to continue.

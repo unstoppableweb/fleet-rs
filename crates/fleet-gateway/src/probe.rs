@@ -691,6 +691,10 @@ async fn receive(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/dead_addr.rs"]
+mod dead_addr;
+
+#[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
 
@@ -1309,11 +1313,8 @@ mod tests {
 
     #[tokio::test]
     async fn closed_port_is_refused() {
-        // Bound, but it does not listen: it refuses, and nobody else gets the port.
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let error = probe(&format!("http://127.0.0.1:{port}/"), None, SECS, 16).await;
+        let (_port, dead) = dead_addr::dead_addr().await;
+        let error = probe(&format!("http://{dead}/"), None, SECS, 16).await;
         assert_eq!(error.unwrap_err(), ProbeError::Refused);
     }
 
@@ -1403,14 +1404,11 @@ mod tests {
             truncated: false,
         };
         assert!(!format!("{echoed:?}").contains(TOKEN));
-        // Bound, but it does not listen: it refuses, and nobody else gets the port.
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = socket.local_addr().unwrap().port();
+        let (_port, dead) = dead_addr::dead_addr().await;
         let (tls_addr, _) = fake_with("HTTP/1.1 400 Bad Request\r\n\r\n", false).await;
         let (garbage_addr, _) = fake("not http at all\r\n\r\n").await;
         for url in [
-            format!("http://127.0.0.1:{port}/"),
+            format!("http://{dead}/"),
             format!("https://{tls_addr}/"),
             format!("http://{garbage_addr}/"),
             "http://fleet-probe-test.invalid/".to_owned(),

@@ -15,8 +15,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::win_job::JobHandle;
 use crate::{
-    EnvPolicy, ExitKind, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode, Supervisor,
-    SupervisorConfig, process_exists,
+    EnvPolicy, ExitKind, OrphanRegistry, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode,
+    Supervisor, SupervisorConfig, process_exists,
 };
 
 const HELPER_ENV: &str = "FLEET_PROC_WIN_TEST_HELPER";
@@ -164,10 +164,19 @@ fn win_helper() {
                 .build()
                 .expect("rt")
                 .block_on(async {
-                    let sup = Supervisor::new();
+                    let orphans = std::env::var("FLEET_PROC_WIN_ORPHAN_PATH")
+                        .ok()
+                        .map(|p| OrphanRegistry::open(p).expect("open orphan registry"));
+                    let sup = Supervisor::with_config(SupervisorConfig {
+                        orphans: orphans.clone(),
+                        ..SupervisorConfig::default()
+                    });
                     let mut child = sup.spawn(helper_spec("grandchild-wait")).expect("spawn");
                     let mut r = BufReader::new(child.take_stdout().expect("stdout"));
                     let gc = read_tagged_line(&mut r, "GRANDCHILD_PID=").await;
+                    if let Some(reg) = &orphans {
+                        reg.flush().await;
+                    }
                     println!("OWNER_PIDS={} {gc}", child.pid());
                     std::io::stdout().flush().expect("flush");
                     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -388,9 +397,12 @@ async fn hard_killing_supervisor_owner_terminates_leader_and_grandchild() {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
+    let dir = tempfile::tempdir().expect("tempdir");
+    let orphan_path = dir.path().join("children.json");
     let mut owner = std::process::Command::new(std::env::current_exe().expect("exe"))
         .args(["--exact", HELPER_TEST, "--nocapture"])
         .env(HELPER_ENV, "supervisor-owner")
+        .env("FLEET_PROC_WIN_ORPHAN_PATH", &orphan_path)
         .stdout(std::process::Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
@@ -403,6 +415,11 @@ async fn hard_killing_supervisor_owner_terminates_leader_and_grandchild() {
     let gc_pid: u32 = parts.next().expect("gc").parse().expect("parse");
     assert_eq!(process_exists(leader_pid), Some(true));
     assert_eq!(process_exists(gc_pid), Some(true));
+    let before = OrphanRegistry::open(&orphan_path).expect("reopen").sweep();
+    assert_eq!(before.survivors.len(), 1, "{before:?}");
+    assert!(before.survivors[0].job_owned);
+    assert!(before.incomplete.is_empty(), "{before:?}");
+    let leader_start = before.survivors[0].start_time.expect("start_time");
 
     // Hard-kill the supervising process (no Drop): Windows closes its anonymous
     // KILL_ON_JOB_CLOSE handle and must terminate both leader and grandchild.
@@ -413,6 +430,12 @@ async fn hard_killing_supervisor_owner_terminates_leader_and_grandchild() {
     drop(owner);
     wait_for_pid_gone("leader", leader_pid, Duration::from_secs(5)).await;
     wait_for_pid_gone("grandchild", gc_pid, Duration::from_secs(5)).await;
+    let after = OrphanRegistry::open(&orphan_path).expect("reopen").sweep();
+    assert!(after.survivors.is_empty(), "{after:?}");
+    assert!(after.incomplete.is_empty(), "{after:?}");
+    assert_eq!(after.stale, 1, "{after:?}");
+    assert!(!after.may_be_alive());
+    assert!(after.gone.contains(&(leader_pid, leader_start)));
 }
 
 #[tokio::test]

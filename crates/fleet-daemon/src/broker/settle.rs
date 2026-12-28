@@ -65,6 +65,7 @@ const REPORT_READ_RETRY_MIN: Duration = Duration::from_millis(100);
 const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);
 const STARTUP_WAKE_BUDGET: Duration = Duration::from_secs(30);
 const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
+const MAIL_LOST: &str = "Its session ended, was closed or refused it";
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
@@ -889,12 +890,27 @@ impl Inner {
                 ("delivery_unknown", "The agent may have it."),
             ][usize::from(may_have)];
             let words = &mail.text[..cut_end(&mail.text, 80)];
-            let why = ["It ended or was refused", "No answer came"][usize::from(may_have)];
+            let why = [MAIL_LOST, "No answer came"][usize::from(may_have)];
             let next = crate::scheduled::NEXT_STEP[usize::from(may_have)];
             let message = format!("Message to {to} ({words}): {end} {why}. {next}");
             let inner = Arc::clone(self);
             tokio::spawn(async move { inner.capacity_notice(mail.from, code, message).await });
         }
+    }
+
+    /// Each end of a session comes here: its queue is emptied, and each sender is told. `ran`: an
+    /// agent may have a claimed message. Else the claim decides, as a lost start can hide a turn.
+    /// No text of a person is in this queue: only `tool_send` and `queue_reclaim` fill it.
+    pub(super) fn close_mail(self: &Arc<Self>, st: &mut State, session: SessionId, ran: bool) {
+        st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
+        let claim = st.mail_claims.get(&session).map(|claim| claim.token);
+        let sent = ran || claim.is_some_and(|id| st.claim_was_sent(session, id) == Some(true));
+        let mut mail = st.take_mail(session);
+        for (_, may_have) in &mut mail {
+            *may_have &= sent;
+        }
+        self.tell_senders(session, mail);
+        self.interest_changed(st, session);
     }
 
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
@@ -1437,7 +1453,6 @@ impl Inner {
         if !ended {
             return scope;
         }
-        st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
         if ev.state == SessionState::Stopped && !shutting_down {
             self.drop_waiting_messages(&mut st, ev.session);
             self.tell_held(ev.session);
@@ -1449,16 +1464,11 @@ impl Inner {
         // It can no longer take notices or messages; delegates it started
         // keep running and their records stay unnotified until a reopen
         // loads them (a report the reopen could not load stays, held).
-        let mail = st.take_mail(ev.session);
-        let had = st.notices.contains_key(&ev.session) || !mail.is_empty();
-        self.tell_senders(ev.session, mail);
         st.drop_batch(ev.session);
+        self.close_mail(&mut st, ev.session, true);
         if st.kids_of(ev.session) > 0 {
             st.away.insert(ev.session, Away::Stopped);
             self.cancel_child_retries(&mut st, ev.session);
-        }
-        if had {
-            self.interest_changed(&st, ev.session);
         }
         // A delegate's end is recorded here, before anything can reopen it
         // (a reopen clears the record, `hold_undelivered`): a message that
@@ -1945,6 +1955,7 @@ impl Inner {
             inner.follow(settled);
             // Mail that no turn of the run took. A follow-up takes it.
             if !inner.state.lock().runs.contains_key(&child) {
+                inner.state.lock().mail_tries.remove(&child);
                 inner.spawn_mail(child, true);
             }
             for waiter in waiters {
@@ -2498,6 +2509,17 @@ impl Inner {
             }
         }
         let continues = followup.is_some();
+        if !continues {
+            // A follow-up in line, or with a slot and not sent yet, ends with its run.
+            if let Some(job) = st.take_queued_message(child) {
+                self.fail_unsent(child, job.followups());
+            }
+            if let Some(run) = st.runs.get(&child)
+                && let Some((_, sender)) = &run.retry_sender
+            {
+                self.fail_unsent(child, &sender.followups);
+            }
+        }
         st.waiting.remove(&child);
         st.release_slot(child);
         st.intents.remove(&child);
@@ -3005,6 +3027,7 @@ impl Inner {
         let load = {
             let mut st = self.state.lock();
             st.away.insert(parent, Away::Reopening(reopen.id));
+            st.mail_tries.remove(&parent);
             if !durable && let Some(run) = st.runs.get_mut(&parent) {
                 run.reopen_revision += 1;
             }

@@ -656,6 +656,7 @@ impl Emitter {
 
     /// Persist the row and timestamped history atomically, then publish both.
     /// Every state path (including cold stop and crash recovery) uses this.
+    /// Every new end here calls `close_mail`; see `each_end_of_a_session_tells_who_wrote_to_it`.
     pub(super) async fn state(
         &mut self,
         store: &fleet_store::Store,
@@ -3117,6 +3118,7 @@ impl Actor {
         patch: &RowPatch,
         mode_edit: Option<super::index::ModeEditPending>,
     ) -> Result<Session, CallError> {
+        let patch = &*patch.for_row(&self.live.row.lock());
         {
             let row = self.live.row.lock();
             patch.check_settings(&row, self.live.background_truncated.load(Ordering::Acquire))?;
