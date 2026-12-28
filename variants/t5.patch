@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -159,7 +159,7 @@
+     /// Before the chats close: for those that do not open or close. After it (`closed`): for all.
+     pub(crate) async fn save_unsent(&self, closed: bool) {
+         let (unsent, sessions) = (&self.inner.unsent, &self.inner.sessions);
+-        let takes = |id| closed || sessions.activity(id) != Activity::Settling;
++        let takes = |id| closed || sessions.has_slot(id);
+         let left = || unsent.lock().keys().filter(|key| takes(key.0)).count();
+         let saved = tokio::time::timeout(UNSENT_LIMIT / 2, async {
+             while left() > 0 {

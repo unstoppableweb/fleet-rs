@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -628,7 +628,7 @@
+             }
+             let issuer = inner.reservation_issuer.read();
+             let issuer = issuer.as_ref().ok_or_else(|| {
+-                ServiceError::unavailable("the delegation broker is closing").not_sent()
++                ServiceError::unavailable("the delegation broker is closing")
+             })?;
+             let Some(run) = state.runs.get_mut(&child) else {
+                 return Ok(None);

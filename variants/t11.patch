@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -980,7 +980,7 @@
+                     .range_mut(first..)
+                     .take_while(|((id, _), _)| *id == child);
+                 // The entry stays until the line is saved. The next task takes the next line.
+-                texts.find_map(|(key, line)| Some((*key, line.take()?)))
++                texts.find_map(|(key, line)| Some((*key, line.clone()?)))
+             };
+             if let Some((key, line)) = line {
+                 let say = || inner.capacity_notice(child, QUEUED_NOT_SENT, line.clone());

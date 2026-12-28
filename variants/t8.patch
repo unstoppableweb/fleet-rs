@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -984,7 +984,7 @@
+             };
+             if let Some((key, line)) = line {
+                 let say = || inner.capacity_notice(child, QUEUED_NOT_SENT, line.clone());
+-                let first = say().await;
++                let first = !inner.closing() && say().await;
+                 // At a stop a chat that opens or closes takes nothing. A free one does.
+                 while !first && inner.closing() && inner.sessions.has_slot(child) {
+                     tokio::time::sleep(Duration::from_millis(10)).await;

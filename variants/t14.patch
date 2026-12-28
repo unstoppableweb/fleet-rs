@@ -1,0 +1,20 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -141,7 +141,6 @@
+ impl Broker {
+     /// The stop calls this right before it cancels the token. No new text comes in from here.
+     pub(crate) fn end_queued_texts(&self) {
+-        self.inner.reservation_issuer.write().take();
+         #[cfg(test)]
+         let queue_visits = &self.inner.gates.queue_visits;
+         for tree in self.inner.state.lock().trees.values_mut() {
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1470,6 +1470,7 @@
+     /// record changes before the writer closes. Call after session shutdown.
+     pub async fn shutdown(&self) {
+         self.end_queued_texts();
++        self.inner.reservation_issuer.write().take();
+         self.save_unsent(true).await;
+         let (ack, drained) = oneshot::channel();
+         if self.inner.events.send(HookEvent::Barrier(ack)).is_ok() {

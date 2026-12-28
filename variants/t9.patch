@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/kernel.rs
++++ b/crates/fleet-daemon/src/kernel.rs
+@@ -3776,7 +3776,8 @@
+     /// Begins shutdown: rejects new requests, parks sessions, shuts drivers
+     /// down, and closes the store.
+     pub async fn shutdown(&self) {
+-        self.broker.end_queued_texts(); // No wait between this and the token.
++        self.broker.end_queued_texts();
++        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+         self.deps.stop_before_sessions().await;
+         self.broker.save_unsent(false).await;
+         self.sessions.shutdown().await;

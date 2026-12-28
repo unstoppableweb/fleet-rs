@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -521,7 +521,7 @@
+                         options.validate().map_err(ServiceError::invalid)?;
+                         let issuer = inner.reservation_issuer.read();
+                         let issuer = issuer.as_ref().ok_or_else(|| {
+-                            ServiceError::unavailable("the delegation broker is closing").not_sent()
++                            ServiceError::unavailable("the delegation broker is closing")
+                         })?;
+                         if let Some((wait, _)) = retry {
+                             state.remove_retry(root, child, wait);

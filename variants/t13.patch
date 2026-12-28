@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -723,7 +723,7 @@
+         };
+         if send.receipt.queued.load(Ordering::Relaxed) {
+             let key = (child, send.receipt.wake.turn);
+-            self.unsent.lock().insert(key, None);
++            let _ = key;
+         }
+         tokio::spawn(Arc::clone(&self).limit_behind(attempt, Arc::clone(&send.receipt)));
+         // Its notice comes before the next start and before the notices of younger texts.

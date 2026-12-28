@@ -1,0 +1,30 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -144,15 +144,18 @@
+         self.inner.reservation_issuer.write().take();
+         #[cfg(test)]
+         let queue_visits = &self.inner.gates.queue_visits;
+-        for tree in self.inner.state.lock().trees.values_mut() {
+-            tree.queue.retain(|job| {
+-                #[cfg(test)]
+-                queue_visits.fetch_add(1, Ordering::Relaxed);
+-                if let Job::Person(send) = job {
+-                    send.refused("Fleet stopped");
+-                }
+-                !matches!(job, Job::Person(_))
+-            });
++        let runs = self.inner.state.lock().runs.len();
++        for _ in 0..runs {
++            for tree in self.inner.state.lock().trees.values_mut() {
++                tree.queue.retain(|job| {
++                    #[cfg(test)]
++                    queue_visits.fetch_add(1, Ordering::Relaxed);
++                    if let Job::Person(send) = job {
++                        send.refused("Fleet stopped");
++                    }
++                    !matches!(job, Job::Person(_))
++                });
++            }
+         }
+     }
+ 

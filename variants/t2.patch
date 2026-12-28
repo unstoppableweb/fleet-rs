@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -161,7 +161,7 @@
+         let (unsent, sessions) = (&self.inner.unsent, &self.inner.sessions);
+         let takes = |id| closed || sessions.activity(id) != Activity::Settling;
+         let left = || unsent.lock().keys().filter(|key| takes(key.0)).count();
+-        let saved = tokio::time::timeout(UNSENT_LIMIT / 2, async {
++        let saved = tokio::time::timeout(UNSENT_LIMIT * 100, async {
+             while left() > 0 {
+                 tokio::time::sleep(Duration::from_millis(10)).await;
+             }
