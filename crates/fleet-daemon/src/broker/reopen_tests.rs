@@ -15365,6 +15365,12 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
             if status == DelegationStatus::Stopped {
                 stop_wait(inner, root, parent);
                 drain_broker_events(inner).await;
+            } else {
+                // A wrong slot. The turn of the agent alone does not end the run.
+                let mut state = inner.state.lock();
+                let run = state.runs.get_mut(&parent).unwrap();
+                run.owned_wait.as_mut().unwrap().key.reservation =
+                    Some(fleet_core::ReservationId::new());
             }
             send.send(()).unwrap();
             turn
@@ -21447,7 +21453,8 @@ async fn reserved_reopen_clears_the_previous_turn() {
 
 /// The agent dies in a turn that it started itself, and its session is open again before the
 /// broker reads the end. That end still ends the run, in each kind of wait. A follow-up that comes
-/// before it is refused, and one after it works. If one stood in line before, the run goes on.
+/// before it is refused, and one after it works. If one stood in line before, the run goes on. One
+/// that was held behind the own turn does not start: the end takes it, and its sender is told.
 #[tokio::test]
 async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
     for case in ["a retry", "a job", "a delegate", "in line", "a new run"] {
@@ -21482,6 +21489,11 @@ async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
             send("!wait").await;
         }
         native_start(&rig, child).await;
+        let held = usize::from(case == "a job");
+        if held == 1 {
+            let sent = send("behind the own turn").await;
+            assert!(sent.contains("queued_behind_current_run"), "{sent}");
+        }
         let (seen, handle) = rig.inner().gates.end.arm(child);
         let exit = HarnessEvent::Exited { error: None };
         rig.probe.sink(child).send(exit).await.unwrap();
@@ -21493,6 +21505,23 @@ async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
         if late {
             let refused = send("too late").await;
             assert!(refused.contains("run is ending"), "{case}: {refused}");
+        }
+        if held == 1 {
+            // The two that start a held follow-up: the end of a turn, and a start that is undone.
+            let inner = rig.inner();
+            inner.resume_held(child);
+            let mut state = inner.state.lock();
+            state.push_job(root, super::state::Job::Wake { parent: child }, false);
+            inner.pump(&mut state, root, 2);
+            let slot = state.runs[&child].reservation.as_ref().unwrap().id();
+            inner.undo_wake_locked(&mut state, child, slot);
+            let waits = state.runs[&child].queued_followup.is_some();
+            assert!(waits, "it starts before the end");
+        }
+        if held == 1 {
+            // A second reopen keeps the end, too.
+            rig.kernel.sessions.park(child).await.unwrap();
+            rig.resume(child).await;
         }
         handle.send(()).unwrap();
         drain_broker_events(rig.inner()).await;
@@ -21512,7 +21541,7 @@ async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
             let sent = send("again").await;
             assert!(sent.contains("\"generation\":2"), "{case}: {sent}");
         }
-        wait_for_unsent(&rig, root, 0).await;
+        wait_for_unsent(&rig, root, held).await;
         rig.kernel.shutdown().await;
     }
 }
@@ -26170,6 +26199,91 @@ async fn cutover_idle_scan_preserves_the_live_background_timeout() {
     rig.kernel.shutdown().await;
 }
 
+async fn closed_run() -> (Rig, SessionId, SessionId) {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let args = json!({"agent": "fake:chunks=1,steer=1", "prompt": "task"});
+    let out = rig.tool(root, "fleet_delegate", args).await;
+    let child = out["delegate"].as_str().unwrap().parse().unwrap();
+    settled_record(&rig, root, child).await;
+    rig.actor_idle(child).await;
+    (rig, root, child)
+}
+
+/// The own turn ends while the refused start has its slot. Then the person is first.
+#[tokio::test]
+async fn a_follow_up_in_run_2_goes_after_a_turn_of_the_person() {
+    let (rig, root, child) = closed_run().await;
+    let turn = native_start(&rig, child).await;
+    let (refused, hold) = rig.inner().gates.resume_conflict_read.arm(child);
+    follow_up(&rig, root, child, "first").await;
+    refused.await.unwrap();
+    native_end(&rig, child, turn).await;
+    rig.send(child, "!wait").await;
+    let busy = async || rig.state(child).await.is_busy().then_some(());
+    wait_for("the turn of the person", busy).await;
+    hold.send(()).unwrap();
+    let held = || rig.kernel.broker.tree_stats(root).running == 0;
+    wait_for("the slot goes back", async || held().then_some(())).await;
+    release_retry_holder(&rig, child).await;
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!((record.generation, record.results.len()), (2, 2));
+    assert_eq!(rig.user_texts(child).await.last().unwrap(), "first");
+    rig.kernel.shutdown().await;
+}
+
+/// A turn that the agent starts and ends while its session closes has no hook.
+#[tokio::test]
+async fn a_follow_up_held_in_a_close_goes_after_it() {
+    for refused in [true, false] {
+        let rig = Rig::with(quiet()).await;
+        enable_cutover(&rig).await;
+        let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+        let root = rig.root().await;
+        let child = rig.idle_waiting_delegate(root).await;
+        *refusal.lock() = refused.then_some(child);
+        let (closing, close) = rig.probe.close_without_exit.arm(child);
+        let meanwhile = async {
+            closing.await.unwrap();
+            let turn = native_start(&rig, child).await;
+            let sent = follow_up(&rig, root, child, "first").await;
+            assert_eq!(sent["delivery"], "queued_behind_current_run");
+            native_end(&rig, child, turn).await;
+            close.send(()).unwrap();
+        };
+        let park = Box::pin(rig.kernel.sessions.park(child));
+        let (parked, ()) = tokio::join!(park, meanwhile);
+        assert_eq!(parked.is_err(), refused);
+        wait_for("the follow-up", || async {
+            let texts = rig.user_texts(child).await;
+            (texts.last()? == "first").then_some(())
+        })
+        .await;
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The run is closed, and the agent runs a turn of its own. The message opens run 2 after it.
+#[tokio::test]
+async fn a_follow_up_to_a_closed_run_waits_for_an_own_turn() {
+    let (rig, root, child) = closed_run().await;
+    let turn = native_start(&rig, child).await;
+    let (finished, _) = rig.inner().gates.resume_finished.arm(child);
+    let args = json!({"delegate": child, "message": "first"});
+    rig.tool(root, "fleet_delegate_message", args).await;
+    finished.await.unwrap();
+    native_end(&rig, child, turn).await;
+    wait_for("the answer in run 2", || async {
+        let record = record(&rig, root, child).await;
+        (record.generation == 2 && record.status == DelegationStatus::Completed).then_some(())
+    })
+    .await;
+    assert_eq!(rig.user_texts(child).await[1..], ["first"]);
+    assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test]
 async fn cutover_idle_control_plain_session_parks() {
     let rig = Rig::new().await;
@@ -27909,6 +28023,113 @@ async fn a_result_never_has_the_words_of_a_subagent() {
     rig.kernel.shutdown().await;
 }
 
+async fn job_over(slots: u32) -> (Rig, SessionId, SessionId) {
+    let rig = Rig::with(Limits {
+        max_tree_concurrency: slots,
+        ..quiet()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background_with(&rig, root, "fake:chunks=1,steer=1").await;
+    clear_background(&rig, child).await;
+    (rig, root, child)
+}
+
+async fn follow_up(rig: &Rig, root: SessionId, child: SessionId, text: &str) -> Value {
+    let args = json!({"delegate": child, "message": text});
+    rig.tool(root, "fleet_delegate_message", args).await
+}
+
+/// `text` is one time in the conversation, and its answer is the one result of the one run.
+async fn assert_answered(rig: &Rig, root: SessionId, child: SessionId, text: &str) {
+    let record = settled_record(rig, root, child).await;
+    assert_eq!((record.generation, record.results.len()), (1, 1));
+    assert_eq!(record.results[0].excerpt, format!("echo: {text}"));
+    assert_eq!(rig.user_texts(child).await[1..], [text]);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn follow_ups_wait_behind_an_own_turn_in_their_order() {
+    let (rig, root, child) = job_over(2).await;
+    let turn = native_start(&rig, child).await;
+    let steer = json!({"delegate": child, "message": "steer", "operation": "steer"});
+    let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+    let refused = host.call(ctx, "fleet_delegate_message", steer).await.text;
+    assert!(refused.contains("no running turn to steer"), "{refused}");
+    for text in ["first", "second"] {
+        let sent = follow_up(&rig, root, child, text).await;
+        assert_eq!(sent["delivery"], "queued_behind_current_run");
+    }
+    native_end(&rig, child, turn).await;
+    assert_answered(&rig, root, child, "first\n\nsecond").await;
+}
+
+/// The own turn starts after the tool looked. A helper of the delegate needs the one slot.
+#[tokio::test]
+async fn a_follow_up_that_meets_an_own_turn_gives_its_slot_back() {
+    let (rig, root, child) = job_over(1).await;
+    let (sending, send) = rig.inner().gates.resume_sending.arm(child);
+    let sent = follow_up(&rig, root, child, "first").await;
+    assert_eq!(sent["delivery"], "starting");
+    sending.await.unwrap();
+    assert_eq!(rig.user_texts(child).await.len(), 1);
+    let turn = native_start(&rig, child).await;
+    follow_up(&rig, root, child, "second").await;
+    send.send(()).unwrap();
+    let helper = rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+    native_end(&rig, child, turn).await;
+    release_retry_holder(&rig, helper).await;
+    wait_for("the messages", || async {
+        let texts = rig.user_texts(child).await.concat();
+        (texts.matches("first\n\nsecond").count() == 1).then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
+/// A slot has one claim only. After a refused input the next try needs a new slot.
+#[tokio::test]
+async fn a_refused_follow_up_tries_again_with_a_new_slot() {
+    let (rig, root, child) = job_over(2).await;
+    refuse_retry_competitor(&rig, child);
+    let (refused, go) = rig.inner().gates.resume_conflict_read.arm(child);
+    follow_up(&rig, root, child, "first").await;
+    refused.await.unwrap();
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.execute_batch("DROP TRIGGER refuse_wake_input").unwrap();
+    go.send(()).unwrap();
+    assert_answered(&rig, root, child, "first").await;
+}
+
+#[tokio::test]
+async fn the_person_and_a_stop_go_before_a_held_follow_up() {
+    for stop in [false, true] {
+        let (rig, [root, _, child], mut attempts) = Box::pin(waiting_mail_rig(1)).await;
+        clear_background(&rig, child).await;
+        let holder = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        drop(retry_person_send_input(&rig, child, "from the person"));
+        let queued = || rig.kernel.broker.tree_stats(root).queued == 1;
+        wait_for("the person waits", async || queued().then_some(())).await;
+        let turn = native_start(&rig, child).await;
+        follow_up(&rig, root, child, "from the parent").await;
+        if stop {
+            rig.kernel.sessions.stop(child).await.unwrap();
+            wait_for_unsent(&rig, root, 1).await;
+            assert_eq!(rig.user_texts(child).await.len(), 1);
+        } else {
+            native_end(&rig, child, turn).await;
+            release_retry_holder(&rig, holder).await;
+            for sender in ["from the person", "from the parent"] {
+                let text = next_turn(&rig, child, &mut attempts).await;
+                assert!(text.ends_with(sender), "{text}");
+            }
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
 const RETRY_ANSWER: &str = "Retry this delegate after settlement.";
 const EXPIRED_ANSWER: &str = "the wait expired; start a new delegate";
 
@@ -28027,6 +28248,285 @@ fn reserve_report_start(
     let run = state.runs.get_mut(&child).unwrap();
     run.rec.phase = DelegationPhase::Starting;
     run.reservation.as_ref().unwrap().id()
+}
+
+/// An own turn refuses the follow-up after its claim, and a next own turn runs when Fleet looks.
+/// After that turn the follow-up starts with a new slot. The session parks and is opened again
+/// before the text is sent. It is sent one time, and its slot is free again.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_follow_up_refused_after_its_claim_starts_after_the_turn() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = start_background(&rig, root).await;
+    clear_background(&rig, child).await;
+    let gates = &rig.inner().gates;
+    let (claimed, send) = gates.followup_wake_claimed.arm(child);
+    let (refused, _wait) = gates.wake_waiting.arm(child);
+    let (restored, go) = gates.wake_restored.arm(child);
+    let (finished, _end) = gates.resume_finished.arm(child);
+    expiry_follow_up(&rig, root, child).await.unwrap();
+    let step = async |gate: tokio::sync::oneshot::Receiver<()>| {
+        tokio::time::timeout(WAIT, gate).await.unwrap().unwrap();
+    };
+    step(claimed).await;
+    let turn = native_start(&rig, child).await;
+    send.send(()).unwrap();
+    step(refused).await;
+    native_end(&rig, child, turn).await;
+    step(restored).await;
+    let next = native_start(&rig, child).await;
+    go.send(()).unwrap();
+    step(finished).await;
+    let (again, start) = gates.resume_sending.arm(child);
+    native_end(&rig, child, next).await;
+    step(again).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    rig.resume(child).await;
+    start.send(()).unwrap();
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!((record.generation, record.results.len()), (1, 1));
+    assert_eq!(record.results[0].excerpt, "echo: continue");
+    assert_eq!(rig.user_texts(child).await[1..], ["continue"]);
+    assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
+    rig.kernel.shutdown().await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn an_undone_start_of_the_person_starts_a_held_follow_up() {
+    undone_start_before_a_held_follow_up(true).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn an_undone_start_of_a_report_starts_a_held_follow_up() {
+    undone_start_before_a_held_follow_up(false).await;
+}
+
+/// An own turn refuses the first follow-up, and a second one joins it. Another start then gets the
+/// slot, and a turn ends while it has it. The start is undone: an own turn refuses the message of
+/// the person, or the report was read already. The follow-ups start, in their order.
+#[cfg(feature = "test-support")]
+async fn undone_start_before_a_held_follow_up(person: bool) {
+    let (rig, root, child) = job_over(1).await;
+    let inner = rig.inner();
+    let gates = &inner.gates;
+    let slots = |used| inner.state.lock().trees.get_mut(&root).unwrap().running = used;
+    let (claimed, send) = gates.followup_wake_claimed.arm(child);
+    let (refused, _wait) = gates.wake_waiting.arm(child);
+    let (restored, go) = gates.wake_restored.arm(child);
+    let (finished, _end) = gates.resume_finished.arm(child);
+    follow_up(&rig, root, child, "first").await;
+    mail_step("the claim", claimed).await.unwrap();
+    if person {
+        drop(retry_person_send_input(&rig, child, "from the person"));
+        let queued = || rig.kernel.broker.tree_stats(root).queued == 1;
+        wait_for("the person waits", async || queued().then_some(())).await;
+    } else {
+        let report = super::state::Job::Wake { parent: child };
+        inner.state.lock().push_job(root, report, false);
+    }
+    let turn = native_start(&rig, child).await;
+    follow_up(&rig, root, child, "second").await;
+    send.send(()).unwrap();
+    mail_step("the refusal", refused).await.unwrap();
+    native_end(&rig, child, turn).await;
+    mail_step("the wait is back", restored).await.unwrap();
+    let next = native_start(&rig, child).await;
+    // The slot that comes back is not free for the other start yet.
+    slots(2);
+    go.send(()).unwrap();
+    mail_step("the slot is back", finished).await.unwrap();
+    if person {
+        native_end(&rig, child, next).await;
+        let (claimed, send) = gates.person_wake_claimed.arm(child);
+        let (refused, _wait) = gates.wake_waiting.arm(child);
+        slots(0);
+        inner.admit_waiting();
+        mail_step("the claim of the person", claimed).await.unwrap();
+        let last = native_start(&rig, child).await;
+        send.send(()).unwrap();
+        mail_step("its refusal", refused).await.unwrap();
+        native_end(&rig, child, last).await;
+    } else {
+        slots(0);
+        let report = inner.pump(&mut inner.state.lock(), root, 1);
+        assert_eq!(report.len(), 1);
+        native_end(&rig, child, next).await;
+        inner.launch(report);
+    }
+    assert_answered(&rig, root, child, "first\n\nsecond").await;
+}
+
+/// The first follow-up is held, because the person waits for the slot. The second one finds an
+/// idle run, and stays behind the first.
+#[tokio::test]
+async fn a_later_follow_up_stays_behind_a_held_one() {
+    let (rig, root, child) = job_over(1).await;
+    let holder = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    drop(retry_person_send_input(&rig, child, "from the person"));
+    let queued = || rig.kernel.broker.tree_stats(root).queued == 1;
+    wait_for("the person waits", async || queued().then_some(())).await;
+    let turn = native_start(&rig, child).await;
+    follow_up(&rig, root, child, "first").await;
+    native_end(&rig, child, turn).await;
+    follow_up(&rig, root, child, "second").await;
+    release_retry_holder(&rig, holder).await;
+    let texts = wait_for("the message of the parent", async || {
+        Some(rig.user_texts(child).await).filter(|texts| texts.len() == 3)
+    })
+    .await;
+    assert_eq!(texts[1..], ["from the person", "first\n\nsecond"]);
+    rig.kernel.shutdown().await;
+}
+
+/// The agent dies in its own turn while a follow-up for run 2 is held. The session is open again
+/// before the broker reads that end. Run 2 has no wait for this end, so the follow-up starts it.
+#[tokio::test]
+async fn a_reopen_starts_a_follow_up_that_is_held_for_a_new_run() {
+    let (rig, root, child) = closed_run().await;
+    native_start(&rig, child).await;
+    let gates = &rig.inner().gates;
+    let (finished, _done) = gates.resume_finished.arm(child);
+    let (seen, handle) = gates.end.arm(child);
+    follow_up(&rig, root, child, "first").await;
+    mail_step("the slot is back", finished).await.unwrap();
+    let exit = HarnessEvent::Exited { error: None };
+    rig.probe.sink(child).send(exit).await.unwrap();
+    mail_step("the end waits", seen).await.unwrap();
+    let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
+    wait_for("the exit", gone).await;
+    rig.resume(child).await;
+    handle.send(()).unwrap();
+    let record = settled_record(&rig, root, child).await;
+    let done = (2, DelegationStatus::Completed);
+    assert_eq!((record.generation, record.status), done);
+    assert_eq!(rig.user_texts(child).await[1..], ["first"]);
+    rig.kernel.shutdown().await;
+}
+
+/// Run 2 is refused, and its end is in the store. The session parks and is opened again before the
+/// broker hears of it. The run still ends: both senders are told, and no slot stays taken.
+#[tokio::test]
+async fn a_reopen_does_not_lose_the_stored_end_of_a_refused_run() {
+    let rig = Rig::new().await;
+    let busy = busy_followup_at_conflict_read(&rig, "first", false).await;
+    let (root, child, turn) = (busy.parent, busy.child, busy.provider);
+    expiry_follow_up(&rig, root, child).await.unwrap();
+    let (stored, finish) = rig.inner().gates.settlement_receipt_ready.arm(child);
+    busy.decide.send(()).unwrap();
+    mail_step("the stored end", stored).await.unwrap();
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    rig.resume(child).await;
+    finish.send(()).unwrap();
+    wait_for_unsent(&rig, root, 2).await;
+    wait_for("no run and no slot", async || {
+        let stats = rig.kernel.broker.tree_stats(root);
+        ((stats.active, stats.running) == (0, 0)).then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
+/// The agent itself runs a turn that ends only when it takes a steer.
+#[tokio::test]
+async fn the_agent_takes_a_steer_in_its_own_turn() {
+    let (rig, root, child) = job_over(2).await;
+    let agent = rig.probe.last_open.lock().take().unwrap();
+    let turn = TurnId::new();
+    let input = TurnInput::text("!wait");
+    let agent = agent.upgrade().unwrap();
+    agent.start_turn(turn, input).await.unwrap();
+    rig.wait_state(child, &SessionState::Running { turn }).await;
+    follow_up(&rig, root, child, "first").await;
+    let steer = json!({"delegate": child, "message": "steer", "operation": "steer"});
+    let sent = rig.tool(root, "fleet_delegate_message", steer).await;
+    assert_eq!(sent["delivery"], "steered");
+    rig.turn_ended(child, turn).await;
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.results.last().unwrap().excerpt, "echo: first");
+    let texts = rig.user_texts(child).await;
+    assert_eq!(texts.iter().filter(|text| *text == "steer").count(), 1);
+    assert_eq!(texts.last().unwrap(), "first");
+    rig.kernel.shutdown().await;
+}
+
+/// The harness refuses the first stop: the follow-up stays held. The second stop takes it.
+#[tokio::test]
+async fn a_second_stop_takes_a_follow_up_that_a_refused_stop_left() {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    let child = rig.idle_waiting_delegate(root).await;
+    let before = rig.user_texts(child).await;
+    native_start(&rig, child).await;
+    follow_up(&rig, root, child, "first").await;
+    *refusal.lock() = Some(child);
+    rig.kernel.sessions.stop(child).await.unwrap_err();
+    assert!(
+        rig.inner().state.lock().runs[&child]
+            .queued_followup
+            .is_some()
+    );
+    rig.kernel.sessions.stop(child).await.unwrap();
+    wait_for_unsent(&rig, root, 1).await;
+    assert_eq!(rig.user_texts(child).await, before);
+    rig.kernel.shutdown().await;
+}
+
+/// The start of run 2 is in the store, and an own turn refuses its follow-up. Run 2 fails, its text
+/// is nowhere left, and the parent knows what to do. The own turn ends while the store writes that
+/// failure, and its end is not lost. The same text then runs one time in run 3.
+#[tokio::test]
+async fn a_new_run_with_a_stored_start_ends_when_it_is_refused() {
+    let rig = Rig::new().await;
+    let busy = busy_followup_at_conflict_read(&rig, "first", false).await;
+    let (root, child, turn) = (busy.parent, busy.child, busy.provider);
+    let (read, write) = crate::sessions::BEFORE_FENCE_WRITE.arm(child);
+    let end = fleet_core::EventKind::TurnEnded {
+        turn,
+        outcome: fleet_core::event::TurnOutcome::Completed,
+        usage: None,
+    };
+    rig.probe.sink(child).emit(end).await.unwrap();
+    tokio::time::timeout(WAIT, read).await.unwrap().unwrap();
+    busy.decide.send(()).unwrap();
+    let record = settled_record(&rig, root, child).await;
+    write.send(()).unwrap();
+    rig.turn_ended(child, turn).await;
+    assert_eq!(record.generation, 2);
+    let words = "conflict: busy in another turn; send the message again when the agent is idle";
+    assert_eq!(record.reason.as_deref(), Some(words));
+    wait_for_unsent(&rig, root, 1).await;
+    wait_for("no run, no slot and no line", async || {
+        let stats = rig.kernel.broker.tree_stats(root);
+        ((stats.active, stats.running, stats.queued) == (0, 0, 0)).then_some(())
+    })
+    .await;
+    let now = uuid::Uuid::now_v7();
+    let store = &rig.inner().deps.store;
+    let held = store
+        .read(move |conn| fleet_store::broker_delivery::held_followups(conn, child, now))
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 0);
+    rig.actor_idle(child).await;
+    let sent = follow_up(&rig, root, child, "first").await;
+    assert_eq!(sent["generation"], 3);
+    wait_for("the turn of run 3", async || {
+        let texts = rig.user_texts(child).await.len();
+        (texts > 1 && rig.state(child).await.is_busy()).then_some(())
+    })
+    .await;
+    rig.kernel.sessions.interrupt(child).await.unwrap();
+    assert_eq!(settled_record(&rig, root, child).await.generation, 3);
+    assert_eq!(rig.user_texts(child).await[1..], ["first"]);
+    rig.kernel.shutdown().await;
 }
 
 #[tokio::test]
@@ -29541,7 +30041,7 @@ async fn parent_wins_during_check() {
         }
         let reply = expiry_follow_up(&rig, root, child).await.unwrap();
         assert_eq!(reply["generation"], 1);
-        assert_eq!(reply["delivery"], "started");
+        assert_eq!(reply["delivery"], "starting");
         wait_for("follow-up settlement", || async {
             rig.delegation_settled(root, child).await.then_some(())
         })

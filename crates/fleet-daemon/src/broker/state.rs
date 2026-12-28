@@ -411,6 +411,8 @@ pub(crate) struct Run {
     /// A follow-up received while a turn was in flight: starts the next
     /// generation when the current one settles.
     pub(crate) queued_followup: Option<Followup>,
+    /// Claims for a follow-up that the store refused since the last turn.
+    pub(super) refused_claims: u32,
     /// A `Job::Wake` for this delegate is queued.
     pub(crate) wake_queued: bool,
     /// While its turn waits in the daemon's queue for a live session: the
@@ -554,6 +556,7 @@ impl Run {
             read_reports: HashSet::new(),
             delivery_teardown: None,
             queued_followup: None,
+            refused_claims: 0,
             wake_queued: false,
             live_ticket: None,
             background_wait: None,
@@ -760,6 +763,7 @@ impl Run {
                 .filter(|stamp| stamp.turn == turn)
                 .unwrap_or_else(|| self.stamp(turn)),
         );
+        self.refused_claims = 0;
         self.wait_completion = None;
         self.installing = None;
         self.pending_retry = None;
@@ -807,6 +811,16 @@ impl Run {
             self.queued_followup = Some((from, text.to_owned(), authority));
             text.len()
         }
+    }
+
+    /// The same for a text that was on its way already: it goes before what came later.
+    fn hold_first(&mut self, from: SessionId, text: &str, auth: Option<QueuedAuthority>) -> usize {
+        let later = self.queued_followup.take();
+        let grew = self.hold(from, text, auth);
+        later.map_or(grew, |(from, text, auth)| {
+            self.hold(from, &text, auth);
+            grew + 2
+        })
     }
 }
 
@@ -2113,7 +2127,7 @@ impl State {
                     Job::Resume(j) => {
                         // Bounded: each queued follow-up was capped when it
                         // was accepted, and the daemon budget covers the sum.
-                        self.queued_bytes += run.hold(j.from, &j.text, j.authority);
+                        self.queued_bytes += run.hold_first(j.from, &j.text, j.authority);
                     }
                     Job::Spawn(_) => {}
                     Job::Person(send) => send.refused("reservation_stale"),
@@ -2309,7 +2323,7 @@ impl State {
     }
 
     /// Holds a follow-up that was already accepted (so no cap applies: it
-    /// must not be lost).
+    /// must not be lost), before what came later.
     pub(crate) fn hold_accepted(
         &mut self,
         child: SessionId,
@@ -2318,7 +2332,7 @@ impl State {
         authority: Option<QueuedAuthority>,
     ) {
         if let Some(run) = self.runs.get_mut(&child) {
-            self.queued_bytes += run.hold(from, text, authority);
+            self.queued_bytes += run.hold_first(from, text, authority);
         }
     }
 
@@ -2890,11 +2904,14 @@ mod tests {
         // way round): the second finds the slot taken.
         st.push_job(root, resume(d, "first"), false);
         st.push_job(root, resume(d, "second"), false);
+        // One that came later is held already.
+        st.hold_followup(d, root, "third", Caps::UNBOUNDED, None)
+            .unwrap();
         assert_eq!(st.pump(root, 8, &reservation_issuer()).len(), 1);
         let (_, held, _) = st
             .take_followup(d)
             .expect("the second became a held follow-up");
-        assert_eq!(held, "second");
+        assert_eq!(held, "second\n\nthird");
         assert_eq!(st.queued_bytes, 0);
     }
 

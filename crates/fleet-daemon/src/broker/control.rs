@@ -286,12 +286,20 @@ impl Inner {
                 .trees
                 .get(&rec.root)
                 .is_some_and(|t| t.running >= cap || !t.queue.is_empty());
+            // A turn that the agent started itself counts as a turn of the run.
+            let row = self.sessions.live_row(child);
+            let own_turn = row.is_some_and(|row| row.state.is_busy());
             let snapshot = st.runs.get(&child).map(|r| {
+                let ending = r.settling || r.pending_end.is_some();
                 (
                     r.rec.generation,
                     r.rec.status,
-                    r.rec.phase,
-                    r.settling,
+                    match r.rec.phase {
+                        DelegationPhase::Idle if own_turn && !ending => DelegationPhase::Running,
+                        phase => phase,
+                    },
+                    // A message does not go before one that is held.
+                    r.settling || r.pending_end.is_none() && r.queued_followup.is_some(),
                     r.reservation.is_some(),
                 )
             });
@@ -301,7 +309,7 @@ impl Inner {
                 generation,
                 status,
                 phase,
-                settling,
+                waits_behind,
                 holds_slot,
             )) = snapshot
             {
@@ -349,7 +357,7 @@ impl Inner {
                             Delivery::BehindRun
                         }
                     }
-                    DelegationPhase::Idle if settling => {
+                    DelegationPhase::Idle if waits_behind => {
                         st.hold_followup(child, caller, &text, caps, authority.clone())?;
                         Delivery::BehindRun
                     }
@@ -561,7 +569,7 @@ impl Inner {
             Delivery::BehindRun => {
                 out["delivery"] = json!("queued_behind_current_run");
                 out["note"] = json!(
-                    "it will start the next run (generation) when the current one ends, and you will get a completion notice for each"
+                    "it starts after the turn that runs now, in this run if it is still open, else in the next run (generation); you will get a completion notice for each run"
                 );
                 out["status"] = json!(status.as_str());
                 out["phase"] = json!(phase.as_str());
@@ -583,7 +591,7 @@ impl Inner {
                         out["waiting_on"] = json!(DelegationWait::TreeConcurrency.limit());
                         out["queue_position"] = json!(p);
                     }
-                    None => out["delivery"] = json!("started"),
+                    None => out["delivery"] = json!("starting"),
                 }
             }
         }
