@@ -35,7 +35,7 @@ use fleet_harness::fake::{FakeConfig, FakeDriver};
 use fleet_harness::{EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec};
 use fleet_proc::Supervisor;
 use fleet_protocol::event::{EventBody, SubscriptionFilter};
-use fleet_protocol::request::CreateSession;
+use fleet_protocol::request::{CreateSession, SessionFilter};
 use fleet_protocol::{HandoffChange, PageRequest};
 use parking_lot::Mutex;
 use tempfile::TempDir;
@@ -1858,13 +1858,14 @@ async fn acp_fork_cannot_attach_a_parked_owners_native_id() {
 
 #[tokio::test]
 async fn acp_fork_checks_the_caller_before_the_agent_gets_the_request() {
-    for case in ["caller", "other session", "person", "unchanged"] {
+    for case in ["caller", "other session", "person", "source", "unchanged"] {
         Box::pin(acp_fork_while_the_agent_starts(case)).await;
     }
 }
 
 /// `case` names whose authority is lowered after Fleet admits the fork and
-/// before the new agent process answers `initialize`.
+/// before the new agent process answers `initialize`. A person forks in the
+/// cases "person" (another session is lowered) and "source".
 async fn acp_fork_while_the_agent_starts(case: &str) {
     let rig = acp_lifecycle_rig(ResumeWithFork).await;
     let sessions = &rig.kernel.sessions;
@@ -1883,7 +1884,7 @@ async fn acp_fork_while_the_agent_starts(case: &str) {
     let identity = fleet_daemon::ctx::ProcessIdentity { pid, start_time };
     let credentials = &rig.kernel.deps.credentials;
     let _binding = credentials.bind_process(pid, start_time, id, PermissionMode::Ask);
-    if case != "person" {
+    if !matches!(case, "person" | "source") {
         ctx.caller = Caller::Session(SessionCaller {
             session: Some(id),
             harness: Some(identity),
@@ -1909,6 +1910,11 @@ async fn acp_fork_while_the_agent_starts(case: &str) {
         match case {
             "caller" => credentials.lower_floor(identity, PermissionMode::Plan),
             "unchanged" => {}
+            "source" => {
+                let mode = Some(PermissionMode::Plan);
+                let edit = sessions.update_settings(id, Change::Keep, Change::Keep, mode, None);
+                edit.await.unwrap();
+            }
             _ => sessions.lower_an_authority_floor(),
         }
         std::fs::write(file("release-initialize"), b"").unwrap();
@@ -1916,6 +1922,12 @@ async fn acp_fork_while_the_agent_starts(case: &str) {
     if matches!(case, "person" | "unchanged") {
         assert!(result.is_ok(), "{case}: {result:?}");
         assert_eq!(forks_sent(), 1, "{case}");
+    } else if case == "source" {
+        let error = result.unwrap_err();
+        assert!(error.message.contains("lower permission mode"), "{error}");
+        let rows = sessions.list(SessionFilter::default(), PageRequest::default());
+        let rows = rows.await.unwrap().items;
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [id]);
     } else {
         let error = result.unwrap_err();
         assert_eq!(error.code, fleet_protocol::ErrorCode::Unauthorized);
