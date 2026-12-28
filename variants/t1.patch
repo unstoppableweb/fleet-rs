@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/open.rs
++++ b/crates/fleet-daemon/src/sessions/open.rs
+@@ -1527,7 +1527,7 @@
+         && reopen.is_none()
+         && let Some(hooks) = env.hooks()
+     {
+-        hooks.may_start_again(live.id);
++        let _ = hooks;
+     }
+     let removed = removal.is_cancelled();
+     let reopen_before_close = reopen.is_some();
