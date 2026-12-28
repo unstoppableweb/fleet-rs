@@ -10770,7 +10770,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     A start that is refused for another reason is tried again for five seconds. If the
     end of the run is on its way when this time is over, the sender is told at once.
     The follow-up of a waiting run then gives its slot back, so that a reopen keeps
-    the end, and the run ends with its own reason (`resume_retry_expired`).
+    the end, and the run ends with its own reason (`resume_retry_expired`). A new run
+    has no wait for that end, and a reopen would drop it. So it ends at once, with the
+    same reason and with the slot, which takes back a start that is stored.
     A new run is different when its start is in the store already: only an end with
     the same slot takes this start back. If its follow-up is then refused, it is held
     and keeps the slot. A second look decides: if the session is free, the follow-up

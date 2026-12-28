@@ -29053,6 +29053,51 @@ async fn a_new_run_with_a_stored_start_ends_when_it_is_refused() {
     rig.kernel.shutdown().await;
 }
 
+/// The start of run 2 is in the store, and an own turn refuses its follow-up. A second one is held.
+/// The session ends, and the time for the tries is over before the broker reads that end. The run
+/// ends with the reason of that end, also if the session is opened again first. Both are told.
+#[tokio::test]
+async fn a_new_run_out_of_time_ends_as_its_session_did() {
+    for (stop, reason) in [(false, "interrupted"), (true, "stopped")] {
+        eprintln!("a stop: {stop}");
+        let rig = Rig::new().await;
+        let busy = busy_followup_at_conflict_read(&rig, "first", false).await;
+        let (root, child) = (busy.parent, busy.child);
+        let inner = rig.inner();
+        let (finished, _done) = inner.gates.resume_finished.arm(child);
+        let (seen, handle) = inner.gates.end.arm(child);
+        let (_settling, commit) = inner.persist.before_settle.arm(child);
+        expiry_follow_up(&rig, root, child).await.unwrap();
+        if stop {
+            rig.kernel.sessions.stop(child).await.unwrap();
+        } else {
+            let exit = HarnessEvent::Exited { error: None };
+            rig.probe.sink(child).send(exit).await.unwrap();
+        }
+        mail_step("the end waits", seen).await.unwrap();
+        let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
+        wait_for("the exit", gone).await;
+        advance_retry_time(Duration::from_secs(6)).await;
+        busy.decide.send(()).unwrap();
+        mail_step("the time is over", finished).await.unwrap();
+        if !stop {
+            rig.resume(child).await;
+        }
+        commit.send(()).unwrap();
+        handle.send(()).unwrap();
+        let record = settled_record(&rig, root, child).await;
+        assert_eq!(record.generation, 2);
+        assert_eq!(record.reason.as_deref(), Some(reason));
+        wait_for_unsent(&rig, root, 2).await;
+        wait_for("no run and no slot", async || {
+            let stats = rig.kernel.broker.tree_stats(root);
+            ((stats.active, stats.running) == (0, 0)).then_some(())
+        })
+        .await;
+        rig.kernel.shutdown().await;
+    }
+}
+
 /// The time for the tries of a follow-up is over while the end of its run is on the way. Its slot
 /// goes back, so a reopen keeps that end. Two senders are told: this one, and one behind it.
 #[tokio::test]
