@@ -4562,6 +4562,7 @@ type InterruptProbe = Arc<Mutex<Option<tokio::sync::oneshot::Sender<InterruptAtt
 /// background clears and follow-up turns independently of user messages.
 #[derive(Debug, Default)]
 struct ControlledFake {
+    no_fork: std::sync::atomic::AtomicBool,
     refused_start: std::sync::OnceLock<Arc<Mutex<Option<TurnId>>>>,
     no_native: Mutex<bool>,
     driver: FakeDriver,
@@ -4596,6 +4597,7 @@ impl HarnessDriver for ControlledFake {
     }
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
         let mut caps = self.driver.capabilities(agent);
+        caps.fork &= !self.no_fork.load(Ordering::Relaxed);
         caps.speed |= *self.advertise_speed.lock();
         caps.endpoint_routing |= *self.advertise_routing.lock();
         caps.in_band_tools &= !*self.without_tool_grant.lock();
@@ -12966,6 +12968,7 @@ async fn cutover_outdated_followup_parks_neither_for_a_restart_nor_for_a_handoff
                     followups: Arc::default(),
                 })),
                 false,
+                None,
             ));
             let (result, ()) = tokio::join!(send, async {
                 if case == OutdatedPark::RestartCancelledAtDecision {
@@ -18222,8 +18225,9 @@ async fn a_send_that_opens_a_session_is_checked_again_when_authority_moves() {
             }
             drop(proceed);
         });
+        let send = Some(crate::sessions::Waits(None));
         let sent = sessions
-            .send_turn_with_dispatch_fence(&ctx, target, input, from, Some(guard), None, true)
+            .send_turn_with_dispatch_fence(&ctx, target, input, from, Some(guard), None, true, send)
             .await;
         if let Some(text) = refusal {
             let error = sent.unwrap_err();
@@ -23673,12 +23677,23 @@ fn refuse_retry_competitor(rig: &Rig, child: SessionId) {
 }
 
 /// A delegate that waits for its job, in a tree with no free slot: a text for it is queued.
-async fn queue_rig() -> (
+async fn queue_rig() -> QueueRig {
+    queue_rig_with(false).await
+}
+
+type QueueRig = (
     Rig,
     [SessionId; 3],
     tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
-) {
+);
+
+/// `codex`: the agent has no checkpoint, and `refused_start` names a start that it never showed.
+async fn queue_rig_with(codex: bool) -> QueueRig {
     let (rig, mut attempts) = Box::pin(retry_rig_with_option(1, false)).await;
+    if codex {
+        rig.probe.refused_start.get_or_init(Arc::default);
+        rig.probe.no_fork.store(true, Ordering::Relaxed);
+    }
     let root = rig.root().await;
     let job = "!background shell job";
     let child = retry_delegate(&rig, root, &mut attempts, job, 0).await;
@@ -24570,6 +24585,184 @@ async fn a_stop_goes_one_time_over_each_queue() {
         .unwrap();
     assert!(new.unwrap_err().not_sent, "no new text comes in");
     Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The store has the queued text before the agent. If the agent never gets it, the chat shows it.
+#[tokio::test]
+async fn a_queued_text_that_the_agent_never_got_is_in_the_chat() {
+    for (exits, codex) in [(false, false), (true, false), (true, true)] {
+        Box::pin(lose_a_saved_start(exits, codex)).await;
+    }
+}
+
+async fn lose_a_saved_start(exits: bool, codex: bool) {
+    let (rig, [_, child, holder], mut attempts) = Box::pin(queue_rig_with(codex)).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    queue_texts(&rig, child, &["first", "second"], &options).await;
+    let start = release_retry_holder(&rig, holder);
+    if exits {
+        let exit = HarnessEvent::Exited { error: None };
+        Box::pin(exit_in_start(&rig, &mut attempts, exit, start)).await;
+    } else {
+        rig.kernel.sessions.lose_next_submission_ack();
+        start.await;
+    }
+    // The refusal ends the run, so the second text does not go, as before.
+    let told = wait_for("both notices", async || {
+        let told = stored_notices(&rig, child, &["queued_send_not_sent"]).await;
+        (told.len() == 2).then_some(told)
+    })
+    .await;
+    for ((_, line), text) in told.iter().zip(["first", "second"]) {
+        assert!(line.starts_with("This message was not sent."), "{line}");
+        assert!(
+            line.ends_with(&format!("\n\n{text}")),
+            "exits {exits}: {line}"
+        );
+    }
+    assert!(attempts.try_recv().is_err(), "a text went by itself");
+    if !codex {
+        // The key is free: the same message goes now.
+        let again = person_text(&rig, child, "first", &options, true);
+        retry_dispatch(&mut attempts)
+            .await
+            .reply
+            .send(Ok(()))
+            .unwrap();
+        let again = again.await.unwrap();
+        assert!(
+            matches!(again, Ok(ResponseBody::TurnStarted { .. })),
+            "{again:?}"
+        );
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The store has a text before the agent. If the agent never gets it, its sender reads that.
+#[tokio::test]
+async fn a_text_that_did_not_go_is_refused_to_its_sender() {
+    use fleet_core::event::{Decision, DecisionEffect};
+
+    let (rig, mut attempts) = Box::pin(retry_rig_with_option(1, false)).await;
+    let sessions = &rig.kernel.sessions;
+    let ask = r#"!ask-async [{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
+    for first in ["hello", "!plan \"Do it\"", ask] {
+        let tab = Box::pin(rig.root_with("fake:chunks=1,plan=1")).await;
+        rig.person_writes(tab, first).await;
+        rig.actor_idle(tab).await;
+        let send = async || {
+            let open = sessions.detail(tab).await.unwrap().pending_approvals.pop();
+            let decision = match first {
+                "hello" => {
+                    let input = TurnInput::text("again");
+                    let sent = person_send_input(&rig, tab, input, true, false)
+                        .await
+                        .unwrap();
+                    return sent
+                        .map(|sent| assert!(matches!(sent, ResponseBody::TurnStarted { .. })));
+                }
+                _ if first == ask => Decision::Answered { text: "yes".into() },
+                _ => Decision::Selected {
+                    option: fleet_core::plan::IMPLEMENT.into(),
+                    effect: DecisionEffect::AllowOnce,
+                    message: None,
+                },
+            };
+            sessions.respond(tab, open.unwrap().id, decision).await
+        };
+        sessions.lose_next_submission_ack();
+        let error = Box::pin(send()).await.unwrap_err();
+        assert!(error.not_sent, "{first}: {error}");
+        // The key is free, and the plan and the question are open: the same step goes now.
+        Box::pin(send()).await.unwrap();
+    }
+
+    // A sender that is no person: Slack, the hosted chat, the schedule of an agent.
+    let tab = Box::pin(rig.root()).await;
+    sessions.lose_next_submission_ack();
+    let (ctx, input) = (RequestCtx::internal(), TurnInput::text("from Slack"));
+    let system = fleet_core::event::Provenance::System;
+    let sent = sessions.send_turn_as(&ctx, tab, input, system).await;
+    assert!(sent.unwrap_err().not_sent);
+
+    let root = Box::pin(rig.root()).await;
+    let child = retry_delegate(&rig, root, &mut attempts, "hello", 0).await;
+    settled_record(&rig, root, child).await;
+    let mut refuse = async |part: &str, blocks: usize| {
+        for attempt in 1..=2 {
+            eprintln!("{part}: attempt {attempt}");
+            let attempt = retry_dispatch(&mut attempts).await;
+            assert!(attempt.input.content.len() >= blocks, "{part}: no report");
+            attempt.reply.send(Err(HarnessError::Busy)).unwrap();
+        }
+    };
+    // A report is saved with the text, and the agent refuses two times.
+    let tab = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let other = Box::pin(rig.root()).await;
+    Box::pin(commit_test_report(rig.inner(), tab, other)).await;
+    rig.report(tab, other);
+    // Without this mark no report goes with a text, and then there is one try only.
+    let inner = rig.inner();
+    inner.interest_changed(&inner.state.lock(), tab);
+    let send = person_send_input(&rig, tab, TurnInput::text("again"), true, false);
+    refuse("the text with a report", 2).await;
+    assert!(send.await.unwrap().unwrap_err().not_sent);
+    // A follow-up is a run: the end of the turn ends it, one time.
+    let more = json!({"delegate": child, "message": "more"});
+    let refused = refuse("the follow-up", 1);
+    tokio::join!(rig.tool(root, "fleet_delegate_message", more), refused);
+    let ends = async |child| {
+        let results = settled_record(&rig, root, child).await.results;
+        rig.actor_idle(child).await; // Nobody stopped it.
+        let ends = results.iter().map(|end| (end.generation, end.status));
+        ends.collect::<Vec<_>>()
+    };
+    let (done, failed) = (DelegationStatus::Completed, DelegationStatus::Failed);
+    assert_eq!(ends(child).await, [(1, done), (2, failed)]);
+    // So is the first task of a delegate. It is no failed launch.
+    let first = json!({"agent": "fake:dispatch_gate=1", "prompt": "hello"});
+    let refused = refuse("the first task", 1);
+    let (new, ()) = tokio::join!(rig.tool(root, "fleet_delegate", first), refused);
+    let new = new["delegate"].as_str().unwrap().parse().unwrap();
+    assert_eq!(ends(new).await, [(1, failed)]);
+    assert!(attempts.try_recv().is_err(), "a third try");
+    Box::pin(lose_a_queued_compaction(&rig)).await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// A queued compaction ends with its turn, too. It has exactly one end.
+async fn lose_a_queued_compaction(rig: &Rig) {
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+    let (sessions, bus) = (&rig.kernel.sessions, rig.kernel.bus());
+    let tab = Box::pin(rig.root_with("fake:chunks=1,steer=1")).await;
+    let first = rig.send(tab, "!wait").await;
+    rig.finish_start_batch(tab, first).await;
+    let events = bus.subscribe(SubscriptionFilter::default(), None);
+    let request = crate::sessions::CompactRequest {
+        instructions: None,
+        confirm: false,
+        provenance: fleet_core::event::Provenance::Human,
+        guard: None,
+    };
+    let (turn, queued) = Box::pin(sessions.compact(tab, request)).await.unwrap();
+    assert!(queued);
+    sessions.lose_next_submission_ack();
+    sessions.steer(tab, TurnInput::text("end")).await.unwrap();
+    rig.turn_ended(tab, turn).await;
+    rig.actor_idle(tab).await;
+    let last = rig.send(tab, "hello").await;
+    let ends = Mutex::new(Vec::new());
+    let ended = |body: &EventBody| {
+        if let EventBody::Session { event, .. } = body
+            && event.session == tab
+            && let fleet_core::event::EventKind::TurnEnded { turn, .. } = event.kind
+        {
+            ends.lock().push(turn);
+        }
+        ends.lock().last() == Some(&last)
+    };
+    restart_event(&mut events.unwrap(), ended).await;
+    assert_eq!(*ends.lock(), [first, turn, last]);
 }
 
 /// Behind a start with no clear answer each text has its own limit. A turn that runs has none.
@@ -33220,7 +33413,8 @@ async fn agent_send(
     };
     let input = TurnInput::text(text);
     let sessions = &rig.kernel.sessions;
-    let sent = sessions.send_turn_with_dispatch_fence(ctx, to, input, from, None, None, true);
+    let send = Some(crate::sessions::Waits(None));
+    let sent = sessions.send_turn_with_dispatch_fence(ctx, to, input, from, None, None, true, send);
     Box::pin(sent).await.map(|(turn, _)| turn)
 }
 
@@ -34334,6 +34528,9 @@ async fn exit_in_start<T>(
         let (ended, settle) = rig.inner().gates.end.arm(id);
         rig.probe.sink(id).send(exit).await.unwrap();
         ended.await.unwrap();
+        if let Some(unseen) = rig.probe.refused_start.get() {
+            *unseen.lock() = Some(attempt.turn);
+        }
         let refused = Err(HarnessError::Closed.not_dispatched());
         attempt.reply.send(refused).unwrap();
         sessions.mail_actor_ended(id, &life).await;
