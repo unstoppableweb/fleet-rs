@@ -973,12 +973,17 @@ impl Inner {
         let write = tokio::spawn(async move {
             let _turn = inner.send_keys.lock(format!("unsent:{child}")).await;
             let line = {
-                let mut unsent = inner.unsent.lock();
-                let first = unsent.keys().find(|(id, _)| *id == child).copied();
-                first.and_then(|key| unsent.remove(&key))
+                let unsent = inner.unsent.lock();
+                let mut lines = unsent.iter().map(|(key, line)| (*key, line.clone()));
+                lines.find(|((id, _), _)| *id == child)
             };
-            if let Some(line) = line {
+            if let Some((key, line)) = line {
+                // A chat that closes takes nothing. A closed one does.
+                while inner.closing() && inner.sessions.is_live(child) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
+                inner.unsent.lock().remove(&key);
             }
         });
         let _ = tokio::time::timeout(PLACE_LIMIT, write).await;

@@ -135,6 +135,32 @@ impl PersonSend {
 }
 
 impl Broker {
+    /// A stop calls this before and after the chats close. The wait is 1 second each time.
+    pub(crate) async fn end_queued_texts(&self) {
+        let inner = &self.inner;
+        inner.reservation_issuer.write().take(); // From here no new text can come in.
+        {
+            let mut st = inner.state.lock();
+            for child in st.runs.keys().copied().collect::<Vec<_>>() {
+                st.cancel_waiting_person_sends(child, "Fleet stopped", |_| true);
+            }
+        }
+        let left = || {
+            let st = inner.state.lock();
+            let texts = st.person_receipts.values();
+            let starting = texts.filter(|text| text.verdict.borrow().is_none());
+            starting.count() + inner.unsent.lock().len()
+        };
+        let saved = tokio::time::timeout(Duration::from_secs(1), async {
+            while left() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        if saved.await.is_err() && inner.closing() {
+            tracing::warn!(texts = left(), "queued texts have no notice at the stop");
+        }
+    }
+
     pub(crate) async fn claim_slack_send(
         &self,
         (origin, account, command): (&str, &str, &str),
