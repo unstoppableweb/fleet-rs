@@ -244,10 +244,16 @@ pub(super) async fn act(client: Client, mailbox: Arc<Mailbox>, reads: Arc<Reads>
                 mailbox.push(target.refused("This worktree is being removed".to_owned(), true));
                 return;
             }
-            let why = explain(&error, &mailbox);
             let precondition = matches!(&error, ClientError::Daemon(error)
                 if error.code == fleet_protocol::ErrorCode::Conflict);
-            mailbox.push(target.refused(format!("Could not {what}: {why}"), precondition));
+            let message = if error.is_disconnected() {
+                format!(
+                    "Connection to fleetd lost. It is unclear whether it could {what}. Check before you try again."
+                )
+            } else {
+                format!("Could not {what}: {}", explain(&error, &mailbox))
+            };
+            mailbox.push(target.refused(message, precondition));
         }
     }
 }

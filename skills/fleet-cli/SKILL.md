@@ -688,8 +688,8 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   with your session and the server. This exception does not include `fleet mcp-server
   logout`, Canopy commands or other person-only commands. fleetd still refuses
   Remote Control and unverified callers. Never enable the setting yourself.
-- There are no idempotency keys on the CLI (the MCP tools have them). Re-running
-  `fleet project add` for the same path creates a second project, so list first.
+- On the CLI, only `fleet session send` takes an idempotency key (`--idempotency-key`).
+  Re-running `fleet project add` for the same path creates a second project, so list first.
 - Output on `--wait`: assistant text streams to stdout; tool calls, approval
   notices and diagnostics go to stderr. Keep them apart when you capture.
 

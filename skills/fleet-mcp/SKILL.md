@@ -1228,10 +1228,15 @@ use `next_turn: true` (not for Claude), `fleet_session_wait`, `fleet_session_ste
 may have been applied: check state first). If the daemon cannot be reached the message
 says to check `fleetd` and `FLEET_HOME`.
 
-Mutating tools accept `idempotency_key` (a short unique string, 1 to 128 bytes). Reuse the
-same key to retry after a timeout or lost connection: the daemon replays the first outcome
-instead of repeating the action (`fleet_project_add` twice with one key returns the same
-project). A different key means a new action, so do not generate fresh keys on retries.
+After a timeout or a lost connection, look at the state first: Fleet may have done the action
+or may still do it. `idempotency_key` (a short unique string, 1 to 128 bytes) makes a repeat
+safe for `fleet_project_add`, `fleet_worktree_create`, `fleet_worktree_reuse`,
+`fleet_worktree_recycle`, `fleet_session_create`, and `fleet_session_send` when it starts or
+queues a turn. Reuse the key of the first call: the daemon replays the first outcome instead of
+repeating the action (`fleet_project_add` twice with one key returns the same project). A
+different key means a new action, so do not generate fresh keys on retries. With the other tools
+that take a key, a repeat acts again: a second steer adds its text again, and a second interrupt
+can cut a newer turn.
 Ordinary `fleet_session_send` calls do not replay refusals by key. Check the
 current harness and pending switch before sending again.
 
