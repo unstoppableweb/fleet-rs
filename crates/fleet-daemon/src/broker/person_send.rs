@@ -41,12 +41,13 @@ pub(super) struct PersonSendReceipt {
 }
 
 impl PersonSendReceipt {
-    fn queue_position(&self, child: SessionId, state: &super::state::State) -> Option<u32> {
+    fn queue_position(&self, child: SessionId, request: &[u8; 32], state: &State) -> Option<u32> {
         let root = state.runs.get(&child)?.rec.root;
         let position = state.trees.get(&root)?.queue.iter().position(
             |job| matches!(job, Job::Person(send) if send.receipt.wake.turn == self.wake.turn),
         )?;
-        self.queued.store(true, Ordering::Relaxed);
+        // Another request with this key never reads `queued`.
+        (self.wake.request == *request).then(|| self.queued.store(true, Ordering::Relaxed))?;
         u32::try_from(position + 1).ok()
     }
 
@@ -89,6 +90,13 @@ impl PersonSend {
     pub(super) fn refused(&self, reason: &str) {
         let reason = format!("send_cancelled: {reason}");
         self.end(Err(ServiceError::conflict(reason).not_sent()));
+        if let Some(inner) = self.inner.upgrade() {
+            let child = self.generation.child;
+            tokio::spawn(async move {
+                let _place = inner.start_place(child).await;
+                inner.show_unsent(child).await;
+            });
+        }
     }
 
     fn end(&self, sent: ServiceResult<TurnId>) {
@@ -96,7 +104,11 @@ impl PersonSend {
             && self.receipt.queued.load(Ordering::Relaxed)
             && let Some(inner) = self.inner.upgrade()
         {
-            let why = error.message.trim_start_matches("send_cancelled: ");
+            let own = error.message.strip_prefix("send_cancelled: ");
+            let why = match own {
+                None if !self.input.attachments.is_empty() => "an error at its start",
+                _ => own.unwrap_or(&error.message),
+            };
             let first = if error.not_sent {
                 NOT_SENT
             } else {
@@ -111,7 +123,8 @@ impl PersonSend {
                     line = line + "\n" + text;
                 }
             }
-            inner.tell_unsent(self.generation.child, line);
+            let key = (self.generation.child, self.receipt.wake.turn);
+            inner.unsent.lock().insert(key, line);
         }
         self.receipt.remember(sent);
     }
@@ -372,7 +385,7 @@ impl Broker {
                 }
                 let position = ctx
                     .queued_turn_replies
-                    .then(|| receipt.queue_position(child, state))
+                    .then(|| receipt.queue_position(child, &fingerprint, state))
                     .flatten();
                 return Some((Arc::clone(receipt), position));
             }
@@ -504,7 +517,7 @@ impl Broker {
                     };
                 let position = ctx
                     .queued_turn_replies
-                    .then(|| receipt.queue_position(child, &state))
+                    .then(|| receipt.queue_position(child, &fingerprint, &state))
                     .flatten();
                 (receipt, launched, position)
             };
@@ -669,7 +682,9 @@ impl Inner {
             cancel: self.deps.shutdown.child_token(),
             ..RequestCtx::internal()
         };
-        let sent = self
+        // Its notice comes before the next start and before the notices of younger texts.
+        let _place = self.start_place(child).await;
+        let sent = Arc::clone(&self)
             .send_person(
                 (&ctx, send.origin),
                 attempt,
@@ -679,6 +694,7 @@ impl Inner {
             )
             .await;
         send.end(sent);
+        self.show_unsent(child).await;
     }
 
     async fn send_person(

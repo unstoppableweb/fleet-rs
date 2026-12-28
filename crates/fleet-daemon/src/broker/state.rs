@@ -2220,7 +2220,9 @@ impl State {
     /// Removes and returns the queued job of `owner`, if any.
     pub(crate) fn take_queued(&mut self, root: SessionId, owner: SessionId) -> Option<Job> {
         let tree = self.trees.get_mut(&root)?;
-        let at = tree.queue.iter().position(|j| j.owner() == owner)?;
+        // A text of the person ends with the run, and says so.
+        let run = |j: &Job| j.owner() == owner && !matches!(j, Job::Person(_));
+        let at = tree.queue.iter().position(run)?;
         let job = tree.queue.remove(at)?;
         self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
         Some(job)
@@ -2255,7 +2257,7 @@ impl State {
             }
             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
             match job {
-                Job::Person(send) => send.refused("the session tree was stopped"),
+                Job::Person(send) => send.refused("a stop of the session tree was requested"),
                 Job::Wake { .. } => {}
                 other => doomed.push(other),
             }

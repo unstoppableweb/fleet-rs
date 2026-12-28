@@ -45,6 +45,7 @@ use crate::scheduled::{
     short_retry_delay,
 };
 use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd, TurnEndSource};
+use crate::worktrees::ledger::KeyGuard;
 
 /// Longest failure reason kept in a record, in characters.
 const MAX_REASON_CHARS: usize = 300;
@@ -61,6 +62,8 @@ pub(super) const CUT: [&str; 3] = [DAEMON_RESTARTED, "daemon_restarted_tried", "
 /// Rows read per store query while recovering; recovery pages through all.
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
+/// How long a chat that hangs holds up the next start or notice of a queued text.
+const PLACE_LIMIT: Duration = Duration::from_secs(5);
 const REPORT_REOPEN_READ_BUDGET: Duration = Duration::from_secs(5);
 const REPORT_READ_RETRY_MIN: Duration = Duration::from_millis(100);
 const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);
@@ -958,21 +961,27 @@ impl Inner {
         true
     }
 
-    /// Shows a queued text that did not go in the chat of `child`, in the order of the calls.
-    pub(super) fn tell_unsent(self: &Arc<Self>, child: SessionId, line: String) {
-        self.unsent.lock().push((child, line));
+    /// The start of a queued text and each notice of one: one at a time for each delegate.
+    pub(super) async fn start_place(&self, child: SessionId) -> Option<KeyGuard> {
+        let place = self.send_keys.lock(format!("start:{child}"));
+        tokio::time::timeout(PLACE_LIMIT, place).await.ok()
+    }
+
+    /// Shows the oldest queued text of `child` that did not go. Only the wait has a limit.
+    pub(super) async fn show_unsent(self: &Arc<Self>, child: SessionId) {
         let inner = Arc::clone(self);
-        tokio::spawn(async move {
+        let write = tokio::spawn(async move {
             let _turn = inner.send_keys.lock(format!("unsent:{child}")).await;
             let line = {
                 let mut unsent = inner.unsent.lock();
-                let at = unsent.iter().position(|(id, _)| *id == child);
-                at.map(|at| unsent.remove(at).1)
+                let first = unsent.keys().find(|(id, _)| *id == child).copied();
+                first.and_then(|key| unsent.remove(&key))
             };
             if let Some(line) = line {
                 inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
             }
         });
+        let _ = tokio::time::timeout(PLACE_LIMIT, write).await;
     }
 
     pub(super) fn reconcile_retry(self: &Arc<Self>, child: SessionId) {
@@ -2545,7 +2554,9 @@ impl Inner {
         }
         // No slot could start a queued text of the person now: say it with the true reason.
         let why = match record.reason.as_deref() {
-            Some("interrupted") => "the turn was interrupted".into(),
+            Some("interrupted") if status == DelegationStatus::Stopped => {
+                "the turn was interrupted".into()
+            }
             Some("background_wait_timeout") => "the wait of the delegate ran out".into(),
             _ if status == DelegationStatus::Stopped => "the delegate was stopped".into(),
             Some(reason) => format!("the run of the delegate ended: {reason}"),
