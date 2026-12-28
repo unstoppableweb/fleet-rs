@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1993,7 +1993,7 @@ impl State {
+             run.wake_operation = None;
+             run.wake_undo = None;
+             // The end of the run tells the sender of a start that it took back.
+-            if !run.settling && (run.wait_completion.is_none() || run.retry_wait.is_some()) {
++            if (run.wait_completion.is_none() || run.retry_wait.is_some()) {
+                 run.retry_sender = None;
+             }
+             let root = run.rec.root;

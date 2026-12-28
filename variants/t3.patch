@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2515,7 +2515,7 @@ impl Inner {
+             if let Some(run) = st.runs.get(&child)
+                 && let Some((_, sender)) = &run.retry_sender
+             {
+-                self.fail_unsent(child, &sender.followups);
++                let _ = sender;
+             }
+         }
+         st.waiting.remove(&child);

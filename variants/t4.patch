@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2100,9 +2100,6 @@ impl State {
+                                 },
+                             );
+                         }
+-                        Job::Resume(j) if j.authority.is_some() => {
+-                            run.retry_sender = j.authority.clone().map(|auth| (j.from, auth));
+-                        }
+                         Job::Resume(_) | Job::Person(_) => {}
+                     }
+                     tree.running += 1;

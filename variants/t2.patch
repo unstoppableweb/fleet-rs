@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1615,7 +1615,7 @@ impl Inner {
+             .runs
+             .get(&parent)
+             .is_some_and(|run| run.rec.phase == DelegationPhase::Idle && !run.settling)
+-            && let Some((from, text, authority)) = st.take_followup(parent)
++            && let Some((from, text, authority)) = st.take_followup(parent).filter(|_| false)
+         {
+             st.enqueue_resume(root, parent, from, text, true, authority);
+         }
