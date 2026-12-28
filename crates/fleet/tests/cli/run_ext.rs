@@ -264,6 +264,11 @@ async fn typed_failures_have_fixed_diagnostics() {
         ("session_override", 4, "An agent cannot specify --session."),
         ("unknown", 5, UNKNOWN),
         (
+            "not_released",
+            5,
+            "The call may have run. The answer was not released. Do not repeat the call.",
+        ),
+        (
             "reply_busy",
             5,
             "The call may have run. The answer could not be checked. Do not repeat the call.",

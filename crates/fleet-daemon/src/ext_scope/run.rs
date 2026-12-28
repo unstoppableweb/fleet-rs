@@ -1,7 +1,10 @@
 use fleet_protocol::request::{ExtensionAction as Action, RunExtension};
 use fleet_protocol::response::{ExtensionOutcome as Outcome, ExtensionTool};
 
-use super::{Arc, ErrorCode, Instant, Kernel, Package, RequestCtx, Value, WorkerError, json};
+use super::{
+    Arc, CallerCheck, Context, ErrorCode, Instant, Kernel, Package, Poll, ReleaseGate, RequestCtx,
+    Scope, Target, Value, WorkerError, json,
+};
 use crate::error::UnsentCause;
 
 impl Kernel {
@@ -9,7 +12,7 @@ impl Kernel {
         self: &Arc<Self>,
         ctx: &RequestCtx,
         request: RunExtension,
-        received: Instant,
+        received: Option<Instant>,
     ) -> (Outcome, Audit) {
         let list = matches!(request.action, Action::List);
         let (phase, name, tool, args) = match request.action {
@@ -23,9 +26,13 @@ impl Kernel {
         };
         let mut audit = Audit {
             caller: ctx.caller.kind(),
-            session: None,
+            target: None,
+            scope: None,
             phase,
             result: "abandoned",
+        };
+        let Some(received) = received else {
+            return (Outcome::Busy, audit);
         };
         let target = self
             .extension_target_at(ctx, request.session, received, tool.is_none())
@@ -36,7 +43,14 @@ impl Kernel {
             Ok(target) => self
                 .admit_package(ctx, target, &name, tool, &args, Self::pinned)
                 .await
-                .inspect(|_| audit.session = Some(target.id))
+                .inspect(|package| {
+                    audit.target = Some(target);
+                    audit.scope = match package {
+                        Package::Absent => None,
+                        Package::Tools(_, scope) => Some(scope.clone()),
+                        Package::Call(call) => Some(call.scope.clone()),
+                    };
+                })
                 .map_err(|error| match (error.code, error.unsent_cause) {
                     (ErrorCode::Unauthorized, _) => Outcome::Refused,
                     (ErrorCode::InvalidRequest, _) => Outcome::InvalidInput,
@@ -48,14 +62,14 @@ impl Kernel {
         let outcome = match read {
             Err(outcome) => outcome,
             Ok(package) if list => Outcome::Extensions {
-                extensions: matches!(package, Package::Tools(_))
+                extensions: matches!(package, Package::Tools(..))
                     .then_some(name)
                     .into_iter()
                     .collect(),
                 temporary: true,
             },
             Ok(Package::Absent) => Outcome::Refused,
-            Ok(Package::Tools(tools)) => Outcome::Tools {
+            Ok(Package::Tools(tools, _)) => Outcome::Tools {
                 tools: tools
                     .into_iter()
                     .map(|tool| ExtensionTool {
@@ -68,7 +82,7 @@ impl Kernel {
             },
             Ok(Package::Call(call)) => match self.extension_workers().await {
                 Ok(pool) => pool
-                    .invoke(self, ctx, call)
+                    .invoke(self, ctx, *call)
                     .await
                     .map_or_else(|error| failure(&error), reply),
                 Err(error) => failure(&error),
@@ -80,12 +94,66 @@ impl Kernel {
 
 pub(crate) struct Audit {
     caller: &'static str,
-    session: Option<fleet_core::SessionId>,
+    target: Option<Target>,
+    scope: Option<Arc<Scope>>,
     phase: &'static str,
     result: &'static str,
 }
 
 impl Audit {
+    #[cfg(test)]
+    pub(crate) async fn partial(&self) {
+        if let Some(target) = self.target {
+            super::tests::socket::PARTIAL.pause(target.id).await;
+        }
+    }
+
+    pub(crate) async fn release<T>(
+        &self,
+        kernel: &Kernel,
+        ctx: &RequestCtx,
+        outcome: &Outcome,
+        mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> Result<T, Outcome> {
+        let call = match outcome {
+            Outcome::Result { .. } => true,
+            Outcome::Tools { .. } | Outcome::Extensions { .. } => false,
+            _ => return Ok(std::future::poll_fn(write).await),
+        };
+        let target = self.target.ok_or(if call {
+            Outcome::NotReleased
+        } else {
+            Outcome::Refused
+        })?;
+        let empty = ReleaseGate::default();
+        let scope = self.scope.as_deref().map_or(&empty, |scope| &scope.release);
+        let check = CallerCheck {
+            kernel,
+            ctx,
+            target,
+            scope,
+        };
+        #[cfg(test)]
+        let mut pause = Some(Box::pin(super::tests::socket::FIRST_BYTE.pause(target.id)));
+        check
+            .run(|cx| {
+                #[cfg(test)]
+                if let Some(wait) = pause.as_mut() {
+                    std::task::ready!(wait.as_mut().poll(cx));
+                    pause = None;
+                }
+                write(cx)
+            })
+            .await
+            .map_err(|error| {
+                if call {
+                    Outcome::NotReleased
+                } else {
+                    failure(&error)
+                }
+            })
+    }
+
     pub(crate) fn delivered(mut self, outcome: &Outcome) {
         self.result = match outcome {
             Outcome::Result { is_error: true, .. } => "tool_error",
@@ -103,8 +171,12 @@ impl Audit {
 
 impl Drop for Audit {
     fn drop(&mut self) {
-        let session = self.session.map(tracing::field::display);
+        let session = self.target.map(|target| tracing::field::display(target.id));
         tracing::info!(target: "fleet::audit", caller = self.caller, session, phase = self.phase, result = self.result, "run_extension");
+        #[cfg(test)]
+        if let Some(target) = self.target {
+            super::tests::socket::RECORDED.signal(target.id);
+        }
     }
 }
 

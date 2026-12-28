@@ -47,7 +47,6 @@ tokio::task_local! {
 }
 
 /// A message queued for a connection's writer.
-#[derive(Debug)]
 pub(super) enum Outbound {
     /// Anything that is not a durable event (responses, deltas, goodbye).
     Message(Box<ServerMessage>),
@@ -60,8 +59,16 @@ pub(super) enum Outbound {
     },
 }
 
-#[derive(Debug)]
+#[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+pub(super) struct ExtensionReply {
+    pub(super) shared: Arc<super::Shared>,
+    pub(super) ctx: crate::ctx::RequestCtx,
+    pub(super) audit: crate::ext_scope::Audit,
+}
+
 pub(super) struct RunToolReply {
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(super) extension: Option<Box<ExtensionReply>>,
     pub(super) list: Option<crate::kernel::LocalReadGuard>,
     pub(super) reply: Response,
     pub(super) caller: Caller,
@@ -265,6 +272,14 @@ async fn flush(
     let write = async {
         let mut count = 0;
         if let Some((reply, codec)) = check {
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            let extension = reply.extension.take();
+            #[cfg(all(
+                test,
+                feature = "ext-host",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            let split = extension.is_some();
             // The socket may wait before it accepts the first byte.
             let mut write = |cx: &mut Context<'_>| {
                 #[cfg(all(test, unix))]
@@ -273,8 +288,43 @@ async fn flush(
                         .try_with(|probe| probe.borrow_mut()(cx))
                         .unwrap_or(std::task::Poll::Ready(()))
                 );
+                #[cfg(all(
+                    test,
+                    feature = "ext-host",
+                    any(target_os = "linux", target_os = "macos")
+                ))]
+                let buf = if split { &buf[..1] } else { &buf[..] };
                 Pin::new(&mut *sock).poll_write(cx, buf)
             };
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            if let Some(extension) = extension {
+                use fleet_protocol::ResponseBody::ExtensionOutcome;
+                let ExtensionReply { shared, ctx, audit } = *extension;
+                let Ok(ExtensionOutcome(outcome)) = &reply.reply.result else {
+                    unreachable!()
+                };
+                let first = tokio::select! {
+                    biased;
+                    () = shared.stop.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+                    result = audit.release(&shared.kernel, &ctx, outcome, write) => result,
+                };
+                match first {
+                    Ok(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(written) => {
+                        #[cfg(test)]
+                        audit.partial().await;
+                        sock.write_all(&buf[written?..]).await?;
+                        audit.delivered(outcome);
+                        return Ok(());
+                    }
+                    Err(status) => {
+                        let response = Response::ok(reply.reply.id, ExtensionOutcome(status));
+                        buf.clear();
+                        encode_or_substitute(buf, codec, &Outbound::response(response));
+                        return sock.write_all(buf).await;
+                    }
+                }
+            }
             let result = if let Some(list) = &mut reply.list {
                 list.guarded(&reply.sessions, &reply.caller, reply.generation, write)
                     .await
@@ -332,6 +382,19 @@ async fn append(
         flush(sock, buf, limit, None).await?;
     }
     let mut msg = accounts.project(msg);
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    if let Outbound::RunTool(reply) = &mut msg
+        && reply.extension.is_some()
+    {
+        encode_message_into(
+            buf,
+            codec,
+            &ServerMessageRef::Response(&reply.reply),
+            MAX_FRAME_LEN,
+        )
+        .map_err(io::Error::other)?;
+        return flush(sock, buf, limit, Some((reply, codec))).await;
+    }
     encode_or_substitute(buf, codec, &msg);
     if let Outbound::RunTool(reply) = &mut msg {
         return flush(sock, buf, limit, Some((reply, codec))).await;

@@ -3538,12 +3538,14 @@ that harness is gone or at its usage limit and costs no model call.
     itself pass. The contract tests hold the table to the plan's list for
     every method, and send every person-only method over a real socket.
   - *Extension requests.* The protocol catalog includes `run_extension`.
-    The daemon omits it from every `Welcome`, even with `ext-host`.
+    Only a Linux or macOS daemon with `ext-host` advertises it, and only
+    to a local GUI or CLI client classified as a person or a session.
     Clients must check the manifest on their connection before use.
     If a valid `run_extension` request reaches kernel dispatch while the
     daemon accepts work, the kernel returns `Unauthorized`.
     It does not consult consent, reserve a place or start a worker.
-    This separates wire compatibility from permission to run code.
+    The local socket checks policy before it routes a request to the
+    extension service. The manifest grants no permission to run code.
 
     The request has an optional target `session` and one `action`.
     `list` and `tools` are reads. `tools` names an extension.
@@ -11860,7 +11862,7 @@ and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
-It does not start with Fleet. No client can dispatch a call in this phase.
+It does not start with Fleet. Discovery does not start it either.
 The default build and install do not include it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
@@ -11873,8 +11875,8 @@ worker from an earlier install or enable its use.
 
 **Extension CLI.** `fleet run ext` uses one connection to a running daemon
 in the selected home. It requires `run_extension` in that connection's
-manifest, even if the manifest is empty. The socket does not yet advertise
-the method. Valid commands therefore exit 3 with this daemon. The CLI never
+manifest, even if the manifest is empty. Without the method, a valid command
+exits 3. The CLI never
 starts a daemon, tries another home, uses MCP or repeats a request.
 
 With no arguments, list approved extensions. With one extension ID, list
@@ -11893,8 +11895,8 @@ after submission, discovery exits 3. A call exits 5 because the tool may
 have run. Never use error text to decide whether a call ran.
 
 **Extension admission.** On Linux and macOS, the same feature adds a daemon
-service for discovery and tool calls. The socket does not advertise or accept
-`run_extension`. Direct kernel requests also remain closed. The service binds
+service for discovery and tool calls. Only the local socket can use it.
+Direct kernel requests remain closed. The service binds
 one caller kind to one session ID, process identity and live generation.
 
 | Check | Rule |
@@ -11938,7 +11940,8 @@ Discovery uses the same caller and selection checks. It starts no worker.
 An eligible caller can get an empty list if no approved probe is available.
 Read tool names, descriptions and object schemas only from the verified
 manifest. Allow up to 32 tools and 16 KiB per schema. Check the activation
-again before returning the metadata. A list grants no right to call a tool.
+again before returning the metadata. Check the session selection number
+even for an empty list. A list grants no right to call a tool.
 
 **Extension queue.** One daemon service owns the worker pool. Before a read,
 reserve one of 32 waiting places and one of 16 for the extension across all
@@ -11954,7 +11957,9 @@ After the read, charge only the component and argument bytes. Return the
 place at handoff, but keep the byte charge until the job ends. A refusal
 returns both.
 
-Use the receipt time for the request deadline. Allow up to 5 seconds for
+Start the deadline at socket receipt, before the connection and daemon
+request permits. If either permit is unavailable, return `Busy` without
+starting a task. Do not use the generic request timeout. Allow up to 5 seconds for
 discovery or 60 seconds for a call. Use a shorter client limit if present.
 The target lookup, package read and all waits use this same deadline.
 Check it before submitting the read and before returning the admission.
@@ -12002,8 +12007,15 @@ Return tool text with a flag for a tool error. Use fixed text for a trap or
 an oversized reply. Mark data as temporary. After the first `invoke` byte,
 report an unknown result if the caller loses permission or the reply is
 missing or invalid. Distinguish a busy reply check from a busy admission.
+Send the response in a separate frame through the guarded writer. Before
+each attempt to write its first byte, check the caller, root, target,
+activation and deadline again. This includes tool errors. If the check
+fails, discard the frame. For discovery, send a refusal or a busy status.
+For a tool result, send `NotReleased` (exit 5). Do not repeat the call.
+After the first byte, finish that frame or disconnect.
 Write one final audit record when the caller gets the answer or Fleet gives
-up the request. Record a discarded answer as abandoned, not delivered.
+up the request. Count delivery only after the complete frame write.
+Record a discarded answer as abandoned, not delivered.
 Include the caller kind, phase and result. Include a session ID only after
 admission proves the target. Do not log input, output, credentials or
 unchecked names.

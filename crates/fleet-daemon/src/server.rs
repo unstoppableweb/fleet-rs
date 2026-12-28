@@ -64,6 +64,8 @@ mod files;
 #[cfg(any(unix, windows))]
 mod handshake;
 #[cfg(any(unix, windows))]
+const EXTENSION_SOCKET: bool = false;
+#[cfg(any(unix, windows))]
 mod idle;
 #[cfg(any(unix, windows))]
 mod peer;
@@ -92,15 +94,15 @@ tokio::task_local! {
     any(target_os = "linux", target_os = "macos")
 ))]
 impl Server {
-    pub(crate) fn extension_test_stream(&self, pid: Option<u32>) -> Stream {
-        let (client, server) = Stream::pair().unwrap();
+    pub(crate) fn extension_test_stream(&self, pid: Option<u32>) -> std::io::Result<Stream> {
+        let (client, server) = Stream::pair()?;
         let shared = Arc::clone(&self.inner.shared);
         let guard = ConnGuard::new(&shared.metrics);
         let id = shared
             .next_conn
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tokio::spawn(EXTENSION_TEST_PID.scope(pid, conn::serve(shared, server, id, guard)));
-        client
+        Ok(client)
     }
 }
 #[cfg(any(unix, windows))]

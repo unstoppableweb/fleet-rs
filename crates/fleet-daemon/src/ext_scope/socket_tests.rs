@@ -13,6 +13,16 @@ use super::*;
 use crate::server::{Server, ServerOptions};
 
 const CODECS: [Codec; 2] = [Codec::Json, Codec::MessagePack];
+pub(crate) static FIRST_BYTE: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(crate) static PARTIAL: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(crate) static RECORDED: LazyLock<Gate> = LazyLock::new(Gate::default);
+pub(crate) static ERROR: LazyLock<Switch> = LazyLock::new(Switch::default);
+static INVOKES: LazyLock<Mutex<std::collections::HashMap<SessionId, usize>>> =
+    LazyLock::new(Mutex::default);
+
+pub(crate) fn count_invoke(id: SessionId) {
+    *INVOKES.lock().entry(id).or_default() += 1;
+}
 
 struct Lab {
     rig: Fixture,
@@ -38,9 +48,16 @@ impl Lab {
         let child = Self::process();
         *rig.driver.pid.lock() = child.id();
         rig.create(kind, mode, None).await;
-        let server = Server::bind(rig.kernel.clone(), ServerOptions::default())
-            .await
-            .unwrap();
+        let server = Server::bind(
+            rig.kernel.clone(),
+            ServerOptions {
+                max_in_flight: 1,
+                max_requests: 1,
+                ..ServerOptions::default()
+            },
+        )
+        .await
+        .unwrap();
         Self { rig, server, child }
     }
 
@@ -48,6 +65,15 @@ impl Lab {
         let lab = Self::new(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
         install_probe(&lab.rig).await;
         lab
+    }
+
+    fn worker(&self) {
+        self.rig
+            .kernel
+            .queue()
+            .workers
+            .set(crate::ext_worker::tests::built())
+            .unwrap();
     }
 
     async fn connect(
@@ -58,10 +84,12 @@ impl Lab {
         session: bool,
         remote: bool,
     ) -> Wire {
-        let stream = self.server.extension_test_stream(pid);
+        let stream = self.server.extension_test_stream(pid).unwrap();
         let mut wire = Wire {
             frames: Framed::new(stream, ClientCodec::new(codec)),
             advertised: false,
+            markers: Vec::new(),
+            deadline_ms: None,
         };
         wire.send(ClientMessage::Hello(Hello {
             protocol: ProtocolRange::CURRENT,
@@ -90,15 +118,42 @@ impl Lab {
                 proof: Proof::compute(credential.secret(), nonce),
             }
         });
-        wire.send(ClientMessage::Auth(Auth {
+        let auth = Auth {
             proof: Proof::compute(token.trim().as_bytes(), nonce),
             session,
             remote: remote.then(|| RemoteProof {
                 proof: deps.remote_secret.proof(nonce),
                 controller: None,
             }),
-        }))
-        .await;
+        };
+        wire.markers.push(token.trim().to_string());
+        wire.markers.push(
+            serde_json::to_value(auth.proof)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .into(),
+        );
+        if let Some(session) = &auth.session {
+            wire.markers.push(
+                serde_json::to_value(session.proof)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .into(),
+            );
+            let credential = self
+                .rig
+                .driver
+                .credential
+                .lock()
+                .as_ref()
+                .unwrap()
+                .to_env_value();
+            wire.markers
+                .push(credential.split_once('.').unwrap().1.to_string());
+        }
+        wire.send(ClientMessage::Auth(auth)).await;
         let ServerMessage::Welcome(welcome) = wire.recv().await else {
             panic!("welcome")
         };
@@ -126,6 +181,8 @@ impl Lab {
 struct Wire {
     frames: Framed<UnixStream, ClientCodec>,
     advertised: bool,
+    markers: Vec<String>,
+    deadline_ms: Option<u64>,
 }
 
 impl Wire {
@@ -148,8 +205,9 @@ impl Wire {
         action: ExtensionAction,
     ) -> ExtensionOutcome {
         let body = RequestBody::RunExtension(RunExtension { session, action });
-        self.send(ClientMessage::Request(Request::new(7, body)))
-            .await;
+        let mut request = Request::new(7, body);
+        request.meta.deadline_ms = self.deadline_ms;
+        self.send(ClientMessage::Request(request)).await;
         let ServerMessage::Response(reply) = self.recv().await else {
             panic!("response")
         };
@@ -164,13 +222,12 @@ impl Wire {
     }
 
     async fn refused(&mut self, session: Option<SessionId>) {
+        self.reject(session, ExtensionOutcome::Refused).await;
+    }
+
+    async fn reject(&mut self, session: Option<SessionId>, expected: ExtensionOutcome) {
         for action in [ExtensionAction::List, tools(), probe_call()] {
-            assert!(matches!(
-                self.request(session, action).await,
-                ExtensionOutcome::Refused
-                    | ExtensionOutcome::MissingSession
-                    | ExtensionOutcome::SessionOverride
-            ));
+            assert_eq!(self.request(session, action).await, expected);
         }
     }
 
@@ -214,7 +271,18 @@ async fn direct_person_needs_a_target_and_neither_bridge_qualifies() {
                 .refused(Some(lab.rig.id))
                 .await;
         }
-        lab.person(codec, ClientKind::Cli).await.refused(None).await;
+        let mut person = lab.person(codec, ClientKind::Cli).await;
+        person.reject(None, ExtensionOutcome::MissingSession).await;
+        lab.connect(
+            codec,
+            ClientKind::Cli,
+            Some(std::process::id()),
+            true,
+            false,
+        )
+        .await
+        .refused(Some(lab.rig.id))
+        .await;
     }
     assert!(lab.rig.kernel.queue().workers.get().is_none());
     lab.finish().await;
@@ -223,6 +291,7 @@ async fn direct_person_needs_a_target_and_neither_bridge_qualifies() {
 #[tokio::test]
 async fn direct_app_and_terminal_can_select_a_live_target() {
     let lab = Lab::ready().await;
+    lab.worker();
     for codec in CODECS {
         for kind in [ClientKind::Gui, ClientKind::Cli] {
             lab.person(codec, kind)
@@ -237,9 +306,12 @@ async fn direct_app_and_terminal_can_select_a_live_target() {
 #[tokio::test]
 async fn claude_cli_can_use_its_own_session() {
     let lab = Lab::ready().await;
+    lab.worker();
     for codec in CODECS {
         let mut agent = lab.agent(codec).await;
-        agent.refused(Some(lab.rig.id)).await;
+        agent
+            .reject(Some(lab.rig.id), ExtensionOutcome::SessionOverride)
+            .await;
         agent.allowed(None).await;
     }
     lab.finish().await;
@@ -306,6 +378,7 @@ async fn plan_is_refused_even_with_consent() {
 #[tokio::test]
 async fn delegate_uses_its_own_proofs_and_not_its_parent_target() {
     let mut lab = Lab::ready().await;
+    lab.worker();
     let parent = lab.rig.id;
     let mut parent_process = std::mem::replace(&mut lab.child, Lab::process());
     *lab.rig.driver.pid.lock() = lab.child.id();
@@ -324,7 +397,9 @@ async fn delegate_uses_its_own_proofs_and_not_its_parent_target() {
     enable_probe(&lab.rig, &entry).await;
     for codec in CODECS {
         let mut agent = lab.agent(codec).await;
-        agent.refused(Some(parent)).await;
+        agent
+            .reject(Some(parent), ExtensionOutcome::SessionOverride)
+            .await;
         agent.allowed(None).await;
     }
     lab.finish().await;
@@ -372,5 +447,393 @@ async fn slack_and_web_marks_block_root_and_inherited_input() {
 async fn potentially_shared_harness_cannot_call_with_one_binding() {
     for kind in [HarnessKind::Codex, HarnessKind::Acp] {
         closed(kind, PermissionMode::FullAccess).await;
+    }
+}
+
+async fn pending(
+    lab: &Lab,
+    wire: &mut Wire,
+    gate: &Gate,
+    request: RunExtension,
+    change: impl AsyncFnOnce(&Fixture),
+) -> ExtensionOutcome {
+    let (reached, release) = gate.arm(lab.rig.id);
+    let mut reply = Box::pin(wire.request(request.session, request.action));
+    tokio::select! {
+        event = reached => event.unwrap(),
+        outcome = &mut reply => panic!("early reply: {outcome:?}"),
+    }
+    change(&lab.rig).await;
+    let _ = release.send(());
+    reply.await
+}
+
+#[tokio::test]
+async fn discovery_rechecks_even_an_empty_selection_before_release() {
+    for codec in CODECS {
+        for (empty, action) in [
+            (true, ExtensionAction::List),
+            (false, ExtensionAction::List),
+            (false, tools()),
+        ] {
+            let lab = Lab::new(HarnessKind::Claude, PermissionMode::FullAccess, true).await;
+            if !empty {
+                install_probe(&lab.rig).await;
+            }
+            let mut wire = lab.person(codec, ClientKind::Cli).await;
+            let request = RunExtension {
+                session: Some(lab.rig.id),
+                action,
+            };
+            let outcome = pending(&lab, &mut wire, &FIRST_BYTE, request, async |rig| {
+                if empty {
+                    install_probe(rig).await;
+                } else {
+                    rig.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
+                        .await;
+                }
+            })
+            .await;
+            assert_eq!(outcome, ExtensionOutcome::Refused);
+            assert!(lab.rig.kernel.queue().workers.get().is_none());
+            lab.finish().await;
+        }
+    }
+}
+
+async fn plan(rig: &Fixture) {
+    use fleet_core::Change;
+    rig.kernel
+        .sessions
+        .update_settings(
+            rig.id,
+            Change::Keep,
+            Change::Keep,
+            Some(PermissionMode::Plan),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn plan_before_invoke_refuses_but_before_release_withholds_the_answer() {
+    for codec in CODECS {
+        for (gate, count) in [(&BEFORE_WRITE, 0), (&FIRST_BYTE, 1)] {
+            let lab = Lab::ready().await;
+            lab.worker();
+            let mut wire = lab.agent(codec).await;
+            let request = RunExtension {
+                session: None,
+                action: probe_call(),
+            };
+            let outcome = pending(&lab, &mut wire, gate, request, plan).await;
+            assert_eq!(
+                outcome,
+                if count == 0 {
+                    ExtensionOutcome::Refused
+                } else {
+                    ExtensionOutcome::NotReleased
+                }
+            );
+            assert_eq!(
+                INVOKES.lock().remove(&lab.rig.id).unwrap_or_default(),
+                count
+            );
+            lab.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_person_cannot_follow_a_reopen_on_the_socket() {
+    for codec in CODECS {
+        let lab = Lab::ready().await;
+        let mut wire = lab.person(codec, ClientKind::Gui).await;
+        let request = RunExtension {
+            session: Some(lab.rig.id),
+            action: probe_call(),
+        };
+        let outcome = pending(&lab, &mut wire, &DURING_READ, request, async |rig| {
+            rig.kernel.sessions.park(rig.id).await.unwrap();
+            rig.kernel
+                .sessions
+                .resume(&person(), rig.id, fleet_protocol::StopScope::Session)
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(outcome, ExtensionOutcome::Refused);
+        assert!(lab.rig.kernel.queue().workers.get().is_none());
+        lab.finish().await;
+    }
+}
+
+fn own_call() -> RunExtension {
+    RunExtension {
+        session: None,
+        action: probe_call(),
+    }
+}
+
+#[tokio::test]
+async fn a_second_binding_before_invoke_prevents_execution() {
+    for codec in CODECS {
+        let lab = Lab::ready().await;
+        lab.worker();
+        let mut wire = lab.agent(codec).await;
+        let (reached, release) = BEFORE_WRITE.arm(lab.rig.id);
+        let mut call = Box::pin(wire.request(None, probe_call()));
+        tokio::select! {
+            event = reached => event.unwrap(),
+            outcome = &mut call => panic!("no invoke check: {outcome:?}"),
+        }
+        let pid = lab.child.id().unwrap();
+        let process = ProcessIdentity {
+            pid,
+            start_time: fleet_proc::process_start_time(pid).unwrap(),
+        };
+        let _guard = lab.rig.kernel.deps.credentials.register_process(
+            process,
+            SessionId::new(),
+            PermissionMode::FullAccess,
+        );
+        release.send(()).unwrap();
+        assert_eq!(call.await, ExtensionOutcome::Refused);
+        assert!(!INVOKES.lock().contains_key(&lab.rig.id));
+        lab.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn hosted_input_at_invoke_or_pending_socket_write_uses_the_bound_root() {
+    for codec in CODECS {
+        for (gate, count) in [(&BEFORE_WRITE, 0), (&FIRST_BYTE, 1)] {
+            let lab = Lab::ready().await;
+            lab.worker();
+            let mut wire = lab.agent(codec).await;
+            let root = SessionId::new();
+            lab.rig
+                .kernel
+                .sessions
+                .set_extension_test_root(lab.rig.id, root);
+            lab.rig
+                .kernel
+                .remote_control()
+                .mark_external_root(SessionId::new())
+                .await
+                .unwrap();
+            let outcome = pending(&lab, &mut wire, gate, own_call(), async |rig| {
+                let remote = rig.kernel.remote_control();
+                let _guard = remote.root_lock(root).await;
+                remote.mark_external_root(root).await.unwrap();
+            })
+            .await;
+            assert_eq!(
+                outcome,
+                if count == 0 {
+                    ExtensionOutcome::Refused
+                } else {
+                    ExtensionOutcome::NotReleased
+                }
+            );
+            assert_eq!(
+                INVOKES.lock().remove(&lab.rig.id).unwrap_or_default(),
+                count
+            );
+            lab.finish().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn json_keeps_the_client_deadline_at_the_first_byte() {
+    check_first_byte_deadline(Codec::Json).await;
+}
+
+#[tokio::test]
+async fn message_pack_keeps_the_client_deadline_at_the_first_byte() {
+    check_first_byte_deadline(Codec::MessagePack).await;
+}
+
+async fn check_first_byte_deadline(codec: Codec) {
+    let lab = Lab::ready().await;
+    lab.worker();
+    let mut wire = lab.agent(codec).await;
+    wire.deadline_ms = Some(5_000);
+    for (action, expected) in [
+        (probe_call(), ExtensionOutcome::NotReleased),
+        (ExtensionAction::List, ExtensionOutcome::Busy),
+    ] {
+        let outcome = pending(
+            &lab,
+            &mut wire,
+            &FIRST_BYTE,
+            RunExtension {
+                session: None,
+                action,
+            },
+            async |_| {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(5)).await;
+                tokio::time::resume();
+            },
+        )
+        .await;
+        assert_eq!(outcome, expected);
+    }
+    assert_eq!(INVOKES.lock().remove(&lab.rig.id), Some(1));
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn a_partial_frame_finishes_without_a_second_response() {
+    for codec in CODECS {
+        let lab = Lab::ready().await;
+        lab.worker();
+        let mut wire = lab.agent(codec).await;
+        let result = pending(&lab, &mut wire, &PARTIAL, own_call(), plan).await;
+        assert_eq!(
+            result,
+            ExtensionOutcome::Result {
+                text: "0".into(),
+                is_error: false,
+                temporary: true
+            }
+        );
+        assert_eq!(
+            wire.request(None, probe_call()).await,
+            ExtensionOutcome::Refused
+        );
+        assert_eq!(INVOKES.lock().remove(&lab.rig.id), Some(1));
+        lab.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn connection_and_shared_capacity_return_busy_without_another_read() {
+    for codec in CODECS {
+        let lab = Lab::ready().await;
+        let mut wire = lab.agent(codec).await;
+        let mut other = lab.agent(codec).await;
+        let (reading, release) = DURING_READ.arm(lab.rig.id);
+        let request = RunExtension {
+            session: None,
+            action: tools(),
+        };
+        wire.send(ClientMessage::Request(Request::new(
+            1,
+            RequestBody::RunExtension(request),
+        )))
+        .await;
+        tokio::time::timeout(Duration::from_secs(30), reading)
+            .await
+            .unwrap()
+            .unwrap();
+        for client in [&mut wire, &mut other] {
+            assert_eq!(
+                client.request(None, probe_call()).await,
+                ExtensionOutcome::Busy
+            );
+        }
+        release.send(()).unwrap();
+        let ServerMessage::Response(reply) = wire.recv().await else {
+            panic!("missing reply")
+        };
+        assert_eq!(reply.id, 1);
+        assert!(matches!(
+            reply.result,
+            Ok(ResponseBody::ExtensionOutcome(
+                ExtensionOutcome::Tools { .. }
+            ))
+        ));
+        assert!(lab.rig.kernel.queue().workers.get().is_none());
+        lab.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn audit_and_daemon_log_exclude_guest_output_and_each_credential() {
+    for codec in CODECS {
+        let lab = Lab::ready().await;
+        lab.worker();
+        let id = lab.rig.id;
+        let path = lab.rig.dir.path().join("socket.jsonl");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(fs::File::create(&path).unwrap())
+            .json()
+            .finish();
+        test_tempdir::keep_log_lines();
+        let capture = tracing::subscriber::set_default(subscriber);
+        let mut wire = lab.agent(codec).await;
+        let markers = std::mem::take(&mut wire.markers);
+        assert_eq!(markers.len(), 4);
+        assert_eq!(
+            wire.request(Some(id), probe_call()).await,
+            ExtensionOutcome::SessionOverride
+        );
+        ERROR.arm(id);
+        assert_eq!(
+            wire.request(None, probe_call()).await,
+            ExtensionOutcome::Result {
+                text: "guest-output-marker".into(),
+                is_error: true,
+                temporary: true
+            }
+        );
+        let (reached, _release) = FIRST_BYTE.arm(id);
+        let (recorded, _done) = RECORDED.arm(id);
+        wire.send(ClientMessage::Request(Request::new(
+            7,
+            RequestBody::RunExtension(own_call()),
+        )))
+        .await;
+        tokio::time::timeout(Duration::from_secs(30), reached)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(wire);
+        tokio::time::timeout(Duration::from_secs(30), recorded)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut wire = lab.agent(codec).await;
+        let answer = pending(&lab, &mut wire, &FIRST_BYTE, own_call(), async |rig| {
+            drop(rig.kernel.deps.credentials.issue(rig.id));
+        })
+        .await;
+        assert_eq!(answer, ExtensionOutcome::NotReleased);
+        assert_eq!(INVOKES.lock().remove(&id), Some(3));
+        drop(capture);
+        let log = fs::read_to_string(path).unwrap();
+        let records: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|row| {
+                row["target"] == "fleet::audit" && row["fields"]["message"] == "run_extension"
+            })
+            .map(|mut row| row["fields"].take())
+            .collect();
+        let audit = serde_json::to_string(&records).unwrap();
+        for marker in markers
+            .iter()
+            .chain(&wire.markers)
+            .map(String::as_str)
+            .chain(["guest-output-marker", "argument-marker"])
+        {
+            assert!(!audit.contains(marker));
+            assert!(!log.contains(marker));
+        }
+        let record = |result| json!({"caller":"session","message":"run_extension","phase":"call","result":result,"session":id});
+        assert_eq!(
+            records,
+            [
+                json!({"caller":"session","message":"run_extension","phase":"call","result":"refused"}),
+                record("tool_error"),
+                record("abandoned"),
+                record("abandoned")
+            ]
+        );
+        lab.finish().await;
     }
 }

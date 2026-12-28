@@ -82,15 +82,16 @@ impl super::SessionManager {
     pub(crate) fn extension_binding(
         &self,
         id: SessionId,
-    ) -> Result<Option<(ProcessIdentity, u64, SessionId)>, ToolBusy> {
+    ) -> Result<Option<(ProcessIdentity, u64, SessionId, u64)>, ToolBusy> {
         self.env.index.try_with_live(id, |live| {
             let Some(process) = live.try_dedicated_root()? else {
                 return Ok(None);
             };
+            let selection = *live.plugins.list_epoch.try_lock().ok_or(ToolBusy)?;
             live.try_with_shown_row(|row| {
                 Ok(live
                     .credential_generation
-                    .map(|generation| (process, generation, row.root)))
+                    .map(|generation| (process, generation, row.root, selection)))
             })
         })
     }
@@ -196,6 +197,7 @@ impl super::SessionManager {
             retry,
             (id, root, generation),
             managed_mcp,
+            managed_mcp,
             |current, opened, grant, _| {
                 self.env
                     .deps
@@ -214,6 +216,7 @@ impl super::SessionManager {
         retry: &mut ToolRetry,
         (id, root, generation): (&SessionId, &ProcessIdentity, u64),
         managed_mcp: bool,
+        check_selection: bool,
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)], bool, &Session) -> T,
     ) -> Result<Option<T>, ToolBusy> {
         use fleet_core::model::PermissionMode::FullAccess;
@@ -230,7 +233,7 @@ impl super::SessionManager {
                 {
                     return Ok(None);
                 }
-                let selection = if managed_mcp {
+                let selection = if check_selection {
                     Some(live.plugins.list_epoch.try_lock().ok_or(ToolBusy)?)
                 } else {
                     None

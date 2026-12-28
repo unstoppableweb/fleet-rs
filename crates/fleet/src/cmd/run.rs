@@ -209,7 +209,7 @@ async fn extension_reply(ctx: &Ctx, request: RunExtension) -> Ext {
     match answer {
         Ext::Extensions { .. } if !list => lost,
         Ext::Tools { .. } if call || list => lost,
-        Ext::Result { .. } | Ext::Unknown | Ext::ReplyBusy if !call => lost,
+        Ext::Result { .. } | Ext::Unknown | Ext::ReplyBusy | Ext::NotReleased if !call => lost,
         _ => answer,
     }
 }
@@ -245,6 +245,10 @@ fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<Exit
         Ext::MissingSession => (4, "A person must specify --session."),
         Ext::SessionOverride => (4, "An agent cannot specify --session."),
         Ext::Unknown => (5, "The tool may have run. Do not repeat the call."),
+        Ext::NotReleased => (
+            5,
+            "The call may have run. The answer was not released. Do not repeat the call.",
+        ),
         Ext::ReplyBusy => (
             5,
             "The call may have run. The answer could not be checked. Do not repeat the call.",

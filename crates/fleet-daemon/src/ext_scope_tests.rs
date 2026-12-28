@@ -43,7 +43,7 @@ pub(super) static CALLER_READ: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::default);
 
 #[path = "ext_scope/socket_tests.rs"]
-mod socket;
+pub(crate) mod socket;
 
 struct Driver {
     kind: HarnessKind,
@@ -135,7 +135,7 @@ impl Package {
         let Self::Call(call) = self else {
             panic!("expected a call")
         };
-        call
+        *call
     }
 }
 
@@ -162,7 +162,10 @@ impl Fixture {
         let dir = test_tempdir::tempdir().unwrap();
         let driver = Arc::new(Driver {
             kind,
-            fake: FakeDriver::default(),
+            fake: FakeDriver::new(fleet_harness::fake::FakeConfig {
+                plan: true,
+                ..Default::default()
+            }),
             pid: Mutex::default(),
             credential: Mutex::default(),
         });
@@ -971,7 +974,7 @@ impl Fixture {
         let session = matches!(ctx.caller, Caller::Person).then_some(self.id);
         let (outcome, audit) = self
             .kernel
-            .run_extension(ctx, RunExtension { session, action }, Instant::now())
+            .run_extension(ctx, RunExtension { session, action }, Some(Instant::now()))
             .await;
         audit.delivered(&outcome);
         outcome
@@ -1130,13 +1133,13 @@ async fn service_audits_results_without_input_or_unchecked_names() {
     };
     let (outcome, audit) = rig
         .kernel
-        .run_extension(&person(), request.clone(), Instant::now())
+        .run_extension(&person(), request.clone(), Some(Instant::now()))
         .await;
     assert_eq!(outcome, ExtensionOutcome::Refused);
     audit.delivered(&outcome);
     let _ = rig
         .kernel
-        .run_extension(&unverified, request, Instant::now())
+        .run_extension(&unverified, request, Some(Instant::now()))
         .await;
     let (reading, release) = DURING_READ.arm(rig.id);
     let mut waiting = Box::pin(rig.run(&ctx, probe_call()));
@@ -1161,7 +1164,7 @@ async fn service_audits_results_without_input_or_unchecked_names() {
     };
     let (outcome, undelivered) = rig
         .kernel
-        .run_extension(&ctx, request, Instant::now())
+        .run_extension(&ctx, request, Some(Instant::now()))
         .await;
     assert_eq!(
         outcome,

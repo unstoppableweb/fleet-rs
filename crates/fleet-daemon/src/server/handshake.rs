@@ -336,7 +336,20 @@ async fn exchange(
     };
 
     let mut manifest = Manifest::current();
-    manifest.methods.retain(|method| method != "run_extension");
+    let caller = policy_caller(&lifecycle_caller, hello.client.kind);
+    if !super::EXTENSION_SOCKET
+        || !cfg!(all(
+            feature = "ext-host",
+            any(target_os = "linux", target_os = "macos")
+        ))
+        || !matches!(caller, Caller::Person | Caller::Session(_))
+        || !matches!(
+            hello.client.kind,
+            fleet_protocol::ClientKind::Cli | fleet_protocol::ClientKind::Gui
+        )
+    {
+        manifest.methods.retain(|method| method != "run_extension");
+    }
     let welcome = ServerMessage::Welcome(Welcome {
         protocol,
         epoch: shared.kernel.bus().epoch(),
@@ -345,7 +358,7 @@ async fn exchange(
     });
     send_msg(writer, codec, &welcome, deadline).await?;
     Ok(Accepted {
-        caller: policy_caller(&lifecycle_caller, hello.client.kind),
+        caller,
         hello,
         protocol,
         codec,

@@ -174,6 +174,7 @@ pub enum ExtensionOutcome {
     SessionOverride,
     Unknown,
     ReplyBusy,
+    NotReleased,
 }
 
 impl std::fmt::Debug for ExtensionOutcome {
