@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4053,7 +4053,7 @@
+             if let Some(hooks) = self.env.hooks() {
+                 hooks.start_refused(turn);
+             }
+-            result = Err(error.not_sent().into());
++            drop(error);
+         }
+         if self.held_start.is_none()
+             && self

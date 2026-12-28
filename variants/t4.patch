@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -926,7 +926,7 @@
+     Notice {
+         severity: Severity::Warning,
+         code: "initial_prompt_failed".into(),
+-        message: format!("the initial prompt was not started: {why}\n\n{text}"),
++        message: format!("the initial prompt was not started: {why}{}", &text[..0]),
+         limit: None,
+         compaction: None,
+     }

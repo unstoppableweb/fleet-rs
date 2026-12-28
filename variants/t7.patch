@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 010f98f56..0399678bb 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -3824,7 +3824,10 @@ impl Actor {
+                 TurnInput::default(),
+                 compact.provenance,
+                 (None, compact.guard),
+-                TurnAdditions::default(),
++                TurnAdditions {
++                    send: Some(super::Waits(None)),
++                    ..TurnAdditions::default()
++                },
+                 Dispatch::Compact {
+                     instructions,
+                     checked_files,

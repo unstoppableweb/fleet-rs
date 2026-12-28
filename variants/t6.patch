@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 010f98f56..526dba0ad 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5250,7 +5250,7 @@ impl Actor {
+                     // The exit settles a charged turn. Its sender still reads that nothing went.
+                     // An exit ends a start that the agent never showed, too.
+                     let seen = !pending && self.live.handle.history_turn_started(turn);
+-                    let unsent = !seen && outcome == StartOutcome::Refused;
++                    let unsent = !seen && outcome == StartOutcome::EndedUnsent;
+                     self.refused_input = unsent.then(|| error.into());
+                     return Ok(());
+                 }

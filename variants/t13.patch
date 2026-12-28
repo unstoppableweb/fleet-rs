@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 010f98f56..8a526e1ea 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4045,8 +4045,6 @@ impl Actor {
+             .await;
+         if let Some(error) = self.refused_input.take().filter(|_| waits) {
+             // The sender can use its key again.
+-            let free = WriteCmd::RefusePersonStart(self.id, turn);
+-            let _ = self.env.store().write(free).await;
+             if let Some(hooks) = self.env.hooks() {
+                 hooks.start_refused(turn);
+             }

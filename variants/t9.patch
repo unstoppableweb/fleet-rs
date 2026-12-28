@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/mod.rs b/crates/fleet-daemon/src/sessions/mod.rs
+index c333ef912..597576c89 100644
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -1278,7 +1278,6 @@ impl SessionManager {
+                 ops::TurnPlan {
+                     turn: Some(turn),
+                     dispatch_fence: Some(dispatch_fence),
+-                    send: Some(Waits(None)),
+                     explicit: true,
+                     interactive_person: true,
+                     ..ops::TurnPlan::default()

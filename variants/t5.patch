@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/create.rs b/crates/fleet-daemon/src/sessions/create.rs
+index 4acf1f865..9742d436b 100644
+--- a/crates/fleet-daemon/src/sessions/create.rs
++++ b/crates/fleet-daemon/src/sessions/create.rs
+@@ -1316,7 +1316,7 @@ impl Env {
+                 }
+                 FirstTurn {
+                     // A delegate's task is a run: its parent reads the end.
+-                    send: lineage.is_none().then_some(super::Waits(None)),
++                    send: Some(super::Waits(None)),
+                     initial_copies: initial_copies.clone(),
+                     turn: TurnId::new(),
+                     input,

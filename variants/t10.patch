@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 010f98f56..8c4d5f135 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -7639,7 +7639,7 @@ impl Actor {
+             (None, false, false),
+             None,
+             TurnAdditions {
+-                send: Some(super::Waits(None)),
++                send: None,
+                 commit_check: None,
+                 riders: prepared.riders,
+                 mail: None,
