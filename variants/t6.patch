@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index ac97d7a..2eeb8c4 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -227,8 +227,8 @@ async fn refuse_unnamed_commits(git: &GitRunner, path: &Path) -> Result<(), GitE
+ /// no Git command names a file in such a folder. An unreadable answer refuses.
+ pub async fn submodule_data(git: &GitRunner, path: &Path, admin: &Path) -> Result<(), GitError> {
+     let refuse = |path: &Path| {
+-        let (what, path) = ("it has or may have local submodule data in", path.display());
+-        GitError::RemovalRefused(format!("{what} {path}. Save its files and commits first"))
++        let (what, _) = ("it has or may have local submodule data in", path.display());
++        GitError::RemovalRefused(format!("{what} it. Save its files and commits first"))
+     };
+     let call = worktree_call(path, Priority::Interactive, ["ls-files", "-s", "-z"]);
+     // If index output exceeds the limit, refuse removal rather than use partial results.

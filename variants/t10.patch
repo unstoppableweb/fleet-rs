@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-git/src/status.rs b/crates/fleet-git/src/status.rs
+index ac97d7a..51843d8 100644
+--- a/crates/fleet-git/src/status.rs
++++ b/crates/fleet-git/src/status.rs
+@@ -474,7 +474,7 @@ async fn status_snapshot(
+     // Before a deletion, no setting may hide an edit that kept the size and the file
+     // time. Git then reads each file again whose other file data changed.
+     let stat = ["-c", "core.checkStat=default", "-c", "core.trustctime=true"];
+-    let stat = stat.iter().filter(|_| !extra.is_empty());
++    let stat = stat.iter();
+     let call = worktree_call(worktree, priority, stat.chain(&args).chain(extra).copied());
+     // Before the status, which then sees what is saved during this look.
+     let unseen = refuse_unseen_changes(runner, worktree, extra).await;

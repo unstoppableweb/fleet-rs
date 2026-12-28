@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-git/src/worktree.rs b/crates/fleet-git/src/worktree.rs
+index ca78278..33d0e9a 100644
+--- a/crates/fleet-git/src/worktree.rs
++++ b/crates/fleet-git/src/worktree.rs
+@@ -586,7 +586,7 @@ async fn last_removal_check(
+             "uncommitted changes: {names:?}"
+         )));
+     }
+-    modules
++    modules.or(Ok(()))
+ }
+ 
+ async fn move_path(

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/worktrees/lifecycle.rs b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+index 692fa79..85bac3b 100644
+--- a/crates/fleet-daemon/src/worktrees/lifecycle.rs
++++ b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+@@ -1028,7 +1028,7 @@ impl Inner {
+                                 &keep,
+                             )
+                             .await
+-                            .and(data)
++                            .and(data.or(Ok(())))
+                             {
+                                 Err(GitError::RemovalRefused(why)) => return Err(refuse(&why)),
+                                 checked => checked.map_err(map_git)?,
