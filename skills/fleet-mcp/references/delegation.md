@@ -183,6 +183,9 @@ its own result. A failed or stopped run includes `reason` and any partial answer
 After `background_wait_timeout`, `answer` is the last complete answer of the delegate, if its last
 turn gave one. `note` says so. It adds "may be not final" when a job was still open: then look at
 the transcript of the delegate before you use the answer or start the work again.
+After `Fleet lost the start or the end of its last turn`, `answer` is the last complete answer that
+Fleet knows. The last turn can have done more: look at the transcript of the delegate before you
+start the work again. Fleet does not start it again.
 Retired queued work is shown as `stopped` in both the list and the output.
 If it never ran, there is no result and no completion notice to wait for.
 When a queued delegate cannot start, the output shows `failed` and the `reason`. You also get

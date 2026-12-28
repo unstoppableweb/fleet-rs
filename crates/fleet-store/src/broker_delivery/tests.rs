@@ -3953,6 +3953,77 @@ async fn restart_undoes_an_unused_charged_wake_and_ends_its_wait_once() {
     close(store).await;
 }
 
+/// What the store proves of a run in which nothing works: what a restart takes as a proof, and the
+/// end that the agent reported in place of its exit.
+#[tokio::test]
+async fn a_stuck_run_has_the_proofs_of_a_restart_or_the_end_of_its_agent() {
+    use cutover::{StuckRun, stuck_run};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fleet.db");
+    let (store, _issuer, running, owner) = charged_input_fixture(&path).await;
+    let (id, turn) = (GenerationId::from(&running), owner.turn.unwrap());
+    let ask = |id| store.read_blocking(|conn| stuck_run(conn, id)).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let wait = Uuid::now_v7();
+    let unsent = Some(EndEvidence::DefinitelyUnsent(None));
+    let over = Some(EndEvidence::Confirmed(DispatchAttempt::First));
+    let waiting = Some(EndEvidence::Waiting(wait));
+    let (local, native) = (r#""Local""#, r#"{"Native":{"fork_point":null}}"#);
+    let mark = "INSERT OR REPLACE INTO turns (session_id, turn_id, started_at, native_end)
+                VALUES (?1, ?2, 1, ?3)";
+    // `None`: nothing proves an end.
+    for (columns, end, want) in [
+        ("phase = 'input_committed'", local, unsent),
+        ("phase = 'submitting', dispatch_attempt = 1", local, None),
+        ("phase = 'submitting'", native, over),
+        ("phase = 'running'", native, over),
+        ("phase = 'unresolved'", native, over),
+        ("reopening = 1", native, None),
+        ("reopening = 0", native, over),
+        ("provider_fence_id = zeroblob(16)", native, None),
+        ("provider_fence_id = NULL", native, over),
+        ("dispatch_attempt = NULL", native, None),
+        ("phase = 'waiting', wait_id = ?2", local, waiting),
+        ("phase = 'reserved'", local, None),
+    ] {
+        let sql = format!(
+            "UPDATE broker_delivery_turn_owners SET {columns}
+             WHERE session_id = ?1 AND ?2 IS NOT NULL"
+        );
+        let changed = db.execute(&sql, params![id.child.as_uuid(), wait]);
+        assert_eq!(changed.unwrap(), 1, "{columns}");
+        db.execute(
+            mark,
+            params![id.child.as_bytes(), turn.turn.as_bytes(), end],
+        )
+        .unwrap();
+        match (ask(id), want) {
+            (StuckRun::Proved(key, stamp, evidence), Some(want)) => {
+                assert_eq!((key, stamp, evidence), (owner.key, turn, want), "{columns}");
+            }
+            (StuckRun::Open, None) => {}
+            (found, want) => panic!("{columns}: {found:?}, not {want:?}"),
+        }
+    }
+    let mut other = id;
+    other.generation = 2;
+    let unused = matches!(ask(other), StuckRun::Unused);
+    assert!(unused, "the turn of another run");
+    // A run that the store put aside has no end.
+    for (state, status, ended) in [
+        ("quarantined", "running", false),
+        ("settled", "failed", true),
+    ] {
+        let sql = "UPDATE broker_delivery_generations SET state = ?1,
+                   data = json_set(data, '$.status', ?2)";
+        db.execute(sql, [state, status]).unwrap();
+        assert_eq!(matches!(ask(id), StuckRun::Ended(_)), ended, "{state}");
+    }
+    close(store).await;
+}
+
 #[tokio::test]
 async fn restart_recovery_ignores_an_unrelated_survivor() {
     let own = TransportProcess {

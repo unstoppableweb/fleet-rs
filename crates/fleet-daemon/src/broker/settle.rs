@@ -21,22 +21,24 @@ use fleet_core::session_credential::cut_end;
 use fleet_core::{Capabilities, ItemId, ReservationId, SessionId, Timestamp, TurnId};
 use fleet_store::WriteCmd;
 use fleet_store::broker_delivery::OwnerSnapshot;
-use fleet_store::broker_delivery::cutover::SettlementCommit;
+use fleet_store::broker_delivery::cutover::{SettlementCommit, StuckRun, stuck_run};
 use fleet_store::broker_delivery::{
     EndDisposition, EndEvidence, EndOwner, Generation, GenerationId, OwnerPhase, Write,
     owner_snapshot, settlement_receipt, steer, unread, unread_generation, unread_wake_parents,
 };
 use fleet_store::delegations;
+use fleet_store::slot_reservation::SlotReservation;
 use parking_lot::MutexGuard;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::notice::{left_by_restart, restarted};
 use super::persist::{SETTLEMENT_ACK_BUDGET, SettlementProof, SettlementTicket};
 use super::read::{message_text, truncate_bytes};
 use super::state::{
-    Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Hold, Job, Life, Mail,
-    NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, State, TurnStamp,
+    Away, BackgroundWait, Caps, Continuation, ExpiryPhase, GrantedJob, Guard, Hold, Job, Life,
+    Mail, NoticeEntry, ReportTiming, ResumeAttempt, ResumeJob, RetryWait, Seen, State, TurnStamp,
 };
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
@@ -44,7 +46,9 @@ use crate::scheduled::{
     CAPACITY_RETRY_CODE, QUEUED_NOT_SENT, RETRY_EXHAUSTED_CODE, RETRY_EXHAUSTED_TEXT, RETRY_TRIES,
     short_retry_delay,
 };
-use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd, TurnEndSource};
+use crate::sessions::{
+    Activity, OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd, TurnEndSource,
+};
 use crate::worktrees::ledger::KeyGuard;
 
 /// Longest failure reason kept in a record, in characters.
@@ -73,6 +77,11 @@ const MAIL_LOST: &str = "Its session ended, was closed or refused it";
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
+/// Fleet looks at all runs this often, and ends a stuck one after this many equal looks.
+const LOOK_EVERY: Duration = Duration::from_mins(5);
+const STUCK_LOOKS: u8 = 3;
+pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
+const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
 pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
@@ -155,6 +164,17 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
                 inner.run_ended(attempt, life, reopen_revision, outcome, retry);
             }
         }
+    }
+}
+
+/// Looks at all runs until Fleet stops. An event can be lost, so no event starts a look.
+pub(super) async fn watch_runs(inner: Weak<Inner>, shutdown: CancellationToken) {
+    let mut looks = tokio::time::interval(LOOK_EVERY);
+    looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    while shutdown.run_until_cancelled(looks.tick()).await.is_some()
+        && let Some(inner) = inner.upgrade()
+    {
+        inner.look_at_runs().await;
     }
 }
 
@@ -682,7 +702,7 @@ impl Inner {
             run.capacity_progress = None;
         }
         let background = ev.background;
-        let inner = Arc::clone(self);
+        let (inner, works) = (Arc::clone(self), run.works.clone());
         tokio::spawn(async move {
             let operation = Uuid::now_v7();
             let command = WriteCmd::BrokerDelivery(Box::new(Write::EndOwner(Box::new(EndOwner {
@@ -867,6 +887,7 @@ impl Inner {
                 launched
             };
             inner.launch(launched);
+            drop(works);
         });
     }
 
@@ -1638,6 +1659,120 @@ impl Inner {
         }
     }
 
+    // ---- stuck runs ------------------------------------------------------------
+
+    /// What a look sees of a run that holds a slot or an end, or is first in line with a free slot,
+    /// when nothing works on it. `None`: something works, or a helper can still wake the run.
+    fn stuck(&self, st: &State, child: SessionId) -> Option<Seen> {
+        let run = (st.runs.get(&child)).filter(|_| self.delivery.get().is_some())?;
+        let first = st.trees.get(&run.rec.root).is_some_and(|tree| {
+            tree.running < self.limits().tree_concurrency_cap()
+                && tree.queue.front().is_some_and(|job| job.owner() == child)
+        });
+        let row = self.sessions.live_row(child);
+        let works = Arc::strong_count(&run.works) > 1
+            || (run.wake_undo.as_ref()).is_some_and(|undo| !undo.notify.is_closed())
+            || st.kids_of(child) > 0
+            || self.sessions.activity(child) == Activity::Settling
+            || row.is_some() && !self.sessions.idle_without_input(child);
+        let seen = Seen {
+            generation: run.rec.generation,
+            slot: run.reservation.as_ref().map(SlotReservation::id),
+            settling: run.settling,
+            pending_end: run.pending_end.is_some(),
+            active: row.map(|row| row.last_active_at),
+        };
+        let held = seen.slot.is_some() || seen.settling || seen.pending_end || first;
+        (held && !works).then_some(seen)
+    }
+
+    /// One look at all runs. It starts nothing and writes nothing.
+    pub(super) async fn look_at_runs(self: &Arc<Self>) {
+        let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
+        for child in runs {
+            if let Some(seen) = self.look(child) {
+                let inner = Arc::clone(self);
+                tokio::spawn(async move {
+                    inner.end_stuck(child, seen).await;
+                    #[cfg(test)]
+                    inner.gates.stuck_checked.signal(child);
+                });
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn look(&self, child: SessionId) -> Option<Seen> {
+        let mut st = self.state.lock();
+        let seen = self.stuck(&st, child);
+        let run = st.runs.get_mut(&child)?;
+        let same = seen.is_some() && run.stuck.0 == seen;
+        let looks = if same { run.stuck.1 + 1 } else { 1 };
+        // Without a proof it is tried again later.
+        run.stuck = (seen, looks % STUCK_LOOKS);
+        seen.filter(|_| looks == STUCK_LOOKS)
+    }
+
+    /// Ends a stuck run with the proof of the store. A turn, a start, a reopen or another end goes
+    /// first. Without a proof the run stays.
+    async fn end_stuck(self: &Arc<Self>, child: SessionId, seen: Seen) {
+        let log = |proof: &dyn std::fmt::Debug| {
+            tracing::warn!(session = %child, ?seen, looks = STUCK_LOOKS, ?proof, "stuck run");
+        };
+        let (id, jobs) = {
+            let mut st = self.state.lock();
+            let Some(rec) = st.runs.get(&child).map(|run| run.rec.clone()) else {
+                return;
+            };
+            // Perhaps the line only missed its event.
+            let jobs = self.pump(&mut st, rec.root, self.limits().tree_concurrency_cap());
+            self.publish_waits(&mut st);
+            (GenerationId::from(&rec), jobs)
+        };
+        if !jobs.is_empty() {
+            log(&"a free slot");
+            return self.launch(jobs);
+        }
+        let known = self.deps.store.read(move |conn| stuck_run(conn, id)).await;
+        #[cfg(test)]
+        self.gates.stuck_read.pause(child).await;
+        let proof = match known {
+            Ok(StuckRun::Unused) => None,
+            Ok(StuckRun::Proved(key, turn, evidence)) => Some(OwnedEnd {
+                key,
+                turn,
+                evidence,
+            }),
+            Ok(StuckRun::Ended(row)) => {
+                let Generation { record, report, .. } = *row;
+                let finish = |st: &mut State| {
+                    let end = self.stuck(st, child) == Some(seen);
+                    end.then(|| self.finish_settlement(st, record, SettlementState::Committed))
+                };
+                let done = self.reconcile_settlement_report_with(id, report, finish);
+                if let Some(settled) = done.await {
+                    log(&"the stored end");
+                    self.follow(settled);
+                }
+                return;
+            }
+            Ok(StuckRun::Open) | Err(_) => return log(&"none, the run stays"),
+        };
+        let mut st = self.state.lock();
+        let same = self.stuck(&st, child) == Some(seen);
+        let Some(run) = st.runs.get_mut(&child).filter(|_| same) else {
+            return;
+        };
+        let mut outcome = Outcome::new(DelegationStatus::Failed, Some(STUCK.into()));
+        outcome.item = run.answer.map(|(item, _)| item);
+        outcome.excerpt = outcome.item.map_or(NO_ANSWER.into(), |item| {
+            format!("The delegate's last complete answer is {item}.\nRead it with fleet_delegate_output.")
+        });
+        run.retire_wait_settlement();
+        log(&proof.map(|end| (end.turn, end.evidence)));
+        self.begin_durable_settlement_with(&mut st, child, outcome, proof);
+    }
+
     // ---- settling --------------------------------------------------------------
 
     /// Settles `child` and performs the follow-up work outside the lock.
@@ -1788,7 +1923,9 @@ impl Inner {
         let ticket = self.persist.settle_tracked(record.clone(), proof);
         let signal = run.settlement_retry.clone();
         let inner = Arc::clone(self);
-        tokio::spawn(inner.run_settlement(record, proof, ticket, exhausted, signal));
+        // The store repeats an end until it has a verdict, but only an end with a proof.
+        let works = proof.is_some().then(|| run.works.clone());
+        tokio::spawn(inner.run_settlement(record, proof, ticket, exhausted, signal, works));
     }
 
     async fn run_settlement(
@@ -1798,6 +1935,7 @@ impl Inner {
         mut ticket: SettlementTicket,
         exhausted: bool,
         signal: Option<Arc<tokio::sync::Notify>>,
+        _works: Option<Guard>,
     ) {
         let inner = self;
         let child = record.child;

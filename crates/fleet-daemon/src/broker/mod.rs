@@ -363,6 +363,9 @@ pub(crate) struct Gates {
     pub(crate) settlement_receipt_ready: crate::test_gate::Gate,
     pub(crate) settlement_trigger: crate::test_gate::Gate<bool>,
     pub(crate) settlement_exit: crate::test_gate::Gate,
+    /// A run with equal looks, after the store was read and before the second look.
+    pub(crate) stuck_read: crate::test_gate::Gate,
+    pub(crate) stuck_checked: crate::test_gate::Gate,
     /// A `fleet_delegate` call of this parent, after its awaits and before
     /// it takes the state lock to decide admission.
     pub(crate) admit: crate::test_gate::Gate,
@@ -499,7 +502,12 @@ impl Inner {
 
     /// Spawns the tasks of jobs a pump admitted.
     pub(crate) fn launch(self: &Arc<Self>, jobs: Vec<GrantedJob>) {
-        for GrantedJob { job, reservation } in jobs {
+        for GrantedJob {
+            job,
+            reservation,
+            works,
+        } in jobs
+        {
             let inner = Arc::clone(self);
             tokio::spawn(async move {
                 tracing::trace!("dispatching admitted broker job");
@@ -515,6 +523,7 @@ impl Inner {
                     Job::Wake { parent } => inner.run_wake(parent, reservation).await,
                     Job::Person(send) => inner.run_person_send(*send, reservation).await,
                 }
+                drop(works);
             });
         }
     }
@@ -1210,6 +1219,8 @@ impl Broker {
                 .sessions
                 .set_hooks(Arc::new(Hooks(Arc::downgrade(&inner))));
             tasks.spawn(settle::consume(Arc::downgrade(&inner), rx));
+            let shutdown = inner.deps.shutdown.clone();
+            tasks.spawn(settle::watch_runs(Arc::downgrade(&inner), shutdown));
         }
         Arc::new(Self { inner, tasks })
     }
