@@ -3538,14 +3538,12 @@ that harness is gone or at its usage limit and costs no model call.
     itself pass. The contract tests hold the table to the plan's list for
     every method, and send every person-only method over a real socket.
   - *Extension requests.* The protocol catalog includes `run_extension`.
-    When enabled, only a Linux or macOS daemon with `ext-host` advertises it, and only
-    to a local GUI or CLI client classified as a person or a session.
+    The daemon omits it from every `Welcome`, even with `ext-host`.
     Clients must check the manifest on their connection before use.
     If a valid `run_extension` request reaches kernel dispatch while the
     daemon accepts work, the kernel returns `Unauthorized`.
     It does not consult consent, reserve a place or start a worker.
-    The local socket checks policy before it routes a request to the
-    extension service. The manifest grants no permission to run code.
+    No client can call an extension through the daemon.
 
     The request has an optional target `session` and one `action`.
     `list` and `tools` are reads. `tools` names an extension.
@@ -11863,7 +11861,7 @@ and `executable: true`. The catalog checks the component header. It does not run
 the component. `wit/fleet-extension.wit` defines the guest interface.
 
 **Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
-It does not start with Fleet. Discovery does not start it either.
+It does not start with Fleet. No client can dispatch a call in this phase.
 The default build and install do not include it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
 The sole host function, `invalidate()`, sets a bit in the calling store.
@@ -11876,8 +11874,8 @@ worker from an earlier install or enable its use.
 
 **Extension CLI.** `fleet run ext` uses one connection to a running daemon
 in the selected home. It requires `run_extension` in that connection's
-manifest, even if the manifest is empty. Without the method, a valid command
-exits 3. The CLI never
+manifest, even if the manifest is empty. The socket does not yet advertise
+the method. Valid commands therefore exit 3 with this daemon. The CLI never
 starts a daemon, tries another home, uses MCP or repeats a request.
 
 With no arguments, list approved extensions. With one extension ID, list
@@ -11896,8 +11894,8 @@ after submission, discovery exits 3. A call exits 5 because the tool may
 have run. Never use error text to decide whether a call ran.
 
 **Extension admission.** On Linux and macOS, the same feature adds a daemon
-service for discovery and tool calls. Only the local socket can use it.
-Direct kernel requests remain closed. The service binds
+service for discovery and tool calls. The socket does not advertise or accept
+`run_extension`. Direct kernel requests also remain closed. The service binds
 one caller kind to one session ID, process identity and live generation.
 
 | Check | Rule |
