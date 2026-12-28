@@ -956,6 +956,7 @@ impl DemoWorld {
             earlier_registry_problem: None,
             agent_build_error: None,
             store_copy: None,
+            in_job: false,
             rss_bytes: None,
             counters: DaemonCounters {
                 connections: 1,

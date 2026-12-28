@@ -646,6 +646,9 @@ pub struct DaemonStatus {
     /// The daily copy of the store. Absent from older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_copy: Option<Box<fleet_core::store_copy::StoreCopy>>,
+    /// Whether `fleetd` is running inside a Windows job object.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_job: bool,
 }
 
 /// The recovery from an earlier fleetd run's leftovers: the same steps

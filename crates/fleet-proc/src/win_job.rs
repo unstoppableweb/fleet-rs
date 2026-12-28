@@ -209,14 +209,35 @@ fn open_agents_job(pid: u32, st: StartTime) -> Result<OwnedHandle, u32> {
 pub fn agents_job_exists(pid: u32, start_time: StartTime) -> bool {
     open_agents_job(pid, start_time).is_ok()
 }
-/// Checks whether `target` (or current process if `None`) belongs to any same-user live daemon
-/// agents Job Object.
-///
-/// A daemon running under another executable name that the current user cannot open is skipped.
+fn snap_ok(saw: bool, err: u32) -> Result<(), &'static str> {
+    match (saw, err == wf::ERROR_NO_MORE_FILES) {
+        (false, _) => Err("empty process snapshot"),
+        (true, true) => Ok(()),
+        (true, false) => Err("process snapshot failed"),
+    }
+}
+fn missing_job(pid: u32, ok: bool, is_fd: bool, no_img: bool) -> Option<AgentsJobCheck> {
+    let reason = if is_fd {
+        "older or other-session fleetd"
+    } else {
+        "unreadable process image"
+    };
+    let fleetd_pid = Some(pid);
+    (is_fd || (no_img && ok)).then_some(AgentsJobCheck::Unclear { fleetd_pid, reason })
+}
+/// Checks whether `target` (or current process) belongs to a live same-user daemon agents Job
+/// Object. Pass only your own PID in `exclude_pid` (check your own job by handle).
 #[must_use]
 pub fn check_process_in_any_agents_job(
     target: Option<BorrowedHandle<'_>>,
     exclude_pid: Option<u32>,
+) -> AgentsJobCheck {
+    scan_agents_jobs(target, exclude_pid, false)
+}
+fn scan_agents_jobs(
+    target: Option<BorrowedHandle<'_>>,
+    exclude_pid: Option<u32>,
+    no_tok: bool,
 ) -> AgentsJobCheck {
     let unc = |fleetd_pid, reason| AgentsJobCheck::Unclear { fleetd_pid, reason };
     let run = || -> Result<AgentsJobCheck, &'static str> {
@@ -261,16 +282,30 @@ pub fn check_process_in_any_agents_job(
                     !(GetExitCodeProcess(h, &raw mut c) != 0 && c != 259)
                 }
             };
-            let mut fd_unc = |r| (fd && alive()).then(|| unc(Some(pid), r));
-            match hl::same_sid(&own, bh) {
-                Some(false) => return None,
-                None => return fd_unc("unreadable fleetd token"),
-                Some(true) => {}
+            let same = (!no_tok).then(|| hl::same_sid(&own, bh)).flatten();
+            if same == Some(false) {
+                return None;
             }
             let Ok(st) = process_creation_time(bh) else {
-                return fd_unc("unreadable fleetd start time");
+                return alive().then(|| unc(Some(pid), "unreadable process start time"));
             };
-            match open_agents_job(pid, st) {
+            let mut job = open_agents_job(pid, st);
+            if matches!(job, Err(wf::ERROR_FILE_NOT_FOUND)) {
+                let p = hl::query_process_image_path(bh);
+                let n = p.as_deref().and_then(Path::file_name);
+                let is_fd = n.is_some_and(|x| x.eq_ignore_ascii_case("fleetd.exe"));
+                if is_fd && alive() {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    job = open_agents_job(pid, st);
+                }
+                if matches!(job, Err(wf::ERROR_FILE_NOT_FOUND)) {
+                    let ok = fd || same == Some(true);
+                    return alive()
+                        .then(|| missing_job(pid, ok, is_fd, p.is_none()))
+                        .flatten();
+                }
+            }
+            match job {
                 Ok(jh) => {
                     let mut in_j = 0i32;
                     // SAFETY: `tgt` and `jh` are valid handles; `jh` drops right after query.
@@ -284,20 +319,13 @@ pub fn check_process_in_any_agents_job(
                         (true, false) => None,
                     }
                 }
-                Err(wf::ERROR_FILE_NOT_FOUND) => match hl::query_process_image_path(bh) {
-                    Some(p) => (p
-                        .file_name()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("fleetd.exe"))
-                        && alive())
-                    .then(|| unc(Some(pid), "older or other-session fleetd")),
-                    None => fd_unc("unreadable fleetd image"),
-                },
                 Err(_) => Some(unc(Some(pid), "unreadable fleetd job")),
             }
         };
-        let mut first = None;
+        let (mut first, mut saw_any) = (None, false);
         let eq = |(&c, &b): (&u16, &u8)| u8::try_from(c).is_ok_and(|x| x.eq_ignore_ascii_case(&b));
         while ok != 0 {
+            saw_any = true;
             let (pid, exe) = (ent.th32ProcessID, &ent.szExeFile);
             let fd = exe[10] == 0 && exe[..10].iter().zip(b"fleetd.exe").all(eq);
             if pid != 0 && Some(pid) != exclude_pid {
@@ -312,9 +340,8 @@ pub fn check_process_in_any_agents_job(
             ok = unsafe { wth::Process32NextW(snap.as_raw_handle().cast(), &raw mut ent) };
         }
         // SAFETY: Reads thread-local error set by `Process32FirstW`/`Process32NextW`.
-        (unsafe { wf::GetLastError() } == wf::ERROR_NO_MORE_FILES)
-            .then_some(first.unwrap_or(AgentsJobCheck::Clear))
-            .ok_or("process snapshot failed")
+        snap_ok(saw_any, unsafe { wf::GetLastError() })?;
+        Ok(first.unwrap_or(AgentsJobCheck::Clear))
     };
     run().unwrap_or_else(|r| unc(None, r))
 }
@@ -1873,5 +1900,77 @@ mod tests {
         let v = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\w");
         let err = resolve_program(re, Some(v), None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn agents_job_scan_helper() {
+        if std::env::var_os("FLEET_WIN_JOB_WAIT").is_some() {
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+        }
+    }
+    fn spawn_scan_waiter(bin: &Path) -> std::process::Child {
+        let mut c = Command::new(bin);
+        c.args(["--exact", "win_job::tests::agents_job_scan_helper"]);
+        c.env("FLEET_WIN_JOB_WAIT", "1");
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c.creation_flags(CREATE_NO_WINDOW).spawn().unwrap()
+    }
+
+    #[test]
+    fn agents_job_scan_checks_named_job_when_token_unreadable() {
+        let mut ch = spawn_scan_waiter(&std::env::current_exe().unwrap());
+        let (pid, st) = (ch.id(), process_creation_time(ch.as_handle()).unwrap());
+        let job = JobHandle::create_named(&format!(r"Local\fleet-agents-v1-{pid}-{st}")).unwrap();
+        job.assign_process(ch.as_handle()).unwrap();
+        let got = scan_agents_jobs(Some(ch.as_handle()), None, true);
+        let _ = (ch.kill(), ch.wait());
+        drop(job);
+        assert_eq!(got, AgentsJobCheck::InJob);
+    }
+
+    #[test]
+    fn agents_job_scan_marks_fleetd_without_visible_job_unclear() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fleetd.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &fake).unwrap();
+        let mut ch = spawn_scan_waiter(&fake);
+        let want = AgentsJobCheck::Unclear {
+            fleetd_pid: Some(ch.id()),
+            reason: "older or other-session fleetd",
+        };
+        let (g1, g2) = (
+            scan_agents_jobs(None, None, false),
+            scan_agents_jobs(None, None, true),
+        );
+        let _ = (ch.kill(), ch.wait());
+        assert_eq!((g1, g2), (want, want));
+    }
+
+    #[test]
+    fn agents_job_scan_treats_empty_snapshot_and_unreadable_image_as_unclear() {
+        let e = wf::ERROR_NO_MORE_FILES;
+        assert_eq!(snap_ok(false, e), Err("empty process snapshot"));
+        assert_eq!(snap_ok(true, e), Ok(()));
+        let u = |reason| {
+            Some(AgentsJobCheck::Unclear {
+                fleetd_pid: Some(7),
+                reason,
+            })
+        };
+        assert_eq!(
+            missing_job(7, true, false, true),
+            u("unreadable process image")
+        );
+        assert_eq!(missing_job(7, false, false, true), None);
+        assert_eq!(
+            missing_job(7, true, true, false),
+            u("older or other-session fleetd")
+        );
+        assert_eq!(
+            missing_job(7, false, true, false),
+            u("older or other-session fleetd")
+        );
     }
 }

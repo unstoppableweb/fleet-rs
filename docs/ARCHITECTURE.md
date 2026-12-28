@@ -141,7 +141,8 @@ uses it, and harness crates never do. `fleet-remote` depends only on
 `fleet-core`, `fleet-client`, `fleet-protocol` and `fleet-relay` (never on
 `fleet-daemon`, GPUI or a harness crate); `fleetd` joins it to the daemon.
 `fleet-daemon` uses `fleet-relay` for the remote identity and pairing
-primitives. Only `fleet-gui` depends on GPUI.
+primitives. `fleet-client` uses `fleet-proc` on Windows for job-object checks.
+Only `fleet-gui` depends on GPUI.
 `fleetd` must build headless on Linux with no GUI deps.
 
 ## 3. Domain model (`fleet-core`)
@@ -14452,8 +14453,10 @@ private configuration/build-guard internals. The agent test loop selects
 
 macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
 (CI). Windows: headless libraries and binaries compile for ARM64 and x64.
-`fleet-proc` uses anonymous `KILL_ON_JOB_CLOSE` Job Objects and
-`RegisterWaitForSingleObject`. A child is created suspended and resumes
+`fleet-proc` uses anonymous per-child `KILL_ON_JOB_CLOSE` Job Objects, a named
+per-daemon outer Job Object (`Local\fleet-agents-v1-<pid>-<start_time>`), and
+`RegisterWaitForSingleObject`. Agents-job scans inspect live same-user daemon
+agents Job Objects. A child is created suspended and resumes
 after job assignment. If the supervisor ends between creation and
 assignment, the suspended child stays suspended and runs no user code.
 Windows does not recover named jobs after a supervisor restart. Daemon IPC

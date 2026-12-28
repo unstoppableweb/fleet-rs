@@ -641,19 +641,29 @@ pub(super) fn verify_and_classify_peer(
     ))
 }
 
+/// Checks whether the current daemon process belongs to any Windows job object.
+pub(crate) fn current_process_in_job() -> bool {
+    in_job_raw(None, None).unwrap_or(false)
+}
+fn in_job_raw(h: Option<BorrowedHandle<'_>>, job: Option<&OwnedHandle>) -> io::Result<bool> {
+    let mut v = 0i32;
+    let j = job.map_or(ptr::null_mut(), |j| j.as_raw_handle().cast());
+    // SAFETY: `h` or `GetCurrentProcess()` is valid; `j` is null or a valid job handle.
+    let ok = unsafe {
+        let p = h.map_or_else(|| GetCurrentProcess(), |h| h.as_raw_handle().cast());
+        IsProcessInJob(p, j, &raw mut v)
+    };
+    (ok != 0)
+        .then_some(v != 0)
+        .ok_or_else(io::Error::last_os_error)
+}
+
 /// Checks whether process `h` belongs to `job`.
 pub(super) fn process_in_job(
     h: BorrowedHandle<'_>,
     job: Option<&OwnedHandle>,
 ) -> io::Result<Option<bool>> {
-    let Some(job) = job else {
-        return Ok(None);
-    };
-    let (mut in_job, p, j) = (0i32, h.as_raw_handle().cast(), job.as_raw_handle().cast());
-    // SAFETY: Both handles are valid kernel handles and `in_job` is writable.
-    let ok = unsafe { IsProcessInJob(p, j, &raw mut in_job) } != 0;
-    ok.then_some(Some(in_job != 0))
-        .ok_or_else(io::Error::last_os_error)
+    job.map(|j| in_job_raw(Some(h), Some(j))).transpose()
 }
 /// Returns PIDs attached to the current console (`Some(vec![])` only when verified headless).
 pub(super) fn console_process_ids() -> Option<Vec<u32>> {

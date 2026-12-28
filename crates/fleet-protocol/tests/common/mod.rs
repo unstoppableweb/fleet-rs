@@ -1489,6 +1489,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
                 bytes: Some(21_000_000_000),
                 ..Default::default()
             })),
+            in_job: false,
         }),
         ResponseBody::Subscribed {
             sub: SubscriptionId(5),
