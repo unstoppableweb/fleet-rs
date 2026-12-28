@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index 96205efe6..11f08ab23 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1977,9 +1977,7 @@ impl Inner {
+                 }
+                 if st.runs[&child].pending_end.is_some() {
+                     // That end ends a run that waits. A reopen keeps it only when the slot is free.
+-                    if st.runs[&child].owned_wait.is_some() {
+-                        self.launch(self.undo_wake_locked(&mut st, child, attempt.reservation));
+-                    }
++                    let _ = &mut st;
+                     return true;
+                 }
+                 self.settle_locked(
