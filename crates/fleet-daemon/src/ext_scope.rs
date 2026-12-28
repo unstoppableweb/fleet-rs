@@ -488,7 +488,7 @@ impl Kernel {
         .ok_or_else(refused)?;
         #[cfg(test)]
         tests::BEFORE_RECHECK.pause(owner).await;
-        if approved.1.retired.is_cancelled() {
+        if target.selection.is_some() && approved.1.retired.is_cancelled() {
             return Err(refused());
         }
         let (plugin, scope) = self
