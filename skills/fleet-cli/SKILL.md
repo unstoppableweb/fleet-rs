@@ -1420,7 +1420,7 @@ text. A disconnect does not cancel a queued send; stopping the session does.
 If a queued send cannot go (the run ended first, a stop, its start is refused before the
 agent gets it, 3 minutes behind a message that hangs in its start, or a restart of Fleet),
 Fleet does not send it later: a notice in the chat of the delegate has the whole text and
-the reason.
+the reason. A chat that hangs while Fleet stops can miss its notice.
 For ordinary starts, reuse `--idempotency-key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,
 the key has no effect. Holds and steers do not bind keys. Each accepted steer

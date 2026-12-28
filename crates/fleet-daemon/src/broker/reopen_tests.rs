@@ -23693,13 +23693,13 @@ async fn queue_rig() -> (
 }
 
 /// Sends `text` with itself as the key. `queued`: the caller can read `queued`.
-fn person_text(
+fn person_request(
     rig: &Rig,
     child: SessionId,
     text: &str,
     options: &fleet_protocol::request::SendOptions,
     queued: bool,
-) -> tokio::task::JoinHandle<crate::error::ServiceResult<ResponseBody>> {
+) -> impl Future<Output = crate::error::ServiceResult<ResponseBody>> + Send + use<> {
     let mut ctx = RequestCtx::internal();
     ctx.queued_turn_replies = queued;
     if text != "no key" {
@@ -23719,7 +23719,17 @@ fn person_text(
         source_label: None,
     };
     let kernel = Arc::clone(&rig.kernel);
-    tokio::spawn(async move { kernel.handle(&ctx, body).await })
+    async move { kernel.handle(&ctx, body).await }
+}
+
+fn person_text(
+    rig: &Rig,
+    child: SessionId,
+    text: &str,
+    options: &fleet_protocol::request::SendOptions,
+    queued: bool,
+) -> tokio::task::JoinHandle<crate::error::ServiceResult<ResponseBody>> {
+    tokio::spawn(person_request(rig, child, text, options, queued))
 }
 
 async fn queue_texts(
@@ -24150,105 +24160,173 @@ async fn a_notice_of_a_queued_text_that_cannot_be_saved_is_logged_without_the_te
     Box::pin(rig.kernel.shutdown()).await;
 }
 
-/// A stop of the daemon shows each queued text, also one that is in its start then.
+/// The stop closes every way in at one moment, and it waits for nothing before that.
 #[tokio::test]
-async fn a_restart_shows_each_queued_text_in_the_chat() {
-    let (mut rig, [root, child, _], mut attempts) = Box::pin(queue_rig()).await;
+async fn a_stop_closes_every_way_in_at_one_moment() {
+    let (rig, [root, child, _]) = Box::pin(refused_text_rig()).await;
+    let peer = rig.root().await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    rig.wait_state(child, &SessionState::Parked).await;
+    // The queued text has no notice while this is held.
+    let chat = rig.inner().send_keys.lock(format!("unsent:{child}")).await;
+    let mut stop = Box::pin(rig.kernel.shutdown());
+    assert!(futures::poll!(&mut stop).is_pending());
+    let mail = json!({"to": child, "message": "too late"});
+    let follow_up = json!({"delegate": child, "message": "too late"});
+    for (from, name, args) in [
+        (peer, "fleet_send_message", mail),
+        (root, "fleet_delegate_message", follow_up),
+    ] {
+        let host = rig.kernel.broker.tool_host(from);
+        let out = host.call(ToolCallCtx::default(), name, args).await;
+        assert!(out.is_error, "{name}: {}", out.text);
+    }
+    // The daemon cannot say more: an earlier answer to the same key can be lost.
     let options = fleet_protocol::request::SendOptions::default();
-    queue_texts(&rig, child, &["one", "two", "late", "later"], &options).await;
-    // Two texts have left the queue: their starts have no answer when the stop comes.
-    let start = || {
-        let last = inner_queue(&mut rig.inner().state.lock(), root).pop_back();
-        let Some(super::state::Job::Person(text)) = last else {
-            panic!("a text waits");
-        };
-        text
-    };
-    let (later, late) = (start(), start());
-    let code = ["queued_send_not_sent"];
-    let (closing, close) = rig.kernel.sessions.mailbox_closed_gate().arm(child);
+    for text in ["too late", "no key"] {
+        let error = person_request(&rig, child, text, &options, true).await;
+        let error = error.unwrap_err();
+        assert_eq!(error.message, "daemon is shutting down", "{text}");
+        assert!(!error.not_sent, "{text}");
+    }
+    drop(chat);
+    stop.await;
+    for text in ["with a key", "no key"] {
+        Box::pin(stop_with_a_request_inside(text)).await;
+    }
+}
+
+/// The request is past the first check when the moment comes. It is certain that nothing was sent.
+async fn stop_with_a_request_inside(text: &str) {
+    let rig = Box::pin(Rig::new()).await;
+    let root = rig.root().await;
+    enable_cutover(&rig).await;
+    let child = rig.idle_waiting_delegate(root).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    let mut sent = Box::pin(person_request(&rig, child, text, &options, true));
+    assert!(futures::poll!(&mut sent).is_pending(), "{text}");
+    rig.kernel.broker.end_queued_texts();
+    rig.inner().deps.shutdown.cancel();
+    let error = sent.await.unwrap_err();
+    assert_eq!(error.message, "the delegation broker is closing", "{text}");
+    assert!(error.not_sent, "{text}");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Stops the daemon, starts it again and reads the notices of `child`.
+async fn notices_after_a_restart(rig: &mut Rig, child: SessionId) -> Vec<String> {
+    Box::pin(rig.restart()).await;
+    let told = stored_notices(rig, child, &["queued_send_not_sent"]).await;
+    told.into_iter().map(|(_, line)| line).collect()
+}
+
+/// The chat opens when the stop comes, and for some time after it. The notice waits for its end.
+#[tokio::test]
+async fn a_stop_shows_a_queued_text_whose_chat_is_opening() {
+    let (mut rig, [_, child, _]) = Box::pin(refused_text_rig()).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    rig.wait_state(child, &SessionState::Parked).await;
+    let (opening, open) = rig.probe.opening.arm(child);
+    let kernel = Arc::clone(&rig.kernel);
+    let resume = tokio::spawn(async move {
+        let ctx = RequestCtx::internal();
+        kernel
+            .sessions
+            .resume(&ctx, child, StopScope::Session)
+            .await
+    });
+    mail_step("the chat opens", opening).await.unwrap();
     let kernel = Arc::clone(&rig.kernel);
     let stop = tokio::spawn(async move { kernel.shutdown().await });
-    mail_step("the chat closes", closing).await.unwrap();
-    let told = stored_notices(&rig, child, &code).await;
-    assert_eq!(told.len(), 2, "both are saved before the chat closes");
-    // The notice of "late" comes to the closing chat before that chat is closed.
-    let held = rig.inner().send_keys.lock(format!("unsent:{child}")).await;
-    let stands = held.contended();
-    late.refused("refused in the close");
-    wait_for("the notice stands at the chat", async || {
-        stands().then_some(())
+    wait_for("the stop cancels its token", async || {
+        rig.kernel.is_shutting_down().then_some(())
     })
     .await;
-    drop(held);
-    // This runtime has one thread: the notice runs before this task ends.
+    // This runtime has one thread: the first try of the notice fails before this task ends.
     tokio::spawn(async {}).await.unwrap();
-    let left = rig.inner().unsent.lock().len();
-    assert_eq!(left, 1, "the notice waits until the chat is closed");
-    close.send(()).unwrap();
-    let closed = || !rig.kernel.sessions.is_live(child);
-    wait_for("the chat is closed", async || closed().then_some(())).await;
-    later.refused("refused after it");
+    let broker = &rig.kernel.broker;
+    let ready = futures::poll!(std::pin::pin!(broker.save_unsent(false))).is_ready();
+    assert!(ready, "an opening chat costs nothing before the close");
+    open.send(()).unwrap();
+    let _ = resume.await.unwrap();
     stop.await.unwrap();
-    Box::pin(rig.restart()).await;
-    let told = stored_notices(&rig, child, &code).await;
-    let texts = [
-        ("Fleet stopped", "one"),
-        ("Fleet stopped", "two"),
-        ("refused in the close", "late"),
-        ("refused after it", "later"),
-    ];
-    assert_eq!(told.len(), texts.len(), "{told:?}");
-    for ((_, line), (why, text)) in told.iter().zip(texts) {
-        assert!(
-            line.ends_with(&format!("Reason: {why}\n\n{text}")),
-            "{line}"
-        );
-    }
+    let told = Box::pin(notices_after_a_restart(&mut rig, child)).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].ends_with("Reason: Fleet stopped\n\nrefused"),
+        "{told:?}"
+    );
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The chat still answers when the stop comes, and hangs at its close. It has all notices by then,
+/// also more than its mailbox takes at one time.
+#[tokio::test]
+async fn a_stop_shows_a_queued_text_before_its_chat_hangs_at_the_close() {
+    let (rig, [_, child, _], _attempts) = Box::pin(queue_rig()).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    let texts: Vec<_> = (0..20).map(|text| format!("text {text}")).collect();
+    let texts: Vec<_> = texts.iter().map(String::as_str).collect();
+    queue_texts(&rig, child, &texts, &options).await;
+    let (hangs, close) = rig.kernel.sessions.mailbox_closed_gate().arm(child);
+    let kernel = Arc::clone(&rig.kernel);
+    let stop = tokio::spawn(async move { kernel.shutdown().await });
+    mail_step("the chat hangs", hangs).await.unwrap();
+    let told = stored_notices(&rig, child, &["queued_send_not_sent"]).await;
+    assert_eq!(told.len(), texts.len(), "saved before the close");
+    close.send(()).unwrap();
+    stop.await.unwrap();
+}
+
+/// A real start is under way at the stop. It is refused when its chat is closed, and the stop still
+/// waits for its notice. No text goes after the next start.
+#[tokio::test]
+async fn a_stop_waits_for_a_text_that_is_in_its_start() {
+    let (mut rig, [_, child, holder], mut attempts) = Box::pin(queue_rig()).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    queue_texts(&rig, child, &["one", "two"], &options).await;
+    let (starts, go) = rig.inner().gates.person_wake_claimed.arm(child);
+    release_retry_holder(&rig, holder).await;
+    mail_step("the first text starts", starts).await.unwrap();
+    let kernel = Arc::clone(&rig.kernel);
+    let stop = tokio::spawn(async move { kernel.shutdown().await });
+    let closed = || !rig.kernel.sessions.has_slot(child);
+    wait_for("the chat is closed", async || closed().then_some(())).await;
+    let missing = rig.inner().unsent.lock().len();
+    assert_eq!(missing, 2, "the stop knows the text in its start, too");
+    go.send(()).unwrap();
+    stop.await.unwrap();
+    let told = Box::pin(notices_after_a_restart(&mut rig, child)).await;
+    let ends = told.iter().filter_map(|line| line.rsplit('\n').next());
+    assert_eq!(ends.collect::<Vec<_>>(), ["one", "two"], "{told:?}");
     assert!(attempts.try_recv().is_err(), "a text went by itself");
     Box::pin(rig.kernel.shutdown()).await;
 }
 
-/// The stop waits for a text that has left the queue and has no answer from its start yet.
+/// The store refuses the first line for good, or the chat takes none. The stop still ends, the other
+/// lines are saved, and one log line has the exact count without a text or a name.
 #[tokio::test]
-async fn a_stop_waits_for_a_text_that_is_in_its_start() {
-    let (rig, [root, child, _], _attempts) = Box::pin(queue_rig()).await;
-    let options = fleet_protocol::request::SendOptions::default();
-    queue_texts(&rig, child, &["starts"], &options).await;
-    let last = inner_queue(&mut rig.inner().state.lock(), root).pop_back();
-    let Some(super::state::Job::Person(text)) = last else {
-        panic!("the text waits");
-    };
-    // No other text and no notice: only this start can hold the stop.
-    assert_eq!(rig.inner().unsent.lock().len(), 0);
-    let mut ends = std::pin::pin!(rig.kernel.broker.end_queued_texts());
-    let waits = futures::poll!(&mut ends).is_pending();
-    assert!(waits, "the stop waits for the text in its start");
-    text.refused("refused in the stop");
-    ends.await;
-    wait_for("the notice", async || {
-        let told = stored_notices(&rig, child, &["queued_send_not_sent"]).await;
-        let whole = |(_, line): &(String, String)| line.ends_with("in the stop\n\nstarts");
-        told.iter().any(whole).then_some(())
-    })
-    .await;
-    Box::pin(rig.kernel.shutdown()).await;
+async fn a_stop_counts_exactly_the_texts_that_have_no_notice() {
+    for hangs in [false, true] {
+        Box::pin(count_lost_texts(hangs)).await;
+    }
 }
 
-/// A stop takes no new text, and a chat that hangs does not hold it up: one log line has the count.
-#[tokio::test]
-async fn a_chat_that_hangs_does_not_hold_up_the_stop() {
-    let (rig, [root, child, _], _attempts) = Box::pin(queue_rig()).await;
+async fn count_lost_texts(hangs: bool) {
+    let (mut rig, [_, child, _], _attempts) = Box::pin(queue_rig()).await;
     let options = fleet_protocol::request::SendOptions::default();
-    queue_texts(&rig, child, &["private one", "private two"], &options).await;
-    // The chat takes no notice while this holds its place.
+    let texts = ["private one", "private two", "private three"];
+    queue_texts(&rig, child, &texts, &options).await;
     let place = rig.inner().send_keys.lock(format!("unsent:{child}")).await;
-    assert!(futures::poll!(std::pin::pin!(rig.kernel.broker.end_queued_texts())).is_pending());
-    let new = person_text(&rig, child, "new", &options, true)
-        .await
-        .unwrap();
-    assert!(new.unwrap_err().not_sent);
-    assert_eq!(rig.kernel.broker.tree_stats(root).queued, 0);
+    let chat = hangs.then_some(place);
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_one BEFORE INSERT ON items
+         WHEN instr(NEW.data, CAST('private one' AS BLOB)) > 0
+         BEGIN SELECT RAISE(ABORT, 'synthetic notice refusal'); END;",
+    )
+    .unwrap();
     let output = rig.home.join("stop-log");
     let subscriber = tracing_subscriber::fmt()
         .with_writer(std::fs::File::create(&output).unwrap())
@@ -24256,16 +24334,62 @@ async fn a_chat_that_hangs_does_not_hold_up_the_stop() {
         .finish();
     tempfile::keep_log_lines();
     let log = tracing::subscriber::set_default(subscriber);
-    let stop = Box::pin(rig.kernel.shutdown());
-    tokio::time::timeout(WAIT, stop)
-        .await
-        .expect("the stop ends");
+    let stop = tokio::time::timeout(WAIT, Box::pin(rig.kernel.shutdown())).await;
+    stop.expect("the stop ends");
     drop(log);
-    let lines = std::fs::read_to_string(output).unwrap();
-    let line = "queued texts have no notice at the stop texts=2";
-    assert_eq!(lines.matches(line).count(), 1, "{lines}");
-    assert!(!lines.contains("private"), "{lines}");
-    drop(place);
+    let log = std::fs::read_to_string(output).unwrap();
+    let mut counts = log.lines().filter(|line| line.contains("have no notice"));
+    let count = counts.next().expect("the line with the count");
+    let missing = if hangs { "texts=3" } else { "texts=1" };
+    assert!(count.ends_with(missing), "{count}");
+    assert!(!count.contains(&child.to_string()), "{count}");
+    assert_eq!(counts.count(), 0, "one line only");
+    assert!(!log.contains("private"), "{log}");
+    drop(chat);
+    if !hangs {
+        let told = Box::pin(notices_after_a_restart(&mut rig, child)).await;
+        let ends = told.iter().filter_map(|line| line.rsplit('\n').next());
+        assert_eq!(ends.collect::<Vec<_>>(), texts[1..], "{told:?}");
+        Box::pin(rig.kernel.shutdown()).await;
+    }
+}
+
+/// The stop goes one time over the queue of a tree, also when it is long and has many runs. A
+/// delegate shows only its own lines.
+#[tokio::test]
+async fn a_stop_goes_one_time_over_each_queue() {
+    use super::state::Job;
+    let (rig, [root, child, _], _attempts) = Box::pin(queue_rig()).await;
+    let (inner, broker) = (rig.inner(), &rig.kernel.broker);
+    let idle = futures::poll!(std::pin::pin!(broker.save_unsent(true))).is_ready();
+    assert!(idle, "without a text the stop waits for nothing");
+    let other = (SessionId::new(), TurnId::new());
+    inner
+        .unsent
+        .lock()
+        .insert(other, Some("of another delegate".into()));
+    inner.show_unsent(child).await;
+    let kept = inner.unsent.lock().remove(&other);
+    assert_eq!(kept.flatten().as_deref(), Some("of another delegate"));
+    let options = fleet_protocol::request::SendOptions::default();
+    queue_texts(&rig, child, &["one"], &options).await;
+    for _ in 0..1_000 {
+        let parent = SessionId::new();
+        inner
+            .state
+            .lock()
+            .push_job(root, Job::Wake { parent }, false);
+    }
+    assert!(inner.state.lock().runs.len() > 1);
+    broker.end_queued_texts();
+    let visits = inner.gates.queue_visits.load(Ordering::Relaxed);
+    assert_eq!(visits, 1_001, "each job one time");
+    assert_eq!(broker.tree_stats(root).queued, 1_000, "the others stay");
+    let new = person_text(&rig, child, "new", &options, true)
+        .await
+        .unwrap();
+    assert!(new.unwrap_err().not_sent, "no new text comes in");
+    Box::pin(rig.kernel.shutdown()).await;
 }
 
 /// Behind a start with no clear answer each text has its own limit. A turn that runs has none.
