@@ -1733,7 +1733,22 @@ impl Inner {
                     if let Some(retry) = &retry {
                         retry.cancel.cancel();
                     } else if !mail {
-                        break Err(error);
+                        // The agent runs a turn of its own, or this slot had a claim before.
+                        tokio::time::sleep(RESUME_RETRY_PAUSE).await;
+                        let mut st = self.state.lock();
+                        let Some(run) = st.runs.get_mut(&child).filter(|run| {
+                            attempt.owns(run)
+                                && error.message == "receiver_busy"
+                                && run.refused_claims < MAX_RESUME_CONFLICTS
+                        }) else {
+                            break Err(error);
+                        };
+                        run.refused_claims += 1;
+                        let later = st.take_followup(child);
+                        st.hold_accepted(child, from, &text, authority);
+                        if let Some((from, text, authority)) = later {
+                            st.hold_accepted(child, from, &text, authority);
+                        }
                     }
                     undo(&mut self.state.lock());
                     return;
@@ -2146,10 +2161,9 @@ impl Inner {
                 }
                 let unused = not_sent
                     && self.delivery.get().is_some()
-                    && run.wait_completion.is_none()
                     && run
                         .observed_turn()
-                        .is_some_and(|turn| turn.reservation != Some(attempt.reservation));
+                        .is_none_or(|turn| turn.reservation != Some(attempt.reservation));
                 let root = run.rec.root;
                 st.hold_accepted(child, from, text, authority);
                 if let Some(run) = st.runs.get_mut(&child) {
@@ -2162,6 +2176,7 @@ impl Inner {
                     self.publish_waits(&mut st);
                     drop(st);
                     self.launch(launched);
+                    self.resume_held(child);
                     return Conflict::Done;
                 }
             }
