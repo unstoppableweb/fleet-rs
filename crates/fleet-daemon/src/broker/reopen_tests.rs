@@ -24377,8 +24377,10 @@ async fn a_message_rests_after_its_tries_until_something_changes() {
     owned_wait(&rig, child).await;
     commit_test_report(inner, child, peer).await;
     rig.report(child, peer);
+    inner.interest_changed(&inner.state.lock(), child);
     retry_person_send_input(&rig, child, super::notice::OPEN_TASK);
-    next_turn(&rig, child, &mut attempts).await;
+    let text = next_turn(&rig, child, &mut attempts).await;
+    assert!(text.contains(&peer.to_string()), "{text}");
     owned_wait(&rig, child).await;
     let edit = |model| sessions.update_settings(child, model, Keep, None, None);
     inner.state.lock().mail_tries.insert(child, 9);
