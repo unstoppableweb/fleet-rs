@@ -389,6 +389,7 @@ async fn serve_inner(
         #[cfg(unix)]
         list_peer,
         lifecycle_caller: accepted.lifecycle_caller,
+        direct_proof: accepted.direct_proof,
         tool_credential_generation: accepted.tool_credential_generation,
         local_repair: matches!(accepted.caller, crate::ctx::Caller::Person)
             .then(|| Arc::new(crate::ctx::LocalRepair::new(uid))),
@@ -492,6 +493,7 @@ struct Conn {
     #[cfg(unix)]
     list_peer: Option<super::ListPeer>,
     lifecycle_caller: crate::ctx::Caller,
+    direct_proof: bool,
     tool_credential_generation: Option<u64>,
     local_repair: Option<Arc<crate::ctx::LocalRepair>>,
     /// Set when the earlier-run limit made this peer unverified (it would
@@ -695,6 +697,7 @@ impl Conn {
             #[cfg(unix)]
             list_peer: self.list_peer,
             tool_credential_generation: self.tool_credential_generation,
+            direct_proof: self.direct_proof,
             local_repair: self.local_repair.clone(),
             create_id: None,
         };
@@ -1328,6 +1331,7 @@ async fn queued_reply(
             list_peer: ctx.list_peer,
             lifecycle_caller: caller.clone(),
             tool_credential_generation: ctx.tool_credential_generation,
+            direct_proof: ctx.direct_proof,
             local_repair: None,
             earlier_run_hint: None,
         };
@@ -2097,6 +2101,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             .with_writer(std::fs::File::create(&output).unwrap())
             .json()
             .finish();
+        crate::test_tempdir::keep_log_lines();
         let capture = tracing::subscriber::set_default(subscriber);
         let request = serde_json::from_value(json!({"method":"call_session_mcp_tool","params":{
             "server":"docs","tool":"search","arguments":{"query":"argument-marker"}

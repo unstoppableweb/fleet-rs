@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
+use std::sync::{LazyLock, Weak};
 
 use fleet_proc::{OrphanRecord, OrphanRegistry, SupervisorConfig};
 
@@ -65,8 +66,45 @@ pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
     workers.supervisor.spawned_total()
 }
 
-pub(crate) fn end_idle(worker: &Worker) {
-    worker.shared.end(End::WorkerEnded);
+pub(crate) fn clock_running(worker: &Worker) -> impl Fn() -> bool + use<> {
+    let shared = Arc::clone(&worker.shared);
+    move || shared.state.lock().deadline.is_some()
+}
+
+pub(crate) async fn stalled_watchdog(
+    component: &[u8],
+) -> (Worker, impl Fn() + use<>, mpsc::Sender<()>) {
+    type Pause = (oneshot::Sender<()>, mpsc::Receiver<()>);
+    static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+    let mut workers = built();
+    workers.sample = |child| {
+        if let Some((reached, release)) = PAUSE.lock().take() {
+            reached.send(()).unwrap();
+            let _ = release.recv();
+        }
+        child.peak_memory()
+    };
+    let worker = workers.start(component).await.unwrap();
+    let (reached, ready) = oneshot::channel();
+    let (release, wait) = mpsc::channel();
+    *PAUSE.lock() = Some((reached, wait));
+    ready.await.unwrap();
+    let shared = Arc::clone(&worker.shared);
+    let expire = move || {
+        shared.state.lock().checked = Instant::now().checked_sub(CHECK_LIMIT).unwrap();
+    };
+    (worker, expire, release)
+}
+
+pub(crate) fn end_idle(worker: &mut Worker) {
+    worker.stdin = None;
+}
+
+pub(crate) fn end_during_call(worker: &Worker) -> impl FnOnce(End) + use<> {
+    let shared = Arc::clone(&worker.shared);
+    move |cause| {
+        shared.end(cause);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -111,7 +149,7 @@ fn answer(body: &str, extra: &str) -> String {
     format!("/usr/bin/head -c 1 >/dev/null\n{}", print(body, extra))
 }
 
-/// A worker that accepts a one-byte component and then runs `then`. It copies all
+/// A worker that accepts a single chunk and then runs `then`. It copies all
 /// input to `<program>.in`.
 struct Script {
     dir: tempfile::TempDir,
@@ -119,12 +157,19 @@ struct Script {
 
 impl Script {
     fn new(then: &str) -> Self {
+        Self::for_component(then, b"x")
+    }
+
+    fn for_component(then: &str, component: &[u8]) -> Self {
         let mut codec = FrameCodec::with_max_frame_len(MAX_FRAME);
-        let digest = HEXLOWER.encode(&Sha256::digest(b"x"));
+        let digest = HEXLOWER.encode(&Sha256::digest(component));
         let mut body = String::from("#!/bin/sh\n");
         for (id, request) in [
-            (1, json!({"op": "begin", "size": 1, "sha256": digest})),
-            (2, json!({"op": "chunk", "data": "eA=="})),
+            (
+                1,
+                json!({"op": "begin", "size": component.len(), "sha256": digest}),
+            ),
+            (2, json!({"op": "chunk", "data": BASE64.encode(component)})),
             (3, json!({"op": "compile"})),
         ] {
             let request = json!({"id": id, "request": request});
@@ -165,6 +210,50 @@ impl Script {
 
 const SILENT: &str = "exec /bin/sleep 60";
 const READY: &str = ": > \"$0.ready\"\n";
+
+pub(super) static INVOKE_SENT: LazyLock<crate::test_gate::Gate<Weak<Shared>>> =
+    LazyLock::new(crate::test_gate::Gate::default);
+
+pub(crate) struct SilentInvoke {
+    shared: Arc<Shared>,
+    deadline: Instant,
+    release: oneshot::Sender<()>,
+    script: Script,
+}
+
+impl SilentInvoke {
+    pub(crate) async fn check(self) {
+        self.release.send(()).unwrap();
+        tokio::time::timeout(LONG, self.shared.stop.cancelled())
+            .await
+            .unwrap();
+        let state = self.shared.state.lock();
+        assert_eq!(state.ended, Some(End::TimeLimit));
+        assert_eq!(state.deadline, Some(self.deadline));
+        drop(state);
+        let input = std::fs::read(self.script.program().with_extension("in")).unwrap();
+        let frames = String::from_utf8_lossy(&input);
+        assert_eq!(frames.matches("\"invoke\"").count(), 1);
+    }
+}
+
+pub(crate) fn silent_invoke(
+    id: fleet_core::SessionId,
+) -> (ExtWorkers, impl Future<Output = SilentInvoke>) {
+    let open = answer(r#"{"id":4,"reply":{"ok":true}}"#, "");
+    let script = Script::for_component(&(open + "exec /bin/cat 3>&1 >> \"$0.in\""), GUEST);
+    let (sent, release) = INVOKE_SENT.arm(id);
+    (workers(&script.program()), async move {
+        let shared = sent.await.unwrap().upgrade().unwrap();
+        let deadline = shared.state.lock().deadline.unwrap();
+        SilentInvoke {
+            shared,
+            deadline,
+            release,
+            script,
+        }
+    })
+}
 
 fn invoke() -> Value {
     json!({"op": "invoke", "scope": {"session": 1, "activation": 1},
@@ -543,6 +632,26 @@ fn a_missing_worker_has_no_fallback() {
     }
 }
 
+#[tokio::test]
+async fn each_start_checks_the_worker_again_after_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(WORKER);
+    std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let workers = workers(&path);
+    let saved = dir.path().join("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    for link in [false, true] {
+        if link {
+            std::os::unix::fs::symlink(&saved, &path).unwrap();
+        }
+        let error = workers.start(b"x").await.err();
+        assert_eq!(spawned(&workers), 0);
+        assert_eq!(error, Some(WorkerError::Start));
+        assert_eq!(free(&workers), (MAX_WORKERS, MAX_COMPILES));
+    }
+}
+
 const TAKEN: &str = r#"{"id":4,"reply":{"output":{"tool":{"Ok":"0"}},"invalidated":false}}"#;
 
 fn taken() -> Value {
@@ -905,6 +1014,7 @@ fn the_kill_slows_down_and_logs_a_worker_once() {
         .with_ansi(false)
         .finish();
     let log = || std::fs::read_to_string(&path).unwrap();
+    tempfile::keep_log_lines();
     tracing::subscriber::with_default(subscriber, || {
         let mut reported = false;
         let mut elapsed = Duration::ZERO;

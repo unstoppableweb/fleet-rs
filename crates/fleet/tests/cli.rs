@@ -39,6 +39,8 @@ mod mcp_stdio;
 mod no_start;
 #[path = "cli/remote.rs"]
 mod remote;
+#[path = "cli/run_ext.rs"]
+mod run_ext;
 #[path = "cli/skill_drift.rs"]
 mod skill_drift;
 #[cfg(unix)]
@@ -186,6 +188,65 @@ async fn run_gh_pr_view_output() {
             }
         }
     }
+}
+
+#[test]
+fn run_background_cmd_wrong_timeout_is_a_usage_error() {
+    let fleet = Fleet::new();
+    for value in ["soon", "0m", "5h"] {
+        let args = ["run", "background-cmd", "--timeout", value, "--", "true"];
+        let output = fleet.output(&args);
+        assert_eq!(output.status.code(), Some(2), "{value}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--timeout"), "{error}");
+    }
+    assert!(fleet.daemon_pid().is_none());
+}
+
+#[tokio::test]
+async fn run_background_cmd_output() {
+    use fleet_protocol::{RequestBody, request::BackgroundCommand};
+    use serde_json::json;
+
+    let start = BackgroundCommand::Start {
+        argv: vec!["make".into(), "test".into()],
+        cwd: std::env::current_dir().unwrap(),
+        path: std::env::var("PATH").ok(),
+        timeout: Some(std::time::Duration::from_hours(2)),
+    };
+    let (get, stop) = (BackgroundCommand::Get, BackgroundCommand::Stop);
+    for (args, request) in [
+        ("--timeout 2h -- make test", start),
+        ("--get j1", get("j1".into())),
+        ("--stop j1", stop("j1".into())),
+    ] {
+        let job = json!({"id": "j1", "status": {"exited": 7}, "stdout": "done", "stderr": "",
+            "stdout_cut": false, "stderr_cut": false});
+        let reply = json!({"ok": {"type": "background_job", "data": job}});
+        let request = RequestBody::BackgroundCommand(request);
+        let args: Vec<_> = ["run", "background-cmd"]
+            .into_iter()
+            .chain(args.split(' '))
+            .collect();
+        let output = run_scripted_cli(&args, [(request, reply)]).await;
+        assert_eq!(output.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.starts_with("j1 ") && text.contains("stdout: \"done\""),
+            "{text}"
+        );
+    }
+    // The daemon takes the request and goes away without an answer.
+    let lost = run_with_scripted_daemon(
+        &["run", "background-cmd", "--", "true"],
+        fleet_protocol::Manifest::current(),
+        async |mut command| command.output().await.unwrap(),
+        async |mut peer, _| drop(futures::StreamExt::next(&mut peer).await),
+    );
+    let lost = lost.await;
+    assert_eq!(lost.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&lost.stderr);
+    assert!(text.contains("may have started. Do not retry"), "{text}");
 }
 
 #[tokio::test]
@@ -3310,6 +3371,33 @@ async fn session_discard_staged_uploads_json_and_exit_codes() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn daemon_copy_store_json_refusal_and_an_old_daemon() {
+    use serde_json::json;
+
+    let args = ["--json", "daemon", "copy-store"];
+    let request = fleet_protocol::RequestBody::CopyStore;
+    let ok = run_model_guard_cli(&args, request.clone(), json!({"ok": {"type": "ok"}})).await;
+    assert_eq!(ok.status.code(), Some(0));
+    let shown = serde_json::from_slice::<Value>(&ok.stdout).unwrap();
+    assert_eq!(shown, json!({"status": "started"}));
+    let reason = json!({"err": {"code": "conflict", "message": "a copy of the store runs"}});
+    let refused = run_model_guard_cli(&args, request, reason).await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("a copy of the store runs"));
+    let mut old = fleet_protocol::Manifest::current();
+    old.methods.retain(|method| method != "copy_store");
+    let gated =
+        run_with_contract_daemon(&args, old, [], async |mut cmd| cmd.output().await.unwrap()).await;
+    assert_eq!(gated.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&gated.stderr);
+    assert!(
+        text.contains("the daemon does not support `copy_store`"),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn session_repair_acp_binding_json_and_refusal_exit_code() {
     let help = Command::new(env!("CARGO_BIN_EXE_fleet"))
         .args(["session", "repair-acp-binding", "--help"])
@@ -4026,7 +4114,7 @@ async fn run_with_scripted_daemon<T>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let serve = async move {
+    let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
         let mut peer = Framed::new(stream, ServerCodec::pre_auth(Codec::MessagePack));
         let ClientMessage::Hello(hello) = peer.next().await.unwrap().unwrap().unwrap() else {
@@ -4072,6 +4160,10 @@ async fn run_with_scripted_daemon<T>(
     })
     .await
     .unwrap();
+    assert_eq!(
+        listener.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     output
 }
 
@@ -6578,7 +6670,7 @@ async fn approval_copies_on_an_older_daemon() {
     let mut old = fleet_protocol::Manifest::current();
     old.features
         .retain(|name| name != "extensions.copies" && name != "extensions.approval_snapshot");
-    let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.";
+    let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the person restarts Fleet.";
     let project = fleet_core::ProjectId::new();
     let id = project.to_string();
     let args = ["project", "plugins", &id, "--disable-extension", "notes"];

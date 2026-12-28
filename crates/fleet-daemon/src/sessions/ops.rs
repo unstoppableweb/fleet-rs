@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::attachments::{InitialCopies, Resolved};
+use crate::broker::MailClaimHandle;
 use crate::ctx::{Caller, HoldPolicy, OpenOrigin};
 use crate::reach::{Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
@@ -458,6 +459,15 @@ impl Env {
         let restart_continuation = plan.restart_continuation;
         let continuation = options.is_some() && plan.dispatch_fence.is_some();
         self.check_open().map_err(ServiceError::not_sent)?;
+        // Only the person goes before the continuation. Reports have their own hold, and
+        // the scheduler holds a send before it reserves it.
+        if restart_continuation.is_none()
+            && !plan.scheduled
+            && matches!(provenance, Provenance::Agent { .. } | Provenance::System)
+            && let Some(refusal) = self.restart_refusal(id)
+        {
+            return Err(refusal);
+        }
         let files = Some(input.attachments.clone());
         let staged = self.attachments.staged_uploads(id, files).await;
         let _staged = staged.map_err(ServiceError::not_sent)?;
@@ -613,6 +623,14 @@ impl Env {
                         Err(CallError::Gone) if continuation || plan.scheduled => {
                             return Err(ServiceError::unavailable(
                                 "the session closed before the dispatch verdict was known",
+                            ));
+                        }
+                        // Not again, with any turn ID: a new open would take a new one.
+                        Err(CallError::Gone)
+                            if plan.mail.as_ref().is_some_and(MailClaimHandle::is_spent) =>
+                        {
+                            return Err(ServiceError::unavailable(
+                                "the session closed before the result of the mail was known",
                             ));
                         }
                         // The actor ended (evicted, exited): re-resolve.
@@ -1341,6 +1359,11 @@ impl Env {
         id: SessionId,
         notice: Notice,
     ) -> ServiceResult<()> {
+        if let "held_turn_not_sent" | "delivery_unknown" | "scheduled_send_failed" = &*notice.code
+            && let Some(hooks) = self.hooks()
+        {
+            hooks.told(id, notice.message.clone());
+        }
         loop {
             let changed = self.index.slot_changed();
             tokio::pin!(changed);

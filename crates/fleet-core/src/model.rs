@@ -1501,7 +1501,7 @@ pub struct DelegationResult {
     /// The child's final assistant message of the generation, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<crate::ids::ItemId>,
-    /// Start of that message (at most [`MAX_RESULT_EXCERPT`] bytes).
+    /// Start of that message (at most [`MAX_RESULT_EXCERPT`] bytes), or lines of Fleet about it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub excerpt: String,
     /// Children whose reports the completed run may not have read (at most

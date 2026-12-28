@@ -1282,12 +1282,14 @@ impl Inner {
                 || super::settle::reason_text(&format!("{}: {}", error.code, error.message)),
                 |(reason, _, _)| reason.clone(),
             );
+            let tell = reply.as_ref().is_none_or(oneshot::Sender::is_closed)
+                && cancelled.as_ref().is_none_or(|(_, silent, _)| !silent);
             if self
                 .reconcile_rowless_launch(
                     operation,
                     child,
                     reservation,
-                    cancelled.is_none(),
+                    (cancelled.is_none(), tell.then_some(parent)),
                     &reason,
                 )
                 .await
@@ -1396,7 +1398,7 @@ impl Inner {
         operation: Uuid,
         child: SessionId,
         reservation: ReservationId,
-        failed: bool,
+        (failed, tell): (bool, Option<SessionId>),
         reason: &str,
     ) -> bool {
         while !self.closing() {
@@ -1410,6 +1412,11 @@ impl Inner {
             )));
             match tokio::time::timeout(START_STORE_BUDGET, write).await {
                 Ok(Ok(_)) => {
+                    // Before the child leaves the count: its parent then goes on.
+                    if let Some(parent) = tell {
+                        let line = super::settle::not_started_line(child, failed, reason);
+                        self.told(parent, line, false);
+                    }
                     self.finish_rowless_launch(child, reservation);
                     return true;
                 }
@@ -1601,6 +1608,7 @@ impl Inner {
             mut authority,
             restart,
         } = job;
+        let mail = authority.is_none() && text == super::notice::OPEN_TASK;
         // A follow-up that starts a new generation reads `queued` while it
         // waits for a live session; one that continues a run reads `running`.
         let (first, attempt) = {
@@ -1615,7 +1623,9 @@ impl Inner {
                 return;
             };
             let first = run.rec.status == DelegationStatus::Queued;
-            run.retry_sender = authority.clone().map(|auth| (from, auth));
+            let sender = authority.clone().map(|auth| (from, auth));
+            run.retry_sender = sender.or_else(|| run.retry_sender.take().filter(|_| mail));
+            run.mail_slot = mail.then_some(attempt.reservation);
             run.rec.status = DelegationStatus::Running;
             run.rec.phase = DelegationPhase::Starting;
             self.publish_run_update(&mut st, child);
@@ -1710,6 +1720,9 @@ impl Inner {
                             return Err(ServiceError::conflict("capacity retry settings changed"));
                         }
                     }
+                    if mail && !inner.mail_may_start(child) {
+                        return Err(ServiceError::conflict("the message waits").not_sent());
+                    }
                     inner.check_resume_owner(attempt)
                 })
             });
@@ -1719,7 +1732,7 @@ impl Inner {
                 Err(error) if error.not_sent => {
                     if let Some(retry) = &retry {
                         retry.cancel.cancel();
-                    } else {
+                    } else if !mail {
                         break Err(error);
                     }
                     undo(&mut self.state.lock());
@@ -1752,9 +1765,11 @@ impl Inner {
                         child,
                         TurnInput::text(text.clone())
                             .from_origin(fleet_core::handoff::InputOrigin::Requester)
-                            .with_source(fleet_core::source::SentSource::of(
-                                fleet_core::source::MessageSource::Parent { from: Some(from) },
-                            )),
+                            .with_source(fleet_core::source::SentSource::of(if mail {
+                                fleet_core::source::MessageSource::Agent { from: Some(from) }
+                            } else {
+                                fleet_core::source::MessageSource::Parent { from: Some(from) }
+                            })),
                         Provenance::Agent { from },
                         Some(guard),
                         dispatch_fence,
@@ -1777,7 +1792,8 @@ impl Inner {
                 tracing::warn!(session = %child, %error, "could not restore the exact follow-up wait");
                 return;
             }
-            if retry_wait {
+            // A message that did not start its turn waits. It never ends the run.
+            if retry_wait || mail {
                 if let Some(retry) = &retry {
                     retry.cancel.cancel();
                 }

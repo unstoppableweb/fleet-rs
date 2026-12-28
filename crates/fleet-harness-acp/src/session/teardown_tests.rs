@@ -28,6 +28,7 @@ async fn open_succeeds_when_session_new_replies_after_twelve_seconds() {
         .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
             meta.name() == "acp_open_step"
         }));
+    tempfile::keep_log_lines();
     let _trace = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
     let (conn, mut peer) =
         connect_prompt_peer(Connection::in_memory(crate::DEFAULT_STALL_TIMEOUT)).await;
@@ -67,6 +68,7 @@ async fn an_open_that_the_caller_cancels_logs_one_cancelled_step() {
         .json()
         .with_writer(log.reopen().unwrap())
         .finish();
+    tempfile::keep_log_lines();
     let _trace = tracing::subscriber::set_default(subscriber);
     let (conn, mut peer) = connect_prompt_peer(Connection::in_memory(STALL)).await;
     let tuning = Tuning {
@@ -969,6 +971,7 @@ async fn acp_send_resumes_after_cancel_grace() {
         .with_env_filter("off,fleet_harness_acp=warn")
         .with_writer(log.reopen().unwrap())
         .finish();
+    tempfile::keep_log_lines();
     let _trace = tracing::subscriber::set_default(subscriber);
     let (session, mut events, _peer, ..) = steer_fixture(STEER_CAP, false).await;
     session.interrupt().await.unwrap();
@@ -985,6 +988,7 @@ async fn acp_send_resumes_after_cancel_grace() {
     let (stalled, _) = watch::channel(false);
     stall_action(shared, stalled)(shared.route_token.load(Ordering::Acquire));
     let log = std::fs::read_to_string(log.path()).unwrap();
+    assert!(log.contains("session input backlog"), "{log}");
     assert!(!log.contains("synthetic-session"), "{log}");
 }
 

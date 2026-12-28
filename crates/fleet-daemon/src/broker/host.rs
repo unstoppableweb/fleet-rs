@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use fleet_core::SessionId;
 use fleet_core::model::Session;
 use fleet_harness::{ToolCallCtx, ToolDef, ToolHost, ToolOutput};
+use fleet_protocol::ErrorCode;
 use serde_json::Value;
 
 use super::Inner;
@@ -16,6 +17,7 @@ use super::args::{
 use super::catalog;
 use super::error::ToolError;
 use crate::ctx::RequestCtx;
+use crate::error::{ServiceError, ServiceResult};
 
 /// Serves the fleet tools for exactly one session. Identity is the instance:
 /// there is no argument a model could set to act as someone else.
@@ -188,6 +190,15 @@ impl Inner {
             Some(session) => Ok(Cow::Borrowed(session)),
             None => self.caller(id).await.map(Cow::Owned),
         }
+    }
+
+    /// The last check of a caller, right before its message goes or is queued.
+    pub(super) fn check_caller_live(&self, id: SessionId) -> ServiceResult<()> {
+        if self.sessions.is_live(id) {
+            return Ok(());
+        }
+        let ended = "your session is not running; nothing was sent";
+        Err(ServiceError::new(ErrorCode::Unauthorized, ended).not_sent())
     }
 
     /// The caller's session row, if it is a live session that may act: a

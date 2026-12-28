@@ -128,7 +128,7 @@ use crate::worktrees::WorktreeService;
 use actor::{CallError, CloseCmd, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
 use env::Env;
-pub(crate) use hooks::OwnedEnd;
+pub(crate) use hooks::{Answer, OwnedEnd};
 pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
@@ -829,7 +829,7 @@ impl SessionManager {
                     if !session.state.is_live() {
                         return Ok(None);
                     }
-                    probed.try_with_authority(None, || Some(use_caller(session)))
+                    probed.try_with_authority(false, || Some(use_caller(session)))
                 })
             })
         })
@@ -1052,6 +1052,14 @@ impl SessionManager {
             .send_turn_inner(id, input, provenance, request, options.as_ref(), plan)
             .await
             .map(|(turn, _, _)| turn)
+    }
+
+    pub(crate) fn restart_turns(&self) -> &interrupted::RestartTurns {
+        &self.env.restart_turns
+    }
+
+    pub(crate) fn restart_refusal(&self, id: SessionId) -> Option<ServiceError> {
+        self.env.restart_refusal(id)
     }
 
     pub(crate) fn tab_closed(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
@@ -2527,7 +2535,9 @@ impl SessionManager {
             let phase = live.phase();
             // An idle row can precede actor readiness. Let wakes use the actor queue.
             (!row.hidden
+                && (self.env.reopen_lines.lock().get(&id)).is_none_or(|line| line.stops == 0)
                 && row.state == SessionState::Idle
+                && !live.limited.load(Ordering::Acquire)
                 && (phase == index::Phase::Idle
                     || (allow_pending && phase != index::Phase::Closing)))
                 .then(|| live.generation.clone())
@@ -2773,6 +2783,9 @@ impl SessionManager {
     }
 }
 
+/// The refusal of a message that is not the person's before that turn.
+pub(crate) const RESTART_REFUSAL: &str = "Fleet first continues this session after a restart. \
+    Nothing was sent. Send again in a minute.";
 /// The single turn sent after a daemon restart interrupts work.
 pub(crate) const RESTART_CONTINUATION: &str = "The fleet daemon restarted and interrupted your last turn. \
     Continue where you left off. If all of that work was already complete, do not do it again: \

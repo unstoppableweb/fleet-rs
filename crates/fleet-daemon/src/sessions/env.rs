@@ -101,6 +101,8 @@ pub(super) struct Env {
     /// Sessions whose reopen waits for the store or for a live session: a
     /// stop of the session cancels the wait instead of finding it "starting".
     pub(super) queued_opens: Mutex<HashMap<SessionId, CancellationToken>>,
+    /// Cut turns that automatic recovery must still continue. `None`: not known yet.
+    pub(super) restart_turns: super::interrupted::RestartTurns,
     /// The reopens and stops of each session that did not end yet.
     pub(super) reopen_lines: Mutex<HashMap<SessionId, super::admission::ReopenLine>>,
     tab_reads: Mutex<HashMap<SessionId, Weak<AtomicBool>>>,
@@ -382,6 +384,7 @@ pub struct ClosePauses {
     pub job_inspection: TestPause,
     pub job_closing: TestPause,
     pub close_accepted: TestPause,
+    pub job_check: TestPause,
     pub job_start: Arc<TestPause>,
     pub job_reply: TestPause<String>,
 }
@@ -640,6 +643,7 @@ impl Env {
             },
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
+            restart_turns: Mutex::new(Some(HashSet::new())),
             reopen_lines: Mutex::default(),
             tab_reads: Mutex::default(),
             index: Index::with_jobs(jobs.clone()),

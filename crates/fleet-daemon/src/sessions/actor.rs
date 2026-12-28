@@ -1619,6 +1619,8 @@ pub(super) struct Actor {
     install_warned: bool,
     /// The turn being started is a person's plain send: check the install.
     install_check: bool,
+    /// The last turn with the lines about lost jobs, the lines, and the writes that mark them.
+    lost_jobs: Option<(TurnId, String, Vec<WriteCmd>)>,
     /// The harness's own withdrawal (`HarnessEvent::AutomaticWithdrawn`, or
     /// `automatic_withdrawal`) was handled; it is handled once.
     harness_withdrawal_seen: bool,
@@ -1632,6 +1634,8 @@ pub(super) struct Actor {
     closing_ancestor: bool,
     /// A turn ended while the close was in progress.
     cut_turn: bool,
+    /// The end of a turn that the agent started itself, until the hooks know it.
+    own_end: Option<super::hooks::Answer>,
     /// The answer of the running turn, handed to the hooks when it ends:
     /// the plan it proposed, else its last non-empty assistant message.
     final_message: Option<ItemId>,
@@ -1857,6 +1861,7 @@ impl Actor {
             plugins_indeterminate: false,
             install_warned: false,
             install_check: false,
+            lost_jobs: None,
             harness_withdrawal_seen: false,
             approval_mode: None,
             interrupted_turn: None,
@@ -1868,6 +1873,7 @@ impl Actor {
             closing: None,
             closing_ancestor: false,
             cut_turn: false,
+            own_end: None,
             final_message: None,
             limit_hit: None,
             retry_hint: None,
@@ -1909,6 +1915,8 @@ impl Actor {
     pub(super) async fn run(mut self: Box<Self>) {
         Box::pin(self.begin()).await;
         while !self.finished {
+            // Also after a refused close.
+            self.tell_own_end(self.closing.is_none());
             // Questions are asked and settled on many paths; recount before
             // each message (so also after `begin`, a fault stop and a queued
             // compaction), and publish the row only when the set moved. The
@@ -4041,6 +4049,33 @@ impl Actor {
         result
     }
 
+    /// Puts the lines about lost jobs in front of each turn until one of them completes.
+    async fn put_lost_jobs(
+        &mut self,
+        turn: TurnId,
+        input: &mut TurnInput,
+        riders: &mut [super::TurnRider],
+    ) {
+        if self.lost_jobs.is_none() {
+            let (id, run) = (self.id, self.env.jobs.run);
+            let read = move |conn: &_| fleet_store::kv::lost_jobs(conn, id, run);
+            match self.env.store().read(read).await {
+                Ok((lines, marks)) => self.lost_jobs = Some((turn, lines, marks)),
+                Err(error) => tracing::warn!(session = %id, %error, "could not read lost jobs"),
+            }
+        }
+        if let Some((told, lines, _)) = &mut self.lost_jobs
+            && !lines.is_empty()
+        {
+            *told = turn;
+            // A retried input has them already.
+            let text = lines.clone();
+            if !input.content.contains(&ContentBlock::Text { text }) {
+                super::handoff::put_context(input, riders, lines.clone());
+            }
+        }
+    }
+
     async fn start_turn_decision(
         &mut self,
         turn: TurnId,
@@ -4111,6 +4146,10 @@ impl Actor {
                     }
                 }
             }
+            // The harness ended during the lookup. Nothing is stored yet: the send reopens it.
+            if self.finished {
+                return Err(CallError::Gone.into());
+            }
             Some(hold)
         } else {
             // A compaction applies the current model and effort or is refused.
@@ -4146,6 +4185,8 @@ impl Actor {
             self.flush_items().await;
         }
         let owed = if matches!(dispatch, Dispatch::Turn { .. }) {
+            self.put_lost_jobs(turn, &mut input, &mut additions.riders)
+                .await;
             self.apply_owed_context(turn, &mut input, &mut additions.riders)
                 .await
         } else {
@@ -5118,11 +5159,7 @@ impl Actor {
             if (outcome == StartOutcome::Ambiguous || started)
                 && let Some(claim) = legacy_claim.take()
             {
-                if reports_committed {
-                    claim.retire_unknown_mail(true);
-                } else {
-                    claim.restore_after_unknown_dispatch();
-                }
+                claim.retire_unknown_mail(true);
             }
             let held_unknown = held && outcome == StartOutcome::Ambiguous;
             let uncharged_unknown = (!held || held_unknown)
@@ -5169,6 +5206,30 @@ impl Actor {
                 && rechecks < AUTHORITY_RECHECKS
                 && !receiver_changed(self);
             if committed_input.is_some() {
+                // The harness ended before a start was seen, and the exit wrote no turn end
+                // that the sender could see. A charged turn is settled by its exit.
+                if self.finished
+                    && pending
+                    && !held
+                    && outcome == StartOutcome::Refused
+                    && owner.is_none_or(|owner| owner.key.reservation.is_none())
+                {
+                    // An unconfirmed exit left the owner of this input open.
+                    if self
+                        .finish_owned_turn(turn, TurnEndSource::DefinitelyUnsent)
+                        .await
+                        && delegated
+                        && let Some(hooks) = self.env.hooks()
+                    {
+                        hooks.uncharged_turn_released(self.id, turn, true);
+                    }
+                    // Not `Gone`: the store has this turn, so nothing may send it again.
+                    // `NotSent` clears the model check. `Refused` asks the harness first.
+                    return Err(StartFailed {
+                        error: CallError::Rejected(ServiceError::from(error).not_sent()),
+                        outcome: StartOutcome::NotSent,
+                    });
+                }
                 if !pending || self.finished {
                     return Ok(());
                 }
@@ -5410,7 +5471,7 @@ impl Actor {
                 return if known && reaped && self.can_restart_for_plugins() {
                     Err(CallError::Reopen)
                 } else {
-                    Err(ServiceError::conflict(MANAGED_RESTART).into())
+                    Err(resolve_restart_required(false, MANAGED_RESTART))
                 };
             }
             super::plugins::Prepared::RestartRequired { notices, reason } => {
@@ -5524,7 +5585,7 @@ impl Actor {
         } else {
             "This session cannot resume. Stop it and start a new session."
         };
-        ServiceError::conflict(format!("The loaded plugin set is unknown. {action}")).into()
+        resolve_restart_required(false, format!("The loaded plugin set is unknown. {action}"))
     }
 
     fn can_restart_for_plugins(&self) -> bool {
@@ -5535,11 +5596,12 @@ impl Actor {
     }
 }
 
-fn resolve_restart_required(can_restart: bool, reason: &'static str) -> CallError {
+fn resolve_restart_required(can_restart: bool, reason: impl Into<String>) -> CallError {
     if can_restart {
         CallError::Reopen
     } else {
-        ServiceError::conflict(reason).into()
+        let refused = ServiceError::conflict(reason);
+        refused.unsent(UnsentCause::SettingsRefused).into()
     }
 }
 
@@ -5728,6 +5790,7 @@ impl Actor {
                 mode_name(applied.mode),
                 mode_name(wanted.mode)
             ))
+            .unsent(UnsentCause::SettingsRefused)
             .into());
         }
         Ok(true)
@@ -5751,7 +5814,7 @@ impl Actor {
         if wanted.speed != applied.speed {
             return Err(ServiceError::conflict(format!(
                 "the speed needs the selected model, which cannot be applied because the agent {blocker}; stop and resume the session"
-            )).into());
+            )).unsent(UnsentCause::SettingsRefused).into());
         }
         // A harness that confirms its model must not run a prompt on a model
         // the row no longer names: the send is refused, with the reason.
@@ -5760,6 +5823,7 @@ impl Actor {
                 "the new model or reasoning effort needs a restart of the agent, which {blocker}; \
                  nothing was sent: choose a model, or stop and resume the session"
             ))
+            .unsent(UnsentCause::SettingsRefused)
             .into());
         }
         if self.settings_deferred.as_ref() != Some(wanted) {
@@ -7901,6 +7965,9 @@ impl Actor {
                 // Kept: the daemon still ends this session (the drivers shut
                 // down next), and `transition` records it when it parks or stops.
                 self.sync_phase();
+                if let Some(hooks) = self.env.hooks() {
+                    hooks.may_start_again(self.id);
+                }
                 let error = ServiceError::from(e);
                 if let Some(close) = self.live.acp_close.lock().take() {
                     close.result.send_replace(Some(Err(error.clone())));
@@ -10261,11 +10328,8 @@ impl Actor {
                     outcome,
                     usage,
                 });
-                if self.closing.is_none()
-                    && let Some(hooks) = self.env.hooks()
-                {
-                    hooks.provider_turn_ended(self.id, self.live.writer_life);
-                }
+                self.own_end = Some(None);
+                self.tell_own_end(self.closing.is_none());
                 return;
             }
         } else if self.provider_turn.is_some()
@@ -10616,6 +10680,19 @@ impl Actor {
         } else {
             outcome
         };
+        if source == TurnEndSource::Provider
+            && outcome == TurnOutcome::Completed
+            && let Some((_, lines, marks)) = self.lost_jobs.as_mut().filter(|told| told.0 == turn)
+        {
+            lines.clear();
+            let marks = WriteCmd::Batch(std::mem::take(marks));
+            if let Err(error) = self.env.store().try_write_nowait(marks) {
+                tracing::warn!(%error, "could not mark lost jobs as told");
+            }
+        }
+        let limited = harness_limit.is_some() || routed_limit.is_some() || bare_429;
+        let limited = delegate && limited && matches!(outcome, TurnOutcome::Failed { .. });
+        self.live.limited.store(limited, Ordering::Release);
         if known && !compacting {
             if let Some((_, true)) = self.accepted_start.take_if(|(started, _)| *started == turn) {
                 Box::pin(self.settle_held_start(turn)).await;
@@ -10703,11 +10780,11 @@ impl Actor {
             .turns_ended
             .fetch_add(1, Ordering::Relaxed);
         let final_message = self.final_message.take();
-        if provider_end
-            && self.closing.is_none()
-            && let Some(hooks) = self.env.hooks()
-        {
-            hooks.provider_turn_ended(self.id, self.live.writer_life);
+        if provider_end {
+            let completed = matches!(outcome, TurnOutcome::Completed);
+            let answer = (final_message.filter(|_| completed)).map(|item| (item, background));
+            self.own_end = Some(answer);
+            self.tell_own_end(self.closing.is_none());
         }
         if !provider_end
             && !defer_owned_end
@@ -12170,13 +12247,14 @@ impl Actor {
                 let record = row.interrupted.as_ref();
                 record.is_some_and(|record| record.mid_turn && record.continued)
             };
+            let turn_cut = open_turn.is_some() || self.cut_turn || owned.is_some();
             hooks.session_ended(SessionEnd {
                 session: self.id,
                 parent,
                 continued,
                 state: terminal.clone(),
                 ancestor: self.closing_ancestor,
-                turn_cut: open_turn.is_some() || self.cut_turn || owned.is_some(),
+                turn_cut,
                 owned,
                 unused,
                 writer_life: self.live.writer_life,
@@ -12186,9 +12264,21 @@ impl Actor {
             {
                 hooks.uncharged_turn_released(self.id, turn, terminal == SessionState::Parked);
             }
+            self.tell_own_end(terminal == SessionState::Parked && !turn_cut);
         }
         if report_wait && confirmed {
             self.reg.unregister();
+        }
+    }
+
+    /// Gives the end of the agent's own turn to the broker, which then looks at all that waits.
+    /// During a close nothing can start, so it waits until the close is `over`.
+    fn tell_own_end(&mut self, over: bool) {
+        if over
+            && let Some(answer) = self.own_end.take()
+            && let Some(hooks) = self.env.hooks()
+        {
+            hooks.provider_turn_ended(self.id, self.live.writer_life, answer);
         }
     }
 
@@ -12669,7 +12759,7 @@ impl Actor {
         }
         let plan_turn = matches!(*self.live.turn_mode.lock(), Some(PermissionMode::Plan));
         let plan = is_proposed_plan(&item, plan_turn);
-        if plan || (!self.final_is_plan && is_answer_text(&item)) {
+        if item.parent.is_none() && (plan || (!self.final_is_plan && is_answer_text(&item))) {
             self.final_message = Some(item.id);
             self.final_is_plan |= plan;
         }

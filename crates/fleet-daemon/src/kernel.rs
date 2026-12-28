@@ -66,6 +66,8 @@ const REAPER_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROJECT_COUNT_WAIT: Duration = Duration::from_millis(250);
 /// The longest time that the startup wakes wait for restart recovery to end.
 const RECOVERY_WAKE_LIMIT: Duration = Duration::from_mins(2);
+/// The longest time that restart recovery holds other messages back.
+const RECOVERY_TURN_LIMIT: Duration = Duration::from_mins(5);
 
 #[cfg(any(windows, test))]
 async fn open_shared_reaper_with<F>(probe: F, timeout: Duration) -> ServiceResult<fleet_git::Reaper>
@@ -285,6 +287,8 @@ pub struct Kernel {
     pub reach: Arc<crate::reach::Reach>,
     drivers: DriverRegistry,
     mcp_http: OnceLock<McpHttpInfo>,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) extension_queue: OnceLock<Arc<crate::ext_scope::Queue>>,
     /// What the restart sweep, and each read-only recheck after it, found
     /// of an earlier fleetd run: see [`Leftovers`].
     leftovers: parking_lot::RwLock<Leftovers>,
@@ -703,19 +707,14 @@ impl LocalReadGuard {
         generation: Option<u64>,
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> ServiceResult<T> {
-        let origin = self.origin.clone();
-        let mut pending = None;
+        let mut origin = self
+            .origin
+            .clone()
+            .map(|(remote, root)| Kernel::root_check(remote, root));
         self.retry_guarded(caller, |guard, cx, retry| {
             let mut _lock = None;
-            if let Some((remote, root)) = &origin {
-                let check = pending.get_or_insert_with(|| {
-                    Box::pin(async {
-                        let lock = remote.root_lock(*root).await;
-                        (lock, remote.is_external_root(*root).await)
-                    })
-                });
-                let (lock, marked) = ready!(check.as_mut().poll(cx));
-                pending = None;
+            if let Some(check) = &mut origin {
+                let (lock, marked) = ready!(check(cx));
                 if marked.map_err(|_| Self::github_refused())? {
                     let message = fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL;
                     let error = ServiceError::new(fleet_protocol::ErrorCode::Unauthorized, message);
@@ -854,6 +853,26 @@ impl Kernel {
             shutdown: self.deps.shutdown.clone(),
             epochs: None,
         })
+    }
+
+    pub(crate) fn root_check(
+        remote: Arc<crate::canopy::remote::RemoteService>,
+        root: SessionId,
+    ) -> impl FnMut(&mut Context<'_>) -> Poll<(crate::worktrees::ledger::KeyGuard, ServiceResult<bool>)>
+    {
+        let mut pending = None;
+        move |cx| {
+            let check = pending.get_or_insert_with(|| {
+                let remote = Arc::clone(&remote);
+                Box::pin(async move {
+                    let lock = remote.root_lock(root).await;
+                    (lock, remote.is_external_root(root).await)
+                })
+            });
+            let result = ready!(check.as_mut().poll(cx));
+            pending = None;
+            Poll::Ready(result)
+        }
     }
 
     pub(crate) async fn full_access_authority(
@@ -1715,6 +1734,10 @@ impl Kernel {
             tuning.blob_gc_min_age,
             deps.shutdown.clone(),
         );
+        if let Some(at) = deps.config.daily_copy {
+            let (store, shutdown) = (deps.store.clone(), deps.shutdown.clone());
+            tokio::spawn(crate::daily_copy::run(store, at, shutdown));
+        }
         let imports = Arc::new(ImportService::new(
             deps.clone(),
             Arc::clone(&projects),
@@ -1736,6 +1759,8 @@ impl Kernel {
             reach,
             drivers,
             mcp_http: OnceLock::new(),
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            extension_queue: OnceLock::new(),
             leftovers: parking_lot::RwLock::new(Leftovers::default()),
             #[cfg(feature = "test-support")]
             steer_test_gate: SteerTestGate::default(),
@@ -2059,6 +2084,7 @@ impl Kernel {
                 crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
                 _ => None,
             },
+            store_copy: Some(Box::new(self.deps.store.copier().status())),
         })
     }
 
@@ -2468,6 +2494,10 @@ impl Kernel {
                 ))
                 .await
             }
+            R::RunExtension(_) => Err(ServiceError::new(
+                fleet_protocol::ErrorCode::Unauthorized,
+                "Extension tool call refused.",
+            )),
             R::RunTool { name, args } => {
                 let result = self.broker.run_read_tool(ctx, &name, args).await?;
                 Ok(S::ToolResult {
@@ -2684,6 +2714,9 @@ impl Kernel {
                     .await
                     .map(S::AttachmentStaged)
             }
+            R::CopyStore => crate::daily_copy::ask(self.deps.store.clone(), self.started.elapsed())
+                .await
+                .map(|()| S::Ok),
             R::DiscardStagedUploads { session } => {
                 self.sessions.get(session).await?;
                 self.attachments.staged_uploads(session, None).await?;
@@ -2715,6 +2748,9 @@ impl Kernel {
             R::BackgroundJob { session, action } => self
                 .sessions
                 .background_job(&self.reach, ctx, session, action)
+                .await
+                .map(S::BackgroundJob),
+            R::BackgroundCommand(command) => Box::pin(self.run_background_command(ctx, command))
                 .await
                 .map(S::BackgroundJob),
             R::ParkSession { id } => self
@@ -3657,6 +3693,17 @@ impl Kernel {
         if policy.on_restart != fleet_core::model::OnRestart::AutoResume {
             return;
         }
+        *self.sessions.restart_turns().lock() = None;
+        let ended = self.recovered.clone().cancelled_owned();
+        let ended = tokio::time::timeout(RECOVERY_TURN_LIMIT, ended);
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            let ended = ended.await;
+            let left = sessions.restart_turns().lock().replace(HashSet::new());
+            if ended.is_err() {
+                tracing::warn!(sessions = ?left, held = ?RECOVERY_TURN_LIMIT, "restart recovery still runs: Fleet holds messages back no longer, and did not finish these cut turns by now");
+            }
+        });
         let kernel = Arc::clone(self);
         tokio::spawn(async move {
             let _recovered = recovered;
@@ -3685,6 +3732,13 @@ impl Kernel {
         });
     }
 
+    /// The state of a restart recovery that does not know the cut turns yet, without its end.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn hold_restart_turns(&self) {
+        *self.sessions.restart_turns().lock() = None;
+    }
+
     /// Starts firing scheduled sends (later calls do nothing). Called once the
     /// server serves, as restart recovery is: the session MCP listener exists
     /// by then, so a session an overdue send opens gets its fleet tools.
@@ -3702,7 +3756,8 @@ impl Kernel {
             if self.restart_started.load(Acquire) {
                 let _ = tokio::time::timeout(RECOVERY_WAKE_LIMIT, self.recovered.cancelled()).await;
             }
-            self.broker.release_startup_wakes();
+            self.broker
+                .release_startup_wakes(&self.sessions.gave_up().await);
         }
     }
 

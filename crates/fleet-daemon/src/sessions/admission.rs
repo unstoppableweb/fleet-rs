@@ -134,7 +134,7 @@ impl Wait {
 #[derive(Debug, Default)]
 pub(super) struct ReopenLine {
     places: usize,
-    stops: usize,
+    pub(super) stops: usize,
     pub(super) next: u64,
     last_stop: u64,
 }

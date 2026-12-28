@@ -65,7 +65,8 @@ The separate `fleet-ext-host` job runs for changes to `crates/fleet-ext-host/`
 `crates/fleet-proc/`, the plugin source and manifest, the plugin store,
 the daemon's extension worker, admission and its caller, grant and consent
 dependencies (see `extension-inputs` for the file list),
-`wit/fleet-extension.wit`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
+`scripts/build.sh`, `scripts/test-build.sh`, `wit/fleet-extension.wit`,
+`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
 `.cargo/`, `clippy.toml`, `rustfmt.toml` or `.github/workflows/ci.yml`.
 Otherwise the job is skipped. The required `linux (headless crates)` check
 always checks the results of `linux-workspace` and `extension-inputs`. It
@@ -73,12 +74,13 @@ accepts a skipped worker job only when the filter found no input changes.
 For a verification batch that changes any of these inputs, also run:
 
 ```bash
-cargo fmt -p fleet-ext-host --check &&
+bash scripts/test-build.sh &&
+  cargo fmt -p fleet-ext-host --check &&
   cargo clippy --locked -p fleet-ext-host --all-targets -- -D warnings &&
   cargo test --locked -p fleet-ext-host &&
-  cargo build --locked -p fleet-ext-host &&
+  scripts/build.sh --debug --no-gui --ext-host &&
   cargo clippy --locked -p fleet-daemon --features ext-host --lib --tests -- -D warnings &&
-  cargo test --locked -p fleet-daemon --features ext-host --lib -- \
+  PATH="$PATH:${CARGO_TARGET_DIR:-target}/debug" cargo test --locked -p fleet-daemon --features ext-host --lib -- \
     ext_worker::tests ext_scope::tests plugins::tests::extension::consent_binding \
     plugins::tests::extension::session_copies_at_first_readiness \
     credentials::tests::run_tool_requires_current_process_liveness \
@@ -129,6 +131,10 @@ Workspace Clippy rejects raw directory constructors and the raw `TempDir` type.
 The daemon publishes a sealed plugin during startup. A plain
 `tempfile::TempDir` cannot remove its read-only directories. Keep the guard
 until the test finishes. Stop and reap child processes before the guard drops.
+
+A test that captures the log with a subscriber of its thread first calls
+`keep_log_lines()` of the same crate. A test that says that a text is not in
+the log also expects one line that must be there.
 
 For assertions about a completed turn's idle transcript, wait for its committed
 session row to be `Idle` with `last_turn.turn` matching the turn under test.

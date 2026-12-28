@@ -9,6 +9,7 @@ use fleet_core::model::{
     CreationKind, Project, Worktree, WorktreeCreation, WorktreeOrigin, WorktreeState,
 };
 use fleet_core::{OperationId, ProjectId, Slug, Timestamp, WorktreeId};
+use fleet_git::reaper::DirectoryPin;
 use fleet_git::reuse::Reset;
 use fleet_git::status::check_reset;
 use fleet_git::{GitCall, GitError, Priority};
@@ -71,6 +72,33 @@ fn reset_failed(path: &Path, error: GitError) -> ServiceError {
     };
     error.message = format!("checkout kept at {}: {}", path.display(), error.message);
     error
+}
+
+/// Clears the proved folder `pin` of programs before a reset. No answer in time stops the reuse.
+pub(super) async fn sweep(path: &Path, limit: u64, pin: Option<DirectoryPin>) -> ServiceResult<()> {
+    #[cfg(windows)] // It has its own limit and its own look at the folder.
+    let (_, _, swept) = (limit, pin, Some(fleet_proc::holders::sweep(path).await));
+    #[cfg(not(windows))]
+    let swept = {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(limit);
+        let same = move |now: &Path| DirectoryPin::read(now).is_ok_and(|now| Some(now) == pin);
+        let (_may_signal, work) = fleet_proc::holders::sweep(path.to_path_buf(), end, same);
+        let swept = super::lifecycle::look_within((1, limit), work).await;
+        swept.filter(|_| end.elapsed().is_zero())
+    };
+    Err(ServiceError::conflict(match swept {
+        Some(Ok(())) => return Ok(()),
+        Some(Err(e)) => format!("checkout holders in {}: {e}", path.display()),
+        None => {
+            tracing::warn!(path = %path.display(), limit, "no answer in time: programs in the folder");
+            format!(
+                "Fleet could not find out in time which programs work in {}. This try deleted \
+                 nothing, but programs can have got SIGTERM or SIGKILL. A network disk that does \
+                 not answer can be the cause. To try again, reuse this worktree by its name",
+                path.display()
+            )
+        }
+    }))
 }
 
 struct Claim {
@@ -460,6 +488,7 @@ impl Inner {
             .ok_or_else(|| {
                 ServiceError::conflict("worktree has no recorded git admin directory")
             })?;
+        let pin = DirectoryPin::open(&old.path).await.ok();
         self.prove_reuse_ownership(&project, &old, &admin).await?;
         let keep = kept_roots(&project);
         fleet_git::reuse::preflight_keep(
@@ -481,9 +510,8 @@ impl Inner {
             let checked = check_reset(&self.deps.git, &old.path, &keep, reset).await;
             checked.map_err(|e| reset_failed(&old.path, e))?;
         }
-        fleet_proc::holders::sweep(&old.path)
-            .await
-            .map_err(|e| ServiceError::conflict(format!("checkout holders: {e}")))?;
+        // A good sweep waits up to 2.5 seconds for programs to end. The rest is for its scans.
+        sweep(&old.path, 10, pin).await?;
         let mut branch = req.branch.clone().unwrap_or_default();
         let mut reserved = false;
         for _ in 0..8 {
@@ -934,6 +962,8 @@ impl Inner {
             if !intent.keep.iter().any(|path| path == "target") {
                 return Err(ServiceError::conflict("reuse intent does not keep target"));
             }
+            #[cfg(not(windows))]
+            let pin = DirectoryPin::open(&row.path).await.ok();
             self.prove_reuse_ownership(project, &row, &intent.admin)
                 .await?;
             let reference = format!("refs/heads/{}", intent.branch);
@@ -964,10 +994,9 @@ impl Inner {
             // Before a process is stopped.
             let checked = check_reset(&self.deps.git, &row.path, &intent.keep, intent.reset);
             checked.await.map_err(|e| reset_failed(&row.path, e))?;
+            // A restart is a busy time, and a person must repair a wrong refusal here.
             #[cfg(not(windows))]
-            fleet_proc::holders::sweep(&row.path)
-                .await
-                .map_err(|e| ServiceError::conflict(e.to_string()))?;
+            sweep(&row.path, 30, pin).await?;
             self.reset_reuse(project, row.clone(), &intent, &mut op)
                 .await?;
             Ok::<_, ServiceError>(())
