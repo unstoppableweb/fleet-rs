@@ -2039,7 +2039,7 @@ daemon restart without a persisted counter or deleted-child records.
   session with `discard_staged_uploads`. A session's folder goes when the
   session row or its worktree is gone (a sweep after `remove_worktree`,
   `detach_worktree`, `remove_project`, at start and each hour). The sweep opens
-  64 folders at a time, and leaves out a folder that a send uses. The blob store is not used: its collector
+  64 folders at a time, and leaves out a folder while an upload, or a send of one, uses it. The blob store is not used: its collector
   removes any blob no item column points at within an hour, and agents need a
   named file with its extension.
   Very long file names are shortened.

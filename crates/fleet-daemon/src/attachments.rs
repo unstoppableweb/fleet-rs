@@ -115,6 +115,7 @@ pub struct Attachments {
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
     /// One upload at a time for each session, or two of them pass the limit together.
+    #[cfg(any(unix, test))]
     uploads: Arc<KeyedLocks>,
     pub(crate) sweep_requested: Arc<tokio::sync::Notify>,
     #[cfg(feature = "test-support")]
@@ -291,6 +292,7 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
+            #[cfg(any(unix, test))]
             uploads: Arc::default(),
             sweep_requested: Arc::default(),
             #[cfg(feature = "test-support")]
