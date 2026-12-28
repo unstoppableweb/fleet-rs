@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/worktrees/attach.rs b/crates/fleet-daemon/src/worktrees/attach.rs
+index 5ad3c09..050cb43 100644
+--- a/crates/fleet-daemon/src/worktrees/attach.rs
++++ b/crates/fleet-daemon/src/worktrees/attach.rs
+@@ -646,7 +646,7 @@ impl Inner {
+         let _guard = self.attach_lock.lock().await;
+         let (row, common) = {
+             let mut st = self.state.write();
+-            let entry = st.get_mut(id).ok_or_else(|| self.unknown(id))?;
++            let entry = st.get_mut(id).ok_or_else(|| ServiceError::not_found(id))?;
+             if !entry.row.origin.is_attached() {
+                 return Err(ServiceError::invalid(format!(
+                     "worktree {} is owned by fleet; use remove",

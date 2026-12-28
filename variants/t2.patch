@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/worktrees/lifecycle.rs b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+index fc7199d..7ab0b0d 100644
+--- a/crates/fleet-daemon/src/worktrees/lifecycle.rs
++++ b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+@@ -806,7 +806,7 @@ impl Inner {
+         force: bool,
+     ) -> ServiceResult<(Busy, Draining, Worktree)> {
+         let mut st = self.state.write();
+-        let entry = st.get_mut(id).ok_or_else(|| self.unknown(id))?;
++        let entry = st.get_mut(id).ok_or_else(|| ServiceError::not_found(id))?;
+         if entry.busy || (entry.draining && !force) {
+             return Err(ServiceError::conflict(
+                 "worktree removal already in progress",

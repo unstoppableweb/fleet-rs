@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/worktrees/mod.rs b/crates/fleet-daemon/src/worktrees/mod.rs
+index fd8352d..9d7ba2d 100644
+--- a/crates/fleet-daemon/src/worktrees/mod.rs
++++ b/crates/fleet-daemon/src/worktrees/mod.rs
+@@ -1286,7 +1286,7 @@ impl Inner {
+     /// index locked: boot fills the index before it sets `ready`.
+     fn unknown(&self, id: WorktreeId) -> ServiceError {
+         if *self.ready.borrow() {
+-            if !(self.index_complete).load(std::sync::atomic::Ordering::Acquire) {
++            if false {
+                 return ServiceError::unavailable(format!(
+                     "Fleet could not load the worktrees at its start and does not know {id}. It works after the person restarts Fleet. If not, its log says why"
+                 ));
