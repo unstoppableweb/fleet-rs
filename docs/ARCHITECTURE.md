@@ -44,6 +44,13 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 - **One daemon per data root** (`$FLEET_HOME`, default `~/.fleet`). The
   advisory lock `run/fleetd.lock` is the single-instance lock, acquired before
   orphan recovery and store opening. The socket binds only after initialization.
+  After the server, `fleetd` keeps the lock while it stops the MCP listeners and the
+  agents that outlived their sessions (one limit for both), and cancels the requests
+  that still run (a second limit). What a limit cuts off ends with the process.
+  The build checks that the sum of the fixed limits of the whole stop stays below the
+  time that `fleet daemon restart` waits. Broker writes, open MCP calls and the close
+  of the database have no fixed limit and are not in that sum. An error, a panic and a
+  second stop signal give the lock up at once.
 - **Startup visibility.** The instance-lock owner publishes mode-0600
   `run/starting.json` (`{"pid": <pid>, "state": "starting"}`), atomically on
   Unix and via a two-rename move-aside sequence on Windows (replace-publish on
