@@ -1255,6 +1255,9 @@ async fn open_session_inner(
             })??;
             let mut starting = emitter.state_item(None, &session);
             starting.order = Some(emitter.seq() + 2);
+            // The only check of a later lowering for a person's fork, which has no guard.
+            env.check_fork_mode(attempt.source, session.permission_mode)
+                .await?;
             attempt
                 .register(
                     &env,
@@ -2205,6 +2208,11 @@ async fn persist_failed_open(
             &env.turn_signal_tap,
         )
         .await?;
+    if session.state != SessionState::Parked
+        && let Some(hooks) = env.hooks()
+    {
+        hooks.mail_ended(session.id);
+    }
     env.bus().publish(EventBody::SessionUpserted(session));
     Ok(())
 }

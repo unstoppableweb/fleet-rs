@@ -44,6 +44,13 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 - **One daemon per data root** (`$FLEET_HOME`, default `~/.fleet`). The
   advisory lock `run/fleetd.lock` is the single-instance lock, acquired before
   orphan recovery and store opening. The socket binds only after initialization.
+  After the server, `fleetd` keeps the lock while it stops the MCP listeners and the
+  agents that outlived their sessions (one limit for both), and cancels the requests
+  that still run (a second limit). What a limit cuts off ends with the process.
+  The build checks that the sum of the fixed limits of the whole stop stays below the
+  time that `fleet daemon restart` waits. Broker writes, open MCP calls and the close
+  of the database have no fixed limit and are not in that sum. An error, a panic and a
+  second stop signal give the lock up at once.
 - **Startup visibility.** The instance-lock owner publishes mode-0600
   `run/starting.json` (`{"pid": <pid>, "state": "starting"}`), atomically on
   Unix and via a two-rename move-aside sequence on Windows (replace-publish on
@@ -758,7 +765,23 @@ daemon restart without a persisted counter or deleted-child records.
     eligible for the copy. The writer skips those IDs without decoding item
     payloads. The source is checked after admission and again after route
     validation. The fork takes its last turn and `labels` map from the source
-    after validation.
+    after validation. Its permission mode is the lower of the mode copied before
+    admission and the mode that the source has after admission. Fleet reads the
+    source again directly before the registration and refuses a fork whose mode is
+    above it. For a fork that an agent asks for, each authority check of the open,
+    the copy and the registration includes this comparison. A fork that a person
+    asks for has no epoch check, so another session never ends or repeats it. For such
+    a fork, Fleet compares once more after the open. If the source got a lower mode
+    in the meantime, Fleet lowers the fork to it, and never raises it. A fork with the
+    earlier history then stays open. A fork without it has no registration that could
+    refuse it, so Fleet stops it and refuses the request; a later message opens it in
+    the lower mode. If the agent refuses the lower mode, Fleet stops the fork,
+    refuses the request and writes the mode to the stopped row. If the stop or this
+    write fails, the error has the ID of the session and the reason. The person then
+    stops that session or sets its mode. Each read of the source for these
+    comparisons has a limit of 5 seconds; a late one refuses the registration.
+    The mode of the source is here always the one that Fleet authorized, never a
+    higher one that the agent reported.
     If the requester disconnects during validation, no fork is created.
     The daemon checks that the caller may use the inherited permission mode
     before copying history and again before registering the opened fork.
@@ -781,7 +804,7 @@ daemon restart without a persisted counter or deleted-child records.
     | --- | --- |
     | Prepare route | A fork preserves an explicit native sign-in choice. For Antigravity, take the tree route permit before selecting the source route. For other harnesses, validate before taking that permit. A source route edit during validation does not move an already prepared route, except that a new native sign-in choice refuses a prepared endpoint route. The permit follows the native open until it returns or 150 seconds after admission, even if the caller cancels. Recovery uses the route prepared for the child. |
     | Capture and open | Capture a durable native boundary after validation for Claude and ACP. Claude opens at the exact recorded point. A later unsolicited turn is outside the copy. ACP opens at latest (`at: None`) only when the source hold excludes input, no native input is queued or in flight, and the recorded copy point is still the latest native point. Each new turn reserves a position in item sequence, even when it has no items. Use that position, not end time, for the SQL cutoff and the latest-point check. Legacy itemless turns with no recorded position leave the cutoff unconfirmed; refuse instead of silently omitting them or guessing their order. If the ACP source is not quiet at the recorded point, return a retryable `Conflict` that explains why. Codex uses its existing unpinned native fork and unbounded SQL transcript copy, without a history checkpoint. |
-    | Register | Check the caller's authority after restoring the transcript. In both copy and registration, check the epoch and claim the commit fence in one writer step, serialized with epoch changes. A changed epoch refuses the transaction. |
+    | Register | Check the caller's authority and the source's mode after restoring the transcript. For a fork that an agent asks for, in both copy and registration, check the epoch and claim the commit fence in one writer step, serialized with epoch changes. A changed epoch refuses the transaction. |
     | Discard | A close request is not cleanup proof. Delete the reservation only after confirmed native discard, proof the driver was never called, confirmed reap of the dedicated Claude child, a definite Claude open failure before the process starts, or, for ACP, proof that the fork request was not dispatched. The Claude adapter reports every successful spawn before initialization. ACP cleanup uses the same gateway launch environment as normal open. Codex cleanup uses the shared app-server profile builder. An open timeout or missing handle alone is not proof. Otherwise retain the reservation for recovery. |
     | Recover history | A reap proves that the adapter is quiet, not that the transcript agrees. Keep a turnless fence if agreement remains unknown. Delete the pending row only on proven agreement. Report an unresolved conflict visibly. A synthetic end does not replace the last native turn or its capture boundary. |
 
@@ -8369,7 +8392,7 @@ two modes: `permission_mode`, which shows what the agent runs (a harness
 report corrects it, a switch the harness took back included), and
 `authorized_mode`, the mode fleet authorized when a report raised the shown
 one above it. A report lowers both, never raises the authorized one; a
-reopen runs the authorized mode (`Session::reopen_mode`); no restart is
+reopen or a fork runs the authorized mode (`Session::reopen_mode`); no restart is
 scheduled for such a report and automatic approval stays off
 (`permission_mode_not_taken`). A daemon-routed tool's announced name counts,
 read before the request's fields are merged, so a request cannot rename it
@@ -10269,7 +10292,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   the outbound room first, then checks and submits synchronously, and it
   answers the daemon only after that decision. Claude: the engine reserves
   room on its writer queue, then checks (after the busy check) and queues
-  the line, and emits the turn's events after it. Codex: the handle
+  the line, and emits the turn's events after it. At its time limit the
+  handle closes the reply and looks at it one last time. If the engine accepted
+  the start before, the start is sent; its line can still go to the queue after
+  this look. If not, the engine cannot accept the start any more and queues no
+  line for it: the start is "not dispatched". Codex: the handle
   reserves room on the connection's writer, then checks and sends
   `turn/start` under its state lock; a steer that waits in the actor for
   the Codex turn id carries its epoch and is checked in its own task when
@@ -10321,7 +10348,22 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   and a forced worktree removal. The claim of a message decides if it may go
   again: only when it was never submitted, or when the harness refused it. This
   holds also when the save of the refusal fails: the message then waits until the
-  session is free. After an unknown result Fleet does not send it again, also not
+  session is free. In a turn of its own, a message stays after a refusal that can
+  pass (busy, no room, a time limit, not reachable). A timer then tries it again
+  on the same live session, only while that is idle: 8 times
+  (`MAX_RESUME_RETRIES`), with a wait of 0.5 to 5 s before each. After that the
+  message rests. The next message turn or turn of the person takes it. The tries
+  start again with new mail, a report, the end of the run and when the session
+  opens again, not with a change of the settings. It is the same count as for a
+  message turn in an open run (`State::mail_tries`). Any other refusal takes it
+  out of the queue, and its sender is told. Fleet then wakes the next message; it
+  goes when the session is idle and its last turn is settled. An actor that ends
+  a turn after two refusals, or because its store did not save the submission,
+  answers `Ok`, too: the claim shows that the message did not go, so it stays
+  and waits for the timer. In the claim "taken" wins over each other answer, and
+  "unknown" wins over "refused", in any order. So a message that the harness
+  took and cancels later does not go again.
+  After an unknown result Fleet does not send it again, also not
   under a new turn ID. It leaves the queue, and Fleet tells its sender. The agent
   of the sender reads the same text (see "Fleet's own lines"). The notice is
   posted once, without a second try. If its write fails and the sender is a
@@ -10471,7 +10513,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   mail turn also arms the timer of the reports, because a report that came due
   during the try found no slot. The undo of a report turn does not, so mail
   and reports cannot start each other without end. The count starts again only
-  with a turn of the delegate, a report or new mail. If the turn must restart
+  with a turn of the delegate, a report, new mail, the end of the run or when
+  the session opens again. If the turn must restart
   the session for a changed setting or plugin and the session can restart, it
   parks, and the mail waits until the delegate has its next turn. If it cannot
   restart, some changes wait and the turn goes on. An agent that must confirm
@@ -10698,7 +10741,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     metered. A delegate has at most one job in the queue: a follow-up that
     arrives while its follow-up or notice turn is queued is merged into it, and
     one that finds the delegate running already is held for the end of that run
-    (a conflict starting a turn never fails the delegate).
+    (a conflict starting a turn never fails the delegate). A start that is undone
+    gives a held follow-up its place in the queue. If the run ends while a follow-up
+    is in the queue, or has a slot and is not sent yet, its sender gets the notice
+    (`Inner::finish_settlement`).
   - *The daemon's queue for live sessions.* A turn that needs a session that
     is not live (a spawn's first, a follow-up or notice turn of a parked
     delegate) also needs one of the daemon's `max_live_sessions`. When none is
@@ -10784,14 +10830,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
 
     A successful queued mail send arms one timer for the next waiting message
     on that actor life. An active timer takes priority over idle wakes, and
-    checks a store snapshot before claiming the next head. The durable write that
-    accepts the reports of a turn does not consume the mail riding that turn:
+    checks a store snapshot before it wakes the next head. This holds also for
+    the timer after a refusal (`State::mail_tries`): the end of the refused turn
+    is no reason to try again at once. The durable write that accepts the reports
+    of a turn does not consume the mail riding that turn:
     the mail stays claimed until the verdict of the dispatch. A sent turn
     consumes it. A definite refusal, before or by the agent, puts it back in
     the queue in its order. An unknown result, or a refusal after the turn
-    started, retires it, and its sender is told. The same holds for a turn without
-    a report, for mail in a turn of its own, and when a panic ends the actor
-    during the submission. Fleet relies on one order of the adapters: a definite
+    started, retires it, and its sender is told. An unknown result has the same
+    end in a turn without a report, in a turn that the message has for itself,
+    and when a panic ends the actor during the submission. For a refusal of a
+    message in a turn of its own, see "The claim of a message" above.
+    Fleet relies on one order of the adapters: a definite
     refusal never comes together with the start of the same submission, because
     an adapter refuses before it submits. ACP keeps the mail
     prefix claimed after local enqueue, including mail riding another turn.

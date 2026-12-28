@@ -80,6 +80,7 @@ mod interrupted;
 mod jobs;
 pub use jobs::BackgroundCommand;
 mod lifecycle;
+pub(crate) use lifecycle::SHUTDOWN_LIMIT;
 mod open;
 mod ops;
 mod order;

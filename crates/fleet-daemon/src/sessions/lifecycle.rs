@@ -37,6 +37,10 @@ const STOP_IN_WORKTREE_BUDGET: Duration = Duration::from_secs(150);
 const STOP_POLL: Duration = Duration::from_millis(20);
 /// Budget for each driver's own shutdown.
 const DRIVER_SHUTDOWN_BUDGET: Duration = Duration::from_secs(10);
+/// The sum of the fixed limits of this module's shutdown.
+pub(crate) const SHUTDOWN_LIMIT: Duration = SHUTDOWN_SESSIONS_BUDGET
+    .saturating_add(DRIVER_SHUTDOWN_BUDGET)
+    .saturating_add(super::compact::DRAIN_WAIT);
 
 /// How often the idle scan runs for an idle window of `idle_for`.
 fn scan_period(idle_for: Duration) -> Duration {
