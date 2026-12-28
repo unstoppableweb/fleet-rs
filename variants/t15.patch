@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index eec180e..6fd74a1 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -74,7 +74,7 @@ pub(super) const NO_EVENT: &str = "nothing was open and no event came for one ho
+ const LOOK_EVERY: Duration = Duration::from_mins(5);
+ pub(super) const QUIET_LOOKS: u8 = 13;
+ /// Looks with no event until the parent hears of it: 2 hours, and 4 hours in a turn.
+-const SILENT_LOOKS: [u8; 2] = [24, 48];
++const SILENT_LOOKS: [u8; 2] = [24, 24];
+ /// An own turn of the agent can follow the last one at once: a close waits this long for it.
+ pub(super) const OWN_TURN_QUIET: Duration = Duration::from_secs(5);
+ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";

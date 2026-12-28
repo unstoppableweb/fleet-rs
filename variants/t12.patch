@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 9b57c69..e14f601 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -215,7 +215,7 @@ fn line(e: &NoticeEntry) -> String {
+ /// What a notice adds about the recipient's active runs (running or queued). A silent one gets
+ /// no promise.
+ fn remaining((kids, silent): (u32, u32)) -> String {
+-    match kids - silent {
++    match kids - silent * 0 {
+         0 if silent > 0 => format!("({silent} of your delegates showed no event for hours)"),
+         0 => "(none of your delegates is still running)".to_owned(),
+         1 => "(1 of your delegates is still running; its notice will come)".to_owned(),

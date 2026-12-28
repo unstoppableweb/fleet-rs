@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index eec180e..525c919 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1513,7 +1513,7 @@ impl Inner {
+     fn look_for_silence(self: &Arc<Self>, child: SessionId) {
+         let st = &mut *self.state.lock();
+         let row = self.sessions.live_row(child);
+-        let works = |kid: &SessionId| st.runs.get(kid).is_none_or(|run| run.silent().is_none());
++        let works = |kid: &SessionId| st.runs.get(kid).is_some();
+         let helped = (st.kids.get(&child)).is_some_and(|kids| kids.iter().any(works));
+         let Some(run) = st.runs.get_mut(&child) else {
+             return;

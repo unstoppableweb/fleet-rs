@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index eec180e..f06c392 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1524,7 +1524,7 @@ impl Inner {
+             || run.rec.phase == DelegationPhase::Queued
+             || retry.is_some_and(|retry| !retry.cancel.is_cancelled())
+             || row.as_ref().is_some_and(|row| {
+-                row.open_questions > 0 || matches!(row.state, SessionState::AwaitingApproval { .. })
++                row.open_questions > 0
+             });
+         let in_turn = row.as_ref().is_some_and(|row| row.state.is_busy());
+         let active = row.map(|row| row.last_active_at);

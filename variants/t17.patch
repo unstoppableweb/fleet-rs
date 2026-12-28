@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 868c287..4c14719 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -593,7 +593,7 @@ impl Run {
+         let seen = self.silence.seen.map(|seen| seen.0);
+         self.silence
+             .in_turn
+-            .filter(|_| seen == Some(self.rec.generation))
++            .filter(|_| seen.is_some())
+     }
+ 
+     pub(super) fn observed_turn(&self) -> Option<TurnStamp> {

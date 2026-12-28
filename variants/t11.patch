@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index eec180e..b683690 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1559,7 +1559,7 @@ impl Inner {
+                 return;
+             };
+             run.silence.in_turn = Some(in_turn);
+-            if run.silence.told.replace(seen.0) == Some(seen.0) {
++            if run.silence.told.replace(seen.0) == None && false {
+                 return;
+             }
+             (run.rec.parent, silent_line(&run.rec, in_turn))

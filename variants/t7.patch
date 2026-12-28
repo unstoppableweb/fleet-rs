@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index eec180e..cb2f0fc 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1546,7 +1546,7 @@ impl Inner {
+ 
+     /// One time for each run: a line for the parent and a notice in the chat of the delegate.
+     async fn tell_silence(self: &Arc<Self>, child: SessionId, seen: Seen, in_turn: bool) {
+-        if !in_turn && self.sessions.has_scheduled_send(child).await {
++        if !in_turn && self.sessions.has_scheduled_send(child).await && false {
+             return;
+         }
+         let (parent, line) = {
