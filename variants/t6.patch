@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -142,7 +142,7 @@
+                 tokio::time::sleep(Duration::from_millis(10)).await;
+             }
+         });
+-        if saved.await.is_err() && inner.closing() {
++        if saved.await.is_err() {
+             tracing::warn!(texts = left(), "queued texts have no notice at the stop");
+         }
+     }

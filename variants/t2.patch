@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1463,7 +1463,7 @@
+     /// Stops issuing slot grants, drains queued hooks, and commits the resulting
+     /// record changes before the writer closes. Call after session shutdown.
+     pub async fn shutdown(&self) {
+-        self.end_queued_texts().await;
++        self.inner.reservation_issuer.write().take();
+         let (ack, drained) = oneshot::channel();
+         if self.inner.events.send(HookEvent::Barrier(ack)).is_ok() {
+             let _ = drained.await;

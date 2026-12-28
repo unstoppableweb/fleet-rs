@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -979,7 +979,7 @@
+             };
+             if let Some((key, line)) = line {
+                 // A chat that closes takes nothing. A closed one does.
+-                while inner.closing() && inner.sessions.is_live(child) {
++                while inner.closing() && !inner.sessions.is_live(child) && inner.sessions.is_live(child) {
+                     tokio::time::sleep(Duration::from_millis(10)).await;
+                 }
+                 inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
