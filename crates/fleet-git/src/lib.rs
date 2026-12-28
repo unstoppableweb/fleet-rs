@@ -193,7 +193,7 @@ pub(crate) mod win_path {
         PathBuf::from(OsString::from_wide(&normalize_key_wide(path)))
     }
 
-    pub(crate) fn git_path_arg(path: &Path) -> Result<PathBuf, crate::GitError> {
+    pub(crate) fn validate_path(path: &Path, check_len: bool) -> Result<PathBuf, crate::GitError> {
         let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
         let err = |why: &str| {
             Err(crate::GitError::InvalidInput(format!(
@@ -246,7 +246,7 @@ pub(crate) mod win_path {
                 return err("Windows path contains a reserved device name");
             }
         }
-        if plain.len() > crate::MAX_WIN_GIT_PATH_UNITS {
+        if check_len && plain.len() > crate::MAX_WIN_GIT_PATH_UNITS {
             return err(&format!(
                 "Windows path length {} exceeds the {}-character limit for git",
                 plain.len(),
@@ -256,7 +256,48 @@ pub(crate) mod win_path {
         Ok(PathBuf::from(OsString::from_wide(plain)))
     }
 
+    fn decode_win_file_pct(rest: &str) -> Option<String> {
+        let rest = rest
+            .get(..10)
+            .filter(|p| p.eq_ignore_ascii_case("localhost/"))
+            .map_or(rest, |_| &rest[9..]);
+        let b = rest.strip_prefix('/')?.as_bytes();
+        if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'/' {
+            return None;
+        }
+        let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+        while i < b.len() {
+            if b[i] == b'%' {
+                let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            } else {
+                out.push(if b[i] == b'/' { b'\\' } else { b[i] });
+                i += 1;
+            }
+        }
+        String::from_utf8(out).ok()
+    }
+
     pub(crate) fn git_clone_source_arg(source: &str) -> Result<OsString, crate::GitError> {
+        if let Some((scheme, rest)) = source.split_once("://")
+            && scheme.eq_ignore_ascii_case("file")
+        {
+            if rest.contains('%') {
+                let msg = decode_win_file_pct(rest).map_or_else(
+                    || format!("unsupported Windows file:// URL: {source}"),
+                    |p| format!("file:// URL contains percent encoding; write the folder as a plain path ({p})"),
+                );
+                return Err(crate::GitError::InvalidInput(msg));
+            }
+            let path =
+                fleet_core::file_uri::parse_unencoded_local_file_url(source).ok_or_else(|| {
+                    crate::GitError::InvalidInput(format!(
+                        "unsupported Windows file:// URL: {source}"
+                    ))
+                })?;
+            return validate_path(&path, true).map(PathBuf::into_os_string);
+        }
         let b = source.as_bytes();
         let win_local = (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
             || source.starts_with(r"\\")
@@ -268,7 +309,7 @@ pub(crate) mod win_path {
         if !win_local && (source.contains("://") || is_scp) {
             return Ok(OsString::from(source));
         }
-        git_path_arg(Path::new(source)).map(PathBuf::into_os_string)
+        validate_path(Path::new(source), true).map(PathBuf::into_os_string)
     }
 }
 
@@ -288,11 +329,25 @@ pub const MAX_WIN_GIT_PATH_UNITS: usize = 200;
 pub fn git_path_arg(path: &std::path::Path) -> Result<std::path::PathBuf, GitError> {
     #[cfg(windows)]
     {
-        win_path::git_path_arg(path)
+        win_path::validate_path(path, true)
     }
     #[cfg(not(windows))]
     {
         Ok(path.to_owned())
+    }
+}
+
+/// Validates Windows path prefixes and component names before filesystem resolution,
+/// without enforcing [`MAX_WIN_GIT_PATH_UNITS`].
+pub fn check_win_path_components(path: &std::path::Path) -> Result<(), GitError> {
+    #[cfg(windows)]
+    {
+        win_path::validate_path(path, false).map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
     }
 }
 
@@ -669,26 +724,41 @@ mod win_path_tests {
         ] {
             assert!(git_path_arg(Path::new(ok)).is_ok(), "{ok}");
         }
-        // Remote URLs pass through clone source arg untouched; local verbatim paths strip.
+        // Remote URLs pass through clone source arg untouched; local and file:// paths validate.
         for remote in [
             "https://github.com/org/con.git",
             "ssh://git@github.com/org/con.git",
             "git@github.com:org/con.git",
-            "file:///C:/work/repo",
             "1:repo.git",
         ] {
             assert_eq!(git_clone_source_arg(remote).unwrap(), OsStr::new(remote));
         }
         assert_eq!(
+            git_clone_source_arg("file:///C:/work/repo").unwrap(),
+            OsStr::new(r"C:\work\repo")
+        );
+        assert_eq!(
             git_clone_source_arg(r"\\?\C:\work\src").unwrap(),
             OsStr::new(r"C:\work\src")
         );
+        assert!(crate::check_win_path_components(Path::new(&over_limit)).is_ok());
+        assert!(crate::check_win_path_components(Path::new(r"\\?\C:\work\repo.")).is_err());
+        let pct = git_clone_source_arg("file:///C:/My%20Repos/x")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            pct.contains(r"write the folder as a plain path (C:\My Repos\x)"),
+            "{pct}"
+        );
+        let over_url = format!("file:///C:/{}", "a".repeat(MAX_WIN_GIT_PATH_UNITS));
         for bad_src in [
             r"\\?\UNC\server\share\src",
             r"\\server\share\src",
             r"//server/share/src",
             "C://work/con",
             "C:repo",
+            "FILE:///C:/work/CON",
+            over_url.as_str(),
         ] {
             assert!(git_clone_source_arg(bad_src).is_err(), "{bad_src}");
         }
@@ -807,5 +877,18 @@ mod win_path_tests {
             ));
         }
         assert_eq!(r.stats().spawned_total, spawned_before);
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(windows))]
+mod unix_source_tests {
+    #[test]
+    fn non_windows_file_url_passes_through_unchanged() {
+        let u = "file:///C:/My%20Repos/x";
+        assert_eq!(
+            crate::git_clone_source_arg(u).unwrap(),
+            std::ffi::OsStr::new(u)
+        );
     }
 }
