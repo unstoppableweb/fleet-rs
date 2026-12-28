@@ -12000,12 +12000,11 @@ async fn a_start_loads_the_worktrees_again_after_a_store_error() {
         sql(harm);
         tokio::time::pause();
         let start = tokio::time::Instant::now();
-        kernel.worktrees.start();
         if case == "a stop" {
-            // The read begins. The load sees its answer only after this task waits again.
-            tokio::task::yield_now().await;
+            // Before the start, so the answer of the first read always comes after the stop.
             kernel.deps.shutdown.cancel();
         }
+        kernel.worktrees.start();
         tokio::time::sleep(Duration::from_millis(500)).await;
         tokio::time::resume();
         if case == "a stop" {
