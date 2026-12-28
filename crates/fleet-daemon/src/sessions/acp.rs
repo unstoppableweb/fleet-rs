@@ -1062,7 +1062,6 @@ impl Env {
             spec.permission_mode = row.authorized_mode.unwrap_or(row.permission_mode);
             row.interrupted = None;
         }
-        let has_row = row.is_some();
         spec.endpoint_id = record.endpoint;
         spec.env = super::open::agent_launch_env(self);
         spec.env_inherit = self.deps.config.agent_build.env_inherit();
@@ -1111,13 +1110,6 @@ impl Env {
         driver
             .retry_acp_close(spec, key, record.operation.attempt)
             .await?;
-        if has_row {
-            let committed = tokio::time::timeout(Duration::from_secs(5), self.load(session))
-                .await
-                .map_err(|_| ServiceError::unavailable("read ACP close result timed out"))??;
-            self.bus()
-                .publish(fleet_protocol::event::EventBody::SessionUpserted(committed));
-        }
         Ok(())
     }
 
