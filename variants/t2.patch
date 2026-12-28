@@ -1,0 +1,45 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 8a01e5dc2..0168f4c02 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -27731,6 +27731,40 @@ async fn expiry_follow_up(
+         .await
+ }
+ 
++/// An own turn refuses the follow-up after its claim, and a next own turn runs when Fleet looks.
++/// After that turn the follow-up starts, and its slot is free again.
++#[cfg(feature = "test-support")]
++#[tokio::test]
++async fn a_follow_up_refused_after_its_claim_starts_after_the_turn() {
++    let rig = Rig::new().await;
++    enable_cutover(&rig).await;
++    let root = rig.root().await;
++    let child = start_background(&rig, root).await;
++    clear_background(&rig, child).await;
++    let gates = &rig.inner().gates;
++    let (claimed, send) = gates.followup_wake_claimed.arm(child);
++    let (refused, _wait) = gates.wake_waiting.arm(child);
++    let (restored, go) = gates.wake_restored.arm(child);
++    let (finished, _end) = gates.resume_finished.arm(child);
++    expiry_follow_up(&rig, root, child).await.unwrap();
++    let step = async |gate| tokio::time::timeout(WAIT, gate).await.unwrap().unwrap();
++    step(claimed).await;
++    let turn = native_start(&rig, child).await;
++    send.send(()).unwrap();
++    step(refused).await;
++    native_end(&rig, child, turn).await;
++    step(restored).await;
++    let next = native_start(&rig, child).await;
++    go.send(()).unwrap();
++    step(finished).await;
++    native_end(&rig, child, next).await;
++    let record = settled_record(&rig, root, child).await;
++    assert_eq!((record.generation, record.results.len()), (1, 1));
++    assert_eq!(record.results[0].excerpt, "echo: continue");
++    assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
++    rig.kernel.shutdown().await;
++}
++
+ /// The run of a follow-up ends before it is sent: in line, with a slot, in its start, with its
+ /// claim, or after an undone start gave it back. Its sender hears of it one time.
+ #[tokio::test]
