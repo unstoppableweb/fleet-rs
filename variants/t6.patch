@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/env.rs
++++ b/crates/fleet-daemon/src/sessions/env.rs
+@@ -853,7 +853,7 @@
+             tokio::pin!(changed);
+             changed.as_mut().enable();
+             let slot = self.index.get(id);
+-            if !matches!(&slot, Some(Slot::Opening(claim)) if claim.notice)
++            if !matches!(&slot, Some(Slot::Opening(claim)) if claim.notice || self.index.claims(id).is_some())
+                 || tokio::time::timeout_at(until, changed).await.is_err()
+             {
+                 return slot;
