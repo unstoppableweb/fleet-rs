@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index e651c53..ffe7c26 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -11998,7 +11998,6 @@ impl Actor {
+         // Otherwise, and for a plan with no transcript item to read it back
+         // from, it is withdrawn with the notice.
+         let keeps_plans = self.failed.is_none() && self.live.resumable.load(Ordering::Relaxed);
+-        self.person_waits |= !self.approvals.is_empty();
+         // Kept plans stay listed by the live entry until it is gone (`end`),
+         // so a read between the state change and then still finds them,
+         // also while a cut turn is being closed.

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index e651c53..7b008c9 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -2793,7 +2793,7 @@ impl Actor {
+                 // A caller that Fleet cannot place can be a person.
+                 self.person_waits = matches!(
+                     policy,
+-                    ClosePolicy::RequestPark(OpenOrigin::Person | OpenOrigin::Unknown)
++                    ClosePolicy::RequestPark(OpenOrigin::Person)
+                 );
+                 let policy = if let ClosePolicy::RequestPark(origin)
+                 | ClosePolicy::Restart(origin) = policy

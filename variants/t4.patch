@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index e651c53..08b9db1 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -10834,9 +10834,6 @@ impl Actor {
+     /// planning; the session is ending: withdrawn), with a notice saying why
+     /// when `notice` is given.
+     fn settle_async_questions(&mut self, reason: Unanswered, notice: Option<&str>) {
+-        if reason == Unanswered::RepliedInChat {
+-            self.tell_next_word(false);
+-        }
+         self.refresh_shutdown_before_drain();
+         let (asked, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.approvals)
+             .into_iter()

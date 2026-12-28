@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/sessions/resume.rs b/crates/fleet-daemon/src/sessions/resume.rs
+index 3ccf859..37e83d3 100644
+--- a/crates/fleet-daemon/src/sessions/resume.rs
++++ b/crates/fleet-daemon/src/sessions/resume.rs
+@@ -169,9 +169,7 @@ impl Env {
+             .reopen(id, Reach::Open(request), None, false, guard.as_ref())
+             .await
+             .and_then(|first| {
+-                if let Some(hooks) = self.hooks().filter(|_| person) {
+-                    hooks.person_has_next_word(id, false);
+-                }
++                let _ = person;
+                 let model_choice_only = interruption.is_some()
+                     && !first.live
+                     && first.session.model_choice_attempt().is_some()

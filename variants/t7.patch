@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index c2230bd..9c2b5ee 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2635,7 +2635,6 @@ impl Inner {
+                 run.answer = None;
+                 run.retry_wait = None;
+                 run.background_wait = None;
+-                run.person_waits = false;
+                 run.wake_queued = false;
+                 run.live_ticket = None;
+                 run.retries = 0;

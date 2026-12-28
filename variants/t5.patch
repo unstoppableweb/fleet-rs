@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index d888f59..7fb67c1 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3099,6 +3099,7 @@ impl Inner {
+             if !(durable && (reopen.was_stopped || pending)) {
+                 st.ends.remove(&parent);
+                 if let Some(run) = st.runs.get_mut(&parent) {
++                    run.person_waits = false;
+                     run.reset_turns(true);
+                     // The end of a cut turn still ends its wait. A run that starts a turn goes on.
+                     let starts = line.is_some() || run.reservation.is_some();
