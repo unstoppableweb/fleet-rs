@@ -116,8 +116,9 @@ pub(super) fn failure(reason: &WorkerError) -> Outcome {
         WorkerError::EarlierWorker => Outcome::EarlierWorker,
         WorkerError::Start => Outcome::StartFailed,
         WorkerError::Refused(reply) => match reply["error"].as_str() {
-            Some("compile" | "contract" | "import" | "instantiate") => Outcome::ComponentRefused,
-            Some("capacity") => Outcome::Busy,
+            Some("compile" | "contract" | "import" | "instantiate" | "capacity") => {
+                Outcome::ComponentRefused
+            }
             Some("engine") => Outcome::StartFailed,
             _ => Outcome::Unavailable,
         },

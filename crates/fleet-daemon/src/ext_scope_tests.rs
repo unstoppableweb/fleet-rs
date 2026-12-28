@@ -1111,6 +1111,12 @@ async fn service_audits_results_without_input_or_unchecked_names() {
         session: Some(claim),
         action: ExtensionAction::List,
     };
+    let (outcome, audit) = rig
+        .kernel
+        .run_extension(&person(), request.clone(), Instant::now())
+        .await;
+    assert_eq!(outcome, ExtensionOutcome::Refused);
+    audit.delivered(&outcome);
     let _ = rig
         .kernel
         .run_extension(&unverified, request, Instant::now())
@@ -1136,10 +1142,18 @@ async fn service_audits_results_without_input_or_unchecked_names() {
         session: None,
         action: probe_call(),
     };
-    let undelivered = rig
+    let (outcome, undelivered) = rig
         .kernel
         .run_extension(&ctx, request, Instant::now())
         .await;
+    assert_eq!(
+        outcome,
+        ExtensionOutcome::Result {
+            text: "0".into(),
+            is_error: false,
+            temporary: true
+        }
+    );
     drop(undelivered);
     drop(capture);
     let log = fs::read_to_string(output).unwrap();
@@ -1152,20 +1166,24 @@ async fn service_audits_results_without_input_or_unchecked_names() {
         .map(|mut entry| entry["fields"].take())
         .collect();
     assert!(!log.contains(&claim.to_string()));
-    assert_eq!(audit.len(), 5, "{audit:?}");
-    for (row, (caller, phase, result)) in audit.iter().zip([
-        ("session", "tools", "refused"),
-        ("unverified", "list", "abandoned"),
-        ("session", "call", "abandoned"),
-        ("session", "call", "success"),
-        ("session", "call", "abandoned"),
-    ]) {
-        assert_eq!(row["caller"], caller);
-        assert_eq!(row["phase"], phase);
-        assert_eq!(row["result"], result);
+    let expected = [
+        ("session", "tools", "refused", None),
+        ("person", "list", "refused", None),
+        ("unverified", "list", "abandoned", None),
+        ("session", "call", "abandoned", None),
+        ("session", "call", "success", Some(rig.id)),
+        ("session", "call", "abandoned", Some(rig.id)),
+    ];
+    assert_eq!(audit.len(), expected.len(), "{audit:?}");
+    for (row, (caller, phase, result, session)) in audit.into_iter().zip(expected) {
+        let mut fields = json!({
+            "message": "run_extension", "caller": caller, "phase": phase, "result": result
+        });
+        if let Some(id) = session {
+            fields["session"] = json!(id.to_string());
+        }
+        assert_eq!(row, fields);
     }
-    assert!(audit[1].get("session").is_none());
-    assert_eq!(audit[3]["session"], rig.id.to_string());
     assert!(!log.contains("argument-marker") && !log.contains("unchecked-marker"));
     assert_eq!(crate::ext_worker::tests::spawned(&workers), 1);
     rig.kernel.shutdown().await;
@@ -2634,16 +2652,44 @@ mod reply_mapping {
     #[test]
     fn only_component_errors_report_component_refusal() {
         let refused = |code| failure(&WorkerError::Refused(json!({"error":code})));
-        for code in ["compile", "contract", "import", "instantiate"] {
+        for code in ["compile", "contract", "import", "instantiate", "capacity"] {
             assert_eq!(refused(code), Outcome::ComponentRefused);
         }
-        assert_eq!(refused("capacity"), Outcome::Busy);
         assert_eq!(refused("engine"), Outcome::StartFailed);
         for code in [
             "size", "digest", "protocol", "scope", "trap", "output", "unknown",
         ] {
             assert_eq!(refused(code), Outcome::Unavailable);
         }
+    }
+
+    #[tokio::test]
+    async fn a_full_worker_at_open_is_busy_until_a_store_closes() {
+        let first = approved().await;
+        let second = approved().await;
+        let calls = Calls::new();
+        calls.count(&first, "1").await;
+        let scope = |number: usize| json!({"session": number, "activation": u64::MAX});
+        {
+            let mut slot = calls.dispatch.0.lock().await;
+            let worker = &mut slot.as_mut().unwrap().worker;
+            for number in 1..fleet_protocol::extension::MAX_STORES {
+                let open = json!({"op": "open", "scope": scope(number)});
+                assert_eq!(worker.exchange(&open).await.unwrap()["ok"], true);
+            }
+        }
+        let error = calls.invoke(&second).await.unwrap_err();
+        assert_eq!(failure(&error), Outcome::Busy);
+        {
+            let mut slot = calls.dispatch.0.lock().await;
+            let worker = &mut slot.as_mut().unwrap().worker;
+            let close = json!({"op": "close", "scope": scope(1)});
+            assert_eq!(worker.exchange(&close).await.unwrap()["ok"], true);
+        }
+        calls.count(&second, "1").await;
+        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), 1);
+        first.kernel.shutdown().await;
+        second.kernel.shutdown().await;
     }
 
     #[test]

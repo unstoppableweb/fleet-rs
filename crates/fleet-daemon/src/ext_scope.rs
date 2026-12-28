@@ -845,6 +845,9 @@ impl Dispatch {
             }
             let open = json!({"op": "open", "scope": key});
             let reply = running.worker.guarded(&open, Some(&caller)).await?;
+            if reply["error"] == "capacity" {
+                return Err(WorkerError::Busy);
+            }
             if reply["ok"] != true {
                 return Err(WorkerError::Refused(reply));
             }

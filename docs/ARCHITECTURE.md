@@ -11914,10 +11914,10 @@ If the target still qualifies but the authority check cannot finish, return
 `Busy` before the call or `ReplyBusy` after it. Do not repeat a sent call.
 Check the root mark under the same lock that orders hosted input. Keep the
 lock for one nonblocking action. If the action must wait, release the lock
-and check the mark again on wake. Limit the wait to three seconds from the
-first root wait or the request deadline, whichever comes first. A pending
-poll does not restart the timer. A delegate uses its session root, not its
-own ID. A fork keeps an inherited mark.
+and check the mark again on wake. For each check, limit the wait to three
+seconds from the first root wait or the request deadline, whichever comes
+first. A pending poll does not restart the timer. A delegate uses its
+session root, not its own ID. A fork keeps an inherited mark.
 The check reads but does not change stored approvals.
 It can create a scope in the live session. Only the scope number, not a new
 number for each call, identifies the activation in the worker.
@@ -12030,6 +12030,10 @@ prevents a decision, do not report a permission failure. Before the first
 byte of `invoke`, return `Busy, try again`. At the reply check, discard the
 reply and report that the call may have run and Fleet could not check the
 answer. Do the same if that check times out. Do not send the call again.
+
+At compile time, `capacity` means the component exceeds the instance or
+nesting limit. Return `ComponentRefused`. At `open`, the same code means
+all stores are in use. Return `Busy` because a store can become free.
 
 An end notice clears the worker and its stores from dispatch, even when idle.
 Dispatch also checks for an end before reuse and after each call. A late notice
