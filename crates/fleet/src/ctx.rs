@@ -86,7 +86,9 @@ impl Ctx {
         let (client, status) = self.client_with_spawn_status().await?;
         if cfg!(windows)
             && status.connected_to_spawned()
-            && client.daemon_status().await.is_ok_and(|s| s.in_job)
+            && tokio::time::timeout(std::time::Duration::from_secs(2), client.daemon_status())
+                .await
+                .is_ok_and(|r| r.is_ok_and(|s| s.in_job))
         {
             crate::out::note(
                 "fleetd runs in this window's job; it can end when you close this window.",

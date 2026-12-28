@@ -714,7 +714,8 @@ fn classify_with_walk(
     let detached_clean = matches!(sessions.daemon, DaemonSession::Leads(_))
         && !sessions.shared_unknown
         && prev.is_empty();
-    let ok_stop = detached_clean || matches!(walked.stop, fleet_proc::ParentChainStop::Root);
+    let ok_stop = matches!(walked.stop, fleet_proc::ParentChainStop::Root)
+        || (detached_clean && matches!(walked.stop, fleet_proc::ParentChainStop::ParentGone));
     if ok_stop {
         if_alive(P::Outside)
     } else {
@@ -1318,9 +1319,8 @@ mod win_tests {
             vec![(me, me_st)]
         });
         let (nf, tr) = (Some(false), Some(true));
-        for stp in [ok_r, pg, S::AccessDenied, S::Incomplete] {
-            assert_eq!(walk(other, stp, ch_m(), &olead, nf, st), P::Outside);
-        }
+        assert_eq!(walk(other, ok_r, ch_m(), &olead, nf, st), P::Outside);
+        assert_eq!(walk(other, pg, ch_m(), &olead, nf, st), P::Outside);
         let wj = |stp, oa| walk_j(other, stp, ch_m(), &olead, nf, oa, st);
         assert_eq!(wj(pg, J::InJob), P::Agent { root: None });
         let unc = J::Unclear {
@@ -1332,7 +1332,7 @@ mod win_tests {
         let proof = Some(crate::credentials::ProofCheck::Valid(sid, 1));
         let cal =
             crate::server::handshake::caller_of(wj(S::AccessDenied, J::Clear), proof, |_| None);
-        assert!(matches!(cal, crate::ctx::Caller::Session(_)));
+        assert!(matches!(cal, crate::ctx::Caller::Unverified { .. }));
         assert_eq!(walk(other, ok_r, ch_m(), &stale, nf, st), P::Outside);
         assert_eq!(
             walk(other, ok_r, vec![(500, 55)], &oshar, nf, st),
@@ -1345,7 +1345,9 @@ mod win_tests {
         for (m, stp, s) in [
             (other, pg, &oshar),
             (other, pg, &stale),
+            (other, S::Incomplete, &olead),
             (other, S::Incomplete, &oshar),
+            (other, S::AccessDenied, &olead),
             (other, S::AccessDenied, &oshar),
         ] {
             assert_eq!(walk(m, stp, ch_m(), s, nf, st), P::Uncertain);

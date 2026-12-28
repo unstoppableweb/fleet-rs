@@ -464,16 +464,9 @@ fn check_job_fallback() -> Result<(), io::Error> {
     let msg: String = match fleet_proc::check_process_in_any_agents_job(None, None) {
         C::Clear => return Ok(()),
         C::InJob => "cannot start fleetd inside a running fleetd's Windows job object".into(),
-        C::Unclear {
-            fleetd_pid: Some(pid),
-            ..
-        } => format!(
-            "cannot confirm this process is outside fleetd (pid {pid} is an older version or another logon session); stop or upgrade pid {pid} and try again"
-        ),
-        C::Unclear {
-            fleetd_pid: None, ..
-        } => {
-            "cannot confirm this process is outside fleetd (an unreadable fleetd is running)".into()
+        C::Unclear { fleetd_pid, reason } => {
+            let p = fleetd_pid.map_or(String::new(), |p| format!("pid {p}: "));
+            format!("cannot confirm this process is outside fleetd ({p}{reason})")
         }
     };
     Err(io::Error::new(io::ErrorKind::PermissionDenied, msg))
@@ -490,6 +483,10 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
         bin: PathBuf::from(FLEETD_BIN_NAME),
         source,
     };
+    let in_job = detach && current_process_in_job();
+    if in_job {
+        check_job_fallback().map_err(path_free_err)?;
+    }
     let flags = if detach {
         CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
     } else {
@@ -498,8 +495,7 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
     let mut fallback = false;
     let mut child = match cmd.creation_flags(flags).spawn() {
         Ok(child) => child,
-        Err(source) if detach && source.raw_os_error() == Some(5) && current_process_in_job() => {
-            check_job_fallback().map_err(path_free_err)?;
+        Err(source) if in_job && source.raw_os_error() == Some(5) => {
             fallback = true;
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
                 .spawn()
@@ -520,14 +516,13 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
         let f = |c: &mut Child| terminate_and_wait(c, Child::kill, Child::wait, Child::try_wait, b);
         match process_is_in_job(child.as_raw_handle()) {
             Ok(false) => {}
+            Ok(true) if in_job => {}
             Ok(true) => {
-                if let Err(err) = check_job_fallback() {
-                    let n = f(&mut child);
-                    return Err(path_free_err(io::Error::new(
-                        err.kind(),
-                        format!("{err}{n}"),
-                    )));
-                }
+                let n = f(&mut child);
+                return Err(path_free_err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("detached fleetd remained inside caller's Windows job object{n}"),
+                )));
             }
             Err(source) => {
                 let msg = format!("{source}{}", f(&mut child));
@@ -1838,7 +1833,7 @@ mod tests {
                     matches!(&err, SpawnError::Launch { source, .. } if source.to_string().contains("pid ")),
                     "missing pid: {err:?}"
                 );
-                assert_path_free(err, "older version or another logon session");
+                assert_path_free(err, "older or other-session fleetd");
                 write_result("ANCESTOR_DENY");
             }
             other => panic!("unknown expect mode: {other}"),

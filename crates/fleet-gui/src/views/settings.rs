@@ -469,7 +469,7 @@ fn daemon(app: &AppState, state: &Entity<AppState>, t: &Theme, cx: &App) -> Vec<
         out.push(
             InlineNote::new(
                 NoteTone::Warning,
-                "fleetd runs in this window's job; it can end when you close this window.",
+                "fleetd runs in a caller's job; it can end when the window that started it closes.",
             )
             .into_any_element(),
         );

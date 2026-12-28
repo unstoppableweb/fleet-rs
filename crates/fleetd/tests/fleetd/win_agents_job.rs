@@ -4,7 +4,7 @@ use fleet_client::{Client, ConnectOptions, Paths};
 use fleet_proc as fp;
 use std::os::windows::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 struct Guard(Child);
 impl Drop for Guard {
@@ -82,14 +82,17 @@ async fn early_agents_job_cleans_up_on_failed_start() {
     let rd = || std::fs::read_to_string(&out).ok().filter(|s| !s.is_empty());
     let s = try_poll(rd).unwrap();
     let cpid: u32 = s.strip_prefix("InJob:").unwrap().parse().unwrap();
-    let (stop, mut gone) = (AtomicBool::new(false), false);
+    let (stop, scans, mut gone) = (AtomicBool::new(false), AtomicUsize::new(0), false);
     std::thread::scope(|sc| {
         sc.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 let _ = fp::check_process_in_any_agents_job(None, None);
+                scans.fetch_add(1, Ordering::Release);
             }
         });
-        std::thread::sleep(Duration::from_millis(20));
+        while scans.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
         drop(d1);
         gone = try_poll(|| (fp::process_exists(cpid) == Some(false)).then_some(())).is_some();
         stop.store(true, Ordering::Relaxed);
