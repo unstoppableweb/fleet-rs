@@ -5,8 +5,7 @@ use std::io::Read as _;
 use std::mem::{MaybeUninit, size_of};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{io, ptr};
 
 use fleet_core::win_fs::{
@@ -165,7 +164,7 @@ pub(super) struct WinPipeListener {
     pipe: PathBuf,
     sd: OwnerOnlySd,
     standby: Option<NamedPipeServer>,
-    _anchor: OwnedHandle,
+    anchor: Option<OwnedHandle>,
 }
 
 pub(super) type BindResult = Result<WinPipeListener, BindError>;
@@ -174,14 +173,42 @@ impl WinPipeListener {
     pub(super) fn bind(pipe: PathBuf) -> BindResult {
         use BindStage as S;
         let sd = OwnerOnlySd::for_user_ace("A;;GA").map_err(|e| BindError(S::Descriptor, e))?;
-        let anchor = bind_anchor(&pipe, &sd)?;
+        let anchor = Some(bind_anchor(&pipe, &sd)?);
         let standby = Some(mk_pipe(&pipe, &sd).map_err(|e| BindError(S::StandbyCreate, e))?);
         Ok(Self {
             pipe,
             sd,
             standby,
-            _anchor: anchor,
+            anchor,
         })
+    }
+
+    pub(super) fn close_handles(&mut self) {
+        if let Some(s) = self.standby.take() {
+            let _ = s.disconnect();
+        }
+        self.anchor = None;
+    }
+
+    pub(super) fn close_blocking(&mut self, poll: bool) {
+        self.close_handles();
+        if !poll || std::thread::panicking() {
+            return;
+        }
+        #[cfg(test)]
+        let dl = Instant::now() + tests::close_wait();
+        #[cfg(not(test))]
+        let dl = Instant::now() + Duration::from_millis(250);
+        loop {
+            match probe_pipe_is_live(&self.pipe) {
+                Ok(false) => return,
+                Ok(true) if Instant::now() < dl => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < dl => {}
+                Ok(true) => return tracing::warn!(state = "live_at_deadline", "pipe still live"),
+                Err(e) => return tracing::warn!(kind = ?e.kind(), "named pipe close probe failed"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn ensure_standby(&mut self) -> io::Result<&mut NamedPipeServer> {
@@ -208,6 +235,12 @@ impl WinPipeListener {
             Err(error) => tracing::debug!(%error, "deferred next named-pipe instance"),
         }
         Ok((conn, accepted_at))
+    }
+}
+
+impl Drop for WinPipeListener {
+    fn drop(&mut self) {
+        self.close_handles();
     }
 }
 
@@ -1473,5 +1506,50 @@ mod tests {
             .unwrap();
         let _enter = rt2.enter();
         let _rebound = WinPipeListener::bind(pipe).unwrap();
+    }
+
+    thread_local! {
+        static CLOSE_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    }
+    pub(super) fn close_wait() -> Duration {
+        CLOSE_WAIT
+            .with(std::cell::Cell::get)
+            .unwrap_or(Duration::from_millis(250))
+    }
+
+    #[tokio::test]
+    async fn close_blocking_disconnects_early_reader_and_warns_at_deadline() {
+        let pipe = generate_pipe_path();
+        let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+        let mut cli = ClientOptions::new().open(&pipe).unwrap();
+        let rd = tokio::spawn(async move { cli.read(&mut [0u8; 8]).await });
+        tokio::task::yield_now().await;
+        let _ = l1.standby.as_ref().unwrap().try_read(&mut [0u8; 1]);
+        tokio::task::spawn_blocking(move || l1.close_blocking(true))
+            .await
+            .unwrap();
+        assert!(!probe_pipe_is_live(&pipe).unwrap());
+        let r = tokio::time::timeout(Duration::from_secs(2), rd)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(r, Ok(0)) || r.is_err());
+
+        let pipe2 = generate_pipe_path();
+        let mut l2 = WinPipeListener::bind(pipe2.clone()).unwrap();
+        let extra = mk_pipe(&pipe2, &l2.sd).unwrap();
+        let t0 = Instant::now();
+        let text = tokio::task::spawn_blocking(move || {
+            let logs = crate::secrets::log_capture::logs();
+            CLOSE_WAIT.with(|c| c.set(Some(Duration::ZERO)));
+            l2.close_blocking(true);
+            CLOSE_WAIT.with(|c| c.set(None));
+            logs.text()
+        })
+        .await
+        .unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1) && text.contains("live_at_deadline"));
+        drop(extra);
+        assert!(!probe_pipe_is_live(&pipe2).unwrap());
     }
 }
