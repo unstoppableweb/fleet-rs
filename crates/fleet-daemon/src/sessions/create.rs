@@ -1315,7 +1315,8 @@ impl Env {
                     }
                 }
                 FirstTurn {
-                    send: None,
+                    // A delegate's task is a run: its parent reads the end.
+                    send: lineage.is_none().then_some(super::Waits(None)),
                     initial_copies: initial_copies.clone(),
                     turn: TurnId::new(),
                     input,
