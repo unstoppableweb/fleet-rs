@@ -11943,6 +11943,103 @@ async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
     kernel.shutdown().await;
 }
 
+/// The clock stands while the store reads. So the first read has failed at
+/// 0.5 s, and the second one comes at 1 s.
+#[tokio::test]
+async fn a_start_loads_the_worktrees_again_after_a_store_error() {
+    use fleet_core::model::{InterruptionCause, OnRestart};
+    use fleet_protocol::ErrorCode::Unavailable;
+    use fleet_protocol::request::RequestBody;
+    use fleet_protocol::response::ResponseBody;
+
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await.id;
+    let on_restart = &rig.kernel.deps.on_restart;
+    on_restart.set(Some(OnRestart::Manual)).await.unwrap();
+    rig.send(root, &held_prompt("hold")).await;
+    rig.held_question(root).await;
+    rig.kernel.shutdown().await;
+    drop(rig.kernel);
+    let sql = |sql| {
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    let lose = "ALTER TABLE worktree_groups RENAME TO kept";
+    let find = "ALTER TABLE kept RENAME TO worktree_groups";
+    let damage = "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'bad', '', '{}', 0)";
+    let mend = "DELETE FROM projects WHERE slug = 'bad'";
+    for (case, harm, repair, pauses) in [
+        ("an error that stays", lose, find, 15),
+        ("a damaged row", damage, mend, 0),
+        ("an error that passes", lose, find, 1),
+    ] {
+        let kernel = Kernel::open_with_deferred_worktrees(
+            Paths::new(&rig.home),
+            DaemonConfig {
+                limits: limits().into(),
+                fetch_interval: Duration::from_hours(24),
+                ..DaemonConfig::default()
+            },
+            drivers(),
+            Supervisor::new(),
+            Arc::default(),
+        );
+        let kernel = kernel.await.unwrap();
+        sql(harm);
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        kernel.worktrees.start();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::resume();
+        let ctx = RequestCtx::internal();
+        let sent = kernel.sessions.send_turn(&ctx, root, TurnInput::text("hi"));
+        let refused = sent.await.unwrap_err();
+        assert_eq!(refused.code, Unavailable, "{case}: {refused}");
+        assert_eq!(
+            refused.retry_after_ms.is_some(),
+            pauses > 0,
+            "{case}: {refused}"
+        );
+        let passes = pauses == 1;
+        if passes {
+            sql(repair);
+        }
+        tokio::time::pause();
+        // It waits for the load and changes nothing.
+        let known = kernel.worktrees.recycle(rig.worktree, false, false);
+        let known = tokio::time::timeout(Duration::from_mins(1), known).await;
+        tokio::time::resume();
+        let known = known.unwrap_or_else(|_| panic!("{case}: the load does not end"));
+        assert!(start.elapsed().as_secs() >= pauses, "{case}");
+        if passes {
+            assert_eq!(known.unwrap().worktree.id, rig.worktree);
+            let resume = RequestBody::ResumeInterrupted {
+                sessions: vec![root],
+                all: false,
+                continue_turns: true,
+                cause: Some(InterruptionCause::Shutdown),
+            };
+            let resumed = kernel.handle(&ctx, resume).await.unwrap();
+            let ResponseBody::InterruptedOutcome(outcome) = resumed else {
+                panic!("unexpected response: {resumed:?}");
+            };
+            assert_eq!(outcome.continued, [root], "{outcome:?}");
+        } else {
+            let refused = known.unwrap_err();
+            assert_eq!(refused.code, Unavailable, "{case}: {refused}");
+            assert!(
+                refused.message.contains("restarts Fleet"),
+                "{case}: {refused}"
+            );
+        }
+        kernel.shutdown().await;
+        drop(kernel);
+        if !passes {
+            sql(repair);
+        }
+    }
+}
+
 /// A restart continuation is fleet's text: recorded as such even when a
 /// held delegate report leads it (the report keeps its own origin), never
 /// as the person's words.
