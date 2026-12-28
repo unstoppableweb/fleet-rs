@@ -452,6 +452,16 @@ async fn lower_mode_during_read_refuses() {
 }
 
 #[tokio::test]
+async fn admission_refuses_a_lower_mode_even_with_a_held_lowering() {
+    let result = during_read(async |rig| {
+        rig.lower().await;
+        rig.kernel.deps.credentials.cold_lowering().unwrap()
+    })
+    .await;
+    assert!(refused(result));
+}
+
+#[tokio::test]
 async fn new_credential_during_read_refuses() {
     let result = during_read(async |rig| rig.kernel.deps.credentials.issue(rig.id)).await;
     assert!(refused(result));
@@ -1502,6 +1512,38 @@ async fn waiting_for_a_root_does_not_start_the_exchange_clock() {
     assert!(!running());
     drop(guard);
     assert_eq!(exchange.await.unwrap(), json!({"ok":true}));
+    worker.stop().await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stalled_watchdog_blocks_the_first_byte_after_a_root_wait() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    let call = rig.call(&ctx).await.unwrap();
+    let caller = CallerCheck {
+        kernel: &rig.kernel,
+        target: call.target,
+        ctx: &ctx,
+        scope: &call.scope,
+    };
+    let (mut worker, expire, release) =
+        crate::ext_worker::tests::stalled_watchdog(&call.component).await;
+    let guard = rig.kernel.remote_control().root_lock(rig.id).await;
+    let invoke = json!({"op":"invoke"});
+    let mut exchange = Box::pin(worker.guarded(&invoke, Some(&caller)));
+    assert!(futures::poll!(exchange.as_mut()).is_pending());
+    expire();
+    drop(guard);
+    let result = exchange.await;
+    drop(release);
+    assert_eq!(
+        result,
+        Err(WorkerError::Ended {
+            cause: crate::ext_worker::End::Unsupervised,
+            may_have_run: false,
+        })
+    );
     worker.stop().await;
     rig.kernel.shutdown().await;
 }

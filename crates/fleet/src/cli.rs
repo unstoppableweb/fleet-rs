@@ -1007,8 +1007,26 @@ pub(crate) struct PluginToggles {
     pub(crate) only: Vec<String>,
 }
 
+pub(crate) const EXT_WARNING: &str = "Extension data is temporary. A store can reopen empty.";
+pub(crate) const EXT_USAGE: &str = "Supply a tool and a JSON object or -.";
+
 #[derive(Subcommand)]
 pub(crate) enum RunCommand {
+    #[command(
+        about = "List approved extensions, list tools or call one tool through a running daemon.",
+        after_help = EXT_WARNING
+    )]
+    Ext {
+        #[arg(
+            long,
+            help = "Target session for a person. An agent must omit this option."
+        )]
+        session: Option<String>,
+        extension: Option<String>,
+        tool: Option<String>,
+        #[arg(help = "One JSON object or - for stdin (at most 1 MiB)")]
+        arguments: Option<String>,
+    },
     /// Read live GitHub data through Fleet's broker.
     Gh {
         #[command(subcommand)]
@@ -1067,6 +1085,7 @@ fn job_timeout(text: &str) -> Result<std::time::Duration, String> {
 impl std::fmt::Debug for RunCommand {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::Ext { .. } => "Ext(<redacted>)",
             Self::Gh { .. } => "Gh(<redacted>)",
             Self::Mcp { .. } => "Mcp(<redacted>)",
             Self::Tool { .. } => "Tool(<redacted>)",
@@ -2747,6 +2766,22 @@ pub(crate) struct McpArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_ext_debug_hides_the_target_and_arguments() {
+        let cli = Cli::try_parse_from([
+            "fleet",
+            "run",
+            "ext",
+            "--session",
+            "private-target",
+            "private-id",
+            "private-tool",
+            r#"{"private":true}"#,
+        ])
+        .unwrap();
+        assert!(!format!("{cli:?}").contains("private"));
+    }
 
     #[test]
     fn session_new_accepts_explicit_native_subagent_choices() {

@@ -11871,6 +11871,27 @@ in `fleetd`. With `--install`, the script installs the worker before the daemon
 so the new daemon can find it at startup. A default install does not remove a
 worker from an earlier install or enable its use.
 
+**Extension CLI.** `fleet run ext` uses one connection to a running daemon
+in the selected home. It requires `run_extension` in that connection's
+manifest, even if the manifest is empty. The socket does not yet advertise
+the method. Valid commands therefore exit 3 with this daemon. The CLI never
+starts a daemon, tries another home, uses MCP or repeats a request.
+
+With no arguments, list approved extensions. With one extension ID, list
+its tools and their object schemas. A call also needs a tool name and one
+JSON object or `-` for stdin. Read at most 1 MiB plus one byte to detect
+excess input. A person adds `--session <ID>` to each form. The daemon checks
+the caller and target. Warn on stderr before use that a store can reopen
+empty. Keep results on stdout. `--json` changes the format, not the status.
+Identify `run ext` from the arguments, not the program name or usage text.
+Report syntax errors with a fixed message. If stdout fails, report the
+write failure on stderr in the selected format. Keep the known exit status.
+
+Exit 0 for success, 1 for a known tool error, 2 for invalid input, 3 for
+unavailability before execution and 4 for refusal. If the connection fails
+after submission, discovery exits 3. A call exits 5 because the tool may
+have run. Never use error text to decide whether a call ran.
+
 **Extension admission.** On Linux and macOS, the same feature adds a daemon
 service for discovery and tool calls. The socket does not advertise or accept
 `run_extension`. Direct kernel requests also remain closed. The service binds
