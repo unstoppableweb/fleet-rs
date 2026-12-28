@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/projects.rs b/crates/fleet-daemon/src/projects.rs
+index b95da1a..cebde46 100644
+--- a/crates/fleet-daemon/src/projects.rs
++++ b/crates/fleet-daemon/src/projects.rs
+@@ -1989,7 +1989,7 @@ async fn resume_preparing(inner: Arc<Inner>) {
+             let _serial = inner.locks.lock(prepare_lock_key(project.id)).await;
+             let settled = matches!(inner.find(project.id).await, Ok(Some(now))
+                 if !matches!(now.state, ProjectState::Preparing { .. }));
+-            if settled || inner.preparing.lock().contains_key(&project.id) {
++            if settled {
+                 continue;
+             }
+             tracing::info!(project = %project.id, "resuming an unfinished project mirror");
