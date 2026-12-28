@@ -631,6 +631,15 @@ impl Broker {
     }
 }
 
+/// The whole text of a message, for a notice.
+pub(crate) fn person_text(input: &TurnInput) -> String {
+    let blocks = input.content.iter().filter_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    blocks.collect::<Vec<_>>().join("\n")
+}
+
 fn mismatch() -> ServiceError {
     ServiceError::conflict("operation_mismatch: this key was used with different text or options")
         .not_sent()
@@ -775,11 +784,7 @@ impl Inner {
         if let Err(error) = &sent
             && send.receipt.verdict.receiver_count() == 0
         {
-            let blocks = send.input.content.iter().filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
-                _ => None,
-            });
-            let text = blocks.collect::<Vec<_>>().join("\n");
+            let text = person_text(&send.input);
             let state = ["did not get", "may have"][usize::from(!error.not_sent)];
             let next = crate::scheduled::NEXT_STEP[usize::from(!error.not_sent)];
             let why = &error.message;

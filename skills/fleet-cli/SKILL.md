@@ -1423,6 +1423,8 @@ same turn ID. After a stop or a refused start, `fleet session transcript <ses>`
 shows a `queued_send_not_sent` notice with the reason and the whole text. Then
 you can send it again. A restart of Fleet gives the same notice. A queued text
 waits in the memory of Fleet; after a crash it is gone.
+If a text never reached the agent, the send fails with the reason. You can send
+it again with the same key. The chat can show a failed turn for it.
 For ordinary starts, reuse `--idempotency-key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,
 the key has no effect. Holds and steers do not bind keys. Each accepted steer

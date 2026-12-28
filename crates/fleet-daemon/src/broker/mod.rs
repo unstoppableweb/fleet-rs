@@ -123,7 +123,7 @@ pub use notice::{MailAttempt, MailClaimHandle};
 pub(crate) use state::{MailEvidence, MailVerdict};
 mod persist;
 mod person_send;
-pub(crate) use person_send::{PersonSendResponse, QUEUED_NOT_SENT};
+pub(crate) use person_send::{PersonSendResponse, QUEUED_NOT_SENT, person_text};
 mod read;
 #[cfg(test)]
 mod reopen_tests;
