@@ -113,6 +113,8 @@ pub(super) struct OpenParams {
     pub(super) session: Session,
     /// Whether the row is new (counts toward `total`).
     pub(super) is_new: bool,
+    /// `None` = not a creation.
+    pub(super) creation: Option<super::actor::Creation>,
     pub(super) existing_acp: Option<Arc<super::acp::ExistingOpen>>,
     pub(super) acp_launch: Option<Arc<super::acp::DelegatedOpen>>,
     pub(super) acp_deadline: Option<tokio::time::Instant>,
@@ -271,6 +273,7 @@ async fn open_session_inner(
         origin,
         mut session,
         is_new,
+        creation,
         existing_acp,
         acp_launch,
         acp_deadline,
@@ -1457,6 +1460,7 @@ async fn open_session_inner(
         actor_owner,
         focus_originals,
         startup: Startup {
+            creation,
             notices,
             first_turn,
             ready: ready_tx,
@@ -1495,7 +1499,8 @@ async fn open_session_inner(
     #[cfg(not(any(test, feature = "test-support")))]
     drop(task);
     let ready = if is_fork {
-        tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        // The actor compares the mode with the source first, and can have to end the agent.
+        tokio::time::timeout(Duration::from_secs(60), ready_rx)
             .await
             .map_err(|_| {
                 ServiceError::unavailable("the fork was registered but its actor is still starting")
@@ -1959,6 +1964,7 @@ mod origin_tests {
                         origin,
                         session,
                         is_new: true,
+                        creation: None,
                         existing_acp: None,
                         acp_launch: None,
                         acp_deadline: None,

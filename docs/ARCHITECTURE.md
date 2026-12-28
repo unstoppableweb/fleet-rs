@@ -771,15 +771,20 @@ daemon restart without a persisted counter or deleted-child records.
     above it. For a fork that an agent asks for, each authority check of the open,
     the copy and the registration includes this comparison. A fork that a person
     asks for has no epoch check, so another session never ends or repeats it. For such
-    a fork, Fleet compares once more after the open. If the source got a lower mode
-    in the meantime, Fleet lowers the fork to it, and never raises it. A fork with the
-    earlier history then stays open. A fork without it has no registration that could
-    refuse it, so Fleet stops it and refuses the request; a later message opens it in
-    the lower mode. If the agent refuses the lower mode, Fleet stops the fork,
-    refuses the request and writes the mode to the stopped row. If the stop or this
-    write fails, the error has the ID of the session and the reason. The person then
-    stops that session or sets its mode. Each read of the source for these
-    comparisons has a limit of 5 seconds; a late one refuses the registration.
+    a fork, the actor of the fork compares once more, before the fork leaves
+    `starting` (`Actor::follow_source`). The actor reads no command before that, so
+    each input waits, also when the requester went away. If the source got a lower
+    mode in the meantime, the actor lowers the fork to it. A fork with the earlier
+    history then stays open. A fork without it has no registration that could refuse
+    it, so the actor stops it and refuses the request; a later message opens it in
+    the lower mode. If the agent refuses the lower mode, the actor stops the fork,
+    refuses the request and writes the mode to the row. If the agent refuses the
+    stop, the actor ends and the fork is `failed`; the error has the ID of the session
+    and the reason. Each read of the source for these comparisons has a limit of
+    5 seconds. A late one refuses the registration. After the registration the actor
+    reads one time more; if this read fails too, the fork is refused and its row gets
+    the mode `plan`. A stop of the fork, or of Fleet, does not wait for the
+    comparison: it ends it, with the same result.
     The mode of the source is here always the one that Fleet authorized, never a
     higher one that the agent reported.
     If the requester disconnects during validation, no fork is created.
@@ -10564,7 +10569,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   recipient’s next turn. If a wake is in progress and the recipient still
   shows as parked, the tool holds the message and gives the reason in `note`.
   If the recipient shows as starting, the tool can return `queued` without a
-  `note`. For a definite unsent refusal unrelated to policy, the tool can
+  `note`. The actor of a new session without a first turn asks the queue when the
+  session leaves `starting`. A hosted chat gets its first turn from its maker.
+  For a definite unsent refusal unrelated to policy, the tool can
   hold the message for an eligible parked recipient.
   The `note` gives the error code. The tool returns an error and holds
   nothing if the recipient is stopped, failed, or removed, if authority or

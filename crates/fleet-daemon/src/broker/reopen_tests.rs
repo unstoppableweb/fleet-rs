@@ -21968,6 +21968,12 @@ async fn cutover_parent_completion_keeps_its_answer_with_an_unresolved_steer() {
 /// A root whose one turn has settled, so that it can be forked.
 async fn fork_source(rig: &Rig) -> SessionId {
     let root = rig.root().await;
+    fork_history(rig, root).await;
+    root
+}
+
+/// Gives `root` a history that a fork can copy.
+async fn fork_history(rig: &Rig, root: SessionId) {
     // `turn_ended` sees the row before the actor releases its dispatch hold.
     let (settled, release_settled) = rig.kernel.sessions.turn_idle_pause().arm(root);
     let seed = rig.send(root, "seed conversation").await;
@@ -21985,7 +21991,6 @@ async fn fork_source(rig: &Rig) -> SessionId {
         (!history_pending).then_some(())
     })
     .await;
-    root
 }
 
 #[tokio::test]
@@ -33068,6 +33073,148 @@ async fn call_tool(rig: &Rig, from: SessionId, name: &str, args: Value) -> (bool
     let call = host.call(ToolCallCtx::default(), name, args);
     let out = tokio::time::timeout(WAIT, call).await.unwrap();
     (out.is_error, serde_json::from_str(&out.text).unwrap())
+}
+
+/// Input that comes while a session starts waits. It gets one turn when the session is ready, in the
+/// mode that the session then has. If the start is refused, there is no turn, and the sender hears it.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn input_waits_until_a_new_session_is_ready() {
+    for case in [
+        "a fork",
+        "a fork, an agent writes",
+        "a fork, the person writes",
+        "a new tab",
+        "a refused first turn",
+        "a removed checkout",
+    ] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(input_to_a_new_session(case))).await;
+    }
+}
+
+#[cfg(feature = "test-support")]
+async fn input_to_a_new_session(case: &str) {
+    use PermissionMode::{Ask, FullAccess};
+    use fleet_core::Change::Keep;
+    use fleet_protocol::{SessionFilter, SessionStateKind::Starting};
+    const WORDS: &str = "hello new tab";
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    // Each input that an agent gets. One first turn is refused.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Some(attempt) = attempts.recv().await {
+            let text = format!("{:?}", attempt.input.content);
+            let refused = Box::new(HarnessError::Unavailable("no".into()));
+            let answer = if text.contains("refuse me") {
+                Err(HarnessError::StartupEffortRefused(refused))
+            } else {
+                Ok(())
+            };
+            log.lock().push((attempt.session, text));
+            let _ = attempt.reply.send(answer);
+        }
+    });
+    let sessions = &rig.kernel.sessions;
+    let agent = "fake:chunks=1,dispatch_gate=1";
+    let request = json!({"harness": {"kind": "fake", "agent": agent}, "worktree": rig.worktree});
+    let mut request: CreateSession = serde_json::from_value(request).unwrap();
+    if case == "a refused first turn" {
+        request.initial_prompt = Some(TurnInput::text("refuse me"));
+    }
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let root = || rig.root_with_mode(HarnessKind::Fake, agent, Some(FullAccess));
+    let (source, peer) = (root().await, root().await);
+    let fork = case.starts_with("a fork");
+    if fork {
+        fork_history(&rig, source).await;
+    }
+    let mut held = sessions.fork_held_pause().arm(source);
+    let (starting, open) = sessions.starting_gate().arm_any();
+    let create = async {
+        if fork {
+            sessions.fork(&ctx, source).await
+        } else {
+            sessions.create(&ctx, request).await
+        }
+    };
+    let queue = async |tab: SessionId| {
+        let args = json!({"to": tab, "message": WORDS});
+        let sent = rig.tool(peer, "fleet_send_message", args).await;
+        assert_eq!(sent["delivery"], "queued", "{case}");
+    };
+    let write = async {
+        if !fork {
+            mail_step("the start", starting).await.unwrap();
+            let filter = SessionFilter {
+                states: vec![Starting],
+                ..SessionFilter::default()
+            };
+            let page = sessions.list(filter, PageRequest::first(9)).await.unwrap();
+            queue(page.items[0].id).await;
+            if case == "a removed checkout" {
+                assert_ne!(sessions.cancel_worktree_holds(rig.worktree), 0);
+            }
+            open.send(()).unwrap();
+            return page.items[0].id;
+        }
+        open.send(()).unwrap();
+        // The source is read before the copy, before the fork has a row, and before it is ready.
+        for _ in 0..2 {
+            mail_step("a read of the source", held.0).await.unwrap();
+            let next = sessions.fork_held_pause().arm(source);
+            held.1.send(()).unwrap();
+            held = next;
+        }
+        mail_step("the last read", held.0).await.unwrap();
+        let page = sessions.list(SessionFilter::default(), PageRequest::first(9));
+        let rows = page.await.unwrap().items;
+        let tab = rows.iter().find(|row| ![source, peer].contains(&row.id));
+        let tab = tab.unwrap();
+        assert_eq!(tab.state, SessionState::Starting, "{case}");
+        let lower = sessions.update_settings(source, Keep, Keep, Some(Ask), None);
+        lower.await.unwrap();
+        match case {
+            "a fork" => queue_peer_mail(&rig, tab.id, WORDS),
+            "a fork, an agent writes" => queue(tab.id).await,
+            _ => {
+                let send = sessions.send_turn(&ctx, tab.id, TurnInput::text(WORDS));
+                let ready = async { held.1.send(()).unwrap() };
+                let (sent, ()) = tokio::join!(biased; Box::pin(send), ready);
+                sent.unwrap();
+                return tab.id;
+            }
+        }
+        held.1.send(()).unwrap();
+        tab.id
+    };
+    let (made, tab) = tokio::join!(Box::pin(create), Box::pin(write));
+    let refused = ["a refused first turn", "a removed checkout"].contains(&case);
+    assert_eq!(made.is_err(), refused, "{case}: {made:?}");
+    if fork {
+        let mode = sessions.get(tab).await.unwrap().permission_mode;
+        assert_eq!((mode, sessions.autonomy(tab, mode).ceiling), (Ask, Ask));
+    }
+    let inputs = || {
+        let seen = seen.lock();
+        let to_tab = seen.iter().filter(|(id, _)| *id == tab);
+        to_tab.filter(|(_, text)| text.contains(WORDS)).count()
+    };
+    if !refused {
+        wait_for(case, async || (inputs() == 1).then_some(())).await;
+        texts_with(&rig, tab, WORDS).await;
+        rig.wait_state(tab, &SessionState::Idle).await;
+    }
+    // A timer or a second wake would start another turn now.
+    advance_retry_time(Duration::from_secs(5)).await;
+    drain_broker_events(rig.inner()).await;
+    let told = all_mail_notices(&rig, peer).await.len();
+    let expected = (usize::from(!refused), usize::from(refused));
+    assert_eq!((inputs(), told), expected, "{case}");
+    assert_eq!(mail_queue(&rig, tab).len(), 0, "{case}");
+    Box::pin(rig.kernel.shutdown()).await;
 }
 
 /// A recipient that ends before a message is in its queue: the message is not sent. The end of

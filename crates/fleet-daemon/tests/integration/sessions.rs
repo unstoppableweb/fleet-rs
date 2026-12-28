@@ -14717,13 +14717,13 @@ async fn a_fork_keeps_a_lower_mode_that_is_set_during_its_last_check() {
                     .items;
                 let known = [source, other];
                 let fork = rows.iter().find(|row| !known.contains(&row.id)).unwrap().id;
-                for (id, mode) in [(source, Ask), (fork, Plan), (other, Plan)] {
-                    sessions
-                        .update_settings(id, Keep, Keep, Some(mode), None)
-                        .await
-                        .unwrap();
-                }
-                held.1.send(()).unwrap();
+                let set = |id, mode| sessions.update_settings(id, Keep, Keep, Some(mode), None);
+                set(source, Ask).await.unwrap();
+                set(other, Plan).await.unwrap();
+                // The edit of the fork waits until the fork is ready.
+                let ready = async { held.1.send(()).unwrap() };
+                let (edited, ()) = tokio::join!(biased; set(fork, Plan), ready);
+                edited.unwrap();
                 fork
             })
         })
@@ -14737,6 +14737,53 @@ async fn a_fork_keeps_a_lower_mode_that_is_set_during_its_last_check() {
     }
 }
 
+/// The last read of the source goes on when the requester leaves. A stop does not wait for it.
+#[tokio::test]
+async fn a_fork_ends_without_its_requester_and_on_a_stop() {
+    use PermissionMode::{Ask, FullAccess, Plan};
+    use fleet_core::Change::Keep;
+
+    for stop in [false, true] {
+        let (rig, _, source, route) = fork_source_in_mode(Arc::default(), FullAccess).await;
+        route.release.add_permits(1);
+        let sessions = &rig.kernel.sessions;
+        let (reading, release) = sessions.fork_held_pause().arm(source);
+        let request = fork_request(&rig, source, true);
+        let ctx = fleet_daemon::test_support::local_repair_ctx();
+        let mut create = Box::pin(rig.kernel.handle(&ctx, request));
+        let limit = tokio::time::timeout(WAIT, async {
+            tokio::select! {
+                early = &mut create => panic!("not held: {early:?}"),
+                read = reading => read.unwrap(),
+            }
+        });
+        limit.await.unwrap();
+        let row = async || {
+            let page = sessions.list(SessionFilter::default(), PageRequest::default());
+            let rows = page.await.unwrap().items;
+            rows.into_iter().find(|row| row.id != source).unwrap()
+        };
+        if stop {
+            let stopped = sessions.stop(row().await.id);
+            // The read is still held.
+            let (stopped, made) = tokio::join!(Box::pin(stopped), create);
+            stopped.unwrap();
+            let error = made.unwrap_err();
+            assert!(error.message.contains("was stopped"), "{error:?}");
+        } else {
+            drop(create);
+            let lower = sessions.update_settings(source, Keep, Keep, Some(Ask), None);
+            lower.await.unwrap();
+            release.send(()).unwrap();
+        }
+        let ended = async || (row().await.state == SessionState::Stopped).then_some(());
+        wait_for("the fork to end", ended).await;
+        let mode = if stop { Plan } else { Ask };
+        assert_eq!(row().await.permission_mode, mode, "stop={stop}");
+        rig.kernel.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn a_refused_fork_that_cannot_be_stopped_is_named() {
     let probe = Arc::new(Probe {
@@ -14745,13 +14792,14 @@ async fn a_refused_fork_that_cannot_be_stopped_is_named() {
         ..Probe::default()
     });
     let (rig, error, fork) = Box::pin(refuse_an_open_fork(&probe, false)).await;
-    let text = format!("session {} could not be stopped and lowered", fork.id);
+    let text = format!("session {} did not stop", fork.id);
     assert!(error.message.contains(&text), "{error:?}");
     assert!(
         error.message.contains("synthetic close refusal"),
         "{error:?}"
     );
     assert_eq!(fork.permission_mode, PermissionMode::Plan);
+    assert!(matches!(fork.state, SessionState::Failed { .. }));
     rig.kernel.shutdown().await;
 }
 
