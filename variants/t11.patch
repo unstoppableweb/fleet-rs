@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2562,7 +2562,7 @@
+             Some(reason) => format!("the run of the delegate ended: {reason}"),
+             None => super::state::RUN_OVER.to_owned(),
+         };
+-        st.cancel_waiting_person_sends(child, &why);
++        let _ = why;
+         st.waiting.remove(&child);
+         st.release_slot(child);
+         st.intents.remove(&child);

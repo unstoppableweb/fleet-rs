@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -769,6 +769,7 @@
+                 run.rec.phase = DelegationPhase::Idle;
+                 run.rec.updated_at = Timestamp::now();
+                 inner.persist.upsert(run.rec.clone());
++                st.cancel_waiting_person_sends(child, "trial");
+                 st.release_slot(child);
+                 st.mail_tries.entry(child).and_modify(|n| *n = 0);
+                 if retry_turn && let Some((_, _, Some(authority))) = st.take_followup(child) {

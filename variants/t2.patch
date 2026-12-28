@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -974,7 +974,7 @@
+             let _turn = inner.send_keys.lock(format!("unsent:{child}")).await;
+             let line = {
+                 let mut unsent = inner.unsent.lock();
+-                let first = unsent.keys().find(|(id, _)| *id == child).copied();
++                let first = unsent.keys().rfind(|(id, _)| *id == child).copied();
+                 first.and_then(|key| unsent.remove(&key))
+             };
+             if let Some(line) = line {

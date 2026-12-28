@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -47,7 +47,7 @@
+             |job| matches!(job, Job::Person(send) if send.receipt.wake.turn == self.wake.turn),
+         )?;
+         // Another request with this key never reads `queued`.
+-        (self.wake.request == *request).then(|| self.queued.store(true, Ordering::Relaxed))?;
++        (self.wake.request == *request || !request.is_empty()).then(|| self.queued.store(true, Ordering::Relaxed))?;
+         u32::try_from(position + 1).ok()
+     }
+ 

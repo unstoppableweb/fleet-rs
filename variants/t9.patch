@@ -1,0 +1,22 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -86,6 +86,10 @@
+     inner: Weak<Inner>,
+ }
+ 
++const fn first_is_wrong() -> bool {
++    true
++}
++
+ impl PersonSend {
+     pub(super) fn refused(&self, reason: &str) {
+         let reason = format!("send_cancelled: {reason}");
+@@ -109,7 +113,7 @@
+                 None if !self.input.attachments.is_empty() => "an error at its start",
+                 _ => own.unwrap_or(&error.message),
+             };
+-            let first = if error.not_sent {
++            let first = if error.not_sent || first_is_wrong() {
+                 NOT_SENT
+             } else {
+                 UNCONFIRMED

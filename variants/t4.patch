@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -106,7 +106,7 @@
+         {
+             let own = error.message.strip_prefix("send_cancelled: ");
+             let why = match own {
+-                None if !self.input.attachments.is_empty() => "an error at its start",
++                None if !self.input.attachments.is_empty() => &*error.message,
+                 _ => own.unwrap_or(&error.message),
+             };
+             let first = if error.not_sent {

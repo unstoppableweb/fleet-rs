@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2077,9 +2077,6 @@
+                         && !self.intents.contains_key(&owner)
+                 })
+             {
+-                if let Job::Person(send) = job {
+-                    send.refused(RUN_OVER);
+-                }
+                 continue;
+             }
+             let wake = matches!(job, Job::Wake { .. });

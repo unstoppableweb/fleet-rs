@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1463,6 +1463,7 @@
+                 return EndScope::Legacy;
+             }
+             if !ev.turn_cut {
++                self.state.lock().cancel_waiting_person_sends(ev.session, "trial");
+                 return EndScope::IdlePark;
+             }
+         }

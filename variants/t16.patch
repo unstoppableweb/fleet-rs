@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -683,7 +683,7 @@
+             ..RequestCtx::internal()
+         };
+         // Its notice comes before the next start and before the notices of younger texts.
+-        let _place = self.start_place(child).await;
++        drop(self.start_place(child).await);
+         let sent = Arc::clone(&self)
+             .send_person(
+                 (&ctx, send.origin),

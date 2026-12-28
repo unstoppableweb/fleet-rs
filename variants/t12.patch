@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2557,7 +2557,6 @@
+             Some("interrupted") if status == DelegationStatus::Stopped => {
+                 "the turn was interrupted".into()
+             }
+-            Some("background_wait_timeout") => "the wait of the delegate ran out".into(),
+             _ if status == DelegationStatus::Stopped => "the delegate was stopped".into(),
+             Some(reason) => format!("the run of the delegate ended: {reason}"),
+             None => super::state::RUN_OVER.to_owned(),

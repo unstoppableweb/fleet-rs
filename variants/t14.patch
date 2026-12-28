@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2221,7 +2221,7 @@
+     pub(crate) fn take_queued(&mut self, root: SessionId, owner: SessionId) -> Option<Job> {
+         let tree = self.trees.get_mut(&root)?;
+         // A text of the person ends with the run, and says so.
+-        let run = |j: &Job| j.owner() == owner && !matches!(j, Job::Person(_));
++        let run = |j: &Job| j.owner() == owner;
+         let at = tree.queue.iter().position(run)?;
+         let job = tree.queue.remove(at)?;
+         self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());

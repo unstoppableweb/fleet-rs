@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1486,7 +1486,7 @@
+         }
+         if delivery {
+             st.senders.remove(&ev.session);
+-            let why = if ev.state == SessionState::Stopped {
++            let why = if ev.state != SessionState::Stopped {
+                 "the delegate was stopped"
+             } else {
+                 "the session of the delegate failed"

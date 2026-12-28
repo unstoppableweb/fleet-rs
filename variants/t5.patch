@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2554,7 +2554,7 @@
+         }
+         // No slot could start a queued text of the person now: say it with the true reason.
+         let why = match record.reason.as_deref() {
+-            Some("interrupted") if status == DelegationStatus::Stopped => {
++            Some("interrupted") => {
+                 "the turn was interrupted".into()
+             }
+             Some("background_wait_timeout") => "the wait of the delegate ran out".into(),

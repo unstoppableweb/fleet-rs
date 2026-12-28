@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -693,7 +693,7 @@
+                 &send.options,
+             )
+             .await;
+-        send.end(sent);
++        send.receipt.remember(sent);
+         self.show_unsent(child).await;
+     }
+ 

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -63,7 +63,7 @@
+ const RECOVERY_PAGE: u32 = 2_000;
+ const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
+ /// How long a chat that hangs holds up the next start or notice of a queued text.
+-const PLACE_LIMIT: Duration = Duration::from_secs(5);
++const PLACE_LIMIT: Duration = Duration::from_mins(5);
+ const REPORT_REOPEN_READ_BUDGET: Duration = Duration::from_secs(5);
+ const REPORT_READ_RETRY_MIN: Duration = Duration::from_millis(100);
+ const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);

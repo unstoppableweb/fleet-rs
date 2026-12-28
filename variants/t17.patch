@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -93,7 +93,7 @@
+         if let Some(inner) = self.inner.upgrade() {
+             let child = self.generation.child;
+             tokio::spawn(async move {
+-                let _place = inner.start_place(child).await;
++                drop(inner.start_place(child));
+                 inner.show_unsent(child).await;
+             });
+         }

@@ -1,0 +1,13 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -978,7 +978,9 @@
+                 first.and_then(|key| unsent.remove(&key))
+             };
+             if let Some(line) = line {
+-                inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
++                if !inner.capacity_notice(child, QUEUED_NOT_SENT, line.clone()).await {
++                    tracing::warn!(%line, "lost");
++                }
+             }
+         });
+         let _ = tokio::time::timeout(PLACE_LIMIT, write).await;
