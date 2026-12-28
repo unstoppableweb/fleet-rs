@@ -1084,7 +1084,8 @@ agent gets it, 3 minutes behind a message that hangs in its start, or a restart 
 Fleet does not send it later: a notice in the chat of the delegate has the whole text and
 the reason. A chat that hangs while Fleet stops can miss its notice.
 If a text never reached the agent, the send fails with the reason. You can send
-it again with the same key. The chat can show a failed turn for it.
+it again. When the same key answers that Fleet does not know the result, use a
+new key. The chat can show a failed turn for the text.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,

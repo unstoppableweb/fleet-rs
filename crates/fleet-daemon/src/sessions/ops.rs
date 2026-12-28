@@ -60,7 +60,7 @@ const BUSY_POLL: Duration = Duration::from_millis(250);
 
 /// The turn an opening session starts as its first act.
 pub(super) struct FirstTurnSpec {
-    send: Option<super::OwnedSend>,
+    send: Option<super::Waits>,
     initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -372,7 +372,7 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
-    pub(super) send: Option<super::OwnedSend>,
+    pub(super) send: Option<super::Waits>,
     pub(super) hold_policy: HoldPolicy,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
@@ -2237,7 +2237,10 @@ impl Env {
                         origin,
                     ),
                     None,
-                    TurnPlan::default(),
+                    TurnPlan {
+                        send: Some(super::Waits(None)),
+                        ..TurnPlan::default()
+                    },
                 ))
                 .await
                 .map(|_| ())
