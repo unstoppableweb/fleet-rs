@@ -1336,6 +1336,11 @@ fleet session new --harness claude --worktree app/fix-x \
   `false` leaves the harness's tools alone. The choice applies at launch and
   on reopen, never to a running session. Omit the flag to inherit the setting.
   `true` survives all handoffs. A harness without native subagents drops `false`.
+- `fleet session new --prompt` ends when the agent accepted or refused the first prompt. If the
+  prompt has no known start, the command exits 1. The session exists: its ID is on stdout and in
+  the reason on stderr (with `--wait` only on stderr). Never run `session new` a second time:
+  look at `fleet session transcript <ses>`. Only if the prompt is not there, use
+  `fleet session send <ses>`.
 - Target is `--worktree W` or `--cwd DIR` (exactly one). `--agent ID` picks an ACP agent.
   Use `--worktree` to join the project. `--cwd` does not grant project scope, even at
   the checkout root. Use the session tool `fleet_sessions` with `scope: "tree"` to list

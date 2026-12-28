@@ -2647,6 +2647,45 @@ fn session_new_wait_streams_the_reply_and_exits_zero() {
     assert_eq!(stdout, "echo: hi\n");
 }
 
+/// A script that reads exit 1 finds the session on stdout, and on stderr what to do with it.
+#[test]
+fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
+    let (fleet, cwd) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let cwd = cwd.path().to_str().unwrap();
+    // The second agent takes this prompt. Only its answer is lost.
+    let took = fleet_core::plan::IMPLEMENT_PROMPT;
+    for (agent, prompt) in [
+        ("fake:preflight_compact=1", "/compact"),
+        ("fake:ambiguous_implement=2", took),
+    ] {
+        let starts = usize::from(prompt == took);
+        let words = ["prompt was not started: ", "Fleet does not know yet"][starts];
+        for option in ["--no-plugins", "--json", "--wait"] {
+            let mut args = vec!["session", "new", "--harness", "fake", "--agent", agent];
+            args.extend(["--cwd", cwd, "--prompt", prompt, option]);
+            let out = fleet.output(&args);
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{option}: {stdout}\n{stderr}");
+            let id = stderr.split("Session ").nth(1).expect(&stderr);
+            let id = id.split(' ').next().unwrap();
+            let next = format!(
+                ". Session {id} exists: do not start a second one. Look at the chat with `fleet session transcript {id}`. Only if the prompt is not there, send it with `fleet session send {id} \"<prompt>\"`.\n"
+            );
+            assert!(stderr.contains(words), "{option}: {stderr}");
+            assert!(stderr.ends_with(&next), "{option}: {stderr}");
+            assert!(option == "--wait" || stdout.contains(id), "{stdout}");
+            let chat = || fleet.ok(&["session", "transcript", id]);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while starts == 1 && !chat().contains("assistant: echo: ") {
+                assert!(Instant::now() < deadline, "no reply: {}", chat());
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(chat().matches("user: ").count(), starts, "{}", chat());
+        }
+    }
+}
+
 #[test]
 fn session_lifecycle_commands() {
     let fleet = Fleet::new();

@@ -1040,6 +1040,13 @@ async fn create_with_route_notice<T>(
     dispatch(request).await
 }
 
+/// The session exists without a known first turn: a second one could run the prompt twice.
+fn first_prompt_failed(id: SessionId, error: &fleet_protocol::ProtoError) -> anyhow::Error {
+    anyhow::anyhow!(
+        "start the initial prompt: {error}. Session {id} exists: do not start a second one. Look at the chat with `fleet session transcript {id}`. Only if the prompt is not there, send it with `fleet session send {id} \"<prompt>\"`."
+    )
+}
+
 async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
     let worktree = match &args.worktree {
         Some(text) => Some(resolve::worktree(client, text).await?),
@@ -1121,8 +1128,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
             receipt
                 .initial_turn
                 .context("create did not acknowledge an initial prompt")?
-                .map_err(fleet_client::ClientError::Daemon)
-                .context("start the initial prompt")
+                .map_err(|error| first_prompt_failed(session, &error))
         };
         return follow::follow_created_turn(client, session, turn, events, ctx.json).await;
     }
@@ -1140,11 +1146,21 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
             .find(|line| !line.is_empty())
             .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
     }
-    let session = create_with_route_notice(request, warning.as_deref(), note, async |request| {
-        client.create_session(request).await
-    })
-    .await
-    .context("create session")?;
+    // The daemon answers when the first turn is accepted or refused.
+    let with_turn = request.initial_prompt.is_some()
+        && client.manifest().serves_method("create_session_with_turn");
+    let (session, first_turn) =
+        create_with_route_notice(request, warning.as_deref(), note, async |request| {
+            if with_turn {
+                let created = client.create_session_with_turn(request).await;
+                created.map(|receipt| (receipt.session, receipt.initial_turn))
+            } else {
+                let created = client.create_session(request).await;
+                created.map(|session| (session, None))
+            }
+        })
+        .await
+        .context("create session")?;
 
     let Some(input) = followed else {
         if ctx.json {
@@ -1156,6 +1172,9 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
                 render::session_state(&session.state),
                 session.cwd.display()
             ))?;
+        }
+        if let Some(Err(error)) = first_turn {
+            return Err(first_prompt_failed(session.id, &error));
         }
         return Ok(ExitCode::SUCCESS);
     };

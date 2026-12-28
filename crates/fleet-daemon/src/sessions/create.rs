@@ -1549,8 +1549,12 @@ impl Env {
                 result => result,
             };
             let delivery_unknown = first_turn.as_ref().is_err_and(|error| !error.not_sent);
-            let initial_turn =
-                first_turn_id.map(|turn| first_turn.map(|()| turn).map_err(Into::into));
+            let initial_turn = first_turn_id.map(|turn| {
+                first_turn.map(|()| turn).map_err(|mut error| {
+                    error.message = super::actor::initial_prompt_error(&error);
+                    error.into()
+                })
+            });
             // A refused initial prompt of an ordinary session was announced on
             // it; the session itself exists, so the create succeeded. After a
             // failed retry of its first turn `opened.live` may
