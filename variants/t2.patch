@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 4a55b02..696fab3 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -508,7 +508,7 @@ impl Inner {
+         {
+             let inner = Arc::clone(self);
+             tokio::spawn(async move {
+-                let _works = works;
++                drop(works);
+                 tracing::trace!("dispatching admitted broker job");
+                 match job {
+                     Job::Spawn(job) => inner.run_spawn(*job, reservation).await,

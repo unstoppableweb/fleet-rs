@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/person_send.rs b/crates/fleet-daemon/src/broker/person_send.rs
+index d5c17bb..6bf5a6f 100644
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -607,7 +607,7 @@ impl Broker {
+             return Ok(None);
+         }
+         options.validate().map_err(ServiceError::invalid)?;
+-        let (attempt, _works) = {
++        let (attempt, _) = {
+             let mut state = inner.state.lock();
+             let Some(record) = waiting(&state, child) else {
+                 return Ok(None);

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 837e07d..92219ee 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1752,7 +1752,7 @@ impl Inner {
+             Ok(StuckRun::Open) | Err(_) => return log(&"none, the run stays"),
+         };
+         let mut st = self.state.lock();
+-        let same = self.stuck(&st, child) == Some(seen);
++        let same = true;
+         let Some(run) = st.runs.get_mut(&child).filter(|_| same) else {
+             return;
+         };

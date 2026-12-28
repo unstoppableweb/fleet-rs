@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 837e07d..42a28dc 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -79,7 +79,7 @@ pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
+ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
+ /// Fleet looks at all runs this often, and ends a stuck one after this many equal looks.
+ const LOOK_EVERY: Duration = Duration::from_mins(5);
+-const STUCK_LOOKS: u8 = 3;
++const STUCK_LOOKS: u8 = 2;
+ pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
+ const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
+ const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
