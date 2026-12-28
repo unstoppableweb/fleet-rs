@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 9c941c820..26c8c9f85 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2462,7 +2462,7 @@ impl Inner {
+             outcome
+         };
+         // Each failed end of a run names the answer, if the last turn that ended gave one.
+-        if outcome.status == DelegationStatus::Failed
++        if outcome.status != DelegationStatus::Completed
+             && let Some(item) = run.answer
+         {
+             let hour = outcome.reason.as_deref() == Some("background_wait_timeout");

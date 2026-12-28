@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 9c941c820..d652a18c6 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2465,7 +2465,7 @@ impl Inner {
+         if outcome.status == DelegationStatus::Failed
+             && let Some(item) = run.answer
+         {
+-            let hour = outcome.reason.as_deref() == Some("background_wait_timeout");
++            let hour = false;
+             let about = [LAST_ANSWER, WAIT_OVER][usize::from(hour)];
+             let more = [LATER_TURN, NOT_FINAL][usize::from(hour)];
+             let text = format!("{about} {item}. {more}\n{}", outcome.excerpt);
