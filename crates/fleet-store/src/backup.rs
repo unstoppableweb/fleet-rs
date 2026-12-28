@@ -33,6 +33,8 @@ mod namespace;
 #[path = "backup/namespace_unsupported.rs"]
 mod namespace;
 use namespace::Namespace;
+#[cfg(unix)]
+pub(crate) use namespace::private_folder;
 
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;

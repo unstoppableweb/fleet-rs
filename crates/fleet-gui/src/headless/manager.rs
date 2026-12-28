@@ -414,6 +414,8 @@ pub fn render_manager_shots(dir: &Path) -> Result<Vec<PathBuf>> {
     // -- remove, with who uses it ---------------------------------------------
     app.with_state(|s, cx| s.request_remove_plugin("ud-perf".into(), cx));
     expect(app.has_overlay(), "Remove did not ask for a confirmation")?;
+    app.with_state(|s, cx| s.read_approvals(None, cx));
+    expect(app.has_overlay(), "refresh closed plugin removal")?;
     shot(&mut app, "plugins-remove-dark.png")?;
     app.toggle_theme();
     shot(&mut app, "plugins-remove-light.png")?;
@@ -515,5 +517,218 @@ pub fn render_manager_shots(dir: &Path) -> Result<Vec<PathBuf>> {
     ]);
     app.with_state(|s, _| s.manager.dismiss());
     shot(&mut app, "plugins-manager-empty-dark.png")?;
+    approval_shots(&mut app, &mut shot)?;
     Ok(written)
+}
+
+fn approval_shots(
+    app: &mut HeadlessApp,
+    shot: &mut impl FnMut(&mut HeadlessApp, &str) -> Result<()>,
+) -> Result<()> {
+    use crate::bridge::{Command, ConnState, demo_daemon_summary};
+    use fleet_core::plugins::{ApprovalAction, ApprovalPage, ApprovalRow, ApprovalScope};
+    use fleet_protocol::{Catalog, EventBody};
+    let mut capture = |app: &mut HeadlessApp, label: &str, page: &ApprovalPage| -> Result<()> {
+        let read = app.with_state(|s, _| s.manager.approval_read);
+        app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+        shot(app, &format!("approvals-{label}-dark.png"))?;
+        app.toggle_theme();
+        shot(app, &format!("approvals-{label}-light.png"))?;
+        app.toggle_theme();
+        Ok(())
+    };
+    let mut page = ApprovalPage {
+        session_totals: Some((0, 0)),
+        ..ApprovalPage::default()
+    };
+    app.push(&mut vec![Update::PluginCatalog(demo_plugin_catalog())]);
+    app.show_plugins_page(None);
+    let opened = app.with_state(|s, _| s.commands.last() == Some(&Command::ListApprovals(0, None)));
+    expect(opened, "open must read approvals")?;
+    capture(app, "empty", &page)?;
+    {
+        let empty = app.cx.capture_screenshot(app.window.into())?;
+        page.stale_count = Some(2);
+        capture(app, "stale", &page)?;
+        let stale = app.cx.capture_screenshot(app.window.into())?;
+        let changed = empty
+            .enumerate_pixels()
+            .any(|(col, row, pixel)| col > empty.width() / 2 && pixel != stale.get_pixel(col, row));
+        expect(changed, "stale approvals must change the empty page")?;
+        page.stale_count = None;
+    }
+    let row = |scope: ApprovalScope, origin: &str| -> serde_json::Result<ApprovalRow> {
+        let label = match scope {
+            ApprovalScope::Project(_) => "project demo".to_owned(),
+            ApprovalScope::Session(id) => format!("project demo · session \"Draft notes\" {id}"),
+        };
+        serde_json::from_value(serde_json::json!({
+            "key":{"scope":scope,"id":"notes","generation":7},
+            "scope_label":label,"enabled":matches!(scope, ApprovalScope::Project(_)),
+            "approval":{"id":"notes","digest":"a".repeat(64),"grants":["tools"],
+                "mode":"stamped_declared","origin":origin,"changed_at":1_798_082_951_000_i64,
+                "changed_by":"person","seen":true}
+        }))
+    };
+    page.rows = vec![
+        row(ApprovalScope::Project(ProjectId::new()), "cli")?,
+        row(ApprovalScope::Session(SessionId::new()), "inheritance")?,
+    ];
+    page.rows[0].session_copies = Some("0 on, 1 off".into());
+    page.session_totals = Some((0, 1));
+    capture(app, "several", &page)?;
+    page.rows[0].session_copies = Some("1 on, 1 off".into());
+    page.session_totals = Some((1, 1));
+    let session = SessionId::new();
+    let mut new = row(ApprovalScope::Session(session), "cli")?;
+    new.enabled = true;
+    new.requester = Some("Draft notes".into());
+    let stamp = &mut new.approval.stamp;
+    stamp.changed_by = Some("session".into());
+    stamp.session = Some(session);
+    stamp.changed_at = Some(fleet_core::Timestamp(1_798_083_100_000));
+    stamp.seen = false;
+    page.rows.insert(0, new);
+    page.unseen = 1;
+    capture(app, "new", &page)?;
+    let expected = "Approval for notes in project demo was removed at ";
+    for (index, action) in [(0, ApprovalAction::Seen), (1, ApprovalAction::Disable)] {
+        let key = page.rows[index].key.clone();
+        let cursor = Some((None, key.scope, "opaque".into()));
+        app.with_state(|s, cx| s.read_approvals(cursor.clone(), cx));
+        let read = app.with_state(|s, _| s.manager.approval_read);
+        let closed = "The list is no longer open, load it again.";
+        app.push(&mut vec![Update::Approvals(read, Err(closed.into()))]);
+        app.settle();
+        let first = Command::ListApprovals(0, None);
+        let restarted = app.with_state(|s, _| s.commands.last() == Some(&first));
+        expect(restarted, "an expired cursor must load page one")?;
+        app.with_state(|s, cx| s.read_approvals(cursor, cx));
+        let old = app.with_state(|s, _| s.manager.approval_read);
+        app.push(&mut vec![Update::Approvals(old, Ok(page.clone()))]);
+        app.settle();
+        app.with_state(|s, cx| s.request_approval(key.clone(), action, cx));
+        if action == ApprovalAction::Disable {
+            expect(app.has_overlay(), "Disable must ask before sending")?;
+            let counts = app.with_state(|s, _| s.manager.confirmation(&key));
+            let busy = app.with_state(|s, _| s.manager.is_busy());
+            let both = counts.is_some_and(|text| text.contains("1 on, 1 off"));
+            expect(!busy && both, "show both counts before confirmation")?;
+            capture(app, "confirm", &page)?;
+            let changed = EventBody::CatalogChanged(Catalog::Plugins);
+            app.push(&mut vec![Update::Event(changed)]);
+            app.settle();
+            let refresh = app.with_state(|state, _| state.manager.approval_read);
+            let next = || Update::Event(EventBody::CatalogChanged(Catalog::Plugins));
+            let failed = Update::Approvals(refresh, Err("busy".into()));
+            app.push(&mut vec![failed, next()]);
+            app.settle();
+            let kept = app.with_state(|s, _| s.manager.approval(&key).is_some());
+            expect(kept && app.has_overlay(), "failed refresh lost approvals")?;
+            let failed = app.with_state(|s, _| s.manager.refresh_note.is_some());
+            expect(failed, "explain the failed refresh")?;
+            let mut first = page.clone();
+            first.rows.remove(index);
+            first.next = Some((None, key.scope, "older".into()));
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(first)), next()]);
+            app.settle();
+            let staged = app.with_state(|s, _| s.manager.confirmation(&key));
+            expect(app.has_overlay() && staged.is_some(), "keep dialog open")?;
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(page.clone())), next()]);
+            app.settle();
+            expect(app.has_overlay(), "the same approval must keep its dialog")?;
+            let mut changed = page.clone();
+            changed.rows[index].session_copies = Some("2 on, 0 off".into());
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(changed)), next()]);
+            app.settle();
+            let reason = app.with_state(|s, _| s.manager.approval_note.clone());
+            expect(reason.is_some(), "explain the changed approval")?;
+            expect(
+                !app.has_overlay() && app.with_state(|state, _| state.manager.after.is_none()),
+                "page one must close Disable and replace the older page",
+            )?;
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+            app.settle();
+            let kept = app.with_state(|s, _| s.manager.approval_note == reason);
+            expect(kept, "keep the reason after a refresh")?;
+            app.push(&mut vec![
+                Update::Conn(ConnState::Reconnecting { attempt: 1 }),
+                Update::Conn(ConnState::Connected(demo_daemon_summary())),
+            ]);
+            app.settle();
+            let kept = app.with_state(|s, _| {
+                s.manager.approval_read > read && s.manager.approval_note == reason
+            });
+            expect(kept, "reconnect requests approvals and keeps the reason")?;
+            capture(app, "changed", &page)?;
+            let kept = app.with_state(|s, _| s.manager.approval_note == reason);
+            expect(kept, "keep the reason after reconnect")?;
+            app.with_state(|state, cx| state.request_approval(key.clone(), action, cx));
+            let cleared = app.with_state(|s, _| s.manager.approval_note.is_none());
+            expect(cleared, "a new action clears the reason")?;
+            app.with_state(|s, cx| s.read_approvals(None, cx));
+            expect(!app.has_overlay(), "refresh left Disable open")?;
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Err("busy".into()))]);
+            app.settle();
+            let failed = app.with_state(|s, _| matches!(&s.manager.approvals, Some(Err(_))));
+            expect(failed, "a failed manual refresh leaves the list empty")?;
+            app.with_state(|s, cx| s.read_approvals(None, cx));
+            let read = app.with_state(|s, _| s.manager.approval_read);
+            app.push(&mut vec![Update::Approvals(read, Ok(page.clone()))]);
+            app.settle();
+            app.with_state(|s, cx| s.request_approval(key.clone(), action, cx));
+            app.dismiss_overlay();
+            app.with_state(|s, cx| s.edit_approval(key.clone(), action, cx));
+        }
+        let command = Command::EditApproval(key, action);
+        let sent = app.with_state(|s, _| s.commands.last() == Some(&command));
+        expect(sent, "action must use the displayed generation")?;
+        let message = if action == ApprovalAction::Seen {
+            page.rows[0].approval.stamp.seen = true;
+            page.unseen = 0;
+            "Marked as seen"
+        } else {
+            page.rows.remove(index);
+            "notes: session approvals: 1 on, 1 off. List: fleet plugin approvals. Remove each: fleet session plugins <session> --disable-extension notes"
+        };
+        app.push(&mut vec![Update::ApprovalEdited(Ok(message.into()))]);
+        app.settle();
+        let note = match action {
+            ApprovalAction::Seen => message,
+            ApprovalAction::Disable => expected,
+        };
+        expect(
+            app.with_state(|s, _| {
+                s.commands.last() == Some(&Command::ListApprovals(0, None))
+                    && s.manager.approvals.is_none()
+                    && s.manager.disable.is_none()
+                    && matches!(&s.manager.approval_note, Some(Ok(text)) if text.starts_with(note))
+            }),
+            "an edit must read page one again and keep the result",
+        )?;
+        let read = app.with_state(|s, _| s.manager.approval_read);
+        app.push(&mut vec![
+            Update::Approvals(read, Ok(page.clone())),
+            Update::Approvals(old, Err("old page".into())),
+        ]);
+        app.settle();
+        let visible = app.with_state(|s, _| s.manager.approvals == Some(Ok(page.clone())));
+        expect(visible, "the current rows must stay visible")?;
+    }
+    let note = app.with_state(|s, _| s.manager.approval_note.clone());
+    let kept = matches!(note, Some(Ok(text)) if text.contains(" UTC. Session copies at removal: 1 on, 1 off."));
+    expect(
+        kept,
+        "project approval notice shows a UTC time and copy counts",
+    )?;
+    capture(app, "disabled", &page)?;
+    page.session_totals = None;
+    page.rows.retain(|row| row.enabled);
+    app.show_plugins_page(None);
+    capture(app, "older", &page)
 }

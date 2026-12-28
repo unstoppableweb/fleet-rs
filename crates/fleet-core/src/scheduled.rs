@@ -214,7 +214,7 @@ pub struct ScheduledSend {
     /// session credential claims): what a non-person creator is held to when
     /// it is updated, cancelled and delivered. `None` for a send made before
     /// fleetd recorded it, or by the daemon itself; such a send is delivered
-    /// as before.
+    /// as before, but not with files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator: Option<ScheduledCreator>,
     /// The verified person created it (the request's caller was the person,

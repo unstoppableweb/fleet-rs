@@ -69,6 +69,17 @@ struct Uses {
 }
 
 impl Uses {
+    fn abort_forks(&mut self) {
+        self.forks.retain(|fork| {
+            if let Some(fork) = fork.upgrade() {
+                fork.abort();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     fn fork_count(&self) -> usize {
         self.validation + self.history
     }
@@ -178,6 +189,10 @@ impl SourceUses {
     }
 
     pub(super) async fn invalidate(&self, id: SessionId) -> SourceHold {
+        self.reserve_close(id, false).await
+    }
+
+    pub(super) async fn reserve_close(&self, id: SessionId, defer_forks: bool) -> SourceHold {
         loop {
             let changed = self.1.notified();
             tokio::pin!(changed);
@@ -187,14 +202,9 @@ impl SourceUses {
                 let uses = sessions.entry(id).or_default();
                 if !uses.repair_ready {
                     uses.dispatch += 1;
-                    uses.forks.retain(|fork| {
-                        if let Some(fork) = fork.upgrade() {
-                            fork.abort();
-                            true
-                        } else {
-                            false
-                        }
-                    });
+                    if !defer_forks {
+                        uses.abort_forks();
+                    }
                     return self.hold(id, Use::Dispatch);
                 }
             }
@@ -630,6 +640,12 @@ pub(super) struct SourceHold {
 }
 
 impl SourceHold {
+    pub(super) fn abort_forks(&self) {
+        if let Some(uses) = self.uses.0.lock().get_mut(&self.id) {
+            uses.abort_forks();
+        }
+    }
+
     pub(super) fn arm_repair_commit(&self, fence: &Arc<CommitFence>) -> bool {
         let mut sessions = self.uses.0.lock();
         let Some(uses) = sessions.get_mut(&self.id) else {

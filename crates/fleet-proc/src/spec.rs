@@ -25,7 +25,7 @@ pub(crate) enum EnvBase {
     Allowlist(Vec<OsString>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum EnvOp {
     Set(OsString, OsString),
     Remove(OsString),
@@ -38,6 +38,7 @@ pub(crate) enum EnvOp {
 pub struct EnvPolicy {
     base: EnvBase,
     ops: Vec<EnvOp>,
+    inherited: usize,
 }
 
 impl EnvPolicy {
@@ -52,8 +53,124 @@ impl EnvPolicy {
     pub fn clean() -> Self {
         Self {
             base: EnvBase::Clean,
-            ops: Vec::new(),
+            ..Self::default()
         }
+    }
+
+    pub fn snapshot(vars: &[(OsString, OsString)]) -> Self {
+        let mut policy = vars
+            .iter()
+            .fold(Self::clean(), |p, (name, value)| p.set(name, value));
+        policy.inherited = vars.len();
+        policy
+    }
+
+    pub(crate) fn stderr_values(self) -> Vec<(String, String)> {
+        const READABLE: &[&str] = &[
+            "FLEET_HOME",
+            "FLEET_SESSION_HOME",
+            "FLEET_SESSION_ID",
+            "PATH",
+            "HOME",
+            "PWD",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "WINDIR",
+            "FERRIC_HOME",
+            "FERRIC_PRUNE_SWEEP",
+            "CARGO_BUILD_JOBS",
+            "CARGO_INCREMENTAL",
+            "CLAUDE_ENV_FILE",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_SDK_READS_SESSION_STATE",
+            "MODEL_PROVIDER",
+        ];
+        let mut values = Vec::new();
+        let mut add = |name: OsString, value: OsString, inherited: bool| {
+            let text = value.to_string_lossy();
+            let mut found = Vec::new();
+            let mut address = |url: &str, part: &str| {
+                let (scheme, _) = url.split_once("://").unwrap_or_default();
+                let Some((login, host)) = part.rsplit_once('@') else {
+                    return;
+                };
+                let (user, pass) = login.split_once(':').unwrap_or_default();
+                let host = host.split(['/', '?', '#']).next().unwrap_or_default();
+                let ok = |ch: char| ch.is_alphanumeric() || ".-_:[]".contains(ch);
+                let bare = user != "mailto" && !host.is_empty() && host.chars().all(ok);
+                if !pass.is_empty()
+                    && !user.contains(['/', '?', '#'])
+                    && (bare || !scheme.is_empty())
+                {
+                    found.push((url.to_owned(), pass.to_owned()));
+                }
+            };
+            // The complete value first: a password can hold a separator of a list.
+            if let Some((_, rest)) = text.split_once("://") {
+                address(
+                    &text,
+                    rest.split(['/', '?', '#']).next().unwrap_or_default(),
+                );
+            }
+            for url in text.split(|ch: char| ",;|".contains(ch) || ch.is_whitespace()) {
+                let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+                address(url, rest.split(['/', '?', '#']).next().unwrap_or_default());
+                address(url, rest);
+            }
+            found.dedup();
+            for (url, pass) in found {
+                let key = name.to_string_lossy().into_owned();
+                if pass.chars().filter(|ch| !ch.is_whitespace()).count() >= 8 {
+                    values.push((key.clone(), pass));
+                }
+                values.push((key, url));
+            }
+            #[cfg(windows)]
+            let readable = |key: &str| crate::windows_env_key_eq(&name, OsStr::new(key));
+            #[cfg(not(windows))]
+            let readable = |key: &str| name == key;
+            if READABLE.iter().copied().any(readable) {
+                return;
+            }
+            let name = name.to_string_lossy();
+            if inherited {
+                let lower = name.to_ascii_lowercase();
+                if !["key", "token", "secret", "password", "credential"]
+                    .iter()
+                    .any(|part| lower.contains(part))
+                {
+                    return;
+                }
+            }
+            let value = value
+                .into_string()
+                .unwrap_or_else(|raw| raw.to_string_lossy().into_owned());
+            let mut visible = value.chars().filter(|ch| !ch.is_whitespace());
+            if visible.nth(7).is_some() {
+                values.push((name.into_owned(), value));
+            }
+        };
+        for (index, op) in self.ops.into_iter().enumerate() {
+            if let EnvOp::Set(name, value) = op {
+                add(name, value, index < self.inherited);
+            }
+        }
+        match self.base {
+            EnvBase::Clean => {}
+            EnvBase::Inherit => {
+                for (name, value) in std::env::vars_os() {
+                    add(name, value, true);
+                }
+            }
+            EnvBase::Allowlist(names) => {
+                for name in names {
+                    if let Some(value) = std::env::var_os(&name) {
+                        add(name, value, true);
+                    }
+                }
+            }
+        }
+        values
     }
 
     /// Start empty, then copy only the named variables from the parent.
@@ -69,7 +186,7 @@ impl EnvPolicy {
             .collect();
         Self {
             base: EnvBase::Allowlist(names),
-            ops: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -198,6 +315,7 @@ impl fmt::Debug for EnvPolicy {
             .field("base", &self.base)
             .field("set_keys", &set)
             .field("removed", &removed)
+            .field("inherited", &self.inherited)
             .finish()
     }
 }
@@ -236,6 +354,8 @@ pub enum Priority {
 /// Everything needed to start one child. Build with the chained setters.
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
+    /// Asked about the original stderr text; only the answer is kept.
+    pub stderr_probe: Option<fn(&str) -> bool>,
     pub(crate) program: OsString,
     pub(crate) args: Vec<OsString>,
     pub(crate) cwd: Option<PathBuf>,
@@ -256,6 +376,7 @@ impl SpawnSpec {
     pub fn new(program: impl AsRef<OsStr>) -> Self {
         Self {
             program: program.as_ref().to_os_string(),
+            stderr_probe: None,
             args: Vec::new(),
             cwd: None,
             env: EnvPolicy::default(),
@@ -365,7 +486,7 @@ impl SpawnSpec {
         self
     }
 
-    /// Capture stderr for caller-side redaction without forwarding debug lines.
+    /// Capture stderr for caller-side redaction without forwarding it to tracing.
     #[must_use]
     pub fn capture_only_stderr(mut self) -> Self {
         self.log_stderr = false;
@@ -394,6 +515,12 @@ impl SpawnSpec {
                 .into_owned()
         })
     }
+}
+
+#[test]
+fn readable_path_uses_platform_case() {
+    let policy = EnvPolicy::clean().set("Path", "/fixture/bin");
+    assert_eq!(policy.stderr_values().is_empty(), cfg!(windows));
 }
 
 #[cfg(all(test, unix))]

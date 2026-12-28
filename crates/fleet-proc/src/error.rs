@@ -35,6 +35,8 @@ fn format_holders(holders: &[HolderProcess]) -> String {
 /// Everything that can go wrong supervising a child process.
 #[derive(Debug, thiserror::Error)]
 pub enum ProcError {
+    #[error("could not register the child process: {0}")]
+    Registration(#[source] io::Error),
     /// `exec`/`posix_spawn` failed (missing binary, bad cwd, EMFILE, ...).
     #[error("failed to spawn `{program}`: {source}")]
     Spawn {
@@ -90,6 +92,7 @@ pub enum ProcError {
     ReapTimeout {
         /// Child pid.
         pid: u32,
+        stage: crate::ShutdownStage,
     },
     /// Processes still refer to a checkout after the holder sweep.
     #[error("worktree still has process holders: {pids:?}")]
@@ -97,6 +100,9 @@ pub enum ProcError {
         /// Pids whose cwd or executable remains inside the checkout.
         pids: Vec<u32>,
     },
+    /// The checkout is not the folder that the caller proved.
+    #[error("the folder was replaced. Look at it, then try the reuse again by its name")]
+    FolderReplaced,
     /// Processes with a working directory, executable, or unverified state inside
     /// a checkout were detected and not terminated.
     #[error("worktree has active process holders: {}", format_holders(holders))]

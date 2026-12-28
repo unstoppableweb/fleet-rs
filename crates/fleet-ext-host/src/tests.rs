@@ -14,8 +14,9 @@ const REFUSED: &[u8] = include_bytes!("../fixtures/refused.wasm");
 fn exchange(requests: &[Value]) -> Vec<Value> {
     let mut codec = FrameCodec::with_max_frame_len(1024 * 1024);
     let mut input = BytesMut::new();
-    for request in requests {
-        let frame = Frame::new(Codec::Json, serde_json::to_vec(request).unwrap().into());
+    for (id, request) in requests.iter().enumerate() {
+        let request = json!({"id": id, "request": request});
+        let frame = Frame::new(Codec::Json, serde_json::to_vec(&request).unwrap().into());
         codec.encode(frame, &mut input).unwrap();
     }
     let mut output = Vec::new();
@@ -24,7 +25,10 @@ fn exchange(requests: &[Value]) -> Vec<Value> {
     let mut replies = Vec::new();
     while let Some(frame) = codec.decode_eof(&mut bytes).unwrap() {
         assert_eq!(frame.codec, Codec::Json);
-        replies.push(serde_json::from_slice(&frame.payload).unwrap());
+        let mut answer: Value = serde_json::from_slice(&frame.payload).unwrap();
+        let expected = json!({"id": replies.len(), "reply": answer["reply"]});
+        assert_eq!(answer, expected);
+        replies.push(answer["reply"].take());
     }
     assert_eq!(replies.len(), requests.len());
     replies
@@ -179,10 +183,29 @@ fn enforces_the_one_mib_frame_limit_including_the_tag() {
 
     let mut input = 1_048_576_u32.to_be_bytes().to_vec();
     input.push(Codec::TAG_JSON);
-    input.extend_from_slice(&serde_json::to_vec(&upload(GUEST)[0]).unwrap());
+    let request = json!({"id": 7, "request": upload(GUEST)[0]});
+    input.extend_from_slice(&serde_json::to_vec(&request).unwrap());
     input.resize(4 + 1_048_576, b' ');
     serve(&input[..], &mut output).unwrap();
-    assert_eq!(&output[5..], br#"{"ok":true}"#);
+    assert_eq!(&output[5..], br#"{"id":7,"reply":{"ok":true}}"#);
+}
+
+#[test]
+fn a_request_without_an_id_ends_the_stream() {
+    for payload in [
+        "{}",
+        r#"{"op":"compile"}"#,
+        r#"{"id":1}"#,
+        r#"[1,{"op":"compile"}]"#,
+        r#"{"id":1,"request":{},"x":1}"#,
+    ] {
+        let mut input = BytesMut::new();
+        let frame = Frame::new(Codec::Json, payload.as_bytes().to_vec().into());
+        FrameCodec::new().encode(frame, &mut input).unwrap();
+        let mut output = Vec::new();
+        assert!(serve(&input[..], &mut output).is_err(), "{payload}");
+        assert_eq!(output.as_slice(), b"");
+    }
 }
 
 #[test]
@@ -195,10 +218,148 @@ fn rejects_truncated_or_non_json_frames() {
 }
 
 #[test]
-fn caps_lifted_strings_and_escaped_replies() {
-    for (length, error) in [(200_000_u32, "output"), (300_000, "trap")] {
-        let mut requests = upload(GUEST);
-        requests.extend([open(1, 1), event(length), call(1, 1)]);
-        assert_eq!(exchange(&requests)[5], json!({"error":error}));
+fn preflight_rejects_unknown_sections_before_entering_children() {
+    use super::{Failure, preflight};
+
+    let mut bytes =
+        wat::parse_str(r#"(component (component (import "child" (component))))"#).unwrap();
+    assert!(matches!(preflight::check(&bytes), Err(Failure::Import)));
+    bytes.splice(8..8, [0x7f, 0]);
+    assert!(matches!(preflight::check(&bytes), Err(Failure::Compile)));
+}
+
+#[test]
+fn counts_nested_components_before_compilation() {
+    let pair = "(component $pair (component $leaf) (instance (instantiate $leaf)))";
+    let sixteen = "(instance (instantiate $pair))".repeat(8);
+    let extra = "(component $one) (instance (instantiate $one))";
+    check_expansion(&format!("{pair}{sixteen}"), extra);
+}
+
+#[test]
+fn counts_repeated_core_instantiations_before_compilation() {
+    let modules = "(core instance (instantiate $empty))".repeat(5);
+    let group = format!("(component $group (core module $empty) {modules})");
+    let fifteen = "(instance (instantiate $group))".repeat(3);
+    let extra = "(core module $more) (core instance (instantiate $more))";
+    check_expansion(&format!("{group}{fifteen}"), extra);
+}
+
+fn compile_with(fields: &str) -> Value {
+    let source = SOURCE.replacen("(component", &format!("(component {fields}"), 1);
+    exchange(&upload(&wat::parse_str(source).unwrap()))[2].clone()
+}
+
+fn check_expansion(at_limit: &str, extra: &str) {
+    assert_eq!(compile_with(at_limit), json!({"ok":true}));
+    let over = format!("{at_limit}{extra}");
+    assert_eq!(compile_with(&over), json!({"error":"capacity"}));
+}
+
+#[test]
+fn bounds_definition_depth_separately_from_instances() {
+    let nested = |depth| format!("{}{}", "(component ".repeat(depth), ")".repeat(depth));
+    assert_eq!(compile_with(&nested(64)), json!({"ok":true}));
+    assert_eq!(compile_with(&nested(65)), json!({"error":"capacity"}));
+}
+
+#[test]
+fn charges_a_definition_only_when_instantiated() {
+    let many = "(instance (instantiate $leaf))".repeat(17);
+    let unused = format!("(component $unused (component $leaf) {many})");
+    check_expansion(&unused, "(instance (instantiate $unused))");
+}
+
+#[test]
+fn refuses_indirect_component_values_even_when_local() {
+    for fields in [
+        r#"(component $leaf)
+           (component $wrap (import "leaf" (component $arg)) (instance (instantiate $arg)))
+           (instance (instantiate $wrap (with "leaf" (component $leaf))))"#,
+        r#"(component $leaf) (instance $local (export "leaf" (component $leaf)))
+           (alias export $local "leaf" (component $alias)) (instance (instantiate $alias))"#,
+    ] {
+        assert_eq!(compile_with(fields), json!({"error":"import"}));
+    }
+}
+
+#[test]
+fn store_counts_generated_adapters_at_open() {
+    let shim = r#"(component $shim
+        (core module $provider (func (export "notify")))
+        (core instance $impl (instantiate $provider))
+        (func (export "notify") (canon lift (core func $impl "notify"))))
+      (instance $shim-instance (instantiate $shim))
+      (alias export $shim-instance "notify" (func $lifted))
+      (core func $notify (canon lower (func $lifted))) (core module $empty)"#;
+    for (count, expected) in [
+        (13, json!({"ok":true})),
+        (14, json!({"error":"instantiate"})),
+    ] {
+        let padding = "(core instance (instantiate $empty))".repeat(count);
+        let source = SOURCE.replace(
+            "(core func $notify (canon lower (func $invalidate)))",
+            &format!("{shim}{padding}"),
+        );
+        let mut requests = upload(&wat::parse_str(source).unwrap());
+        requests.push(open(1, 1));
+        let replies = exchange(&requests);
+        assert_eq!(replies[2], json!({"ok":true}));
+        assert_eq!(replies[3], expected);
+    }
+}
+
+fn check_tables(at_limit: &str, over_limit: &str) {
+    for (tables, expected) in [
+        (at_limit, json!({"ok":true})),
+        (over_limit, json!({"error":"instantiate"})),
+    ] {
+        let source = SOURCE.replace("(global $next", &format!("{tables} (global $next"));
+        let mut requests = upload(&wat::parse_str(source).unwrap());
+        requests.push(open(1, 1));
+        assert_eq!(exchange(&requests)[3], expected);
+    }
+}
+
+#[test]
+fn caps_table_count() {
+    let table = "(table 1 funcref)";
+    check_tables(&table.repeat(4), &table.repeat(5));
+}
+
+#[test]
+fn caps_table_elements() {
+    check_tables("(table 10000 funcref)", "(table 10001 funcref)");
+}
+
+fn check_oversized_reply(length: u32, error: &str, invalidated: bool) {
+    let notify = if invalidated { "call $invalidate" } else { "" };
+    let source = SOURCE.replace("i32.const 0)", &format!("{notify} i32.const 0)"));
+    let mut requests = upload(&wat::parse_str(source).unwrap());
+    requests.extend([open(1, 1), event(length), call(1, 1), open(1, 1)]);
+    let replies = exchange(&requests);
+    assert_eq!(
+        replies[5],
+        json!({"error":error,"message":"the call may have run","invalidated":invalidated})
+    );
+    let reopen = if error == "trap" {
+        json!({"ok":true})
+    } else {
+        json!({"error":"scope"})
+    };
+    assert_eq!(replies[6], reopen);
+}
+
+#[test]
+fn reports_escaped_reply_overflow() {
+    for invalidated in [false, true] {
+        check_oversized_reply(200_000, "output", invalidated);
+    }
+}
+
+#[test]
+fn reports_lift_overflow() {
+    for invalidated in [false, true] {
+        check_oversized_reply(300_000, "trap", invalidated);
     }
 }

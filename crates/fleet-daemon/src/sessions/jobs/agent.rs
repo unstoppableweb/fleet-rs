@@ -1,14 +1,16 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use fleet_core::SessionId;
 use fleet_core::session_credential::BACKGROUND_JOB_ENV;
 use fleet_harness::endpoint::GatewayEnvNames;
 use fleet_proc::EnvPolicy;
 use fleet_protocol::ErrorCode;
 use fleet_protocol::response::BackgroundJob;
 
-use super::{Action, BackgroundCommand, JobAccess, LIFETIME};
-use crate::ctx::RequestCtx;
+use super::{Action, BackgroundCommand, JobAccess, LIFETIME, SessionManager};
+use crate::ctx::{Caller, RequestCtx};
+use crate::worktrees::ledger::KeyGuard;
 use crate::{DaemonConfig, Kernel, ServiceError, ServiceResult};
 
 impl Kernel {
@@ -47,8 +49,40 @@ impl Kernel {
     }
 }
 
+impl SessionManager {
+    /// Refuses a start by a delegate, whose parent would get its report too early, and in a
+    /// chat with input from outside. Such input waits for the lock until the process runs.
+    pub(super) async fn job_origin(
+        &self,
+        caller: &Caller,
+        session: SessionId,
+    ) -> ServiceResult<Option<KeyGuard>> {
+        if caller.is_person() {
+            return Ok(None);
+        }
+        let refused = |text| Err(ServiceError::new(ErrorCode::Unauthorized, text));
+        let row = self.get(session).await?;
+        if row.parent.is_some() {
+            return refused(
+                "A delegate cannot start a background command. Run the command in your turn.",
+            );
+        }
+        let remote = self.env.deps.canopy.remote_control();
+        let lock = remote.root_lock(row.root).await;
+        if remote.is_external_root(row.root).await? {
+            return refused(
+                "This chat has input from outside this computer, so Fleet starts no background \
+                 command here. Run the command in your turn, or ask the person to start a new \
+                 chat in the Fleet app.",
+            );
+        }
+        Ok(Some(lock))
+    }
+}
+
 pub(super) struct Launch {
     pub(super) checkout: Option<std::sync::Arc<super::super::env::Hold>>,
+    pub(super) origin: Option<KeyGuard>,
     pub(super) cwd: PathBuf,
     pub(super) env: EnvPolicy,
     pub(super) removals: Option<GatewayEnvNames>,
@@ -66,6 +100,7 @@ impl Launch {
     pub(super) fn legacy(cwd: PathBuf) -> Self {
         Self {
             checkout: None,
+            origin: None,
             cwd,
             env: EnvPolicy::clean().set("PATH", "/usr/bin:/bin"),
             removals: None,

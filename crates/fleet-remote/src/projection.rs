@@ -47,8 +47,13 @@ fn message(item: Item) -> Option<Value> {
         text.push_str(&part);
     }
     (!text.is_empty()).then(|| {
+        let id = (role == Role::User)
+            .then_some(item.hosted_message_id)
+            .flatten()
+            .filter(|id| fleet_core::remote::valid_hosted_message_id(id))
+            .unwrap_or_else(|| item.id.to_string());
         let mut message = json!({
-            "id": item.id, "role": role, "timestamp": item.created_at.map_or(0, Timestamp::as_millis),
+            "id": id, "role": role, "timestamp": item.created_at.map_or(0, Timestamp::as_millis),
             "blocks": [{"type": "text", "text": text}]
         });
         if truncated {
@@ -310,11 +315,10 @@ pub(crate) fn summary(id: SessionId, project: ProjectId, chat: &Chat, shown: &Sh
         row["model"] = json!(model);
     }
     if let (Some((_, item)), Some((outcome, at))) = (shown.last, shown.end) {
-        row["lastTurnEnd"] =
-            json!({"userMessageId": item.to_string(), "outcome": outcome, "endedAt": iso(at)});
+        row["lastTurnEnd"] = json!({"userMessageId": item, "outcome": outcome, "endedAt": iso(at)});
     }
     // Oldest first: the last ended turn's group, then the running turn's.
-    let group = |item: fleet_core::ItemId, complete| json!({"userMessageId": item.to_string(), "intermediateMessageIds": [], "finalMessageIds": [], "complete": complete});
+    let group = |item: &str, complete| json!({"userMessageId": item, "intermediateMessageIds": [], "finalMessageIds": [], "complete": complete});
     let groups: Vec<_> = [
         shown.last.map(|(_, item)| group(item, true)),
         shown.running.map(|item| group(item, false)),
