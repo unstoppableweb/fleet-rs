@@ -923,11 +923,12 @@ pub(super) struct Startup {
 }
 
 /// The notice of a create's initial prompt that did not start.
-pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
+pub(super) fn initial_prompt_failed(error: &ServiceError, prompt: &TurnInput) -> Notice {
+    let (why, text) = (&error.message, crate::broker::person_text(prompt));
     Notice {
         severity: Severity::Warning,
         code: "initial_prompt_failed".into(),
-        message: format!("the initial prompt was not started: {}", error.message),
+        message: format!("the initial prompt was not started: {why}\n\n{text}"),
         limit: None,
         compaction: None,
     }
@@ -1473,6 +1474,8 @@ pub(super) struct Actor {
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
     held_sent: std::collections::HashMap<TurnId, (SessionId, String)>,
     accepted_start: Option<(TurnId, bool)>,
+    /// Why the present start ended a saved turn that never went.
+    refused_input: Option<ServiceError>,
     prior_last_turn: Option<LastTurn>,
     dispatch_hold: Option<(TurnId, super::source_use::SourceHold)>,
     history_checkpoint: Option<TurnId>,
@@ -1797,6 +1800,7 @@ impl Actor {
             held_start: None,
             held_sent: std::collections::HashMap::new(),
             accepted_start: None,
+            refused_input: None,
             prior_last_turn: None,
             installed_reservation: actor_owner
                 .filter(|owner| owner.reservation.is_some())
@@ -2329,7 +2333,7 @@ impl Actor {
                     && let Err(e) = &result
                 {
                     self.emitter.emit(EventKind::Notice {
-                        notice: initial_prompt_failed(e),
+                        notice: initial_prompt_failed(e, &retry.preflight_input),
                     });
                 }
                 if reopen {
@@ -4051,9 +4055,29 @@ impl Actor {
         additions: TurnAdditions,
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
-        let result = self
+        // The others read the end of the turn, their claim or their notice.
+        let sender = match provenance {
+            Provenance::Human => true,
+            Provenance::Agent { .. } => additions.dispatch_fence.is_none(),
+            _ => false,
+        } && additions.mail.is_none()
+            && self.held_start.is_none();
+        self.refused_input = None;
+        let mut result = self
             .start_turn_decision(turn, input, provenance, gates, additions, dispatch)
             .await;
+        if let Some(error) = self.refused_input.take()
+            && sender
+            && result.is_ok()
+        {
+            // The sender can use its key again.
+            let free = WriteCmd::RefusePersonStart(self.id, turn);
+            let _ = self.env.store().write(free).await;
+            if let Some(hooks) = self.env.hooks() {
+                hooks.start_refused(turn);
+            }
+            result = Err(error.not_sent().into());
+        }
         if self.held_start.is_none()
             && self
                 .held_input
@@ -5412,6 +5436,7 @@ impl Actor {
 
     async fn end_refused_input(&mut self, turn: TurnId, error: ServiceError) {
         let writer_owned = self.owns_committed_turn(turn);
+        self.refused_input = Some(error.clone());
         let outcome = TurnOutcome::Failed {
             message: error.message,
             retryable: false,

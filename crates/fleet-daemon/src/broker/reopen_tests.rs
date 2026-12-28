@@ -23639,7 +23639,7 @@ fn refuse_retry_competitor(rig: &Rig, child: SessionId) {
 async fn a_queued_text_of_the_person_is_never_gone() {
     let fails = ["!fail plain", "!limit 100\n!fail limit"];
     for reason in fails.iter().chain(&[
-        "time", "stop", "stops", "tree", "refused", "hangs", "ends", "restart",
+        "time", "stop", "stops", "tree", "refused", "hangs", "ends", "restart", "lost",
     ]) {
         Box::pin(end_queued_text(reason)).await;
     }
@@ -23706,7 +23706,7 @@ async fn end_queued_text(reason: &str) {
         return rig.kernel.shutdown().await;
     }
     let gate = &inner.gates.person_leaves;
-    let leave = (!["refused", "hangs", "ends"].contains(&reason))
+    let leave = (!["refused", "hangs", "ends", "lost"].contains(&reason))
         .then(|| (gate.arm(child), gate.arm_any()));
     let sessions = &rig.kernel.sessions;
     let hang = (reason == "hangs").then(|| sessions.before_owned_input_commit().arm(child));
@@ -23719,6 +23719,7 @@ async fn end_queued_text(reason: &str) {
         "stops" => inner.state.lock().note_intent(child, "stopped", false),
         "tree" => sessions.stop_scoped(root, StopScope::Tree).await.unwrap(),
         "refused" => refuse_retry_competitor(&rig, child),
+        "lost" => sessions.lose_next_submission_ack(),
         "ends" => {
             let mut ends = std::pin::pin!(rig.kernel.broker.end_queued_texts());
             assert!(futures::poll!(&mut ends).is_pending(), "no wait");
@@ -23781,6 +23782,17 @@ async fn end_queued_text(reason: &str) {
         inner.state.lock().person_receipts.clear();
         let again = send("text", TEXT).await.unwrap();
         assert!(matches!(again, ResponseBody::TurnReplayed { turn: same, .. } if same == turn));
+    } else if reason == "lost" {
+        let told = async || stored_notices(&rig, child, &code).await.pop();
+        let (_, told) = wait_for("the notice with the text", told).await;
+        assert!(told.ends_with(TEXT), "{told}");
+        let next = retry_dispatch(&mut attempts).await;
+        assert_eq!(next.input.content, TurnInput::text("one more").content);
+        next.reply.send(Ok(())).unwrap();
+        rig.turn_ended(child, next.turn).await;
+        let go = async { retry_dispatch(&mut attempts).await.reply.send(Ok(())) };
+        let (again, _) = tokio::join!(send("text", TEXT), go);
+        assert!(matches!(again.unwrap(), ResponseBody::TurnStarted { .. }));
     } else {
         for text in [TEXT, "one more"] {
             let told = async || {
@@ -23799,6 +23811,81 @@ async fn end_queued_text(reason: &str) {
     }
     assert!(attempts.try_recv().is_err(), "{reason}: a second time");
     rig.kernel.shutdown().await;
+}
+
+/// The store has a text before the agent. If the agent never gets it, its sender reads that.
+#[tokio::test]
+async fn a_text_that_did_not_go_is_refused_to_its_sender() {
+    use fleet_core::event::{Decision, DecisionEffect};
+
+    let (rig, mut attempts) = Box::pin(retry_rig_with_option(1, false)).await;
+    let sessions = &rig.kernel.sessions;
+    let ask = r#"!ask-async [{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
+    for first in ["hello", "!plan \"Do it\"", ask] {
+        let tab = Box::pin(rig.root_with("fake:chunks=1,plan=1")).await;
+        rig.person_writes(tab, first).await;
+        rig.actor_idle(tab).await;
+        let send = async || {
+            let open = sessions.detail(tab).await.unwrap().pending_approvals.pop();
+            let decision = match first {
+                "hello" => {
+                    let input = TurnInput::text("again");
+                    let sent = person_send_input(&rig, tab, input, true, false)
+                        .await
+                        .unwrap();
+                    return sent
+                        .map(|sent| assert!(matches!(sent, ResponseBody::TurnStarted { .. })));
+                }
+                _ if first == ask => Decision::Answered { text: "yes".into() },
+                _ => Decision::Selected {
+                    option: fleet_core::plan::IMPLEMENT.into(),
+                    effect: DecisionEffect::AllowOnce,
+                    message: None,
+                },
+            };
+            sessions.respond(tab, open.unwrap().id, decision).await
+        };
+        sessions.lose_next_submission_ack();
+        let error = Box::pin(send()).await.unwrap_err();
+        assert!(error.not_sent, "{first}: {error}");
+        // The key is free, and the plan and the question are open: the same step goes now.
+        Box::pin(send()).await.unwrap();
+    }
+
+    let root = Box::pin(rig.root()).await;
+    let child = retry_delegate(&rig, root, &mut attempts, "hello", 0).await;
+    settled_record(&rig, root, child).await;
+    let mut refuse = async |part: &str, blocks: usize| {
+        for attempt in 1..=2 {
+            eprintln!("{part}: attempt {attempt}");
+            let attempt = retry_dispatch(&mut attempts).await;
+            assert!(attempt.input.content.len() >= blocks, "{part}: no report");
+            attempt.reply.send(Err(HarnessError::Busy)).unwrap();
+        }
+    };
+    // A report is saved with the text, and the agent refuses two times.
+    let tab = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let other = Box::pin(rig.root()).await;
+    Box::pin(commit_test_report(rig.inner(), tab, other)).await;
+    rig.report(tab, other);
+    // Without this mark no report goes with a text, and then there is one try only.
+    let inner = rig.inner();
+    inner.interest_changed(&inner.state.lock(), tab);
+    let send = person_send_input(&rig, tab, TurnInput::text("again"), true, false);
+    refuse("the text with a report", 2).await;
+    assert!(send.await.unwrap().unwrap_err().not_sent);
+    // A follow-up is a run: the end of the turn ends it, one time.
+    let more = json!({"delegate": child, "message": "more"});
+    let refused = refuse("the follow-up", 1);
+    tokio::join!(rig.tool(root, "fleet_delegate_message", more), refused);
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(
+        (record.generation, record.status),
+        (2, DelegationStatus::Failed)
+    );
+    rig.actor_idle(child).await;
+    assert!(attempts.try_recv().is_err(), "a third try");
+    Box::pin(rig.kernel.shutdown()).await;
 }
 
 async fn finish_retry_competitor(
