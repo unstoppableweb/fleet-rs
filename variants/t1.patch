@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/open.rs
++++ b/crates/fleet-daemon/src/sessions/open.rs
+@@ -2208,7 +2208,7 @@
+     if session.state != SessionState::Parked
+         && let Some(hooks) = env.hooks()
+     {
+-        hooks.mail_ended(session.id);
++        let _ = hooks;
+     }
+     env.bus().publish(EventBody::SessionUpserted(session));
+     Ok(())

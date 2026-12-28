@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -953,7 +953,6 @@
+             }
+             st.away.insert(session, state::Away::Stopped);
+             st.drop_batch(session);
+-            inner.close_mail(&mut st, session, true);
+         }
+     }
+ 

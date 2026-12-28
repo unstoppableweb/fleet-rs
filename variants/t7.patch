@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -928,7 +928,7 @@
+     pub(super) fn close_mail(self: &Arc<Self>, st: &mut State, session: SessionId, ran: bool) {
+         st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
+         let claim = st.mail_claims.get(&session).map(|claim| claim.token);
+-        let sent = ran || claim.is_some_and(|id| st.claim_was_sent(session, id) == Some(true));
++        let sent = ran || claim.is_some();
+         let mut mail = st.take_mail(session);
+         for (_, may_have) in &mut mail {
+             *may_have &= sent;

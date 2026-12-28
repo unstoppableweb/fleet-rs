@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1647,7 +1647,7 @@
+         // keep running and their records stay unnotified until a reopen
+         // loads them (a report the reopen could not load stays, held).
+         st.drop_batch(ev.session);
+-        self.close_mail(&mut st, ev.session, true);
++        self.close_mail(&mut st, ev.session, false);
+         if st.kids_of(ev.session) > 0 {
+             st.away.insert(ev.session, Away::Stopped);
+             self.cancel_child_retries(&mut st, ev.session);
