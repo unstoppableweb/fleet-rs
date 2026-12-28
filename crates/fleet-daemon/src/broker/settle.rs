@@ -68,8 +68,11 @@ const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
 const MAIL_LOST: &str = "Its session ended, was closed or refused it";
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
+/// An own turn of the agent can follow the last one at once: a close waits this long for it.
+pub(super) const OWN_TURN_QUIET: Duration = Duration::from_secs(5);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
+const NOT_FINAL: &str = "It may be not final.\nRead it with fleet_delegate_output.";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
 pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
 
@@ -377,7 +380,7 @@ impl Inner {
         let State { runs, away, .. } = &mut *st;
         let run = runs.get_mut(&ev.session)?;
         let completed = matches!(ev.outcome, TurnOutcome::Completed);
-        run.answer = (ev.final_message.filter(|_| completed)).map(|item| (item, ev.background));
+        run.answer = ev.final_message.filter(|_| completed);
         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
         if ev.background
             && !ev.closing
@@ -483,10 +486,7 @@ impl Inner {
             && let Some(item) = ev.final_message
         {
             outcome.item = Some(item);
-            outcome.excerpt =
-                tokio::time::timeout(SETTLEMENT_ACK_BUDGET, self.excerpt_of(child, item))
-                    .await
-                    .unwrap_or_default();
+            outcome.excerpt = self.excerpt_of(child, item).await;
         }
         if let Some(proof) = ev.owned {
             self.on_owned_turn_end(&ev, stamp, proof, outcome);
@@ -1220,8 +1220,6 @@ impl Inner {
                         let weak = Arc::downgrade(self);
                         let projection = move || {
                             if let Some(inner) = weak.upgrade() {
-                                let row = inner.sessions.live_row(child);
-                                let listed = row.is_some_and(|row| !row.background.is_empty());
                                 let mut state = inner.state.lock();
                                 if let Some(run) = state.runs.get_mut(&child)
                                     && run.owned_wait == Some(proof)
@@ -1229,7 +1227,6 @@ impl Inner {
                                 {
                                     run.settling = true;
                                     run.pending_expiry = Some(expired);
-                                    run.answer = run.answer.map(|(id, was)| (id, was || listed));
                                     if let Some(wait) = &mut run.background_wait
                                         && wait.epoch == epoch
                                         && wait.proof == Some(proof)
@@ -1301,8 +1298,6 @@ impl Inner {
             }
             refusal = None;
         };
-        #[cfg(test)]
-        self.gates.background_decided.pause(child).await;
         let mut state = self.state.lock();
         if let Some(run) = state.runs.get_mut(&child).filter(|run| {
             Some(run.rec.generation) == expired.key.generation && run.background_epoch == epoch
@@ -1313,14 +1308,53 @@ impl Inner {
             }
             let reason = Some("background_wait_timeout".into());
             let mut outcome = Outcome::new(DelegationStatus::Failed, reason);
-            if let Some((item, open)) = run.answer {
-                let mark = ["", " It may be not final: a job was still open."][usize::from(open)];
-                let text =
-                    format!("{WAIT_OVER} {item}.{mark}\nRead it with fleet_delegate_output.");
+            if let Some(item) = run.answer {
+                let text = format!("{WAIT_OVER} {item}. {NOT_FINAL}");
                 (outcome.item, outcome.excerpt) = (Some(item), text);
             }
             self.begin_durable_settlement_with(&mut state, child, outcome, Some(expired));
         }
+    }
+
+    /// The agent ended a turn that it started itself. If no turn follows in the quiet time and
+    /// nothing is open (the list is in ARCHITECTURE), its answer closes the run.
+    pub(super) fn own_turn_ended(self: &Arc<Self>, child: SessionId, answer: Option<ItemId>) {
+        let quiet = tokio::time::sleep(OWN_TURN_QUIET);
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let over = inner.deps.shutdown.run_until_cancelled(quiet).await;
+            if let Some(item) = answer.filter(|_| over.is_some()) {
+                let text = inner.excerpt_of(child, item).await;
+                #[cfg(test)]
+                inner.gates.own_turn_asks.signal(child);
+                // The row reads idle before the hook of a next turn. The actor answers after it.
+                let asked = inner.sessions.actor_step(child).await;
+                let mut st = inner.state.lock();
+                if asked.is_ok()
+                    && inner.waking_mail(&st, child).is_none()
+                    && let Some(row) = inner.sessions.live_row(child)
+                    && row.state == SessionState::Idle
+                    && row.background.is_empty()
+                    && row.open_questions == 0
+                    && let Some(run) = st.runs.get_mut(&child)
+                    && run.answer == Some(item)
+                    && let Some((_, saved)) = &mut run.wait_completion
+                    && saved.status == DelegationStatus::Completed
+                {
+                    (saved.item, saved.excerpt) = (Some(item), text);
+                    let timer = run
+                        .background_wait
+                        .take_if(|wait| wait.phase == ExpiryPhase::Armed);
+                    inner.reconcile_parent_wait_locked(&mut st, child);
+                    // Something else is open: the hour goes on.
+                    if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
+                        run.background_wait = run.background_wait.take().or(timer);
+                    }
+                }
+            }
+            #[cfg(test)]
+            inner.gates.own_turn_checked.signal(child);
+        });
     }
 
     fn retire_expiry_probe(
@@ -1371,9 +1405,9 @@ impl Inner {
         let row = self
             .deps
             .store
-            .read(move |conn| fleet_store::items::get(conn, session, item))
-            .await;
-        match row {
+            .read(move |conn| fleet_store::items::get(conn, session, item));
+        let row = tokio::time::timeout(SETTLEMENT_ACK_BUDGET, row).await;
+        match row.unwrap_or(Ok(None)) {
             Ok(Some(row)) => message_text(&row.item)
                 .map(|t| truncate_bytes(&t, MAX_RESULT_EXCERPT).to_owned())
                 .unwrap_or_default(),
@@ -1750,7 +1784,7 @@ impl Inner {
 
     async fn run_settlement(
         self: Arc<Self>,
-        record: Delegation,
+        mut record: Delegation,
         life: Uuid,
         proof: Option<SettlementProof>,
         mut ticket: SettlementTicket,
@@ -1896,14 +1930,14 @@ impl Inner {
             #[cfg(test)]
             inner.gates.settlement_receipt_ready.pause(child).await;
             if verdict == SettlementCommit::Refused
-                && let Some((original, signal)) = waiting
+                && let Some((end, signal)) = waiting
             {
                 failures = failures.saturating_add(1);
                 if failures.is_power_of_two() {
                     tracing::warn!(?generation, failures, "retrying refused wait settlement");
                 }
                 let next =
-                    inner.retry_wait_settlement(&record, original, signal, same_run, &mut backoff);
+                    inner.retry_wait_settlement(&mut record, end, signal, same_run, &mut backoff);
                 let retry = tokio::select! {
                     biased;
                     () = inner.deps.shutdown.cancelled() => None,
@@ -1985,7 +2019,7 @@ impl Inner {
 
     async fn retry_wait_settlement(
         self: &Arc<Self>,
-        record: &Delegation,
+        record: &mut Delegation,
         original: OwnedEnd,
         retry: &tokio::sync::Notify,
         same_run: impl Fn(&super::state::Run) -> bool,
@@ -2016,6 +2050,20 @@ impl Inner {
                 continue;
             };
             let owner = snapshot?;
+            // An own turn that refused the end is over for the actor. Its answer counts. With no
+            // word of the actor the older answer does not: the next try asks again.
+            let step = self.sessions.actor_step(child);
+            let Ok(Ok(_)) = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, step).await else {
+                continue;
+            };
+            let kept = self.state.lock().runs.get(&child)?.answer;
+            if let Some(item) = kept
+                && let Some(result) = record.results.last_mut()
+                && result.status == DelegationStatus::Completed
+            {
+                result.item = Some(item);
+                result.excerpt = self.excerpt_of(child, item).await;
+            }
             let awaiting_close =
                 owner.phase == OwnerPhase::WaitExpiring && !self.released_wait(child).await;
             let claim = {

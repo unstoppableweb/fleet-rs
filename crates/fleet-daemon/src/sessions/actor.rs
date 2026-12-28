@@ -10783,7 +10783,7 @@ impl Actor {
         let final_message = self.final_message.take();
         if provider_end {
             let completed = matches!(outcome, TurnOutcome::Completed);
-            let answer = (final_message.filter(|_| completed)).map(|item| (item, background));
+            let answer = final_message.filter(|_| completed);
             self.own_end = Some(answer);
             self.tell_own_end(self.closing.is_none());
         }
