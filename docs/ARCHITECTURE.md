@@ -765,7 +765,23 @@ daemon restart without a persisted counter or deleted-child records.
     eligible for the copy. The writer skips those IDs without decoding item
     payloads. The source is checked after admission and again after route
     validation. The fork takes its last turn and `labels` map from the source
-    after validation.
+    after validation. Its permission mode is the lower of the mode copied before
+    admission and the mode that the source has after admission. Fleet reads the
+    source again directly before the registration and refuses a fork whose mode is
+    above it. For a fork that an agent asks for, each authority check of the open,
+    the copy and the registration includes this comparison. A fork that a person
+    asks for has no epoch check, so another session never ends or repeats it. For such
+    a fork, Fleet compares once more after the open. If the source got a lower mode
+    in the meantime, Fleet lowers the fork to it, and never raises it. A fork with the
+    earlier history then stays open. A fork without it has no registration that could
+    refuse it, so Fleet stops it and refuses the request; a later message opens it in
+    the lower mode. If the agent refuses the lower mode, Fleet stops the fork,
+    refuses the request and writes the mode to the stopped row. If the stop or this
+    write fails, the error has the ID of the session and the reason. The person then
+    stops that session or sets its mode. Each read of the source for these
+    comparisons has a limit of 5 seconds; a late one refuses the registration.
+    The mode of the source is here always the one that Fleet authorized, never a
+    higher one that the agent reported.
     If the requester disconnects during validation, no fork is created.
     The daemon checks that the caller may use the inherited permission mode
     before copying history and again before registering the opened fork.
@@ -788,7 +804,7 @@ daemon restart without a persisted counter or deleted-child records.
     | --- | --- |
     | Prepare route | A fork preserves an explicit native sign-in choice. For Antigravity, take the tree route permit before selecting the source route. For other harnesses, validate before taking that permit. A source route edit during validation does not move an already prepared route, except that a new native sign-in choice refuses a prepared endpoint route. The permit follows the native open until it returns or 150 seconds after admission, even if the caller cancels. Recovery uses the route prepared for the child. |
     | Capture and open | Capture a durable native boundary after validation for Claude and ACP. Claude opens at the exact recorded point. A later unsolicited turn is outside the copy. ACP opens at latest (`at: None`) only when the source hold excludes input, no native input is queued or in flight, and the recorded copy point is still the latest native point. Each new turn reserves a position in item sequence, even when it has no items. Use that position, not end time, for the SQL cutoff and the latest-point check. Legacy itemless turns with no recorded position leave the cutoff unconfirmed; refuse instead of silently omitting them or guessing their order. If the ACP source is not quiet at the recorded point, return a retryable `Conflict` that explains why. Codex uses its existing unpinned native fork and unbounded SQL transcript copy, without a history checkpoint. |
-    | Register | Check the caller's authority after restoring the transcript. In both copy and registration, check the epoch and claim the commit fence in one writer step, serialized with epoch changes. A changed epoch refuses the transaction. |
+    | Register | Check the caller's authority and the source's mode after restoring the transcript. For a fork that an agent asks for, in both copy and registration, check the epoch and claim the commit fence in one writer step, serialized with epoch changes. A changed epoch refuses the transaction. |
     | Discard | A close request is not cleanup proof. Delete the reservation only after confirmed native discard, proof the driver was never called, confirmed reap of the dedicated Claude child, a definite Claude open failure before the process starts, or, for ACP, proof that the fork request was not dispatched. The Claude adapter reports every successful spawn before initialization. ACP cleanup uses the same gateway launch environment as normal open. Codex cleanup uses the shared app-server profile builder. An open timeout or missing handle alone is not proof. Otherwise retain the reservation for recovery. |
     | Recover history | A reap proves that the adapter is quiet, not that the transcript agrees. Keep a turnless fence if agreement remains unknown. Delete the pending row only on proven agreement. Report an unresolved conflict visibly. A synthetic end does not replace the last native turn or its capture boundary. |
 
@@ -8370,7 +8386,7 @@ two modes: `permission_mode`, which shows what the agent runs (a harness
 report corrects it, a switch the harness took back included), and
 `authorized_mode`, the mode fleet authorized when a report raised the shown
 one above it. A report lowers both, never raises the authorized one; a
-reopen runs the authorized mode (`Session::reopen_mode`); no restart is
+reopen or a fork runs the authorized mode (`Session::reopen_mode`); no restart is
 scheduled for such a report and automatic approval stays off
 (`permission_mode_not_taken`). A daemon-routed tool's announced name counts,
 read before the request's fields are merged, so a request cannot rename it
@@ -10322,8 +10338,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   notice in its transcript, with at most the first 80 bytes of the message:
   `held_turn_not_sent` when the agent did not get it, `delivery_unknown` when
   it may have it. This holds for a refusal, an unknown dispatch, a stop or
-  failure of the recipient, a report wait that ends without a confirmation,
-  and a forced worktree removal. The claim of a message decides if it may go
+  failure of the recipient, a start that fails, a closed tab, a report wait
+  that ends without a confirmation, and a forced worktree removal. Each end of
+  a session goes through one function (`Inner::close_mail`). The claim of a message decides if it may go
   again: only when it was never submitted, or when the harness refused it. This
   holds also when the save of the refusal fails: the message then waits until the
   session is free. In a turn of its own, a message stays after a refusal that can
@@ -13438,11 +13455,24 @@ The last authority check at dispatch can refuse after marking.
 Handoff does not prove execution. Check the chat if unsure. Fleet never resends. No hosted send channel is open.
 
 Pairing and first-party calls take an answer slot only when the reply is ready.
-One lock protects the map, the last 256 successful account and command pairs across sign-ins and limits:
+One lock protects the map, the in-memory cache of the last 256 successful account and command pairs across sign-ins and limits:
 three active sessions, 4,000 characters per message and one attempt per two seconds, even if it fails.
-Retries of accepted commands do not consume another attempt. Replies carry
+Retries of accepted commands do not consume another attempt. With delegation off, Slack sends
+without a broker binding. Only the in-memory cache protects retries, so a restart can repeat a turn.
+With delegation on, a cache miss uses the broker's keyed send to prevent a second turn after restart.
+Fleet uses the origin, account and command ID to find the record in any chat on this computer.
+The record expires seven days after the turn ends. If you delete the chat, Fleet removes the record.
+After a restart, a retry can then start a turn in a new chat.
+The binding checks the worktree, thread and message ID. As in the cache, changed text does not
+replace the first command. Fleet refuses a retry if the binding does not match or the receipt is uncertain.
+If the reply is not in the in-memory cache, Fleet checks that the original chat is still current and live or parked.
+If the chat stopped or another chat replaced it, Fleet refuses the retry without returning the old chat ID.
+Fleet does not cache the replay reply.
+If the harness refuses a send after Fleet accepted the input, the record can stay. Fleet then refuses
+the same command ID until the record expires. A new Slack message is not affected. Replies carry
 `commandId` and `revision: 0`. `applied` adds `entityId`, `messageId`, `worktreeId` and `delivery: accepted`.
-`already_applied` omits delivery. `rejected` gives a reason instead of IDs.
+`already_applied` confirms that Fleet accepted the command. It omits `delivery` and does not return the turn.
+`rejected` gives a reason instead of IDs.
 Signed Slack sessions can call `app-advisor:slack-turn-status` or
 `app-advisor:messaging-turn-status` with `chatId` and `userMessageId`.
 Slack sends and status reads require 1 to 1,024 UTF-8 bytes in each of these IDs.

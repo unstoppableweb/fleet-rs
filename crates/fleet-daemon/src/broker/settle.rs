@@ -65,6 +65,7 @@ const REPORT_READ_RETRY_MIN: Duration = Duration::from_millis(100);
 const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);
 const STARTUP_WAKE_BUDGET: Duration = Duration::from_secs(30);
 const REOPEN_SETTLEMENT_BUDGET: Duration = Duration::from_secs(60);
+const MAIL_LOST: &str = "Its session ended, was closed or refused it";
 /// A harness must start its background-task follow-up within this wait.
 pub(super) const BACKGROUND_WAIT_LIMIT: Duration = Duration::from_hours(1);
 const RETRY_TEXT: &str = "The provider refused your last turn. Continue where you left off.";
@@ -889,7 +890,7 @@ impl Inner {
                 ("delivery_unknown", "The agent may have it."),
             ][usize::from(may_have)];
             let words = &mail.text[..cut_end(&mail.text, 80)];
-            let why = ["It ended or was refused", "No answer came"][usize::from(may_have)];
+            let why = [MAIL_LOST, "No answer came"][usize::from(may_have)];
             let next = crate::scheduled::NEXT_STEP[usize::from(may_have)];
             let message = format!("Message to {to} ({words}): {end} {why}. {next}");
             let inner = Arc::clone(self);
