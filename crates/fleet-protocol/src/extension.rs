@@ -3,6 +3,8 @@
 use std::time::Duration;
 
 pub const MAX_FRAME: usize = 1024 * 1024;
+pub const MAX_STATE: usize = 1024 * 1024;
+pub const STATE_CHUNK: usize = 128 * 1024;
 pub const MAX_COMPONENT: usize = 16 * 1024 * 1024;
 pub const MAX_STORES: usize = 4;
 pub const MAX_MEMORY: usize = 64 * 1024 * 1024;
@@ -36,6 +38,6 @@ pub const KILL_PAUSE: Duration = Duration::from_secs(1);
 pub const KILL_REPORT: Duration = Duration::from_secs(30);
 /// Each `error` code of a reply.
 pub const ERRORS: &str = "protocol size digest engine compile import contract instantiate capacity \
-                          scope trap output";
+                          scope trap output state_size state_invalid";
 /// The longest time without a good check of the limits during an exchange.
 pub const CHECK_LIMIT: Duration = Duration::from_secs(2);

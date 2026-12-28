@@ -12002,7 +12002,13 @@ a missing parent. Session and plugin deletion cascade. Disable, update and
 close keep the row. A fork gets a new key. Database backups include the lists.
 This keeps removal atomic and avoids a second set of files to recover.
 
-**Standalone extension worker.** `fleet-ext-host` binds that WIT world directly.
+**Standalone extension worker.** `fleet-ext-host` binds the base WIT world.
+An explicit saved open also requires both `saved-extension` exports. Use a
+fresh instance per saved edit. Restore before the tool. Only tool success
+or a button action permits a snapshot. Transfer at most eight consecutive
+128 KiB pieces per direction. Only the last can be short. The offset counts
+bytes. A final empty first piece means empty data, not a missing list.
+All steps share the fuel and epoch budget. No guest chooses a storage key.
 It does not start with Fleet. No client can dispatch a call in this phase.
 The default build and install do not include it. The worker has no
 WASI linker, guest logging or ambient file, network or process functions.
