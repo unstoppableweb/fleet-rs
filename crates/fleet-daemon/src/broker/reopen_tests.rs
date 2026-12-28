@@ -24573,6 +24573,140 @@ async fn a_stop_goes_one_time_over_each_queue() {
     Box::pin(rig.kernel.shutdown()).await;
 }
 
+/// The store has the queued text before the agent. If the agent never gets it, the chat shows it.
+#[tokio::test]
+async fn a_queued_text_that_the_agent_never_got_is_in_the_chat() {
+    for exits in [false, true] {
+        Box::pin(lose_a_saved_start(exits)).await;
+    }
+}
+
+async fn lose_a_saved_start(exits: bool) {
+    let (rig, [_, child, holder], mut attempts) = Box::pin(queue_rig()).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    queue_texts(&rig, child, &["first", "second"], &options).await;
+    let start = release_retry_holder(&rig, holder);
+    if exits {
+        let exit = HarnessEvent::Exited { error: None };
+        Box::pin(exit_in_start(&rig, &mut attempts, exit, start)).await;
+    } else {
+        rig.kernel.sessions.lose_next_submission_ack();
+        start.await;
+    }
+    // The refusal ends the run, so the second text does not go, as before.
+    let told = wait_for("both notices", async || {
+        let told = stored_notices(&rig, child, &["queued_send_not_sent"]).await;
+        (told.len() == 2).then_some(told)
+    })
+    .await;
+    for ((_, line), text) in told.iter().zip(["first", "second"]) {
+        assert!(line.starts_with("This message was not sent."), "{line}");
+        assert!(
+            line.ends_with(&format!("\n\n{text}")),
+            "exits {exits}: {line}"
+        );
+    }
+    assert!(attempts.try_recv().is_err(), "a text went by itself");
+    if !exits {
+        // The key is free: the same message goes now.
+        let again = person_text(&rig, child, "first", &options, true);
+        retry_dispatch(&mut attempts)
+            .await
+            .reply
+            .send(Ok(()))
+            .unwrap();
+        let again = again.await.unwrap();
+        assert!(
+            matches!(again, Ok(ResponseBody::TurnStarted { .. })),
+            "{again:?}"
+        );
+    }
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The store has a text before the agent. If the agent never gets it, its sender reads that.
+#[tokio::test]
+async fn a_text_that_did_not_go_is_refused_to_its_sender() {
+    use fleet_core::event::{Decision, DecisionEffect};
+
+    let (rig, mut attempts) = Box::pin(retry_rig_with_option(1, false)).await;
+    let sessions = &rig.kernel.sessions;
+    let ask = r#"!ask-async [{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
+    for first in ["hello", "!plan \"Do it\"", ask] {
+        let tab = Box::pin(rig.root_with("fake:chunks=1,plan=1")).await;
+        rig.person_writes(tab, first).await;
+        rig.actor_idle(tab).await;
+        let send = async || {
+            let open = sessions.detail(tab).await.unwrap().pending_approvals.pop();
+            let decision = match first {
+                "hello" => {
+                    let input = TurnInput::text("again");
+                    let sent = person_send_input(&rig, tab, input, true, false)
+                        .await
+                        .unwrap();
+                    return sent
+                        .map(|sent| assert!(matches!(sent, ResponseBody::TurnStarted { .. })));
+                }
+                _ if first == ask => Decision::Answered { text: "yes".into() },
+                _ => Decision::Selected {
+                    option: fleet_core::plan::IMPLEMENT.into(),
+                    effect: DecisionEffect::AllowOnce,
+                    message: None,
+                },
+            };
+            sessions.respond(tab, open.unwrap().id, decision).await
+        };
+        sessions.lose_next_submission_ack();
+        let error = Box::pin(send()).await.unwrap_err();
+        assert!(error.not_sent, "{first}: {error}");
+        // The key is free, and the plan and the question are open: the same step goes now.
+        Box::pin(send()).await.unwrap();
+    }
+
+    // A sender that is no person: Slack, the hosted chat, the schedule of an agent.
+    let tab = Box::pin(rig.root()).await;
+    sessions.lose_next_submission_ack();
+    let (ctx, input) = (RequestCtx::internal(), TurnInput::text("from Slack"));
+    let system = fleet_core::event::Provenance::System;
+    let sent = sessions.send_turn_as(&ctx, tab, input, system).await;
+    assert!(sent.unwrap_err().not_sent);
+
+    let root = Box::pin(rig.root()).await;
+    let child = retry_delegate(&rig, root, &mut attempts, "hello", 0).await;
+    settled_record(&rig, root, child).await;
+    let mut refuse = async |part: &str, blocks: usize| {
+        for attempt in 1..=2 {
+            eprintln!("{part}: attempt {attempt}");
+            let attempt = retry_dispatch(&mut attempts).await;
+            assert!(attempt.input.content.len() >= blocks, "{part}: no report");
+            attempt.reply.send(Err(HarnessError::Busy)).unwrap();
+        }
+    };
+    // A report is saved with the text, and the agent refuses two times.
+    let tab = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let other = Box::pin(rig.root()).await;
+    Box::pin(commit_test_report(rig.inner(), tab, other)).await;
+    rig.report(tab, other);
+    // Without this mark no report goes with a text, and then there is one try only.
+    let inner = rig.inner();
+    inner.interest_changed(&inner.state.lock(), tab);
+    let send = person_send_input(&rig, tab, TurnInput::text("again"), true, false);
+    refuse("the text with a report", 2).await;
+    assert!(send.await.unwrap().unwrap_err().not_sent);
+    // A follow-up is a run: the end of the turn ends it, one time.
+    let more = json!({"delegate": child, "message": "more"});
+    let refused = refuse("the follow-up", 1);
+    tokio::join!(rig.tool(root, "fleet_delegate_message", more), refused);
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(
+        (record.generation, record.status),
+        (2, DelegationStatus::Failed)
+    );
+    rig.actor_idle(child).await;
+    assert!(attempts.try_recv().is_err(), "a third try");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// Behind a start with no clear answer each text has its own limit. A turn that runs has none.
 #[tokio::test]
 async fn a_text_behind_a_start_with_no_clear_answer_waits_three_minutes() {

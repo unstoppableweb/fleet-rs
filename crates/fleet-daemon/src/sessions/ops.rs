@@ -1272,7 +1272,7 @@ impl Env {
         };
         let id = opened.live.id;
         let first = FirstTurnSpec::from(turn);
-        let announce = first.announce_failure;
+        let (announce, prompt) = (first.announce_failure, first.preflight_input.clone());
         let refused = match self
             .open_again(id, &opened.live.generation, first, request, reopen_guard)
             .await
@@ -1297,7 +1297,8 @@ impl Env {
                 .err()
                 .unwrap_or_else(|| CallError::Reopen.into_service(id)),
         };
-        if announce && let Err(e) = self.post_notice(id, initial_prompt_failed(&refused)).await {
+        let notice = initial_prompt_failed(&refused, &prompt);
+        if announce && let Err(e) = self.post_notice(id, notice).await {
             tracing::warn!(session = %id, error = %e, "the refusal of an initial prompt could not be announced");
         }
         opened.first_turn = Err(refused);
