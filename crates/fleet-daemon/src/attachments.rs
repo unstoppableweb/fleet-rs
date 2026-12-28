@@ -19,8 +19,8 @@
 //! Lifetime: Canopy's, per session instead of per worktree. Sent files stay
 //! as long as the session's transcript can show them; the folder goes when
 //! the session or its worktree is gone ([`Attachments::sweep`], after a
-//! worktree or project removal and at start). Uploads that were never sent
-//! are removed after a day.
+//! worktree or project removal, at start and each hour). Uploads that were
+//! never sent are removed after a day.
 //!
 //! Every filesystem step runs on tokio's blocking pool.
 
@@ -32,6 +32,7 @@ mod ops;
 pub(crate) use directory::Directory;
 #[cfg(windows)]
 pub use ops::AttachmentSweepSummary;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 #[cfg(any(unix, test))]
@@ -62,6 +63,9 @@ use crate::worktrees::ledger::{KeyGuard, KeyedLocks};
 const STAGED: &str = "staged";
 /// How long an upload that was never sent is kept.
 pub const STAGED_MAX_AGE: Duration = Duration::from_hours(24);
+/// Folders that a pass holds open together. Each takes up to two open files, and macOS can limit
+/// Fleet to 10,240 in all.
+const SWEEP_GROUP: usize = 64;
 /// Most `-N` suffixes tried for a free name.
 const MAX_SUFFIX: u32 = 999;
 
@@ -110,6 +114,9 @@ pub struct Attachments {
     /// `$FLEET_HOME`, to refuse fleet's own files.
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
+    /// One upload at a time for each session, or two of them pass the limit together.
+    #[cfg(any(unix, test))]
+    uploads: Arc<KeyedLocks>,
     pub(crate) sweep_requested: Arc<tokio::sync::Notify>,
     #[cfg(feature = "test-support")]
     claim_hook: Arc<parking_lot::RwLock<Option<ClaimHook>>>,
@@ -285,6 +292,8 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
+            #[cfg(any(unix, test))]
+            uploads: Arc::default(),
             sweep_requested: Arc::default(),
             #[cfg(feature = "test-support")]
             claim_hook: Arc::default(),
@@ -947,9 +956,11 @@ impl Attachments {
             )));
         }
         let home = self.home.clone();
+        let turn = self.uploads.lock(session.to_string()).await;
         #[cfg(test)]
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _turn = turn;
             #[cfg(test)]
             this.note_session_dir_access();
             let parent = Directory::session(&home, session).map_err(|e| internal("create the uploads folder", &e))?;
@@ -1094,17 +1105,21 @@ impl Attachments {
         Ok(Arc::new(root))
     }
 
-    /// Pins listed folders not in use by a create until the sweep finishes.
-    pub(crate) async fn sweep_snapshot(&self) -> SweepSnapshot {
+    /// Pins listed folders not in use by a create until they are swept. Also says why others
+    /// could not be opened.
+    async fn sweep_snapshot(
+        &self,
+        group: Vec<(OsString, directory::EntryId)>,
+    ) -> (SweepSnapshot, Vec<io::ErrorKind>) {
         let store = self.clone();
         let creates = self.creates.clone();
         tokio::task::spawn_blocking(move || {
-            let Ok(root) = store.cleanup_root() else {
-                return Vec::new();
+            let mut failed = Vec::new();
+            let root = match store.cleanup_root() {
+                Ok(root) => root,
+                Err(e) => return (Vec::new(), vec![e.kind(); group.len()]),
             };
-            root.dir
-                .entries()
-                .unwrap_or_default()
+            let pinned = group
                 .into_iter()
                 .filter_map(|(name, ino)| {
                     let id: SessionId = name.to_str()?.parse().ok()?;
@@ -1113,11 +1128,12 @@ impl Attachments {
                         return None;
                     }
                     let reservation = creates.try_lock(key)?;
-                    let folder = root.folder(id).ok()?;
+                    let folder = root.folder(id).map_err(|e| failed.push(e.kind())).ok()?;
                     (directory::file_ino(&folder.dir.fd).ok() == Some(ino))
                         .then_some((id, (reservation, folder)))
                 })
-                .collect()
+                .collect();
+            (pinned, failed)
         })
         .await
         .unwrap_or_default()
@@ -1134,23 +1150,46 @@ impl Attachments {
             Some(id) => Some(self.hold_create(id).await),
             None => None,
         };
-        self.sweep(self.sweep_snapshot().await, keep).await
+        let gone = |id: &SessionId| !keep(*id);
+        self.sweep(|ids| std::future::ready(Some(ids.into_iter().filter(gone).collect())))
+            .await
     }
 
-    /// Removes the folders of sessions `keep` says are gone (the session row
+    /// Removes the folders of the sessions that `gone` answers (the session row
     /// or its worktree no longer exists), and uploads older than
     /// [`STAGED_MAX_AGE`] everywhere. Returns how many folders went.
-    ///
-    /// `keep` is asked once per session folder, on a blocking thread.
-    pub(crate) async fn sweep<F>(&self, folders: SweepSnapshot, keep: F) -> usize
+    pub(crate) async fn sweep<F>(&self, gone: impl Fn(Vec<SessionId>) -> F) -> usize
     where
-        F: Fn(SessionId) -> bool + Send + 'static,
+        F: Future<Output = Option<HashSet<SessionId>>>,
     {
+        let store = self.clone();
+        let list = move || store.cleanup_root()?.dir.entries();
+        let listed = tokio::task::spawn_blocking(list).await;
+        let listed = listed.unwrap_or_else(|_| Ok(Vec::new()));
+        let mut failed = Vec::from_iter(listed.as_ref().err().map(io::Error::kind));
+        let mut removed = 0;
+        for group in listed.unwrap_or_default().chunks(SWEEP_GROUP) {
+            // First pinned, then compared: a session can be created in between.
+            let (folders, unopened) = self.sweep_snapshot(group.to_vec()).await;
+            failed.extend(unopened);
+            let ids = folders.iter().map(|(id, _)| *id).collect();
+            let Some(gone) = gone(ids).await else { break };
+            removed += Self::sweep_group(folders, gone).await;
+        }
+        failed.retain(|kind| *kind != io::ErrorKind::NotFound);
+        if let Some(kind) = failed.first() {
+            let folders = failed.len();
+            tracing::warn!(folders, ?kind, "could not open attachment folders");
+        }
+        removed
+    }
+
+    async fn sweep_group(folders: SweepSnapshot, gone: HashSet<SessionId>) -> usize {
         tokio::task::spawn_blocking(move || {
             let cutoff = SystemTime::now().checked_sub(STAGED_MAX_AGE);
             let mut removed = 0;
             for (id, (_reservation, folder)) in folders {
-                if keep(id) {
+                if !gone.contains(&id) {
                     if let Some(before) = cutoff {
                         cleanup_ok(folder.expire(before));
                     }
@@ -1835,15 +1874,13 @@ mod tests {
         let _first = store.hold_create(first).await;
         Directory::session(base.path(), first).unwrap();
         Directory::session(base.path(), orphan).unwrap();
-        let snapshot = store.sweep_snapshot().await;
-        assert_eq!(
-            snapshot.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            [orphan]
-        );
-        let second = store.hold_create(SessionId::new());
-        tokio::pin!(second);
-        assert!(futures::poll!(&mut second).is_ready());
-        assert_eq!(store.sweep(snapshot, |_| false).await, 1);
+        let gone = |ids: Vec<SessionId>| {
+            assert_eq!(ids, [orphan]);
+            let second = store.hold_create(SessionId::new());
+            assert!(futures::FutureExt::now_or_never(second).is_some());
+            all_gone(ids)
+        };
+        assert_eq!(store.sweep(gone).await, 1);
         assert!(store.session_dir(first).exists());
     }
 
@@ -1858,6 +1895,61 @@ mod tests {
         );
     }
 
+    async fn all_gone(ids: Vec<SessionId>) -> Option<HashSet<SessionId>> {
+        Some(ids.into_iter().collect())
+    }
+
+    #[tokio::test]
+    async fn a_pass_opens_one_group_of_folders_at_a_time() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        for _ in 0..=SWEEP_GROUP {
+            Directory::session(base.path(), SessionId::new()).unwrap();
+        }
+        // This one cannot be opened as a folder.
+        fs::write(store.session_dir(SessionId::new()), b"").unwrap();
+        let logs = crate::secrets::log_capture::logs();
+        let groups = parking_lot::Mutex::new(Vec::new());
+        let gone = |ids: Vec<SessionId>| {
+            groups.lock().push(ids.len());
+            all_gone(ids)
+        };
+        assert_eq!(store.sweep(gone).await, SWEEP_GROUP + 1);
+        let groups = groups.into_inner();
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert!(groups.iter().all(|open| *open <= SWEEP_GROUP), "{groups:?}");
+        let text = logs.text();
+        assert_eq!(text.matches("could not open attachment folders").count(), 1);
+        assert!(text.contains("folders=1"), "{text}");
+    }
+
+    /// The second one waits, then it reads the words of the limit.
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn two_uploads_do_not_pass_the_limit_together() {
+        let base = tempfile::tempdir().unwrap();
+        let store = Attachments::new(&Paths::new(base.path()));
+        let session = SessionId::new();
+        let upload = || store.stage_local(session, "note".into(), vec![1]);
+        for _ in 1..MAX_STAGED_PER_SESSION {
+            upload().await.unwrap();
+        }
+        let turn = store.uploads.lock(session.to_string()).await;
+        let both = async { tokio::join!(upload(), upload()) };
+        tokio::pin!(both);
+        while !store.uploads.contended(&session.to_string()) {
+            assert!(futures::poll!(&mut both).is_pending(), "no upload waits");
+            tokio::task::yield_now().await;
+        }
+        drop(turn);
+        let (one, two) = both.await;
+        let refused = one.err().xor(two.err()).expect("one of them is refused");
+        assert_eq!(
+            refused.message,
+            "32 uploads are waiting to be sent in this session; send or remove some first"
+        );
+    }
+
     #[tokio::test]
     async fn orphan_pass_waits_for_uncommitted_initial_copies() {
         let base = tempfile::tempdir().unwrap();
@@ -1869,12 +1961,10 @@ mod tests {
         dir.create("note").unwrap().write_all(b"fixture").unwrap();
         drop(dir);
         let copy = folder.join("note");
-        let snapshot = store.sweep_snapshot().await;
-        assert_eq!(store.sweep(snapshot, |_| false).await, 0);
+        assert_eq!(store.sweep(all_gone).await, 0);
         assert!(copy.exists());
         drop(writing);
-        let snapshot = store.sweep_snapshot().await;
-        assert_eq!(store.sweep(snapshot, |_| false).await, 1);
+        assert_eq!(store.sweep(all_gone).await, 1);
         assert!(!folder.exists());
     }
 
@@ -2075,8 +2165,7 @@ mod tests {
             .stage_local(session, "up.txt".into(), b"staged".to_vec())
             .await
             .unwrap();
-        let snap = store.sweep_snapshot().await;
-        assert_eq!(store.sweep(snap, |_| false).await, 1);
+        assert_eq!(store.sweep(all_gone).await, 1);
         assert!(!store.session_dir(session).exists());
     }
 

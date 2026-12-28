@@ -1051,9 +1051,13 @@ impl Env {
         if let Some(guard) = &plan.guard {
             guard().await.map_err(refuse)?;
         }
-        // During the worktree load: refuse before the interruption is dismissed.
-        if let Some(worktree) = session.worktree_id
-            && let Err(error) = self.worktrees.lease(worktree)
+        // Without the worktrees: refuse before an unguarded send dismisses the interruption.
+        let available = match session.worktree_id {
+            Some(worktree) => self.worktrees.lease(worktree).map(drop),
+            None if plan.guard.is_none() => self.worktrees.lease_cwd(&session.cwd).await.map(drop),
+            None => Ok(()),
+        };
+        if let Err(error) = available
             && error.code == fleet_protocol::ErrorCode::Unavailable
         {
             return Err(refuse(error));

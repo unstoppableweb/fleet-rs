@@ -258,7 +258,9 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::GithubPrView { .. }
         | R::GetSession { .. }
         | R::BackgroundJob {
-            action: fleet_protocol::request::BackgroundAction::Get { .. },
+            action:
+                fleet_protocol::request::BackgroundAction::Get { .. }
+                | fleet_protocol::request::BackgroundAction::List,
             ..
         }
         | R::BackgroundCommand(fleet_protocol::request::BackgroundCommand::Get(_))

@@ -2038,7 +2038,8 @@ daemon restart without a persisted counter or deleted-child records.
   after a day, not at stop. The person can remove the unsent uploads of one
   session with `discard_staged_uploads`. A session's folder goes when the
   session row or its worktree is gone (a sweep after `remove_worktree`,
-  `detach_worktree`, `remove_project`, and at start). The blob store is not used: its collector
+  `detach_worktree`, `remove_project`, at start and each hour). The sweep opens
+  64 folders at a time, and leaves out a folder while an upload, or a send of one, uses it. The blob store is not used: its collector
   removes any blob no item column points at within an hour, and agents need a
   named file with its extension.
   Very long file names are shortened.
@@ -4774,7 +4775,7 @@ One SQLite database `$FLEET_HOME/fleet.db`, WAL mode, `synchronous=NORMAL`.
   not support an in-place downgrade. To return to an older daemon, restore a
   compatible backup. Restoring it may discard all writes after the backup.
   Do not change the store's schema version to bypass the check.
-  A database backup does not restore the staged-upload folder, so a downgrade can leave staged files that the older build counts against its limit. Before the person switches to an older build that lacks `discard_staged_uploads`, they run `fleet session discard-staged-uploads <session>` while a daemon that supports the request still runs.
+  A database backup does not restore the staged-upload folder, so a downgrade can leave staged files that the older build counts against its limit. A build from before the uploads got a unique part in their names cannot remove the newer ones. So before the person switches to such a build, or to one that lacks `discard_staged_uploads`, they run `fleet session discard-staged-uploads <session>` while a daemon that supports the request still runs.
 - Backup ownership uses a trusted private namespace, `<db>.fleet-backup-state/`,
   verified as owned by the current user with mode 0700. On macOS, extended ACLs
   are also refused when validating private directories/files: their grants can
@@ -5606,7 +5607,10 @@ updates instead:
   sessions all count); `remove` marks the worktree *draining* (no new leases)
   atomically with checking the lease count. While the start loads the index,
   a lease or forced drain of a worktree that is not loaded gets a retryable
-  `unavailable`; a delegate follow-up waits. If that load failed, each of them,
+  `unavailable`; a delegate follow-up waits. After a store error the start reads
+  again, after pauses of 1, 4 and 10 s, but not after a row that does not decode
+  (`Serde`, `Corrupt`). A stop ends the load before the answer of a read is used.
+  If that load failed, each of them,
   a removal, a recycle and a detach get `unavailable` without a time to try
   again: `not_found` would clear the record of a cut turn before a message
   fails. Draining also fences new broker
@@ -6855,8 +6859,10 @@ Shell syntax alone does not register work. Neither `cmd &` nor
 `nohup cmd &` by itself blocks idle parking or wakes the seat.
 A park does not prove exit. Check before restarting the command.
 
-**Daemon jobs (Linux and macOS).** `fleet bg <session> -- <argv...>` and
-`fleet bg <session> --get <id>` use `background_job` (`start` / `get`).
+**Daemon jobs (Linux and macOS).** `fleet bg <session> -- <argv...>`,
+`--get <id>` and `--list` use `background_job` (`start` / `get` / `list`).
+The list shows only IDs and states that `--get` can return. A missing ID
+does not rule out a start. Restart clears the list.
 Only a local person or the verified owning agent at full access can use it.
 Starts require a live full-access session: this is not a sandbox. The child
 gets the session cwd, null stdin and only `PATH=/usr/bin:/bin`.
