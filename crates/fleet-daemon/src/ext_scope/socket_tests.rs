@@ -172,6 +172,156 @@ impl Lab {
     }
 }
 
+static SESSION_READ: LazyLock<Gate<CancellationToken>> = LazyLock::new(Gate::default);
+static PANIC_READ: LazyLock<crate::test_gate::FailOnce> = LazyLock::new(Default::default);
+
+pub(crate) async fn before_session_read(id: SessionId, ctx: &RequestCtx) {
+    SESSION_READ.pause_with(id, ctx.cancel.clone()).await;
+    assert!(!PANIC_READ.take(id), "session read panic");
+}
+
+async fn bounded<T>(event: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), event)
+        .await
+        .unwrap()
+}
+
+impl Wire {
+    async fn send_read(&mut self, id: SessionId, deadline_ms: Option<u64>) {
+        let mut request = Request::new(1, RequestBody::GetSession { id });
+        request.meta.deadline_ms = deadline_ms;
+        self.send(ClientMessage::Request(request)).await;
+    }
+
+    async fn hold_read(
+        &mut self,
+        id: SessionId,
+        deadline_ms: Option<u64>,
+    ) -> (CancellationToken, tokio::sync::oneshot::Sender<()>) {
+        let (entered, release) = SESSION_READ.arm(id);
+        self.send_read(id, deadline_ms).await;
+        (bounded(entered).await.unwrap(), release)
+    }
+
+    async fn response(&mut self, id: u64) -> Result<ResponseBody, fleet_protocol::ProtoError> {
+        let ServerMessage::Response(reply) = self.recv().await else {
+            panic!("expected a response")
+        };
+        assert_eq!(reply.id, id);
+        reply.result
+    }
+
+    async fn check_read(&mut self, id: SessionId) {
+        self.send_read(id, None).await;
+        assert!(matches!(self.response(1).await, Ok(ResponseBody::Session(row)) if row.id == id));
+    }
+}
+
+#[tokio::test]
+async fn session_read_keeps_its_slot_after_disconnect_until_the_handler_returns() {
+    let lab = Lab::ready().await;
+    let id = lab.rig.id;
+    let mut first = lab.person(Codec::Json, ClientKind::Cli).await;
+    let mut next = lab.person(Codec::Json, ClientKind::Cli).await;
+    let (cancel, release) = first.hold_read(id, None).await;
+    drop(first);
+    bounded(cancel.cancelled()).await;
+    next.send_read(id, None).await;
+    assert_eq!(
+        next.response(1).await.unwrap_err().code,
+        ErrorCode::ResourceExhausted
+    );
+    release.send(()).unwrap();
+    bounded(lab.server.wait_for_request_slot()).await;
+    next.check_read(id).await;
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn session_read_deadline_returns_timeout_and_discards_the_late_reply() {
+    let lab = Lab::ready().await;
+    let id = lab.rig.id;
+    let mut wire = lab.person(Codec::Json, ClientKind::Cli).await;
+    let (cancel, release) = wire.hold_read(id, Some(0)).await;
+    assert_eq!(wire.response(1).await.unwrap_err().code, ErrorCode::Timeout);
+    assert!(!cancel.is_cancelled());
+    release.send(()).unwrap();
+    bounded(lab.server.wait_for_request_slot()).await;
+    wire.send(ClientMessage::Request(Request::new(2, RequestBody::Ping)))
+        .await;
+    assert_eq!(wire.response(2).await.unwrap(), ResponseBody::Pong);
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn shutdown_acknowledges_then_says_goodbye_while_a_session_read_is_pending() {
+    let lab = Lab::ready().await;
+    let id = lab.rig.id;
+    let mut wire = lab.person(Codec::Json, ClientKind::Cli).await;
+    let (cancel, release) = wire.hold_read(id, None).await;
+    wire.send(ClientMessage::Request(Request::new(
+        2,
+        RequestBody::Shutdown,
+    )))
+    .await;
+    assert_eq!(wire.response(2).await.unwrap(), ResponseBody::Ok);
+    assert!(matches!(
+        wire.recv().await,
+        ServerMessage::Goodbye {
+            reason: fleet_protocol::GoodbyeReason::Shutdown
+        }
+    ));
+    assert!(cancel.is_cancelled());
+    release.send(()).unwrap();
+    bounded(lab.server.wait_for_request_slot()).await;
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn session_read_panic_returns_internal_and_the_next_read_succeeds() {
+    let lab = Lab::ready().await;
+    let id = lab.rig.id;
+    let mut wire = lab.person(Codec::Json, ClientKind::Cli).await;
+    PANIC_READ.arm(id);
+    wire.send_read(id, None).await;
+    let error = wire.response(1).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert_eq!(error.message, "internal error");
+    wire.check_read(id).await;
+    lab.finish().await;
+}
+
+#[tokio::test]
+async fn extension_request_span_identifies_the_request_without_its_arguments() {
+    let lab = Lab::ready().await;
+    let path = lab.rig.dir.path().join("request.jsonl");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&path).unwrap())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::ENTER)
+        .json()
+        .finish();
+    test_tempdir::keep_log_lines();
+    let capture = tracing::subscriber::set_default(subscriber);
+    let mut wire = lab.person(Codec::Json, ClientKind::Cli).await;
+    assert_eq!(
+        wire.request(Some(SessionId::new()), probe_call()).await,
+        ExtensionOutcome::Refused
+    );
+    drop(capture);
+    let log = fs::read_to_string(path).unwrap();
+    assert!(!log.contains("argument-marker"));
+    assert!(log.lines().any(|line| {
+        let event: Value = serde_json::from_str(line).unwrap();
+        let span = &event["span"];
+        span["name"] == "request"
+            && span["method"] == "run_extension"
+            && span["id"] == 7
+            && span["conn"].is_u64()
+    }));
+    lab.finish().await;
+}
+
 struct Wire {
     frames: Framed<UnixStream, ClientCodec>,
     advertised: bool,

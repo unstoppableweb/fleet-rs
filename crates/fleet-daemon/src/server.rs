@@ -94,6 +94,10 @@ tokio::task_local! {
     any(target_os = "linux", target_os = "macos")
 ))]
 impl Server {
+    pub(crate) async fn wait_for_request_slot(&self) {
+        assert!(self.inner.shared.request_slots.acquire().await.is_ok());
+    }
+
     pub(crate) fn extension_test_stream(&self, pid: Option<u32>) -> std::io::Result<Stream> {
         let (client, server) = Stream::pair()?;
         let shared = Arc::clone(&self.inner.shared);
