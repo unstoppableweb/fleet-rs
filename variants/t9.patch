@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -672,7 +672,7 @@ impl Inner {
+             self.deps
+                 .store
+                 .write(WriteCmd::BrokerDelivery(Box::new(
+-                    Write::DiscardHeldFollowup(id),
++                    Write::FailHeldFollowup(id),
+                 )))
+                 .await?;
+         }
