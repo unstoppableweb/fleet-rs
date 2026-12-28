@@ -2532,6 +2532,11 @@ impl SessionManager {
         self.env.index.live(id).map(|live| live.shown_row())
     }
 
+    /// Whether no turn runs in the live session `id` and no input is on its way to it.
+    pub(crate) fn idle_without_input(&self, id: SessionId) -> bool {
+        (self.env.index.live(id)).is_some_and(|live| live.idle_without_input())
+    }
+
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             if &live.generation != actor || !live.idle_without_input() {
