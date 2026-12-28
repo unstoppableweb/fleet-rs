@@ -961,7 +961,7 @@ impl WorktreeService {
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(ServiceError::unavailable(
-                "the worktree index did not load; a session cannot start inside a fleet checkout",
+                "Fleet could not load the worktrees at its start. It works after the person restarts Fleet. If not, its log says why",
             ));
         }
         let mut parts = relative.components();
