@@ -1,0 +1,98 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 0348cbe32..1dba75424 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -27936,6 +27936,62 @@ async fn a_follow_up_that_loses_its_run_is_told() {
+     }
+ }
+ 
++/// A trial for PR 588: two follow-ups under a kept end. The first one has its slot from an undone
++/// start of a report, the second one joins it, and own turns refuse the start. Then the end comes.
++#[cfg(feature = "test-support")]
++#[tokio::test]
++async fn a_follow_up_that_joined_under_a_kept_end_is_told() {
++    let rig = Rig::new().await;
++    enable_cutover(&rig).await;
++    let root = rig.root().await;
++    let child = start_background(&rig, root).await;
++    let inner = rig.inner();
++    let step = async |gate: tokio::sync::oneshot::Receiver<()>| tokio::time::timeout(WAIT, gate).await.unwrap().unwrap();
++    native_start(&rig, child).await;
++    let (seen, handle) = inner.gates.end.arm(child);
++    let exit = HarnessEvent::Exited { error: None };
++    rig.probe.sink(child).send(exit).await.unwrap();
++    step(seen).await;
++    let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
++    wait_for("the exit", gone).await;
++    rig.resume(child).await;
++    let kept = || inner.state.lock().runs[&child].pending_end.is_some();
++    assert!(kept(), "the reopen keeps the end");
++
++    let gates = &inner.gates;
++    let (claimed, send) = gates.followup_wake_claimed.arm(child);
++    let (refused, _wait) = gates.wake_waiting.arm(child);
++    let (restored, go) = gates.wake_restored.arm(child);
++    let (read, decide) = gates.resume_conflict_read.arm(child);
++    let start = reserve_report_start(inner, root, child);
++    expiry_follow_up(&rig, root, child).await.unwrap();
++    let granted = inner.undo_wake_locked(&mut inner.state.lock(), child, start);
++    assert_eq!(granted.len(), 1, "the first follow-up has a slot");
++    inner.launch(granted);
++    step(claimed).await;
++    expiry_follow_up(&rig, root, child).await.unwrap();
++    let turn = native_start(&rig, child).await;
++    send.send(()).unwrap();
++    step(refused).await;
++    native_end(&rig, child, turn).await;
++    step(restored).await;
++    let next = native_start(&rig, child).await;
++    go.send(()).unwrap();
++    step(read).await;
++    native_end(&rig, child, next).await;
++    rig.actor_idle(child).await;
++    let (taken, go_on) = gates.resume_sending.arm(child);
++    decide.send(()).unwrap();
++    step(taken).await;
++    assert!(kept(), "no start was accepted");
++    handle.send(()).unwrap();
++    let record = settled_record(&rig, root, child).await;
++    assert_eq!(record.reason.as_deref(), Some("interrupted"));
++    go_on.send(()).unwrap();
++    wait_for_unsent(&rig, root, 2).await;
++    rig.kernel.shutdown().await;
++}
++
+ /// Gives a slot to the start of a report, as `take_slot_for_wake` does.
+ fn reserve_report_start(
+     inner: &Inner,
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index df28c85ed..ab448d607 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1870,9 +1870,6 @@ impl Inner {
+                     // meanwhile: send it all.
+                     if let Some(held) = again {
+                         (from, text, authority) = *held;
+-                        self.update_scoped_run(child, Some(attempt), |run| {
+-                            run.retry_sender = authority.clone().map(|auth| (from, auth));
+-                        });
+                     }
+                     conflicts += 1;
+                     if !self.pause_resume_retry(deadline, RESUME_RETRY_PAUSE).await {
+@@ -2185,8 +2182,14 @@ impl Inner {
+         {
+             return Conflict::Done;
+         }
+-        st.take_followup(child)
+-            .map_or(Conflict::Done, |held| Conflict::Retry(Some(Box::new(held))))
++        let Some(held) = st.take_followup(child) else {
++            return Conflict::Done;
++        };
++        // Under one lock with the text: the run can end before the next start.
++        if let Some(run) = st.runs.get_mut(&child) {
++            run.retry_sender = held.2.clone().map(|auth| (held.0, auth));
++        }
++        Conflict::Retry(Some(Box::new(held)))
+     }
+ 
+     /// Changes the record of an active delegation and persists it. A
