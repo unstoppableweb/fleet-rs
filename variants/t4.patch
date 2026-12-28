@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/ops.rs b/crates/fleet-daemon/src/sessions/ops.rs
+index 871f9f5..9b307d8 100644
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -1050,7 +1050,6 @@ impl Env {
+         // Without the worktrees: refuse before an unguarded send dismisses the interruption.
+         let available = match session.worktree_id {
+             Some(worktree) => self.worktrees.lease(worktree).map(drop),
+-            None if plan.guard.is_none() => self.worktrees.lease_cwd(&session.cwd).await.map(drop),
+             None => Ok(()),
+         };
+         if let Err(error) = available
