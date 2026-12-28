@@ -14694,14 +14694,14 @@ async fn a_fork_keeps_a_lower_mode_that_is_set_during_its_last_check() {
     // A fork with the history passes this pause two times before its last check.
     // It stays live. A fork without the history is stopped, so its row is stored.
     for (fresh, passes) in [(false, 2), (true, 0)] {
-        let (rig, _, source, route) = fork_source_in_mode(Arc::default(), FullAccess).await;
+        let (rig, probe, source, route) = fork_source_in_mode(Arc::default(), FullAccess).await;
         route.release.add_permits(1);
         let sessions = &rig.kernel.sessions;
         let other = rig.create(None, None).await.id;
         let request = fork_request(&rig, source, fresh);
         let mut held = sessions.fork_held_pause().arm(source);
         let ctx = fleet_daemon::test_support::local_repair_ctx();
-        let (result, fork) = tokio::time::timeout(WAIT, async {
+        let (result, (fork, image)) = tokio::time::timeout(WAIT, async {
             tokio::join!(Box::pin(rig.kernel.handle(&ctx, request)), async {
                 for _ in 0..passes {
                     held.0.await.unwrap();
@@ -14717,6 +14717,7 @@ async fn a_fork_keeps_a_lower_mode_that_is_set_during_its_last_check() {
                     .items;
                 let known = [source, other];
                 let fork = rows.iter().find(|row| !known.contains(&row.id)).unwrap().id;
+                let image = (!fresh).then(|| fork_crash_image(&rig));
                 let set = |id, mode| sessions.update_settings(id, Keep, Keep, Some(mode), None);
                 set(source, Ask).await.unwrap();
                 set(other, Plan).await.unwrap();
@@ -14724,7 +14725,7 @@ async fn a_fork_keeps_a_lower_mode_that_is_set_during_its_last_check() {
                 let ready = async { held.1.send(()).unwrap() };
                 let (edited, ()) = tokio::join!(biased; set(fork, Plan), ready);
                 edited.unwrap();
-                fork
+                (fork, image)
             })
         })
         .await
@@ -14733,6 +14734,20 @@ async fn a_fork_keeps_a_lower_mode_that_is_set_during_its_last_check() {
         let row = sessions.get(fork).await.unwrap();
         assert_eq!(row.permission_mode, Plan, "fresh={fresh}");
         assert_eq!(row.state == SessionState::Stopped, fresh);
+        // Fleet ends during the last check: the fork comes back in the strictest mode.
+        if let Some(image) = image {
+            let next = open_probe_checkpoint_image(image.path(), &probe).await;
+            let sessions = &next.sessions;
+            let row = sessions.get(fork).await.unwrap();
+            let mode = (row.state, row.permission_mode, row.mode_before_plan);
+            assert_eq!(mode, (SessionState::Parked, Plan, None));
+            let raise = sessions.update_settings(fork, Keep, Keep, Some(Ask), None);
+            raise.await.unwrap();
+            let opened = sessions.resume(&ctx, fork, StopScope::Session);
+            opened.await.unwrap();
+            assert_eq!(probe.opened_modes.lock().unwrap().last(), Some(&Ask));
+            next.shutdown().await;
+        }
         rig.kernel.shutdown().await;
     }
 }

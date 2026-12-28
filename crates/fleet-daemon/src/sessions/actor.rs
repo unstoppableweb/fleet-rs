@@ -928,6 +928,8 @@ pub(super) struct Creation {
     pub(super) source: Option<SessionId>,
     /// A fork with the history follows its source. One without it is refused.
     pub(super) history: bool,
+    /// The strictest mode that the agent offers: for a fork that has not decided its mode.
+    pub(super) strictest: PermissionMode,
     /// No first turn comes, so no end of a turn asks the queue.
     pub(super) wake: bool,
 }
@@ -2218,7 +2220,7 @@ impl Actor {
             let refused = tokio::select! {
                 biased;
                 refused = Box::pin(self.follow_source(creation)) => refused,
-                () = env.stop_waits(id) => Some((stopped, PermissionMode::Plan)),
+                () = env.stop_waits(id) => Some((stopped, creation.strictest)),
             };
             if let Some((error, mode)) = refused {
                 return Box::pin(self.refuse_fork(error, mode, startup.ready)).await;
@@ -2359,7 +2361,6 @@ impl Actor {
             None => Ok(()),
         };
         let _ = startup.ready.send(first);
-        // For a message that came during the start.
         if startup.creation.is_some_and(|creation| creation.wake)
             && !self.removal_requested()
             && let Some(hooks) = self.env.hooks()
@@ -2374,18 +2375,17 @@ impl Actor {
         let own = self.live.row.lock().permission_mode;
         let error = self.env.check_fork_mode(source, own).await.err()?;
         let read = self.env.source_mode(source).await;
-        let mode = *read.as_ref().unwrap_or(&PermissionMode::Plan);
+        let mode = *read.as_ref().unwrap_or(&new.strictest);
         let mode = std::cmp::min_by_key(mode, own, |mode| mode.rank());
         let patch = RowPatch {
             permission_mode: Some(mode),
             ..RowPatch::default()
         };
-        // An agent can refuse a mode.
         let follows = self.edit(&patch, None).await.is_ok() && new.history && read.is_ok();
         (!follows).then_some((error, mode))
     }
 
-    /// Ends the agent, also when the caller went away. The row gets `mode` with the end.
+    /// Ends the agent, also when the caller went away. The row gets `mode`, and none to go back to.
     async fn refuse_fork(
         &mut self,
         mut error: ServiceError,
@@ -2393,6 +2393,7 @@ impl Actor {
         ready: oneshot::Sender<Result<(), FirstTurnFailed>>,
     ) {
         self.live.row.lock().set_permission_mode(mode);
+        self.live.row.lock().mode_before_plan = None;
         let (id, (reply, ended)) = (self.id, oneshot::channel());
         self.close(CloseMode::Stop, ClosePolicy::Stop, reply, None, None)
             .await;

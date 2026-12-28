@@ -1447,6 +1447,9 @@ impl Env {
                 ChoiceSource::Stored { source, .. } if ctx.caller.is_person() => Some(source),
                 _ => None,
             };
+            let modes = caps.permission_modes.iter().copied();
+            let modes = modes.filter(|mode| mode.within(permission_mode));
+            let strictest = modes.min_by_key(|mode| mode.rank());
             let params = OpenParams {
                 env: Arc::clone(self),
                 driver,
@@ -1456,6 +1459,7 @@ impl Env {
                 creation: Some(super::actor::Creation {
                     source,
                     history: attempt.is_some(),
+                    strictest: strictest.unwrap_or(PermissionMode::Plan),
                     // The maker of a hosted chat sends its first turn.
                     wake: first_turn_id.is_none()
                         && !matches!(ctx.caller, crate::ctx::Caller::Remote(_)),

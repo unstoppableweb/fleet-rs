@@ -1163,6 +1163,8 @@ async fn open_session_inner(
             copied.last_turn = fork.last_turn;
             let attempt = &fork.attempt;
             copied.native = handle.native_ref();
+            // Fleet can end before the mode is decided. The change to `Idle` writes the mode.
+            copied.permission_mode = creation.map_or(session.permission_mode, |new| new.strictest);
             let acp = if uses_acp_journal {
                 Some(
                     attempt
@@ -1241,6 +1243,7 @@ async fn open_session_inner(
                 }
             };
             attempt.release_holds(&env);
+            copied.permission_mode = session.permission_mode;
             session = copied;
             #[cfg(feature = "test-support")]
             if !env.fork_restore_pause.released(attempt.source, ()).await {
@@ -1499,7 +1502,6 @@ async fn open_session_inner(
     #[cfg(not(any(test, feature = "test-support")))]
     drop(task);
     let ready = if is_fork {
-        // The actor compares the mode with the source first, and can have to end the agent.
         tokio::time::timeout(Duration::from_secs(60), ready_rx)
             .await
             .map_err(|_| {

@@ -4828,6 +4828,14 @@ struct GatedHarness {
 
 #[async_trait]
 impl HarnessSession for GatedHarness {
+    fn history_fork_point(&self, turn: TurnId) -> Option<String> {
+        self.handle.history_fork_point(turn)
+    }
+
+    async fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), HarnessError> {
+        self.handle.set_permission_mode(mode).await
+    }
+
     fn start_was_refused(&self, turn: TurnId) -> bool {
         self.refused_start
             .as_ref()
@@ -33075,6 +33083,14 @@ async fn call_tool(rig: &Rig, from: SessionId, name: &str, args: Value) -> (bool
     (out.is_error, serde_json::from_str(&out.text).unwrap())
 }
 
+/// One step with a short limit. The log has its name also when an outer limit ends the row.
+#[cfg(feature = "test-support")]
+async fn short_step<T>(step: &str, event: impl Future<Output = T>) -> T {
+    eprintln!("step: {step}");
+    let result = tokio::time::timeout(Duration::from_secs(20), event).await;
+    result.unwrap_or_else(|_| panic!("{step}: longer than 20 seconds"))
+}
+
 /// Input that comes while a session starts waits. It gets one turn when the session is ready, in the
 /// mode that the session then has. If the start is refused, there is no turn, and the sender hears it.
 #[cfg(feature = "test-support")]
@@ -33126,28 +33142,34 @@ async fn input_to_a_new_session(case: &str) {
     let mut ctx = RequestCtx::internal();
     ctx.caller = crate::ctx::Caller::Person;
     let root = || rig.root_with_mode(HarnessKind::Fake, agent, Some(FullAccess));
-    let (source, peer) = (root().await, root().await);
+    let roots = Box::pin(async { (root().await, root().await) });
+    let (source, peer) = short_step("two sessions", roots).await;
     let fork = case.starts_with("a fork");
     if fork {
-        fork_history(&rig, source).await;
+        let history = Box::pin(fork_history(&rig, source));
+        short_step("the history of the source", history).await;
     }
     let mut held = sessions.fork_held_pause().arm(source);
     let (starting, open) = sessions.starting_gate().arm_any();
     let create = async {
         if fork {
-            sessions.fork(&ctx, source).await
+            let made = sessions.fork(&ctx, source).await;
+            // At once: the other side waits for the reads of the source.
+            assert!(made.is_ok(), "{case}: {made:?}");
+            made
         } else {
             sessions.create(&ctx, request).await
         }
     };
     let queue = async |tab: SessionId| {
         let args = json!({"to": tab, "message": WORDS});
-        let sent = rig.tool(peer, "fleet_send_message", args).await;
+        let sent = rig.tool(peer, "fleet_send_message", args);
+        let sent = short_step("the message of the agent", Box::pin(sent)).await;
         assert_eq!(sent["delivery"], "queued", "{case}");
     };
     let write = async {
         if !fork {
-            mail_step("the start", starting).await.unwrap();
+            short_step("the start", starting).await.unwrap();
             let filter = SessionFilter {
                 states: vec![Starting],
                 ..SessionFilter::default()
@@ -33162,28 +33184,32 @@ async fn input_to_a_new_session(case: &str) {
         }
         open.send(()).unwrap();
         // The source is read before the copy, before the fork has a row, and before it is ready.
-        for _ in 0..2 {
-            mail_step("a read of the source", held.0).await.unwrap();
+        for read in ["the first read", "the second read"] {
+            short_step(read, held.0).await.unwrap();
             let next = sessions.fork_held_pause().arm(source);
             held.1.send(()).unwrap();
             held = next;
         }
-        mail_step("the last read", held.0).await.unwrap();
+        short_step("the last read", held.0).await.unwrap();
         let page = sessions.list(SessionFilter::default(), PageRequest::first(9));
         let rows = page.await.unwrap().items;
         let tab = rows.iter().find(|row| ![source, peer].contains(&row.id));
         let tab = tab.unwrap();
         assert_eq!(tab.state, SessionState::Starting, "{case}");
+        // This agent has no plan mode.
+        let (id, store) = (tab.id, &rig.kernel.deps.store);
+        let stored = store.read(move |conn| fleet_store::sessions::get(conn, id));
+        assert_eq!(stored.await.unwrap().unwrap().permission_mode, Ask);
         let lower = sessions.update_settings(source, Keep, Keep, Some(Ask), None);
-        lower.await.unwrap();
+        short_step("a lower mode", Box::pin(lower)).await.unwrap();
         match case {
             "a fork" => queue_peer_mail(&rig, tab.id, WORDS),
             "a fork, an agent writes" => queue(tab.id).await,
             _ => {
                 let send = sessions.send_turn(&ctx, tab.id, TurnInput::text(WORDS));
                 let ready = async { held.1.send(()).unwrap() };
-                let (sent, ()) = tokio::join!(biased; Box::pin(send), ready);
-                sent.unwrap();
+                let sent = async { tokio::join!(biased; Box::pin(send), ready).0 };
+                short_step("the text of the person", sent).await.unwrap();
                 return tab.id;
             }
         }
@@ -33191,6 +33217,7 @@ async fn input_to_a_new_session(case: &str) {
         tab.id
     };
     let (made, tab) = tokio::join!(Box::pin(create), Box::pin(write));
+    eprintln!("step: the session is ready, or refused");
     let refused = ["a refused first turn", "a removed checkout"].contains(&case);
     assert_eq!(made.is_err(), refused, "{case}: {made:?}");
     if fork {
@@ -33209,12 +33236,12 @@ async fn input_to_a_new_session(case: &str) {
     }
     // A timer or a second wake would start another turn now.
     advance_retry_time(Duration::from_secs(5)).await;
-    drain_broker_events(rig.inner()).await;
+    short_step("the events of the broker", drain_broker_events(rig.inner())).await;
     let told = all_mail_notices(&rig, peer).await.len();
     let expected = (usize::from(!refused), usize::from(refused));
     assert_eq!((inputs(), told), expected, "{case}");
     assert_eq!(mail_queue(&rig, tab).len(), 0, "{case}");
-    Box::pin(rig.kernel.shutdown()).await;
+    short_step("the stop", Box::pin(rig.kernel.shutdown())).await;
 }
 
 /// A recipient that ends before a message is in its queue: the message is not sent. The end of

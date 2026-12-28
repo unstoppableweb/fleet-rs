@@ -783,8 +783,11 @@ daemon restart without a persisted counter or deleted-child records.
     and the reason. Each read of the source for these comparisons has a limit of
     5 seconds. A late one refuses the registration. After the registration the actor
     reads one time more; if this read fails too, the fork is refused and its row gets
-    the mode `plan`. A stop of the fork, or of Fleet, does not wait for the
-    comparison: it ends it, with the same result.
+    the strictest mode that its agent offers (`plan`, if the agent has it). A stop of
+    the fork, or of Fleet, does not wait for the comparison: it ends it, with the
+    same result. The registration stores this strictest mode too, and the change to
+    `idle` stores the mode of the fork. So a fork that was still `starting` when
+    Fleet ended comes back in the strictest mode, and the person can raise it.
     The mode of the source is here always the one that Fleet authorized, never a
     higher one that the agent reported.
     If the requester disconnects during validation, no fork is created.
