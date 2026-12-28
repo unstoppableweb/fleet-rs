@@ -920,13 +920,25 @@ pub(super) struct Startup {
     pub(super) existing_acp: Option<Arc<super::acp::ExistingOpen>>,
 }
 
+/// What the sender of a create's initial prompt reads: a certain refusal, or an unknown result.
+pub(super) fn initial_prompt_error(error: &ServiceError) -> String {
+    let why = &error.message;
+    if error.not_sent {
+        return format!("the initial prompt was not started: {why}");
+    }
+    // An idle chat can still get a late entry. A parked one cannot: its agent has ended.
+    let next = "If it is not there, park the session and look again: send it again only if the chat shows neither this nor any work of the agent. If Fleet refuses the park, read why.";
+    format!("{} {next} Reason: {why}", crate::broker::UNCONFIRMED)
+}
+
 /// The notice of a create's initial prompt that did not start.
 pub(super) fn initial_prompt_failed(error: &ServiceError, prompt: &TurnInput) -> Notice {
-    let (why, text) = (&error.message, crate::broker::whole_text(prompt));
+    use crate::broker::whole_text;
+    let (said, text) = (initial_prompt_error(error), whole_text(prompt));
     Notice {
         severity: Severity::Warning,
         code: "initial_prompt_failed".into(),
-        message: format!("the initial prompt was not started: {why}\n\n{text}"),
+        message: format!("{said}\n\n{text}"),
         limit: None,
         compaction: None,
     }
@@ -2294,6 +2306,8 @@ impl Actor {
                         ..
                     })
                 );
+                let unsent =
+                    matches!(&started, Err(failed) if failed.outcome != StartOutcome::Ambiguous);
                 let result = started.map_err(|error| {
                     if retry.retry_busy
                         && error.outcome != StartOutcome::Ambiguous
@@ -2321,10 +2335,12 @@ impl Actor {
                 }
                 if announce
                     && !reopen
-                    && let Err(e) = &result
+                    && let Err(mut e) = result.clone()
                 {
+                    // `into_service` above drops the class for a delegate.
+                    e.not_sent |= unsent;
                     self.emitter.emit(EventKind::Notice {
-                        notice: initial_prompt_failed(e, &retry.preflight_input),
+                        notice: initial_prompt_failed(&e, &retry.preflight_input),
                     });
                 }
                 if reopen {

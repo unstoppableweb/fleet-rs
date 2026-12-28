@@ -24727,7 +24727,58 @@ async fn a_text_that_did_not_go_is_refused_to_its_sender() {
     assert_eq!(ends(new).await, [(1, failed)]);
     assert!(attempts.try_recv().is_err(), "a third try");
     Box::pin(lose_a_queued_compaction(&rig)).await;
+    Box::pin(first_prompts_with_no_known_start(&rig, &mut attempts)).await;
     Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The first prompt of a chat: a certain refusal and an unknown result have their own words.
+async fn first_prompts_with_no_known_start(
+    rig: &Rig,
+    attempts: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    use fleet_protocol::event::{EventBody, SubscriptionFilter};
+    let (sessions, bus) = (&rig.kernel.sessions, rig.kernel.bus());
+    let notice = async |mut events: crate::bus::Subscription| loop {
+        if let Some(crate::bus::Delivery::Event(event)) = events.next().await
+            && let EventBody::Session { event, .. } = event.body.as_ref()
+            && let fleet_core::event::EventKind::Notice { notice } = &event.kind
+            && notice.code == "initial_prompt_failed"
+        {
+            return notice.message.clone();
+        }
+    };
+    let refused = "the initial prompt was not started: ";
+    let unknown = "Fleet does not know yet if this was sent. Look at the chat first. If it is not there, park the session and look again: send it again only if the chat shows neither this nor any work of the agent. If Fleet refuses the park, read why. Reason: ";
+    for (answer, words) in [
+        (HarnessError::Unsupported("no"), refused),
+        (HarnessError::Timeout("no"), unknown),
+    ] {
+        let events = bus.subscribe(SubscriptionFilter::default(), None);
+        let request = serde_json::from_value(json!({
+            "harness": {"kind": "fake", "agent": "fake:dispatch_gate=1"},
+            "worktree": rig.worktree, "initial_prompt": TurnInput::text("hello"),
+        }));
+        let ctx = RequestCtx::internal();
+        let create = Box::pin(sessions.create(&ctx, request.unwrap()));
+        let (created, attempt) = tokio::join!(create, async {
+            let attempt = retry_dispatch(attempts).await;
+            attempt.reply.send(Err(answer))
+        });
+        attempt.unwrap();
+        created.unwrap();
+        let told = mail_step("the notice", notice(events.unwrap())).await;
+        assert_eq!(told, format!("{words}no\n\nhello"));
+        assert!(attempts.try_recv().is_err(), "a second try: {words}");
+    }
+    // The start of a delegate drops the class for its broker. The notice still has it.
+    let root = Box::pin(rig.root()).await;
+    let events = bus.subscribe(SubscriptionFilter::default(), None);
+    let args = json!({"agent": "fake:preflight_compact=1", "prompt": "/compact"});
+    let host = rig.kernel.broker.tool_host(root);
+    let out = host.call(ToolCallCtx::default(), "fleet_delegate", args);
+    assert!(out.await.is_error);
+    let told = mail_step("the notice of the delegate", notice(events.unwrap())).await;
+    assert!(told.starts_with(refused), "{told}");
 }
 
 /// A queued compaction ends with its turn, too. It has exactly one end.

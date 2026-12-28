@@ -171,7 +171,7 @@ async fn agy_create_with_effort_keeps_the_session_on_an_unrelated_initial_refusa
     std::fs::write(log.with_extension("no-model"), "").unwrap();
     let (_client, notices) = watch_effort_test(&fleet).await;
     let cwd = fleet_test_tempdir::tempdir().unwrap();
-    let session = fleet.json(&[
+    let output = fleet.output(&[
         "session",
         "new",
         "--harness",
@@ -184,7 +184,10 @@ async fn agy_create_with_effort_keeps_the_session_on_an_unrelated_initial_refusa
         "high",
         "--prompt",
         "hello",
+        "--json",
     ]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let session: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(session["state"]["state"], "idle", "{session}");
     initial_prompt_notices(notices, session["id"].as_str().unwrap().parse().unwrap()).await;
     assert!(!log.exists());

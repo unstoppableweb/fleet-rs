@@ -29,7 +29,8 @@ const NOT_SENT: &str = "This message was not sent. Send it again if you still wa
 /// How long each text waits behind one that hangs in its start.
 const BEHIND_LIMIT: Duration = Duration::from_mins(3);
 const HANGS: &str = "The message before this one still hangs, so this one was not sent.";
-const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the chat first.";
+pub(crate) const UNCONFIRMED: &str =
+    "Fleet does not know yet if this was sent. Look at the chat first.";
 
 pub(crate) enum PersonSendResponse {
     Started(TurnId),

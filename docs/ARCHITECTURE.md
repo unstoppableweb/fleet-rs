@@ -3659,7 +3659,8 @@ that harness is gone or at its usage limit and costs no model call.
     session and opens it again with the same turn, once (`Env::open_cold`,
     `Env::reopen_first_turn`). A second restart is not tried,
     and a create's initial prompt that still does not start is announced
-    with `initial_prompt_failed`, which has the whole prompt. A raise above both the process's floor and the session's own
+    with `initial_prompt_failed`, which has the whole prompt and says if the
+    result is unknown. A raise above both the process's floor and the session's own
     mode is `Unsupported` in place, so the session restarts on a process for
     its new mode before its next turn. Any other change, a lowering on a
     drained process included, applies in place at once. The ACP harness
