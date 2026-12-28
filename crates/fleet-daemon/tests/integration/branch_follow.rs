@@ -103,6 +103,15 @@ impl Env {
     async fn new() -> TestResult<Self> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
+        #[cfg(windows)]
+        let root = {
+            let plain = root
+                .to_str()
+                .and_then(|s| s.strip_prefix(r"\\?\"))
+                .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+                .map(PathBuf::from);
+            plain.unwrap_or(root)
+        };
         let repo = root.join("work").join("repo");
         std::fs::create_dir_all(&repo)?;
         git(&repo, &["init", "-q", "-b", "main"])?;

@@ -77,6 +77,7 @@ thread_local! {
     /// How many times a connection on this thread waited in
     /// [`Connection::reserve`] for room on a full writer queue.
     pub(crate) static WRITER_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LAST_NOWAIT: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// Tunables of a [`Connection`].
@@ -998,6 +999,14 @@ impl Connection {
         Some(route.revision)
     }
 
+    pub(crate) fn other_active_turns(&self, thread: &str) -> usize {
+        let routes = self.inner.routes.lock();
+        routes
+            .iter()
+            .filter(|(id, route)| id.as_str() != thread && route.active_native.is_some())
+            .count()
+    }
+
     pub(crate) fn native_start_still_active(&self, thread: &str, native: &str) -> bool {
         self.inner
             .routes
@@ -1068,6 +1077,8 @@ impl Connection {
             method,
             params: Some(params),
         }) {
+            #[cfg(test)]
+            LAST_NOWAIT.set(line.clone());
             self.inner.send_line_nowait(line);
         }
     }
@@ -1641,20 +1652,36 @@ async fn handle_response(inner: &Arc<Inner>, id: &RequestId, outcome: Result<&Ra
     }
 }
 
+/// Logs one `thread/archive` when it ends, also when its task is aborted.
+struct ArchiveLog(ThreadIdParams, Instant, bool);
+
+impl Drop for ArchiveLog {
+    fn drop(&mut self) {
+        let Self(ThreadIdParams { thread_id: thread }, started, confirmed) = &*self;
+        tracing::info!(thread, took = ?started.elapsed(), confirmed, "codex thread archive");
+    }
+}
+
 impl Connection {
+    pub(crate) async fn archive_thread(
+        &self,
+        thread_id: String,
+        timeout: Duration,
+    ) -> Result<Value, CodexError> {
+        let mut log = ArchiveLog(ThreadIdParams { thread_id }, Instant::now(), false);
+        let reply = self
+            .request::<_, Value>(client::THREAD_ARCHIVE, &log.0, timeout)
+            .await;
+        log.2 = reply.is_ok();
+        reply
+    }
+
     pub(crate) async fn discard_fork(
         &self,
         thread_id: String,
         timeout: Duration,
     ) -> Result<(), CodexError> {
-        match self
-            .request::<_, serde_json::Value>(
-                client::THREAD_ARCHIVE,
-                &ThreadIdParams { thread_id },
-                timeout,
-            )
-            .await
-        {
+        match self.archive_thread(thread_id, timeout).await {
             Ok(_) => Ok(()),
             Err(CodexError::Rpc { ref error, .. })
                 if [

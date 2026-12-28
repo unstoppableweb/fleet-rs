@@ -140,7 +140,7 @@ async fn scale(n: usize) -> Result<()> {
         }
     }
     let renamed = started.elapsed();
-    worktree::prune(&runner, &fx.mirror, Priority::Interactive).await?;
+    fx.prune().await?;
     let pruned = started.elapsed();
     reaper.wait_idle().await;
     eprintln!(

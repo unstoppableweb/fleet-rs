@@ -148,6 +148,7 @@ pub(crate) struct ClaimedAnswer {
 
 #[derive(Debug)]
 pub(crate) struct SharedState {
+    pub tree_stop: Option<tokio::time::Instant>,
     pub mode: PermissionMode,
     /// Whether the session was created in full access (the only way to be in
     /// it later).
@@ -179,11 +180,13 @@ pub(crate) struct SharedState {
     /// `clientUserMessageId`, so its echo names the turn.
     start_echoes: VecDeque<(TurnId, ItemId)>,
     pub turn: Option<ActiveTurn>,
+    pub interrupt_requested: bool,
+    pub pending_steers: usize,
     pub compact_enqueued: bool,
     pub history_started_turn: Option<TurnId>,
     pub history_closed_turns: VecDeque<TurnId>,
     pub history_native_end: Option<(TurnId, String)>,
-    pub history_refused_turn: Option<TurnId>,
+    pub history_refused_turn: Option<(TurnId, crate::CodexError)>,
     pub unresolved_prompt_count: usize,
     pub pending_start_reply_count: usize,
     pub complete_turn_history: bool,
@@ -256,6 +259,7 @@ impl Shared {
     pub(crate) fn new(mode: PermissionMode, plan_unknown: bool) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(SharedState {
+                tree_stop: None,
                 mode,
                 created_full_access: mode == PermissionMode::FullAccess,
                 model_override: None,
@@ -271,6 +275,8 @@ impl Shared {
                 settled: Vec::new(),
                 start_echoes: VecDeque::new(),
                 turn: None,
+                interrupt_requested: false,
+                pending_steers: 0,
                 compact_enqueued: false,
                 history_started_turn: None,
                 history_closed_turns: VecDeque::new(),
@@ -414,7 +420,11 @@ fn turn_completion(mut info: TurnInfo, buffered: bool) -> TurnCompletion {
                      other httpConnectionFailed responseStreamConnectionFailed responseStreamDisconnected responseTooManyFailedAttempts activeTurnNotSteerable"
         .split_ascii_whitespace();
     let name = code.and_then(|code| names.find(|known| *known == code));
-    let name = name.unwrap_or("unknown");
+    let name = if info.status == TurnStatus::Interrupted && error.is_none() {
+        "none"
+    } else {
+        name.unwrap_or("unknown")
+    };
     let reason = "stream closed before response.completed";
     let stream_closed = error.is_some_and(|err| {
         let message = err.message.as_str();
@@ -440,10 +450,13 @@ fn warn_failed_completion((info, code, status, stream_closed, ..): &TurnCompleti
 }
 
 pub(crate) struct Engine {
+    thread_id: String,
+    last_item: &'static str,
     shared: Arc<Shared>,
     norm: Normalizer,
     ended_system: Option<(TurnId, String)>,
     ended_prompts: HashMap<TurnId, Option<String>>,
+    pub(crate) late_interrupt: Option<String>,
     ended_native: RecentTurnIds,
     compaction_items: HashMap<(String, String, String), bool>,
     unassigned: VecDeque<UnassignedTurn>,
@@ -481,15 +494,19 @@ impl Engine {
     }
 
     pub(crate) fn new(
+        thread_id: &str,
         shared: Arc<Shared>,
         fleet_tools: impl IntoIterator<Item = CompactString>,
         tools_enabled: bool,
     ) -> Self {
         Self {
+            thread_id: thread_id.to_owned(),
+            last_item: "none",
             shared,
             norm: Normalizer::new(fleet_tools),
             ended_system: None,
             ended_prompts: HashMap::new(),
+            late_interrupt: None,
             ended_native: RecentTurnIds::default(),
             compaction_items: HashMap::new(),
             unassigned: VecDeque::new(),
@@ -790,7 +807,15 @@ impl Engine {
         completed: bool,
         out: &mut Vec<EventKind>,
     ) {
-        let matched = completed && self.codex_turn().as_deref() == Some(&turn_id);
+        let matched = self
+            .shared
+            .lock()
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.codex.as_deref() == Some(&turn_id));
+        if matched {
+            self.last_item = "contextCompaction";
+        }
         let key = (thread_id, turn_id, item_id);
         let previous = self.compaction_items.get(&key).copied();
         if previous.is_none() {
@@ -810,12 +835,13 @@ impl Engine {
                     native_id: Some(json!([&key.0, &key.1, &key.2]).to_string().into()),
                     parent: None,
                     order: None,
+                    hosted_message_id: None,
                 },
             });
         }
         self.compaction_items
             .insert(key, completed || previous == Some(true));
-        if matched && previous != Some(true) {
+        if completed && matched && previous != Some(true) {
             self.norm.item_completed(
                 self.turn(),
                 &ThreadItem::ContextCompaction { id: String::new() },
@@ -862,6 +888,27 @@ impl Engine {
             Notification::ItemStarted(event) | Notification::ItemCompleted(event) => {
                 let steer_echo = self.scoped_steer_echo(&event);
                 let item = event.item;
+                self.last_item = match &item {
+                    ThreadItem::UserMessage { .. } => "userMessage",
+                    ThreadItem::AgentMessage { .. } => "agentMessage",
+                    ThreadItem::Plan { .. } => "plan",
+                    ThreadItem::Reasoning { .. } => "reasoning",
+                    ThreadItem::CommandExecution { .. } => "commandExecution",
+                    ThreadItem::FileChange { .. } => "fileChange",
+                    ThreadItem::McpToolCall { .. } => "mcpToolCall",
+                    ThreadItem::DynamicToolCall { .. } => "dynamicToolCall",
+                    ThreadItem::CollabAgentToolCall { .. } => "collabAgentToolCall",
+                    ThreadItem::SubAgentActivity { .. } => "subAgentActivity",
+                    ThreadItem::WebSearch { .. } => "webSearch",
+                    ThreadItem::ImageView { .. } => "imageView",
+                    ThreadItem::ContextCompaction { .. } => "contextCompaction",
+                    ThreadItem::HookPrompt { .. } => "hookPrompt",
+                    ThreadItem::Sleep { .. } => "sleep",
+                    ThreadItem::EnteredReviewMode { .. } => "enteredReviewMode",
+                    ThreadItem::ExitedReviewMode { .. } => "exitedReviewMode",
+                    ThreadItem::FunctionCallOutput { .. } => "functionCallOutput",
+                    ThreadItem::Other => "other",
+                };
                 let from = out.len();
                 self.sync_attached(&item);
                 if completed {
@@ -1200,6 +1247,7 @@ impl Engine {
                 self.echo_owners.insert(fleet);
             }
             if native.is_none() {
+                let first_binding = echoed || !self.echo_owners.contains(&fleet);
                 *native = Some(codex.to_owned());
                 if echoed || self.reply_ids.contains_key(&fleet) {
                     self.replay_history_items(fleet, codex, out);
@@ -1219,6 +1267,8 @@ impl Engine {
                     } else {
                         self.remember_provisional_end(fleet, codex);
                     }
+                } else if first_binding && self.shared.lock().closed {
+                    self.late_interrupt = Some(codex.to_owned());
                 }
             }
             return None;
@@ -1450,9 +1500,10 @@ impl Engine {
         &mut self,
         fleet: TurnId,
         outcome: TurnOutcome,
-        may_have_started: bool,
+        refusal: Option<crate::CodexError>,
         out: &mut Vec<EventKind>,
     ) {
+        let may_have_started = refusal.is_none();
         let ours = {
             let mut st = self.shared.lock();
             let reserved = st
@@ -1468,9 +1519,11 @@ impl Engine {
                 st.plan_sent |= plan_sent;
                 st.proposal_outstanding |= outstanding;
             }
-            if restore.is_some() && !may_have_started {
+            if restore.is_some()
+                && let Some(error) = refusal
+            {
                 st.record_history_closure(fleet);
-                st.history_refused_turn = Some(fleet);
+                st.history_refused_turn = Some((fleet, error));
             }
             restore.is_some()
         };
@@ -1478,7 +1531,7 @@ impl Engine {
             if may_have_started {
                 self.ended_prompts.insert(fleet, None);
             }
-            self.end_active_turn(outcome, !may_have_started, out);
+            self.end_active_turn(outcome, !may_have_started, None, out);
         } else if !may_have_started && self.ended_prompts.get(&fleet).is_some_and(Option::is_none) {
             self.ended_prompts.remove(&fleet);
             self.shared.lock().unresolved_prompt_count = self.ended_prompts.len();
@@ -1518,6 +1571,7 @@ impl Engine {
 
     fn turn_completed(&mut self, mut info: TurnInfo, out: &mut Vec<EventKind>) {
         let mut st = self.shared.lock();
+        info.end_requested = st.interrupt_requested || st.closed || st.tree_stop.is_some();
         if let Some(fleet) = self.ended_prompts.iter().find_map(|(fleet, native)| {
             (native.as_deref() == Some(info.id.as_str())).then_some(*fleet)
         }) {
@@ -1657,7 +1711,8 @@ impl Engine {
                 self.remember_provisional_end(fleet, &info.id);
             }
         }
-        self.end_active_turn(outcome, true, out);
+        let interrupted = (info.status == TurnStatus::Interrupted).then_some(completion);
+        self.end_active_turn(outcome, true, interrupted, out);
     }
 
     /// Remembers a proposed plan of the running plan-mode turn, from a
@@ -1707,13 +1762,22 @@ impl Engine {
     /// Ends the active turn (if any): cancels its approvals, settles open
     /// items when it did not complete normally, and emits exactly one
     /// `TurnEnded`.
-    fn end_active_turn(&mut self, outcome: TurnOutcome, confirmed: bool, out: &mut Vec<EventKind>) {
+    fn end_active_turn(
+        &mut self,
+        outcome: TurnOutcome,
+        confirmed: bool,
+        interrupted: Option<&TurnCompletion>,
+        out: &mut Vec<EventKind>,
+    ) {
         self.proposal = Proposal::default();
         let offer = self.offer.take();
         let shared = Arc::clone(&self.shared);
-        let (active, pending, next) = {
+        let (active, pending, next, requested, steering) = {
             let mut st = shared.lock();
             let Some(mut t) = st.turn.take() else { return };
+            let requested = interrupted.is_none_or(|(info, ..)| info.end_requested);
+            st.interrupt_requested = false;
+            let steering = std::mem::take(&mut st.pending_steers) != 0;
             st.unresolved_prompt_count = self.ended_prompts.len();
             if let Some(native) = t.codex.take() {
                 st.complete_turn_history &= !self.ended_native.insert(native);
@@ -1734,9 +1798,41 @@ impl Engine {
             } else {
                 None
             };
-            (t, pending, next)
+            (t, pending, next, requested, steering)
         };
         let turn = active.fleet;
+        let last_item = std::mem::replace(&mut self.last_item, "none");
+        if let Some((info, code, ..)) = interrupted.filter(|_| !requested) {
+            let compacting = self
+                .compaction_items
+                .iter()
+                .any(|((_, native, _), done)| native == &info.id && !*done);
+            tracing::warn!(
+                thread = %self.thread_id, native_turn = %info.id, fleet_turn = %turn,
+                codex_error_info = code, last_item, steering, compacting,
+                "Codex interrupted the turn without a request from Fleet."
+            );
+            // An item, not an event: the app drops notice events at the next turn.
+            out.push(EventKind::ItemUpserted {
+                item: Item {
+                    id: ItemId::new(),
+                    turn: Some(turn),
+                    body: ItemBody::Notice(Notice {
+                        severity: Severity::Warning,
+                        code: "codex_turn_interrupted".into(),
+                        message: "Codex ended the turn without a request from Fleet.".into(),
+                        limit: None,
+                        compaction: None,
+                    }),
+                    native_id: None,
+                    parent: None,
+                    order: None,
+                    created_at: None,
+                    source: None,
+                    hosted_message_id: None,
+                },
+            });
+        }
         self.item_owners.clear();
         for request in pending {
             out.push(EventKind::ApprovalResolved {
@@ -1780,7 +1876,7 @@ impl Engine {
                 self.ended_prompts.insert(fleet, native);
             }
         }
-        self.end_active_turn(TurnOutcome::Interrupted, false, out);
+        self.end_active_turn(TurnOutcome::Interrupted, false, None, out);
     }
 
     /// The connection / thread is gone. `clean` = we shut it down on purpose.
@@ -1800,7 +1896,7 @@ impl Engine {
             }
         };
         self.unassigned.clear();
-        self.end_active_turn(outcome, confirmed, out);
+        self.end_active_turn(outcome, confirmed, None, out);
         self.shared.lock().closed = true;
     }
 
@@ -1987,6 +2083,8 @@ impl Engine {
                     title,
                     input: json!({
                         "command": c.command,
+                        "environmentId": c.environment_id.filter(|id| id != "local"),
+                        "additionalPermissions": c.additional_permissions,
                         "cwd": c.cwd,
                         "reason": c.reason,
                         "kind": c.kind.as_deref().unwrap_or("command"),
@@ -2012,7 +2110,7 @@ impl Engine {
                         f.reason
                             .clone()
                             .unwrap_or_else(|| "apply file changes".to_owned()),
-                        json!({}),
+                        json!({"changes": "Codex did not send the changes"}),
                     ),
                 };
                 // The approval may cover more than the one patch (`grantRoot`
@@ -2051,7 +2149,8 @@ impl Engine {
                         .reason
                         .clone()
                         .unwrap_or_else(|| "additional permissions".to_owned()),
-                    input: p.permissions.clone(),
+                    input: json!({"permissions":p.permissions, "cwd":p.cwd,
+                        "environmentId":p.environment_id, "reason":p.reason}),
                 };
                 let kind = ApprovalKind::Permissions {
                     requested: p.permissions,
@@ -2095,11 +2194,31 @@ impl Engine {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
+                let meta = e.meta.unwrap_or_default();
+                let prefix = format!("mcp__{}__", e.server_name);
+                let call = self.norm.tool_call(&item);
+                let (tool, args) = match call.filter(|call| call.name.starts_with(&prefix)) {
+                    Some(call) => (Some(&call.name[prefix.len()..]), &call.input),
+                    None => (meta["tool_name"].as_str(), &Value::Null),
+                };
+                let sources = [args, &meta["tool_params"], &meta["tool_params_display"]];
+                let arguments = sources.into_iter().find(|arg| !arg.is_null());
+                let mut input = json!({"messageFromAgent":e.message, "server":e.server_name,
+                    "tool":tool,
+                    "arguments":arguments.unwrap_or(&json!("Codex did not send the arguments"))});
+                // The linked call and the request can disagree: show both.
+                let raw = ["tool_params", "tool_params_display"][usize::from(sources[1].is_null())];
+                for (key, sent) in [("tool", "tool_name"), ("arguments", raw)] {
+                    if !meta[sent].is_null() && meta[sent] != input[key] {
+                        input[format!("{key}InRequest")] = meta[sent].clone();
+                    }
+                }
+                let title = Some(e.message).filter(|text| !text.trim().is_empty());
                 let subject = ApprovalSubject::Tool {
                     name: format!("mcp__{}", e.server_name).into(),
                     tool_kind: ToolKind::Other,
-                    title: e.message,
-                    input: Value::Null,
+                    input,
+                    title: title.unwrap_or_else(|| "MCP tool call".to_owned()),
                 };
                 self.approval(
                     wire,
@@ -2142,11 +2261,17 @@ impl Engine {
                 );
             }
             ServerRequest::LegacyPatchApproval(a) => {
+                let mut changes = Vec::new();
+                for (path, kind) in &a.file_changes {
+                    let diff = kind.get("unified_diff").unwrap_or(&kind["content"]);
+                    let diff = diff.as_str().unwrap_or_default();
+                    changes.push(crate::normalize::change_input(path, kind, diff));
+                }
                 let subject = ApprovalSubject::Tool {
                     name: "apply_patch".into(),
                     tool_kind: ToolKind::Edit,
                     title: a.reason.clone().unwrap_or_else(|| "apply patch".to_owned()),
-                    input: json!({ "reason": a.reason }),
+                    input: json!({"reason": a.reason, "grantRoot": a.grant_root, "changes":changes}),
                 };
                 self.approval(
                     wire,
@@ -2224,7 +2349,7 @@ impl Engine {
         wire: WireId,
         method: &str,
         kind: ApprovalKind,
-        subject: ApprovalSubject,
+        mut subject: ApprovalSubject,
         codex_item: String,
         out: &mut Vec<EventKind>,
         actions: &mut Vec<Action>,
@@ -2243,7 +2368,28 @@ impl Engine {
         };
         let request = RequestId::new();
         let item = self.norm.lookup(&codex_item);
-        let options = kind.options();
+        let mut options = kind.options();
+        if let ApprovalSubject::Tool {
+            input, title, name, ..
+        } = &mut subject
+        {
+            if title.len() > 1024 {
+                title.truncate(title.floor_char_boundary(1021));
+                title.push('…');
+            }
+            let envelope = json!([request, turn, item, name, title, options]);
+            if let Some(cut) = crate::normalize::fit(input, envelope.to_string().len()) {
+                options.retain_mut(|opt| match opt.id.as_str() {
+                    "deny" => true,
+                    "allow_session" => !cut && session_grant(&kind, input, opt).is_some(),
+                    _ => input["! Not shown"]["commandBytes"].is_null(),
+                });
+            } else {
+                *name = "approval".into();
+                "Requested rights too large to show".clone_into(title);
+                options.retain(|opt| opt.id == "deny");
+            }
+        }
         if !codex_item.is_empty() {
             self.norm.awaiting_approval(Some(turn), &codex_item, out);
         }
@@ -2273,6 +2419,51 @@ impl Engine {
     }
 }
 
+// Codex 0.164.0 and 0.177.1: session keys differ by action.
+fn session_grant(kind: &ApprovalKind, input: &mut Value, opt: &mut ApprovalOption) -> Option<()> {
+    let network = &input["networkApprovalContext"];
+    let present = |text: &&str| !text.trim().is_empty();
+    let scope = match kind {
+        ApprovalKind::Command if !network.is_null() => {
+            let host = network["host"].as_str().filter(present)?;
+            opt.label = format!("For this session: allow {host} for any command").into();
+            "Codex does not ask again for this host, for any command."
+        }
+        ApprovalKind::Command if input["kind"] == "command" => {
+            input["command"].as_str().filter(present)?;
+            let cwd = input["cwd"].as_str().filter(present)?;
+            let rights = &input["additionalPermissions"];
+            let net = rights["network"]["enabled"] == true;
+            let extra = match (net, !rights["fileSystem"].is_null()) {
+                (true, true) => " with network and file access",
+                (true, false) => " with network access",
+                (false, true) => " with extra file access",
+                _ => "",
+            };
+            opt.label = format!("For this session: allow this command in {cwd}{extra}").into();
+            "Codex does not ask again for this command in this folder with the same rights. Codex decides what counts as the same command."
+        }
+        ApprovalKind::FileChange if input["grantRoot"].is_null() => {
+            let files = input["changes"].as_array()?;
+            files.first()?;
+            for file in files {
+                file["path"].as_str().filter(present)?;
+            }
+            opt.label = "For this session: allow any later edit of these files".into();
+            "Codex does not ask again for any later edit of these files."
+        }
+        ApprovalKind::Permissions { .. } => {
+            opt.label = "For this session: allow these permissions".into();
+            "Keep these permissions until the session ends"
+        }
+        _ => return None,
+    };
+    let breaks = |ch: char| ch != ' ' && fleet_core::source::clean_label(&ch.to_string()).is_none();
+    (opt.label.chars().count() <= 120 && !opt.label.contains(breaks)).then_some(())?;
+    input["forThisSession"] = json!(scope);
+    Some(())
+}
+
 /// Flips `started` and returns what to announce, if not yet announced.
 fn mark_started(st: &mut SharedState) -> Option<(TurnId, Provenance)> {
     let t = st.turn.as_mut()?;
@@ -2290,9 +2481,10 @@ fn recorded_item(method: &str, events: &[EventKind]) -> bool {
             | notification::ITEM_COMPLETED
             | notification::TURN_PLAN_UPDATED
             | notification::FILE_CHANGE_PATCH_UPDATED
-    ) && events
-        .iter()
-        .any(|event| matches!(event, EventKind::ItemUpserted { .. }))
+    ) && events.iter().any(|event| {
+        matches!(event, EventKind::ItemUpserted { item }
+            if !matches!(item.body, ItemBody::Notice(_)))
+    })
 }
 
 pub(crate) fn notice(severity: Severity, code: &str, message: String) -> EventKind {

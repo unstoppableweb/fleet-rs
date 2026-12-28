@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use fleet_core::Timestamp;
+pub use fleet_core::approval::int;
 use fleet_core::background::{BackgroundKind, BackgroundTask};
 
 use crate::clock::until_next_step;
@@ -14,20 +15,6 @@ const SECOND_MS: u64 = 1_000;
 const MINUTE_MS: u64 = 60 * SECOND_MS;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
-
-/// `1234567` -> `"1,234,567"`.
-#[must_use]
-pub fn int(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
 
 /// `1 background task`, `3 background tasks`.
 #[must_use]
@@ -105,6 +92,16 @@ pub fn utc(ts: Timestamp) -> String {
         rem / 60 % 60,
         rem % 60
     )
+}
+
+pub(crate) fn approval_time(at: Timestamp) -> String {
+    let minutes = at.as_millis().div_euclid(60_000);
+    let (_, month, day) = civil_from_days(minutes.div_euclid(1440));
+    let names = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec";
+    let index = usize::try_from(month - 1).unwrap_or_default();
+    let name = names.split_whitespace().nth(index).unwrap_or_default();
+    let clock = minutes.rem_euclid(1440);
+    format!("{day} {name} {:02}:{:02} UTC", clock / 60, clock % 60)
 }
 
 /// Days since 1970-01-01 -> (year, month, day). Howard Hinnant's algorithm.

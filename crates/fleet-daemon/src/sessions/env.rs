@@ -85,7 +85,8 @@ pub(super) struct Env {
     pub(super) worktrees: Arc<WorktreeService>,
     pub(super) index: Index,
     pub(super) jobs: super::jobs::Pool,
-    pub(super) held_input_pool: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) held_input_pool: Arc<AtomicU64>,
+    pub(super) non_person_held_input_pool: Arc<AtomicU64>,
     pub(super) admission: Admission,
     pub(super) counters: Counters,
     /// Shared best-effort tap for human turn starts.
@@ -97,10 +98,13 @@ pub(super) struct Env {
     pub(super) shutdown_cutoff: OnceLock<tokio::time::Instant>,
     /// Idempotent creates currently executing in this process.
     pub(super) inflight_ops: Mutex<HashSet<OperationId>>,
-    /// Parked sessions whose reopen waits in the delegates' queue for a live
-    /// session (no deadline): a stop of the session cancels the wait instead
-    /// of finding it "starting" for as long as the queue is.
+    /// Sessions whose reopen waits for the store or for a live session: a
+    /// stop of the session cancels the wait instead of finding it "starting".
     pub(super) queued_opens: Mutex<HashMap<SessionId, CancellationToken>>,
+    /// Cut turns that automatic recovery must still continue. `None`: not known yet.
+    pub(super) restart_turns: super::interrupted::RestartTurns,
+    /// The reopens and stops of each session that did not end yet.
+    pub(super) reopen_lines: Mutex<HashMap<SessionId, super::admission::ReopenLine>>,
     tab_reads: Mutex<HashMap<SessionId, Weak<AtomicBool>>>,
     /// The delegation broker's hooks, registered once after construction
     /// (the broker needs the manager, so the manager cannot take it).
@@ -377,6 +381,12 @@ pub struct TestPause<T = ()>(Mutex<HashMap<SessionId, TestPauseArmed<T>>>);
 pub struct ClosePauses {
     pub observed: TestPause,
     pub retrying: TestPause,
+    pub job_inspection: TestPause,
+    pub job_closing: TestPause,
+    pub close_accepted: TestPause,
+    pub job_check: TestPause,
+    pub job_start: Arc<TestPause>,
+    pub job_reply: TestPause<String>,
 }
 
 #[cfg(feature = "test-support")]
@@ -624,6 +634,7 @@ impl Env {
         worktrees: Arc<WorktreeService>,
     ) -> Arc<Self> {
         let limits = deps.limits.current();
+        let jobs = super::jobs::Pool::new(deps.supervisor.clone(), &deps.shutdown);
         Arc::new(Self {
             admission: Admission {
                 live: LivePool::new(limits.max_live_sessions),
@@ -632,12 +643,14 @@ impl Env {
             },
             attachments: crate::attachments::Attachments::new(&deps.paths),
             queued_opens: Mutex::new(HashMap::new()),
+            restart_turns: Mutex::new(Some(HashSet::new())),
+            reopen_lines: Mutex::default(),
             tab_reads: Mutex::default(),
-            jobs: super::jobs::Pool::new(deps.supervisor.clone(), &deps.shutdown),
+            index: Index::with_jobs(jobs.clone()),
+            jobs,
             deps,
             drivers,
             worktrees,
-            index: Index::default(),
             counters: Counters::default(),
             turn_signal_tap: super::TurnSignalTap::default(),
             ingest_tap: super::IngestTap::default(),
@@ -655,6 +668,7 @@ impl Env {
             source_uses: super::source_use::SourceUses::default(),
             unconfirmed_managed_stdio: Mutex::default(),
             held_input_pool: Arc::default(),
+            non_person_held_input_pool: Arc::default(),
             restart_dispatches: Mutex::default(),
             repair_attempts: super::repair::Attempts::default(),
             #[cfg(test)]
@@ -828,7 +842,27 @@ impl Env {
 
     /// Reserves `id` for the caller; `Err` carries what already occupies it.
     pub(super) fn claim(self: &Arc<Self>, id: SessionId) -> Result<Claim, Slot> {
-        let generation = self.index.try_claim(id)?;
+        self.claim_for(id, false)
+    }
+
+    /// The slot of `id`, for a start or a stop. A claim that only writes a notice is waited out,
+    /// until `until` at most, and the slot is read again. So the caller checks the state after it.
+    pub(super) async fn slot(&self, id: SessionId, until: tokio::time::Instant) -> Option<Slot> {
+        loop {
+            let changed = self.index.slot_changed();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let slot = self.index.get(id);
+            if !matches!(&slot, Some(Slot::Opening(claim)) if claim.notice)
+                || tokio::time::timeout_at(until, changed).await.is_err()
+            {
+                return slot;
+            }
+        }
+    }
+
+    pub(super) fn claim_for(self: &Arc<Self>, id: SessionId, notice: bool) -> Result<Claim, Slot> {
+        let generation = self.index.try_claim(id, notice)?;
         Ok(Claim {
             env: Arc::clone(self),
             id,
@@ -867,6 +901,8 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         if self.armed {
+            // A reopen dropped while it waited did not take its entry back.
+            self.env.queued_opens.lock().remove(&self.id);
             self.env.index.release_opening(self.id, &self.generation);
         }
     }

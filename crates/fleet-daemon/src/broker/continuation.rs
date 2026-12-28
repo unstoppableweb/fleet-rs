@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use fleet_core::SessionId;
 use fleet_store::broker_delivery::{
-    EndEvidence, InputOwner, OwnerPhase, OwnerSnapshot, ReopenOwner, ReopenUpdate, WaitingTurn,
-    WakeReservation, Write, owner_snapshot,
+    EndEvidence, InputOwner, OwnerPhase, OwnerSnapshot, PersonWake, ReopenOwner, ReopenUpdate,
+    WaitingTurn, WakeReservation, Write, owner_snapshot,
 };
 use fleet_store::{Store, StoreError, WriteCmd};
 use tokio::sync::{mpsc, oneshot};
@@ -273,15 +273,26 @@ impl Inner {
         attempt: ResumeAttempt,
         source: Option<Continuation<'_>>,
     ) -> ServiceResult<Option<WakeReservation>> {
+        self.claim_wake(attempt, source, None).await
+    }
+
+    pub(super) async fn claim_wake(
+        &self,
+        attempt: ResumeAttempt,
+        source: Option<Continuation<'_>>,
+        person: Option<PersonWake>,
+    ) -> ServiceResult<Option<WakeReservation>> {
         let child = attempt.key.child;
+        let operation = Uuid::now_v7();
         let (proof, end) = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
             let run = state
                 .runs
-                .get(&child)
+                .get_mut(&child)
                 .filter(|run| attempt.can_send(run) && run.admits(source))
                 .ok_or_else(stale)?;
             let grant = run.reservation.as_ref().ok_or_else(stale)?;
+            run.wake_operation = Some(operation);
             (grant.proof(), run.owned_wait)
         };
         let Some(end) = end else {
@@ -291,7 +302,7 @@ impl Inner {
             return Err(stale());
         };
         let wake = WakeReservation {
-            operation: Uuid::now_v7(),
+            operation,
             receiver: child,
             predecessor: end.key,
             waiting: WaitingTurn {
@@ -300,9 +311,13 @@ impl Inner {
             },
             reservation: attempt.reservation,
         };
-        self.write_continuation(Write::ClaimWake { wake, proof })
-            .await
-            .map_err(continuation_error)?;
+        self.write_continuation(Write::ClaimWake {
+            wake,
+            proof,
+            person,
+        })
+        .await
+        .map_err(continuation_error)?;
         Ok(Some(wake))
     }
 
@@ -327,7 +342,7 @@ impl Inner {
             let run = state
                 .runs
                 .get_mut(&session)
-                .filter(|run| run.matches_owner(reserved))
+                .filter(|run| run.matches_owner(reserved) && run.wake_undo.is_none())
                 .ok_or_else(stale)?;
             run.wake_undo = Some(WakeUndo {
                 notify,
@@ -451,6 +466,9 @@ impl Inner {
                 .reopened
                 .filter(|key| key.revision > revision)
                 .map_or(restored, |key| *key);
+            if let Some(retry) = &run.settlement_retry {
+                retry.notify_one();
+            }
             if let Some(outcome) = undo.settlement {
                 run.settlement_pending = false;
                 settlement = Some((outcome, *end));

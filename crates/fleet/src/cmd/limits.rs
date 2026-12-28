@@ -76,7 +76,7 @@ fn after_set(changed: &[LimitInfo]) -> Vec<String> {
         .collect();
     if !pending.is_empty() {
         out.push(format!(
-            "{} applies when fleetd next starts (`fleet daemon restart`)",
+            "{} applies after the person restarts Fleet",
             pending.join(", ")
         ));
     }
@@ -250,7 +250,7 @@ mod tests {
             entry(LimitKey::MaxStarting, 32, Some(16)),
         ]);
         assert_eq!(said.len(), 2);
-        assert!(said[1].starts_with("max_starting applies when fleetd next starts"));
+        assert!(said[1].starts_with("max_starting applies after the person restarts Fleet"));
         assert_eq!(format_value(LimitUnit::Millis, 750), "750 ms");
     }
 }

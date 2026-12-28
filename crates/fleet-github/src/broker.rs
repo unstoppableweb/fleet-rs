@@ -59,6 +59,11 @@ pub struct Github {
     inner: Arc<Inner>,
 }
 
+pub(crate) struct ReadToken {
+    token: Token,
+    generation: u64,
+}
+
 impl fmt::Debug for Github {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Github")
@@ -284,6 +289,38 @@ impl Github {
         self.pace_at(resource, lane, now)
     }
 
+    pub(crate) async fn read_token(&self) -> Result<ReadToken, GithubError> {
+        if self.resolve_auth().await != AuthState::Ready {
+            return Err(GithubError::NotAuthenticated);
+        }
+        let auth = self.inner.auth.lock();
+        Ok(ReadToken {
+            token: auth.token.clone().ok_or(GithubError::NotAuthenticated)?,
+            generation: self.generation(),
+        })
+    }
+
+    pub(crate) async fn read_page(
+        &self,
+        read: &ReadToken,
+        body: Value,
+    ) -> Result<Response, GithubError> {
+        let response = self
+            .request_inner(
+                (Method::POST, self.config().graphql_url.clone()),
+                Some(body),
+                None,
+                Lane::Background,
+                Resource::Graphql,
+                Some(read),
+            )
+            .await;
+        if self.generation() != read.generation {
+            return Err(GithubError::NotAuthenticated);
+        }
+        response
+    }
+
     /// Sends one bounded GitHub request, with auth, cache, quota, pacing and
     /// retries shared by every clone of this handle.
     pub(crate) async fn request(
@@ -294,6 +331,19 @@ impl Github {
         cache_key: Option<String>,
         lane: Lane,
         resource: Resource,
+    ) -> Result<Response, GithubError> {
+        self.request_inner((method, url), body, cache_key, lane, resource, None)
+            .await
+    }
+
+    async fn request_inner(
+        &self,
+        (method, url): (Method, String),
+        body: Option<Value>,
+        cache_key: Option<String>,
+        lane: Lane,
+        resource: Resource,
+        pinned: Option<&ReadToken>,
     ) -> Result<Response, GithubError> {
         if lane == Lane::Background {
             self.inner.admission.check_background(resource)?;
@@ -325,17 +375,19 @@ impl Github {
         let mut unconditional_after_304 = false;
 
         loop {
-            let auth_state = self.resolve_auth().await;
-            if auth_state != AuthState::Ready {
-                return Err(GithubError::NotAuthenticated);
-            }
-            let (token, generation) = {
-                let auth = self.inner.auth.lock();
-                (auth.token.clone(), self.generation())
+            let current;
+            let read = if let Some(read) = pinned {
+                if self.resolve_auth().await != AuthState::Ready
+                    || self.generation() != read.generation
+                {
+                    return Err(GithubError::NotAuthenticated);
+                }
+                read
+            } else {
+                current = self.read_token().await?;
+                &current
             };
-            let Some(token) = token else {
-                return Err(GithubError::NotAuthenticated);
-            };
+            let generation = read.generation;
 
             if lane == Lane::Background {
                 self.inner.admission.check_background(resource)?;
@@ -366,7 +418,7 @@ impl Github {
                     &url,
                     &request_body,
                     cached.as_ref(),
-                    &token,
+                    &read.token,
                     timeout,
                 )
                 .await;
@@ -442,7 +494,9 @@ impl Github {
                 continue;
             }
 
-            self.observe_quota(&raw.headers, resource, Timestamp::now());
+            self.if_current(generation, || {
+                self.observe_quota(&raw.headers, resource, Timestamp::now());
+            });
             if status.is_success()
                 && let Some(key) = etag_key.as_deref()
             {
@@ -472,7 +526,9 @@ impl Github {
                 .then(|| parse_graphql_quota(&parsed))
                 .flatten();
             if let Some(quota) = graphql_quota {
-                self.observe_graphql_quota(quota.snapshot, Timestamp::now());
+                self.if_current(generation, || {
+                    self.observe_graphql_quota(quota.snapshot, Timestamp::now());
+                });
             }
             let remaining = if resource == Resource::Graphql {
                 self.quota_view(Timestamp::now())
@@ -542,7 +598,7 @@ impl Github {
                     None
                 };
                 if let Some(classification) = classification {
-                    self.apply_rate_pause(classification);
+                    self.if_current(generation, || self.apply_rate_pause(classification));
                     let error = GithubError::RateLimited {
                         retry_at: classification.retry_at,
                         secondary: classification.secondary,
@@ -576,10 +632,13 @@ impl Github {
             if status == StatusCode::UNAUTHORIZED {
                 if !authentication_retry {
                     authentication_retry = true;
-                    self.invalidate_authentication();
+                    self.invalidate_authentication(generation);
+                    if pinned.is_some() {
+                        return Err(GithubError::NotAuthenticated);
+                    }
                     continue;
                 }
-                self.reject_authentication();
+                self.reject_authentication(generation);
                 return Err(GithubError::NotAuthenticated);
             }
 
@@ -599,7 +658,7 @@ impl Github {
                     Timestamp::now(),
                 );
                 if let Some(classification) = classification {
-                    self.apply_rate_pause(classification);
+                    self.if_current(generation, || self.apply_rate_pause(classification));
                     let error = GithubError::RateLimited {
                         retry_at: classification.retry_at,
                         secondary: classification.secondary,
@@ -642,6 +701,13 @@ impl Github {
             return Err(GithubError::InvalidResponse(
                 "unexpected GitHub status".into(),
             ));
+        }
+    }
+
+    fn if_current(&self, generation: u64, update: impl FnOnce()) {
+        let _auth = self.inner.auth.lock();
+        if self.generation() == generation {
+            update();
         }
     }
 
@@ -704,9 +770,12 @@ impl Github {
         }
     }
 
-    fn invalidate_authentication(&self) {
+    fn invalidate_authentication(&self, generation: u64) {
         {
             let mut auth = self.inner.auth.lock();
+            if self.generation() != generation {
+                return;
+            }
             auth.token = None;
             auth.state = AuthState::NoToken;
             auth.expires_at = None;
@@ -717,9 +786,12 @@ impl Github {
         self.inner.auth_changed.notify_waiters();
     }
 
-    fn reject_authentication(&self) {
+    fn reject_authentication(&self, generation: u64) {
         {
             let mut auth = self.inner.auth.lock();
+            if self.generation() != generation {
+                return;
+            }
             auth.token = None;
             auth.state = AuthState::Rejected;
             auth.expires_at = Some(Instant::now() + self.inner.config.token_cache);

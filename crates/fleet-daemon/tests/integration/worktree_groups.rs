@@ -1824,7 +1824,7 @@ fn install_blocking_git(dir: &Path) -> TestResult<(PathBuf, PathBuf, PathBuf, Pa
 }
 
 #[cfg(unix)]
-fn install_failing_git(dir: &Path) -> TestResult<PathBuf> {
+pub(super) fn install_failing_git(dir: &Path) -> TestResult<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let real_git = std::env::var_os("PATH")

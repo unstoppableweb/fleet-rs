@@ -180,9 +180,11 @@ impl ProcessBindings {
         })
     }
 
-    fn revoke(&self) {
+    /// Takes back every binding: `again` before the open's next attempt, else for good.
+    pub(super) fn revoke(&self, again: bool) {
         let mut state = self.state.lock();
-        state.active = false;
+        state.active &= again;
+        state.unresolved &= !again;
         let mut sweep = false;
         for (_, mut guard) in state.identities.drain() {
             sweep |= guard.unregister().is_some();
@@ -203,7 +205,7 @@ pub(super) struct ProcessBindingsAdmission(Arc<ProcessBindings>);
 
 impl Drop for ProcessBindingsAdmission {
     fn drop(&mut self) {
-        self.0.revoke();
+        self.0.revoke(false);
     }
 }
 
@@ -278,6 +280,8 @@ pub(super) struct Live {
     /// Live background tasks or a delegate awaiting their native follow-up:
     /// never evicted or idle-parked while set. The row keeps only actual tasks.
     pub(super) background: AtomicBool,
+    /// The last turn of a delegate failed at a usage limit: queued mail waits for its next turn.
+    pub(super) limited: AtomicBool,
     pub(super) jobs_revoked: AtomicBool,
     /// The last background report dropped tasks past the cap: a forced
     /// handoff is refused while set (it would stop work nobody was shown).
@@ -311,6 +315,8 @@ pub(super) struct Live {
     pub(super) caps: Mutex<Option<Capabilities>>,
     /// The plugin selection generations and the harness's plugin lease.
     pub(super) plugins: super::plugins::PluginState,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(super) scopes: crate::ext_scope::Scopes,
     /// The model and reasoning effort the harness runs, which can lag the
     /// row's until the next turn starts (see `sessions::settings`). Only the
     /// actor writes it.
@@ -321,6 +327,7 @@ pub(super) struct Live {
     /// autonomy until the turn ends ([`Live::autonomy`]). Only the actor
     /// writes it.
     pub(super) turn_mode: Mutex<Option<fleet_core::model::PermissionMode>>,
+    pub(super) replay_turn: Mutex<Option<fleet_core::TurnId>>,
     /// The endpoint profile's model renaming (requested model -> upstream
     /// id) as of the open; `None` when the session has no endpoint or the
     /// profile renames nothing. A model switched in place goes through it
@@ -338,6 +345,8 @@ pub(super) struct Live {
 pub(super) struct AcpClose {
     pub(super) mode: CloseMode,
     pub(super) tree_stop_admitted: bool,
+    /// Stops that joined before the harness accepted the close. `None`: it has.
+    pub(super) joined: Option<Vec<Arc<AtomicBool>>>,
     pub(super) result: watch::Sender<Option<ServiceResult<()>>>,
 }
 
@@ -443,14 +452,12 @@ impl Live {
     /// Check for one dedicated process without waiting for a binding update.
     pub(super) fn try_dedicated_root(
         &self,
-        root: crate::ctx::ProcessIdentity,
-    ) -> Result<bool, ToolBusy> {
+    ) -> Result<Option<crate::ctx::ProcessIdentity>, ToolBusy> {
         let state = self.process_bindings.state.try_lock().ok_or(ToolBusy)?;
-        Ok(state.active
-            && !state.pooled
-            && !state.unresolved
-            && state.identities.len() == 1
-            && state.identities.contains_key(&root))
+        if !state.active || state.pooled || state.unresolved || state.identities.len() != 1 {
+            return Ok(None);
+        }
+        Ok(state.identities.keys().next().copied())
     }
 
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {
@@ -530,6 +537,7 @@ impl Live {
             evicting: AtomicBool::new(false),
             mode_edits: Arc::default(),
             background: AtomicBool::new(false),
+            limited: AtomicBool::new(false),
             jobs_revoked: AtomicBool::new(false),
             background_truncated: AtomicBool::new(false),
             native_wait: AtomicBool::new(false),
@@ -539,8 +547,11 @@ impl Live {
             approvals: Mutex::new(Vec::new()),
             caps: Mutex::new(None),
             plugins,
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            scopes: crate::ext_scope::Scopes::default(),
             settings: Mutex::new(settings),
             turn_mode: Mutex::new(None),
+            replay_turn: Mutex::new(None),
             endpoint_models,
             route_digest: None,
             commands: Mutex::new(None),
@@ -609,7 +620,20 @@ impl Live {
     }
 
     pub(super) fn set_phase(&self, phase: Phase) {
+        let _claim = (phase == Phase::Closing).then(|| self.job_claim());
+        self.store_phase(phase);
+    }
+
+    fn store_phase(&self, phase: Phase) {
+        #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+        if phase == Phase::Closing {
+            self.scopes.close();
+        }
         self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    pub(super) fn job_claim(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.process_bindings.credentials.job_claim()
     }
 
     pub(super) fn set_mailbox_close(&self, cause: MailboxClose) {
@@ -669,11 +693,15 @@ impl std::fmt::Debug for Live {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Generation(pub(super) Arc<Notify>);
+pub(crate) struct Generation {
+    pub(super) changed: Arc<Notify>,
+    /// The claim only writes a notice: nothing opens or closes.
+    pub(super) notice: bool,
+}
 
 impl PartialEq for Generation {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.changed, &other.changed)
     }
 }
 
@@ -729,6 +757,7 @@ struct HoldInfo {
 /// The index plus the registry of holds.
 #[derive(Default)]
 pub(super) struct Index {
+    jobs: Option<super::jobs::Pool>,
     map: RwLock<HashMap<SessionId, Slot>>,
     /// Claim count and most recent live generation per session, even after the slot is released.
     claims: Mutex<HashMap<SessionId, (u64, Option<Generation>)>>,
@@ -744,6 +773,31 @@ pub(super) struct Index {
 }
 
 impl Index {
+    pub(super) fn with_jobs(jobs: super::jobs::Pool) -> Self {
+        Self {
+            jobs: Some(jobs),
+            ..Self::default()
+        }
+    }
+
+    fn blocking_job(&self, id: SessionId) -> Option<String> {
+        self.jobs.as_ref()?.blocking_job(id)
+    }
+
+    pub(super) fn begin_close(&self, live: &Live, check_jobs: bool) -> ServiceResult<()> {
+        let _claim = live.job_claim();
+        if check_jobs && let Some(id) = self.blocking_job(live.id) {
+            return Err(ServiceError::conflict(format!(
+                "Job {id} prevents park. Wait for the job to exit, then retry. \
+                 At the time limit, Fleet tries to stop the job. To stop the whole session \
+                 and request that its jobs stop, use fleet session stop {}.",
+                live.id
+            )));
+        }
+        live.store_phase(Phase::Closing);
+        Ok(())
+    }
+
     #[cfg(feature = "test-support")]
     pub(super) fn arm_close_choice_check(&self, id: SessionId) -> oneshot::Receiver<bool> {
         let (send, receive) = oneshot::channel();
@@ -821,12 +875,13 @@ impl Index {
     }
 
     /// Reserves `id` for an operation that must be the only one touching it.
-    pub(super) fn try_claim(&self, id: SessionId) -> Result<Generation, Slot> {
+    pub(super) fn try_claim(&self, id: SessionId, notice: bool) -> Result<Generation, Slot> {
         use std::collections::hash_map::Entry;
         match self.map.write().entry(id) {
             Entry::Occupied(e) => Err(e.get().clone()),
             Entry::Vacant(e) => {
-                let generation = Generation(Arc::new(Notify::new()));
+                let changed = Arc::new(Notify::new());
+                let generation = Generation { changed, notice };
                 e.insert(Slot::Opening(generation.clone()));
                 self.claims.lock().entry(id).or_default().0 += 1;
                 Ok(generation)
@@ -878,7 +933,7 @@ impl Index {
         }
         map.remove(&live.id);
         drop(map);
-        live.generation.0.notify_waiters();
+        live.generation.changed.notify_waiters();
         self.slot_changed.notify_waiters();
     }
 
@@ -967,6 +1022,7 @@ impl Index {
                         l.phase() == Phase::Idle
                             && !l.evicting.load(Ordering::Relaxed)
                             && l.parkable_now()
+                            && self.blocking_job(l.id).is_none()
                     })
                     .min_by_key(|l| l.last_active.load(Ordering::Relaxed))
                     .map(Arc::clone)
@@ -1002,6 +1058,7 @@ impl Index {
                             && !l.evicting.load(Ordering::Relaxed)
                             && l.delegates.load(Ordering::Relaxed) > 0
                             && l.parkable_unpinned()
+                            && self.blocking_job(l.id).is_none()
                     })
                     .min_by_key(|l| {
                         (
@@ -1055,6 +1112,7 @@ impl Index {
                     if l.delegates.load(Ordering::Relaxed) == 0
                         && l.resumable.load(Ordering::Relaxed)
                         && !l.background.load(Ordering::Relaxed)
+                        && self.blocking_job(l.id).is_none()
                         && !l.handle.parkable()
                         && now_ms.saturating_sub(l.last_active.load(Ordering::Relaxed))
                             < settling_ms =>
@@ -1096,22 +1154,20 @@ impl Index {
     }
 
     /// Idle sessions inactive since before `cutoff_ms` that can be parked,
-    /// each claimed. O(live).
-    pub(super) fn idle_candidates(&self, cutoff_ms: i64) -> Vec<EvictionClaim> {
-        self.map
-            .read()
-            .values()
-            .filter_map(|s| match s {
-                Slot::Live(l) => Some(l),
-                Slot::Opening(_) => None,
-            })
-            .filter(|l| {
+    /// each checked and claimed only when the iterator reaches it: until then
+    /// the reclaimer can evict it. O(live).
+    pub(super) fn idle_candidates(&self, cutoff_ms: i64) -> impl Iterator<Item = EvictionClaim> {
+        // Weak: a slow pass must not keep the handle of a session that ended.
+        let live: Vec<_> = self.live_snapshot().iter().map(Arc::downgrade).collect();
+        live.into_iter()
+            .filter_map(|l| l.upgrade())
+            .filter(move |l| {
                 l.phase() == Phase::Idle
                     && l.last_active.load(Ordering::Relaxed) <= cutoff_ms
                     && l.parkable_now()
+                    && self.blocking_job(l.id).is_none()
             })
-            .filter_map(EvictionClaim::take)
-            .collect()
+            .filter_map(|l| EvictionClaim::take(&l))
     }
 
     // ---- holds -----------------------------------------------------------
@@ -1237,7 +1293,7 @@ mod tests {
 
         // Revoking sweeps with the binding state lock released.
         DURING_LIVENESS.sync_scope(make_probe(), || {
-            bindings.revoke();
+            bindings.revoke(false);
         });
         assert_eq!(receive.try_recv().unwrap(), (false, 0));
     }
@@ -1352,7 +1408,7 @@ mod tests {
         let plugins = super::super::plugins::PluginState::inert(
             crate::plugins::PluginLease::detached(store, "test"),
         );
-        let generation = index.try_claim(id).unwrap();
+        let generation = index.try_claim(id, false).unwrap();
         let live = Arc::new(Live::new(
             session,
             generation,
@@ -1372,6 +1428,24 @@ mod tests {
         live.set_phase(Phase::Idle);
         assert!(index.promote(id, Arc::clone(&live)));
         live
+    }
+
+    #[test]
+    fn park_takes_the_job_claim_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::default();
+        let live = idle_live(&index, dir.path());
+        let (send, done) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            index.begin_close(&live, true).unwrap();
+            send.send(live.phase()).unwrap();
+        });
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Phase::Closing
+        );
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1407,17 +1481,17 @@ mod tests {
             index.pick_victim().is_none(),
             "claimed: nobody else may take it"
         );
-        assert!(index.idle_candidates(i64::MAX).is_empty());
+        assert!(index.idle_candidates(i64::MAX).next().is_none());
 
         // The attempt ends however it likes (refused, timed out, cancelled):
         // dropping the claim is all it takes.
         drop(claim);
         let again = index.pick_victim().expect("candidate again");
         drop(again);
-        let scan = index.idle_candidates(i64::MAX);
+        let scan: Vec<_> = index.idle_candidates(i64::MAX).collect();
         assert_eq!(scan.len(), 1);
         assert!(
-            index.idle_candidates(i64::MAX).is_empty(),
+            index.idle_candidates(i64::MAX).next().is_none(),
             "claimed by the scan"
         );
         assert!(index.pick_victim().is_none());
@@ -1433,10 +1507,12 @@ mod tests {
 
         live.background.store(true, Ordering::Relaxed);
         assert!(index.pick_victim().is_none());
-        assert!(index.idle_candidates(i64::MAX).is_empty());
+        assert!(index.idle_candidates(i64::MAX).next().is_none());
         live.background.store(false, Ordering::Relaxed);
 
+        let mut pass = index.idle_candidates(i64::MAX);
         live.set_phase(Phase::Busy);
+        assert!(pass.next().is_none(), "checked when the pass reaches it");
         assert!(index.pick_victim().is_none());
         live.set_phase(Phase::Idle);
 
@@ -1478,11 +1554,11 @@ mod tests {
     fn claims_are_exclusive_and_release_only_openings() {
         let index = Index::default();
         let id = SessionId::new();
-        let generation = index.try_claim(id).unwrap();
-        assert!(matches!(index.try_claim(id), Err(Slot::Opening(_))));
+        let generation = index.try_claim(id, false).unwrap();
+        assert!(matches!(index.try_claim(id, false), Err(Slot::Opening(_))));
         index.release_opening(id, &generation);
         assert!(index.get(id).is_none());
-        let current = index.try_claim(id).unwrap();
+        let current = index.try_claim(id, false).unwrap();
         index.release_opening(id, &generation);
         assert!(matches!(index.get(id), Some(Slot::Opening(owner)) if owner == current));
     }

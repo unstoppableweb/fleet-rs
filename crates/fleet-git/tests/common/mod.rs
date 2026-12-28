@@ -119,6 +119,18 @@ impl Fixture {
     pub fn path(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
+
+    pub async fn prune(&self) -> Result<()> {
+        self.runner
+            .run_mut(
+                &self.mirror,
+                fleet_git::GitCall::new(["worktree", "prune"])
+                    .git_dir(&self.mirror)
+                    .priority(Priority::Interactive),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 /// Source repo (`main`) cloned into a mirror through `clone_mirror`.

@@ -178,7 +178,12 @@ impl Authority {
 #[must_use]
 pub fn authority(body: &RequestBody) -> Authority {
     use RequestBody as R;
+    use fleet_protocol::request::ExtensionAction;
     match body {
+        R::RunExtension(request) => match request.action {
+            ExtensionAction::List | ExtensionAction::Tools { .. } => Authority::Read,
+            ExtensionAction::Call { .. } => Authority::Change,
+        },
         R::StartMcpSignIn { .. }
         | R::WaitMcpSignIn { .. }
         | R::FinishMcpSignIn { .. }
@@ -216,6 +221,8 @@ pub fn authority(body: &RequestBody) -> Authority {
             Authority::Person(PersonOnly::Code)
         }
         R::AddPlugin { .. }
+        | R::ListExtensionApprovals { .. }
+        | R::EditExtensionApproval { .. }
         | R::RemovePlugin { .. }
         | R::AddMarketplace { .. }
         | R::UpdatePlugin { .. }
@@ -224,7 +231,9 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::ApplyImport { .. }
         | R::SetClaudeSettingSources { .. } => Authority::Person(PersonOnly::Code),
         R::Shutdown
+        | R::CopyStore
         | R::DiscardStagedUploads { .. }
+        | R::DismissPlan { .. }
         | R::RepairCompactionMarker { .. }
         | R::SetOnRestart { .. }
         | R::SetUsageResume { .. }
@@ -246,11 +255,15 @@ pub fn authority(body: &RequestBody) -> Authority {
         | R::RunTool { .. }
         | R::ListSessionMcpServers
         | R::CallSessionMcpTool(_)
+        | R::GithubPrView { .. }
         | R::GetSession { .. }
         | R::BackgroundJob {
-            action: fleet_protocol::request::BackgroundAction::Get { .. },
+            action:
+                fleet_protocol::request::BackgroundAction::Get { .. }
+                | fleet_protocol::request::BackgroundAction::List,
             ..
         }
+        | R::BackgroundCommand(fleet_protocol::request::BackgroundCommand::Get(_))
         | R::GetSessionUsage { .. }
         | R::GetTranscript { .. }
         | R::OpenSession { .. }
@@ -310,6 +323,7 @@ pub fn authority(body: &RequestBody) -> Authority {
             action: fleet_protocol::request::BackgroundAction::Start { .. },
             ..
         }
+        | R::BackgroundCommand(_)
         | R::UpdateSession { .. }
         | R::UpdateSessionSettings { .. }
         | R::UpdateSessionEndpoint { .. }
@@ -433,6 +447,10 @@ pub fn enforce(
 ) -> ServiceResult<Admitted> {
     if matches!(caller, Caller::Remote(_)) {
         let refused = match authority {
+            _ if method == "run_extension" => Some((
+                "refused: remote extension",
+                "Remote Control may not call `run_extension`.".to_owned(),
+            )),
             Authority::Read if !REMOTE_READS.contains(&method) => Some((
                 "refused: remote read",
                 format!(
@@ -558,6 +576,8 @@ fn refusal(method: &str, why: PersonOnly, caller: &Caller) -> String {
         PersonOnly::Lifecycle if method == "discard_staged_uploads" => {
             "removes unsent staged uploads"
         }
+        PersonOnly::Lifecycle if method == "copy_store" => "copies everything that Fleet stores",
+        PersonOnly::Lifecycle if method == "dismiss_plan" => "dismisses a person's pending plan",
         PersonOnly::Lifecycle => "stops the daemon, or changes how it resumes sessions on its own",
         PersonOnly::NativeBinding => "confirms a saved ACP native binding",
         PersonOnly::DeliveryInspection => {

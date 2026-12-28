@@ -1,7 +1,7 @@
 //! Controlling delegates and messaging peers: `fleet_delegate_message`,
 //! `fleet_delegate_stop`, `fleet_send_message`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -14,9 +14,12 @@ use fleet_core::{Change, SessionId};
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::StopScope;
 use fleet_store::WriteCmd;
-use fleet_store::broker_delivery::{GenerationId, GenerationState, Write, generation};
+use fleet_store::broker_delivery::{
+    GenerationId, GenerationState, Write, generation, held_followups,
+};
 use parking_lot::MutexGuard;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::Inner;
 use super::args::{
@@ -33,9 +36,18 @@ use crate::error::{ServiceError, ServiceResult, UnsentCause};
 pub(super) static FAIL_DISCARD_HELD: std::sync::LazyLock<crate::test_gate::FailOnce> =
     std::sync::LazyLock::new(crate::test_gate::FailOnce::default);
 
+async fn fail_held(store: fleet_store::Store, followups: Vec<Uuid>) {
+    let fail = |id| WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(id)));
+    let batch = WriteCmd::Batch(followups.into_iter().map(fail).collect());
+    if let Err(error) = store.write(batch).await {
+        tracing::warn!(%error, "Could not record the unsent follow-up.");
+    }
+}
+
 /// The refusal of a message to a stopped delegate.
 const STOPPED_DELEGATE: &str =
     "that delegate was stopped and cannot take messages; start a new one with fleet_delegate";
+const ENDING_RUN: &str = "Not sent: this run is ending. Send it again when its result is there.";
 
 /// The model and effort a delegate will run after a message changed them.
 struct Applied {
@@ -160,6 +172,11 @@ impl Inner {
         self.gates.message.pause(child).await;
         if restart.is_none() {
             self.check_message_reach(caller, &processes, child).await?;
+            // A new run would make recovery refuse the continuation.
+            let has_run = self.state.lock().runs.contains_key(&child);
+            if let Some(refusal) = self.sessions.restart_refusal(child).filter(|_| !has_run) {
+                return Err(ToolError::from(refusal).retryable());
+            }
         }
         if let Some(row) = &row {
             crate::sessions::check_wait_expiry(&self.deps.store, child).await?;
@@ -251,6 +268,9 @@ impl Inner {
         let queued: Result<_, ToolError> = async {
             let (mut st, current) = self.followup_snapshot(child).await?;
             st.check_followup(child)?;
+            if restart.is_none() {
+                self.check_caller_live(caller)?;
+            }
             let rec = current.as_ref().unwrap_or(&rec);
             if restart.is_some() && st.runs.contains_key(&child) {
                 return Err(ToolError::conflict(
@@ -266,12 +286,24 @@ impl Inner {
                 .trees
                 .get(&rec.root)
                 .is_some_and(|t| t.running >= cap || !t.queue.is_empty());
+            // A turn that the agent started itself counts as a turn of the run.
+            let row = self.sessions.live_row(child);
+            let own_turn = row.is_some_and(|row| row.state.is_busy());
             let snapshot = st.runs.get(&child).map(|r| {
+                let ending = r.settling || r.pending_end.is_some();
+                // A start with its slot works, too, before its worker says so.
+                let works = own_turn
+                    || r.reservation.is_some()
+                    || r.queued_followup.is_some() && if_busy == IfBusy::Reject;
                 (
                     r.rec.generation,
                     r.rec.status,
-                    r.rec.phase,
-                    r.settling,
+                    match r.rec.phase {
+                        DelegationPhase::Idle if works && !ending => DelegationPhase::Running,
+                        phase => phase,
+                    },
+                    // A message does not go before one that is held.
+                    r.settling || r.pending_end.is_none() && r.queued_followup.is_some(),
                     r.reservation.is_some(),
                 )
             });
@@ -281,7 +313,7 @@ impl Inner {
                 generation,
                 status,
                 phase,
-                settling,
+                waits_behind,
                 holds_slot,
             )) = snapshot
             {
@@ -329,9 +361,12 @@ impl Inner {
                             Delivery::BehindRun
                         }
                     }
-                    DelegationPhase::Idle if settling => {
+                    DelegationPhase::Idle if waits_behind => {
                         st.hold_followup(child, caller, &text, caps, authority.clone())?;
                         Delivery::BehindRun
+                    }
+                    DelegationPhase::Idle if st.runs[&child].pending_end.is_some() => {
+                        return Err(ToolError::conflict(ENDING_RUN).retryable());
                     }
                     // Waiting for its own delegates: continue the run.
                     DelegationPhase::Idle => {
@@ -538,7 +573,7 @@ impl Inner {
             Delivery::BehindRun => {
                 out["delivery"] = json!("queued_behind_current_run");
                 out["note"] = json!(
-                    "it will start the next run (generation) when the current one ends, and you will get a completion notice for each"
+                    "it starts after the turn that runs now, in this run if it is still open, else in the next run (generation); you will get a completion notice for each run"
                 );
                 out["status"] = json!(status.as_str());
                 out["phase"] = json!(phase.as_str());
@@ -560,33 +595,78 @@ impl Inner {
                         out["waiting_on"] = json!(DelegationWait::TreeConcurrency.limit());
                         out["queue_position"] = json!(p);
                     }
-                    None => out["delivery"] = json!("started"),
+                    None => out["delivery"] = json!("starting"),
                 }
             }
         }
         Ok(out)
     }
 
-    pub(super) fn report_unsent_followups(
-        &self,
-        authority: Option<&crate::reach::QueuedAuthority>,
-    ) {
-        let Some(authority) = authority.filter(|authority| !authority.followups.is_empty()) else {
+    /// A stop of `child` takes the messages that wait behind its run and in
+    /// the queue of its tree, so that nothing starts a run with them later,
+    /// and tells the senders. Whether one waited in the queue.
+    pub(super) fn drop_waiting_messages(&self, st: &mut State, child: SessionId) -> bool {
+        if let Some((_, _, Some(authority))) = st.take_followup(child) {
+            self.report_unsent(st, child, &authority.followups);
+        }
+        let queued = st.take_queued_message(child);
+        if let Some(job) = &queued {
+            self.report_unsent(st, child, job.followups());
+        }
+        queued.is_some()
+    }
+
+    /// Tells the senders of `followups` that `child` does not get them, and
+    /// names them in the answer of a `fleet_delegate_stop` that runs.
+    pub(super) fn report_unsent(&self, st: &State, child: SessionId, followups: &[Uuid]) {
+        if followups.is_empty() {
             return;
-        };
-        let batch = WriteCmd::Batch(
-            authority
-                .followups
-                .iter()
-                .map(|id| WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(*id))))
-                .collect(),
-        );
+        }
+        if let Some(answer) = st.stop_answers.get(&child).and_then(Weak::upgrade) {
+            answer.lock().extend(followups);
+        }
+        tokio::spawn(fail_held(self.deps.store.clone(), followups.to_vec()));
+    }
+
+    /// Tells the senders of `followups` that a failed start did not take them,
+    /// and names the still-held ones in any running `fleet_delegate_stop` answer.
+    pub(super) fn fail_unsent(self: &Arc<Self>, child: SessionId, followups: &[Uuid]) {
+        if let Some(&until) = followups.iter().max()
+            && !self.closing()
+        {
+            tokio::spawn(Arc::clone(self).report_held(child, until, Some(followups.to_vec())));
+        }
+    }
+
+    /// The same for the messages that came until now and are on their way to
+    /// the harness: neither the run nor the queue has them.
+    pub(super) fn tell_held(self: &Arc<Self>, child: SessionId) {
+        tokio::spawn(Arc::clone(self).report_held(child, Uuid::now_v7(), None));
+    }
+
+    async fn report_held(self: Arc<Self>, child: SessionId, until: Uuid, only: Option<Vec<Uuid>>) {
+        // At a shutdown the next start tells the senders.
+        if self.closing() {
+            return;
+        }
         let store = self.deps.store.clone();
-        tokio::spawn(async move {
-            if let Err(error) = store.write(batch).await {
-                tracing::warn!(%error, "Could not record the unsent follow-up.");
-            }
+        let held = store.read(move |conn| held_followups(conn, child, until));
+        let mut held = held.await.unwrap_or_else(|error| {
+            tracing::warn!(%child, %error, "Could not read the unsent follow-ups.");
+            Vec::new()
         });
+        if let Some(only) = &only {
+            held.retain(|id| only.contains(id));
+        }
+        if held.is_empty() {
+            return;
+        }
+        // Before the write: a stop that reads the store after it finds none.
+        let answer = (self.state.lock().stop_answers.get(&child)).and_then(Weak::upgrade);
+        if let Some(answer) = answer {
+            answer.lock().extend(&held);
+        }
+        fail_held(store, held).await;
     }
 
     async fn discard_held_followup(
@@ -694,6 +774,7 @@ impl Inner {
                     .await
                     .floor
                     .unwrap_or(PermissionMode::Plan);
+                inner.check_caller_live(caller)?;
                 if theirs.within(mine) {
                     inner.state.lock().check_followup(to)
                 } else {
@@ -902,13 +983,24 @@ impl Inner {
         // `stopped_by_parent` (no session yet) or stops the session that came
         // up, with this scope (`run_spawn`). Its session is not stopped from
         // here: it may still be opening, which a plain stop refuses.
+        let unsent;
+        let asked = Uuid::now_v7();
         let (was_queued, starting) = {
             let st = &mut *self.state.lock();
+            st.stop_answers
+                .retain(|_, answer| answer.strong_count() > 0);
+            let answer = st.stop_answers.entry(child).or_default();
+            unsent = answer.upgrade().unwrap_or_default();
+            *answer = Arc::downgrade(&unsent);
             let queued = st
                 .runs
                 .get(&child)
                 .is_some_and(|r| r.rec.phase == DelegationPhase::Queued);
-            let taken = queued && st.take_queued(rec.root, child).is_some();
+            let job = queued.then(|| st.take_queued(rec.root, child)).flatten();
+            if let Some(job) = &job {
+                self.report_unsent(st, child, job.followups());
+            }
+            let taken = job.is_some();
             let waiting = st.runs.get(&child).is_some_and(|r| r.live_ticket.is_some());
             let spawning = if taken {
                 None
@@ -927,7 +1019,17 @@ impl Inner {
                 s.cancel_for_stop(child, &mut st.intents);
                 waiting
             });
+            if starting.is_some() {
+                self.drop_waiting_messages(st, child);
+            }
             (taken, starting)
+        };
+        let unsent = async || {
+            Arc::clone(self).report_held(child, asked, None).await;
+            let mut ids = unsent.lock().clone();
+            ids.sort_unstable();
+            ids.dedup();
+            Some(ids).filter(|ids| !ids.is_empty())
         };
         if was_queued {
             self.settle_stopped_queue(
@@ -944,6 +1046,7 @@ impl Inner {
                 "stopped": true,
                 "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
                 "was_queued": waiting,
+                "unsent_followups": unsent().await,
             }));
         }
 
@@ -960,16 +1063,19 @@ impl Inner {
                 row.state,
                 SessionState::Stopped | SessionState::Failed { .. }
             ) {
-                self.state
-                    .lock()
-                    .note_intent(child, "stopped_by_parent", silent);
+                let mut st = self.state.lock();
+                st.note_intent(child, "stopped_by_parent", silent);
             }
             let stop_scope = match scope {
                 ScopeArg::Session => StopScope::Session,
                 ScopeArg::Tree => StopScope::Tree,
             };
             if let Err(e) = self.sessions.stop_scoped(child, stop_scope).await {
+                #[cfg(test)]
+                self.gates.stop_refused.pause(child).await;
                 self.state.lock().intents.remove(&child);
+                // With the intent, the line refused the person who held it back.
+                self.resume_held(child);
                 return Err(e.into());
             }
         } else if !was_queued && !rec.status.is_terminal() {
@@ -985,6 +1091,7 @@ impl Inner {
             "stopped": true,
             "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
             "was_queued": was_queued,
+            "unsent_followups": unsent().await,
         }))
     }
 
@@ -1080,7 +1187,6 @@ impl Inner {
             ));
         }
 
-        let input = || mail_input(&me.id, &text);
         // Checked again where the message is delivered (an idle turn's start,
         // or a steer), with the processes captured above.
         let authority = crate::reach::QueuedAuthority {
@@ -1091,12 +1197,18 @@ impl Inner {
         };
         let guard = self.peer_guard(caller, processes, to);
         let wake = args.wake.unwrap_or(true) && target.parent.is_none();
+        if (wake || target.state != SessionState::Parked)
+            && let Some(refusal) = self.sessions.restart_refusal(to)
+        {
+            return Err(ToolError::from(refusal).retryable());
+        }
         let mut note = None;
         let delivery = match target.state {
             // A parked top-level session is resumed as an explicit send resumes
             // it (same guard) unless `wake: false`; a parked delegate is held.
             SessionState::Parked if !wake => {
-                self.hold_for_parked(&target, me.id, &text, &authority)?
+                self.hold_for_parked(&target, me.id, &text, &authority)
+                    .await?
             }
             SessionState::Idle | SessionState::Parked => {
                 #[cfg(test)]
@@ -1106,11 +1218,12 @@ impl Inner {
                     .send_turn_with_dispatch_fence(
                         &launch_ctx(self),
                         to,
-                        input(),
+                        mail_input(&me.id, &text),
                         Provenance::Agent { from: me.id },
                         Some(Arc::clone(&guard)),
                         None,
                         wake,
+                        Some(crate::sessions::Waits(None)),
                     )
                     .await
                 {
@@ -1123,6 +1236,13 @@ impl Inner {
                             && e.unsent_cause != Some(UnsentCause::WakeOpenRefused) =>
                     {
                         return Err(e.into());
+                    }
+                    Err(e) if e.message == crate::sessions::RESTART_REFUSAL => {
+                        return Err(ToolError::from(e).retryable());
+                    }
+                    Err(mut e) if e.unsent_cause == Some(UnsentCause::SettingsRefused) => {
+                        e.message = format!("Not sent. Send it again later. {}", e.message);
+                        return Err(ToolError::from(e).retryable());
                     }
                     // A definite refusal follows the state read again, not the first read.
                     Err(e) => {
@@ -1154,10 +1274,20 @@ impl Inner {
                                     )
                                 }
                             });
-                            self.hold_for_parked(&target, me.id, &text, &authority)?
-                        } else if current.state.is_live() && e.code == ErrorCode::Conflict {
-                            self.deliver_to_busy(&target, me.id, &text, input(), &guard, &authority)
+                            self.hold_for_parked(&target, me.id, &text, &authority)
                                 .await?
+                        } else if current.state.is_live() && e.code == ErrorCode::Conflict {
+                            self.deliver_to_busy(
+                                &target,
+                                me.id,
+                                &text,
+                                args.next_turn,
+                                &guard,
+                                &authority,
+                            )
+                            .await?
+                        } else if e.unsent_cause == Some(UnsentCause::Shutdown) {
+                            return Err(ToolError::shutting_down());
                         } else {
                             return Err(e.into());
                         }
@@ -1165,7 +1295,7 @@ impl Inner {
                 }
             }
             _ => {
-                self.deliver_to_busy(&target, me.id, &text, input(), &guard, &authority)
+                self.deliver_to_busy(&target, me.id, &text, args.next_turn, &guard, &authority)
                     .await?
             }
         };
@@ -1182,14 +1312,40 @@ impl Inner {
     }
 
     /// Holds a message for a parked recipient until its next turn starts.
-    fn hold_for_parked(
+    async fn hold_for_parked(
         &self,
         target: &fleet_core::model::Session,
         from: SessionId,
         text: &str,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
-        let mut st = self.state.lock();
+        // A session that ends empties its queue one time. After that no message may come in.
+        let mut looks = 0..8;
+        let mut st = loop {
+            if looks.next().is_none() {
+                return Err(ToolError::conflict("not sent: busy, try again").retryable());
+            }
+            let ends = self.state.lock().terminal_epoch;
+            let row = self.sessions.get_optional(target.id).await;
+            let row =
+                row.map_err(|_| ToolError::read_unavailable("the recipient's session state"))?;
+            let over = |state| matches!(state, SessionState::Stopped | SessionState::Failed { .. });
+            if row.is_none_or(|row| row.hidden || over(row.state)) {
+                return Err(ToolError::conflict("not sent: that session has ended"));
+            }
+            #[cfg(test)]
+            self.gates.peer_conflict_read.pause(target.id).await;
+            let st = self.state.lock();
+            if st.terminal_epoch == ends {
+                break st;
+            }
+        };
+        // Held mail does not survive a restart. All mail of agents comes through here.
+        if self.closing() {
+            return Err(ToolError::shutting_down());
+        }
+        self.check_caller_live(from)?;
+        self.worktrees.check_mail_target(target)?;
         st.push_mail(
             target.id,
             Mail {
@@ -1203,27 +1359,31 @@ impl Inner {
         Ok("held_until_next_turn")
     }
 
-    /// A busy recipient: steer when its agent can be steered, else queue the
+    /// A busy recipient: steer by default when supported, else queue the
     /// message behind its turn.
     async fn deliver_to_busy(
         self: &Arc<Self>,
         target: &fleet_core::model::Session,
         from: SessionId,
         text: &str,
-        input: TurnInput,
+        next_turn: bool,
         guard: &crate::reach::SendGuard,
         authority: &crate::reach::QueuedAuthority,
     ) -> Result<&'static str, ToolError> {
-        let can_steer = self.drivers.get(target.harness.kind).is_some_and(|d| {
-            d.capabilities(target.harness.agent.as_deref())
-                .steer_mid_turn
-        });
-        if can_steer {
+        #[cfg(test)]
+        self.gates.peer_sending.pause(target.id).await;
+        if !next_turn
+            && self.drivers.get(target.harness.kind).is_some_and(|driver| {
+                driver
+                    .capabilities(target.harness.agent.as_deref())
+                    .steer_mid_turn
+            })
+        {
             match self
                 .sessions
                 .steer_guarded(
                     target.id,
-                    input,
+                    mail_input(&from, text),
                     Provenance::Agent { from },
                     Some(Arc::clone(guard)),
                 )
@@ -1236,19 +1396,7 @@ impl Inner {
                 Err(_) => return Err(unknown_peer_outcome()),
             }
         }
-        {
-            let mut st = self.state.lock();
-            st.push_mail(
-                target.id,
-                Mail {
-                    from,
-                    text: text.to_owned(),
-                    authority: Some(authority.clone()),
-                },
-                Caps::of(&self.limits()),
-            )?;
-            self.interest_changed(&st, target.id);
-        }
+        self.hold_for_parked(target, from, text, authority).await?;
         // It may have gone idle while we queued.
         self.after_idle(target.id);
         Ok("queued")

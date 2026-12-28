@@ -264,7 +264,7 @@ async fn project_removal_checks_approvals_at_write_time() {
 
     let rig = rig().await;
     let kernel = &rig.kernel;
-    let id = rig.project;
+    let (id, force) = (rig.project, false);
     let mut ctx = RequestCtx::internal();
     ctx.caller = Caller::Session(SessionCaller {
         session: Some(fleet_core::SessionId::new()),
@@ -292,18 +292,21 @@ async fn project_removal_checks_approvals_at_write_time() {
             .await;
             release.send(()).unwrap();
         };
-        tokio::join!(kernel.handle(&ctx, R::RemoveProject { id }), queued).0
+        tokio::join!(kernel.handle(&ctx, R::RemoveProject { id, force }), queued).0
     };
     let (saved, result) = tokio::join!(store.write_fork(approve, fence, None), remove);
     saved.unwrap();
     let denied = fleet_protocol::ErrorCode::Unauthorized;
     assert_eq!(result.unwrap_err().code, denied);
-    let retry = kernel.handle(&ctx, R::RemoveProject { id }).await;
+    let retry = kernel.handle(&ctx, R::RemoveProject { id, force }).await;
     assert_eq!(retry.unwrap_err().code, denied);
     let plugins = &kernel.deps.plugins;
     assert_eq!(plugins.project_selection(id).await.unwrap(), record);
     ctx.caller = Caller::Person;
-    kernel.handle(&ctx, R::RemoveProject { id }).await.unwrap();
+    kernel
+        .handle(&ctx, R::RemoveProject { id, force })
+        .await
+        .unwrap();
     let empty = SelectionRecord::default();
     assert_eq!(plugins.project_selection(id).await.unwrap(), empty);
 }
@@ -340,6 +343,44 @@ async fn delete_project_before_write<T>(rig: &Rig, write: impl Future<Output = T
         None
     );
     result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unchanged_project_selection_requires_a_current_owner() {
+    use fleet_core::plugins::{ExtensionChange, SelectionRecord};
+    use fleet_daemon::plugins::SelectionChange;
+    use fleet_store::WriteCmd;
+
+    let rig = rig().await;
+    let project = rig.project;
+    let plugins = &rig.kernel.deps.plugins;
+    let changes = [
+        SelectionChange::Replace(PluginSelection::default()),
+        SelectionChange::Patch(PluginPatch {
+            extensions: vec![ExtensionChange::Disable { id: "notes".into() }],
+            ..Default::default()
+        }),
+    ];
+    for change in changes.clone() {
+        let saved = plugins
+            .change_project_selection(project, change)
+            .await
+            .unwrap();
+        assert_eq!(saved, SelectionRecord::default());
+    }
+    rig.kernel
+        .deps
+        .store
+        .write(WriteCmd::DeleteProject(project))
+        .await
+        .unwrap();
+    for change in changes {
+        let result = plugins.change_project_selection(project, change).await;
+        assert_eq!(
+            result.unwrap_err().code,
+            fleet_protocol::ErrorCode::Conflict
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

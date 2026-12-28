@@ -67,12 +67,17 @@ pub struct RequestMeta {
     /// Accept a held reply for this send.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hold_if_busy: bool,
+    /// Explicitly hold a busy send for the next turn on any harness.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub next_turn: bool,
     /// Use this key only on the delegate send path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegate_fallback_key: Option<CompactString>,
     /// Return a `SessionCreated` receipt from `create_session`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub include_initial_turn: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_removal_warning: bool,
 }
 
 impl RequestMeta {
@@ -83,8 +88,10 @@ impl RequestMeta {
             && self.deadline_ms.is_none()
             && self.trace_id.is_none()
             && !self.hold_if_busy
+            && !self.next_turn
             && self.delegate_fallback_key.is_none()
             && !self.include_initial_turn
+            && !self.include_removal_warning
     }
 
     /// Metadata carrying only an idempotency key.
@@ -96,13 +103,18 @@ impl RequestMeta {
         }
     }
 
-    /// Checks the length bounds.
+    /// Checks the length bounds and compatibility of send metadata.
     ///
     /// # Errors
     ///
     /// [`ProtoError`] with [`ErrorCode::InvalidRequest`](crate::ErrorCode::InvalidRequest) when a field is
-    /// empty or longer than its limit.
+    /// empty, longer than its limit, or incompatible with `next_turn`.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.next_turn && (self.idempotency_key.is_some() || self.deadline_ms.is_some()) {
+            return Err(ProtoError::invalid_request(
+                "next_turn cannot be combined with an idempotency key or deadline",
+            ));
+        }
         for (name, value, max) in [
             (
                 "idempotency_key",
@@ -154,8 +166,10 @@ impl Request {
                 deadline_ms: None,
                 trace_id: None,
                 hold_if_busy: false,
+                next_turn: false,
                 delegate_fallback_key: None,
                 include_initial_turn: false,
+                include_removal_warning: false,
             },
         }
     }
@@ -298,8 +312,12 @@ pub struct CreateSession {
     /// `Unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<CompactString>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub select: Option<Box<fleet_core::capabilities::SelectChoice>>,
+    /// ACP select choice or native subagent override; absent inherits the harness default.
+    #[serde(
+        flatten,
+        deserialize_with = "fleet_core::capabilities::HarnessSelection::deserialize_flat"
+    )]
+    pub select: Option<Box<fleet_core::capabilities::HarnessSelection>>,
     /// Inference speed; absent = normal. Requires `session.speed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<fleet_core::SessionSpeed>,
@@ -350,11 +368,11 @@ fn optional_valid_slug<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Slug>, 
 pub struct CallSessionMcpTool {
     pub server: McpServerName,
     pub tool: String,
-    #[serde(deserialize_with = "mcp_arguments")]
+    #[serde(deserialize_with = "object_arguments")]
     pub arguments: serde_json::Map<String, serde_json::Value>,
 }
 
-fn mcp_arguments<'de, D: Deserializer<'de>>(
+fn object_arguments<'de, D: Deserializer<'de>>(
     input: D,
 ) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
     let serde_json::Value::Object(arguments) = serde_json::Value::deserialize(input)? else {
@@ -369,23 +387,86 @@ impl std::fmt::Debug for CallSessionMcpTool {
     }
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunExtension {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    pub action: ExtensionAction,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExtensionAction {
+    List,
+    Tools {
+        extension: String,
+    },
+    Call {
+        extension: String,
+        tool: String,
+        #[serde(deserialize_with = "object_arguments")]
+        arguments: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+impl std::fmt::Debug for RunExtension {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RunExtension(<redacted>)")
+    }
+}
+
+impl std::fmt::Debug for ExtensionAction {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExtensionAction(<redacted>)")
+    }
+}
+
+pub(crate) fn decode_extension<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<T, D::Error> {
+    T::deserialize(input).map_err(|_| serde::de::Error::custom("invalid extension payload"))
+}
+
 /// A daemon job belongs to one session, not its harness process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BackgroundAction {
     Start { argv: Vec<String> },
     Get { id: String },
+    List,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackgroundCommand {
+    Start {
+        argv: Vec<String>,
+        cwd: PathBuf,
+        path: Option<String>,
+        timeout: Option<std::time::Duration>,
+    },
+    Get(String),
+    Stop(String),
+}
+
+impl std::fmt::Debug for BackgroundCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("BackgroundCommand(<redacted>)")
+    }
 }
 
 /// Every method a client can call.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum RequestBody {
-    /// Answered with `BackgroundJob`.
+    /// Answered with `BackgroundJob` or `BackgroundJobs` for a list.
     BackgroundJob {
         session: SessionId,
         action: BackgroundAction,
     },
+    /// A job of the calling session. Answered with `BackgroundJob`.
+    BackgroundCommand(BackgroundCommand),
     // -- daemon ------------------------------------------------------------
     /// Liveness probe. Answered with `Pong`.
     Ping,
@@ -470,10 +551,15 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_branch: Option<CompactString>,
     },
-    /// Answered with `Ok`.
+    /// Answered with `Ok`. `Conflict` with `ProtoError::local_work` when the
+    /// project's mirror has work that no known remote branch has.
     RemoveProject {
         /// Project to remove.
         id: ProjectId,
+        /// Remove it with that work. Only the person's is honoured. Requires
+        /// the manifest feature `remove_project.force`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force: bool,
     },
     /// Updates a project's source or local checkout. Without `source`, sets
     /// (`Some`) or clears (`None`) the local repository. With `source`, an
@@ -592,7 +678,8 @@ pub enum RequestBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<ProjectId>,
     },
-    /// Answered with `Ok` once removal is journaled.
+    /// Returns `Ok` or, with `meta.include_removal_warning`, `RemovalWarning` on incomplete
+    /// cleanup or when programs still work in the folder.
     RemoveWorktree {
         /// Worktree to remove.
         id: WorktreeId,
@@ -659,9 +746,15 @@ pub enum RequestBody {
         name: String,
         args: serde_json::Value,
     },
+    RunExtension(#[serde(deserialize_with = "decode_extension")] RunExtension),
     /// Lists managed MCP servers permitted to the authenticated Claude session.
     ListSessionMcpServers,
     CallSessionMcpTool(#[serde(deserialize_with = "crate::decode_mcp_payload")] CallSessionMcpTool),
+    GithubPrView {
+        repo: String,
+        number: i32,
+        fields: Vec<String>,
+    },
     /// Answered with `Sessions`.
     ListSessions {
         /// Server-side filter.
@@ -742,6 +835,13 @@ pub enum RequestBody {
         request: RequestId,
         /// The decision.
         decision: Decision,
+    },
+    /// Withdraws an unanswered plan without opening a session. Person only.
+    DismissPlan {
+        /// The session keeping the plan.
+        session: SessionId,
+        /// The exact proposal to withdraw.
+        request: RequestId,
     },
     /// Releases the harness process, keeping the session resumable. `Ok`.
     ParkSession {
@@ -1011,6 +1111,13 @@ pub enum RequestBody {
     /// Every plugin in the catalog with its inventory (skills, commands,
     /// agents, MCP servers). Answered with `Plugins`.
     ListPlugins,
+    ListExtensionApprovals {
+        after: Option<fleet_core::plugins::ApprovalCursor>,
+    },
+    EditExtensionApproval {
+        key: fleet_core::plugins::ApprovalKey,
+        action: fleet_core::plugins::ApprovalAction,
+    },
     /// Ingests a plugin (Claude, Codex, agent-plugins source or Antigravity)
     /// from a directory or a git URL into the content-addressed store and
     /// the catalog. Adding a plugin that is already in the catalog (same
@@ -1342,8 +1449,9 @@ pub enum RequestBody {
     /// uploads the session holds unsent (at most `MAX_STAGED_PER_SESSION`),
     /// stores the bytes in the session's attachment folder and answers with
     /// `AttachmentStaged`: the path to name in `TurnInput::attachments` and
-    /// what clients show. An upload that is never sent is removed when the
-    /// session stops, or after a day. Manifest-gated (`stage_attachment`).
+    /// what clients show. An upload that is never sent stays for a day, also
+    /// when the session stops; `DiscardStagedUploads` removes it at once.
+    /// Manifest-gated (`stage_attachment`).
     StageAttachment {
         /// The session the message is for.
         session: SessionId,
@@ -1358,6 +1466,9 @@ pub enum RequestBody {
     DiscardStagedUploads {
         session: SessionId,
     },
+    /// Starts one copy of the daemon's store. Answered with `Ok` when it runs;
+    /// `DaemonStatus` has the result. Person-only and manifest-gated.
+    CopyStore,
     /// Where Claude Code sessions read settings, memory (`CLAUDE.md`) and
     /// skills from (`--setting-sources`): the sources in force, where they
     /// come from, and what `config.toml` says. Read-only. Answered with
@@ -1992,7 +2103,14 @@ impl RequestBody {
         "get_remote_messaging",
         "set_remote_messaging",
         "background_job",
+        "background_command",
         "call_session_mcp_tool",
+        "github_pr_view",
+        "dismiss_plan",
+        "list_extension_approvals",
+        "edit_extension_approval",
+        "copy_store",
+        "run_extension",
     ];
 
     /// Whether `method` names a request this build knows.
@@ -2027,8 +2145,10 @@ impl RequestBody {
             Self::AttachWorktrees { .. } => "attach_worktrees",
             Self::DetachWorktree { .. } => "detach_worktree",
             Self::RunTool { .. } => "run_tool",
+            Self::RunExtension(_) => "run_extension",
             Self::ListSessionMcpServers => "list_session_mcp_servers",
             Self::CallSessionMcpTool(_) => "call_session_mcp_tool",
+            Self::GithubPrView { .. } => "github_pr_view",
             Self::ListSessions { .. } => "list_sessions",
             Self::GetSession { .. } => "get_session",
             Self::GetSessionUsage { .. } => "get_session_usage",
@@ -2039,6 +2159,7 @@ impl RequestBody {
             Self::Steer { .. } => "steer",
             Self::Interrupt { .. } => "interrupt",
             Self::RespondApproval { .. } => "respond_approval",
+            Self::DismissPlan { .. } => "dismiss_plan",
             Self::ParkSession { .. } => "park_session",
             Self::StopSession { .. } => "stop_session",
             Self::GetTranscript { .. } => "get_transcript",
@@ -2065,6 +2186,8 @@ impl RequestBody {
             Self::TestEndpoint { .. } => "test_endpoint",
             Self::GetSessionRoute { .. } => "get_session_route",
             Self::ListPlugins => "list_plugins",
+            Self::ListExtensionApprovals { .. } => "list_extension_approvals",
+            Self::EditExtensionApproval { .. } => "edit_extension_approval",
             Self::AddPlugin { .. } => "add_plugin",
             Self::RemovePlugin { .. } => "remove_plugin",
             Self::AddMarketplace { .. } => "add_marketplace",
@@ -2092,6 +2215,7 @@ impl RequestBody {
             Self::RepairCompactionMarker { .. } => "repair_compaction_marker",
             Self::UpdateWorktree { .. } => "update_worktree",
             Self::StageAttachment { .. } => "stage_attachment",
+            Self::CopyStore => "copy_store",
             Self::DiscardStagedUploads { .. } => "discard_staged_uploads",
             Self::GetClaudeSettingSources => "get_claude_setting_sources",
             Self::SetClaudeSettingSources { .. } => "set_claude_setting_sources",
@@ -2144,6 +2268,7 @@ impl RequestBody {
             Self::GetRemoteMessaging => "get_remote_messaging",
             Self::SetRemoteMessaging(_) => "set_remote_messaging",
             Self::BackgroundJob { .. } => "background_job",
+            Self::BackgroundCommand(_) => "background_command",
             Self::SetRemoteControl { .. } => "set_remote_control",
             Self::DecideRemotePairing { .. } => "decide_remote_pairing",
             Self::RemoveRemoteDevice { .. } => "remove_remote_device",

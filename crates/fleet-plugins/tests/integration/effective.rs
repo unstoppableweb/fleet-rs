@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use fleet_plugins::{
-    FileMap, FileMapExt, Layout, LinkFarm, McpTransport, Plugin, PluginRef, PluginStore,
-    build_effective, declared_mcp_servers, parse_frontmatter, stub_root,
+    FileMap, FileMapExt, Layout, McpTransport, Plugin, PluginRef, PluginStore, build_effective,
+    declared_mcp_servers, parse_frontmatter,
 };
 
 fn fixtures() -> PathBuf {
@@ -378,8 +378,11 @@ fn effective_roots_are_pinned_and_collected_like_any_root() {
     );
 }
 
+// Uses Unix symlink link farms.
+#[cfg(unix)]
 #[test]
 fn a_stub_replaces_a_switched_off_plugin_in_the_link_farm() {
+    use fleet_plugins::{LinkFarm, stub_root};
     let (_g, store) = store();
     let source = ingest(&store, &codeword("claude"));
     let live = build_effective(&store, &source, Layout::Claude, &off(&[])).unwrap();

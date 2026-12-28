@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 
-struct SlowGithub {
+pub(crate) struct SlowGithub {
     url: String,
     started: Arc<Semaphore>,
     release: Arc<Semaphore>,
@@ -28,7 +28,7 @@ impl Drop for SlowGithub {
 }
 
 impl SlowGithub {
-    async fn start() -> TestResult<Self> {
+    pub(crate) async fn start() -> TestResult<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         let started = Arc::new(Semaphore::new(0));
@@ -69,6 +69,10 @@ impl SlowGithub {
                                             "isInMergeQueue": false, "mergeQueueEntry": null,
                                         });
                                         json!({"data": {
+                                            "viewer": {"login": "fixture-reader"},
+                                            "repository": {"nameWithOwner":"acme/widgets", "pullRequest":{
+                                                "number":99, "headRefOid":"a".repeat(40), "title":"Live view"
+                                            }},
                                             "r0": {"b0": {"nodes": [pr.clone()]}, "b0_latest": {"nodes": [pr]}},
                                             "rateLimit": {"cost": 1, "limit": 5000, "remaining": 4321, "resetAt": "2099-01-01T00:00:00Z"},
                                         }})
@@ -102,12 +106,16 @@ impl SlowGithub {
         })
     }
 
-    fn config(&self) -> fleet_github::Config {
+    pub(crate) fn config(&self) -> fleet_github::Config {
         fleet_github::Config {
             api_base: self.url.clone(),
             graphql_url: format!("{}/graphql", self.url),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn allow_view(&self) {
+        self.release.add_permits(1);
     }
 
     async fn sweep_started(&self) -> TestResult {
@@ -116,6 +124,44 @@ impl SlowGithub {
             .forget();
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn github_pr_view_without_a_project() -> TestResult {
+    let stub = SlowGithub::start().await?;
+    let (_home, kernel, _token) = test_kernel(stub.config()).await?;
+    stub.allow_view();
+    let mut ctx = crate::ctx::RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let request = fleet_protocol::RequestBody::GithubPrView {
+        repo: "acme/widgets".into(),
+        number: 99,
+        fields: vec!["title".into()],
+    };
+    #[cfg(windows)]
+    {
+        use crate::ctx::{Caller, Evidence, ProcessIdentity, SessionCaller};
+        let pid = std::process::id();
+        let mut session = ctx.clone();
+        session.caller = Caller::Session(SessionCaller {
+            session: Some(fleet_core::SessionId::new()),
+            harness: Some(ProcessIdentity {
+                pid,
+                start_time: fleet_proc::process_start_time(pid).ok_or("missing test process")?,
+            }),
+            evidence: Evidence::Both,
+        });
+        let denied = kernel.handle(&session, request.clone()).await;
+        assert!(
+            matches!(denied, Err(error) if error.code == fleet_protocol::ErrorCode::Unauthorized
+            && error.message.contains("Windows sessions are refused"))
+        );
+    }
+    let reply = kernel.handle(&ctx, request).await?;
+    assert!(matches!(reply, fleet_protocol::ResponseBody::GithubRead(
+        fleet_protocol::response::GithubRead::View { login, fields }) if login == "fixture-reader" && fields["title"] == "Live view"));
+    kernel.shutdown().await;
+    Ok(())
 }
 
 async fn until(mut condition: impl FnMut() -> bool) -> TestResult {

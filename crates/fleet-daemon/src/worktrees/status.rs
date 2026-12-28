@@ -1009,8 +1009,34 @@ impl Inner {
                 })
                 .collect()
         };
-        for (id, path) in targets {
+        self.mark_group("names", 0, targets);
+    }
+
+    /// Every group of worktrees goes through here, whatever found it. The ones
+    /// in use keep their priority. The others take the slow queue, so a group
+    /// never fills the Git budget; a request for one worktree lifts it out.
+    pub(super) fn mark_group(
+        &self,
+        cause: &str,
+        ref_events: usize,
+        mut idle: Vec<(WorktreeId, PathBuf)>,
+    ) {
+        let live: Vec<_> = {
+            let state = self.state.read();
+            idle.extract_if(.., |(id, _)| {
+                state.get(*id).is_some_and(|entry| entry.leases > 0)
+            })
+            .collect()
+        };
+        let (background, sweep) = (live.len(), idle.len());
+        if background + sweep > 1 {
+            tracing::info!(cause, background, sweep, ref_events, "status group");
+        }
+        for (id, path) in live {
             self.scheduler.mark_dirty(id, path, Priority::Background);
+        }
+        for (id, path) in idle {
+            self.scheduler.mark_sweep(id, path);
         }
     }
 
@@ -1027,9 +1053,7 @@ impl Inner {
                 })
                 .collect()
         };
-        for (id, path) in targets {
-            self.scheduler.mark_dirty(id, path, Priority::Background);
-        }
+        self.mark_group("overflow", 0, targets);
     }
 
     /// Resolves a project's base only when this particular entry has not
@@ -1169,9 +1193,7 @@ impl Inner {
                 })
                 .collect()
         };
-        for (id, path) in targets {
-            self.scheduler.mark_dirty(id, path, Priority::Background);
-        }
+        self.mark_group("names", 0, targets);
     }
 
     /// Marks every ready attached worktree of the repository dirty.
@@ -1185,9 +1207,7 @@ impl Inner {
                 })
                 .collect()
         };
-        for (id, path) in targets {
-            self.scheduler.mark_dirty(id, path, Priority::Background);
-        }
+        self.mark_group("overflow", 0, targets);
     }
 
     /// One `for-each-ref` for the user's repository; folds ahead/behind/head
@@ -1553,9 +1573,7 @@ impl Inner {
             });
         }
         if schedule_scans {
-            for (id, path) in dirty {
-                self.scheduler.mark_dirty(id, path, Priority::Background);
-            }
+            self.mark_group("refs", 0, dirty);
             Vec::new()
         } else {
             dirty
@@ -2115,16 +2133,18 @@ async fn watch_loop(
         match event {
             WatchEvent::WorktreesDirty(names) => inner.mark_admin_dirty(project, &names).await,
             WatchEvent::RefsChanged => {
-                inner.refresh_tracking(project, &mirror, true).await;
+                let dirty = inner.refresh_tracking(project, &mirror, false).await;
+                inner.mark_group("refs", 1, dirty);
             }
             WatchEvent::LocalRefsChanged(refs) => {
                 let needed = inner.state.read().has_diff_dependency(&mirror, &refs);
                 if needed {
-                    inner.refresh_tracking(project, &mirror, true).await;
+                    let dirty = inner.refresh_tracking(project, &mirror, false).await;
+                    inner.mark_group("refs", 1, dirty);
                 }
             }
             WatchEvent::Overflow => {
-                inner.refresh_tracking(project, &mirror, true).await;
+                inner.refresh_tracking(project, &mirror, false).await;
                 inner.mark_project_dirty(project);
             }
         }
@@ -2214,16 +2234,18 @@ async fn repo_watch_loop(inner: Arc<Inner>, common: PathBuf, mut rx: mpsc::Recei
         match event {
             WatchEvent::WorktreesDirty(names) => inner.mark_user_dirty(&common, &names).await,
             WatchEvent::RefsChanged => {
-                inner.refresh_user_tracking(&common, true).await;
+                let dirty = inner.refresh_user_tracking(&common, false).await;
+                inner.mark_group("refs", 1, dirty);
             }
             WatchEvent::LocalRefsChanged(refs) => {
                 let needed = inner.state.read().has_diff_dependency(&common, &refs);
                 if needed {
-                    inner.refresh_user_tracking(&common, true).await;
+                    let dirty = inner.refresh_user_tracking(&common, false).await;
+                    inner.mark_group("refs", 1, dirty);
                 }
             }
             WatchEvent::Overflow => {
-                inner.refresh_user_tracking(&common, true).await;
+                inner.refresh_user_tracking(&common, false).await;
                 inner.mark_repo_dirty(&common);
             }
         }
@@ -2692,45 +2714,154 @@ mod tracking_tests {
         assert!(ev(&mut cache, "refs/heads/other", abs) && cache.unknown_refreshed_at == Some(t1));
         assert!(!cache.unknown_refs.is_empty() && ev(&mut cache, "refs/heads/main", abs));
         assert!(cache.unknown_refreshed_at.is_none() && cache.unknown_refs.is_empty());
+    }
 
-        // 1,000 cached Entry rows stay current under Unknown (0 rescans) and
-        // invalidate when recovery moves diff_base to a new oid.
-        let base = Some(DiffBase {
+    #[tokio::test]
+    async fn unknown_local_ref_1000_worktrees_avoids_rescan_storm_and_invalidates_on_recovery() {
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let k = crate::test_support::open(
+            crate::config::Paths::new(tmp.path()),
+            crate::config::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            fleet_proc::Supervisor::new(),
+        )
+        .await
+        .unwrap();
+        let pid = ProjectId::new();
+        let mirror = k.deps.paths.mirror(pid);
+        std::fs::create_dir_all(&mirror).unwrap();
+        std::fs::write(
+            mirror.join("packed-refs"),
+            "not-a-valid-oid refs/heads/main\n",
+        )
+        .unwrap();
+
+        let old_base = Some(DiffBase {
             reference: "main".into(),
-            oid,
+            oid: LOCAL.into(),
         });
         let tpl: fleet_core::model::Worktree = serde_json::from_value(serde_json::json!({
-            "id": WorktreeId::new(), "project_id": ProjectId::new(), "slug": "wt",
+            "id": WorktreeId::new(), "project_id": pid, "slug": "wt",
             "branch": "topic", "base_ref": "refs/heads/main", "path": "wt",
             "state": WorktreeState::Ready, "created_at": 1
         }))
         .unwrap();
-        let st = Some(WorktreeStatus {
+        let st = WorktreeStatus {
+            branch: Some("topic".into()),
             head: Some(TOPIC.into()),
             diff: Some(fleet_core::model::DiffStats::default()),
             ..WorktreeStatus::default()
-        });
-        let cc = Some(fleet_git::CommittedCache {
+        };
+        let cc = fleet_git::CommittedCache {
             reusable: true,
             head: TOPIC.into(),
-            base: base.clone(),
+            base: old_base.clone(),
             delta: fleet_core::model::LineDelta::default(),
-        });
-        let (mut idx, mut ids) = (crate::worktrees::Index::default(), Vec::with_capacity(1000));
-        for _ in 0..1000 {
-            let id = WorktreeId::new();
-            idx.insert(fleet_core::model::Worktree { id, ..tpl.clone() }, None);
-            let e = idx.get_mut(id).unwrap();
-            e.status = st.clone();
-            e.diff_base = base.clone();
-            e.diff_base_ready = true;
-            e.diff_stale = !diff_is_current(false, true);
-            e.diff_cache.committed = cc.clone();
-            ids.push(id);
+        };
+        let mut ids = Vec::with_capacity(1000);
+        {
+            let mut idx = k.worktrees.inner.state.write();
+            for _ in 0..1000 {
+                let id = WorktreeId::new();
+                idx.insert(fleet_core::model::Worktree { id, ..tpl.clone() }, None);
+                let e = idx.get_mut(id).unwrap();
+                e.status = Some(st.clone());
+                e.diff_base = old_base.clone();
+                e.diff_base_ready = true;
+                e.diff_local_ref = Some("refs/heads/main".into());
+                e.diff_cache.committed = Some(cc.clone());
+                ids.push(id);
+            }
         }
-        assert!(ids.iter().all(|&id| has_current_diff(idx.get(id).unwrap())));
-        idx.get_mut(ids[0]).unwrap().diff_base.as_mut().unwrap().oid = REMOTE.into();
-        assert!(!has_current_diff(idx.get(ids[0]).unwrap()));
+        // Feed real status updates under Unknown packed-refs through apply_status.
+        for &id in &ids[..2] {
+            k.worktrees
+                .inner
+                .apply_status(StatusUpdate {
+                    key: id,
+                    path: PathBuf::from("wt"),
+                    result: Ok(st.clone()),
+                    diff_cache: Some(fleet_git::DiffCache {
+                        committed: Some(cc.clone()),
+                        uncommitted: None,
+                    }),
+                    diff_failed: false,
+                })
+                .await;
+        }
+        {
+            let caches = k.worktrees.inner.packed_refs.lock();
+            let cache = caches.get(&mirror).unwrap().lock();
+            assert!(cache.unknown_refreshed_at.is_some() && cache.warnings == 1);
+        }
+        let mk_scan = |oid: &str| TrackingScan {
+            bases: HashMap::from([(
+                CompactString::from("main"),
+                Some(DiffBase {
+                    reference: "main".into(),
+                    oid: oid.into(),
+                }),
+            )]),
+            base_refs: HashMap::from([(
+                CompactString::from("main"),
+                Some(CompactString::from("refs/heads/main")),
+            )]),
+            branches: HashMap::from([(
+                CompactString::from("topic"),
+                BranchTracking {
+                    ahead: 0,
+                    behind: 0,
+                    head: TOPIC.into(),
+                    ahead_by_base: HashMap::new(),
+                },
+            )]),
+        };
+        let defaults = HashMap::from([(pid, CompactString::from("main"))]);
+        let dirty_unknown = k
+            .worktrees
+            .inner
+            .apply_tracking_scan(
+                &mirror,
+                TrackingScope::Owned(pid),
+                defaults.clone(),
+                mk_scan(LOCAL),
+                false,
+            )
+            .await;
+        assert_eq!(dirty_unknown.len(), 0);
+        {
+            let idx = k.worktrees.inner.state.read();
+            assert!(ids.iter().all(|&id| has_current_diff(idx.get(id).unwrap())));
+        }
+        // Recover packed-refs to a changed base oid and verify diff invalidation.
+        std::fs::write(
+            mirror.join("packed-refs"),
+            format!("{REMOTE} refs/heads/main\n"),
+        )
+        .unwrap();
+        k.worktrees.inner.refresh_scanned_local_base(ids[0]).await;
+        {
+            let caches = k.worktrees.inner.packed_refs.lock();
+            let cache = caches.get(&mirror).unwrap().lock();
+            assert!(cache.unknown_refreshed_at.is_none() && cache.unknown_refs.is_empty());
+        }
+        let dirty_recovered = k
+            .worktrees
+            .inner
+            .apply_tracking_scan(
+                &mirror,
+                TrackingScope::Owned(pid),
+                defaults,
+                mk_scan(REMOTE),
+                false,
+            )
+            .await;
+        assert_eq!(dirty_recovered.len(), 1000);
+        let idx = k.worktrees.inner.state.read();
+        assert!(
+            ids.iter()
+                .all(|&id| !has_current_diff(idx.get(id).unwrap()))
+        );
     }
 
     #[tokio::test(start_paused = true)]

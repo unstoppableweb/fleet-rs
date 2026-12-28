@@ -339,10 +339,36 @@ fn is_symlink_or_reparse(path: &Path) -> bool {
     })
 }
 
+#[cfg(windows)]
+struct CheckedBase(PathBuf, fleet_core::win_fs::PinnedParent, Vec<fs::File>);
+
+#[cfg(windows)]
+impl CheckedBase {
+    fn dir(&self) -> &fs::File {
+        self.2.last().unwrap_or_else(|| self.1.dir())
+    }
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for CheckedBase {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(windows)]
+type BaseDir = CheckedBase;
+#[cfg(not(windows))]
+type BaseDir = PathBuf;
+
 /// `<home>/<under>`, absolute, with every level below `home` a real folder
 /// (created when missing; a symlink or a file is refused).
-fn base_dir(folders: &PluginFolders) -> Result<PathBuf, String> {
+fn base_dir(folders: &PluginFolders) -> Result<BaseDir, String> {
+    #[cfg(not(windows))]
     let mut dir = checked_fleet_home(&folders.home)?;
+    #[cfg(windows)]
+    let ((mut dir, home), mut levels) = (checked_fleet_home_pinned(&folders.home)?, Vec::new());
     for part in folders.under.components() {
         let Component::Normal(part) = part else {
             return Err(format!(
@@ -361,9 +387,24 @@ fn base_dir(folders: &PluginFolders) -> Result<PathBuf, String> {
             ));
         }
         dir.push(part);
+        #[cfg(not(windows))]
         real_dir(&dir)?;
+        #[cfg(windows)]
+        {
+            use fleet_core::{win_fs as w, win_ipc_acl as acl};
+            tests::before_create_level(&dir);
+            let parent = levels.last().unwrap_or_else(|| home.dir());
+            let child = acl::create_or_verify_private_child_dir_pinned(parent, part)
+                .map_err(|e| map_level_err(&dir, &e))?;
+            w::ensure_handle_on_local_disk(&child)
+                .map_err(|e| format!("reading {}: {e}", dir.display()))?;
+            levels.push(child);
+        }
     }
-    Ok(dir)
+    #[cfg(not(windows))]
+    return Ok(dir);
+    #[cfg(windows)]
+    Ok(CheckedBase(dir, home, levels))
 }
 
 /// Resolves `$FLEET_HOME` once and checks the folder it names: owned by this
@@ -401,27 +442,35 @@ pub fn checked_fleet_home(home: &Path) -> Result<PathBuf, String> {
 /// The reason, when the home is missing, invalid, remote, a reparse point, or
 /// not private to this user.
 #[cfg(windows)]
-pub fn checked_fleet_home(home: &Path) -> Result<PathBuf, String> {
+fn checked_fleet_home_pinned(
+    home: &Path,
+) -> Result<(PathBuf, fleet_core::win_fs::PinnedParent), String> {
     use fleet_core::{win_fs as w, win_ipc_acl as acl};
 
     let drive = extract_local_drive_letter(home)?;
     w::ensure_local_drive_letter(drive)
         .map_err(|e| format!("the fleet home {}: {e}", home.display()))?;
-    let dir_handle = w::open_dir_walk_no_follow(home).map_err(|e| map_home_open_err(home, &e))?;
-    w::ensure_handle_on_local_disk(&dir_handle)
+    let pinned =
+        w::open_dir_walk_pinned_no_follow(home).map_err(|e| map_home_open_err(home, &e))?;
+    let dir_handle = pinned.dir();
+    w::ensure_handle_on_local_disk(dir_handle)
         .map_err(|e| format!("the fleet home {}: {e}", home.display()))?;
-    acl::verify_private_handle(&dir_handle, true).map_err(|e| {
+    acl::verify_private_handle(dir_handle, true).map_err(|e| {
         format!(
             "the fleet home {} is not private to this user ({e}); fleet refuses it for plugin \
              folders",
             home.display()
         )
     })?;
-    let final_path = w::handle_final_path(&dir_handle)
-        .map_err(|e| format!("reading {}: {e}", home.display()))?;
-    Ok(PathBuf::from(w::strip_verbatim(
-        &final_path.to_string_lossy(),
-    )))
+    let final_path =
+        w::handle_final_path(dir_handle).map_err(|e| format!("reading {}: {e}", home.display()))?;
+    let path = PathBuf::from(w::strip_verbatim(&final_path.to_string_lossy()));
+    Ok((path, pinned))
+}
+
+#[cfg(windows)]
+pub fn checked_fleet_home(home: &Path) -> Result<PathBuf, String> {
+    checked_fleet_home_pinned(home).map(|(path, _)| path)
 }
 
 /// Checks one fleet-owned folder level below the home, or creates it: a
@@ -757,22 +806,6 @@ fn open_sealed_dir(dir: &Path) -> std::io::Result<fs::File> {
 }
 
 #[cfg(windows)]
-fn walk_private_tree(
-    dir: &Path,
-    visit: impl FnMut(&fs::File, &str, bool) -> Result<(), String>,
-) -> Result<(), String> {
-    let acl_err = |e: std::io::Error| {
-        format!(
-            "a folder or file in {} has an ACL entry that allows a change ({e}); fleet does not \
-             reuse it",
-            dir.display()
-        )
-    };
-    let root = open_sealed_dir(dir).map_err(acl_err)?;
-    walk_private_tree_handle(&root, dir, visit)
-}
-
-#[cfg(windows)]
 fn walk_private_tree_handle(
     root: &fs::File,
     label: &Path,
@@ -881,20 +914,53 @@ fn reusable_folder(dir: &Path, files: &FileMap) -> bool {
     holds_exactly(dir, files) && refuse_write_acl_tree(dir).is_ok()
 }
 
+#[cfg(windows)]
+enum Candidate {
+    Reuse((u64, u64)),
+    Skip,
+    Missing,
+}
+
 /// Checks content and ACLs in one pass on Windows.
 #[cfg(windows)]
-fn reusable_folder(dir: &Path, files: &FileMap) -> bool {
-    holds_exactly(dir, files)
+fn check_candidate(base: &CheckedBase, dir: &Path, files: &FileMap) -> Result<Candidate, String> {
+    use ErrorKind as K;
+    use fleet_core::win_fs::{self as w, ChildDisposition::OpenExisting, ChildKind::Directory};
+    let Some(name) = dir.file_name() else {
+        return Ok(Candidate::Skip);
+    };
+    let (acc, sh) = (w::DIR_READ_ACCESS, w::SHARE_ALL);
+    match retry_sharing(|| {
+        w::open_child_no_follow(base.dir(), name, acc, sh, OpenExisting, Directory)
+    }) {
+        Ok(h) if holds_exactly_handle(&h, dir, files) => {
+            identity_from_handle(&h, dir).map(Candidate::Reuse)
+        }
+        Ok(_) => Ok(Candidate::Skip),
+        Err(e) if e.raw_os_error() == Some(32) => Ok(Candidate::Skip),
+        Err(e) => match e.kind() {
+            K::NotFound => Ok(Candidate::Missing),
+            K::NotADirectory | K::InvalidInput | K::PermissionDenied => Ok(Candidate::Skip),
+            _ => Err(format!("reading {}: {e}", dir.display())),
+        },
+    }
 }
 
 /// Finds or builds a valid folder for `files` in `base`; returns its path.
-fn publish(base: &Path, hash: &str, files: &FileMap) -> Result<(PathBuf, (u64, u64)), String> {
+fn publish(base: &BaseDir, hash: &str, files: &FileMap) -> Result<(PathBuf, (u64, u64)), String> {
     for n in 0..MAX_CANDIDATES {
         let dir = base.join(if n == 0 {
             hash.to_owned()
         } else {
             format!("{hash}-{n}")
         });
+        #[cfg(windows)]
+        match check_candidate(base, &dir, files)? {
+            Candidate::Reuse(id) => return Ok((dir, id)),
+            Candidate::Skip => continue,
+            Candidate::Missing => {}
+        }
+        #[cfg(not(windows))]
         match fs::symlink_metadata(&dir) {
             // An existing entry is used only when it is exactly the
             // selection, and is never changed.
@@ -914,6 +980,11 @@ fn publish(base: &Path, hash: &str, files: &FileMap) -> Result<(PathBuf, (u64, u
             return Ok((dir, id));
         }
         // Lost a race: the winner's folder is reused like any other.
+        #[cfg(windows)]
+        if let Ok(Candidate::Reuse(id)) = check_candidate(base, &dir, files) {
+            return Ok((dir, id));
+        }
+        #[cfg(not(windows))]
         if reusable_folder(&dir, files) {
             return identity(&dir).map(|id| (dir, id));
         }
@@ -1035,11 +1106,16 @@ fn holds_exactly(dir: &Path, files: &FileMap) -> bool {
     seen_files == files.len() && seen_folders == folders.len()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn holds_exactly(dir: &Path, files: &FileMap) -> bool {
+    open_sealed_dir(dir).is_ok_and(|h| holds_exactly_handle(&h, dir, files))
+}
+
+#[cfg(windows)]
+fn holds_exactly_handle(root: &fs::File, dir: &Path, files: &FileMap) -> bool {
     let folders = folders_of(files);
     let (mut seen_files, mut seen_folders) = (0usize, 0usize);
-    let ok = walk_private_tree(dir, |handle, rel, is_dir| {
+    let ok = walk_private_tree_handle(root, dir, |handle, rel, is_dir| {
         let info = fleet_core::win_fs::file_identity(handle).map_err(|_| String::new())?;
         if (info.attributes & FILE_ATTRIBUTE_READONLY) == 0 {
             return Err(String::new());
@@ -1076,8 +1152,6 @@ fn holds_exactly(dir: &Path, files: &FileMap) -> bool {
 
 struct StagingDir {
     path: PathBuf,
-    #[cfg(windows)]
-    base_h: fs::File,
     #[cfg(windows)]
     stage_h: fs::File,
     #[cfg(windows)]
@@ -1128,7 +1202,7 @@ fn build(base: &Path, dir: &Path, files: &FileMap) -> Result<Option<(u64, u64)>,
 }
 
 #[cfg(windows)]
-fn build(base: &Path, dir: &Path, files: &FileMap) -> Result<Option<(u64, u64)>, String> {
+fn build(base: &CheckedBase, dir: &Path, files: &FileMap) -> Result<Option<(u64, u64)>, String> {
     validate_file_map(files)?;
     let stage = create_staging_dir(base)?;
     // Everything that can fail runs on the exclusive staging handle before
@@ -1169,18 +1243,15 @@ fn create_staging_dir(base: &Path) -> Result<StagingDir, String> {
 }
 
 #[cfg(windows)]
-fn create_staging_dir(base: &Path) -> Result<StagingDir, String> {
+fn create_staging_dir(base: &CheckedBase) -> Result<StagingDir, String> {
     use fleet_core::{win_fs as w, win_ipc_acl as acl};
 
-    let base_h =
-        w::open_dir_walk_no_follow(base).map_err(|e| format!("reading {}: {e}", base.display()))?;
-    w::ensure_handle_on_local_disk(&base_h)
-        .map_err(|e| format!("reading {}: {e}", base.display()))?;
     let stage_name = format!(".tmp-{}", unique());
     let stage = base.join(&stage_name);
     tests::before_create_stage(&stage);
-    let stage_h = acl::create_private_child_dir_new(&base_h, std::ffi::OsStr::new(&stage_name))
-        .map_err(|e| format!("creating {}: {e}", stage.display()))?;
+    let stage_h =
+        acl::create_sealable_private_child_dir_new(base.dir(), std::ffi::OsStr::new(&stage_name))
+            .map_err(|e| format!("creating {}: {e}", stage.display()))?;
     let id = w::file_identity(&stage_h)
         .and_then(|info| info.stable_id())
         .map_err(|e| {
@@ -1189,7 +1260,6 @@ fn create_staging_dir(base: &Path) -> Result<StagingDir, String> {
         })?;
     Ok(StagingDir {
         path: stage,
-        base_h,
         stage_h,
         id,
     })
@@ -1233,26 +1303,21 @@ fn publish_rename(stage: &Path, dir: &Path) -> Result<bool, String> {
 }
 
 #[cfg(windows)]
-fn publish_rename_stage(stage: &StagingDir, base: &Path, dir: &Path) -> Result<bool, String> {
+fn publish_rename_stage(
+    stage: &StagingDir,
+    base: &CheckedBase,
+    dir: &Path,
+) -> Result<bool, String> {
     use fleet_core::win_fs as w;
 
+    if dir.parent() != Some(base.0.as_path()) {
+        return Err(format!("publishing {}: unexpected parent", dir.display()));
+    }
     let Some(target_leaf) = dir.file_name() else {
         return Err(format!("publishing {}: missing target name", dir.display()));
     };
-    let Some(target_parent) = dir.parent() else {
-        return Err(format!(
-            "publishing {}: missing target parent",
-            dir.display()
-        ));
-    };
-    let alt_parent = if target_parent == base {
-        None
-    } else {
-        Some(w::open_dir_walk_no_follow(target_parent).map_err(|e| publish_error(dir, &e))?)
-    };
-    let dest_h = alt_parent.as_ref().unwrap_or(&stage.base_h);
     let res = w::retry_sharing_with(
-        || w::rename_handle_to(&stage.stage_h, dest_h, target_leaf, false),
+        || w::rename_handle_to(&stage.stage_h, base.dir(), target_leaf, false),
         |_| {},
     );
     match res {
@@ -1357,7 +1422,8 @@ fn write_and_seal_stage(stage: &StagingDir, files: &FileMap) -> std::io::Result<
             ),
             None => (&stage.stage_h, folder.as_str()),
         };
-        let dir_h = acl::create_private_child_dir_new(parent_h, std::ffi::OsStr::new(leaf))?;
+        let dir_h =
+            acl::create_sealable_private_child_dir_new(parent_h, std::ffi::OsStr::new(leaf))?;
         dirs.insert(folder.clone(), dir_h);
     }
     for (path, bytes) in files {
@@ -1371,7 +1437,8 @@ fn write_and_seal_stage(stage: &StagingDir, files: &FileMap) -> std::io::Result<
             ),
             None => (&stage.stage_h, rel),
         };
-        let mut file_h = acl::create_private_file_new_in(parent_h, std::ffi::OsStr::new(leaf))?;
+        let mut file_h =
+            acl::create_sealable_private_file_new_in(parent_h, std::ffi::OsStr::new(leaf))?;
         file_h.write_all(bytes)?;
         file_h.sync_all()?;
         seal_open_handle(&file_h, false)?;
@@ -2455,6 +2522,8 @@ mod tests {
         let files = agents_dir(&[read_dir(&a, &ReadDirOptions::default()).unwrap()]).files;
         let base = tmp.path().join("base");
         make_home(&base);
+        #[cfg(windows)]
+        let base = checked_base_for(&base);
         // The target's parent is missing: the rename fails after sealing.
         let dir = base.join("missing/name");
         let error = build(&base, &dir, &files).unwrap_err();
@@ -2482,9 +2551,13 @@ mod tests {
         };
         #[cfg(windows)]
         let error = {
-            let _guard = IcaclsGuard(locked.clone(), "/remove:d");
-            run_icacls(&locked, &["/deny", "*S-1-1-0:(WD,AD)"]);
-            build(&base, &locked.join("name"), &files).unwrap_err()
+            let (base, deny) = (checked_base_for(&base), base.clone());
+            let _guard = IcaclsGuard(deny.clone(), "/remove:d");
+            let hook = move |_: &Path| run_icacls(&deny, &["/deny", "*S-1-1-0:(WD,AD)"]);
+            AFTER_SEAL.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+            let err = build(&base, &base.join("name"), &files).unwrap_err();
+            AFTER_SEAL.with(|h| *h.borrow_mut() = None);
+            err
         };
         assert!(
             error.contains("the OS refused to rename the sealed plugin folder"),
@@ -3042,6 +3115,7 @@ mod tests {
 
         let base = tmp.path().join("base");
         make_home(&base);
+        let base = checked_base_for(&base);
         let mut reserved = FileMap::new();
         reserved.insert_text("skills/nul.txt", "x").unwrap();
         let err = build(&base, &base.join("out"), &reserved).unwrap_err();
@@ -3401,6 +3475,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("base");
         make_home(&base);
+        let base = checked_base_for(&base);
 
         // Concurrent private directory at the staging path is never adopted.
         let created = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -3445,6 +3520,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("base");
         make_home(&base);
+        let base = checked_base_for(&base);
         let mut files = FileMap::new();
         fleet_plugins::FileMapExt::insert_text(&mut files, ".agents/skills/a/SKILL.md", "hi")
             .unwrap();
@@ -3552,11 +3628,18 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn checked_base_for(base: &Path) -> CheckedBase {
+        let (path, home) = checked_fleet_home_pinned(base).unwrap();
+        CheckedBase(path, home, vec![])
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_publish_retries_sharing_violation_on_candidate() {
         let (tmp, hash) = (tempfile::tempdir().unwrap(), "0123456789abcdef");
         let base = tmp.path().join("base");
         make_home(&base);
+        let base = checked_base_for(&base);
         let mut files = FileMap::new();
         fleet_plugins::FileMapExt::insert_text(&mut files, ".agents/skills/a/SKILL.md", "hi")
             .unwrap();
@@ -3587,5 +3670,70 @@ mod tests {
         assert_eq!(names(&base), vec![hash]);
         unseal(&target);
         discard(&target).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_checked_base_pins_ancestors_and_handles_concurrent_starts() {
+        use std::sync::{Arc, Barrier, atomic::AtomicUsize, atomic::Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = [plugin(tmp.path(), "alpha", "hello")];
+        let (h1, h2) = (tmp.path().join("h1"), tmp.path().join("h2"));
+        make_home(&h1);
+        make_home(&h2);
+        let (f1, hits) = (folders(&h1), Arc::new(AtomicUsize::new(0)));
+        let (b1, p1) = (h1.join("acp/antigravity/sel"), h1.join("acp/antigravity"));
+        let mv = tmp.path().to_path_buf();
+        let hook = || -> Box<dyn Fn(&Path)> {
+            let (b, p, n, mv) = (b1.clone(), p1.clone(), Arc::clone(&hits), mv.clone());
+            Box::new(move |_| {
+                assert!(std::fs::rename(&b, mv.join("mv-b")).is_err());
+                assert!(std::fs::rename(&p, mv.join("mv-p")).is_err());
+                n.fetch_add(1, Ordering::AcqRel);
+            })
+        };
+        BEFORE_CREATE_STAGE.with(|h| *h.borrow_mut() = Some(hook()));
+        AFTER_SEAL.with(|h| *h.borrow_mut() = Some(hook()));
+        let (pub_dir, pub_id) = project_in(&f1, &root).unwrap().dir.unwrap();
+        BEFORE_CREATE_STAGE.with(|h| *h.borrow_mut() = None);
+        AFTER_SEAL.with(|h| *h.borrow_mut() = None);
+        assert!(hits.load(Ordering::Acquire) == 2 && is_same_folder(&pub_dir, pub_id));
+        unseal(&pub_dir);
+        discard(&pub_dir).unwrap();
+        let (f2, bar) = (folders(&h2), Barrier::new(2));
+        let (r1, r2) = std::thread::scope(|s| {
+            let t = || s.spawn(|| (bar.wait(), project_in(&f2, &root).unwrap().dir).1);
+            let (a, b) = (t(), t());
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert!(r1.is_some() && r1 == r2);
+        let (c_dir, _) = r1.unwrap();
+        unseal(&c_dir);
+        discard(&c_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publish_skips_candidate_held_open_past_sharing_retry() {
+        let (tmp, hash) = (tempfile::tempdir().unwrap(), "fedcba9876543210");
+        let base_path = tmp.path().join("base");
+        make_home(&base_path);
+        let base = checked_base_for(&base_path);
+        let mut files = FileMap::new();
+        fleet_plugins::FileMapExt::insert_text(&mut files, ".agents/skills/a/SKILL.md", "hi")
+            .unwrap();
+        let busy = base.join(hash);
+        let stage = create_staging_dir(&base).unwrap();
+        write_and_seal_stage(&stage, &files).unwrap();
+        assert!(publish_rename_stage(&stage, &base, &busy).unwrap());
+        let (next_dir, next_id) = publish(&base, hash, &files).unwrap();
+        drop(stage);
+        let expected = base.join(format!("{hash}-1"));
+        assert_eq!(next_dir, expected);
+        assert!(is_same_folder(&next_dir, next_id));
+        for dir in [&busy, &next_dir] {
+            unseal(dir);
+            discard(dir).unwrap();
+        }
     }
 }

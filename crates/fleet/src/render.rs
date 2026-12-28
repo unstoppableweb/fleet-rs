@@ -352,9 +352,6 @@ pub(crate) fn outcome(outcome: &TurnOutcome) -> String {
 pub(crate) fn last_turn_word(last: Option<&LastTurn>) -> &str {
     match last.map(|l| &l.outcome) {
         None => "-",
-        Some(TurnOutcome::Completed) => "completed",
-        Some(TurnOutcome::Interrupted) => "interrupted",
-        Some(TurnOutcome::LimitReached { .. }) => "limit",
         Some(TurnOutcome::Failed { message, .. })
             if message == TurnOutcome::ASSISTANT_TEXT_LIMIT
                 || message
@@ -364,7 +361,17 @@ pub(crate) fn last_turn_word(last: Option<&LastTurn>) -> &str {
         {
             message
         }
-        Some(TurnOutcome::Failed { .. }) => "failed",
+        Some(outcome) => outcome_word(outcome),
+    }
+}
+
+/// How a turn ended, in one word.
+pub(crate) const fn outcome_word(outcome: &TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Completed => "completed",
+        TurnOutcome::Interrupted => "interrupted",
+        TurnOutcome::LimitReached { .. } => "limit",
+        TurnOutcome::Failed { .. } => "failed",
     }
 }
 

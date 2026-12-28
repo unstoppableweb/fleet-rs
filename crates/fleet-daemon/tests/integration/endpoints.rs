@@ -68,6 +68,9 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "../../../../tests/support/dead_addr.rs"]
+mod dead_addr;
+
 const CLIENT_KEY: &str = "cpa-client-key-0123456789";
 const ROUTED_SOURCE: &str = "FLEET_TEST_FAKE_GEMINI_ENDPOINT_KEY";
 const BEARER_SOURCE: &str = "ANTHROPIC_FLEET_TEST_SYNTHETIC_BEARER";
@@ -1944,7 +1947,7 @@ async fn cold_catalog_for_explicit_proxy_without_default() {
 
 #[cfg(unix)]
 async fn check_cold_catalog(default: Option<&str>) {
-    use fleet_core::capabilities::SelectChoice;
+    use fleet_core::capabilities::{HarnessSelection, SelectChoice};
     use fleet_harness_acp::{AcpDriver, AcpDriverConfig, EndpointEnvMapping};
     use rustix::fs::{Mode, OFlags, open};
 
@@ -2105,10 +2108,10 @@ async fn check_cold_catalog(default: Option<&str>) {
         let mut request = create_req(cwd.path());
         request.harness = proxy_test_agent("custom");
         request.endpoint = explicit;
-        request.select = Some(Box::new(SelectChoice {
+        request.select = Some(Box::new(HarnessSelection::Acp(SelectChoice {
             id: "review".into(),
             value: value.into(),
-        }));
+        })));
         kernel
             .handle(&ctx, RequestBody::CreateSession(request))
             .await
@@ -8071,9 +8074,8 @@ async fn test_endpoint_goes_through_the_resolved_route() {
     assert!(stub.seen()[0].request_line.starts_with("GET /v1/models"));
 
     // An upstream that refuses connections is a failed test, not an error.
-    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_url = format!("http://{}", dead.local_addr().unwrap());
-    drop(dead);
+    let (_port, dead) = dead_addr::dead_addr().await;
+    let dead_url = format!("http://{dead}");
     let down = profile("down", &dead_url, EndpointVia::Gateway);
     rig.call(RequestBody::PutEndpoint {
         profile: down.clone(),
@@ -8245,9 +8247,8 @@ async fn test_endpoint_classifies_failures_without_echoing_the_answer() {
 
     // A refused connection: the gateway's own 502 becomes `unreachable`,
     // naming the address the profile points at.
-    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_addr = dead.local_addr().unwrap().to_string();
-    drop(dead);
+    let (_port, dead) = dead_addr::dead_addr().await;
+    let dead_addr = dead.to_string();
     let down = stored_profile(&rig, "down", &format!("http://{dead_addr}")).await;
     let t = test_of(&rig, down).await;
     assert_eq!(

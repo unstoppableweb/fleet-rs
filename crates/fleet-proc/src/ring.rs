@@ -6,11 +6,13 @@ use std::collections::VecDeque;
 ///
 /// Memory is allocated lazily as bytes arrive (most children write little to
 /// stderr), and never exceeds `capacity`.
-#[derive(Debug)]
 pub(crate) struct Ring {
     buf: VecDeque<u8>,
     capacity: usize,
     dropped: u64,
+    pub(crate) values: Option<Vec<(String, String)>>,
+    pub(crate) probe: Option<fn(&str) -> bool>,
+    pub(crate) matched: bool,
 }
 
 impl Ring {
@@ -19,6 +21,9 @@ impl Ring {
             buf: VecDeque::new(),
             capacity,
             dropped: 0,
+            values: None,
+            probe: None,
+            matched: false,
         }
     }
 
@@ -39,6 +44,63 @@ impl Ring {
             self.dropped += overflow as u64;
         }
         self.buf.extend(chunk);
+    }
+
+    pub(crate) fn tail(&mut self) -> (String, bool) {
+        let Some(values) = &self.values else {
+            return (self.to_tail_string(false), false);
+        };
+        let text = self.to_tail_string(true);
+        self.matched = self.probe.is_some_and(|probe| probe(&text));
+        let mut tail = String::new();
+        let mut through = 0;
+        let mut markers = Vec::new();
+        for (start, _) in text.char_indices() {
+            let matches = values.iter().filter_map(|(name, value)| {
+                let len = if text[start..].starts_with(value) {
+                    value.len()
+                } else if start == 0 && self.dropped > 0 {
+                    value
+                        .char_indices()
+                        .map(|(offset, _)| &value[offset..])
+                        .find(|suffix| text.starts_with(suffix) && suffix.chars().nth(7).is_some())?
+                        .len()
+                } else {
+                    return None;
+                };
+                Some((name, len))
+            });
+            if let Some((name, len)) = matches.max_by_key(|&(_, len)| len) {
+                if start >= through {
+                    tail.push_str(&text[through..start]);
+                    let begin = tail.len();
+                    tail.push_str("[value of ");
+                    tail.push_str(name);
+                    tail.push(']');
+                    markers.push(begin..tail.len());
+                }
+                through = through.max(start + len);
+            }
+        }
+        tail.push_str(&text[through..]);
+        if tail.len() <= self.capacity {
+            return (tail, false);
+        }
+        let mut skip = tail.ceil_char_boundary(tail.len() - self.capacity);
+        if let Some(marker) = markers
+            .iter()
+            .find(|range| range.start < skip && skip < range.end)
+        {
+            skip = marker.end;
+        }
+        tail.drain(..skip);
+        (tail, true)
+    }
+
+    pub(crate) fn replace(&mut self, tail: &str) {
+        self.values = None;
+        self.buf.clear();
+        self.buf.extend(tail.as_bytes());
     }
 
     /// Bytes discarded so far because the ring was full.
@@ -64,6 +126,11 @@ impl Ring {
             && nl + 1 < bytes.len()
         {
             start = nl + 1;
+        }
+        if trim_partial && self.dropped > 0 && start == 0 {
+            while bytes.get(start).is_some_and(|byte| byte & 0xc0 == 0x80) {
+                start += 1;
+            }
         }
         String::from_utf8_lossy(&bytes[start..]).into_owned()
     }

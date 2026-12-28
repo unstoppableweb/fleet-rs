@@ -51,7 +51,7 @@ pub(crate) struct StdioCall {
 
 pub(crate) enum Dispatch<'a> {
     Guarded(
-        &'a mut crate::kernel::McpListGuard,
+        &'a mut crate::kernel::LocalReadGuard,
         &'a crate::sessions::SessionManager,
         &'a crate::ctx::RequestCtx,
     ),

@@ -162,6 +162,8 @@ impl CommandInfo {
     /// Cuts the free text to its bounds and folds it to one line.
     fn bounded(mut self) -> Self {
         self.description = one_line(&self.description, MAX_DESCRIPTION_CHARS);
+        crate::session_credential::redact(&mut self.description);
+        // Too short for a session credential: a cut removes it.
         self.argument_hint = one_line(&self.argument_hint, MAX_HINT_CHARS);
         self
     }
@@ -203,7 +205,7 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
             .char_indices()
             .nth(max.saturating_sub(1))
             .map_or(out.len(), |(i, _)| i);
-        out.truncate(keep);
+        out.truncate(crate::session_credential::cut_end(&out, keep));
         out.push('…');
     }
     out

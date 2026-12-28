@@ -36,6 +36,8 @@ pub(super) const TREE_CONCURRENCY: usize = 16;
 const MAX_ROUNDS: usize = 4;
 
 pub(super) struct TreeStop {
+    pub(super) started: tokio::time::Instant,
+    announced: std::sync::Once,
     tree: SessionId,
     ids: Vec<SessionId>,
 }
@@ -43,6 +45,8 @@ pub(super) struct TreeStop {
 impl TreeStop {
     fn new(tree: SessionId, root: SessionId, nodes: &[TreeNode]) -> Self {
         Self {
+            started: tokio::time::Instant::now(),
+            announced: std::sync::Once::new(),
             tree,
             ids: std::iter::once(root)
                 .chain(nodes.iter().map(|node| node.id))
@@ -52,7 +56,8 @@ impl TreeStop {
 
     pub(super) fn announce(&self, env: &Env) {
         if let Some(hooks) = env.hooks() {
-            hooks.tree_stopping(self.tree, &self.ids);
+            self.announced
+                .call_once(|| hooks.tree_stopping(self.tree, &self.ids));
         }
     }
 }
@@ -91,7 +96,7 @@ impl Env {
             CloseMode::Stop,
             ClosePolicy::Stop,
             false,
-            Some(stopping),
+            Some(Arc::clone(&stopping)),
             None,
             None,
         )
@@ -111,7 +116,8 @@ impl Env {
             let results: Vec<ServiceResult<()>> = stream::iter(victims)
                 .map(|id| {
                     let env = Arc::clone(&env);
-                    async move { env.stop_as_descendant(id).await }
+                    let stopping = Arc::clone(&stopping);
+                    async move { env.stop_as_descendant(id, stopping).await }
                 })
                 .buffer_unordered(TREE_CONCURRENCY)
                 .collect()

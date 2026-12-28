@@ -260,13 +260,32 @@ async fn a_daemon_that_does_not_know_commands_hands_over_nothing() {
 
 #[tokio::test]
 async fn conditional_send_options_are_gated_even_for_raw_requests() {
+    use fleet_protocol::handshake::feature::{NEXT_TURN, SEND_TURN_OPTIONS};
     use fleet_protocol::request::{SendOptions, SessionStateKind};
     let mut script = Script::default();
     script
         .manifest
         .features
-        .retain(|f| f != fleet_protocol::handshake::feature::SEND_TURN_OPTIONS);
-    let (client, mut fake) = pair_with(script).await;
+        .retain(|name| name != SEND_TURN_OPTIONS && name != NEXT_TURN);
+    let (client, mut fake) =
+        pair_with_options(script, &ConnectOptions::default().held_turn_replies()).await;
+    let error = client
+        .submit_turn(
+            SessionId::new(),
+            fleet_core::event::TurnInput::text("must not send"),
+            SendOptions::default(),
+            fleet_protocol::request::SendTurnIfBusy::Queue,
+            fleet_protocol::RequestMeta {
+                next_turn: true,
+                ..fleet_protocol::RequestMeta::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ClientError::Daemon(error) if error.unsupported_feature.as_deref() == Some(NEXT_TURN))
+    );
     for options in [
         SendOptions {
             if_state: Some(vec![SessionStateKind::Idle, SessionStateKind::Parked]),
@@ -288,7 +307,7 @@ async fn conditional_send_options_are_gated_even_for_raw_requests() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, ClientError::Daemon(e) if e.code == fleet_protocol::ErrorCode::Unsupported && e.message.contains("send_turn.options") && e.message.contains("restart fleetd") && e.unsupported_feature.as_deref() == Some(fleet_protocol::handshake::feature::SEND_TURN_OPTIONS)),
+            matches!(&error, ClientError::Daemon(e) if e.code == fleet_protocol::ErrorCode::Unsupported && e.message.contains("send_turn.options") && e.message.contains("the person restarts Fleet") && e.unsupported_feature.as_deref() == Some(fleet_protocol::handshake::feature::SEND_TURN_OPTIONS)),
             "{error}"
         );
     }

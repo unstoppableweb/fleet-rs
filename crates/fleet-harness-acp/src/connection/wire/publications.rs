@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use agent_client_protocol::v1::schema::{CancelNotification, SessionId};
 use agent_client_protocol::{RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, TransportFrame};
 use data_encoding::{BASE64, BASE64URL};
-use fleet_harness::endpoint::Secret;
+use fleet_harness::endpoint::{ResolvedAuth, Secret};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -21,6 +21,7 @@ const CANCEL_TICKET: &str = "fleet.cancelPublication";
 #[derive(Default)]
 pub(crate) struct Publications {
     credential: Option<Box<Redactor>>,
+    endpoint: std::sync::OnceLock<Option<Box<Redactor>>>,
     prompts: Mutex<HashMap<RawJsonRpcId, PromptPublication>>,
     cancels: Mutex<HashMap<u64, watch::Sender<bool>>>,
     controls: Mutex<ControlLedger>,
@@ -61,7 +62,14 @@ struct ControlLedger {
     opens: HashMap<RawJsonRpcId, OpenDispatch>,
 }
 
+type ForkCheck = (
+    fleet_harness::spi::OpenCheck,
+    Option<fleet_harness::AuthorityEpoch>,
+    tokio::sync::oneshot::Sender<fleet_harness::HarnessError>,
+);
+
 struct OpenDispatch {
+    check: Option<ForkCheck>,
     native: Option<Arc<NativeClaim>>,
     proof: Arc<DispatchProof>,
 }
@@ -122,6 +130,18 @@ pub(crate) struct CancelTicket {
 }
 
 const FRAGMENT: usize = 16;
+/// A shorter value would match ordinary text.
+const MIN_SECRET: usize = 8;
+
+/// The long field names Fleet reads in the data of an agent error.
+const ERROR_FIELDS: [&str; 6] = [
+    "steerRefused",
+    "quotaResetTimeStamp",
+    "quotaResetDelay",
+    "reset_seconds",
+    "reset_time",
+    "retryDelay",
+];
 
 struct Redactor {
     literal: Secret,
@@ -153,10 +173,11 @@ fn diagnostic_bytes(text: &str, normalize: bool) -> impl Iterator<Item = (usize,
 impl Redactor {
     fn new(literal: Secret) -> Option<Box<Self>> {
         let full = literal.expose();
-        if full.is_empty() {
+        if full.len() < MIN_SECRET {
             return None;
         }
         let bare = full.rsplit_once('.').map_or(full, |(_, suffix)| suffix);
+        let bare = if bare.len() < MIN_SECRET { full } else { bare };
         let hex = bare.bytes().all(|byte| byte.is_ascii_hexdigit());
         let mut encoded = Vec::new();
         for value in [full, bare].into_iter().filter(|value| !value.is_empty()) {
@@ -197,6 +218,7 @@ impl Redactor {
         }
         if self.fragments.is_empty()
             && let Some((_, bare)) = full.rsplit_once('.')
+            && bare.len() >= MIN_SECRET
             && bytes
                 .get(..bare.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(bare.as_bytes()))
@@ -262,15 +284,23 @@ impl Publications {
         }
     }
 
+    /// Learns the endpoint secret, the same for every session of the process.
+    pub(crate) fn learn(&self, auth: &ResolvedAuth) {
+        if let ResolvedAuth::Bearer(secret) | ResolvedAuth::ApiKey(secret) = auth {
+            self.endpoint.get_or_init(|| Redactor::new(secret.clone()));
+        }
+    }
+
     pub(crate) fn redact(&self, text: &mut String) {
-        if let Some(redactor) = &self.credential {
+        let endpoint = self.endpoint.get().into_iter().flatten();
+        for redactor in self.credential.iter().chain(endpoint) {
             redactor.redact(text);
         }
     }
 
     pub(super) fn redact_data(&self, data: &mut serde_json::Value) {
         use serde_json::Value;
-        if self.credential.is_none() {
+        if self.credential.is_none() && self.endpoint.get().is_none() {
             return;
         }
         match data {
@@ -282,7 +312,9 @@ impl Publications {
             }
             Value::Object(fields) => {
                 for (mut key, mut item) in std::mem::take(fields) {
-                    self.redact(&mut key);
+                    if !ERROR_FIELDS.contains(&key.as_str()) {
+                        self.redact(&mut key);
+                    }
                     self.redact_data(&mut item);
                     fields.insert(key, item);
                 }
@@ -534,15 +566,16 @@ impl Publications {
         id: &RawJsonRpcId,
         native: Arc<NativeClaim>,
     ) -> Option<HandoffTicket<'_>> {
-        self.track_open(id, Some(native), Arc::default())
+        self.track_open(id, Some(native), Arc::default(), None)
     }
 
     pub(crate) fn track_fork(
         &self,
         id: &RawJsonRpcId,
         proof: Arc<DispatchProof>,
+        check: ForkCheck,
     ) -> Option<HandoffTicket<'_>> {
-        self.track_open(id, None, proof)
+        self.track_open(id, None, proof, Some(check))
     }
 
     fn track_open(
@@ -550,6 +583,7 @@ impl Publications {
         id: &RawJsonRpcId,
         native: Option<Arc<NativeClaim>>,
         proof: Arc<DispatchProof>,
+        check: Option<ForkCheck>,
     ) -> Option<HandoffTicket<'_>> {
         let mut controls = self.controls.lock();
         if controls.closed {
@@ -559,6 +593,7 @@ impl Publications {
             return None;
         };
         entry.insert(OpenDispatch {
+            check,
             native,
             proof: Arc::clone(&proof),
         });
@@ -576,13 +611,22 @@ impl Publications {
     }
 
     pub(super) fn admit_open<T>(&self, id: &RawJsonRpcId, admit: impl FnOnce() -> T) -> Option<T> {
+        let check = self.controls.lock().opens.get_mut(id)?.check.take();
+        // The ingress check takes the router lock, so it runs before the ledger lock.
+        let check = check.map(|(ingress, authority, refuse)| (ingress(), authority, refuse));
         let (result, open) = {
             let mut controls = self.controls.lock();
             let within_cutoff = controls
                 .shutdown_cutoff
                 .is_none_or(|cutoff| Instant::now() < cutoff);
             let open = controls.opens.remove(id)?;
-            let result = (within_cutoff && open.proof.start()).then(|| {
+            let allowed = check.is_none_or(|(ingress, authority, refuse)| {
+                ingress
+                    .and_then(|()| fleet_harness::AuthorityEpoch::check(authority.as_ref()))
+                    .map_err(|error| refuse.send(error))
+                    .is_ok()
+            });
+            let result = (within_cutoff && allowed && open.proof.start()).then(|| {
                 if let Some(native) = &open.native {
                     native.begin_restore();
                 }
@@ -701,6 +745,57 @@ mod tests {
     use crate::pool::{Placement, Pool};
     use fleet_core::model::PermissionMode;
     use std::time::Duration;
+
+    #[test]
+    fn a_fork_checks_its_authority_while_it_holds_the_ledger() {
+        use fleet_harness::spi::OpenCheck;
+        use fleet_harness::{AuthorityEpoch, HarnessError};
+
+        let ledger = Arc::new(Publications::default());
+        let request = RawJsonRpcId::Number(1);
+        // What the writer sent, the reason for the caller, and whether the proof is unsent.
+        let fork = |ingress: OpenCheck, authority: AuthorityEpoch| {
+            let proof = Arc::new(DispatchProof::default());
+            let (refuse, mut refusal) = tokio::sync::oneshot::channel();
+            let check = (ingress, Some(authority), refuse);
+            let _ticket = ledger
+                .track_fork(&request, Arc::clone(&proof), check)
+                .unwrap();
+            let sent = ledger.admit_open(&request, || "written");
+            (sent, refusal.try_recv().ok(), proof.suppress())
+        };
+
+        // Another thread holds the ledger when the writer asks for it, and lowers
+        // the authority before it lets go.
+        let floor = Arc::new(AtomicU64::new(0));
+        let (holder, lowered) = (Arc::clone(&ledger), Arc::clone(&floor));
+        let ingress: OpenCheck = Arc::new(move || {
+            let (holder, lowered) = (Arc::clone(&holder), Arc::clone(&lowered));
+            let (busy, held) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ledger = holder.controls.lock();
+                busy.send(()).unwrap();
+                lowered.fetch_add(1, Ordering::SeqCst);
+            });
+            held.recv_timeout(Duration::from_secs(30)).unwrap();
+            Ok(())
+        });
+        let refused = fork(ingress, AuthorityEpoch::now(floor));
+        assert!(
+            matches!(refused, (None, Some(HarnessError::AuthorityChanged), true)),
+            "{refused:?}"
+        );
+
+        let watched = Arc::clone(&ledger);
+        let gate = move |go: &mut dyn FnMut()| {
+            assert!(watched.controls.is_locked(), "checked before the ledger");
+            go();
+            true
+        };
+        let current = AuthorityEpoch::now(Arc::default()).with_check(Arc::new(gate));
+        let sent = fork(Arc::new(|| Ok(())), current);
+        assert!(matches!(sent, (Some("written"), None, false)), "{sent:?}");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn refuse_unwritten_restore_releases_only_the_matching_claim() {

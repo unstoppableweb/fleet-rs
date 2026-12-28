@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use compact_str::CompactString;
+use fleet_core::capabilities::HarnessSelection;
 use fleet_core::event::{ContentBlock, Provenance, TurnInput};
 use fleet_core::model::{
     HarnessKind, HarnessRef, NativeRef, PermissionMode, Session, SessionState,
 };
+use fleet_core::session_credential::display_text;
 use fleet_core::{OperationId, ProjectId, SessionId, Timestamp, TurnId, WorktreeId};
 use fleet_harness::{HarnessDriver, LaunchCancellation, ResumeMode};
 use fleet_protocol::ProtoError;
@@ -100,6 +102,16 @@ pub(crate) struct ChildLaunch {
     pub(crate) admission: Option<Box<fleet_store::broker_delivery::LaunchAdmission>>,
 }
 
+pub(super) enum ChoiceSource {
+    Requested,
+    /// The stored choices of a session that is forked.
+    Stored {
+        source: SessionId,
+        root: SessionId,
+        deadline: Instant,
+    },
+}
+
 #[derive(Default)]
 struct CreateOptions<'a> {
     fork: Option<ForkRequest>,
@@ -189,7 +201,7 @@ fn default_title(harness: &HarnessRef, prompt: Option<&TurnInput>) -> CompactStr
             ContentBlock::Text { text } => text.lines().map(str::trim).find(|l| !l.is_empty()),
             _ => None,
         })
-        .map(|line| line.chars().take(TITLE_CHARS).collect::<CompactString>());
+        .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
     from_prompt.unwrap_or_else(|| harness_name(harness))
 }
 
@@ -203,9 +215,9 @@ impl Env {
     pub(super) async fn create_session(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        req: (CreateSession, ChoiceSource),
     ) -> ServiceResult<Session> {
-        Box::pin(self.create_session_inner(ctx, req, None, None, "create_session"))
+        Box::pin(self.create_session_inner(ctx, req, None, ctx.create_id, "create_session"))
             .await
             .map(|receipt| receipt.session)
     }
@@ -218,6 +230,7 @@ impl Env {
         create_id: Option<SessionId>,
         method: &'static str,
     ) -> ServiceResult<SessionCreateReceipt> {
+        let req = (req, ChoiceSource::Requested);
         self.create_session_inner(ctx, req, Some(authority), create_id, method)
             .await
     }
@@ -225,7 +238,7 @@ impl Env {
     async fn create_session_inner(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        mut req: CreateSession,
+        (mut req, source): (CreateSession, ChoiceSource),
         authority: Option<CreateAuthority<'_>>,
         create_id: Option<SessionId>,
         method: &'static str,
@@ -241,7 +254,7 @@ impl Env {
                 let (driver, guard) = self.standalone_driver(ctx, &mut req, authority).await?;
                 self.create_standalone_attempt(
                     ctx,
-                    req,
+                    (req, source),
                     driver,
                     create_id.unwrap_or_default(),
                     None,
@@ -258,7 +271,7 @@ impl Env {
                         "a keyed session create requires a verified caller and request",
                     )
                 })?;
-                self.create_idempotent(ctx, key, req, &binding, authority)
+                self.create_idempotent(ctx, key, (req, source), &binding, authority)
                     .await
             }
         }
@@ -293,17 +306,17 @@ impl Env {
                     Reach::check_mode(authority, mode, "create a session")?;
                 }
                 CreateAuthority::Current(reach) if !ctx.caller.is_person() => {
+                    let prompt = req.initial_prompt.as_ref();
+                    let files = prompt.is_some_and(|input| !input.attachments.is_empty());
                     let reach = Arc::clone(reach);
                     let caller = ctx.caller.clone();
                     guard = Some(Arc::new(move || {
                         let reach = Arc::clone(&reach);
                         let caller = caller.clone();
                         Box::pin(async move {
-                            Reach::check_mode(
-                                &reach.authority(&caller).await,
-                                mode,
-                                "create a session",
-                            )
+                            let auth = reach.authority(&caller).await;
+                            Reach::check_mode(&auth, mode, "create a session")?;
+                            reach.check_files(&auth, files).await
                         })
                     }));
                     self.check_reopen_guard(guard.as_ref()).await?;
@@ -401,7 +414,7 @@ impl Env {
         let id = spec.id.unwrap_or_default();
         self.create_inner(
             ctx,
-            req,
+            (req, ChoiceSource::Requested),
             driver,
             id,
             Some(&lineage),
@@ -421,7 +434,7 @@ impl Env {
         self: &Arc<Self>,
         ctx: &RequestCtx,
         key: &str,
-        mut req: CreateSession,
+        (mut req, source): (CreateSession, ChoiceSource),
         binding: &str,
         authority: Option<CreateAuthority<'_>>,
     ) -> ServiceResult<SessionCreateReceipt> {
@@ -539,6 +552,7 @@ impl Env {
         };
 
         let id = recorded_session(&op).ok_or_else(indeterminate_create)?;
+        let req = (req, source);
         self.create_standalone_attempt(ctx, req, driver, id, Some(op), launch_guard)
             .await
     }
@@ -546,7 +560,7 @@ impl Env {
     async fn create_standalone_attempt(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        req: (CreateSession, ChoiceSource),
         driver: Arc<dyn HarnessDriver>,
         id: SessionId,
         op: Option<Operation>,
@@ -610,7 +624,7 @@ impl Env {
     pub(super) async fn create_fork(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        req: (CreateSession, ChoiceSource),
         driver: Arc<dyn HarnessDriver>,
         (source, source_native_id): (SessionId, Option<String>),
         guard: Option<SendGuard>,
@@ -650,15 +664,54 @@ impl Env {
         .map_err(|error| ServiceError::internal(format!("fork task failed: {error}")))?
     }
 
+    async fn inherit_external_root_mark(
+        &self,
+        root: SessionId,
+        id: SessionId,
+        notices: &mut Vec<fleet_core::event::Notice>,
+    ) -> ServiceResult<bool> {
+        let remote = self.deps.canopy.remote_control();
+        let origin = {
+            let _lock = remote.root_lock(root).await;
+            remote.root_mark(root).await?
+        };
+        let marked = origin.unwrap_or(true);
+        if marked {
+            remote.mark_external_root(id).await?;
+        }
+        if origin.is_none() {
+            notices.push(super::plugins::notice(
+                fleet_core::event::Severity::Warning,
+                "fork_origin_unknown",
+                "Fleet cannot read a stored record. This fork keeps its external mark even after repair. \
+                 Its sessions cannot read live GitHub pull requests through Fleet. \
+                 To avoid the mark, start a new local session instead of a fork.",
+            ));
+        }
+        Ok(marked)
+    }
+
     async fn create_inner(
         self: &Arc<Self>,
         ctx: &RequestCtx,
-        req: CreateSession,
+        (req, choice_source): (CreateSession, ChoiceSource),
         driver: Arc<dyn HarnessDriver>,
         id: SessionId,
         lineage: Option<&Lineage>,
         options: CreateOptions<'_>,
     ) -> ServiceResult<CreatedSession> {
+        let mut notices = Vec::new();
+        let mut external_marked = false;
+        if let ChoiceSource::Stored { root, deadline, .. } = choice_source {
+            let mark = self.inherit_external_root_mark(root, id, &mut notices);
+            // An unused mark is harmless if the fork stops before saving a session.
+            external_marked = tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => return Err(ServiceError::unavailable("fork request cancelled")),
+                () = tokio::time::sleep_until(deadline) => return Err(ServiceError::unavailable("fork admission timed out")),
+                result = mark => result?,
+            };
+        }
         let CreateOptions {
             fork: fork_request,
             guard,
@@ -786,10 +839,21 @@ impl Env {
                                    no_endpoint,
                                    model: Option<&str>,
                                    effort: Option<&str>,
+                                   select: Option<&HarnessSelection>,
                                    speed| {
             let endpoint = endpoint::prepare(self, endpoint, no_endpoint, harness, model).await?;
             let endpoint_id = endpoint.as_ref().map(crate::endpoints::Prepared::id);
-            if let Some(choice) = &select
+            if matches!(choice_source, ChoiceSource::Requested)
+                && matches!(select, Some(HarnessSelection::DisableNativeSubagents(_)))
+                && !driver
+                    .capabilities_for_route(harness.agent.as_deref(), endpoint_id)
+                    .native_subagents
+            {
+                return Err(ServiceError::unsupported(
+                    "this harness does not support disable_native_subagents",
+                ));
+            }
+            if let Some(HarnessSelection::Acp(choice)) = select
                 && (harness.kind != HarnessKind::Acp
                     || !choice.offered_by(&self.deps.endpoints.select_options(
                         driver,
@@ -838,6 +902,7 @@ impl Env {
                 no_endpoint,
                 model.as_deref(),
                 reasoning_effort.as_deref(),
+                select.as_deref(),
                 speed,
             )
             .await?
@@ -945,6 +1010,12 @@ impl Env {
             } else {
                 (None, None, None)
             };
+            let select = match &mut fork {
+                Some(source) => source.select.take().filter(|choice| {
+                    matches!(**choice, HarnessSelection::DisableNativeSubagents(_))
+                }),
+                None => select,
+            };
             let latest_only = harness.kind == HarnessKind::Acp;
             let mut fork_mode = None;
             let (model, reasoning_effort, speed, endpoint) = if let Some(source) = &mut fork {
@@ -963,6 +1034,7 @@ impl Env {
                     source_endpoint.is_none(),
                     model.as_deref(),
                     effort.as_deref(),
+                    select.as_deref(),
                     speed,
                 )
                 .await?;
@@ -981,6 +1053,18 @@ impl Env {
                     self.check_compaction_markers(source.id).await?;
                 }
                 let current = self.settled_fork_source(source.id).await?;
+                if !external_marked {
+                    let mark = self.inherit_external_root_mark(current.root, id, &mut notices);
+                    tokio::select! {
+                        biased;
+                        () = ctx.cancel.cancelled() => return Err(ServiceError::unavailable(
+                            "the requesting client disconnected; session start abandoned",
+                        )),
+                        result = mark => {
+                            result?;
+                        }
+                    }
+                }
                 if current.harness != source.harness {
                     return Err(ServiceError::conflict(
                         "the source changed harnesses; retry the fork",
@@ -1115,10 +1199,21 @@ impl Env {
                 });
 
             let now = Timestamp::now();
-            let title = title
+            let mut title = title
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| default_title(&harness, initial_prompt.as_ref()));
+            fleet_core::session_credential::redact(&mut title);
             let caps = driver.capabilities_for_route(harness.agent.as_deref(), endpoint_id);
+            let mut permission_mode = permission_mode.unwrap_or(PermissionMode::Ask);
+            let mut open_guard = fork_guard.or_else(|| launch_guard.clone());
+            if let ChoiceSource::Stored { source, .. } = choice_source {
+                let current = self.get_session(source).await?.reopen_mode();
+                permission_mode =
+                    std::cmp::min_by_key(permission_mode, current, |mode| mode.rank());
+                // A person's fork has no guard: a change of another session never ends it.
+                open_guard =
+                    open_guard.map(|caller| self.fork_mode_guard(source, permission_mode, caller));
+            }
             let session = Session {
                 pinned: false,
                 open_questions: 0,
@@ -1147,9 +1242,9 @@ impl Env {
                 harness,
                 model,
                 reasoning_effort,
-                select: select.clone(),
+                select,
                 speed: speed.unwrap_or_default(),
-                permission_mode: permission_mode.unwrap_or(PermissionMode::Ask),
+                permission_mode,
                 endpoint: endpoint_id,
                 title,
                 labels,
@@ -1220,6 +1315,8 @@ impl Env {
                     }
                 }
                 FirstTurn {
+                    // A delegate's task is a run: its parent reads the end.
+                    send: lineage.is_none().then_some(super::Waits(None)),
                     initial_copies: initial_copies.clone(),
                     turn: TurnId::new(),
                     input,
@@ -1228,6 +1325,9 @@ impl Env {
                     guard,
                     commit_check: None,
                     dispatch_fence: None,
+                    followups: lineage
+                        .and_then(|lineage| lineage.admission.as_ref())
+                        .map_or_else(Arc::default, |admission| Arc::clone(&admission.followups)),
                     launch_cancel: lineage.and_then(|lineage| lineage.launch_cancel.clone()),
                     choice_authority: None,
                     usage_stop: None,
@@ -1241,9 +1341,11 @@ impl Env {
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                 }
             });
-            self.deps
-                .plugins
-                .put_session_selection_for_target(
+            crate::plugins::attributed(
+                ctx,
+                session.parent,
+                "inheritance",
+                Box::pin(self.deps.plugins.put_session_selection_for_target(
                     id,
                     project_id,
                     crate::plugins::Target::for_harness(&session.harness),
@@ -1251,8 +1353,9 @@ impl Env {
                         selection,
                         generation: 0,
                     },
-                )
-                .await?;
+                )),
+            )
+            .await?;
             let row = if let Some(admission) = lineage.and_then(|lineage| lineage.admission.clone())
             {
                 WriteCmd::BrokerDelivery(Box::new(
@@ -1326,7 +1429,7 @@ impl Env {
                 self.write_fork(
                     fork.attempt.source,
                     WriteCmd::Batch(reserve),
-                    fork_guard.as_ref(),
+                    open_guard.as_ref(),
                 )
                 .await?;
             } else if !driver.uses_acp_journal() {
@@ -1358,7 +1461,7 @@ impl Env {
                 route_choice: lineage.map_or_default(|lineage| lineage.route_choice),
                 explicit: super::settings::Explicit::default(),
                 caps,
-                notices: Vec::new(),
+                notices,
                 first_turn,
                 on_failure: if attempt.is_some() {
                     OnFailure::DiscardFork
@@ -1374,7 +1477,6 @@ impl Env {
             if let Some(may_have_dispatched) = may_have_dispatched {
                 *may_have_dispatched = first_turn_id.is_some();
             }
-            let open_guard = fork_guard.clone().or_else(|| launch_guard.clone());
             let opened = if attempt.is_some() {
                 Box::pin(super::open::open_session(params, open_guard)).await?
             } else {
@@ -1394,6 +1496,32 @@ impl Env {
                 return Err(ServiceError::conflict(
                     "the worktree was removed while the session was starting",
                 ));
+            }
+            // The source was lowered after the last check: a registered fork follows it.
+            if let ChoiceSource::Stored { source, .. } = choice_source
+                && ctx.caller.is_person()
+                && let Err(mut error) = self.check_fork_mode(source, permission_mode).await
+            {
+                let lower = async || {
+                    let mode = self.source_mode(source).await?;
+                    let mode = std::cmp::min_by_key(mode, permission_mode, |mode| mode.rank());
+                    let patch = super::tabs::RowPatch {
+                        permission_mode: Some(mode),
+                        lower_only: true,
+                        ..super::tabs::RowPatch::default()
+                    };
+                    Box::pin(self.edit_row(id, &patch)).await
+                };
+                if lower().await.is_err() || attempt.is_none() {
+                    // An agent can refuse a mode. After the stop, only the row is written.
+                    if let Err(why) = Box::pin(self.stop(id)).await.and(lower().await) {
+                        error.message = format!(
+                            "{}; session {id} could not be stopped and lowered: {}",
+                            error.message, why.message
+                        );
+                    }
+                    return Err(error);
+                }
             }
             // A tab a person (or a client) created: they are at it now.
             if ctx.queue.is_none()
@@ -1532,6 +1660,22 @@ impl Drop for InflightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_create_binding_is_byte_stable() {
+        for raw in [
+            r#"{"harness":{"kind":"claude"},"title":"old"}"#,
+            r#"{"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"},"title":"old"}"#,
+        ] {
+            let request = serde_json::from_str(raw).unwrap();
+            assert_eq!(serde_json::to_vec(&request).unwrap(), raw.as_bytes());
+            let bytes = format!(r#"["fleet.create.v2",["person"],"create_session",{raw}]"#);
+            assert_eq!(
+                create_binding(&Caller::Person, "create_session", &request),
+                Some(data_encoding::HEXLOWER.encode(&Sha256::digest(bytes.as_bytes())))
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

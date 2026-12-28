@@ -179,6 +179,7 @@ fn connect(app: &mut HeadlessApp) {
         reorder: true,
         pins: false,
         fork: false,
+        dismiss_plan: false,
         created_by: false,
         created_by_session: false,
         focus: false,

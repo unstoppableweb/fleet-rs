@@ -3,14 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use compact_str::CompactString;
 use fleet_core::group::WorktreeGroup;
 use fleet_core::model::{Project, Worktree, WorktreeOrigin, WorktreeState};
 use fleet_core::{ProjectId, Timestamp, WorktreeGroupId, WorktreeId};
-use fleet_git::{Priority, attach, worktree};
+use fleet_git::{attach, worktree};
 use fleet_store::worktrees::GitAttachment;
-use fleet_store::{MAX_PAGE_LIMIT, Page, WriteCmd, kv, projects, worktrees};
+use fleet_store::{MAX_PAGE_LIMIT, Page, StoreError, WriteCmd, kv, projects, worktrees};
 use futures::StreamExt as _;
 
 use super::index::{Attachment, Index};
@@ -37,6 +38,7 @@ enum TrackingTarget {
 struct Loaded {
     project: Project,
     admins: HashMap<PathBuf, CompactString>,
+    admin_error: Option<String>,
     stale: Vec<Worktree>,
     has_owned: bool,
 }
@@ -52,10 +54,8 @@ struct Stored {
 
 pub(super) async fn boot(inner: Arc<Inner>) {
     let started = std::time::Instant::now();
-    let boot_data = inner
-        .deps
-        .store
-        .read(|conn| {
+    let load = || {
+        inner.deps.store.read(|conn| {
             let mut out: Vec<Stored> = Vec::new();
             let groups = fleet_store::worktree_groups::list_all(conn)?;
             let mut project_cursor = None;
@@ -103,7 +103,28 @@ pub(super) async fn boot(inner: Arc<Inner>) {
             }
             Ok((out, groups))
         })
-        .await;
+    };
+    let mut pauses = [1, 4, 10].into_iter().map(Duration::from_secs);
+    let boot_data = loop {
+        let read = load().await;
+        // A stop ends the load: the answer of this read is not used.
+        if inner.deps.shutdown.is_cancelled() {
+            return;
+        }
+        let pause = match &read {
+            // A row that does not decode fails in the same way each time.
+            Ok(_) | Err(StoreError::Serde(_) | StoreError::Corrupt(_)) => None,
+            Err(error) => pauses.next().inspect(|pause| {
+                tracing::warn!(%error, ?pause, "could not load worktrees; trying again");
+            }),
+        };
+        let Some(pause) = pause else { break read };
+        tokio::select! {
+            biased;
+            () = inner.deps.shutdown.cancelled() => return,
+            () = tokio::time::sleep(pause) => {}
+        }
+    };
     let index_complete = boot_data.is_ok();
     let (rows, groups): (Vec<Stored>, Vec<WorktreeGroup>) = boot_data.unwrap_or_else(|e| {
         tracing::error!(error = %e, "could not load worktrees; starting with an empty index");
@@ -137,6 +158,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
             continue;
         }
         let has_owned = rows.iter().any(|row| row.origin == WorktreeOrigin::Owned);
+        let mut admin_error = None;
         // Registered checkouts straight from `<mirror>/worktrees/*/gitdir`:
         // one readdir, no git process. Only owned worktrees live there.
         let admins: HashMap<PathBuf, CompactString> = if rows
@@ -147,6 +169,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
                 Ok(list) => list.into_iter().map(|(name, path)| (path, name)).collect(),
                 Err(e) => {
                     tracing::warn!(project = %project.id, error = %e, "could not list admin dirs");
+                    admin_error = Some(format!("cannot list worktree admin directories: {e}"));
                     HashMap::new()
                 }
             }
@@ -262,6 +285,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         loaded.push(Loaded {
             project,
             admins,
+            admin_error,
             stale,
             has_owned,
         });
@@ -312,6 +336,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
     for l in &mut loaded {
         for row in std::mem::take(&mut l.stale) {
             let admin = l.admins.get(&row.path).cloned();
+            let admin = l.admin_error.clone().map_or(Ok(admin), Err);
             inner.recover_row(&l.project, row.id, admin).await;
         }
     }
@@ -424,9 +449,7 @@ pub(super) async fn boot(inner: Arc<Inner>) {
         .map(|e| (e.row.id, e.row.path.clone()))
         .collect();
     let count = targets.len();
-    for (id, path) in targets {
-        inner.scheduler.mark_dirty(id, path, Priority::Background);
-    }
+    inner.mark_group("boot", 0, targets);
     tracing::info!(
         worktrees = inner.state.read().len(),
         restored_from_snapshot = restored.len(),

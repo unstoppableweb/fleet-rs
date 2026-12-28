@@ -7,8 +7,10 @@
 use std::path::Path;
 
 use compact_str::CompactString;
+use fleet_core::model::{LocalWork, LocalWorkKind};
 
 use crate::error::GitError;
+use crate::parse::parse_local_commits;
 use crate::runner::{GitCall, GitRunner, Priority, RepoGuard};
 
 /// `remote.origin.fetch` for a mirror: upstream heads land in
@@ -57,6 +59,8 @@ pub async fn clone_mirror(
             "mirror path must be absolute".into(),
         ));
     }
+    let git_source = crate::git_clone_source_arg(source)?;
+    let git_mirror = crate::git_path_arg(mirror)?;
     let guard = runner.lock_repo(mirror).await;
     if tokio::fs::try_exists(mirror)
         .await
@@ -69,7 +73,7 @@ pub async fn clone_mirror(
             .await
             .map_err(|e| GitError::io(format!("create {}", parent.display()), e))?;
     }
-    let result = clone_steps(runner, &guard, source, mirror).await;
+    let result = clone_steps(runner, &guard, &git_source, &git_mirror, mirror).await;
     if result.is_err()
         && let Err(e) = tokio::fs::remove_dir_all(mirror).await
         && e.kind() != std::io::ErrorKind::NotFound
@@ -82,7 +86,8 @@ pub async fn clone_mirror(
 async fn clone_steps(
     runner: &GitRunner,
     guard: &RepoGuard,
-    source: &str,
+    git_source: &std::ffi::OsStr,
+    git_mirror: &Path,
     mirror: &Path,
 ) -> Result<CloneOutcome, GitError> {
     let p = Priority::Interactive;
@@ -93,8 +98,8 @@ async fn clone_steps(
                 .arg("-c")
                 .arg("core.logAllRefUpdates=true")
                 .arg("--")
-                .arg(source)
-                .arg(mirror)
+                .arg(git_source)
+                .arg(git_mirror)
                 .priority(p)
                 .timeout(runner.config().long_timeout),
         )
@@ -240,6 +245,46 @@ pub async fn fetch(runner: &GitRunner, mirror: &Path, priority: Priority) -> Res
         .run_self_locking(fetch_call(mirror, priority, runner.config().long_timeout))
         .await?;
     Ok(())
+}
+
+/// What only this mirror has: the commits of branches, tags, the stash and
+/// registered worktrees that no branch under `refs/remotes/` can reach, newest
+/// first, then files staged in a registered worktree. Reads only; no fetch.
+pub async fn local_work(runner: &GitRunner, mirror: &Path) -> Result<Vec<LocalWork>, GitError> {
+    let read = |args: &[&str]| {
+        let call = GitCall::new(args.iter().copied()).git_dir(mirror);
+        // Git before 2.34 skips a broken ref without this.
+        let call = call.env("GIT_REF_PARANOIA", "1");
+        runner.run(call.priority(Priority::Interactive))
+    };
+    // One call for every ref. `--all` includes the `HEAD` of each worktree.
+    let format = "--format=%H%x00%P%x00%D";
+    let log = ["log", "--no-show-signature", "--decorate=full", format];
+    let log = read(&[&log[..], &["--all", "--not", "--remotes"]].concat()).await?;
+    let limit = runner.config().default_timeout;
+    let count = move || parse_local_commits(&log.stdout_lossy(), limit);
+    let mut work = tokio::task::spawn_blocking(count)
+        .await
+        .map_err(|e| GitError::io("read local commits", std::io::Error::other(e)))??;
+    let registered = crate::worktree::read_admin_dirs(mirror, true).await;
+    if !registered
+        .map_err(|e| GitError::io("list worktrees", e))?
+        .is_empty()
+    {
+        // The objects of every index that no ref's or `HEAD`'s commit has.
+        let edges = "--objects-edge-aggressive";
+        let staged = read(&["rev-list", edges, "--indexed-objects", "--not", "--all"]).await?;
+        for line in staged.stdout_lossy().lines() {
+            if let Some((_, path)) = line.split_once(' ').filter(|(_, path)| !path.is_empty()) {
+                work.push(LocalWork {
+                    kind: LocalWorkKind::StagedFile,
+                    name: path.to_owned(),
+                    commits: 0,
+                });
+            }
+        }
+    }
+    Ok(work)
 }
 
 /// `refs/remotes/origin/<branch>`.

@@ -829,7 +829,12 @@ impl From<Session> for SessionView {
             harness: harness_label(&s.harness),
             model: s.model.map(|m| m.to_string()),
             reasoning_effort: s.reasoning_effort.map(|e| e.to_string()),
-            select: s.select,
+            select: match s.select.map(|choice| *choice) {
+                Some(fleet_core::capabilities::HarnessSelection::Acp(choice)) => {
+                    Some(Box::new(choice))
+                }
+                _ => None,
+            },
             speed: s.speed,
             permission_mode: serde_json::to_value(s.permission_mode)
                 .ok()
@@ -1297,6 +1302,8 @@ mod tests {
             outside_callers_limited: false,
             earlier_registry_problem: None,
             agent_build_error: None,
+            store_copy: None,
+            in_job: false,
         }
     }
 
@@ -1496,6 +1503,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         }
     }
 
@@ -1530,6 +1538,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         let view = ItemView::new(&item, 20);
         assert_eq!(view.kind, "tool");
@@ -1575,6 +1584,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         let view = ItemView::new(&body, 50_000);
         assert_eq!(view.kind, "plan");

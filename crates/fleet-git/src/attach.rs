@@ -193,9 +193,6 @@ fn read_windows_packed_ref(
         cache.stamp = Some(stamp);
     }
     if cache.malformed.contains(reference) {
-        cache.stamp = None;
-        cache.refs.clear();
-        cache.malformed.clear();
         return LocalRefState::Unknown;
     }
     cache
@@ -310,9 +307,6 @@ pub fn read_local_ref_state(
             cache.stamp = Some(stamp);
         }
         if cache.malformed.contains(reference) {
-            cache.stamp = None;
-            cache.refs.clear();
-            cache.malformed.clear();
             return LocalRefState::Unknown;
         }
         cache
@@ -398,16 +392,19 @@ fn read_packed_local_refs_inner(
         if trimmed.is_empty() || matches!(trimmed[0], b'#' | b'^') {
             continue;
         }
-        let mut fields = trimmed.splitn(2, |&byte| byte == b' ');
-        let (oid_raw, ref_raw) = match (fields.next(), fields.next()) {
-            (Some(o), Some(r)) => (Some(o), r.trim_ascii_start()),
-            (Some(only), None) => (None, only),
-            _ => continue,
+        let (oid_raw, ref_raw, space_sep) = match trimmed.iter().position(u8::is_ascii_whitespace) {
+            Some(idx) => {
+                let rest = &trimmed[idx..];
+                let ref_raw = rest.trim_ascii_start();
+                let space_sep = trimmed[idx] == b' ' && rest.len() == ref_raw.len() + 1;
+                (Some(&trimmed[..idx]), ref_raw, space_sep)
+            }
+            None => (None, trimmed, false),
         };
         if ref_raw.starts_with(b"refs/heads/")
             && let Ok(name) = std::str::from_utf8(ref_raw)
         {
-            if let Some(oid) = oid_raw.and_then(parse_ref_oid) {
+            if let Some(oid) = oid_raw.filter(|_| space_sep).and_then(parse_ref_oid) {
                 if !malformed.contains(name) {
                     refs.insert(CompactString::from(name), oid);
                 }
@@ -496,7 +493,7 @@ pub fn resolve_link(checkout: &Path) -> CheckoutLink {
 /// The path named by the first line of the `.git` file at `path`
 /// (`gitdir: <path>`), or `None` when it is not a small regular file with
 /// such a line.
-fn read_gitdir(path: &Path) -> Option<String> {
+pub(crate) fn read_gitdir(path: &Path) -> Option<String> {
     let bytes = read_small_file(path)?;
     // Git reads the first line only.
     let line = bytes.split(|b| *b == b'\n').next()?;
@@ -731,8 +728,9 @@ pub fn read_origin_url(checkout: &Path) -> OriginRead {
     std::str::from_utf8(&bytes).map_or(OriginRead::NeedsGit, origin_from_config)
 }
 
-/// The `remote.origin.url` of config `text`, for the plain shapes only.
-fn origin_from_config(text: &str) -> OriginRead {
+/// Extracts `remote.origin.url` from Git config `text`, for plain shapes only.
+#[must_use]
+pub fn origin_from_config(text: &str) -> OriginRead {
     let mut in_origin = false;
     let mut url = None;
     for line in text.lines() {
@@ -1401,25 +1399,41 @@ mod tests {
     }
 
     #[test]
-    fn malformed_packed_ref_returns_unknown_and_clears_cache() -> std::io::Result<()> {
+    fn malformed_packed_ref_returns_unknown_and_keeps_cache() -> std::io::Result<()> {
         let (tmp, oid) = (tempfile::tempdir()?, "c".repeat(40));
+        let packed = tmp.path().join("packed-refs");
         let data = format!(
-            "#\n{oid} refs/heads/other\nbad refs/heads/main\n{oid} refs/heads/main\nrefs/heads/no-oid\n"
+            "#\n{oid} refs/heads/other\nbad refs/heads/main\n{oid} refs/heads/main\nrefs/heads/no-oid\nbad\trefs/heads/tab-bad\n{oid}\trefs/heads/tab-oid\n{oid} \trefs/heads/space-tab\n{oid}  refs/heads/double-space\n"
         );
-        std::fs::write(tmp.path().join("packed-refs"), data)?;
+        std::fs::write(&packed, data)?;
         let (mut c, st) = (PackedRefsCache::default(), |r, c: &mut _| {
             read_local_ref_state(tmp.path(), r, c)
         });
         assert_eq!(
             st("refs/heads/other", &mut c),
-            LocalRefState::Present(oid.into())
+            LocalRefState::Present(oid.clone().into())
         );
         assert_eq!(c.parses, 1);
-        assert_eq!(st("refs/heads/main", &mut c), LocalRefState::Unknown);
-        assert!(c.stamp.is_none() && c.refs.is_empty() && c.malformed.is_empty());
+        for bad in [
+            "refs/heads/main",
+            "refs/heads/tab-bad",
+            "refs/heads/tab-oid",
+            "refs/heads/space-tab",
+            "refs/heads/double-space",
+        ] {
+            assert_eq!(st(bad, &mut c), LocalRefState::Unknown, "{bad}");
+        }
+        assert!(c.stamp.is_some() && c.refs.contains_key("refs/heads/other"));
+        assert!(c.malformed.contains("refs/heads/main"));
         assert_eq!(
             read_local_ref_oid(tmp.path(), "refs/heads/no-oid", &mut c),
             None
+        );
+        assert_eq!(c.parses, 1);
+        std::fs::write(&packed, format!("{oid} refs/heads/main\n"))?;
+        assert_eq!(
+            st("refs/heads/main", &mut c),
+            LocalRefState::Present(oid.into())
         );
         assert_eq!(c.parses, 2);
         Ok(())

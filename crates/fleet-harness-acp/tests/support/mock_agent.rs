@@ -46,7 +46,8 @@
 //! | `hugecommands` | an `available_commands_update` with 3000 commands |
 //! | anything else | `echo: <prompt>` |
 //!
-//! Environment switches: `MOCK_COMMANDS=1` (send an
+//! Environment switches: `MOCK_MENU_TEXT=<text>` (the text is in the names of
+//! commands, models and selects), `MOCK_COMMANDS=1` (send an
 //! `available_commands_update` of three commands before the `session/new` or
 //! `session/load` response, so the client must stage it), `MOCK_EARLY_UPDATE=1` (send an update before the
 //! `session/new` response), `MOCK_NO_HTTP_MCP=1`, `MOCK_AUTH=1` (require
@@ -109,6 +110,9 @@ use agent_client_protocol::v1::schema::{
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
     ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields, ToolKind, UnstructuredCommandInput, Usage, UsageUpdate,
+};
+use agent_client_protocol::v1::schema::{
+    ListSessionsRequest, ListSessionsResponse, SessionListCapabilities,
 };
 use agent_client_protocol::{Agent, ByteStreams, Result, UntypedMessage};
 use parking_lot::Mutex;
@@ -210,6 +214,14 @@ fn notify(
 /// The commands `MOCK_COMMANDS=1` announces: one with an argument hint, one
 /// whose name carries a slash, one plain.
 fn mock_commands() -> SessionUpdate {
+    if let Ok(value) = std::env::var("MOCK_MENU_TEXT") {
+        let hint = UnstructuredCommandInput::new(format!("<{value}>"));
+        return SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
+            AvailableCommand::new(format!("run-{value}"), "Run"),
+            AvailableCommand::new("review", format!("Review {value} now"))
+                .input(AvailableCommandInput::Unstructured(hint)),
+        ]));
+    }
     SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
         AvailableCommand::new("compact", "Summarize the conversation").input(
             AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("[instructions]")),
@@ -235,27 +247,35 @@ fn mode_state(current: &str) -> SessionModeState {
 }
 
 fn model_option(current: &str) -> SessionConfigOption {
-    SessionConfigOption::select(
-        "model",
-        "Model",
-        current.to_owned(),
-        vec![
-            SessionConfigSelectOption::new("fast", "Fast"),
-            SessionConfigSelectOption::new("smart", "Smart"),
-        ],
-    )
-    .category(SessionConfigOptionCategory::Model)
+    let mut models = vec![
+        SessionConfigSelectOption::new("fast", "Fast"),
+        SessionConfigSelectOption::new("smart", "Smart"),
+    ];
+    if let Ok(value) = std::env::var("MOCK_MENU_TEXT") {
+        for id in ["a", "b"] {
+            models.push(SessionConfigSelectOption::new(
+                format!("{id}-{value}"),
+                format!("Model {value}"),
+            ));
+        }
+    }
+    SessionConfigOption::select("model", "Model", current.to_owned(), models)
+        .category(SessionConfigOptionCategory::Model)
 }
 
 fn config_options(model: &str, effort: &str, mode: &str) -> Vec<SessionConfigOption> {
     let mut options = vec![model_option(model)];
     if let Ok(value) = std::env::var("MOCK_SELECT_VALUE") {
+        let text = std::env::var("MOCK_MENU_TEXT").unwrap_or_default();
         options.push(
             SessionConfigOption::select(
                 "compaction_model",
-                "Compaction model",
+                format!("Compaction model{text}"),
                 std::env::var("MOCK_SELECT_CURRENT").unwrap_or_else(|_| "unavailable".into()),
-                vec![SessionConfigSelectOption::new(value, "Compact")],
+                vec![SessionConfigSelectOption::new(
+                    value,
+                    format!("Compact{text}"),
+                )],
             )
             .category(SessionConfigOptionCategory::Model),
         );
@@ -447,6 +467,9 @@ async fn main() -> Result<()> {
                 }
                 if flag("MOCK_RESUME") {
                     sessions = sessions.resume(SessionResumeCapabilities::new());
+                }
+                if flag("MOCK_ENDLESS_LIST") {
+                    sessions = sessions.list(SessionListCapabilities::new());
                 }
                 if flag("MOCK_FORK") {
                     sessions = sessions.fork(SessionForkCapabilities::new());
@@ -679,6 +702,12 @@ async fn main() -> Result<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
+            async move |_: ListSessionsRequest, responder, _cx| {
+                responder.respond(ListSessionsResponse::new(vec![]).next_cursor("more".to_owned()))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
             async move |req: SetSessionModeRequest, responder, cx| {
                 log(&format!("set_mode {}", req.mode_id));
                 if let Ok(message) = std::env::var("MOCK_SET_MODE_ERROR") {
@@ -714,8 +743,10 @@ async fn main() -> Result<()> {
             async move |req: SetSessionConfigOptionRequest, responder, cx| {
                 log(&format!("set_config {}", req.config_id));
                 if flag("MOCK_SET_CONFIG_FAILS") {
-                    return responder
-                        .respond_with_error(agent_client_protocol::Error::internal_error());
+                    return responder.respond_with_error(agent_client_protocol::Error::new(
+                        agent_client_protocol::ErrorCode::INTERNAL_ERROR,
+                        "synthetic-settings-private-marker",
+                    ));
                 }
                 // `MOCK_CONFIG_DELAY_MS=<n>`: the change takes, and is
                 // answered, only after `n` ms.
@@ -1777,6 +1808,19 @@ async fn script(
             }
         },
         "crash" => std::process::exit(17),
+        "crashcredential" => {
+            if let Ok(value) = std::env::var("FLEET_SESSION_CREDENTIAL")
+                && let Some((_, bare)) = value.split_once('.')
+            {
+                eprintln!(
+                    "crash {value} / {}\n{}{:2000}",
+                    &bare[..23],
+                    &bare[23..],
+                    ""
+                );
+            }
+            std::process::exit(17);
+        }
         "crashroute" => {
             if let Ok(value) = std::env::var("MOCK_ROUTE_VALUE") {
                 eprintln!("{value}");
@@ -1837,6 +1881,13 @@ async fn script(
                 SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(many)),
             )?;
             notify(cx, id, chunk("huge sent"))?;
+        }
+        "notices" => {
+            use agent_client_protocol::v1::schema::{Notice, NoticeSeverity};
+            for severity in [NoticeSeverity::Error, NoticeSeverity::Info] {
+                let notice = Notice::new(severity, "agent-text").description("more");
+                notify(cx, id, SessionUpdate::Notice(notice))?;
+            }
         }
         "modeswitch" => {
             notify(

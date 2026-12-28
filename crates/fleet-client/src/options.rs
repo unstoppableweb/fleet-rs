@@ -226,6 +226,8 @@ impl Default for ConnectOptions {
 /// ```
 #[derive(Debug, Clone)]
 pub struct SpawnOptions {
+    /// Connect to an existing daemon without starting one.
+    pub no_start: bool,
     /// The `fleetd` binary. When `None`: `$FLEETD_BIN`, then a sibling of
     /// the current executable, then `PATH`.
     pub fleetd_bin: Option<PathBuf>,
@@ -270,6 +272,7 @@ const SPAWN_TIMEOUT_ENV: &str = "FLEET_SPAWN_TIMEOUT";
 impl Default for SpawnOptions {
     fn default() -> Self {
         Self {
+            no_start: false,
             fleetd_bin: None,
             args: Vec::new(),
             timeout: spawn_timeout(std::env::var(SPAWN_TIMEOUT_ENV).ok().as_deref()),

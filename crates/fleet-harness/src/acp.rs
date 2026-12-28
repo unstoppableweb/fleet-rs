@@ -10,6 +10,16 @@ use crate::HarnessError;
 
 pub use fleet_core::acp_lifecycle::ForkCommitCheck;
 
+/// Starts Fleet's own error for a saved session that the agent does not list.
+pub const SESSION_UNLISTED: &str = "the agent does not know this session";
+
+/// Whether Fleet wrote this `Protocol` error of an open, with no text of the agent.
+pub fn is_fleet_reason(text: &str) -> bool {
+    let own = ["plugins_failed: ", "ACP ", "agent speaks ACP version "];
+    own.iter().any(|start| text.starts_with(start))
+        || text.ends_with(": ACP route closed during restore")
+}
+
 /// Work that must have a durable intent before dispatch.
 #[derive(Debug, Clone, Copy)]
 pub enum AcpWork {

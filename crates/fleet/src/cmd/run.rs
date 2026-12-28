@@ -3,14 +3,29 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 use fleet_core::mcp_servers::MAX_MANAGED_MCP_LINE;
+use fleet_protocol::request::BackgroundCommand;
+use fleet_protocol::request::{ExtensionAction as Action, RunExtension};
+use fleet_protocol::response::ExtensionOutcome as Ext;
+use fleet_protocol::response::{BackgroundJob, JobStatus};
 use fleet_protocol::{CallSessionMcpTool, ErrorCode, MAX_FRAME_LEN, RequestBody, ResponseBody};
 use serde_json::Value;
 
 use crate::{cli::RunCommand, ctx::Ctx, out};
 
-#[cfg(windows)]
 async fn connect_tool_client(ctx: &Ctx) -> Result<fleet_client::Client> {
-    connect_tool_client_with_clock(ctx, &crate::ctx::RealClock, ctx.spawn.timeout).await
+    if ctx.spawn.no_start {
+        return ctx.client().await;
+    }
+    #[cfg(windows)]
+    {
+        connect_tool_client_with_clock(ctx, &crate::ctx::RealClock, ctx.spawn.timeout).await
+    }
+    #[cfg(not(windows))]
+    {
+        ctx.running_client()
+            .await?
+            .context("fleet daemon is not running")
+    }
 }
 
 #[cfg(windows)]
@@ -67,8 +82,13 @@ fn input_bytes(arguments: String, limit: usize) -> Result<Vec<u8>> {
     let mut input = arguments.into_bytes();
     if input == b"-" {
         input.clear();
-        let mut stdin = std::io::stdin().take(limit as u64 + 1);
-        stdin.read_to_end(&mut input).context("read stdin")?;
+        let stdin = std::io::stdin();
+        #[cfg(unix)]
+        let stdin = std::fs::File::from(std::os::fd::AsFd::as_fd(&stdin).try_clone_to_owned()?);
+        stdin
+            .take(limit as u64 + 1)
+            .read_to_end(&mut input)
+            .context("read stdin")?;
         anyhow::ensure!(input.len() <= limit, "stdin exceeds the limit");
     } else {
         anyhow::ensure!(input.len() <= limit, "input exceeds the limit");
@@ -78,6 +98,16 @@ fn input_bytes(arguments: String, limit: usize) -> Result<Vec<u8>> {
 
 pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     let (name, arguments) = match command {
+        RunCommand::Ext {
+            session,
+            extension,
+            tool,
+            arguments,
+        } => {
+            let request = extension_input(session, extension, tool, arguments);
+            return Ok(run_extension(ctx, request).await);
+        }
+        RunCommand::Gh { command } => return Ok(github(ctx, command).await),
         RunCommand::Mcp { server: None, .. } => return list_mcp(ctx).await,
         RunCommand::Mcp {
             server: Some(server),
@@ -87,19 +117,26 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
             return call_mcp(ctx, server, tool.context("missing tool name")?, arguments).await;
         }
         RunCommand::Tool { name, arguments } => (name, arguments),
+        RunCommand::BackgroundCmd {
+            get,
+            stop,
+            timeout,
+            argv,
+        } => {
+            let command = match (get, stop) {
+                (Some(id), _) => BackgroundCommand::Get(id),
+                (_, Some(id)) => BackgroundCommand::Stop(id),
+                _ => start_command(argv, timeout)?,
+            };
+            return background(ctx, command).await;
+        }
     };
     let input = input_bytes(arguments, MAX_FRAME_LEN)?;
     let args: Value = serde_json::from_slice(&input).context("parse tool arguments")?;
     if !args.is_object() {
         bail!("tool arguments must be a JSON object");
     }
-    #[cfg(windows)]
     let client = connect_tool_client(ctx).await?;
-    #[cfg(not(windows))]
-    let client = ctx
-        .running_client()
-        .await?
-        .context("fleet daemon is not running")?;
     let ResponseBody::ToolResult { text, is_error } =
         client.request(RequestBody::RunTool { name, args }).await?
     else {
@@ -122,6 +159,299 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     })
 }
 
+fn extension_input(
+    session: Option<String>,
+    extension: Option<String>,
+    tool: Option<String>,
+    arguments: Option<String>,
+) -> Option<RunExtension> {
+    let session = session.map(|id| id.parse()).transpose().ok()?;
+    let action = match (extension, tool, arguments) {
+        (None, None, None) => Action::List,
+        (Some(extension), None, None) => Action::Tools { extension },
+        (Some(extension), Some(tool), Some(arguments)) => {
+            let bytes = input_bytes(arguments, fleet_protocol::extension::MAX_FRAME).ok()?;
+            Action::Call {
+                extension,
+                tool,
+                arguments: serde_json::from_slice(&bytes).ok()?,
+            }
+        }
+        _ => return None,
+    };
+    Some(RunExtension { session, action })
+}
+
+pub(crate) fn extension_note(json: bool, code: u8, message: &str) -> ExitCode {
+    if json {
+        out::note(&serde_json::json!({"code":code,"message":message}).to_string());
+    } else {
+        out::note(message);
+    }
+    ExitCode::from(code)
+}
+
+async fn extension_reply(ctx: &Ctx, request: RunExtension) -> Ext {
+    let Ok(Some(client)) = ctx.running_client().await else {
+        return Ext::Unavailable;
+    };
+    if !client.manifest().serves_method("run_extension") {
+        return Ext::Unavailable;
+    }
+    let call = matches!(request.action, Action::Call { .. });
+    let list = matches!(request.action, Action::List);
+    let client = client.with_timeout(Some(std::time::Duration::from_secs(65)));
+    let lost = if call { Ext::Unknown } else { Ext::Unavailable };
+    let reply = client.request(RequestBody::RunExtension(request)).await;
+    let Ok(ResponseBody::ExtensionOutcome(answer)) = reply else {
+        return lost;
+    };
+    match answer {
+        Ext::Extensions { .. } if !list => lost,
+        Ext::Tools { .. } if call || list => lost,
+        Ext::Result { .. } | Ext::Unknown | Ext::ReplyBusy | Ext::NotReleased if !call => lost,
+        _ => answer,
+    }
+}
+
+async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> ExitCode {
+    use crate::cli::{EXT_USAGE, EXT_WARNING};
+
+    let Some(request) = request else {
+        return extension_note(ctx.json, 2, EXT_USAGE);
+    };
+    extension_note(ctx.json, 0, EXT_WARNING);
+    let answer = extension_reply(ctx, request).await;
+    let code = u8::from(matches!(answer, Ext::Result { is_error: true, .. }));
+    let failure = "Cannot write extension output. Do not repeat the call.";
+    extension_output(ctx.json, answer, code)
+        .unwrap_or_else(|_| extension_note(ctx.json, code, failure))
+}
+
+fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<ExitCode> {
+    use crate::cli::EXT_USAGE;
+    use crate::render::terminal_safe;
+    use serde_json::json;
+
+    let (code, message) = match answer {
+        Ext::InvalidInput => (2, EXT_USAGE),
+        Ext::Unavailable => (3, "Extension unavailable. The tool did not run."),
+        Ext::Busy => (3, "Busy, try again."),
+        Ext::SessionBusy => (3, "Busy, try again. This session has two waiting calls."),
+        Ext::EarlierWorker => (3, "An earlier worker may still be running."),
+        Ext::StartFailed => (3, "The extension worker could not start."),
+        Ext::ComponentRefused => (3, "The extension worker refused the component."),
+        Ext::Refused => (4, "Extension tool call refused."),
+        Ext::MissingSession => (4, "A person must specify --session."),
+        Ext::SessionOverride => (4, "An agent cannot specify --session."),
+        Ext::Unknown => (5, "The tool may have run. Do not repeat the call."),
+        Ext::NotReleased => (
+            5,
+            "The call may have run. The answer was not released. Do not repeat the call.",
+        ),
+        Ext::ReplyBusy => (
+            5,
+            "The call may have run. The answer could not be checked. Do not repeat the call.",
+        ),
+        Ext::Extensions {
+            extensions,
+            temporary,
+        } => {
+            if json {
+                out::json(&json!({"extensions":extensions,"temporary":temporary}))?;
+            } else {
+                for name in extensions {
+                    out::line(&terminal_safe(&name))?;
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Ext::Tools { tools, temporary } => {
+            if json {
+                out::json(&json!({"tools":tools,"temporary":temporary}))?;
+            } else {
+                for tool in tools {
+                    let schema = Value::Object(tool.input_schema);
+                    let line = format!("{} {} {schema}", tool.name, tool.description);
+                    out::line(&terminal_safe(&line))?;
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Ext::Result {
+            text,
+            is_error,
+            temporary,
+        } => {
+            if json {
+                out::json(&json!({"text":text,"is_error":is_error,"temporary":temporary}))?;
+            } else {
+                out::line(&terminal_safe(&text))?;
+            }
+            return Ok(ExitCode::from(status));
+        }
+    };
+    Ok(extension_note(json, code, message))
+}
+
+fn start_command(argv: Vec<String>, timeout: std::time::Duration) -> Result<BackgroundCommand> {
+    Ok(BackgroundCommand::Start {
+        argv,
+        cwd: std::env::current_dir().context("read the working directory")?,
+        path: std::env::var("PATH").ok(),
+        timeout: Some(timeout),
+    })
+}
+
+async fn background(ctx: &Ctx, command: BackgroundCommand) -> Result<ExitCode> {
+    use fleet_client::ClientError::{Disconnected, Timeout};
+
+    let starts = matches!(command, BackgroundCommand::Start { .. });
+    let stops = matches!(command, BackgroundCommand::Stop(_));
+    let client = connect_tool_client(ctx).await?;
+    match client
+        .request(RequestBody::BackgroundCommand(command))
+        .await
+    {
+        Ok(ResponseBody::BackgroundJob(job)) if stops && job.status == JobStatus::Running => {
+            if ctx.json {
+                let mut reply = serde_json::to_value(&job)?;
+                reply["stop_requested"] = true.into();
+                out::json(&reply)?;
+            } else {
+                out::line(&format!("{} Stop requested", job.id))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(ResponseBody::BackgroundJob(job)) => print_job(ctx, job),
+        Err(Disconnected(_) | Timeout { .. }) if starts => {
+            bail!("No answer. The job may have started. Do not retry. Inspect the worktree.")
+        }
+        Err(error) => Err(error.into()),
+        Ok(_) => bail!("unexpected response to background_command"),
+    }
+}
+
+pub(super) fn print_job(ctx: &Ctx, job: BackgroundJob) -> Result<ExitCode> {
+    if ctx.json {
+        out::json(&job)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    out::line(&format!("{} {}", job.id, job.status))?;
+    for (name, tail, cut) in [
+        ("stdout", job.stdout, job.stdout_cut),
+        ("stderr", job.stderr, job.stderr_cut),
+    ] {
+        if cut || !tail.is_empty() {
+            let suffix = if cut { " (truncated)" } else { "" };
+            out::line(&format!("{name}{suffix}: {tail:?}"))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn github(ctx: &Ctx, command: crate::cli::GhCommand) -> ExitCode {
+    use crate::cli::{GhCommand, GhPrCommand};
+    use fleet_core::pull_request::{
+        EXTERNAL_ROOT_GITHUB_REFUSAL, PR_VIEW_FIELDS, github_repo_parts,
+    };
+    use fleet_protocol::response::GithubRead;
+
+    let GhCommand::Pr {
+        command: GhPrCommand::View { number, repo, json },
+    } = command;
+    if github_repo_parts(&repo).is_none() {
+        out::note("Specify a repository as OWNER/REPO.");
+        return ExitCode::from(2);
+    }
+    let mut fields = Vec::new();
+    for name in json.split(',').map(str::trim) {
+        if !PR_VIEW_FIELDS.contains(&name) {
+            out::note(&format!(
+                "Unknown field. Available fields: {}",
+                PR_VIEW_FIELDS.join(", ")
+            ));
+            return ExitCode::from(2);
+        }
+        if !fields.iter().any(|field| field == name) {
+            fields.push(name.to_owned());
+        }
+    }
+    let request = async {
+        let client = ctx.running_client().await.ok()??;
+        Some(
+            client
+                .request(RequestBody::GithubPrView {
+                    repo,
+                    number,
+                    fields,
+                })
+                .await,
+        )
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(65), request).await;
+    let read = match result {
+        Ok(Some(Ok(ResponseBody::GithubRead(read)))) => read,
+        Ok(Some(Err(fleet_client::ClientError::Daemon(error))))
+            if error.code == ErrorCode::Unauthorized
+                && error.message == EXTERNAL_ROOT_GITHUB_REFUSAL =>
+        {
+            out::note(EXTERNAL_ROOT_GITHUB_REFUSAL);
+            return ExitCode::from(70);
+        }
+        _ => {
+            out::note(
+                "Cannot read the pull request. Check the running daemon, local access and GitHub account.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.",
+            );
+            return ExitCode::from(70);
+        }
+    };
+    match read {
+        GithubRead::View { login, fields } => {
+            if fields
+                .get("headRefOid")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+                || out::json(&fields).is_err()
+            {
+                out::note("Cannot return the pull request data.");
+                return ExitCode::from(70);
+            }
+            out::note(&format!("GitHub account: {login}"));
+            ExitCode::SUCCESS
+        }
+        GithubRead::Quota { retry_at } => {
+            out::note(&format!("GitHub quota stop. Retry at {}.", retry_at.utc()));
+            ExitCode::from(75)
+        }
+        GithubRead::HeadChanged => {
+            out::note("The pull request head changed or the checks refer to a different head.");
+            ExitCode::from(76)
+        }
+    }
+}
+
+async fn connect_mcp_client(ctx: &Ctx, unavailable: &'static str) -> Result<fleet_client::Client> {
+    if ctx.spawn.no_start {
+        return match ctx.client().await {
+            Err(error)
+                if !matches!(
+                    error.downcast_ref::<fleet_client::ClientError>(),
+                    Some(fleet_client::ClientError::StartDisabled(_))
+                ) =>
+            {
+                Err(anyhow::anyhow!(unavailable))
+            }
+            result => result,
+        };
+    }
+    ctx.running_client()
+        .await
+        .ok()
+        .flatten()
+        .context(unavailable)
+}
+
 async fn call_mcp(
     ctx: &Ctx,
     server: String,
@@ -140,9 +470,7 @@ async fn call_mcp(
         tool,
         arguments,
     });
-    let Ok(Some(client)) = ctx.running_client().await else {
-        bail!("unavailable: cannot call managed MCP tool");
-    };
+    let client = connect_mcp_client(ctx, "unavailable: cannot call managed MCP tool").await?;
     let client = client.with_timeout(Some(std::time::Duration::from_secs(75)));
     match client.request(body).await {
         Ok(ResponseBody::SessionMcpToolResult(result)) => {
@@ -174,21 +502,21 @@ async fn call_mcp(
 
 async fn list_mcp(ctx: &Ctx) -> Result<ExitCode> {
     let request = async {
-        let Ok(Some(client)) = ctx.running_client().await else {
-            return None;
-        };
-        Some(client.request(RequestBody::ListSessionMcpServers).await)
+        let client =
+            connect_mcp_client(ctx, "unavailable: cannot list managed MCP servers").await?;
+        Ok::<_, anyhow::Error>(client.request(RequestBody::ListSessionMcpServers).await)
     };
     match tokio::time::timeout(std::time::Duration::from_secs(5), request).await {
-        Ok(Some(Ok(ResponseBody::SessionMcpServers(list))))
+        Ok(Ok(Ok(ResponseBody::SessionMcpServers(list))))
             if list.servers.len() <= fleet_core::plugins::MAX_ENABLED_MCP_SERVERS =>
         {
             out::json(&list)?;
             Ok(ExitCode::SUCCESS)
         }
-        Ok(Some(Err(error))) if error.code() == Some(fleet_protocol::ErrorCode::Unauthorized) => {
+        Ok(Ok(Err(error))) if error.code() == Some(fleet_protocol::ErrorCode::Unauthorized) => {
             bail!("refused: this session cannot list managed MCP servers")
         }
+        Ok(Err(error)) => Err(error),
         _ => bail!("unavailable: cannot list managed MCP servers"),
     }
 }
@@ -380,5 +708,48 @@ mod tests {
         updater.await.unwrap();
         srv.await.unwrap().unwrap();
         drop((lf, dir_h));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_no_start_mcp_client_bounds_outdated_discovery_wait() {
+        use fleet_core::win_ipc_acl as acl;
+
+        let home = fleet_test_tempdir::tempdir().unwrap();
+        let cli = <crate::cli::Cli as clap::Parser>::parse_from([
+            "fleet",
+            "--no-start",
+            "--home",
+            home.path().to_str().unwrap(),
+            "run",
+            "mcp",
+        ]);
+        let ctx = Ctx::new(&cli);
+        acl::ensure_private_dir(&ctx.paths.home).unwrap();
+        acl::ensure_private_dir(&ctx.paths.run_dir).unwrap();
+        let old = u32::from(std::process::id() == 1) + 1;
+        let disc = serde_json::json!({"pid": old, "started_at": 0, "version": "0.1.0",
+            "protocol": fleet_protocol::ProtocolRange::CURRENT,
+            "socket": r"\\.\pipe\fleetd-000000000000cafe"});
+        write_private(&ctx.paths.discovery, disc.to_string().as_bytes()).unwrap();
+        let lock = acl::open_private_file(&ctx.paths.run_dir.join("fleetd.lock"), true).unwrap();
+        assert!(acl::try_lock_range(&lock, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
+        let unavail = "unavailable: cannot list managed MCP servers";
+        let started = tokio::time::Instant::now();
+        let held = tokio::time::timeout(Duration::from_secs(5), connect_mcp_client(&ctx, unavail))
+            .await
+            .expect("no-start MCP connect must finish within 5s")
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(held.to_string(), unavail);
+        drop(lock);
+        let disabled =
+            tokio::time::timeout(Duration::from_secs(5), connect_mcp_client(&ctx, unavail))
+                .await
+                .expect("no-start MCP connect without lock must finish within 5s")
+                .unwrap_err();
+        assert!(matches!(
+            disabled.downcast_ref::<ClientError>(),
+            Some(ClientError::StartDisabled(_))
+        ));
     }
 }

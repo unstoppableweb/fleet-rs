@@ -319,11 +319,13 @@ impl LockHolder {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&bytes)?;
             file.set_len(len)?;
-            file.flush()
+            file.flush()?;
+            file.sync_data()
         })();
         if res.is_err() {
             let _ = file.set_len(0);
             let _ = file.flush();
+            let _ = file.sync_data();
         }
         res
     }
@@ -1076,8 +1078,22 @@ pub fn unseal_private_file_handle(file: &File) -> io::Result<()> {
 /// Creates a new private child directory relative to `parent`, failing if the entry already
 /// exists.
 pub fn create_private_child_dir_new(parent: &File, name: &OsStr) -> io::Result<File> {
+    create_private_child_dir_new_with(parent, name, 0)
+}
+
+/// Creates a new private child directory relative to `parent` with attribute and DACL
+/// modification rights for staging trees sealed on the returned handle.
+pub fn create_sealable_private_child_dir_new(parent: &File, name: &OsStr) -> io::Result<File> {
+    create_private_child_dir_new_with(parent, name, FILE_WRITE_ATTRIBUTES | WRITE_DAC)
+}
+
+fn create_private_child_dir_new_with(
+    parent: &File,
+    name: &OsStr,
+    extra_access: u32,
+) -> io::Result<File> {
     let sd = OwnerOnlySd::for_user_ace("A;OICI;FA")?;
-    let acc = win_fs::DIR_READ_ACCESS | win_fs::DELETE | FILE_WRITE_ATTRIBUTES | WRITE_DAC;
+    let acc = win_fs::DIR_READ_ACCESS | win_fs::DELETE | extra_access;
     // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
     let dir = unsafe {
         win_fs::open_child_no_follow_sd(
@@ -1119,6 +1135,24 @@ pub fn create_or_verify_private_child_dir(parent: &File, name: &OsStr) -> io::Re
         }
         Err(err) => Err(err),
     }
+}
+
+/// Creates or verifies a private child directory relative to `parent`,
+/// returning a handle with `DIR_READ_ACCESS` and `SHARE_NO_DELETE`.
+pub fn create_or_verify_private_child_dir_pinned(parent: &File, name: &OsStr) -> io::Result<File> {
+    use win_fs as w;
+    let deadline = Instant::now() + SHARING_RETRY_BUDGET;
+    match create_private_child_dir_new(parent, name) {
+        Ok(dir) => drop(dir),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let (d, k) = (w::ChildDisposition::OpenExisting, w::ChildKind::Directory);
+    let existing = retry_sharing_until(deadline, || {
+        w::open_child_no_follow(parent, name, w::DIR_READ_ACCESS, w::SHARE_NO_DELETE, d, k)
+    })?;
+    verify_private_handle(&existing, true)?;
+    Ok(existing)
 }
 
 fn is_verbatim_or_device(path: &Path) -> bool {
@@ -1783,6 +1817,20 @@ pub fn create_private_child_file_in(
 /// # Errors
 /// Fails if `parent` is untrusted, `leaf` is invalid or already exists, or OS creation fails.
 pub fn create_private_file_new_in(parent: &File, leaf: &OsStr) -> io::Result<File> {
+    create_private_file_new_in_with(parent, leaf, 0)
+}
+
+/// Like [`create_private_file_new_in`], also granting `WRITE_DAC` on the returned handle
+/// for staging files sealed on that handle.
+pub fn create_sealable_private_file_new_in(parent: &File, leaf: &OsStr) -> io::Result<File> {
+    create_private_file_new_in_with(parent, leaf, WRITE_DAC)
+}
+
+fn create_private_file_new_in_with(
+    parent: &File,
+    leaf: &OsStr,
+    extra_access: u32,
+) -> io::Result<File> {
     verify_trusted_parent_dir(parent)?;
     let sd = OwnerOnlySd::for_user_ace("A;;FA")?;
     // SAFETY: `sd.raw_descriptor()` is a valid self-relative SD alive for the call.
@@ -1790,7 +1838,7 @@ pub fn create_private_file_new_in(parent: &File, leaf: &OsStr) -> io::Result<Fil
         win_fs::open_child_no_follow_sd(
             parent,
             leaf,
-            PRIVATE_CREATE_ACCESS | win_fs::DELETE | WRITE_DAC,
+            PRIVATE_CREATE_ACCESS | win_fs::DELETE | extra_access,
             0,
             win_fs::ChildDisposition::CreateNew,
             win_fs::ChildKind::File,
@@ -3353,5 +3401,47 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
         }
+    }
+
+    #[test]
+    fn sealable_helpers_restrict_write_dac_to_staging_handles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        ensure_private_dir(&root).unwrap();
+        let parent = win_fs::open_dir_walk_no_follow(&root).unwrap();
+        let set_ro = |h: &File, ro: bool| {
+            let mut perms = h.metadata().unwrap().permissions();
+            perms.set_readonly(ro);
+            h.set_permissions(perms)
+        };
+
+        let plain_dir = create_private_child_dir_new(&parent, OsStr::new("plain-dir")).unwrap();
+        assert_eq!(
+            set_ro(&plain_dir, true).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            seal_private_dir_handle(&plain_dir).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let plain_file = create_private_file_new_in(&parent, OsStr::new("plain-file")).unwrap();
+        assert_eq!(
+            seal_private_file_handle(&plain_file).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let stage_dir =
+            create_sealable_private_child_dir_new(&parent, OsStr::new("stage-dir")).unwrap();
+        set_ro(&stage_dir, true).unwrap();
+        seal_private_dir_handle(&stage_dir).unwrap();
+        unseal_private_dir_handle(&stage_dir).unwrap();
+        set_ro(&stage_dir, false).unwrap();
+
+        let stage_file =
+            create_sealable_private_file_new_in(&parent, OsStr::new("stage-file")).unwrap();
+        set_ro(&stage_file, true).unwrap();
+        seal_private_file_handle(&stage_file).unwrap();
+        unseal_private_file_handle(&stage_file).unwrap();
+        set_ro(&stage_file, false).unwrap();
     }
 }

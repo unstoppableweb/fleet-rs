@@ -393,6 +393,8 @@ fn dispatch(
                 }
             }
             // So does the plugin manager.
+            Command::EditApproval(..) => mailbox.push(Update::ApprovalEdited(Err(NOT_CONNECTED.into()))),
+            Command::ListApprovals(read, _) => mailbox.push(Update::Approvals(*read, Err(NOT_CONNECTED.into()))),
             Command::Plugin { id, .. } => mailbox.push(Update::PluginDone {
                 id: *id,
                 result: Err("Not connected to fleetd; try again once it reconnects.".to_owned()),
@@ -616,6 +618,27 @@ fn dispatch(
         Command::ListPluginUsage => {
             reads.spawn(List::Usage, mailbox, super::plugin_ops::usage(client));
         }
+        Command::ListApprovals(read, after) => {
+            let report = Arc::clone(&mailbox);
+            reads.spawn(List::Approvals, mailbox, async move {
+                let result = client
+                    .extension_approvals(after)
+                    .await
+                    .map_err(|error| super::plugin_ops::message(&error, &report));
+                Some(Update::Approvals(read, result))
+            });
+        }
+        Command::EditApproval(key, action) => {
+            let reads = Arc::clone(reads);
+            tokio::spawn(async move {
+                let result = client
+                    .edit_extension_approval(key, action)
+                    .await
+                    .map_err(|error| super::plugin_ops::message(&error, &mailbox));
+                reads.supersede(List::Approvals);
+                mailbox.push(Update::ApprovalEdited(result));
+            });
+        }
         Command::Plugin { id, request } => {
             let reads = Arc::clone(reads);
             tokio::spawn(super::plugin_ops::run(client, mailbox, reads, id, request));
@@ -805,6 +828,7 @@ fn summary(client: &Client, connection: u64) -> DaemonSummary {
         canopy_telemetry: client.manifest().serves_method("set_canopy_telemetry"),
         canopy_ingest: client.manifest().serves_method("set_canopy_ingest"),
         canopy_web: client.manifest().serves_method("open_canopy_web"),
+        dismiss_plan: client.manifest().serves_method("dismiss_plan"),
         fork: client
             .manifest()
             .has_feature(fleet_protocol::handshake::feature::SESSION_FORK),

@@ -19,6 +19,82 @@ use tokio_util::codec::{Decoder, Encoder};
 
 const CODECS: [Codec; 2] = [Codec::Json, Codec::MessagePack];
 
+#[test]
+fn run_extension_rejects_bad_arguments_without_echoing_them() {
+    use serde_json::json;
+    for codec in CODECS {
+        for arguments in [json!([]), json!(null), json!("private-value")] {
+            let raw = json!({"method":"run_extension","params":{"action":{
+                "kind":"call","extension":"notes","tool":"add","arguments":arguments
+            }}});
+            let frame = Frame::encode_message(codec, &raw).unwrap();
+            let error = frame.decode_message::<RequestBody>().unwrap_err();
+            assert!(error.to_string().contains("invalid extension payload"));
+            assert!(!error.to_string().contains("private-value"));
+        }
+        let raw = json!({"type":"extension_outcome","data":{"kind":"private-value"}});
+        let frame = Frame::encode_message(codec, &raw).unwrap();
+        let error = frame.decode_message::<ResponseBody>().unwrap_err();
+        assert!(error.to_string().contains("invalid extension payload"));
+        assert!(!error.to_string().contains("private-value"));
+
+        let malformed = json!({"type":"request","data":{"id":41,"body":{
+            "method":"run_extension","params":{"action":{"kind":"private-action"}}
+        }}});
+        let frame = Frame::encode_message(codec, &malformed).unwrap();
+        let failure = failure_of(ServerCodec::new(codec), codec, &frame.payload);
+        assert!(!failure.detail.contains("private-action"));
+        let response = failure.error_response().unwrap();
+        assert_eq!(response.id, 41);
+        let error = response.result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert!(error.message.contains("invalid extension payload"));
+        assert!(!error.message.contains("private-action"));
+    }
+}
+
+#[test]
+fn run_extension_frames_hide_payloads() {
+    use serde_json::json;
+    for action in [
+        json!({"kind":"list"}),
+        json!({"kind":"tools","extension":"private-id"}),
+        json!({"kind":"call","extension":"private-id","tool":"private-name","arguments":{"data":"private-value"}}),
+    ] {
+        let raw = json!({"type":"request","data":{"id":7,"body":{"method":"run_extension",
+            "params":{"session":session_id(),"action":action}}}});
+        let message: ClientMessage = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&message).unwrap(), raw);
+        assert!(!format!("{message:?}").contains("private-"));
+        round_trip(&message);
+    }
+    for outcome in [
+        json!({"kind":"extensions","extensions":["private-id"],"temporary":true}),
+        json!({"kind":"tools","tools":[{"name":"private-name","description":"private-text","input_schema":{"type":"object"}}],"temporary":true}),
+        json!({"kind":"result","text":"private-result","is_error":true,"temporary":true}),
+        json!({"kind":"invalid_input"}),
+        json!({"kind":"unavailable"}),
+        json!({"kind":"busy"}),
+        json!({"kind":"session_busy"}),
+        json!({"kind":"earlier_worker"}),
+        json!({"kind":"start_failed"}),
+        json!({"kind":"component_refused"}),
+        json!({"kind":"refused"}),
+        json!({"kind":"missing_session"}),
+        json!({"kind":"session_override"}),
+        json!({"kind":"unknown"}),
+        json!({"kind":"reply_busy"}),
+        json!({"kind":"not_released"}),
+    ] {
+        let raw = json!({"type":"response","data":{"id":7,"result":{"ok":{
+            "type":"extension_outcome","data":outcome}}}});
+        let message: ServerMessage = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&message).unwrap(), raw);
+        assert!(!format!("{message:?}").contains("private-"));
+        round_trip(&message);
+    }
+}
+
 fn round_trip<T>(value: &T)
 where
     T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
@@ -44,6 +120,33 @@ fn json<T: Serialize>(value: &T) -> String {
 
 #[test]
 fn background_job_result_round_trips_privately() {
+    let list = r#"{"kind":"list"}"#;
+    assert_eq!(
+        json(&serde_json::from_str::<request::BackgroundAction>(list).unwrap()),
+        list
+    );
+    let rows = r#"{"type":"background_jobs","data":[{"id":"job","status":"running"}]}"#;
+    assert_eq!(
+        json(&serde_json::from_str::<ResponseBody>(rows).unwrap()),
+        rows
+    );
+    let command = request::BackgroundCommand::Start {
+        argv: vec!["make".into()],
+        cwd: "/work".into(),
+        path: Some("/custom/bin".into()),
+        timeout: None,
+    };
+    round_trip(&command);
+    let mut wire = serde_json::to_value(&command).unwrap();
+    assert_eq!(wire["start"]["path"], "/custom/bin");
+    assert!(wire["start"].get("env").is_none());
+    wire["start"]["env"] = serde_json::json!([["EXTRA", "unexpected"]]);
+    assert!(serde_json::from_value::<request::BackgroundCommand>(wire).is_err());
+    assert!(!format!("{command:?}").contains("custom"));
+    assert_eq!(json(&response::JobStatus::Stopped), r#""stopped""#);
+    let unconfirmed = response::JobStatus::ReapUnconfirmed;
+    assert_eq!(json(&unconfirmed), r#""reap_unconfirmed""#);
+    assert_eq!(unconfirmed.to_string(), "end not known");
     round_trip(&RequestBody::BackgroundJob {
         session: session_id(),
         action: request::BackgroundAction::Get { id: "job".into() },
@@ -108,6 +211,95 @@ fn session_labels_round_trip_and_default() {
     .unwrap();
     assert_eq!(serde_json::to_value(&request).unwrap()["labels"], labels);
     round_trip(&RequestBody::CreateSession(request));
+}
+
+#[test]
+fn legacy_create_choices_decode_in_both_codecs() {
+    for raw in [
+        serde_json::json!({"harness":{"kind":"claude"}}),
+        serde_json::json!({"harness":{"kind":"acp"},"select":{"id":"other","value":"tiny"}}),
+    ] {
+        for request in across::<_, request::CreateSession>(&raw) {
+            assert_eq!(serde_json::to_value(request).unwrap(), raw);
+        }
+    }
+}
+
+#[test]
+fn null_harness_choices_are_absent_in_requests_and_rows() {
+    use fleet_core::model::Session;
+    use serde_json::json;
+
+    for (select, disable) in [
+        (json!(null), json!(null)),
+        (json!({"id":"other","value":"tiny"}), json!(null)),
+        (json!(null), json!(false)),
+        (json!(null), json!(true)),
+    ] {
+        let mut request = json!({"harness":{"kind":"codex"}});
+        let mut row = serde_json::to_value(session()).unwrap();
+        for raw in [&mut request, &mut row] {
+            raw["select"] = select.clone();
+            raw["disable_native_subagents"] = disable.clone();
+        }
+        let requests = across::<_, request::CreateSession>(&request);
+        let rows = across::<_, Session>(&row);
+        for raw in [&mut request, &mut row] {
+            raw.as_object_mut()
+                .unwrap()
+                .retain(|_, value| !value.is_null());
+        }
+        for decoded in requests {
+            assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        }
+        for decoded in rows {
+            assert_eq!(serde_json::to_value(decoded).unwrap(), row);
+        }
+    }
+}
+
+#[test]
+fn conflicting_or_malformed_harness_choices_are_rejected() {
+    use serde_json::json;
+    for (mut raw, message) in [
+        (
+            json!({"select":{"id":"other","value":"tiny"},"disable_native_subagents":false}),
+            "mutually exclusive",
+        ),
+        (json!({"select":42}), "select"),
+        (
+            json!({"disable_native_subagents":"false"}),
+            "disable_native_subagents",
+        ),
+    ] {
+        let mut row = serde_json::to_value(session()).unwrap();
+        row.as_object_mut()
+            .unwrap()
+            .extend(raw.as_object().unwrap().clone());
+        let error = serde_json::from_value::<fleet_core::model::Session>(row).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        raw["harness"] = json!({"kind":"codex"});
+        for codec in CODECS {
+            let frame = Frame::encode_message(codec, &raw).unwrap();
+            let error = frame
+                .decode_message::<request::CreateSession>()
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+}
+
+#[test]
+fn native_subagent_override_distinguishes_omission_from_false() {
+    for choice in [None, Some(false), Some(true)] {
+        let mut raw = serde_json::json!({"harness": {"kind": "codex"}});
+        if let Some(value) = choice {
+            raw["disable_native_subagents"] = value.into();
+        }
+        let request: request::CreateSession = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), raw);
+        round_trip(&RequestBody::CreateSession(request));
+    }
 }
 
 #[test]
@@ -322,10 +514,150 @@ mod legacy_session_detail {
         Some(detail)
     }
 
+    /// `SessionDetail` right before `last_turn_hosted_message_id` and
+    /// `running_turn_hosted_message_id`.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct PreHostedDetail {
+        session: Session,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_approvals: Vec<ApprovalRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<Capabilities>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugins: Option<SessionPluginsInfo>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stale_legacy_owner: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fork_commit_unconfirmed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_blocked: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_unconfirmed: Option<TurnId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_repair: Option<DispatchRepairResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_turn_user_item: Option<fleet_core::ItemId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running_turn_user_item: Option<fleet_core::ItemId>,
+    }
+
+    /// `Item` right before `hosted_message_id`.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct PreHostedItem {
+        id: fleet_core::ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnId>,
+        body: fleet_core::event::ItemBody,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<fleet_core::ItemId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<fleet_core::Timestamp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<fleet_core::source::SentSource>,
+    }
+
     fn without_user_items(mut detail: SessionDetail) -> SessionDetail {
         detail.last_turn_user_item = None;
+        detail.last_turn_hosted_message_id = None;
         detail.running_turn_user_item = None;
+        detail.running_turn_hosted_message_id = None;
         detail
+    }
+
+    /// Direction 1: an older peer that does not know the hosted message ID
+    /// fields decodes both `SessionDetail` and `Item` in JSON and `MessagePack`
+    /// and preserves every field it knows.
+    #[test]
+    fn older_peer_reads_hosted_message_ids_as_before() {
+        let mut detail = detail().expect("session detail sample");
+        detail.last_turn_hosted_message_id = Some("hosted-last-1".into());
+        detail.running_turn_hosted_message_id = Some("hosted-run-2".into());
+        round_trip(&detail);
+        let mut expected_detail = detail.clone();
+        expected_detail.last_turn_hosted_message_id = None;
+        expected_detail.running_turn_hosted_message_id = None;
+
+        let mut item = super::item();
+        item.order = Some(4);
+        item.created_at = Some(fleet_core::Timestamp(1_700_000_000_000));
+        item.source = Some(fleet_core::source::SentSource::of(
+            fleet_core::source::MessageSource::Remote,
+        ));
+        item.hosted_message_id = Some("hosted-item-1".into());
+        round_trip(&item);
+        let mut expected_item = item.clone();
+        expected_item.hosted_message_id = None;
+
+        for codec in CODECS {
+            let old_detail: PreHostedDetail = Frame::encode_message(codec, &detail)
+                .unwrap()
+                .decode_message()
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            let back_detail: SessionDetail = Frame::encode_message(codec, &old_detail)
+                .unwrap()
+                .decode_message()
+                .unwrap();
+            assert_eq!(back_detail, expected_detail, "{codec:?}");
+
+            let old_item: PreHostedItem = Frame::encode_message(codec, &item)
+                .unwrap()
+                .decode_message()
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            let back_item: fleet_core::event::Item = Frame::encode_message(codec, &old_item)
+                .unwrap()
+                .decode_message()
+                .unwrap();
+            assert_eq!(back_item, expected_item, "{codec:?}");
+        }
+    }
+
+    /// Direction 2: a newer peer accepts `SessionDetail` and `Item` payloads
+    /// from an older peer where the hosted message ID fields are missing, in
+    /// both JSON and `MessagePack`.
+    #[test]
+    fn newer_peer_accepts_missing_hosted_message_ids() {
+        let expected_detail = detail().expect("session detail sample");
+        assert_eq!(expected_detail.last_turn_hosted_message_id, None);
+        assert_eq!(expected_detail.running_turn_hosted_message_id, None);
+        let mut expected_item = super::item();
+        expected_item.order = Some(5);
+        expected_item.created_at = Some(fleet_core::Timestamp(1_700_000_000_000));
+        assert_eq!(expected_item.hosted_message_id, None);
+
+        for codec in CODECS {
+            let old_detail: PreHostedDetail = Frame::encode_message(codec, &expected_detail)
+                .unwrap()
+                .decode_message()
+                .unwrap();
+            let decoded_detail: SessionDetail = Frame::encode_message(codec, &old_detail)
+                .unwrap()
+                .decode_message()
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            assert_eq!(
+                decoded_detail.last_turn_hosted_message_id, None,
+                "{codec:?}"
+            );
+            assert_eq!(
+                decoded_detail.running_turn_hosted_message_id, None,
+                "{codec:?}"
+            );
+            assert_eq!(decoded_detail, expected_detail, "{codec:?}");
+
+            let old_item: PreHostedItem = Frame::encode_message(codec, &expected_item)
+                .unwrap()
+                .decode_message()
+                .unwrap();
+            let decoded_item: fleet_core::event::Item = Frame::encode_message(codec, &old_item)
+                .unwrap()
+                .decode_message()
+                .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
+            assert_eq!(decoded_item.hosted_message_id, None, "{codec:?}");
+            assert_eq!(decoded_item, expected_item, "{codec:?}");
+        }
     }
 
     /// An older client reads a new daemon's detail: it skips the two ids and
@@ -365,7 +697,9 @@ mod legacy_session_detail {
                 .decode_message()
                 .unwrap_or_else(|error| panic!("{codec:?}: {error}"));
             assert_eq!(decoded.last_turn_user_item, None, "{codec:?}");
+            assert_eq!(decoded.last_turn_hosted_message_id, None, "{codec:?}");
             assert_eq!(decoded.running_turn_user_item, None, "{codec:?}");
+            assert_eq!(decoded.running_turn_hosted_message_id, None, "{codec:?}");
             assert_eq!(decoded, expected, "{codec:?}");
         }
     }
@@ -547,6 +881,59 @@ fn session_detail_turn_user_items_are_optional_and_additive() {
 }
 
 #[test]
+fn hosted_message_ids_are_optional_and_additive() {
+    let mut detail = all_responses()
+        .into_iter()
+        .find_map(|response| match response {
+            ResponseBody::SessionDetail(detail) => Some(*detail),
+            _ => None,
+        })
+        .expect("session detail sample");
+    detail.last_turn_hosted_message_id = Some("hosted-last".into());
+    detail.running_turn_hosted_message_id = Some("hosted-running".into());
+    round_trip(&ResponseBody::SessionDetail(Box::new(detail.clone())));
+
+    let mut older_detail = serde_json::to_value(&detail).unwrap();
+    for field in [
+        "last_turn_hosted_message_id",
+        "running_turn_hosted_message_id",
+    ] {
+        assert!(older_detail.get(field).is_some(), "{field}");
+        older_detail.as_object_mut().unwrap().remove(field);
+    }
+    let decoded_detail: response::SessionDetail = serde_json::from_value(older_detail).unwrap();
+    assert_eq!(decoded_detail.last_turn_hosted_message_id, None);
+    assert_eq!(decoded_detail.running_turn_hosted_message_id, None);
+
+    detail.last_turn_hosted_message_id = None;
+    detail.running_turn_hosted_message_id = None;
+    let without_detail = serde_json::to_value(&detail).unwrap();
+    assert!(without_detail.get("last_turn_hosted_message_id").is_none());
+    assert!(
+        without_detail
+            .get("running_turn_hosted_message_id")
+            .is_none()
+    );
+
+    let mut item = item();
+    item.hosted_message_id = Some("hosted-item-1".into());
+    round_trip(&ResponseBody::Transcript(Page::last(vec![item.clone()])));
+
+    let mut older_item = serde_json::to_value(&item).unwrap();
+    assert_eq!(older_item["hosted_message_id"], "hosted-item-1");
+    older_item
+        .as_object_mut()
+        .unwrap()
+        .remove("hosted_message_id");
+    let decoded_item: Item = serde_json::from_value(older_item).unwrap();
+    assert_eq!(decoded_item.hosted_message_id, None);
+
+    item.hosted_message_id = None;
+    let without_item = serde_json::to_value(&item).unwrap();
+    assert!(without_item.get("hosted_message_id").is_none());
+}
+
+#[test]
 fn schedule_send_cadence_is_optional_on_the_wire() {
     let one_shot = serde_json::json!({
         "method": "schedule_send",
@@ -642,12 +1029,18 @@ fn daemon_status_build_error_is_optional_and_old_clients_ignore_it() {
         .expect("daemon status sample");
     let older = serde_json::to_value(&status).unwrap();
     assert!(older.get("agent_build_error").is_none());
-    assert_eq!(
-        serde_json::from_value::<DaemonStatus>(older)
+    assert!(older.get("in_job").is_none());
+    let decoded = serde_json::from_value::<DaemonStatus>(older).unwrap();
+    assert_eq!((decoded.agent_build_error, decoded.in_job), (None, false));
+    status.in_job = true;
+    let with_job = serde_json::to_value(&status).unwrap();
+    assert_eq!(with_job.get("in_job"), Some(&serde_json::Value::Bool(true)));
+    assert!(
+        serde_json::from_value::<DaemonStatus>(with_job)
             .unwrap()
-            .agent_build_error,
-        None
+            .in_job
     );
+    status.in_job = false;
 
     status.agent_build_error = Some("Ferric startup check failed".into());
     let response = ResponseBody::DaemonStatus(status.clone());
@@ -2055,15 +2448,18 @@ fn golden_json_handshake() {
             remote: None,
         }))
     );
-    insta::assert_snapshot!(
-        "welcome",
-        json(&ServerMessage::Welcome(Welcome {
-            protocol: 1,
-            epoch: Epoch(3),
-            daemon: daemon_info(),
-            manifest: Manifest::current(),
-        }))
-    );
+    // Sorted, one name per line: changes that add different names merge cleanly.
+    let mut manifest = Manifest::current();
+    manifest.methods.sort_unstable();
+    manifest.events.sort_unstable();
+    manifest.features.sort_unstable();
+    let welcome = ServerMessage::Welcome(Welcome {
+        protocol: 1,
+        epoch: Epoch(3),
+        daemon: daemon_info(),
+        manifest,
+    });
+    insta::assert_snapshot!("welcome", serde_json::to_string_pretty(&welcome).unwrap());
 }
 
 #[test]
@@ -2141,7 +2537,7 @@ fn golden_json_requests() {
     // The Remote Control methods are appended at the end and also get fresh
     // ids so the earlier method ids stay stable.
     let mut canopy_id = u64::try_from(
-        reqs.len() - 14 - fresh_canopy_count - group_count - remote_count - repair_count,
+        reqs.len() - 21 - fresh_canopy_count - group_count - remote_count - repair_count,
     )
     .unwrap();
     let refresh_canopy_id = canopy_id + u64::try_from(existing_canopy_count).unwrap();
@@ -2169,6 +2565,20 @@ fn golden_json_requests() {
                 acp_binding_id + 9
             } else if matches!(&body, RequestBody::CallSessionMcpTool(_)) {
                 acp_binding_id + 10
+            } else if matches!(&body, RequestBody::GithubPrView { .. }) {
+                acp_binding_id + 11
+            } else if matches!(&body, RequestBody::DismissPlan { .. }) {
+                acp_binding_id + 12
+            } else if matches!(&body, RequestBody::ListExtensionApprovals { .. }) {
+                acp_binding_id + 13
+            } else if matches!(&body, RequestBody::EditExtensionApproval { .. }) {
+                acp_binding_id + 14
+            } else if matches!(&body, RequestBody::CopyStore) {
+                acp_binding_id + 15
+            } else if matches!(&body, RequestBody::RunExtension(_)) {
+                acp_binding_id + 16
+            } else if matches!(&body, RequestBody::BackgroundCommand(_)) {
+                acp_binding_id + 17
             } else if matches!(&body, RequestBody::GetSessionUsage { .. }) {
                 token_usage_id
             } else if matches!(&body, RequestBody::RefreshCanopyAccount) {
@@ -2499,8 +2909,9 @@ fn golden_json_events() {
 #[test]
 fn golden_json_deltas_and_meta() {
     insta::assert_snapshot!("deltas", json(&ServerMessage::Deltas(delta_batch())));
+    let (id, force) = (project_id(), false);
     let create = ClientMessage::Request(
-        Request::new(3, RequestBody::RemoveProject { id: project_id() }).with_meta(RequestMeta {
+        Request::new(3, RequestBody::RemoveProject { id, force }).with_meta(RequestMeta {
             idempotency_key: Some("k-1".into()),
             deadline_ms: Some(2_500),
             trace_id: None,
@@ -3068,6 +3479,30 @@ fn empty_meta_is_omitted_and_old_requests_still_parse() {
 
 #[test]
 fn meta_round_trips_and_validates() {
+    let next_turn = RequestMeta {
+        next_turn: true,
+        ..RequestMeta::default()
+    };
+    assert!(!next_turn.is_empty());
+    assert_eq!(json(&next_turn), r#"{"next_turn":true}"#);
+    round_trip(&next_turn);
+    assert!(
+        RequestMeta {
+            next_turn: true,
+            ..RequestMeta::idempotent("key")
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        RequestMeta {
+            next_turn: true,
+            deadline_ms: Some(1000),
+            ..RequestMeta::default()
+        }
+        .validate()
+        .is_err()
+    );
     let mut req = Request::new(4, RequestBody::Ping).with_meta(RequestMeta::idempotent("abc"));
     round_trip(&req);
     assert_eq!(json(&req.meta), r#"{"idempotency_key":"abc"}"#);
@@ -3078,6 +3513,12 @@ fn meta_round_trips_and_validates() {
     );
     round_trip(&req);
     assert!(req.meta.validate().is_ok());
+    req.meta = RequestMeta {
+        include_removal_warning: true,
+        ..RequestMeta::default()
+    };
+    round_trip(&req);
+    round_trip(&ResponseBody::RemovalWarning("check Git".into()));
     assert!(RequestMeta::default().validate().is_ok());
     for bad in [
         RequestMeta::idempotent(""),
@@ -3159,8 +3600,12 @@ fn welcome_carries_a_manifest_and_old_welcomes_still_parse() {
 
     let mut old = serde_json::to_value(&welcome).unwrap();
     old.as_object_mut().unwrap().remove("manifest");
-    let parsed: Welcome = serde_json::from_value(old).unwrap();
-    assert_eq!(parsed.manifest, Manifest::default());
+    for codec in CODECS {
+        let frame = Frame::encode_message(codec, &old).unwrap();
+        let parsed: Welcome = frame.decode_message().unwrap();
+        assert_eq!(parsed.manifest, Manifest::default());
+        assert!(!parsed.manifest.serves_method("run_extension"));
+    }
 }
 
 #[test]
@@ -3216,6 +3661,7 @@ fn old_session_rows_decode_with_tab_defaults() {
     let old: fleet_core::model::Session = serde_json::from_value(value).unwrap();
     assert_eq!(old.tab_order, 0);
     assert!(!old.hidden);
+    assert!(old.select.is_none());
 }
 
 #[test]
@@ -3301,6 +3747,7 @@ fn turn_attachments_are_additive() {
         order: Some(7),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     round_trip(&EventBody::Session {
         project: None,
@@ -3343,6 +3790,7 @@ fn focus_mode_and_message_sources_are_additive() {
             },
             label: Some("fleet board".into()),
         }),
+        hosted_message_id: None,
     };
     round_trip(&EventBody::Session {
         project: None,
@@ -3823,6 +4271,7 @@ fn proposed_plans_are_a_new_shape_with_a_downgrade_for_older_clients() {
                 order: Some(9),
                 created_at: None,
                 source: None,
+                hosted_message_id: None,
             },
         }),
     };
@@ -4073,6 +4522,7 @@ fn turn_outcomes_are_additive_and_downgrade_for_old_clients() {
         order: Some(8),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     let notice = Item {
         body: ItemBody::Notice(Notice {
@@ -4172,6 +4622,9 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
             "project":project_id(),"selection":{"extensions":[value]}}}))
     };
     assert!(replace(&row).is_err());
+    let mut stamped_mode = row.clone();
+    stamped_mode["mode"] = json!("stamped_declared");
+    assert!(replace(&stamped_mode).is_err());
     for op in ["enable", "set_mode"] {
         let mut change = row.clone();
         change["op"] = json!(op);
@@ -4189,15 +4642,25 @@ fn consent_reads_accept_future_modes_but_requests_do_not() {
         serde_json::to_value(&selection).unwrap()["extensions"][0],
         row
     );
+    round_trip(&ResponseBody::ProjectPlugins(selection.into()));
     row["mode"] = json!("declared");
     let selection: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
     assert!(selection.active_extension(&entry).is_some());
+    let stamp = &selection.extensions[0].stamp;
+    assert!(stamp.changed_at.is_none() && !stamp.seen);
+    for field in ["seen", "changed_by", "changed_at", "session", "origin"] {
+        let mut stamped = row.clone();
+        stamped[field] = json!(null);
+        assert!(replace(&stamped).is_err());
+        stamped["op"] = json!("enable");
+        assert!(from_value::<PluginPatch>(json!({"extensions":[stamped]})).is_err());
+    }
     row["restriction"] = json!({"limit": 1});
     let restricted: PluginSelection =
         from_value(json!({"enabled":[entry.name],"extensions":[row]})).unwrap();
     assert!(restricted.active_extension(&entry).is_none());
-    round_trip(&ResponseBody::ProjectPlugins(restricted));
+    round_trip(&ResponseBody::ProjectPlugins(restricted.into()));
     assert!(replace(&row).is_err());
     round_trip(&RequestBody::SetProjectPlugins {
         project: project_id(),
@@ -4235,7 +4698,7 @@ fn consent_wire() {
     info.selection = selection.clone();
     round_trip(&EventBody::SessionPlugins(info.clone()));
     round_trip(&ResponseBody::SessionPlugins(info));
-    round_trip(&ResponseBody::ProjectPlugins(selection));
+    round_trip(&ResponseBody::ProjectPlugins(selection.into()));
     for old in [
         to_value(plugin_selection()).unwrap(),
         to_value(plugin_patch()).unwrap(),
@@ -4612,6 +5075,25 @@ fn unsupported_delivery_features_are_optional_typed_error_details() {
 }
 
 #[test]
+fn refused_project_removal_wire_contract() {
+    use fleet_core::model::{LocalWork, LocalWorkKind};
+    let (id, force) = (project_id(), true);
+    let request = serde_json::to_value(RequestBody::RemoveProject { id, force }).unwrap();
+    assert_eq!(request["params"]["force"], true);
+    let mut error = ProtoError::conflict("not removed");
+    error.local_work.push(LocalWork {
+        kind: LocalWorkKind::Branch,
+        name: "fleet/a".into(),
+        commits: 2,
+    });
+    assert_eq!(
+        serde_json::to_value(&error).unwrap()["local_work"],
+        serde_json::json!([{"kind": "branch", "name": "fleet/a", "commits": 2}])
+    );
+    round_trip(&ServerMessage::Response(Response::err(1, error)));
+}
+
+#[test]
 fn worktree_base_branch_wire_contract() {
     let plain = worktree();
     let old = serde_json::to_value(&plain).unwrap();
@@ -4713,6 +5195,7 @@ fn lifecycle_items_preserve_timestamps_in_both_codecs_and_downgrade_for_old_clie
             body,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         round_trip(&item);
         assert_eq!(
@@ -4776,6 +5259,7 @@ fn account_transitions_preserve_identity_time_and_full_ids_in_both_codecs() {
         }),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     let mut coalesced = item.clone();
     if let ItemBody::AccountTransition(change) = &mut coalesced.body {
@@ -5095,6 +5579,7 @@ fn harness_handoff_records_are_additive_in_both_codecs() {
             rebuilt: false,
             outcome: TransitionOutcome::Applied,
         })),
+        hosted_message_id: None,
     };
     let mut failed = applied.clone();
     if let ItemBody::HarnessTransition(t) = &mut failed.body {
@@ -5183,7 +5668,7 @@ fn harness_handoff_records_are_additive_in_both_codecs() {
 
 #[test]
 fn token_usage_preserves_unknown_and_legacy_usage_in_both_codecs() {
-    use fleet_core::event::Usage;
+    use fleet_core::event::{TurnOutcome, Usage};
     use fleet_core::usage::TokenUsage;
     #[derive(Deserialize)]
     struct OldUsage {
@@ -5239,16 +5724,46 @@ fn token_usage_preserves_unknown_and_legacy_usage_in_both_codecs() {
         session: SessionId::new(),
         page: PageRequest::first(7),
     });
+    // A turn without an outcome encodes as before, and one from an older
+    // daemon decodes with none.
+    let open = TurnUsage {
+        turn: fleet_core::TurnId::new(),
+        started_at: fleet_core::Timestamp(1),
+        ended_at: None,
+        outcome: None,
+        usage: None,
+    };
+    let plain = serde_json::to_value(&open).unwrap();
+    assert!(plain.get("outcome").is_none(), "{plain}");
+    assert_eq!(serde_json::from_value::<TurnUsage>(plain).unwrap(), open);
+    let completed = TurnUsage {
+        ended_at: Some(fleet_core::Timestamp(2)),
+        outcome: Some(TurnOutcome::Completed),
+        usage: current.tokens.clone(),
+        ..open.clone()
+    };
+    let failed = TurnUsage {
+        outcome: Some(TurnOutcome::Failed {
+            message: "synthetic failure".into(),
+            retryable: true,
+        }),
+        ..completed.clone()
+    };
+    assert_eq!(
+        serde_json::to_value(&completed).unwrap()["outcome"],
+        serde_json::json!({"outcome": "completed"})
+    );
+    assert_eq!(
+        serde_json::to_value(&failed).unwrap()["outcome"],
+        serde_json::json!({
+            "outcome": "failed", "message": "synthetic failure", "retryable": true
+        })
+    );
     round_trip(&ResponseBody::SessionUsage(SessionUsage {
         total: current.tokens.as_deref().unwrap().clone(),
-        recorded_turns: 1,
-        reported_turns: 1,
-        turns: Page::last(vec![TurnUsage {
-            turn: fleet_core::TurnId::new(),
-            started_at: fleet_core::Timestamp(1),
-            ended_at: Some(fleet_core::Timestamp(2)),
-            usage: current.tokens,
-        }]),
+        recorded_turns: 3,
+        reported_turns: 2,
+        turns: Page::last(vec![completed, failed, open]),
     }));
 }
 
@@ -5280,6 +5795,7 @@ fn remote_question_counts_and_item_times_are_additive() {
         order: Some(3),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     let timeless = serde_json::to_value(&item).unwrap();
     assert!(timeless.get("created_at").is_none(), "{timeless}");

@@ -172,6 +172,7 @@ fn sent_message(scratch: &Scratch) -> Item {
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 

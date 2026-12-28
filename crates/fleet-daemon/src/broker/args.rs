@@ -369,6 +369,9 @@ pub(crate) struct SendArgs {
     /// Wake a parked top-level recipient now (default true); `false` holds the message.
     #[serde(default)]
     pub(crate) wake: Option<bool>,
+    /// Queue behind a busy recipient's turn instead of steering it. Default false.
+    #[serde(default)]
+    pub(crate) next_turn: bool,
 }
 
 /// Which sessions `fleet_sessions` lists.

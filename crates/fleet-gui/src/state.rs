@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode, WorktreeState};
 use fleet_core::order::Place;
+use fleet_core::plugins::{ApprovalAction, ApprovalCursor, ApprovalKey, ApprovalScope};
 use fleet_core::{EndpointId, ProjectId, SessionId, WorktreeId};
 use fleet_protocol::handshake::DaemonInfo;
 use fleet_protocol::{DaemonStatus, EventBody, McpHttpInfo};
@@ -66,6 +67,8 @@ pub struct DaemonReadout {
     /// The GitHub status as displayed in Settings. Poll-only timestamps such
     /// as bucket resets do not redraw the window when this line is unchanged.
     pub github: Option<SharedString>,
+    /// True when Windows `fleetd` runs inside a caller-owned Job Object.
+    pub in_job: bool,
 }
 
 /// The fraction of the shown memory figure the daemon's RSS must move by
@@ -97,6 +100,7 @@ impl DaemonReadout {
             child_processes: status.counters.child_processes,
             events_per_sec,
             github,
+            in_job: status.in_job,
         }
     }
 }
@@ -140,6 +144,13 @@ pub struct AddedProject {
     pub source: String,
     /// The registered project, or the failure's words.
     pub result: Result<ProjectId, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanDismissal {
+    pub session: SessionId,
+    pub request: fleet_core::RequestId,
+    pub listed: bool,
 }
 
 /// A floating surface a view asked for. The workspace builds it and clears the
@@ -232,6 +243,7 @@ pub enum OverlayRequest {
     /// The confirmation before a harness handoff that stops background work
     /// (the target is staged in [`AppState::handoff_confirm`]).
     ConfirmHandoff,
+    ConfirmDismissPlan(PlanDismissal),
     /// The confirmation that removes a session (stops it and its delegates,
     /// then hides it).
     ConfirmRemoveSession {
@@ -311,26 +323,42 @@ const REOPEN_AFTER: Duration = Duration::from_secs(2);
 /// retry) instead of a skeleton forever.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How long opening an attached worktree's page again does not refresh its
-/// status again.
-pub const OPEN_REFRESH_DEBOUNCE: Duration = Duration::from_secs(10);
+/// Minimum time between automatic refreshes of the same worktree.
+pub const OPEN_REFRESH_DEBOUNCE: Duration = Duration::from_secs(30);
 
 /// Decides when opening a page asks for a status refresh: once per *opening*
-/// of an attached worktree's page (not on every update while it stays open),
+/// of a ready worktree's page, including a new window focus,
 /// and not again within [`OPEN_REFRESH_DEBOUNCE`] of the last one for the same
-/// worktree (flicking between two pages is not a reason to run `git status`
-/// each time). Pure: no GPUI.
+/// worktree. Pure: no GPUI.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OpenRefresh {
     /// The worktree page showing now.
     page: Option<WorktreeId>,
-    /// The last refresh asked for.
-    last: Option<(WorktreeId, Instant)>,
+    /// Recent refresh requests in time order.
+    recent: Vec<(WorktreeId, Instant)>,
 }
 
 impl OpenRefresh {
+    fn on_view(
+        &mut self,
+        worktree: Option<&fleet_core::model::Worktree>,
+        focused: bool,
+        visible: bool,
+        conn: &ConnState,
+        now: Instant,
+    ) -> Option<WorktreeId> {
+        if focused {
+            self.page = None;
+        }
+        let available = visible && matches!(conn, ConnState::Connected(_));
+        let page = worktree
+            .filter(|w| available && matches!(w.state, WorktreeState::Ready))
+            .map(|w| (w.id, true));
+        self.on_page(page, now)
+    }
+
     /// The page showing now: `Some((worktree, refreshable))` for a worktree
-    /// page (`refreshable`: attached and ready), `None` for anything else.
+    /// page (`refreshable`: eligible to send), `None` for anything else.
     /// Returns the worktree whose status to refresh, if opening this page
     /// asks for it.
     pub fn on_page(
@@ -347,20 +375,19 @@ impl OpenRefresh {
         if !refreshable {
             return None;
         }
-        let recent = self.last.is_some_and(|(last, at)| {
-            last == id && now.saturating_duration_since(at) < OPEN_REFRESH_DEBOUNCE
-        });
-        if recent {
+        self.recent
+            .retain(|&(_, at)| now.saturating_duration_since(at) < OPEN_REFRESH_DEBOUNCE);
+        if self.recent.iter().any(|&(last, _)| last == id) {
             return None;
         }
-        self.last = Some((id, now));
+        self.recent.push((id, now));
         Some(id)
     }
 
     /// The worktree whose refresh was last asked for.
     #[must_use]
     pub fn last(&self) -> Option<WorktreeId> {
-        self.last.map(|(id, _)| id)
+        self.recent.last().map(|&(id, _)| id)
     }
 }
 
@@ -569,6 +596,7 @@ pub struct AppState {
     message_outcome: Option<(SessionId, bool)>,
     /// The authentication switch currently waiting for the daemon.
     pub session_endpoint_pending: Option<SessionId>,
+    pub(crate) stopping: Vec<SessionId>,
     /// One entry per handoff edit sent and not yet answered: the session's
     /// composer holds Send until its edits settle.
     pub handoffs_settling: Vec<SessionId>,
@@ -603,7 +631,7 @@ pub struct AppState {
     /// What the user found in a project's own repository when they asked to
     /// scan it (nothing scans unless they do).
     pub scan: ScanModel,
-    /// When opening an attached worktree's page asks for a status refresh.
+    /// When the shown worktree needs a status refresh.
     pub refresh: OpenRefresh,
     /// The new-session picker's starting choice.
     pub new_session: NewSessionDefaults,
@@ -935,6 +963,7 @@ impl AppState {
             message_outcome: None,
             session_endpoint_pending: None,
             handoffs_settling: Vec::new(),
+            stopping: Vec::new(),
             messages_in_flight: Vec::new(),
             handoff_confirm: None,
             session_details: None,
@@ -1080,10 +1109,8 @@ impl AppState {
                 Update::Conn(state) => {
                     // A page opened before the daemon was reachable asked
                     // for a catalog nobody answered: ask again once connected.
-                    relist_catalog |= matches!(state, ConnState::Connected(_))
-                        && !matches!(self.conn, ConnState::Connected(_));
                     let differs = state != self.conn;
-                    self.set_conn(state);
+                    relist_catalog |= self.set_conn(state);
                     differs
                 }
                 Update::Transcript {
@@ -1146,6 +1173,64 @@ impl AppState {
                 }
                 Update::PluginUsage(usage) => {
                     self.manager.set_usage(usage);
+                    true
+                }
+                Update::Approvals(read, result) => {
+                    let first = self.manager.approval_floor;
+                    let latest = self.manager.approval_read;
+                    let cursor = read == first && self.manager.after.is_some();
+                    if !(first..=latest).contains(&read) || (cursor && read != latest) {
+                        continue;
+                    }
+                    let closed = "The list is no longer open, load it again.";
+                    if cursor && result.as_ref().is_err_and(|error| error == closed) {
+                        self.load_approvals(None, cx);
+                        changed = true;
+                        continue;
+                    }
+                    self.manager.refresh_note = None;
+                    if read > first {
+                        if result.is_err() && matches!(self.manager.approvals, Some(Ok(_))) {
+                            self.manager.approval_floor = read;
+                            self.manager.refresh_note = Some("Could not refresh approvals.");
+                            changed = true;
+                            continue;
+                        }
+                        self.manager.after = None;
+                        if let (Some(staged), Ok(page)) = (&self.manager.disable, &result) {
+                            let key = &staged.key;
+                            let current = page
+                                .rows
+                                .iter()
+                                .find(|row| row.key.scope == key.scope && row.key.id == key.id);
+                            if current.map_or(page.next.is_none(), |row| row != staged) {
+                                self.clear_approval_confirmation();
+                                let reason = "Approval changed. Check it again.";
+                                self.manager.approval_note = Some(Ok(reason.into()));
+                            }
+                        }
+                    }
+                    self.manager.approval_floor = read;
+                    self.manager.approvals = Some(result);
+                    true
+                }
+                Update::ApprovalEdited(mut result) => {
+                    self.manager.editing = false;
+                    let change = self.manager.project_change.take();
+                    if let (Some(change), Ok(text)) = (change, &mut result) {
+                        let copies = text
+                            .split_once(": session approvals: ")
+                            .and_then(|(_, rest)| rest.split_once('.'))
+                            .map_or("count unavailable", |(counts, _)| counts);
+                        let time = crate::format::approval_time(crate::clock::now(cx));
+                        *text = format!(
+                            "{change} was removed at {time}. Session copies at removal: {copies}. You can remove their approvals below."
+                        );
+                    }
+                    self.manager.approval_note = Some(result);
+                    if self.plugins_page_open() {
+                        self.load_approvals(None, cx);
+                    }
                     true
                 }
                 Update::PluginDone { id, result } => {
@@ -1420,6 +1505,15 @@ impl AppState {
                     self.fail_on_page(message);
                     true
                 }
+                Update::RemovalWarning(message) => {
+                    // No clock: it stays until the person closes it.
+                    self.toasts.push(
+                        crate::model::ToastTone::Attention,
+                        "Worktree removal".into(),
+                        Some(message),
+                    );
+                    true
+                }
                 Update::InterruptedQueued(count) => {
                     self.interrupted_queued = (count > 0).then_some(count);
                     true
@@ -1440,6 +1534,15 @@ impl AppState {
                     } else {
                         false
                     }
+                }
+                Update::StopSettled(session, error) => {
+                    if let Some(at) = self.stopping.iter().position(|id| *id == session) {
+                        self.stopping.swap_remove(at);
+                    }
+                    if let Some(message) = error {
+                        self.fail_in_session(session, message);
+                    }
+                    true
                 }
                 Update::SessionActionFailed { session, message } => {
                     // A reopen that failed never shows the session: do not
@@ -1653,7 +1756,7 @@ impl AppState {
             .filter(|slot| slot.is_for(session, serial))
     }
 
-    fn set_conn(&mut self, state: ConnState) {
+    fn set_conn(&mut self, state: ConnState) -> bool {
         // Another daemon process is a fresh start for what we hold against it.
         if let ConnState::Connected(daemon) = &state {
             let process = (daemon.pid, daemon.started_at);
@@ -1691,6 +1794,7 @@ impl AppState {
         }
         self.conn = state;
         self.sync_mcp_section();
+        fresh
     }
 
     /// Opens the selected session's transcript and drops the previous one;
@@ -1706,6 +1810,41 @@ impl AppState {
             }
         }
         self.session = None;
+    }
+
+    pub(crate) fn plan_dismissal(&self, session: SessionId) -> Option<PlanDismissal> {
+        let row = self.model.session(session)?;
+        let request = row.unanswered_plan?;
+        let slot = self.session.as_ref()?;
+        if !matches!(&self.conn, ConnState::Connected(daemon) if daemon.dismiss_plan)
+            || row.kind() != crate::model::StateKind::Stopped
+            || self.session_page() != Some(session)
+            || slot.id() != session
+            || *slot.phase() != Phase::Ready
+            || slot.answering().is_some()
+        {
+            return None;
+        }
+        let offer = slot.approvals().iter().find(|offer| offer.id == request);
+        if offer.is_some_and(|offer| offer.subject.plan().is_none()) {
+            return None;
+        }
+        Some(PlanDismissal {
+            session,
+            request,
+            listed: offer.is_some(),
+        })
+    }
+
+    pub(crate) fn request_plan_dismissal(
+        &mut self,
+        plan: PlanDismissal,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.plan_dismissal(plan.session) == Some(plan) {
+            self.overlay = Some(OverlayRequest::ConfirmDismissPlan(plan));
+            cx.notify();
+        }
     }
 
     pub fn sync_session(&mut self, cx: &mut Context<'_, Self>) -> bool {
@@ -1996,6 +2135,10 @@ impl AppState {
         }
         self.action_error = None;
         match &action {
+            Action::Stop { session, .. } => {
+                self.stopping.push(*session);
+                cx.notify();
+            }
             Action::QueueHandoff { session, .. } => {
                 self.handoffs_settling.push(*session);
                 // The chips show the wait at once.
@@ -2096,22 +2239,21 @@ impl AppState {
         cx.notify();
     }
 
-    /// Opening the page of an attached worktree asks the daemon to re-scan
-    /// its status (debounced, see [`OpenRefresh`]): the checkout is the
-    /// user's, who edits it outside fleet, and what the daemon holds may have
-    /// been adopted from before. Cheap to call on every state change.
-    pub fn sync_refresh(&mut self, cx: &mut Context<'_, Self>) {
+    /// Refreshes a shown worktree on open or focus.
+    pub fn sync_refresh(&mut self, visible: bool, focused: bool, cx: &mut Context<'_, Self>) {
         let page = match self.model.selection() {
-            Some(NodeKey::Worktree(id)) => {
-                let refreshable = self.model.worktree(id).is_some_and(|node| {
-                    node.worktree.origin.is_attached()
-                        && matches!(node.worktree.state, WorktreeState::Ready)
-                });
-                Some((id, refreshable))
-            }
+            Some(NodeKey::Worktree(id)) => self.model.worktree(id).map(|node| &node.worktree),
             _ => None,
-        };
-        if let Some(id) = self.refresh.on_page(page, Instant::now())
+        }
+        .filter(|_| {
+            !self.settings_page_open()
+                && !self.plugins_page_open()
+                && !self.interrupted_page_open()
+                && !self.scheduled_page_open()
+        });
+        if let Some(id) = self
+            .refresh
+            .on_view(page, focused, visible, &self.conn, Instant::now())
             && let Some(bridge) = cx.try_global::<Bridge>()
         {
             // Not `act`: opening a page is not a new action and must not clear
@@ -2329,6 +2471,83 @@ impl AppState {
             bridge.send(Command::ListPlugins);
             bridge.send(Command::ListPluginUsage);
         }
+        if self.plugins_page_open() {
+            self.load_approvals(None, cx);
+        }
+    }
+
+    pub(crate) fn read_approvals(
+        &mut self,
+        after: Option<ApprovalCursor>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.manager.approval_note = None;
+        self.load_approvals(after, cx);
+        cx.notify();
+    }
+
+    fn load_approvals(&mut self, after: Option<ApprovalCursor>, cx: &mut Context<'_, Self>) {
+        self.manager.approval_read += 1;
+        let read = self.manager.approval_read;
+        self.manager.approval_floor = read;
+        self.manager.after.clone_from(&after);
+        self.manager.refresh_note = Some("Loading approvals…");
+        self.manager.approvals = None;
+        self.clear_approval_confirmation();
+        self.send_command(Command::ListApprovals(read, after), cx);
+    }
+
+    fn clear_approval_confirmation(&mut self) {
+        if self.manager.disable.take().is_some()
+            && matches!(self.overlay, Some(OverlayRequest::RemovePlugin))
+        {
+            self.overlay = None;
+        }
+    }
+
+    pub(crate) fn request_approval(
+        &mut self,
+        key: ApprovalKey,
+        action: ApprovalAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
+            let Some(row) = self.manager.approval(&key) else {
+                return;
+            };
+            self.manager.disable = Some(row.clone());
+            self.manager.approval_note = None;
+            self.overlay = Some(OverlayRequest::RemovePlugin);
+            cx.notify();
+        } else {
+            self.edit_approval(key, action, cx);
+        }
+    }
+
+    pub(crate) fn edit_approval(
+        &mut self,
+        key: ApprovalKey,
+        action: ApprovalAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if action == ApprovalAction::Disable
+            && matches!(key.scope, ApprovalScope::Project(_))
+            && self.manager.confirmation(&key).is_none()
+        {
+            return;
+        }
+        if !self.manager.is_busy() {
+            if action == ApprovalAction::Disable && matches!(key.scope, ApprovalScope::Project(_)) {
+                let row = self.manager.disable.as_ref();
+                let scope = row.map_or("this project", |row| row.scope_label.as_str());
+                let change = format!("Approval for {} in {scope}", key.id);
+                self.manager.project_change = Some(change);
+            }
+            self.manager.editing = true;
+            self.manager.approval_note = None;
+            self.send_command(Command::EditApproval(key, action), cx);
+            cx.notify();
+        }
     }
 
     /// Applies what a catalog operation made here did to the catalog and its
@@ -2411,6 +2630,10 @@ impl AppState {
         }
         for command in commands.into_iter().flatten() {
             self.send_command(command, cx);
+        }
+        if usage && self.plugins_page_open() {
+            self.manager.approval_read += 1;
+            self.send_command(Command::ListApprovals(self.manager.approval_read, None), cx);
         }
         // Numbered by the page, so not in the list above.
         if canopy {
@@ -2944,6 +3167,8 @@ mod tests {
             outside_callers_limited: false,
             earlier_registry_problem: None,
             agent_build_error: None,
+            store_copy: None,
+            in_job: false,
             rss_bytes: Some(rss),
             counters: fleet_protocol::DaemonCounters {
                 child_processes: procs,
@@ -3059,18 +3284,38 @@ mod tests {
         assert_ne!(spawned, grown);
         let busy = DaemonReadout::of(poll(32 * MB, 3), Some(41.6), Some(&spawned));
         assert_eq!(busy.events_per_sec, Some(42));
+        assert!(!busy.in_job);
+        let mut job = poll(32 * MB, 3);
+        job.in_job = true;
+        assert!(DaemonReadout::of(job, None, None).in_job);
     }
 
     #[test]
-    fn opening_an_attached_worktrees_page_asks_for_one_refresh() {
-        let (a, b) = (WorktreeId::new(), WorktreeId::new());
+    fn opening_a_ready_owned_worktree_refreshes_its_status() {
+        let snapshot = crate::bridge::DemoWorld::new(80).snapshot();
+        let owned = &snapshot.worktrees[0].worktree;
+        let (a, b) = (owned.id, WorktreeId::new());
+        let page = Some(owned);
         let t0 = Instant::now();
         let mut open = OpenRefresh::default();
         assert_eq!(open.on_page(None, t0), None, "no page, nothing to refresh");
-        assert_eq!(open.on_page(Some((a, true)), t0), Some(a));
+        let conn = ConnState::Connected(crate::bridge::demo_daemon_summary());
+        assert_eq!(open.on_view(page, true, false, &conn, t0), None);
+        assert_eq!(open.on_view(page, false, true, &conn, t0), Some(a));
+        let early = t0 + Duration::from_secs(29);
+        let due = t0 + Duration::from_secs(30);
+        assert_eq!(open.on_view(page, false, false, &conn, early), None);
+        assert_eq!(open.on_view(page, false, true, &conn, early), None);
+        assert_eq!(open.on_page(Some((b, true)), early), Some(b));
+        assert_eq!(open.on_view(page, false, true, &conn, early), None);
+        assert_eq!(open.on_view(page, true, true, &conn, early), None);
+        let offline = ConnState::Connecting;
+        assert_eq!(open.on_view(page, true, true, &offline, due), None);
+        assert_eq!(open.on_view(page, false, true, &conn, due), Some(a));
         // Staying on the page through later updates does not ask again.
         let later = t0 + OPEN_REFRESH_DEBOUNCE * 3;
         assert_eq!(open.on_page(Some((a, true)), later), None);
+        assert_eq!(open.on_view(page, true, true, &conn, later), Some(a));
         // Another attached worktree is its own opening.
         assert_eq!(open.on_page(Some((b, true)), later), Some(b));
         assert_eq!(open.last(), Some(b));
@@ -3089,19 +3334,18 @@ mod tests {
             None
         );
         // Away and back after it.
-        assert_eq!(open.on_page(None, t0 + Duration::from_secs(20)), None);
+        assert_eq!(open.on_page(None, t0 + Duration::from_secs(40)), None);
         assert_eq!(
-            open.on_page(Some((a, true)), t0 + Duration::from_secs(21)),
+            open.on_page(Some((a, true)), t0 + Duration::from_secs(41)),
             Some(a)
         );
     }
 
     #[test]
-    fn owned_and_not_ready_worktrees_are_not_refreshed_on_open() {
+    fn worktrees_that_are_not_ready_are_not_refreshed_on_open() {
         let a = WorktreeId::new();
         let t0 = Instant::now();
         let mut open = OpenRefresh::default();
-        // Not refreshable (an owned worktree, or one still being created).
         assert_eq!(open.on_page(Some((a, false)), t0), None);
         assert_eq!(open.last(), None);
         // Once it is, a later opening does refresh.

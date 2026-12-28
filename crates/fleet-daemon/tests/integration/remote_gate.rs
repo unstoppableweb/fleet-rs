@@ -22,8 +22,9 @@ use fleet_protocol::{
     RequestBody, ResponseBody, ServerMessage, SessionProof, SubscriptionFilter,
 };
 use futures::{SinkExt as _, StreamExt as _};
-use tokio::net::UnixStream;
 use tokio_util::codec::Framed;
+
+use crate::ipc::{self, IpcStream};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -62,9 +63,7 @@ impl Daemon {
     }
 
     async fn challenge(&self, kind: ClientKind) -> (Wire, Nonce) {
-        let io = UnixStream::connect(&self.paths.socket)
-            .await
-            .expect("connect");
+        let io = ipc::connect_paths(&self.paths).await.expect("connect");
         let mut wire = Wire(Framed::new(io, ClientCodec::new(Codec::MessagePack)));
         wire.0
             .send(ClientMessage::Hello(Hello {
@@ -120,7 +119,7 @@ impl Daemon {
     }
 }
 
-struct Wire(Framed<UnixStream, ClientCodec>);
+struct Wire(Framed<IpcStream, ClientCodec>);
 
 impl Wire {
     async fn recv(&mut self) -> ServerMessage {
@@ -306,6 +305,14 @@ async fn remote_proof_overrides_in_process_identity_and_every_mutation_is_refuse
         );
         let error = wire.call(body).await.expect_err(method);
         assert_eq!(error.code, ErrorCode::Unauthorized, "{method}");
+        if method == "run_extension" {
+            assert_eq!(
+                error.message,
+                "Remote Control may not call `run_extension`."
+            );
+            assert_eq!(error.message, kernel_error.message);
+            continue;
+        }
         match category {
             Authority::Person(reason) => {
                 let guidance = if reason == PersonOnly::DispatchRepair {
@@ -555,6 +562,10 @@ async fn client_remote_option_proves_the_secret_and_preserves_read_subscriptions
         assert!(
             matches!(error, fleet_client::ClientError::Daemon(ref error) if error.code == ErrorCode::Unauthorized)
         );
+        let command = fleet_protocol::request::BackgroundCommand::Get("job".into());
+        let job = client.request(RequestBody::BackgroundCommand(command));
+        let refusal = job.await.unwrap_err().to_string();
+        assert!(refusal.contains("Remote Control may not"), "{refusal}");
     }
     daemon.finish().await;
 }

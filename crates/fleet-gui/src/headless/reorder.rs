@@ -340,6 +340,7 @@ fn connect(app: &mut HeadlessApp, fleet: &FleetRows, reorder: bool) {
         reorder,
         pins: false,
         fork: false,
+        dismiss_plan: false,
         created_by: false,
         created_by_session: false,
         focus: false,

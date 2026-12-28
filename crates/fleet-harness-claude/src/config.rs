@@ -36,6 +36,8 @@ pub struct ClaudeConfig {
     /// Pass `--strict-mcp-config` so MCP servers from the user's own config
     /// are not started (each would be an extra process per session).
     pub strict_mcp_config: bool,
+    /// Deny Agent, Task and Workflow at launch. Off by default for plugin compatibility.
+    pub disable_native_subagents: bool,
     /// Value of `CLAUDE_CODE_ENTRYPOINT`.
     pub entrypoint: String,
     /// Grace periods when stopping a session. stdin is closed first and the
@@ -63,6 +65,7 @@ impl Default for ClaudeConfig {
             max_line_bytes: 64 * 1024 * 1024,
             partial_messages: true,
             strict_mcp_config: true,
+            disable_native_subagents: false,
             entrypoint: "fleet-rs".to_owned(),
             shutdown: ShutdownLadder::default()
                 .grace_stdin(Duration::from_secs(5))

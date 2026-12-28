@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail};
 use fleet_client::resolve_fleetd;
 use fleet_client::{BuildMatch, Client};
 use fleet_protocol::{
-    CallerKind, DaemonStatus, GithubAuth, GithubStatus, LeftoverReason, RateLimit,
+    CallerKind, DaemonStatus, GithubAuth, GithubStatus, LeftoverReason, RateLimit, RequestBody,
 };
 use serde::Serialize;
 
@@ -21,16 +21,32 @@ use crate::cli::DaemonCommand;
 use crate::ctx::Ctx;
 use crate::out::{self, ago, json, line};
 
-/// Exit code of `fleet daemon status` when no daemon runs (as `systemctl
-/// status` does).
-const NOT_RUNNING: u8 = 3;
-
 pub(crate) async fn run(ctx: &Ctx, command: DaemonCommand) -> Result<ExitCode> {
+    if ctx.spawn.no_start
+        && matches!(
+            command,
+            DaemonCommand::Start { foreground: true } | DaemonCommand::Restart { .. }
+        )
+    {
+        ctx.client().await?;
+        bail!("this command requires starting fleetd, which is disabled");
+    }
     match command {
         DaemonCommand::Start { foreground } => start(ctx, foreground).await,
         DaemonCommand::Stop { timeout } => stop(ctx, Duration::from_secs(timeout)).await,
         DaemonCommand::Status => status(ctx, false).await,
-        DaemonCommand::Restart { timeout } => restart(ctx, Duration::from_secs(timeout)).await,
+        DaemonCommand::Restart { timeout } => restart(ctx, Duration::from_secs(timeout))
+            .await
+            .map_err(|error| restart_error(error, &ctx.paths.home)),
+        DaemonCommand::CopyStore => {
+            ctx.client().await?.request(RequestBody::CopyStore).await?;
+            if ctx.json {
+                json(&serde_json::json!({ "status": "started" }))?;
+            } else {
+                line("started; `fleet daemon status` shows the result")?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         DaemonCommand::Limits { command } => super::limits::run(ctx, command).await,
         DaemonCommand::Settings { command } => super::settings::run(ctx, command).await,
     }
@@ -41,6 +57,30 @@ struct Started {
     running: bool,
     already_running: bool,
     pid: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    in_job: bool,
+}
+
+fn start_notice(msg: &str, in_job: Option<bool>) -> String {
+    let n = "fleetd runs in this window's job; it can end when you close this window.";
+    match in_job {
+        None => format!("{msg}; started, no answer yet."),
+        Some(true) => format!("{msg}\n{n}"),
+        Some(false) => msg.into(),
+    }
+}
+
+async fn started_in_job<F: Future<Output = std::result::Result<bool, E>>, E>(
+    skip: bool,
+    query: bool,
+    limit: Duration,
+    f: impl FnOnce() -> F,
+) -> Option<bool> {
+    if !query || skip {
+        return Some(false);
+    }
+    let r = tokio::time::timeout(limit, f()).await;
+    r.ok().and_then(Result::ok)
 }
 
 /// Refuses, inside an agent session, to start (or restart) a daemon above it:
@@ -122,7 +162,12 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
             bail!("--foreground is not implemented on this platform");
         }
     }
-    let (client, already_running) = match Ctx::classify_running(ctx.running_client().await)? {
+    let running = if ctx.spawn.no_start {
+        Ok(Some(ctx.client().await?))
+    } else {
+        ctx.running_client().await
+    };
+    let (client, already_running) = match Ctx::classify_running(running)? {
         crate::ctx::RunningState::Running(client) => (client, true),
         crate::ctx::RunningState::NotRunning => {
             let (client, status) = ctx.client_with_spawn_status().await?;
@@ -135,16 +180,23 @@ async fn start(ctx: &Ctx, foreground: bool) -> Result<ExitCode> {
         }
     };
     let pid = client.daemon().pid;
+    let lim = Duration::from_secs(2);
+    let in_job = started_in_job(already_running, cfg!(windows), lim, || async {
+        client.daemon_status().await.map(|s| s.in_job)
+    })
+    .await;
     if ctx.json {
         json(&Started {
             running: true,
             already_running,
             pid,
+            in_job: in_job.unwrap_or(false),
         })?;
     } else if already_running {
         line(&format!("fleetd already running (pid {pid})"))?;
     } else {
-        line(&format!("fleetd started (pid {pid})"))?;
+        let m = format!("fleetd started (pid {pid})");
+        line(&start_notice(&m, in_job))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -263,7 +315,7 @@ pub(crate) async fn status(ctx: &Ctx, spawn: bool) -> Result<ExitCode> {
 
 async fn status_with_budget(ctx: &Ctx, spawn: bool, budget: Duration) -> Result<ExitCode> {
     let (client, starting) = if spawn {
-        (Some(ctx.client().await?), None)
+        (Some(ctx.client_with_spawn_status().await?.0), None)
     } else {
         #[cfg(windows)]
         {
@@ -319,7 +371,7 @@ async fn finish_status(
         } else {
             line("fleetd is not running")?;
         }
-        return Ok(ExitCode::from(NOT_RUNNING));
+        return Ok(ExitCode::from(crate::DAEMON_NOT_RUNNING));
     };
     warn_if_stale(&client);
     let status = client.daemon_status().await?;
@@ -354,7 +406,7 @@ fn stale_warning(found: BuildMatch, pid: u32, daemon_build: Option<&str>) -> Opt
         _ => return None,
     };
     Some(format!(
-        "warning: fleetd (pid {pid}) is running {what}; run `fleet daemon restart` to use this version's features"
+        "warning: fleetd (pid {pid}) is running {what}; this version's features work after the person restarts Fleet"
     ))
 }
 
@@ -393,6 +445,21 @@ where
         .with_context(|| format!("stopping fleetd (pid {old})"))?;
     let (new_client, new_status) = second().await?;
     Ok((Some(old), new_client, new_status.connected_to_spawned()))
+}
+
+/// After a wait that ran out, adds the state and the command that starts Fleet.
+fn restart_error(error: anyhow::Error, home: &std::path::Path) -> anyhow::Error {
+    match error.downcast_ref::<fleet_client::ClientError>() {
+        Some(fleet_client::ClientError::Timeout {
+            method: "daemon exit" | "shutdown",
+            ..
+        }) => anyhow::anyhow!(
+            "{error:#}; it is still stopping, and this command started no new fleetd. Run \
+             `fleet --home \"{}\" daemon start`: it waits for the old one, then starts Fleet",
+            home.display()
+        ),
+        _ => error,
+    }
 }
 
 /// Stops the running daemon (a graceful shutdown: sessions that can resume
@@ -496,6 +563,10 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
         out::line(&format!("{key:<width$}  {value}"))?;
     }
     out::line(&format!("connected as: {}", caller_summary(status)))?;
+    if status.in_job {
+        let m = "fleetd runs in a caller's job; it can end when the window that started it closes.";
+        out::line(m)?;
+    }
     if let Some(shared) = &status.shared_sessions
         && !shared.leads_own_session
     {
@@ -547,6 +618,19 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
     }
     if let Some(error) = &status.agent_build_error {
         out::line(&format!("{:<width$}  {error}", "agent builds"))?;
+    }
+    if let Some(copy) = &status.store_copy {
+        let utc = fleet_core::Timestamp::utc;
+        if let Some(path) = &copy.path {
+            let at = copy.taken_at.map(utc).unwrap_or_default();
+            let size = mib(copy.bytes.unwrap_or_default());
+            let shown = format!("{path} (store of {at}, {size:.1} MiB)");
+            out::line(&format!("{:<width$}  {shown}", "store copy"))?;
+        }
+        if let Some(reason) = &copy.failed {
+            let at = copy.failed_at.map(utc).unwrap_or_default();
+            out::line(&format!("{:<width$}  {at}: {reason}", "no new copy"))?;
+        }
     }
     Ok(())
 }
@@ -831,7 +915,7 @@ mod tests {
             older.contains("pid 7") && older.contains("predates build ids"),
             "{older}"
         );
-        assert!(older.contains("fleet daemon restart") && !older.contains('\n'));
+        assert!(older.contains("after the person restarts Fleet") && !older.contains('\n'));
         let other = stale_warning(BuildMatch::Differs, 7, Some("abc")).unwrap();
         assert!(other.contains("(abc,"), "{other}");
         assert_eq!(stale_warning(BuildMatch::Same, 7, Some("x")), None);
@@ -1033,7 +1117,7 @@ mod tests {
         // 1. Missing discovery with no holder and no marker -> exit 3.
         assert_eq!(
             status_with_budget(&ctx, false, live_budget).await.unwrap(),
-            ExitCode::from(NOT_RUNNING)
+            ExitCode::from(crate::DAEMON_NOT_RUNNING)
         );
 
         // 2. Missing discovery with a Starting holder (4097 only) and no marker -> exit 3.
@@ -1047,7 +1131,7 @@ mod tests {
         assert!(acl::try_lock_range(&start_lock, acl::INSTANCE_MARKER_OFFSET, 1, true).unwrap());
         assert_eq!(
             status_with_budget(&ctx, false, live_budget).await.unwrap(),
-            ExitCode::from(NOT_RUNNING)
+            ExitCode::from(crate::DAEMON_NOT_RUNNING)
         );
         drop((start_lock, dir_h));
 
@@ -1454,7 +1538,7 @@ mod tests {
 
         // Observe the starting holder identity during the non-spawning connect window.
         let state = ctx_old
-            .running_state_for_restart_with(&Ctx::connect_options(), Duration::from_millis(90))
+            .running_state_for_restart_with(&Ctx::connect_options(), Duration::from_millis(400))
             .await
             .unwrap();
         let observed = match state {
@@ -1526,7 +1610,7 @@ mod tests {
         };
         let probes_a = AtomicUsize::new(0);
         let state_a = ctx_new
-            .running_state_for_restart_with_op(Duration::from_millis(80), |_| {
+            .running_state_for_restart_with_op(Duration::from_millis(400), |_| {
                 let n = probes_a.fetch_add(1, Ordering::AcqRel);
                 let err = outdated();
                 async move { (Err(err), (n > 0).then_some(succ_id)) }
@@ -1731,6 +1815,42 @@ mod tests {
         updater.await.unwrap();
         assert!(srv.await.unwrap().unwrap(), "stop must send Shutdown");
         drop((lf, dir_h));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn start_in_job_probe_ignores_status_error_and_skips_when_unneeded() {
+        let (mut n, lim) = (0usize, Duration::from_millis(20));
+        let run = |r| started_in_job(false, true, lim, move || async move { r });
+        assert_eq!(run(Err::<bool, _>(())).await, None);
+        let p = std::future::pending::<Result<bool, ()>>;
+        assert_eq!(started_in_job(false, true, lim, p).await, None);
+        assert_eq!(run(Ok::<_, ()>(true)).await, Some(true));
+        for (a, q) in [(true, true), (false, false)] {
+            let f = || {
+                n += 1;
+                async { Ok::<_, ()>(true) }
+            };
+            assert_eq!(started_in_job(a, q, lim, f).await, Some(false));
+        }
+        assert_eq!(n, 0);
+        let (b, ok) = ("fleetd started (pid 7)", Some(true));
+        assert!(start_notice(b, ok).contains("close this window."));
+        assert_eq!(
+            start_notice(b, None),
+            format!("{b}; started, no answer yet.")
+        );
+        let (running, already_running, pid) = (true, false, 7);
+        let js = |in_job| {
+            let s = Started {
+                running,
+                already_running,
+                pid,
+                in_job,
+            };
+            serde_json::to_value(s).unwrap()
+        };
+        assert_eq!(js(true).get("in_job"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(js(false).get("in_job"), None);
     }
 
     #[cfg(windows)]

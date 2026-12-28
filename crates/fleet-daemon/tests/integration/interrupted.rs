@@ -42,8 +42,10 @@ use std::{
 };
 use tempfile::TempDir;
 
-const CONTINUE: &str =
-    "The fleet daemon restarted and interrupted your last turn. Continue where you left off.";
+const CONTINUE: &str = "The fleet daemon restarted and interrupted your last turn. \
+    Continue where you left off. If all of that work was already complete, do not do it again: \
+    give its result once more. If you are not sure, check the state first \
+    (files, branch, tasks) and then go on.";
 
 /// Claude can still be settling its native turn when initialize has answered.
 #[derive(Default)]
@@ -1503,6 +1505,11 @@ async fn interrupted_cause_filter_and_bulk_actions_only_touch_the_requested_caus
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cause_filtered_resume_preserves_interrupted_prerequisite_ancestors() {
+    // The body is large, and the test thread has a small stack.
+    Box::pin(filtered_resume_keeps_the_ancestors()).await;
+}
+
+async fn filtered_resume_keeps_the_ancestors() {
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();
     let kernel = open(home.path(), drivers()).await;

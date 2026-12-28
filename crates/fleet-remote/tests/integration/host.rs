@@ -23,7 +23,7 @@ use fleet_relay::{
     DeviceKind, Identity, Platform,
     codec::Value,
     handshake::Purpose,
-    manager::IncomingSession,
+    manager::{ConnectError, IncomingSession},
     rpc::{
         self, CloseReason, Handler, RemoteError, RequestTimeout, RpcError, RpcHandle, RpcOptions,
     },
@@ -47,6 +47,7 @@ struct Env {
     quiet_end: watch::Sender<Option<LeaseEnd>>,
     // While true, `revoke` removes the pin and then waits before it answers.
     revoke_hold: watch::Sender<bool>,
+    revoke_done: watch::Sender<()>,
     states: Mutex<Vec<RemoteState>>,
     admission_refused: AtomicBool,
     revoke_failed: AtomicBool,
@@ -324,10 +325,15 @@ impl HostEnv for Env {
             Ok(())
         };
         let mut hold = self.revoke_hold.subscribe();
-        async move {
-            let _ = hold.wait_for(|held| !*held).await;
+        let done = self.revoke_done.clone();
+        let removal = tokio::spawn(async move {
+            hold.wait_for(|held| !*held)
+                .await
+                .map_err(|_| RevokeFailed)?;
+            done.send_replace(());
             result
-        }
+        });
+        async move { removal.await.map_err(|_| RevokeFailed)? }
     }
     fn report_state(&self, state: RemoteState) {
         self.states
@@ -355,6 +361,7 @@ async fn setup_kind(kind: DeviceKind) -> (Arc<Env>, HostHandle, Controller) {
         end: watch::channel(None).0,
         quiet_end: watch::channel(None).0,
         revoke_hold: watch::channel(false).0,
+        revoke_done: watch::channel(()).0,
         states: Mutex::default(),
         admission_refused: AtomicBool::new(false),
         revoke_failed: AtomicBool::new(false),
@@ -1045,6 +1052,67 @@ async fn hosted_code_pairing_pins_hosted_and_root_has_only_install_id() {
 }
 
 #[tokio::test]
+async fn lost_pair_reply_requires_fresh_approval() -> Result<(), Box<dyn std::error::Error>> {
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    let device = env.identity.device_id();
+    let incoming = root
+        .connect_raw(device.clone(), Purpose::Pair, None)
+        .await?;
+    let (rpc, _) = rpc_session(incoming);
+    env.outcome.send_replace(None);
+    tokio::select! {
+        () = wait(|| env.pending.load(Ordering::SeqCst) == 1) => {}
+        _ = ask(&rpc, "pair.request", pair_params(false)) => panic!("pair answered before approval"),
+    }
+    env.outcome.send_replace(Some(PairingOutcome::Approved));
+    wait(|| env.pinned(root.device_id().as_str()).is_some()).await;
+    let original = env
+        .pinned(root.device_id().as_str())
+        .ok_or("missing original pin")?;
+    rpc.close(CloseReason::Closed);
+
+    env.outcome.send_replace(Some(PairingOutcome::Declined));
+    let retry = root
+        .pair_by_code(device.clone(), "Browser", Platform::Linux)
+        .await?;
+    let requests = env
+        .requests
+        .lock()
+        .map_err(|_| "pairing lock poisoned")?
+        .len();
+    assert!(
+        requests == 2 && !retry.approved,
+        "the next connection must ask again and honor the refusal"
+    );
+    assert_eq!(
+        env.pinned(root.device_id().as_str()),
+        Some(original),
+        "a declined retry must keep the original pin"
+    );
+
+    env.outcome.send_replace(Some(PairingOutcome::Approved));
+    let paired = root.pair_by_code(device, "Retry", Platform::Linux).await?;
+    let pin = env.pinned(root.device_id().as_str());
+    assert!(
+        paired.approved && pin.is_some_and(|pin| pin.name == "Retry"),
+        "the new approval must replace the earlier pin"
+    );
+    let (current, _) = control(&env, &root, web_version()).await;
+    let reply = ask(&current, "pair.revoke", serde_json::json!({}).into()).await;
+    assert!(
+        matches!(reply, Ok(value) if value.get("revoked") == Some(&Value::Bool(true))),
+        "a current lease must accept revoke without parameters"
+    );
+    assert!(
+        env.pinned_by_key(&root.public_key().to_base64url())
+            .is_none(),
+        "one revoke must remove all access for this root"
+    );
+    finish(host, root).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn hosted_proof_is_ignored_and_the_person_is_asked() {
     let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
     let incoming = root
@@ -1550,6 +1618,57 @@ async fn pending_code_pairings_do_not_hold_the_answer_slots() {
         assert!(!result.expect("pairing answers after the decision").approved);
     }
     finish(host, controller).await;
+}
+
+#[tokio::test]
+async fn lost_revoke_reply_leaves_no_access() -> Result<(), Box<dyn std::error::Error>> {
+    let (env, host, root) = setup_kind(DeviceKind::Hosted).await;
+    pair(&env, &root).await;
+    let child = Controller::new(&env.stub, DeviceKind::Hosted).await?;
+    let (rpc, _) = delegated_control(&env, &root, &child, now_ms() + 60_000).await;
+    env.revoke_hold.send_replace(true);
+    let mut done = env.revoke_done.subscribe();
+    let revoke = ask(&rpc, "pair.revoke", serde_json::json!({}).into());
+    tokio::pin!(revoke);
+    tokio::select! {
+        () = wait(|| env.revoke_hold.receiver_count() != 0) => {}
+        _ = &mut revoke => panic!("early revoke reply"),
+    }
+    let read = ask(&rpc, "ipc.invoke", channel("remote-control:install-id")).await;
+    assert!(
+        matches!(read, Err(RpcError::Remote(error))
+            if error.code.as_deref() == Some(rpc::codes::CONTROLLER_REFUSED)),
+        "the old lease must not read the install ID"
+    );
+    rpc.close(CloseReason::Closed);
+    assert!(
+        matches!(revoke.await, Err(RpcError::Closed(CloseReason::Closed))),
+        "the controller must close without a revoke reply"
+    );
+    env.revoke_hold.send_replace(false);
+    tokio::time::timeout(Duration::from_secs(5), done.changed()).await??;
+    assert!(
+        env.pinned(root.device_id().as_str()).is_none(),
+        "a lost reply must not restore the pin"
+    );
+
+    let next = Controller::new(&env.stub, DeviceKind::Hosted).await?;
+    let claim = root.delegate(*next.public_key(), now_ms() + 60_000);
+    let reconnect = next
+        .connect_raw_with_delegation(
+            env.identity.device_id(),
+            Purpose::Control,
+            Some(*env.identity.public_key()),
+            serde_json::to_value(claim)?,
+        )
+        .await;
+    assert!(
+        matches!(reconnect, Err(ConnectError::PeerAborted(reason))
+            if reason == "This computer has not allowed that device."),
+        "a new connection must get an admission refusal, not a removal result"
+    );
+    finish(host, root).await;
+    Ok(())
 }
 
 #[tokio::test]

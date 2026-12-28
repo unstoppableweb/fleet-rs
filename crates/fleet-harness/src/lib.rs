@@ -23,8 +23,8 @@ pub use sink::{EventSink, EventStream, HarnessEvent, ModelChoiceFence, ModelRepo
 pub use spi::{
     AgentInfo, AuthorityEpoch, ChosenSettings, CloseMode, DAEMON_ROUTED_TOOLS, EnvInherit,
     HANDLE_CALL_BUDGET, HarnessDriver, HarnessError, HarnessSession, LaunchCancellation,
-    ListChanged, ModeEditId, ModelsSaved, PluginSet, ProcessHook, ResumeMode, SessionSpec,
-    SettingNow, StartupEffortCheck, TurnModelEvent, TurnModelHook,
+    ListChanged, ModeEditId, ModelsSaved, NativeSubagents, PluginSet, ProcessHook, ResumeMode,
+    SessionSpec, SettingNow, StartupEffortCheck, TurnModelEvent, TurnModelHook,
 };
 pub use tools::{
     InjectedTools, McpHttpRoute, McpServerSpec, McpTransport, ToolCallCtx, ToolDef, ToolHost,

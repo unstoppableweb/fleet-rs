@@ -21,7 +21,7 @@
 //! to a caller that has long returned. Session RPCs time out after at most
 //! `SESSION_RPC_CAP`, below the daemon's 30 s call timeout, and each step
 //! of a teardown after `TEARDOWN_STEP`, so a closing session reports
-//! `Exited` only within the shared 16 s Codex grace, including the process stop
+//! `Exited` only within the shared 40 s Codex grace, including the process stop
 //! ladder if the connection closed and delivery of earlier events. An archive
 //! that does not answer in time stops nothing: the thread is quarantined and
 //! the archive finishes in the background (see `teardown`).
@@ -100,9 +100,9 @@ pub(crate) const SESSION_RPC_CAP: Duration = Duration::from_secs(25);
 
 /// Longest each step of a teardown waits for the server (learn the turn id,
 /// interrupt, archive): at most 6 s, plus the process stop ladder's 9 s,
-/// below the daemon's 16 s Codex grace to report `Exited`.
+/// with extra time for shared sessions within the 40 s Codex grace.
 pub(crate) const TEARDOWN_STEP: Duration = Duration::from_secs(2);
-const EXIT_GRACE: Duration = Duration::from_secs(16);
+const EXIT_GRACE: Duration = Duration::from_secs(40);
 const TEARDOWN_PROOFS: usize = PROMPT_OWNER_LIMIT + 1;
 const COMPACTION_TAIL_BYTES: usize = 1024 * 1024;
 
@@ -110,9 +110,10 @@ const COMPACTION_TAIL_BYTES: usize = 1024 * 1024;
 /// after it failed.
 const ARCHIVE_RETRY_PAUSE: Duration = Duration::from_secs(5);
 
-/// Longest a teardown waits for the thread's open lock before it quarantines
-/// (see [`Lease::quarantine`]); after it, it retires. Small, so the three
-/// teardown steps, this wait and the stop ladder stay below the 16 s grace.
+/// Longest a teardown waits for the thread's open lock and the log write (see
+/// [`Lease::quarantine`]). After it, a missing lock retires the server, and a
+/// late write goes on. Small, so the three
+/// teardown steps, this wait and the stop ladder fit the lone session's 16 s.
 const QUARANTINE_LOCK_WAIT: Duration = Duration::from_millis(500);
 
 /// A process that drains for longer than this after a quarantine is logged
@@ -371,7 +372,12 @@ impl CodexSession {
         let (close_tx, close_rx) = watch::channel(None);
         let (compact_proof, compact_release) = watch::channel(None);
         let enqueue = sink.turn_enqueue_fence();
-        let mut core = Engine::new(Arc::clone(&shared), fleet_tool_names, host.is_some());
+        let mut core = Engine::new(
+            &thread_id,
+            Arc::clone(&shared),
+            fleet_tool_names,
+            host.is_some(),
+        );
         core.set_rate_limits(conn.rate_limits());
         let actor = Actor {
             build_check: build_check.clone(),
@@ -401,6 +407,8 @@ impl CodexSession {
             out: Vec::with_capacity(8),
             delivery: VecDeque::new(),
             close_replies: CloseReplies::default(),
+            closing_turns: std::collections::HashSet::new(),
+            saw_end: false,
             teardown_overflow: false,
             gap_notice_sent: false,
             gap_notice_pending: false,
@@ -607,7 +615,7 @@ impl HarnessSession for CodexSession {
     }
 
     fn start_was_refused(&self, turn: TurnId) -> bool {
-        self.shared.lock().history_refused_turn == Some(turn)
+        matches!(&self.shared.lock().history_refused_turn, Some((id, _)) if *id == turn)
     }
 
     fn history_turn_started(&self, turn: TurnId) -> bool {
@@ -901,12 +909,14 @@ impl HarnessSession for CodexSession {
     async fn interrupt(&self) -> Result<(), HarnessError> {
         let permit = self.reserve().await?;
         let fleet = {
-            let st = self.shared.lock();
+            let mut st = self.shared.lock();
             if st.closed {
                 return Err(HarnessError::Closed);
             }
             let Some(turn) = &st.turn else { return Ok(()) };
-            turn.fleet
+            let fleet = turn.fleet;
+            st.interrupt_requested = true;
+            fleet
         };
         permit.send(Cmd::Interrupt(fleet));
         Ok(())
@@ -1013,6 +1023,10 @@ impl HarnessSession for CodexSession {
             None => {}
         }
         Ok(())
+    }
+
+    fn begin_tree_stop(&self, started: Instant) {
+        self.shared.lock().tree_stop = Some(started);
     }
 
     async fn close(&self, _mode: CloseMode) -> Result<NativeRef, HarnessError> {
@@ -1236,6 +1250,8 @@ struct Actor {
     gap_notice_sent: bool,
     gap_notice_pending: bool,
     close_replies: CloseReplies,
+    closing_turns: std::collections::HashSet<String>,
+    saw_end: bool,
     compact_process_stop: Option<ProcessStop>,
     host: Option<Arc<dyn ToolHost>>,
     cfg: SessionConfig,
@@ -1510,6 +1526,12 @@ impl Actor {
                 tokens.model.clone_from(&self.usage_attribution.0);
                 tokens.effort.clone_from(&self.usage_attribution.1);
             }
+            while teardown && self.delivery.len() >= TEARDOWN_EVENTS {
+                let send = deliver_next(&self.sink, &self.shared, &mut self.delivery);
+                let Some(Ok(())) = tokio::task::unconstrained(send).now_or_never() else {
+                    break;
+                };
+            }
             if teardown && self.delivery.len() >= TEARDOWN_EVENTS {
                 self.teardown_overflow = true;
             } else {
@@ -1706,8 +1728,8 @@ impl Actor {
                 "steer_dropped",
                 "too many steering messages while the turn was starting".to_owned(),
             ));
-            let _ = steer.accepted.send(Err(HarnessError::Protocol(
-                "too many steering messages while the turn was starting".to_owned(),
+            let _ = steer.accepted.send(Err(HarnessError::Unavailable(
+                "not sent; too many messages wait for this turn; send it again later".to_owned(),
             )
             .not_dispatched()));
             return;
@@ -1789,12 +1811,17 @@ impl Actor {
                         return RpcDone::Steer(Ok(()));
                     }
                     st.attach(&given);
+                    st.pending_steers += 1;
                     conn.submit(slot, client::TURN_STEER, &params)
                 };
                 let result = match submitted {
                     Ok(submitted) => submitted.response::<Value>(timeout).await.map(|_| ()),
                     Err(err) => Err(err),
                 };
+                let mut state = shared.lock();
+                if state.turn.as_ref().is_some_and(|turn| turn.fleet == fleet) {
+                    state.pending_steers -= 1;
+                }
                 RpcDone::Steer(result)
             });
         }
@@ -1919,8 +1946,9 @@ impl Actor {
                         retryable: may_have_started,
                     }
                 };
+                let refusal = (!may_have_started).then_some(err);
                 self.core
-                    .turn_start_failed(fleet, outcome, may_have_started, &mut self.out);
+                    .turn_start_failed(fleet, outcome, refusal, &mut self.out);
                 if !may_have_started {
                     self.core.forget_provisional_end(fleet);
                 }
@@ -1941,7 +1969,7 @@ impl Actor {
                         message: "Codex turn/start timed out".into(),
                         retryable: true,
                     },
-                    true,
+                    None,
                     &mut self.out,
                 );
                 self.retain_turn_start_reply(fleet, submitted, late_deadline);
@@ -2210,13 +2238,13 @@ impl Actor {
                 Some(done) = self.turn_starts.next(), if start_pending => {
                     self.teardown_turn_start(done);
                 }
+                delivered = deliver_next(&self.sink, &self.shared, &mut self.delivery), if events_open && !self.delivery.is_empty() => {
+                    events_open = delivered.is_ok();
+                }
                 frame = self.inbox.recv(), if inbox_open => match frame {
                     Some(frame) => self.teardown_frame(frame),
                     None => inbox_open = false,
                 },
-                delivered = deliver_next(&self.sink, &self.shared, &mut self.delivery), if events_open && !self.delivery.is_empty() => {
-                    events_open = delivered.is_ok();
-                }
             }
         };
         self.receive_fence();
@@ -2240,6 +2268,10 @@ impl Actor {
         }
     }
 
+    fn turn_end_unconfirmed(&self) -> bool {
+        !self.closing_turns.is_empty() || self.core.turn_end_unconfirmed()
+    }
+
     /// One inbox frame during a teardown RPC (see `rpc_draining`).
     fn teardown_frame(&mut self, frame: Inbound) {
         self.core.recheck_retained_start(|native| {
@@ -2254,9 +2286,24 @@ impl Actor {
                 self.reply_on_close(&id, result);
             }
             Inbound::Notification { method, params } => {
+                use crate::protocol::{Notification, decode_notification};
+                if method == notification::TURN_STARTED || method == notification::TURN_COMPLETED {
+                    match decode_notification(&method, params.as_deref()) {
+                        Ok(Notification::TurnStarted(turn)) => {
+                            self.closing_turns.insert(turn.id);
+                        }
+                        Ok(Notification::TurnCompleted(turn)) => {
+                            self.closing_turns.remove(&turn.id);
+                            self.saw_end = true;
+                        }
+                        _ => {}
+                    }
+                }
                 self.handle_notification(&method, params.as_deref(), true);
             }
         }
+        let late = self.core.late_interrupt.take();
+        self.interrupt_nowait(late);
         self.emit_history_closure(true);
         self.actions.clear();
         self.stage_events(true);
@@ -2284,13 +2331,14 @@ impl Actor {
                 fleet,
                 result: Err(err),
             } => {
+                let refused = !turn_may_have_started(&err);
                 self.core.turn_start_failed(
                     fleet,
                     TurnOutcome::Interrupted,
-                    turn_may_have_started(&err),
+                    refused.then_some(err),
                     &mut self.out,
                 );
-                if !turn_may_have_started(&err) {
+                if refused {
                     self.core.forget_provisional_end(fleet);
                 }
             }
@@ -2310,10 +2358,13 @@ impl Actor {
     async fn finish(mut self, exit: Exit) {
         let mut exited_error: Option<String> = None;
         let mut lost = None;
-        let deadline = match exit {
+        let mut deadline = match exit {
             Exit::Closed { deadline } => deadline,
             _ => Instant::now() + EXIT_GRACE,
         };
+        if matches!(&self.lease, Some(lease) if lease.siblings() == 0) {
+            deadline -= Duration::from_secs(24); // A lone session keeps 16 s.
+        }
         match exit {
             Exit::Closed { .. } => {
                 self.teardown(deadline).await;
@@ -2491,6 +2542,9 @@ impl Actor {
             self.end_adopted_turn();
         }
         self.drain_close_replies(deadline).await;
+        if lost.is_none() {
+            self.end_adopted_turn();
+        }
         if let Some(unload) = &self.unload
             && !unload.quarantine.process_stopping()
         {
@@ -2498,7 +2552,7 @@ impl Actor {
                 unload
                     .quarantine
                     .retire("The connection closed during thread close");
-            } else if self.core.turn_end_unconfirmed() && !self.close_replies.unconfirmed() {
+            } else if self.turn_end_unconfirmed() && !self.close_replies.unconfirmed() {
                 unload
                     .quarantine
                     .retire("A turn started during thread close and its end was not confirmed");
@@ -2583,9 +2637,9 @@ impl Actor {
     /// a loaded thread that ignores fresh endpoint config on resume. The
     /// driver unarchives before resuming the same conversation.
     ///
-    /// An archive that fails or does not answer within `TEARDOWN_STEP` is a
-    /// cleanup problem, not a lost conversation, and it is never a reason to
-    /// stop the shared process: the thread is quarantined
+    /// `TEARDOWN_STEP` limits the first archive wait. Outside shutdown, a
+    /// shared session can wait up to 30 s from close for a turn end or unload.
+    /// If no turn can still run, a failed or slow archive leads to quarantine
     /// ([`Lease::quarantine`]), the process drains (its other sessions keep
     /// their turns), and the archive finishes or is sent again in the
     /// background. The session exits at once and stays resumable; a resume
@@ -2597,6 +2651,8 @@ impl Actor {
     /// else can end that turn, and a stopped session must not keep running
     /// commands in its worktree.
     async fn teardown(&mut self, deadline: Instant) {
+        let close = *self.close_rx.borrow();
+        let started = close.map_or_else(Instant::now, |end| end - EXIT_GRACE);
         {
             self.shared.lock().closed = true;
         }
@@ -2612,6 +2668,8 @@ impl Actor {
             }
         }
         self.rpcs.abort_all();
+        let late = self.core.late_interrupt.take();
+        self.interrupt_nowait(late);
         self.cancel_teardown_requests();
         self.drain_close_replies(deadline).await;
         self.learn_turn_id(deadline).await;
@@ -2642,7 +2700,7 @@ impl Actor {
             self.cfg.request_timeout,
         ));
         let archive_deadline = self.teardown_step(deadline);
-        let first = self
+        let mut first = self
             .rpc_draining(
                 tokio::time::timeout_at(archive_deadline, &mut archive),
                 |_| None,
@@ -2666,6 +2724,38 @@ impl Actor {
         // stop, and count it as unconfirmed (the end it would need has not
         // come).
         self.end_adopted_turn();
+        let siblings = self.lease.as_ref().map_or(0, |lease| lease.siblings());
+        if !archive_accepted
+            && siblings > 0
+            && self.turn_end_unconfirmed()
+            && !self.close_replies.unconfirmed()
+            && let Some(lease) = self.lease.clone()
+        {
+            let tree = self.shared.lock().tree_stop;
+            let cutoff = tree.map_or(deadline, |start| deadline.min(start + EXIT_GRACE));
+            let wait = async {
+                tokio::select! { biased;
+                    () = async {
+                        if first.is_err() { first = Ok((&mut archive).await); }
+                        if !matches!(first, Ok(Ok(Ok(())))) { std::future::pending::<()>().await; }
+                    } => {},
+                    () = lease.shutdown.cancelled() => {},
+                    () = lease.connection().closed() => {},
+                    () = tokio::time::sleep_until(cutoff - Duration::from_secs(10)) => {},
+                }
+            };
+            let ended = |actor: &Self| (!actor.turn_end_unconfirmed()).then_some(());
+            self.rpc_draining(wait, ended).await;
+            self.end_adopted_turn();
+        }
+        let unloaded = matches!(first, Ok(Ok(Ok(()))));
+        let elapsed_ms = started.elapsed().as_millis();
+        let proof = match (unloaded, self.saw_end && !self.turn_end_unconfirmed()) {
+            (true, _) => "unload",
+            (_, true) => "turn_end",
+            _ => "none",
+        };
+        tracing::info!(siblings, proof, elapsed_ms, "codex unload");
         let (err, pending) = match first {
             Ok(Ok(Ok(()))) => return,
             Ok(Ok(Err(err))) => (err, None),
@@ -2695,11 +2785,11 @@ impl Actor {
         // `turn/interrupt` only accepts the request). A turn fleet ended
         // itself (above, the interrupt watchdog, or a `turn/start` Codex may
         // have taken) is not proof either.
-        if self.core.turn_end_unconfirmed() && !self.close_replies.unconfirmed() {
+        if self.turn_end_unconfirmed() && !self.close_replies.unconfirmed() {
             if let Some(pending) = pending {
                 pending.abort();
             }
-            warn!(thread = %self.thread_id, %err, "neither the turn interrupt nor the codex thread unload was confirmed; retiring its app-server");
+            warn!(thread = %self.thread_id, %err, other_active_turns = self.conn.other_active_turns(&self.thread_id), "neither the turn interrupt nor the codex thread unload was confirmed; retiring its app-server");
             lease.retire(&format!(
                 "The running turn could not be interrupted and the thread unload was not confirmed ({err})"
             ));
@@ -2709,13 +2799,10 @@ impl Actor {
         let reason = err.to_string();
         let lock_wait =
             QUARANTINE_LOCK_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+        // It ends at `lock_wait`: a limit here would stop the server for time alone.
         let quarantine = self
-            .rpc_draining(
-                tokio::time::timeout_at(deadline, lease.quarantine(&thread, &reason, lock_wait)),
-                |_| None,
-            )
-            .await
-            .unwrap_or_else(|_| Err("the exit deadline expired".into()));
+            .rpc_draining(lease.quarantine(&thread, &reason, lock_wait), |_| None)
+            .await;
         let quarantine = match quarantine {
             Ok(quarantine) => quarantine,
             // When in doubt, retire: a quarantine that is not safe or not
@@ -2752,7 +2839,12 @@ impl Actor {
         if self.shared.lock().turn.is_none() {
             return;
         }
-        if let Some(turn_id) = self.core.codex_turn() {
+        self.interrupt_nowait(self.core.codex_turn());
+        self.core.force_end_turn(&mut self.out);
+    }
+
+    fn interrupt_nowait(&self, native: Option<String>) {
+        if let Some(turn_id) = native {
             self.conn.send_nowait(
                 client::TURN_INTERRUPT,
                 &TurnInterruptParams {
@@ -2761,7 +2853,6 @@ impl Actor {
                 },
             );
         }
-        self.core.force_end_turn(&mut self.out);
     }
 
     /// Sends `turn/interrupt` and waits, at most `TEARDOWN_STEP`, for Codex to
@@ -2816,10 +2907,7 @@ async fn archive_thread(
     thread_id: String,
     timeout: Duration,
 ) -> Result<(), CodexError> {
-    let params = ThreadIdParams { thread_id };
-    conn.request::<_, Value>(client::THREAD_ARCHIVE, &params, timeout)
-        .await
-        .map(drop)
+    conn.archive_thread(thread_id, timeout).await.map(drop)
 }
 
 /// An unconfirmed unload handed from `Actor::teardown` to `finish_unload`.

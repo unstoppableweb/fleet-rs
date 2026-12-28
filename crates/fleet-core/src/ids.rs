@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 /// Length of the encoded UUID part of an id (16 bytes in base32 without padding).
-const ENCODED_LEN: usize = 26;
+pub(crate) const ENCODED_LEN: usize = 26;
 
 /// Error returned when parsing an id from text fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

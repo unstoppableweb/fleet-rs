@@ -4,6 +4,7 @@
 //! This crate performs no I/O and depends on no async runtime.
 
 pub mod acp_lifecycle;
+pub mod approval;
 pub mod attachment;
 pub mod background;
 pub mod build_id;
@@ -39,6 +40,7 @@ pub mod setting_sources;
 pub mod slug;
 pub mod source;
 pub mod speed;
+pub mod store_copy;
 pub mod time;
 pub mod usage;
 pub mod watch;

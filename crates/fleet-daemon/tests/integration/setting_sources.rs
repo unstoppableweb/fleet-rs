@@ -26,6 +26,7 @@ use fleet_core::setting_sources::SettingSources;
 use fleet_daemon::config::Limits;
 use fleet_daemon::ctx::RequestCtx;
 use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths};
+use fleet_harness::NativeSubagents::{self, Disabled, HarnessDefault, Unrestricted};
 use fleet_harness::fake::FakeDriver;
 use fleet_harness::{EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec};
 use fleet_proc::Supervisor;
@@ -38,7 +39,7 @@ use tempfile::TempDir;
 const WAIT: Duration = Duration::from_secs(20);
 
 /// What each launch of a family was handed, in order.
-type Launches = Arc<Mutex<Vec<Option<SettingSources>>>>;
+type Launches = Arc<Mutex<Vec<(Option<SettingSources>, NativeSubagents)>>>;
 
 /// The fake harness under another family's name, recording every launch.
 struct Rec {
@@ -54,7 +55,10 @@ impl HarnessDriver for Rec {
     }
 
     fn capabilities(&self, agent: Option<&str>) -> Capabilities {
-        self.inner.capabilities(agent)
+        Capabilities {
+            native_subagents: self.kind == HarnessKind::Claude,
+            ..self.inner.capabilities(agent)
+        }
     }
 
     async fn models(&self, agent: Option<&str>) -> Vec<ModelInfo> {
@@ -66,7 +70,9 @@ impl HarnessDriver for Rec {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
-        self.launches.lock().push(spec.setting_sources);
+        self.launches
+            .lock()
+            .push((spec.setting_sources, spec.native_subagents));
         self.inner.open(spec, sink).await
     }
 }
@@ -171,10 +177,14 @@ impl Rig {
         self.fake = fake;
     }
 
-    async fn create(&self, kind: HarnessKind) -> Session {
+    async fn create(&self, kind: HarnessKind, disable_native_subagents: Option<bool>) -> Session {
         let req = CreateSession {
             labels: fleet_core::session_labels::SessionLabels::default(),
-            select: None,
+            select: fleet_core::capabilities::HarnessSelection::from_parts(
+                None,
+                disable_native_subagents,
+            )
+            .unwrap(),
             speed: None,
             mcp_servers: None,
             harness: HarnessRef::new(kind),
@@ -271,12 +281,12 @@ async fn a_change_reaches_the_next_claude_launch_and_leaves_a_live_agent_alone()
 
     // Before any choice: Claude is handed "none" explicitly; other families
     // are handed nothing at all.
-    let first = rig.create(HarnessKind::Claude).await;
+    let first = rig.create(HarnessKind::Claude, Some(true)).await;
     rig.wait_state(&first, SessionState::Idle).await;
-    let other = rig.create(HarnessKind::Fake).await;
+    let other = rig.create(HarnessKind::Fake, None).await;
     rig.wait_state(&other, SessionState::Idle).await;
-    assert_eq!(*rig.claude.lock(), [Some(SettingSources::NONE)]);
-    assert_eq!(*rig.fake.lock(), [None]);
+    assert_eq!(*rig.claude.lock(), [(Some(SettingSources::NONE), Disabled)]);
+    assert_eq!(*rig.fake.lock(), [(None, HarnessDefault)]);
 
     // The change: the live agent is not restarted, the next one gets it.
     rig.set(Some(sources("project"))).await;
@@ -285,11 +295,14 @@ async fn a_change_reaches_the_next_claude_launch_and_leaves_a_live_agent_alone()
         rig.kernel.sessions.get(first.id).await.unwrap().state,
         SessionState::Idle
     );
-    let second = rig.create(HarnessKind::Claude).await;
+    let second = rig.create(HarnessKind::Claude, Some(false)).await;
     rig.wait_state(&second, SessionState::Idle).await;
     assert_eq!(
         *rig.claude.lock(),
-        [Some(SettingSources::NONE), Some(sources("project"))]
+        [
+            (Some(SettingSources::NONE), Disabled),
+            (Some(sources("project")), Unrestricted)
+        ]
     );
 
     // The first agent picks the change up when it next starts: a resume.
@@ -304,9 +317,16 @@ async fn a_change_reaches_the_next_claude_launch_and_leaves_a_live_agent_alone()
     rig.wait_state(&first, SessionState::Idle).await;
     assert_eq!(
         rig.claude.lock().last().copied(),
-        Some(Some(sources("project,local")))
+        Some((Some(sources("project,local")), Disabled))
     );
     assert_eq!(rig.claude.lock().len(), 3);
-    assert_eq!(*rig.fake.lock(), [None], "other families are never told");
+    let inherited = rig.create(HarnessKind::Claude, None).await;
+    rig.wait_state(&inherited, SessionState::Idle).await;
+    assert_eq!(rig.claude.lock().last().unwrap().1, HarnessDefault);
+    assert_eq!(
+        *rig.fake.lock(),
+        [(None, HarnessDefault)],
+        "other families are never told"
+    );
     rig.kernel.shutdown().await;
 }

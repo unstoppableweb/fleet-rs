@@ -355,10 +355,21 @@ async fn a_harness_process_crashing_mid_turn_fails_the_turn_and_leaks_nothing() 
     let pid = rig.supervisor.children()[0].pid;
 
     // The harness process is killed from outside.
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let taskkill = fleet_core::win_fs::system_executable("taskkill.exe")?;
+        Command::new(taskkill)
+            .args(["/PID", &pid.to_string(), "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?
+    };
+    #[cfg(not(windows))]
     let status = Command::new("kill")
         .args(["-9", &pid.to_string()])
         .status()?;
-    assert!(status.success());
+    assert!(status.success(), "external kill failed: {status}");
 
     // The turn fails (retryably) and the session is left resumable.
     let ended = loop {

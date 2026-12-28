@@ -533,7 +533,7 @@ fn print_status(account: &CanopyAccount) -> Result<()> {
             }
         }
         CanopyAccountState::Unknown => {
-            line("state unknown to this fleet; upgrade fleet")?;
+            line("state unknown to this older fleet; it shows after the person upgrades Fleet")?;
         }
     }
     Ok(())
@@ -581,7 +581,7 @@ fn print_sign_in_result(result: &CanopySignInResult) -> Result<()> {
         }
         CanopySignInResult::Unknown => {
             line(
-                "Canopy sign-in ended with a result this fleet does not recognize; upgrade fleet",
+                "Canopy sign-in ended with a result this older fleet does not recognize; it shows after the person upgrades Fleet",
             )?;
         }
     }

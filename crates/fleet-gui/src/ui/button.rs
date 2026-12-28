@@ -105,6 +105,8 @@ pub struct Button {
     size: ButtonSize,
     disabled: bool,
     selected: bool,
+    /// A long label takes more lines instead of leaving its row (approval card).
+    pub(super) wraps: bool,
     tooltip: Option<SharedString>,
     aria_label: Option<SharedString>,
     on_click: Option<ClickHandler>,
@@ -124,6 +126,7 @@ impl Button {
             size: ButtonSize::Md,
             disabled: false,
             selected: false,
+            wraps: false,
             tooltip: None,
             aria_label: None,
             on_click: None,
@@ -145,6 +148,7 @@ impl Button {
             size: ButtonSize::Compact,
             disabled: false,
             selected: false,
+            wraps: false,
             tooltip: None,
             aria_label: None,
             on_click: None,
@@ -271,6 +275,10 @@ impl RenderOnce for Button {
         } else {
             el.px(px(self.size.padding()))
         };
+        if self.wraps {
+            el = el.block().max_w_full().h_auto().min_h(px(h)).py(px(4.));
+            el = el.rounded(px(h / 2.)).whitespace_normal();
+        }
         if let Some(start) = self.segment {
             el = el.rounded_none().border_0();
             el = if start {

@@ -570,7 +570,11 @@ impl SessionSlot {
     /// the daemon confirms with `ApprovalResolved`; if sending fails,
     /// [`answer_failed`](Self::answer_failed) restores it.
     pub fn begin_answer(&mut self, request: RequestId) -> bool {
-        if self.answering.is_some() || self.approvals.iter().all(|a| a.id != request) {
+        self.approvals.iter().any(|a| a.id == request) && self.mark_answering(request)
+    }
+
+    pub(crate) fn mark_answering(&mut self, request: RequestId) -> bool {
+        if self.answering.is_some() {
             return false;
         }
         self.answering = Some(request);
