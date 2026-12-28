@@ -33070,6 +33070,31 @@ async fn call_tool(rig: &Rig, from: SessionId, name: &str, args: Value) -> (bool
     (out.is_error, serde_json::from_str(&out.text).unwrap())
 }
 
+/// No turn ends in a tab that opens without one, so the opening itself wakes the message.
+#[tokio::test]
+async fn a_message_to_a_new_tab_that_opens_without_a_turn_starts_one() {
+    use fleet_protocol::{SessionFilter, SessionStateKind::Starting};
+    let rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (sessions, peer) = (&rig.kernel.sessions, rig.root().await);
+    let (starting, open) = sessions.starting_gate().arm_any();
+    let write = async {
+        mail_step("the start", starting).await.unwrap();
+        let filter = SessionFilter {
+            states: vec![Starting],
+            ..SessionFilter::default()
+        };
+        let page = sessions.list(filter, PageRequest::first(9)).await.unwrap();
+        let args = json!({"to": page.items[0].id, "message": "one"});
+        let sent = rig.tool(peer, "fleet_send_message", args).await;
+        assert_eq!(sent["delivery"], "queued");
+        open.send(()).unwrap();
+    };
+    let (tab, ()) = tokio::join!(Box::pin(rig.root()), Box::pin(write));
+    texts_with(&rig, tab, "one").await;
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// A recipient that ends before a message is in its queue: the message is not sent. The end of
 /// another session changes nothing.
 #[tokio::test]
