@@ -389,6 +389,7 @@ async fn serve_inner(
         #[cfg(unix)]
         list_peer,
         lifecycle_caller: accepted.lifecycle_caller,
+        direct_proof: accepted.direct_proof,
         tool_credential_generation: accepted.tool_credential_generation,
         local_repair: matches!(accepted.caller, crate::ctx::Caller::Person)
             .then(|| Arc::new(crate::ctx::LocalRepair::new(uid))),
@@ -492,6 +493,7 @@ struct Conn {
     #[cfg(unix)]
     list_peer: Option<super::ListPeer>,
     lifecycle_caller: crate::ctx::Caller,
+    direct_proof: bool,
     tool_credential_generation: Option<u64>,
     local_repair: Option<Arc<crate::ctx::LocalRepair>>,
     /// Set when the earlier-run limit made this peer unverified (it would
@@ -507,6 +509,7 @@ impl Conn {
         } else {
             self.cancel.cancel();
         }
+        self.shared.kernel.deps.plugins.close_approvals(self.id);
         drop(self);
         let _ = close.send(Some(mode));
     }
@@ -694,7 +697,9 @@ impl Conn {
             #[cfg(unix)]
             list_peer: self.list_peer,
             tool_credential_generation: self.tool_credential_generation,
+            direct_proof: self.direct_proof,
             local_repair: self.local_repair.clone(),
+            create_id: None,
         };
         let task = run_request(
             Arc::clone(&self.shared.kernel),
@@ -712,7 +717,11 @@ impl Conn {
             subscribed_create,
         )
         .instrument(tracing::debug_span!("request", conn = self.id, id, method));
-        self.shared.requests.spawn(task);
+        self.shared.requests.spawn(async move {
+            let running = Running(Some(method));
+            task.await;
+            running.done();
+        });
         Flow::Continue
     }
 
@@ -1031,12 +1040,29 @@ impl CreateSubscription {
     }
 }
 
+/// Names in the log the request that the end of the daemon cancels.
+struct Running(Option<&'static str>);
+
+impl Running {
+    fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(method) = self.0 {
+            tracing::warn!(method, "request still ran at exit; cancelled");
+        }
+    }
+}
+
 /// Runs one service request to completion and queues its response.
 ///
 /// - A panic in a service becomes an `Internal` error response instead of a
 ///   client waiting forever.
 /// - `meta.deadline_ms`: when it elapses the client gets `Timeout` right
-///   away, but the work is **not** cancelled mid-flight (service futures are
+///   away. Except for approval lists, work continues (service futures are
 ///   not required to be cancellation-safe, and a half-applied mutation is
 ///   worse than a late one); its result is discarded. So `Timeout` means
 ///   "may have been applied": mutations that must not repeat carry an
@@ -1067,6 +1093,18 @@ async fn run_request(
         .filter(|_| list.is_none())
         .map(Duration::from_millis);
     let observing = matches!(body, RequestBody::CompactSession { observe: true, .. });
+    // Not for a tree: when its time runs out below an ACP session, the rest
+    // of it can run on.
+    let one_session = matches!(
+        body,
+        RequestBody::StopSession {
+            scope: fleet_protocol::request::StopScope::Session,
+            ..
+        }
+    );
+    let receipt = (deadline.is_some() && one_session)
+        .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let listing = matches!(body, RequestBody::ListExtensionApprovals { .. });
     let subscribed_create = match subscribed_create {
         Some(watch) => {
             let Some(started) = watch.start(id).await else {
@@ -1086,6 +1124,12 @@ async fn run_request(
             list.as_mut(),
         ))
         .catch_unwind();
+        let work = match &receipt {
+            Some(flag) => crate::sessions::STOP_ACCEPTED
+                .scope((Instant::now(), Arc::clone(flag)), work)
+                .left_future(),
+            None => work.right_future(),
+        };
         tokio::pin!(work);
 
         match deadline {
@@ -1095,14 +1139,18 @@ async fn run_request(
                     outcome = &mut work => outcome,
                     () = tokio::time::sleep(limit) => {
                         drop(subscribed_create);
-                        if observing {
+                        if observing || listing {
                             ctx.cancel.cancel();
                         }
-                        let error = ProtoError::new(
+                        let mut error = ProtoError::new(
                             fleet_protocol::ErrorCode::Timeout,
                             format!("deadline of {} ms exceeded", limit.as_millis()),
                         );
+                        error.stop_accepted = receipt.is_some_and(|flag| flag.load(Ordering::Acquire));
                         let _ = out.send(Outbound::response(Response::err(id, error))).await;
+                        if listing {
+                            return;
+                        }
                         // Let the work finish (see above); nobody is waiting.
                         let _ = work.await;
                         return;
@@ -1304,6 +1352,7 @@ async fn queued_reply(
             list_peer: ctx.list_peer,
             lifecycle_caller: caller.clone(),
             tool_credential_generation: ctx.tool_credential_generation,
+            direct_proof: ctx.direct_proof,
             local_repair: None,
             earlier_run_hint: None,
         };
@@ -1436,6 +1485,43 @@ async fn queued_reply(
         ));
     }
     Ok(reply)
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+pub async fn github_session_read_fixture(
+    kernel: &Kernel,
+    id: fleet_core::SessionId,
+    change: impl Future,
+) -> ServiceResult<ResponseBody> {
+    use crate::ctx::{Caller, Evidence, SessionCaller};
+
+    let [identity] = kernel.sessions.harness_identities(id).identities[..] else {
+        panic!("expected one harness process");
+    };
+    let Some((parent, _)) = fleet_proc::identity::parent_and_start_time(identity.pid) else {
+        panic!("expected the harness process parent");
+    };
+    let ctx = RequestCtx {
+        caller: Caller::Session(SessionCaller {
+            session: Some(id),
+            harness: Some(identity),
+            evidence: Evidence::Both,
+        }),
+        list_peer: Some(crate::server::ListPeer(identity, parent)),
+        tool_credential_generation: kernel.sessions.run_tool_generation(id),
+        ..RequestCtx::internal()
+    };
+    kernel
+        .fixture_read(
+            &ctx,
+            RequestBody::GithubPrView {
+                repo: "acme/widgets".into(),
+                number: 1,
+                fields: vec!["title".into()],
+            },
+            change,
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -1746,6 +1832,27 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     }
 
     #[tokio::test]
+    async fn approval_deadline_cancels_the_read() {
+        let rig = Fixture::for_calls().await;
+        let kernel = &rig.kernel;
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Person;
+        ctx.meta.deadline_ms = Some(0);
+        let guard = kernel.deps.plugins.selection_lock().lock_owned().await;
+        let list = RequestBody::ListExtensionApprovals { after: None };
+        let change = None::<std::future::Ready<ServiceResult<()>>>;
+        let reply = queued_reply(Arc::clone(kernel), ctx.clone(), list, false, false, change);
+        tokio::select! {
+            _ = Box::pin(reply) => {},
+            () = ctx.cancel.cancelled() => {},
+            () = tokio::time::sleep(Duration::from_secs(2)) => {},
+        }
+        drop(guard);
+        assert!(ctx.cancel.is_cancelled());
+        kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn list_peer_observation() {
         use crate::server::peer::{Change, OBSERVED, Observation};
 
@@ -1930,7 +2037,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
 
     #[tokio::test]
     async fn call_rechecks_before_delivery() {
-        for change in ["caller", "other"] {
+        for change in ["caller", "other", "disable", "seen"] {
             check_call_change("call", change).await;
         }
     }
@@ -2015,6 +2122,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             .with_writer(std::fs::File::create(&output).unwrap())
             .json()
             .finish();
+        crate::test_tempdir::keep_log_lines();
         let capture = tracing::subscriber::set_default(subscriber);
         let request = serde_json::from_value(json!({"method":"call_session_mcp_tool","params":{
             "server":"docs","tool":"search","arguments":{"query":"argument-marker"}
@@ -2119,6 +2227,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
     }
 
     async fn check_call_change(phase: &str, change: &str) {
+        use fleet_core::plugins::PluginSource;
         let rig = Fixture::for_calls().await;
         let dir = rig.dir.path();
         std::os::unix::fs::symlink("/usr/bin/python3", dir.join("python3")).unwrap();
@@ -2128,8 +2237,38 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         let kernel = &rig.kernel;
         let supervisor = &kernel.deps.supervisor;
         let credentials = &kernel.deps.credentials;
+        if matches!(change, "seen" | "disable") {
+            let path = dir.join("notes");
+            let manifest = path.join(".claude-plugin");
+            std::fs::create_dir_all(&manifest).unwrap();
+            std::fs::write(manifest.join("plugin.json"), r#"{"name":"notes"}"#).unwrap();
+            std::fs::write(path.join("fleet-extension.toml"), "api='0.1'\ngrants=[]").unwrap();
+            std::fs::write(path.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+            let source = PluginSource::Path { path, root: None };
+            let digest = kernel.deps.plugins.add(source).await.unwrap().0.root;
+            let patch = serde_json::from_value(json!({"enable":["notes"], "extensions":[{
+                "op":"enable", "id":"notes", "digest":digest, "mode":"declared", "grants":[]
+            }]}))
+            .unwrap();
+            let enable = SelectionChange::Patch(patch);
+            let sessions = &kernel.sessions;
+            sessions.change_plugins(rig.id, enable).await.unwrap();
+        }
         let apply = || async {
             match change {
+                "seen" | "disable" => {
+                    let mut person = RequestCtx::internal();
+                    person.caller = Caller::Person;
+                    let list = RequestBody::ListExtensionApprovals { after: None };
+                    let reply = kernel.handle(&person, list).await?;
+                    let ResponseBody::ExtensionApprovals(mut page) = reply else {
+                        panic!()
+                    };
+                    let key = page.rows.remove(0).key;
+                    let action = serde_json::from_value(json!(change)).unwrap();
+                    let edit = RequestBody::EditExtensionApproval { key, action };
+                    kernel.handle(&person, edit).await?;
+                }
                 "selection" => rig.select(&[]).await?,
                 "caller" => credentials.lower_floor(rig.root, PermissionMode::Ask),
                 "other" => {
@@ -2174,7 +2313,7 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
             dir.join("called").exists(),
             phase != "initialize" || change == "other"
         );
-        if change == "other" {
+        if matches!(change, "other" | "seen") {
             assert!(matches!(result, Ok(ResponseBody::SessionMcpToolResult(_))));
         } else {
             assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
@@ -2427,6 +2566,66 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_inheritance_keeps_independent_github_read() {
+        use crate::github::tests::inflight::SlowGithub;
+        let stub = SlowGithub::start().await.unwrap();
+        let mode = PermissionMode::FullAccess;
+        let open =
+            || Fixture::open_with(HarnessKind::Claude, mode, false, false, Some(stub.config()));
+        let rig = open().await;
+        let (child, mut process) = github_delegate(&rig, mode).await;
+        let remote = rig.kernel.remote_control();
+        let mark = async {
+            // As a hosted send does.
+            let _lock = remote.root_lock(rig.id).await;
+            remote.mark_external_root(rig.id).await.map_err(Into::into)
+        };
+        stub.allow_view();
+        let kernel = rig.kernel.clone();
+        let reply = queued_reply(kernel, child, github_view(99), false, false, Some(mark));
+        let result = Box::pin(reply).await.unwrap().result;
+        let refusal = fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL;
+        assert_eq!(result.unwrap_err().message, refusal);
+        let other = open().await;
+        let (peer, mut control) = github_delegate(&other, mode).await;
+        stub.allow_view();
+        let view = other.kernel.handle(&peer, github_view(99)).await;
+        assert!(matches!(view, Ok(ResponseBody::GithubRead(_))));
+        other.kernel.shutdown().await;
+        rig.kernel.shutdown().await;
+        control.wait().await.unwrap();
+        process.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn github_mark_recheck_obeys_stops_and_store_failure() {
+        let rig = Fixture::open(HarnessKind::Claude, PermissionMode::FullAccess, false).await;
+        let kernel = &rig.kernel;
+        let ctx = &rig.ctx;
+        let body = github_view(99);
+        let mut guard = kernel.local_read_guard(ctx, &body, &ctx.cancel).unwrap();
+        let read = kernel.handle_with_create_id(ctx, body, None, None, Some(&mut guard));
+        let _ = read.await;
+        assert!(guard.github_admitted());
+        let lock = kernel.remote_control().root_lock(rig.id).await;
+        let mut read = Box::pin(kernel.recheck_local_read(ctx, &mut guard));
+        assert!(futures::poll!(&mut read).is_pending());
+        ctx.cancel.cancel();
+        let done = tokio::time::timeout(Duration::from_secs(5), read).await;
+        assert_eq!(done.unwrap().unwrap_err().message, "GitHub read cancelled");
+        drop(lock);
+        let db = rusqlite::Connection::open(&kernel.deps.paths.db).unwrap();
+        let key = fleet_store::kv::external_root_key(rig.id);
+        let corrupt = async {
+            db.execute("INSERT INTO kv VALUES (?1,'invalid')", [key])
+                .unwrap();
+        };
+        let result = github_session_read_fixture(kernel, rig.id, corrupt).await;
+        assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
+        kernel.shutdown().await;
+    }
+
     async fn check_pending_github_reply(number: i32) {
         use crate::github::tests::inflight::SlowGithub;
 
@@ -2658,11 +2857,18 @@ reply(dict(content=[dict(type='text', text='done')], isError=False, extra='ignor
         ctx = rig.ctx.clone();
         ctx.list_peer = None;
         assert_eq!(read(&ctx).await, ErrorCode::Unauthorized);
-        rig.kernel.remote_control().map_slack_session(rig.id);
+        let remote = rig.kernel.remote_control();
+        remote.mark_external_root(rig.id).await.unwrap();
         assert_eq!(read(&rig.ctx).await, ErrorCode::Unauthorized);
+        let key = format!("remote.external-root/{}", rig.id);
         rig.kernel
-            .remote_control()
-            .map_slack_session(SessionId::new());
+            .deps
+            .store
+            .write(fleet_store::WriteCmd::DeleteKv(key))
+            .await
+            .unwrap();
+        remote.mark_external_root(SessionId::new()).await.unwrap();
+        assert_eq!(read(&rig.ctx).await, ErrorCode::Unavailable);
         rig.kernel
             .deps
             .credentials

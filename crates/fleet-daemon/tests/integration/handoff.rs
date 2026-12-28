@@ -29,13 +29,13 @@ use fleet_core::model::{
 };
 use fleet_core::{Change, SessionId, TurnId};
 use fleet_daemon::bus::Delivery;
-use fleet_daemon::ctx::RequestCtx;
+use fleet_daemon::ctx::{Caller, Evidence, RequestCtx, SessionCaller};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths, ServiceError};
 use fleet_harness::fake::{FakeConfig, FakeDriver};
 use fleet_harness::{EventSink, HarnessDriver, HarnessError, HarnessSession, SessionSpec};
 use fleet_proc::Supervisor;
 use fleet_protocol::event::{EventBody, SubscriptionFilter};
-use fleet_protocol::request::CreateSession;
+use fleet_protocol::request::{CreateSession, SessionFilter};
 use fleet_protocol::{HandoffChange, PageRequest};
 use parking_lot::Mutex;
 use tempfile::TempDir;
@@ -125,6 +125,8 @@ struct Log {
     fake_fails: AtomicBool,
     history_limit: AtomicBool,
     open_error: Mutex<Option<HarnessError>>,
+    /// The next open reports here and never answers.
+    open_hangs: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Each opened harness session's event sink, in open order.
     sinks: Mutex<Vec<EventSink>>,
 }
@@ -227,6 +229,11 @@ impl HarnessDriver for Probe {
             return Err(HarnessError::Unavailable("probe refuses to open".into()));
         }
         self.log.open_error.lock().take().map_or(Ok(()), Err)?;
+        let hangs = self.log.open_hangs.lock().take();
+        if let Some(entered) = hangs {
+            entered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        }
         let mut spec = spec;
         // The inner fake is the Fake kind whatever this probe reports.
         spec.harness.kind = HarnessKind::Fake;
@@ -415,6 +422,10 @@ async fn open_acp_lifecycle_kernel(
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
             case "$line" in
                 *'"initialize"'*)
+                    if [ -f "$2/block-initialize" ]; then
+                        : > "$2/initialize-held"
+                        while [ ! -f "$2/release-initialize" ]; do /bin/sleep 0.01; done
+                    fi
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":%s,"authMethods":[{"id":"fixture-login","name":"Fixture login"}]}}\n' "$id" "$1" ;;
                 *'"session/new"'*)
                     while [ -f "$2/block-new" ] && [ ! -f "$2/release-new" ]; do /bin/sleep 0.01; done
@@ -447,7 +458,7 @@ async fn open_acp_lifecycle_kernel(
                     fi ;;
                 *'"session/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessions":[]}}\n' "$id" ;;
                 *'"session/fork"'*)
-                    : > "$2/fork-was-sent"
+                    printf 'fork\n' >> "$2/fork-was-sent"
                     if [ -f "$2/distinct-fork-child" ]; then child=synthetic-discarded; else child=synthetic-parked; fi
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$child" ;;
                 *'"session/close"'*)
@@ -721,6 +732,7 @@ async fn queue_acp_report(
         status: DelegationStatus::Completed,
         phase: DelegationPhase::Idle,
         results: vec![DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: 1,
             status: DelegationStatus::Completed,
             item: None,
@@ -1845,6 +1857,93 @@ async fn acp_fork_cannot_attach_a_parked_owners_native_id() {
 }
 
 #[tokio::test]
+async fn acp_fork_checks_the_caller_before_the_agent_gets_the_request() {
+    for case in ["caller", "other session", "person", "source", "unchanged"] {
+        Box::pin(acp_fork_while_the_agent_starts(case)).await;
+    }
+}
+
+/// `case` names whose authority is lowered after Fleet admits the fork and
+/// before the new agent process answers `initialize`. A person forks in the
+/// cases "person" (another session is lowered) and "source".
+async fn acp_fork_while_the_agent_starts(case: &str) {
+    let rig = acp_lifecycle_rig(ResumeWithFork).await;
+    let sessions = &rig.kernel.sessions;
+    let mut ctx = RequestCtx::internal();
+    let mut request = create_req(rig.cwd.path());
+    request.harness = acp_fixture_harness();
+    request.permission_mode = Some(PermissionMode::Ask);
+    let id = sessions.create(&ctx, request).await.unwrap().id;
+    let (settled, release) = sessions.turn_idle_pause().arm(id);
+    rig.turn(id, "synthetic fork boundary").await.unwrap();
+    tokio::time::timeout(WAIT, settled).await.unwrap().unwrap();
+    release.send(()).unwrap();
+
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    let identity = fleet_daemon::ctx::ProcessIdentity { pid, start_time };
+    let credentials = &rig.kernel.deps.credentials;
+    let _binding = credentials.bind_process(pid, start_time, id, PermissionMode::Ask);
+    if !matches!(case, "person" | "source") {
+        ctx.caller = Caller::Session(SessionCaller {
+            session: Some(id),
+            harness: Some(identity),
+            evidence: Evidence::Tree,
+        });
+    }
+    let file = |name: &str| rig.cwd.path().join(name);
+    let forks_sent =
+        || std::fs::read_to_string(file("fork-was-sent")).map_or(0, |log| log.lines().count());
+    let fork = || {
+        let body = fleet_protocol::RequestBody::ForkSession { id };
+        rig.kernel.handle(&ctx, body)
+    };
+    std::fs::write(file("block-initialize"), b"").unwrap();
+    let (result, ()) = tokio::join!(fork(), async {
+        tokio::time::timeout(WAIT, async {
+            while !file("initialize-held").is_file() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the fork starts its own agent process");
+        match case {
+            "caller" => credentials.lower_floor(identity, PermissionMode::Plan),
+            "unchanged" => {}
+            "source" => {
+                let mode = Some(PermissionMode::Plan);
+                let edit = sessions.update_settings(id, Change::Keep, Change::Keep, mode, None);
+                edit.await.unwrap();
+            }
+            _ => sessions.lower_an_authority_floor(),
+        }
+        std::fs::write(file("release-initialize"), b"").unwrap();
+    });
+    if matches!(case, "person" | "unchanged") {
+        assert!(result.is_ok(), "{case}: {result:?}");
+        assert_eq!(forks_sent(), 1, "{case}");
+    } else if case == "source" {
+        let error = result.unwrap_err();
+        assert!(error.message.contains("lower permission mode"), "{error}");
+        let rows = sessions.list(SessionFilter::default(), PageRequest::default());
+        let rows = rows.await.unwrap().items;
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [id]);
+    } else {
+        let error = result.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Unauthorized);
+        assert_eq!(forks_sent(), 0, "{case}: the agent got a refused fork");
+        let store = &rig.kernel.deps.store;
+        let left = store.read(fleet_store::forks::reservations).await.unwrap();
+        assert_eq!(left.len(), 0, "{case}: {left:?}");
+        // Only the caller that still has its authority can fork again.
+        let again = fork().await;
+        assert_eq!(again.is_ok(), case == "other session", "{again:?}");
+        assert_eq!(forks_sent(), usize::from(again.is_ok()), "{case}");
+    }
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn acp_failed_fork_transcript_restore_settles_the_exact_source_intent() {
     let rig = acp_lifecycle_rig(AcpFixtureResume::ResumeWithFork).await;
     std::fs::write(rig.cwd.path().join("distinct-fork-child"), b"").unwrap();
@@ -1943,7 +2042,7 @@ async fn acp_new_mode_refusal_settles_the_published_row() {
     .unwrap();
     for shown in [&error.message, reason, &event_reason] {
         assert!(!shown.contains("synthetic-open-marker"), "{shown}");
-        assert!(shown.contains("-32602"), "{shown}");
+        assert!(shown.contains("permission mode Plan"), "{shown}");
     }
     assert_eq!(
         saved.native.id.as_deref(),
@@ -2007,9 +2106,7 @@ async fn acp_deferred_plan_uses_fixed_text_for_a_malformed_routed_restore() {
 
 #[tokio::test]
 async fn acp_restore_fence_records_a_failure_class_without_provider_detail() {
-    // With one live subscriber, `tracing` turns a line off for the process when
-    // a thread without a subscriber reaches it first. With more, it asks all.
-    let _others = [(); 2].map(|()| tracing::Dispatch::new(tracing_subscriber::registry()));
+    tempfile::keep_log_lines();
     let rig = acp_lifecycle_rig(AcpFixtureResume::Resume).await;
     let mut ctx = RequestCtx::internal();
     let id = parked_acp_fixture(&rig).await;
@@ -2149,10 +2246,17 @@ async fn acp_resume_shows_only_the_reasons_that_fleet_wrote() {
     let unknown =
         "Fleet could not open this session; the cause is unknown. Resume again or start a new one.";
     let own = "plugins_failed: synthetic";
+    let mut row = rig.get(id).await;
+    let stop = serde_json::json!({"at": 1, "cause": "crash"});
+    row.interrupted = serde_json::from_value(stop).unwrap();
+    let write = fleet_store::WriteCmd::UpsertSession(row);
+    rig.kernel.deps.store.write(write).await.unwrap();
     for (text, shown) in [(own, own), ("synthetic", unknown)] {
         *rig.log.open_error.lock() = Some(HarnessError::Protocol(text.into()));
         let result = rig.kernel.sessions.resume(&ctx, id, scope).await;
         assert!(result.unwrap_err().message.ends_with(shown), "{text}");
+        let stored = rig.get(id).await.interrupted.unwrap().resume_error;
+        assert!(stored.unwrap().ends_with(shown), "{text}");
     }
     rig.kernel.shutdown().await;
 }
@@ -3092,6 +3196,32 @@ async fn a_return_resumes_the_earlier_conversation() {
     rig.queue(s.id, CLAUDE, None, false).await.unwrap();
     rig.turn(s.id, "on claude now").await.unwrap();
     rig.queue(s.id, FAKE, None, false).await.unwrap();
+    // A return that Fleet ends itself keeps the earlier conversation.
+    for leaves in [true, false] {
+        *rig.log.open_error.lock() = Some(HarnessError::AuthorityChanged);
+        let mut ctx = RequestCtx::internal();
+        ctx.caller = Caller::Session(SessionCaller {
+            session: Some(SessionId::new()),
+            harness: None,
+            evidence: Evidence::Credential,
+        });
+        let (log, cancel) = (Arc::clone(&rig.log), ctx.cancel.clone());
+        let guard: fleet_daemon::reach::SendGuard = Arc::new(move || {
+            let repeated = log.open_error.lock().is_none();
+            if repeated && leaves {
+                cancel.cancel();
+            }
+            let refused = (repeated && !leaves).then(|| ServiceError::conflict("no reach"));
+            Box::pin(async move { refused.map_or(Ok(()), Err) })
+        });
+        let options = fleet_core::model::SendOptions::default();
+        let (sessions, input) = (&rig.kernel.sessions, TurnInput::text("ended"));
+        let sent = sessions.send_turn_with_options(&ctx, s.id, input, options, Some(guard));
+        assert!(sent.await.unwrap_err().not_sent);
+        let kept = rig.get(s.id).await.handoff.unwrap().earlier;
+        assert_eq!(kept[0].native, on_fake, "leaves={leaves}");
+        rig.queue(s.id, FAKE, None, false).await.unwrap();
+    }
     rig.turn(s.id, "back on fake").await.unwrap();
     let row = rig.get(s.id).await;
     assert_eq!(
@@ -3124,6 +3254,62 @@ async fn a_return_resumes_the_earlier_conversation() {
     );
     let items = rig.items(s.id).await;
     assert!(transitions(&items).last().unwrap().1.resumed);
+}
+
+/// Every other end of a return keeps the conversation for the next switch.
+#[tokio::test]
+async fn only_the_agents_own_answer_drops_the_earlier_conversation() {
+    let rig = rig().await;
+    let id = rig.create().await.id;
+    rig.turn(id, "first").await.unwrap();
+    let saved = Some(rig.get(id).await.native);
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.turn(id, "away").await.unwrap();
+    let earlier = async || {
+        let handoff = rig.get(id).await.handoff?;
+        handoff.earlier.first().map(|e| e.native.clone())
+    };
+    for end in [
+        HarnessError::Timeout("synthetic"),
+        HarnessError::Closed,
+        HarnessError::Busy,
+        HarnessError::Unavailable("synthetic".into()),
+        HarnessError::Unsupported("synthetic"),
+        HarnessError::Protocol("thread/resume: synthetic".into()),
+        HarnessError::Auth("no rollout found for thread id synthetic".into()),
+        HarnessError::Launch {
+            program: "claude".into(),
+            message: "exit code 1".into(),
+        },
+    ] {
+        let end_text = format!("{end:?}");
+        rig.queue(id, FAKE, None, false).await.unwrap();
+        *rig.log.open_error.lock() = Some(end);
+        rig.turn(id, "back").await.unwrap_err();
+        assert_eq!(earlier().await, saved, "{end_text}");
+    }
+    // Fleet's own limit of 120 seconds. The clock stops only inside the open.
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    let (entered, opening) = tokio::sync::oneshot::channel();
+    *rig.log.open_hangs.lock() = Some(entered);
+    let sending = send_guarded(&rig, id, TurnInput::text("back"), None);
+    opening.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(120)).await;
+    tokio::time::resume();
+    let error = sending.await.unwrap().unwrap_err();
+    assert_eq!(error.code, fleet_protocol::ErrorCode::Timeout);
+    assert_eq!(earlier().await, saved);
+    // The agent's own answer.
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    let gone = "thread/resume: no rollout found for thread id synthetic";
+    *rig.log.open_error.lock() = Some(HarnessError::Protocol(gone.into()));
+    rig.turn(id, "back").await.unwrap_err();
+    assert_eq!(earlier().await, None);
+    rig.queue(id, FAKE, None, false).await.unwrap();
+    rig.turn(id, "fresh").await.unwrap();
+    let opens = rig.opens_of(HarnessKind::Fake);
+    assert_eq!(opens.last().unwrap().resume, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

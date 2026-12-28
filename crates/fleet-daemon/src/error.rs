@@ -17,7 +17,10 @@ pub(crate) enum UnsentCause {
     HistoryUnavailable,
     OpeningInProgress,
     StartupEffortRefused,
+    SettingsRefused,
     WaitExpiryCheck,
+    /// A stop of the session ended its reopen.
+    ReopenStopped,
     HeldSenderRefused,
     /// A running turn blocked a scheduled send that cannot be steered.
     Busy,
@@ -49,9 +52,10 @@ pub struct ServiceError {
     /// State observed by a conditional send that did not match.
     pub actual_state: Option<fleet_protocol::SessionStateKind>,
     /// Unavailable option or capability on an unsupported error.
-    pub unsupported_feature: Option<String>,
+    pub unsupported_feature: Option<Box<str>>,
     /// What only a project's mirror has, when that refused its removal.
-    pub local_work: Vec<fleet_core::model::LocalWork>,
+    /// Boxed: this type stays below the size that Clippy permits for an error.
+    pub local_work: Box<[fleet_core::model::LocalWork]>,
     /// Nothing was handed to a session or harness before this error, so a
     /// retry cannot deliver twice (a scheduled send cut off by shutdown this
     /// way stays pending). Never on the wire.
@@ -65,6 +69,9 @@ pub struct ServiceError {
     pub(crate) resume_reply: Option<&'static &'static str>,
     pub(crate) acp_admission_deferred: bool,
     pub(crate) stale_settings: bool,
+    pub(crate) stop_accepted: bool,
+    /// This error for the person, when `message` is only for others.
+    pub(crate) for_person: Option<Box<Self>>,
 }
 
 impl ServiceError {
@@ -85,14 +92,23 @@ impl ServiceError {
             holder: None,
             actual_state: None,
             unsupported_feature: None,
-            local_work: Vec::new(),
+            local_work: Box::default(),
             not_sent: false,
             unsent_cause: None,
             harness_open: false,
             resume_reply: None,
             acp_admission_deferred: false,
             stale_settings: false,
+            stop_accepted: false,
+            for_person: None,
         }
+    }
+
+    /// The error of a failed resume, with the fixed text if there is one.
+    pub(crate) fn for_resume(mut self) -> Self {
+        let reply = self.resume_reply.take();
+        self.message = reply.map_or(self.message, |text| (*text).into());
+        self
     }
 
     /// Marks that nothing was handed to a session or harness.
@@ -144,7 +160,7 @@ impl ServiceError {
     /// Identifies the unavailable option or capability on an unsupported error.
     #[must_use]
     pub fn with_unsupported_feature(mut self, feature: impl Into<String>) -> Self {
-        self.unsupported_feature = Some(feature.into());
+        self.unsupported_feature = Some(feature.into().into());
         self
     }
 
@@ -171,6 +187,7 @@ impl ServiceError {
 }
 
 /// The reply to a resume or a message when the agent lost the conversation.
+/// A failed return drops its earlier conversation only on this reply.
 pub(crate) const SESSION_GONE: &str = "The agent does not list this conversation, so Fleet did not open it. Start a new session to go on.";
 /// The reply to a resume when it is not known who wrote the error.
 pub(crate) const OPEN_UNKNOWN: &str =
@@ -185,8 +202,9 @@ impl From<ServiceError> for ProtoError {
             retry_after_ms: e.retry_after_ms,
             holder: e.holder,
             actual_state: e.actual_state,
-            unsupported_feature: e.unsupported_feature,
-            local_work: e.local_work,
+            unsupported_feature: e.unsupported_feature.map(Into::into),
+            local_work: e.local_work.into(),
+            stop_accepted: e.stop_accepted,
         }
     }
 }
@@ -244,14 +262,7 @@ impl From<fleet_harness::HarnessError> for ServiceError {
             H::Unavailable(why) => Self::unavailable(display_text(&why)),
             H::LaunchCancelled => Self::conflict(e.to_string()).not_sent(),
             H::NotDispatched(error) => Self::from(*error).not_sent(),
-            // Refused like a reach check: an autonomy floor was
-            // lowered between the input's last check and its dispatch.
-            H::AuthorityChanged => Self::new(
-                ErrorCode::Unauthorized,
-                "Refused: an autonomy floor was lowered after this input's last authority \
-                 check, so it was not sent. Check whether it is still allowed, and send it again \
-                 if it is.",
-            ),
+            H::AuthorityChanged => crate::credentials::authority_unsettled().not_sent(),
             other => Self::internal(shown(&other.to_string())),
         }
     }

@@ -582,10 +582,10 @@ hypothesis, not a measurement (`sqlite3_memory_used` or `vmmap` would settle it)
 heap is 0.3 KiB; the 4 KiB each that `bench idle` shows is the database pages its row and
 indexes touch through the memory map (clean, file-backed, evictable), not daemon heap.
 
-**Not done.** The actor's `Command` is 56 bytes, so its channel block is 1.8 KiB for a queue
-that holds a few commands; boxing the big variants would make it ~0.5 KiB. The fake
-harness's task (2.5 KiB) would shrink by boxing `play_turn`. Neither is in the real
-adapters' path or worth another allocation per command yet.
+**Later.** The actor's `Command` had grown from 56 to 64 bytes, a channel block of 2,080 B for
+a queue that holds a few commands. Its large variants are boxed now, and a compile-time check
+keeps it at 32 bytes or less (a block of 1,056 B). **Not done.** The fake harness's task
+(2.5 KiB) would shrink by boxing `play_turn`; it is not in the real adapters' path.
 
 ## Real processes at scale
 

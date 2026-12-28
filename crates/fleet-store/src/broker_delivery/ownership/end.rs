@@ -70,12 +70,12 @@ pub(in crate::broker_delivery) fn settle_unused(
     operation: Uuid,
     record: &Delegation,
     owner: InputOwner,
-    report: bool,
+    (report, restart): (bool, bool),
     data: &str,
     delivery: &mut DeliveryTransaction<'_>,
 ) -> Result<u64> {
     let kind = "settle_unused";
-    let fingerprint = super::fingerprint((record, owner, report))?;
+    let fingerprint = super::fingerprint((record, owner, report, restart))?;
     if let Some(matches) = super::operation_matches(conn, operation, kind, &fingerprint)? {
         return if matches {
             Ok(0)
@@ -125,6 +125,10 @@ pub(in crate::broker_delivery) fn settle_unused(
         })?;
     if changed != 1 {
         return Err(refused(super::mismatch(conn, session, owner)?));
+    }
+    if restart {
+        conn.prepare_cached("DELETE FROM session_restart_turns WHERE session_id = ?1")?
+            .execute([session.as_bytes().as_slice()])?;
     }
     let same_parent = owner_snapshot(conn, record.parent)?
         .is_some_and(|parent| Some(parent.key.incarnation) == owner.parent_incarnation);
@@ -352,7 +356,7 @@ pub(in crate::broker_delivery) fn apply(
                     || super::dispatch::submission_transport(conn, end.session, current)
                         .is_ok_and(|transport| transport.is_some_and(|id| proof.ended(id)))
             });
-        conn.prepare_cached(
+        let cleared = conn.prepare_cached(
             "UPDATE broker_delivery_owner_operations
              SET person_key = NULL, person_request = NULL, person_turn = NULL,
                  person_verdict = NULL, person_ended_at = NULL
@@ -366,6 +370,9 @@ pub(in crate::broker_delivery) fn apply(
             owner.incarnation,
             freed
         ])?;
+        if cleared != 0 {
+            crate::kv::delete_hosted_message(conn, end.session, end.turn.turn)?;
+        }
         clear_unsent_handoff(conn, end)?;
         conn.prepare_cached(
             "DELETE FROM session_restart_turns WHERE session_id = ?1 AND turn_id = ?2",
@@ -416,6 +423,15 @@ pub(in crate::broker_delivery) fn apply(
             return Err(refused("operation_mismatch"));
         }
         delivery.new_settlements.push(end.operation);
+        // Nobody hears of this end, so automatic recovery does not continue the
+        // turn that a stop cut. A message still starts the next one.
+        if !*report && record.reason.as_deref() == Some("daemon_restarted") {
+            conn.prepare_cached(
+                "UPDATE sessions SET data = json_set(data, '$.interrupted.continued', json('true'))
+                 WHERE id = ?1 AND json_extract(data, '$.interrupted.mid_turn') = 1",
+            )?
+            .execute([end.session.as_bytes().as_slice()])?;
+        }
     }
     if matches!(end.disposition, EndDisposition::Quarantine) {
         let (Some(parent), Some(generation)) = (owner.parent, owner.generation) else {

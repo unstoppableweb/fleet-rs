@@ -11,6 +11,8 @@ pub(crate) struct Ring {
     capacity: usize,
     dropped: u64,
     pub(crate) values: Option<Vec<(String, String)>>,
+    pub(crate) probe: Option<fn(&str) -> bool>,
+    pub(crate) matched: bool,
 }
 
 impl Ring {
@@ -20,6 +22,8 @@ impl Ring {
             capacity,
             dropped: 0,
             values: None,
+            probe: None,
+            matched: false,
         }
     }
 
@@ -42,11 +46,12 @@ impl Ring {
         self.buf.extend(chunk);
     }
 
-    pub(crate) fn tail(&self) -> (String, bool) {
+    pub(crate) fn tail(&mut self) -> (String, bool) {
         let Some(values) = &self.values else {
             return (self.to_tail_string(false), false);
         };
         let text = self.to_tail_string(true);
+        self.matched = self.probe.is_some_and(|probe| probe(&text));
         let mut tail = String::new();
         let mut through = 0;
         let mut markers = Vec::new();

@@ -1053,7 +1053,7 @@ async fn missing_and_unhealthy_installs_refuse_session_open() {
     assert_refused(opened);
     let error = status.agent_build_error.unwrap();
     assert!(error.contains("failed check"), "{error}");
-    assert!(error.contains("restart fleetd"), "{error}");
+    assert!(error.contains("after the person restarts Fleet"), "{error}");
 
     let mut removed = Rig::start("", |_, _| {}).await;
     fs::remove_file(removed.dir.path().join("ferric's home/bin/cargo")).unwrap();
@@ -1078,7 +1078,7 @@ async fn a_changed_cargo_shim_refuses_session_open() {
             .as_ref()
             .unwrap_err()
             .to_string()
-            .contains("restart fleetd")
+            .contains("after the person restarts Fleet")
     );
     assert_refused(opened);
     assert!(!rig.dir.path().join("observed").exists());

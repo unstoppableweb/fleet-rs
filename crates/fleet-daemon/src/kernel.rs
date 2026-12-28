@@ -64,6 +64,10 @@ const REAPER_STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A status that waits longer for the store reports the last project count: the
 /// connection that asked reads nothing else in this time.
 const PROJECT_COUNT_WAIT: Duration = Duration::from_millis(250);
+/// The longest time that the startup wakes wait for restart recovery to end.
+const RECOVERY_WAKE_LIMIT: Duration = Duration::from_mins(2);
+/// The longest time that restart recovery holds other messages back.
+const RECOVERY_TURN_LIMIT: Duration = Duration::from_mins(5);
 
 #[cfg(any(windows, test))]
 async fn open_shared_reaper_with<F>(probe: F, timeout: Duration) -> ServiceResult<fleet_git::Reaper>
@@ -283,12 +287,16 @@ pub struct Kernel {
     pub reach: Arc<crate::reach::Reach>,
     drivers: DriverRegistry,
     mcp_http: OnceLock<McpHttpInfo>,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) extension_queue: OnceLock<Arc<crate::ext_scope::Queue>>,
     /// What the restart sweep, and each read-only recheck after it, found
     /// of an earlier fleetd run: see [`Leftovers`].
     leftovers: parking_lot::RwLock<Leftovers>,
     #[cfg(feature = "test-support")]
     steer_test_gate: SteerTestGate,
     restart_started: std::sync::atomic::AtomicBool,
+    /// Cancelled when restart recovery ends, in whatever way.
+    recovered: CancellationToken,
     /// The project count of the last status.
     projects_seen: parking_lot::Mutex<Option<i64>>,
     started: Instant,
@@ -548,6 +556,7 @@ fn bound_harness_selects(harnesses: &mut [HarnessInfo]) {
 #[derive(Debug)]
 pub(crate) struct LocalReadGuard {
     github: bool,
+    origin: Option<(Arc<crate::canopy::remote::RemoteService>, SessionId)>,
     call: Option<Arc<crate::reach::Reach>>,
     #[cfg(unix)]
     peer: Option<crate::server::ListPeer>,
@@ -699,11 +708,26 @@ impl LocalReadGuard {
         generation: Option<u64>,
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> ServiceResult<T> {
+        let mut origin = self
+            .origin
+            .clone()
+            .map(|(remote, root)| Kernel::root_check(remote, root));
         self.retry_guarded(caller, |guard, cx, retry| {
-            ready!(guard.release(cx, retry, sessions, caller, generation, &mut write))?.map(Ok)
+            let mut _lock = None;
+            if let Some(check) = &mut origin {
+                let (lock, marked) = ready!(check(cx));
+                if marked.map_err(|_| Self::github_refused())? {
+                    let message = fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL;
+                    let error = ServiceError::new(fleet_protocol::ErrorCode::Unauthorized, message);
+                    return Poll::Ready(Ok(Err(error)));
+                }
+                _lock = Some(lock);
+            }
+            let released = guard.release(cx, retry, sessions, caller, generation, &mut write);
+            ready!(released)?.map(|value| Ok(Ok(value)))
         })
         .await
-        .map_err(|error| self.request_error(error))
+        .map_err(|error| self.request_error(error))?
     }
 
     pub(crate) async fn spawn(
@@ -791,7 +815,7 @@ impl LocalReadGuard {
                 generation,
                 authority,
                 !self.github,
-                |current, _| {
+                |current, _, _| {
                     self.check_release(recheck(), selection == current)?;
                     Ok(write(cx))
                 },
@@ -815,6 +839,7 @@ impl Kernel {
         };
         Some(LocalReadGuard {
             github: matches!(body, RequestBody::GithubPrView { .. }),
+            origin: None,
             call: matches!(
                 body,
                 RequestBody::CallSessionMcpTool(_) | RequestBody::GithubPrView { .. }
@@ -831,7 +856,27 @@ impl Kernel {
         })
     }
 
-    async fn full_access_authority(
+    pub(crate) fn root_check(
+        remote: Arc<crate::canopy::remote::RemoteService>,
+        root: SessionId,
+    ) -> impl FnMut(&mut Context<'_>) -> Poll<(crate::worktrees::ledger::KeyGuard, ServiceResult<bool>)>
+    {
+        let mut pending = None;
+        move |cx| {
+            let check = pending.get_or_insert_with(|| {
+                let remote = Arc::clone(&remote);
+                Box::pin(async move {
+                    let lock = remote.root_lock(root).await;
+                    (lock, remote.is_external_root(root).await)
+                })
+            });
+            let result = ready!(check.as_mut().poll(cx));
+            pending = None;
+            Poll::Ready(result)
+        }
+    }
+
+    pub(crate) async fn full_access_authority(
         reach: &crate::reach::Reach,
         caller: &Caller,
     ) -> ServiceResult<u64> {
@@ -944,9 +989,7 @@ impl Kernel {
                 error = guard.stopped() => return Err(error),
                 row = self.sessions.get(id) => row.map_err(|_| LocalReadGuard::github_refused())?,
             };
-            if self.remote_control().is_slack_session(session.root) {
-                return Err(LocalReadGuard::github_refused());
-            }
+            guard.origin = Some((self.remote_control(), session.root));
             guard.epochs = Some((epoch, 0));
         }
         self.recheck_local_read(ctx, guard).await?;
@@ -958,7 +1001,24 @@ impl Kernel {
         Ok(ResponseBody::GithubRead(result))
     }
 
-    async fn recheck_local_read(
+    #[cfg(all(unix, feature = "test-support"))]
+    pub(crate) async fn fixture_read(
+        &self,
+        ctx: &RequestCtx,
+        body: RequestBody,
+        change: impl Future,
+    ) -> ServiceResult<ResponseBody> {
+        let mut guard = self.local_read_guard(ctx, &body, &self.deps.shutdown);
+        let read = self.handle_with_create_id(ctx, body, None, None, guard.as_mut());
+        let result = read.await;
+        if let Some(mut guard) = guard.filter(LocalReadGuard::github_admitted) {
+            change.await;
+            self.recheck_local_read(ctx, &mut guard).await?;
+        }
+        result
+    }
+
+    pub(crate) async fn recheck_local_read(
         &self,
         ctx: &RequestCtx,
         guard: &mut LocalReadGuard,
@@ -1361,6 +1421,10 @@ impl Kernel {
         })
         .await
         .map_err(|error| ServiceError::internal(format!("store open task failed: {error}")))??;
+        let warnings = store.read(|conn| fleet_store::kv::job_warnings(conn, "agent-job:*"));
+        for message in warnings.await? {
+            tracing::warn!("{message}");
+        }
         let delivery = recover_broker_delivery(&store, restart_children_gone).await?;
         let started_at = Timestamp::now();
         let epoch = Epoch(u64::try_from(started_at.as_millis()).unwrap_or(0));
@@ -1623,6 +1687,7 @@ impl Kernel {
             reservation_issuer,
             delivery,
         );
+        worktrees.register_broker(&broker);
         let scheduled = async {
             for driver in drivers.iter() {
                 driver
@@ -1670,6 +1735,10 @@ impl Kernel {
             tuning.blob_gc_min_age,
             deps.shutdown.clone(),
         );
+        if let Some(at) = deps.config.daily_copy {
+            let (store, shutdown) = (deps.store.clone(), deps.shutdown.clone());
+            tokio::spawn(crate::daily_copy::run(store, at, shutdown));
+        }
         let imports = Arc::new(ImportService::new(
             deps.clone(),
             Arc::clone(&projects),
@@ -1691,10 +1760,13 @@ impl Kernel {
             reach,
             drivers,
             mcp_http: OnceLock::new(),
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            extension_queue: OnceLock::new(),
             leftovers: parking_lot::RwLock::new(Leftovers::default()),
             #[cfg(feature = "test-support")]
             steer_test_gate: SteerTestGate::default(),
             restart_started: std::sync::atomic::AtomicBool::new(false),
+            recovered: CancellationToken::new(),
             projects_seen: parking_lot::Mutex::new(None),
             started: Instant::now(),
             #[cfg(windows)]
@@ -2017,6 +2089,7 @@ impl Kernel {
                 crate::config::AgentBuild::Unavailable(error) => Some(error.clone()),
                 _ => None,
             },
+            store_copy: Some(Box::new(self.deps.store.copier().status())),
             in_job: self.in_job,
         })
     }
@@ -2057,10 +2130,35 @@ impl Kernel {
     /// rejected here.
     pub async fn handle(&self, ctx: &RequestCtx, body: RequestBody) -> ServiceResult<ResponseBody> {
         let mut list = self.local_read_guard(ctx, &body, &self.deps.shutdown);
-        Box::pin(self.handle_with_create_id(ctx, body, None, None, list.as_mut())).await
+        self.handle_with_create_id(ctx, body, None, None, list.as_mut())
+            .await
     }
 
-    pub(crate) async fn handle_with_create_id(
+    pub(crate) fn handle_with_create_id(
+        &self,
+        ctx: &RequestCtx,
+        body: RequestBody,
+        create_id: Option<SessionId>,
+        lifecycle_caller: Option<&Caller>,
+        list: Option<&mut LocalReadGuard>,
+    ) -> impl Future<Output = ServiceResult<ResponseBody>> {
+        use RequestBody as R;
+        use fleet_protocol::handshake::ClientKind;
+        let origin = match &body {
+            R::ApplyImport { .. } => "import",
+            R::AddPlugin { .. } | R::AddMarketplace { .. } | R::UpdatePlugin { .. } => "catalog",
+            _ => match ctx.client.kind {
+                ClientKind::Cli => "cli",
+                ClientKind::Gui => "app",
+                ClientKind::McpStdio | ClientKind::McpHttp => "mcp",
+                _ => "other",
+            },
+        };
+        let work = Box::pin(self.dispatch(ctx, body, create_id, lifecycle_caller, list));
+        crate::plugins::attributed(ctx, None, origin, work)
+    }
+
+    async fn dispatch(
         &self,
         ctx: &RequestCtx,
         body: RequestBody,
@@ -2402,6 +2500,10 @@ impl Kernel {
                 ))
                 .await
             }
+            R::RunExtension(_) => Err(ServiceError::new(
+                fleet_protocol::ErrorCode::Unauthorized,
+                "Extension tool call refused.",
+            )),
             R::RunTool { name, args } => {
                 let result = self.broker.run_read_tool(ctx, &name, args).await?;
                 Ok(S::ToolResult {
@@ -2430,7 +2532,9 @@ impl Kernel {
                     dispatch_unconfirmed: detail.dispatch_unconfirmed,
                     dispatch_repair: detail.dispatch_repair,
                     last_turn_user_item: detail.last_turn_user_item,
+                    last_turn_hosted_message_id: detail.last_turn_hosted_message_id,
                     running_turn_user_item: detail.running_turn_user_item,
+                    running_turn_hosted_message_id: detail.running_turn_hosted_message_id,
                 }))
             }),
             R::ListHarnesses => Ok(S::Harnesses(self.harnesses().await)),
@@ -2469,9 +2573,10 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
+                let files = Box::pin(self.limit_files(&auth, &mut input)).await;
                 let keyed = ctx.meta.idempotency_key.is_some()
                     && (ctx.caller.is_person() || self.reach.verified_sender(&ctx.caller, &auth));
-                let guard = request_send_guard(&self.reach, &ctx.caller, session, keyed);
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, keyed, files);
                 let before = self.scheduled.usage_mark(session);
                 let mut send = None;
                 let continuation = if keyed || ctx.caller.is_person() {
@@ -2531,8 +2636,10 @@ impl Kernel {
                         ))
                         .await;
                         if let (Some((binding, _owner)), Err(error)) = (send, &result) {
-                            let stored =
-                                self.broker.stored_send(session, binding, Some(error)).await;
+                            let stored = self
+                                .broker
+                                .stored_send(session, &binding, Some(error))
+                                .await;
                             let reply = match stored {
                                 Ok(Some(turn)) => replay(turn).await,
                                 Ok(None) => Err(error.clone()),
@@ -2571,7 +2678,8 @@ impl Kernel {
                 }
                 let auth = self.reach.authority(&ctx.caller).await;
                 self.reach.check_reach(&auth, session).await?;
-                let guard = request_send_guard(&self.reach, &ctx.caller, session, false);
+                let files = Box::pin(self.limit_files(&auth, &mut input)).await;
+                let guard = request_send_guard(&self.reach, &ctx.caller, session, false, files);
                 let _staged = self
                     .attachments
                     .staged_uploads(session, Some(input.attachments.clone()))
@@ -2612,6 +2720,9 @@ impl Kernel {
                     .await
                     .map(S::AttachmentStaged)
             }
+            R::CopyStore => crate::daily_copy::ask(self.deps.store.clone(), self.started.elapsed())
+                .await
+                .map(|()| S::Ok),
             R::DiscardStagedUploads { session } => {
                 self.sessions.get(session).await?;
                 self.attachments.staged_uploads(session, None).await?;
@@ -2645,6 +2756,9 @@ impl Kernel {
                 .background_job(&self.reach, ctx, session, action)
                 .await
                 .map(S::BackgroundJob),
+            R::BackgroundCommand(command) => Box::pin(self.run_background_command(ctx, command))
+                .await
+                .map(S::BackgroundJob),
             R::ParkSession { id } => self
                 .sessions
                 .close_from_request(
@@ -2657,10 +2771,17 @@ impl Kernel {
                 .await
                 .map(|()| S::Ok),
             R::StopSession { id, scope } => {
-                Box::pin(self.broker.stop_session_request(ctx, id, scope, admission)).await?;
-                // Uploads it never sent will not be sent now.
-                self.attachments.discard_staged(id).await;
-                Ok(S::Ok)
+                let stop = self.broker.stop_session_request(ctx, id, scope, admission);
+                let stopped = Box::pin(stop).await;
+                // Uploads it never sent will not be sent now, also when the
+                // accepted stop goes on after the deadline.
+                if stopped
+                    .as_ref()
+                    .map_or_else(|error| error.stop_accepted, |()| true)
+                {
+                    self.attachments.discard_staged(id).await;
+                }
+                stopped.map(|()| S::Ok)
             }
             R::ResumeSession { id, scope } => {
                 let auth = self.reach.authority(&ctx.caller).await;
@@ -2717,7 +2838,7 @@ impl Kernel {
                     instructions,
                     confirm,
                     provenance: ctx.caller.provenance(),
-                    guard: request_send_guard(&self.reach, &ctx.caller, id, false),
+                    guard: request_send_guard(&self.reach, &ctx.caller, id, false, false),
                 };
                 let own = ctx.caller.session() == Some(&id);
                 self.sessions
@@ -3038,6 +3159,26 @@ impl Kernel {
                 Ok(S::SessionRoute(self.deps.endpoints.route_stats(id)))
             }
             R::ListPlugins => self.deps.plugins.list().await.map(S::Plugins),
+            R::ListExtensionApprovals { .. } | R::EditExtensionApproval { .. }
+                if !matches!(ctx.caller, Caller::Person) =>
+            {
+                Err(ServiceError::new(
+                    fleet_protocol::ErrorCode::Unauthorized,
+                    "Only the local person can manage extension approvals.",
+                ))
+            }
+            R::ListExtensionApprovals { after } => self
+                .deps
+                .plugins
+                .approvals(ctx, after)
+                .await
+                .map(S::ExtensionApprovals),
+            R::EditExtensionApproval { key, action } => self
+                .deps
+                .plugins
+                .edit_approval(key, action)
+                .await
+                .map(S::ExtensionApprovalEdited),
             R::AddPlugin { source } => {
                 let (entry, change) = self.deps.plugins.add(source).await?;
                 self.sessions
@@ -3127,7 +3268,8 @@ impl Kernel {
                         .plugins
                         .project_selection(project)
                         .await?
-                        .selection,
+                        .selection
+                        .into(),
                 ))
             }
             R::SetProjectPlugins {
@@ -3146,15 +3288,19 @@ impl Kernel {
                         },
                     )
                     .await
-                    .map(|record| S::ProjectPlugins(record.selection))
+                    .map(|record| S::ProjectPlugins(record.selection.into()))
             }
             R::UpdateProjectPlugins { project, patch } => {
+                use fleet_protocol::response::ProjectPluginsReply;
                 self.projects.get(project).await?;
-                self.deps
-                    .plugins
-                    .change_project_selection(project, SelectionChange::Patch(patch))
-                    .await
-                    .map(|record| S::ProjectPlugins(record.selection))
+                let plugins = &self.deps.plugins;
+                let ids = patch.disabled_extensions().cloned().collect();
+                let change = SelectionChange::Patch(patch);
+                let _guard = plugins.selection_lock().lock_owned().await;
+                let record = plugins.change_project_locked(project, change).await?;
+                let selection = record.selection;
+                let copies = plugins.copy_report(project, ids).await;
+                Ok(S::ProjectPlugins(ProjectPluginsReply { selection, copies }))
             }
             R::DetectImports {
                 source,
@@ -3485,6 +3631,7 @@ impl Kernel {
         }
         let result = async {
             if force {
+                self.broker.settle_worktree_mail(id, true).await?;
                 self.sessions.stop_in_worktree(id).await?;
             }
             self.worktrees.remove(id, force).await
@@ -3546,13 +3693,26 @@ impl Kernel {
         if self.restart_started.swap(true, Ordering::AcqRel) {
             return;
         }
+        let recovered = self.recovered.clone().drop_guard();
         let policy = self.deps.on_restart.info();
         tracing::info!(on_restart = ?policy.on_restart, stored = policy.stored, "restart recovery policy selected");
         if policy.on_restart != fleet_core::model::OnRestart::AutoResume {
             return;
         }
+        *self.sessions.restart_turns().lock() = None;
+        let ended = self.recovered.clone().cancelled_owned();
+        let ended = tokio::time::timeout(RECOVERY_TURN_LIMIT, ended);
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            let ended = ended.await;
+            let left = sessions.restart_turns().lock().replace(HashSet::new());
+            if ended.is_err() {
+                tracing::warn!(sessions = ?left, held = ?RECOVERY_TURN_LIMIT, "restart recovery still runs: Fleet holds messages back no longer, and did not finish these cut turns by now");
+            }
+        });
         let kernel = Arc::clone(self);
         tokio::spawn(async move {
+            let _recovered = recovered;
             let started = std::time::Instant::now();
             tracing::info!("restart recovery started; waiting for worktrees");
             let mut ctx = RequestCtx::internal();
@@ -3578,6 +3738,13 @@ impl Kernel {
         });
     }
 
+    /// The state of a restart recovery that does not know the cut turns yet, without its end.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn hold_restart_turns(&self) {
+        *self.sessions.restart_turns().lock() = None;
+    }
+
     /// Starts firing scheduled sends (later calls do nothing). Called once the
     /// server serves, as restart recovery is: the session MCP listener exists
     /// by then, so a session an overdue send opens gets its fleet tools.
@@ -3585,13 +3752,18 @@ impl Kernel {
         self.scheduled.start(Arc::clone(&self.worktrees));
     }
 
-    /// Releases orphan-recheck notices after the worktree lease index is ready.
+    /// Releases held notices when the worktrees are ready and a started recovery has ended.
     /// Call after publishing the per-session MCP route. Kernel open has already
     /// bound the gateway environment removal set. Embedded hosts without HTTP
     /// call this after kernel open. Repeated releases do nothing.
     pub async fn release_startup_wakes(&self) {
+        use std::sync::atomic::Ordering::Acquire;
         if self.worktrees.wait_ready().await.is_ok() {
-            self.broker.release_startup_wakes();
+            if self.restart_started.load(Acquire) {
+                let _ = tokio::time::timeout(RECOVERY_WAKE_LIMIT, self.recovered.cancelled()).await;
+            }
+            self.broker
+                .release_startup_wakes(&self.sessions.gave_up().await);
         }
     }
 
@@ -3607,6 +3779,19 @@ impl Kernel {
         close_store(&self.deps.store).await;
     }
 
+    /// Limits the files of `input` to stored copies, unless the caller may attach by path.
+    /// Whether the check must run again before the agent gets them.
+    async fn limit_files(
+        &self,
+        auth: &crate::reach::CallerAuthority,
+        input: &mut TurnInput,
+    ) -> bool {
+        let files = !input.attachments.is_empty();
+        let full = self.reach.check_files(auth, files).await.is_ok();
+        *input.meta.stored_only() = !full;
+        files && full
+    }
+
     /// Whether shutdown has begun.
     #[must_use]
     pub fn is_shutting_down(&self) -> bool {
@@ -3619,6 +3804,7 @@ fn request_send_guard(
     caller: &Caller,
     target: SessionId,
     keyed: bool,
+    files: bool,
 ) -> Option<SendGuard> {
     if caller.is_person() {
         return None;
@@ -3631,6 +3817,7 @@ fn request_send_guard(
         Box::pin(async move {
             let auth = reach.authority(&caller).await;
             reach.check_reach(&auth, target).await?;
+            reach.check_files(&auth, files).await?;
             if keyed && !reach.verified_sender(&caller, &auth) {
                 return Err(ServiceError::conflict("sender no longer verified").not_sent());
             }
@@ -3674,7 +3861,7 @@ impl Kernel {
                 model,
                 reasoning_effort,
                 // Reach again where the row changes, after any wait.
-                request_send_guard(&self.reach, &ctx.caller, id, false),
+                request_send_guard(&self.reach, &ctx.caller, id, false, false),
             )
             .await
             .map(ResponseBody::Session)
@@ -3803,6 +3990,7 @@ async fn mcp_list_guard_stop_order() {
     ] {
         let guard = LocalReadGuard {
             github: false,
+            origin: None,
             call: None,
             #[cfg(unix)]
             peer: None,

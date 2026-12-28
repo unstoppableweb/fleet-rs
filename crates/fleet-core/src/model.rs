@@ -1483,6 +1483,9 @@ impl DelegationWait {
 
 /// Longest [`DelegationResult::excerpt`], in bytes.
 pub const MAX_RESULT_EXCERPT: usize = 512;
+
+/// Children that a [`DelegationResult`] names in `unconfirmed_children`.
+pub const MAX_UNCONFIRMED_CHILDREN: usize = 8;
 /// Result generations a [`Delegation`] retains.
 pub const MAX_RESULT_HISTORY: usize = 16;
 
@@ -1498,9 +1501,13 @@ pub struct DelegationResult {
     /// The child's final assistant message of the generation, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<crate::ids::ItemId>,
-    /// Start of that message (at most [`MAX_RESULT_EXCERPT`] bytes).
+    /// Start of that message (at most [`MAX_RESULT_EXCERPT`] bytes), or lines of Fleet about it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub excerpt: String,
+    /// Children whose reports the completed run may not have read (at most
+    /// [`MAX_UNCONFIRMED_CHILDREN`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed_children: Vec<SessionId>,
     /// Why the generation did not complete (`stopped_by_parent`,
     /// `ancestor_stopped`, a failure message, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -11,7 +11,7 @@ use crate::HarnessError;
 pub use fleet_core::acp_lifecycle::ForkCommitCheck;
 
 /// Starts Fleet's own error for a saved session that the agent does not list.
-pub const SESSION_UNLISTED: &str = "the agent does not know session";
+pub const SESSION_UNLISTED: &str = "the agent does not know this session";
 
 /// Whether Fleet wrote this `Protocol` error of an open, with no text of the agent.
 pub fn is_fleet_reason(text: &str) -> bool {

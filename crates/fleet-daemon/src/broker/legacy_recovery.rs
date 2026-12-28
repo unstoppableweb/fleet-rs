@@ -225,6 +225,7 @@ async fn person_stop_end(
     record.notified = false;
     record.updated_at = now;
     record.push_result(DelegationResult {
+        unconfirmed_children: Vec::new(),
         generation: number,
         status: record.status,
         item: None,
