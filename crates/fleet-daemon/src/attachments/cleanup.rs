@@ -130,7 +130,6 @@ impl Folder {
     }
 
     pub(super) fn discard(mut self) -> io::Result<()> {
-        #[cfg(windows)]
         if self.lock.is_none() {
             self.lock = Some(self.dir.try_lock_staged_exclusive()?);
         }
@@ -167,7 +166,11 @@ impl Folder {
             lock,
         } = self;
         drop(dir);
+        // Held until the folder is gone. On Windows an open lock file would keep the folder.
+        #[cfg(windows)]
         drop(lock);
+        #[cfg(not(windows))]
+        let _lock = lock;
         root.dir
             .claim_in(name.as_ref(), &expected, root.dir.clone(), |claim| {
                 let bound = || root.verify();
@@ -431,9 +434,7 @@ mod tests {
         drop(f_exp);
         assert_eq!(std::fs::read(&note_path).unwrap(), b"upload");
 
-        #[cfg(windows)]
         let f_disc = root.folder(sid).unwrap();
-        #[cfg(windows)]
         assert_eq!(
             f_disc.discard().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
