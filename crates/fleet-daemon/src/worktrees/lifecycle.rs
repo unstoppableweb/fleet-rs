@@ -1018,11 +1018,9 @@ impl Inner {
                     Ok((st, _)) => {
                         refuse_dirty(row, &st)?;
                         if let Some(admin) = self.owned_admin(project, row).await {
-                            if fleet_git::status::has_submodules(&self.deps.git, &row.path, &admin)
-                                .await
-                            {
-                                return Err(refuse("it has or may have local submodule data"));
-                            }
+                            let git = &self.deps.git;
+                            let data = fleet_git::status::submodule_data(git, &row.path, &admin);
+                            let data = data.await;
                             let keep = super::reuse::kept_roots(project);
                             match fleet_git::status::refuse_ignored_files(
                                 &self.deps.git,
@@ -1030,6 +1028,7 @@ impl Inner {
                                 &keep,
                             )
                             .await
+                            .and(data)
                             {
                                 Err(GitError::RemovalRefused(why)) => return Err(refuse(&why)),
                                 checked => checked.map_err(map_git)?,

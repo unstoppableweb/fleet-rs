@@ -222,30 +222,30 @@ async fn refuse_unnamed_commits(git: &GitRunner, path: &Path) -> Result<(), GitE
     )))
 }
 
-/// Whether a removal of this checkout would drop local submodule data. Uses
-/// the rule of `git worktree remove`: submodule data in the admin directory,
-/// or a gitlink with its own repository. An unreadable answer counts as yes.
-pub async fn has_submodules(runner: &GitRunner, worktree: &Path, admin: &Path) -> bool {
-    let present = |path| async move {
-        !tokio::fs::symlink_metadata(path)
-            .await
-            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-    };
-    if present(admin.join("modules")).await {
-        return true;
-    }
-    let call = worktree_call(worktree, Priority::Interactive, ["ls-files", "-s", "-z"]);
+/// Refuses a removal that would drop local submodule data: the folder of a gitlink
+/// or `modules` in the admin directory holds anything or is a link. No Git command
+/// names a file in a folder that was never filled. An unreadable answer refuses.
+pub async fn submodule_data(git: &GitRunner, path: &Path, admin: &Path) -> Result<(), GitError> {
+    let call = worktree_call(path, Priority::Interactive, ["ls-files", "-s", "-z"]);
     // If index output exceeds the limit, refuse removal rather than use partial results.
-    let Ok(out) = runner.run(call).await else {
-        return true;
-    };
-    for link in crate::reuse::gitlinks(&out.stdout) {
-        let child = worktree.join(crate::parse::path_from_bytes(link));
-        if present(child.join(".git")).await {
-            return true;
+    let failed = |e| GitError::RemovalRefused(format!("could not list its submodules: {e}"));
+    let out = git.run(call).await.map_err(failed)?;
+    let links = crate::reuse::gitlinks(&out.stdout);
+    let mut folders: Vec<_> = links.map(|link| path.join(path_from_bytes(link))).collect();
+    folders.push(admin.join("modules"));
+    for folder in folders {
+        let link = tokio::fs::read_link(&folder).await.is_ok();
+        let empty = match tokio::fs::read_dir(&folder).await {
+            Ok(mut entries) => matches!(entries.next_entry().await, Ok(None)),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if link || !empty {
+            let (what, path) = ("it may have local submodule data in", folder.display());
+            let how = "Move its files out, and push or save its commits";
+            return Err(GitError::RemovalRefused(format!("{what} {path}. {how}")));
         }
     }
-    false
+    Ok(())
 }
 
 /// Computes status and line statistics, reusing committed and uncommitted
@@ -471,10 +471,11 @@ async fn status_snapshot(
         "--untracked-files=normal",
         "--no-renames",
     ];
-    let mut call = worktree_call(worktree, priority, args);
-    for arg in extra {
-        call = call.arg(arg);
-    }
+    // Before a deletion, no setting may hide an edit that kept the size and the file
+    // time. Git then reads each file again whose other file data changed.
+    let stat = ["-c", "core.checkStat=default", "-c", "core.trustctime=true"];
+    let stat = stat.iter().filter(|_| !extra.is_empty());
+    let call = worktree_call(worktree, priority, stat.chain(&args).chain(extra).copied());
     // Before the status, which then sees what is saved during this look.
     let unseen = refuse_unseen_changes(runner, worktree, extra).await;
     let out = runner.run(call).await?;

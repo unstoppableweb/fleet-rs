@@ -5618,8 +5618,11 @@ updates instead:
   reflog is not read. Recycle and reuse use the same check.
   Non-forced removal checks the registration's `locked` file again immediately
   before moving the checkout. A lock or an unreadable result stops the move.
-  Removal checks even ignored submodule changes and requires force for local submodule data.
-  It repeats the submodule check directly before the final status.
+  Removal checks even ignored submodule changes and requires force for local submodule data
+  (`submodule_data`): a submodule folder that holds anything or that Fleet cannot read, or
+  a `modules` in the registration that holds anything or is a link. Fleet fills no submodule,
+  and no Git command names a file in such a folder. The refusal names the folder.
+  It repeats the submodule check after the final status, directly before the move.
   Removal, recycle and reuse refuse a file that Git ignores directly in the checkout,
   but not a folder, a link, `.DS_Store` or a `reuse.keep` path (`refuse_ignored_files`).
   A removal looks again directly before the final status, a reuse directly before the reset.
@@ -5628,6 +5631,10 @@ updates instead:
   Removal, recycle and reuse refuse a folder that Git cannot read, a changed
   file under `assume-unchanged` or `skip-worktree`, and an open Git operation
   (`refuse_unseen_changes`; `OPEN_OPERATIONS` is also the list for a create).
+  On macOS and Linux they see an edit that kept the size and the file time, also under
+  `core.checkStat=minimal` or `core.trustctime=false`. Only a status before a deletion sets
+  these two back: Git then reads each file again whose other file data changed. A Git that
+  compares seconds does not see such an edit in the second of the recorded change time.
   They also refuse when Git reports more than 1 MiB of errors. A retry of a reuse
   deletes nothing, so it switches with `--no-overwrite-ignore`.
   If Fleet cannot resolve the worktrees directory or read Git status, only
@@ -5636,8 +5643,8 @@ updates instead:
   row leaves the path and registration alone. Without force, Fleet checks Git
   status again under the repository lock just before moving the checkout.
   Changes or an unreadable status stop the move and restore the previous row
-  state. Only the running daemon knows that state. A write between the end of
-  the second check and the move, or through an open file after the move, can
+  state. Only the running daemon knows that state. A write after the
+  last look at its file or folder, or through an open file after the move, can
   still be lost.
   If a check fails after a good status, removal, recycle and reuse refuse, also when the checkout is gone.
   On macOS and Linux a short interval remains between the last directory identity check and the move.

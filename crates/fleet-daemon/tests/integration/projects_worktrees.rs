@@ -2015,13 +2015,17 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     std::fs::write(
         &log.wrapper,
         format!(
-            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
+            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  names*' -s -z'*) exit 1;;\n  fill*'=none'*) [ ! -e '{last}.2' ] || echo mine > child/note; : > '{last}.2';;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
             path = wt.path.display(),
             last = last.display(),
             held = held.display(),
             command = command.trim_end(),
         ),
     )?;
+    std::fs::write(&last, "names")?;
+    let list = kernel.worktrees.remove(wt.id, false).await;
+    let list = list.expect_err("no list").message;
+    assert!(list.contains("could not list its submodules"), "{list}");
     // The last check looks, and a program saves a file.
     std::fs::write(&last, "save")?;
     let late = kernel.worktrees.remove(wt.id, false).await;
@@ -2029,6 +2033,16 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     assert!(late.contains("uncommitted changes"), "{late}");
     assert_eq!(std::fs::read(wt.path.join("late"))?, b"mine\n");
     std::fs::remove_file(wt.path.join("late"))?;
+    // The same during the last status, which does not see it in a submodule folder.
+    let link = format!("160000,{},child", git(&wt.path, &["rev-parse", "HEAD"])?);
+    git(&wt.path, &["update-index", "--add", "--cacheinfo", &link])?;
+    git(&wt.path, &["commit", "-qm", "add child"])?;
+    std::fs::create_dir(wt.path.join("child"))?;
+    std::fs::write(&last, "fill")?;
+    let filled = kernel.worktrees.remove(wt.id, false).await;
+    let filled = filled.expect_err("a file in a submodule folder").message;
+    assert!(filled.contains("/child. Move its files out"), "{filled}");
+    assert_eq!(std::fs::read(wt.path.join("child/note"))?, b"mine\n");
     // Gone directly after the status of the removal, not of a refresh. First, the
     // look before it also fails.
     std::fs::write(&last, "look")?;
@@ -2087,6 +2101,60 @@ async fn removal_checks_ignored_changes_and_retained_submodule_data() -> TestRes
     Ok(())
 }
 
+/// Fleet fills no submodule, and no Git command names a file in its folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn removal_requires_force_for_files_in_an_unfilled_submodule() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let svc = &env.kernel.worktrees;
+    for case in ["empty", "missing", "file", "unreadable", "link"] {
+        let wt = env.create_wt(project.id).await?.worktree;
+        let child = wt.path.join("child");
+        let link = format!("160000,{},child", git(&wt.path, &["rev-parse", "HEAD"])?);
+        git(&wt.path, &["update-index", "--add", "--cacheinfo", &link])?;
+        git(&wt.path, &["commit", "-qm", "add child"])?;
+        let modules = git(&wt.path, &["rev-parse", "--git-path", "modules"])?;
+        let mode = |mode| std::fs::set_permissions(&child, std::fs::Permissions::from_mode(mode));
+        if case == "missing" {
+            git(&wt.path, &["update-index", "--skip-worktree", "child"])?;
+        } else {
+            std::fs::create_dir(&child)?;
+        }
+        if case == "empty" {
+            std::fs::create_dir(&modules)?;
+        }
+        if case == "link" {
+            std::os::unix::fs::symlink("nowhere", &modules)?;
+        }
+        if case == "file" {
+            std::fs::write(child.join("note"), "mine")?;
+        }
+        if case == "unreadable" {
+            mode(0o000)?;
+        }
+        assert_eq!(git(&wt.path, &["status", "--porcelain", "--ignored"])?, "");
+        let removal = svc.remove(wt.id, false).await;
+        if case == "unreadable" {
+            mode(0o755)?;
+        }
+        if ["file", "unreadable", "link"].contains(&case) {
+            let kept = removal.expect_err(case).message;
+            let folder = if case == "link" { "modules" } else { "child" };
+            let text = format!("/{folder}. Move its files out");
+            assert!(kept.contains(&text), "{case}: {kept}");
+            assert!(kept.contains("--force"), "{case}: {kept}");
+            assert_eq!(child.join("note").exists(), case == "file");
+            svc.remove(wt.id, true).await?;
+        } else {
+            removal?;
+        }
+        assert!(!wt.path.exists(), "{case}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn removal_requires_force_for_an_embedded_gitlink() -> TestResult {
     let env = Env::new().await?;
@@ -2129,10 +2197,11 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     let before = log.entries().len();
     svc.remove(fresh.id, false).await?;
     let calls = log.entries().split_off(before);
-    // Whatever the number of worktrees; the last status is directly before the move.
+    // Whatever the number of worktrees. Directly before the move are the last status
+    // and the list for the last look at the submodule folders.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
     let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
-    let all = "ls-files status ls-files check-ignore ls-files check-ignore ls-files status";
+    let all = "ls-files status ls-files check-ignore check-ignore ls-files status ls-files";
     assert_eq!(commands.join(" "), all);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
