@@ -28555,10 +28555,39 @@ fn quiet_looks(rig: &Rig, child: SessionId, case: &str) -> u8 {
     run.quiet_looks
 }
 
+/// An approval of a tool. A question would count as an open question, too.
+async fn ask_approval(rig: &Rig, child: SessionId) {
+    let turn = native_start(rig, child).await;
+    let request = fleet_core::event::ApprovalRequest {
+        id: fleet_core::RequestId::new(),
+        turn,
+        item: None,
+        subject: fleet_core::event::ApprovalSubject::Tool {
+            name: "Bash".into(),
+            tool_kind: fleet_core::event::ToolKind::Execute,
+            title: "build".into(),
+            input: json!({}),
+        },
+        options: Vec::new(),
+    };
+    let ask = fleet_core::EventKind::ApprovalRequested { request };
+    rig.probe.sink(child).emit(ask).await.unwrap();
+    let waits = SessionState::AwaitingApproval { turn };
+    rig.wait_state(child, &waits).await;
+}
+
+async fn send_tomorrow(rig: &Rig, child: SessionId) {
+    let due = Timestamp(Timestamp::now().0 + 86_400_000);
+    let (ctx, input) = (RequestCtx::internal(), TurnInput::text("later"));
+    let options = fleet_protocol::request::SendOptions::default();
+    let scheduled = &rig.kernel.scheduled;
+    let send = scheduled.schedule(&ctx, child, input, options, due, None);
+    send.await.unwrap();
+}
+
 /// Each entry of the list in ARCHITECTURE keeps an idle run alive.
 #[tokio::test]
 async fn an_idle_run_goes_on_while_something_is_open() {
-    let tomorrow = Timestamp(Timestamp::now().0 + 86_400_000);
     for (case, prompt) in [
         ("a question over night", ASK),
         ("a question", ASK),
@@ -28577,22 +28606,7 @@ async fn an_idle_run_goes_on_while_something_is_open() {
         let (inner, sink) = (rig.inner(), rig.probe.sink(child));
         match case {
             "a question over night" => rig.kernel.sessions.park(child).await.unwrap(),
-            "an approval" => {
-                let turn = native_start(&rig, child).await;
-                let request = fleet_core::event::ApprovalRequest {
-                    id: fleet_core::RequestId::new(),
-                    turn,
-                    item: None,
-                    subject: fleet_core::event::ApprovalSubject::Question {
-                        prompt: "Go?".into(),
-                    },
-                    options: Vec::new(),
-                };
-                let ask = fleet_core::EventKind::ApprovalRequested { request };
-                sink.emit(ask).await.unwrap();
-                let waits = SessionState::AwaitingApproval { turn };
-                rig.wait_state(child, &waits).await;
-            }
+            "an approval" => ask_approval(&rig, child).await,
             "a park by the person" => person_parks(&rig, child).await,
             "a helper" => {
                 rig.delegate(child, "fake:steer=1", "!wait").await;
@@ -28626,13 +28640,7 @@ async fn an_idle_run_goes_on_while_something_is_open() {
                 rig.report(child, rig.root().await);
                 inner.arm_notice(child);
             }
-            "a scheduled send" => {
-                let (ctx, input) = (RequestCtx::internal(), TurnInput::text("later"));
-                let options = fleet_protocol::request::SendOptions::default();
-                let scheduled = &rig.kernel.scheduled;
-                let send = scheduled.schedule(&ctx, child, input, options, tomorrow, None);
-                send.await.unwrap();
-            }
+            "a scheduled send" => send_tomorrow(&rig, child).await,
             "a reopen after the read" => {
                 let mut state = inner.state.lock();
                 let run = state.runs.get_mut(&child).unwrap();
@@ -28659,6 +28667,8 @@ async fn an_idle_run_goes_on_while_something_is_open() {
     assert_retry_wait(&rig, root, child).await;
     looks(&rig, 12).await;
     assert_eq!(quiet_looks(&rig, child, "a retry time"), 0);
+    looks(&rig, 40).await;
+    assert_eq!(silence(&rig, child), (0, None), "a retry time");
     rig.kernel.shutdown().await;
 }
 
@@ -28729,6 +28739,182 @@ async fn an_idle_run_with_nothing_open_ends_after_an_hour() {
         assert!(result.contains(excerpt), "{case}: {result}");
         rig.kernel.shutdown().await;
     }
+}
+
+/// The equal looks at a run, and whether a turn runs while it is silent.
+fn silence(rig: &Rig, child: SessionId) -> (u8, Option<bool>) {
+    let state = rig.inner().state.lock();
+    let run = &state.runs[&child];
+    (run.silence.looks, run.silent())
+}
+
+/// No turn runs, and the broker says that one does: the hour of an idle run does not count.
+async fn stuck_run(prompt: &str) -> (Rig, SessionId, SessionId) {
+    let (rig, root, child) = Box::pin(quiet_run(prompt)).await;
+    let mut state = rig.inner().state.lock();
+    state.runs.get_mut(&child).unwrap().rec.phase = DelegationPhase::Running;
+    drop(state);
+    (rig, root, child)
+}
+
+/// The first look compares nothing. Before the last one the run is not silent.
+async fn grow_silent(rig: &Rig, child: SessionId, in_turn: bool) {
+    if in_turn {
+        let waits = || async { rig.kernel.sessions.in_native_wait(child).then_some(()) };
+        wait_for("the last event of the turn", waits).await;
+        rig.kernel.sessions.actor_step(child).await.unwrap();
+    }
+    let limit = [24, 48][usize::from(in_turn)];
+    looks(rig, limit).await;
+    assert_eq!(silence(rig, child), (limit - 1, None));
+    let (checked, _) = rig.inner().gates.silence_checked.arm(child);
+    // A check that began one look too early can end only now.
+    let checked = async { checked.await.map(|began| assert_eq!(began, limit)) };
+    looks(rig, 1).await;
+    mail_step("the look at the silence", checked).await.unwrap();
+}
+
+/// All that the agent of `parent` has read when `turns` are over. `new`: something waits for it.
+async fn read_by(rig: &Rig, parent: SessionId, turns: usize, new: bool, step: &str) -> String {
+    let sent = Box::pin(rig.inner().deliver_now(parent)).await;
+    assert_eq!(sent, new.then_some(Delivery::Delivered), "{step}");
+    // The store has the turn before the transcript has its text.
+    let texts = wait_for(step, || async {
+        let texts = rig.user_texts(parent).await;
+        let idle = rig.state(parent).await == SessionState::Idle;
+        (texts.len() == turns && idle).then(|| texts.concat())
+    });
+    let texts = texts.await;
+    rig.actor_idle(parent).await;
+    texts
+}
+
+/// The parent and the chat of the delegate have one line for each run, with what Fleet knows.
+#[tokio::test]
+async fn a_silent_delegate_is_told_once_for_each_run() {
+    let words = "has shown no event for 2 hours. No turn runs, but its run does not end. ";
+    let (rig, root, child) = Box::pin(stuck_run("")).await;
+    grow_silent(&rig, child, false).await;
+    assert_eq!(silence(&rig, child), (24, Some(false)));
+    let texts = read_by(&rig, root, 1, true, "2 hours").await;
+    assert_eq!(texts.matches(words).count(), 1, "{texts}");
+    assert!(texts.contains("start a new delegate"), "{texts}");
+    // An event, and the same run is silent again.
+    rig.kernel.sessions.park(child).await.unwrap();
+    grow_silent(&rig, child, false).await;
+    assert_eq!(silence(&rig, child), (24, Some(false)));
+    assert_eq!(read_by(&rig, root, 1, false, "not again").await, texts);
+    let chat = stored_notices(&rig, child, &["delegate_silent"]).await;
+    assert_eq!(chat.len(), 1);
+    rig.kernel.shutdown().await;
+
+    let words = "4 hours. A turn runs (a long command can be the reason). ";
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    grow_silent(&rig, child, true).await;
+    let texts = read_by(&rig, root, 1, true, "4 hours").await;
+    assert_eq!(texts.matches(words).count(), 1, "{texts}");
+    assert!(!texts.contains("of your delegates"), "{texts}");
+    looks(&rig, 1).await;
+    let still = (49, Some(true));
+    assert_eq!(silence(&rig, child), still, "the notice is no event");
+    let other = rig.root().await;
+    commit_test_report(rig.inner(), root, other).await;
+    rig.report(root, other);
+    let texts = read_by(&rig, root, 2, true, "a later report").await;
+    let below = "(1 of your delegates showed no event for hours)";
+    assert!(
+        texts.contains(below) && !texts.contains("will come"),
+        "{texts}"
+    );
+    // A held follow-up goes on in the same `Run` as the next one.
+    follow_up(&rig, root, child, "!wait").await;
+    let SessionState::Running { turn } = rig.state(child).await else {
+        panic!("a turn must be running");
+    };
+    rig.end_person_send_turn(child, turn).await;
+    wait_for("the next run", || async {
+        let state = rig.inner().state.lock();
+        let rec = &state.runs[&child].rec;
+        (rec.generation == 2 && rec.phase == DelegationPhase::Running).then_some(())
+    })
+    .await;
+    assert_eq!(silence(&rig, child).1, None);
+    grow_silent(&rig, child, true).await;
+    let texts = read_by(&rig, root, 3, true, "the next run").await;
+    assert_eq!(texts.matches(words).count(), 2, "{texts}");
+    rig.kernel.shutdown().await;
+}
+
+/// What waits for a person, for its first slot or for a helper at work has a reason. A message
+/// in line has none.
+#[tokio::test]
+async fn only_a_reason_keeps_a_silent_delegate_from_its_parent() {
+    for case in [
+        "a park by the person",
+        "a question",
+        "an approval",
+        "a helper",
+        "the first slot",
+        "a scheduled send",
+        "a message in line",
+    ] {
+        let prompt = if case == "a question" { ASK } else { "" };
+        let (rig, root, child) = Box::pin(stuck_run(prompt)).await;
+        match case {
+            "a park by the person" => person_parks(&rig, child).await,
+            "an approval" => ask_approval(&rig, child).await,
+            "a helper" => {
+                rig.delegate(child, "fake:steer=1", "!wait").await;
+            }
+            "the first slot" => {
+                let mut state = rig.inner().state.lock();
+                state.runs.get_mut(&child).unwrap().rec.phase = DelegationPhase::Queued;
+            }
+            "a scheduled send" => send_tomorrow(&rig, child).await,
+            "a message in line" => {
+                follow_up(&rig, root, child, "next").await;
+            }
+            _ => {}
+        }
+        if matches!(case, "a scheduled send" | "a message in line") {
+            grow_silent(&rig, child, false).await;
+            let told = (case == "a message in line").then_some(false);
+            assert_eq!(silence(&rig, child), (24, told), "{case}");
+        } else {
+            // More than the 24 looks without a turn. After 48 the helper would be silent itself.
+            looks(&rig, 40).await;
+            assert_eq!(silence(&rig, child), (0, None), "{case}");
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The parent does not react to the line about its helper: the next line goes one step up.
+#[tokio::test]
+async fn a_silent_helper_does_not_excuse_its_parent() {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let parent = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    let helper = rig.delegate(parent, "fake:chunks=1,steer=1", "!wait").await;
+    rig.end_person_send_wait(parent).await;
+    grow_silent(&rig, helper, true).await;
+    // The runs stand in no order: the look that finds the helper silent can come to the parent
+    // before or after it.
+    let (first, told) = silence(&rig, parent);
+    assert!(first < 2 && told.is_none(), "{first} {told:?}");
+    looks(&rig, 23 - first).await;
+    assert_eq!(silence(&rig, parent), (23, None));
+    let (checked, _) = rig.inner().gates.silence_checked.arm(parent);
+    looks(&rig, 1).await;
+    let began = mail_step("the look at the parent", checked).await;
+    assert_eq!(began, Ok(24));
+    let texts = read_by(&rig, root, 1, true, "one step up").await;
+    assert!(texts.contains(&format!("Delegate {parent}")), "{texts}");
+    rig.kernel.shutdown().await;
 }
 
 /// A turn of the agent starts after the last look, before the store has the end.
