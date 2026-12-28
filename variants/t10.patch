@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -6992,7 +6992,7 @@
+                 shared.release_permission_scope();
+                 shared.acp_exit.lock().take();
+                 let event = shared.conn.prompts.exit_event(false, Some(reason.into()));
+-                sink.end(Some(event));
++                let _ = event;
+             }
+         } else {
+             self.finish(flow, &mut rx).await;

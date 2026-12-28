@@ -1,0 +1,11 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -9383,7 +9383,6 @@
+         }
+         let mut event = self.shared.conn.prompts.exit_event(close_confirmed, error);
+         // A stalled session ends below, when its process is gone.
+-        emit &= !stalled;
+         if emit {
+             let event = event.clone();
+             emit = if timed_out && matches!(event, HarnessEvent::Exited { .. }) {
