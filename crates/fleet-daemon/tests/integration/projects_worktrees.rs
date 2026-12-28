@@ -2015,17 +2015,13 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     std::fs::write(
         &log.wrapper,
         format!(
-            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  names*' -s -z'*) exit 1;;\n  fill*'=none'*) [ ! -e '{last}.2' ] || echo mine > child/note; : > '{last}.2';;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
+            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  fill*'=none'*) [ ! -e '{last}.2' ] || echo mine > child/note; : > '{last}.2';;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
             path = wt.path.display(),
             last = last.display(),
             held = held.display(),
             command = command.trim_end(),
         ),
     )?;
-    std::fs::write(&last, "names")?;
-    let list = kernel.worktrees.remove(wt.id, false).await;
-    let list = list.expect_err("no list").message;
-    assert!(list.contains("could not list its submodules"), "{list}");
     // The last check looks, and a program saves a file.
     std::fs::write(&last, "save")?;
     let late = kernel.worktrees.remove(wt.id, false).await;
@@ -2129,6 +2125,8 @@ async fn removal_requires_force_for_files_in_an_unfilled_submodule() -> TestResu
             std::os::unix::fs::symlink("nowhere", &modules)?;
         }
         if case == "file" {
+            // With a marked file, the look for changes in marked files goes on longer.
+            git(&wt.path, &["update-index", "--assume-unchanged", "README"])?;
             std::fs::write(child.join("note"), "mine")?;
         }
         if case == "unreadable" {
@@ -2197,11 +2195,10 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     let before = log.entries().len();
     svc.remove(fresh.id, false).await?;
     let calls = log.entries().split_off(before);
-    // Whatever the number of worktrees. Directly before the move are the last status
-    // and the list for the last look at the submodule folders.
+    // Whatever the number of worktrees; no Git call is between the last status and the move.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
     let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
-    let all = "ls-files status ls-files check-ignore check-ignore ls-files status ls-files";
+    let all = "ls-files status check-ignore check-ignore ls-files status";
     assert_eq!(commands.join(" "), all);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
