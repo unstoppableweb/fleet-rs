@@ -993,7 +993,9 @@ fleet project rm app                              # refused while only Fleet has
   unknown name-surrogate reparse targets are refused.
 - Adding a URL clones a mirror and waits for it. `--background` returns as soon as the
   project is registered; poll `fleet project list` until its state is `ready` (or
-  `failed`, then `fleet project retry`). Sessions and worktrees need `ready`. If it
+  `failed`, then `fleet project retry`). A project that stays `preparing` although nothing
+  prepares it takes `retry`, too; while its clone runs, `retry` is refused.
+  Sessions and worktrees need `ready`. If it
   failed because the default branch does not exist, `fleet project retry app --branch
   main` retries with a corrected one (`--branch ""` detects it).
 - `--seed-from PATH` (URL sources only) builds the mirror from a local clone of the
