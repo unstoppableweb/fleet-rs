@@ -22,6 +22,7 @@ mod typeahead;
 
 use std::collections::HashMap;
 
+use fleet_client::FieldText;
 use fleet_core::SessionId;
 use fleet_core::model::SessionState;
 use fleet_protocol::StopScope;
@@ -389,14 +390,14 @@ impl Composer {
         self.sending = None;
         if accepted {
             self.trays.sent(self.session, session);
-            if self.session == Some(session) {
+        }
+        match FieldText::after(accepted, session, self.session) {
+            FieldText::Clear => {
                 self.input.update(cx, TextInput::clear);
                 cx.emit(ComposerEvent::Sent);
-            } else {
-                // The user went to another session meanwhile: the text went
-                // with the draft kept for this one.
-                self.drafts.remove(&session);
             }
+            FieldText::DropDraft => drop(self.drafts.remove(&session)),
+            FieldText::Keep => {}
         }
         // A refusal leaves the text where it was; the page shows the reason.
         cx.notify();
