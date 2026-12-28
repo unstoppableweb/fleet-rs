@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 4a460b7..1a11f3a 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1214,7 +1214,7 @@ impl Broker {
+                 .set_hooks(Arc::new(Hooks(Arc::downgrade(&inner))));
+             tasks.spawn(settle::consume(Arc::downgrade(&inner), rx));
+             let shutdown = inner.deps.shutdown.clone();
+-            tasks.spawn(settle::watch_idle_runs(Arc::downgrade(&inner), shutdown));
++            drop((settle::watch_idle_runs(Arc::downgrade(&inner), shutdown),));
+         }
+         Arc::new(Self { inner, tasks })
+     }

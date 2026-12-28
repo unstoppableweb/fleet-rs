@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index e9a5f8b..1d56a60 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1522,7 +1522,6 @@ impl Inner {
+                 && run.background_wait.is_none()
+                 && owner.key.generation == Some(run.rec.generation)
+                 // A reopen after the read has the newer proof.
+-                && run.owned_wait.is_none_or(|end| end.key.revision <= owner.key.revision)
+             {
+                 let (key, evidence) = (owner.key, EndEvidence::Waiting(wait));
+                 let proof = Some(OwnedEnd {

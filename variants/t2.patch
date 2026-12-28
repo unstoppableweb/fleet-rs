@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index c86588b..0565385 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -10551,7 +10551,7 @@ impl Actor {
+         self.env.turn_end_pause.pause(self.id).await;
+         let harness_limit = if known { self.limit_hit.take() } else { None };
+         if let TurnOutcome::Failed { message, .. } = &mut outcome
+-            && (message == TurnOutcome::ASSISTANT_TEXT_LIMIT || provider_end && delegate)
++            && (message == TurnOutcome::ASSISTANT_TEXT_LIMIT || false)
+             && let Some(reset) = harness_limit.and_then(|limit| limit.resets_at)
+             && let Ok(time) = jiff::Timestamp::from_second(reset)
+         {

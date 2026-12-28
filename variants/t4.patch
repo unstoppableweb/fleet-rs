@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 05b9780..f1d80e5 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1447,7 +1447,7 @@ impl Inner {
+             || retry.is_some_and(|retry| !retry.cancel.is_cancelled())
+             || st.retry_blocked(run.rec.root, child)
+             || st.kids_of(child) > 0
+-            || batch.is_some_and(|batch| batch.timer.is_some() || batch.delivering)
++            || batch.is_some_and(|batch| !batch.is_empty())
+             || self.waking_mail(st, child).is_some()
+             || row.is_some_and(|row| {
+                 row.state.is_busy() || row.open_questions > 0 || !row.background.is_empty()

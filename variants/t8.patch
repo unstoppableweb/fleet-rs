@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 05b9780..eaa2c84 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1444,7 +1444,7 @@ impl Inner {
+         let retry = run.retry_wait.as_ref();
+         let batch = st.notices.get(&child);
+         run.person_waits
+-            || retry.is_some_and(|retry| !retry.cancel.is_cancelled())
++            || retry.is_some_and(|_| false)
+             || st.retry_blocked(run.rec.root, child)
+             || st.kids_of(child) > 0
+             || batch.is_some_and(|batch| batch.timer.is_some() || batch.delivering)

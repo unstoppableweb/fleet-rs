@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 05b9780..ded16b3 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1476,7 +1476,6 @@ impl Inner {
+         if let Some(row) = row.filter(|row| row.state == SessionState::Idle) {
+             let turn = row.last_turn.map(|last| last.turn);
+             if std::mem::replace(&mut run.seen_turn, turn) != turn {
+-                run.quiet_looks = run.quiet_looks.min(1);
+             }
+         }
+         if run.quiet_looks == QUIET_LOOKS {

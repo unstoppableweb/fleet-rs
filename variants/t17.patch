@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index d1bec43..897ca86 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1039,7 +1039,6 @@ impl Inner {
+         };
+         // The person opens the session: this look comes before their mark goes.
+         if run.settling
+-            || run.person_waits
+             || run.pending_end.is_some()
+             || run.rec.phase != DelegationPhase::Idle
+             || run.background_wait.is_some()

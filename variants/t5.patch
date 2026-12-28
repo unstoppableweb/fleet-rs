@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index feffd33..21b0981 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -772,7 +772,6 @@ impl Run {
+                 .unwrap_or_else(|| self.stamp(turn)),
+         );
+         self.refused_claims = 0;
+-        self.quiet_looks = 0;
+         self.wait_completion = None;
+         self.installing = None;
+         self.pending_retry = None;
