@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/persist.rs b/crates/fleet-daemon/src/broker/persist.rs
+index 4643965b0..0573fcb4c 100644
+--- a/crates/fleet-daemon/src/broker/persist.rs
++++ b/crates/fleet-daemon/src/broker/persist.rs
+@@ -600,7 +600,7 @@ async fn commit_unused(
+             return SettlementCommit::Unresolved;
+         };
+         match current.map(|current| current.key) {
+-            Some(key) if key != owner && key.reservation == owner.reservation => owner = key,
++            Some(key) if key.reservation != owner.reservation => owner = key,
+             _ => return SettlementCommit::Refused,
+         }
+     }
