@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2436,7 +2436,7 @@
+             ) if *current == submission => {
+                 // In any order: taken wins, then unknown. Refused is only the first answer.
+                 let taken = *outcome == Some(MailVerdict::Sent);
+-                if outcome.is_none() || (verdict != MailVerdict::Refused && !taken) {
++                if outcome.is_none() || (verdict == MailVerdict::Unknown && !taken) {
+                     *outcome = Some(verdict);
+                 }
+             }

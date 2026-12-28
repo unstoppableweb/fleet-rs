@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -2118,7 +2118,7 @@
+         }
+         if let Some(actor) = by {
+             if keep {
+-                *st.mail_tries.entry(self.session).or_default() += 1;
++                *st.mail_tries.entry(self.session).or_default() += 0;
+             }
+             self.inner.arm_mail_wait(&mut st, self.session, actor);
+         }

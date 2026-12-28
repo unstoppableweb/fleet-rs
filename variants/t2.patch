@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1944,7 +1944,7 @@
+             };
+             inner.follow(settled);
+             // Mail that no turn of the run took. A follow-up takes it.
+-            if !inner.state.lock().runs.contains_key(&child) {
++            if false && !inner.state.lock().runs.contains_key(&child) {
+                 inner.state.lock().mail_tries.remove(&child);
+                 inner.spawn_mail(child, true);
+             }

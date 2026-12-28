@@ -1,0 +1,15 @@
+--- a/crates/fleet-harness-claude/src/session.rs
++++ b/crates/fleet-harness-claude/src/session.rs
+@@ -177,11 +177,7 @@
+                 gate.wait().await;
+                 gate.wait().await;
+             }
+-            // From here the engine cannot take the turn. One that it took before is sent.
+-            accepted.close();
+-            accepted
+-                .try_recv()
+-                .unwrap_or(Err(HarnessError::Timeout("start_turn")))
++            Err(HarnessError::Timeout("start_turn"))
+         };
+         // The engine queues the line only after it answered `Ok`.
+         answer.map_err(|error| match error {

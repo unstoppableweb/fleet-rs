@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1994,7 +1994,7 @@
+             .pause_with(session, sent.as_ref().err().map(|error| error.code))
+             .await;
+         let life = sent.as_ref().ok().map(|(_, life)| life.clone());
+-        let sent_by = life.or_else(|| self.sessions.mail_actor(session));
++        let sent_by = life;
+         let lost = sent.is_err().then_some(false);
+         if let Some(idle) = worker.finish(retry, lost, sent_by)
+             && (!retry || sent.as_ref().err().is_none_or(|e| idle && e.not_sent))

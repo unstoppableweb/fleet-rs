@@ -1,0 +1,13 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1851,7 +1851,9 @@
+             return None;
+         }
+         if let Some((actor, _)) = st.mail_waits.get(&session) {
+-            if self.sessions.mail_actor(session).as_ref() == Some(actor) {
++            if self.sessions.mail_actor(session).as_ref() == Some(actor)
++                && !st.mail_tries.contains_key(&session)
++            {
+                 return None;
+             }
+             st.mail_waits.remove(&session);

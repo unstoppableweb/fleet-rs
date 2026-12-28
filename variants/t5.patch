@@ -1,0 +1,31 @@
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1172,17 +1172,10 @@
+         epoch: Option<&AuthorityEpoch>,
+         reply: oneshot::Sender<Result<(), HarnessError>>,
+     ) {
+-        if reply.is_closed() {
+-            return;
+-        }
+         let Some(permit) = self.reserve_line().await else {
+             let _ = reply.send(Err(HarnessError::Closed));
+             return;
+         };
+-        if reply.is_closed() {
+-            // The caller gave up while room was awaited.
+-            return;
+-        }
+         // No await from here to the queued line.
+         // A compaction starts only on a process where fleet ended no turn
+         // itself (`tail_pending`) and no compaction may still run, so no older
+@@ -1206,9 +1199,7 @@
+             check_admission(self.build_check.as_ref())?;
+             AuthorityEpoch::check(epoch)?;
+             let answer = reply.take().ok_or(HarnessError::Closed)?;
+-            if answer.send(Ok(())).is_err() {
+-                return Err(HarnessError::Closed);
+-            }
++            let _ = answer.send(Ok(()));
+             t.current = Some(turn);
+             t.interrupting = false;
+             permit.send(Out::Line(line));

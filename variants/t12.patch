@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -2113,9 +2113,6 @@
+         let lost = lost.filter(|_| !keep).map(|_| (head.clone(), may_have));
+         let idle = st.finish_mail(self.session, token, keep)?;
+         self.inner.tell_senders(self.session, Vec::from_iter(lost));
+-        if !keep {
+-            st.mail_tries.remove(&self.session);
+-        }
+         if let Some(actor) = by {
+             if keep {
+                 *st.mail_tries.entry(self.session).or_default() += 1;

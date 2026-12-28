@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5131,7 +5131,6 @@
+             let outcome = match error {
+                 HarnessError::Busy
+                 | HarnessError::Unsupported(_)
+-                | HarnessError::NotDispatched(_)
+                 | HarnessError::StartupEffortRefused(_)
+                 | HarnessError::Auth(_)
+                 | HarnessError::Unavailable(_)

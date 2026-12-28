@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2476,6 +2476,7 @@
+         }
+         let claim = self.mail_claims.remove(&to)?;
+         if !keep {
++            self.mail_tries.remove(&to);
+             for _ in 0..claim.count {
+                 self.pop_mail(to);
+             }

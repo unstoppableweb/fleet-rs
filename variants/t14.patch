@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1847,7 +1847,7 @@
+         let mut st = self.state.lock();
+         // After its last try mail rests, here as in an open wait (`waking_mail`).
+         let last = st.mail_tries.get(&session) > Some(&MAX_RESUME_RETRIES);
+-        if self.closing() || self.queue_mail_turn(&mut st, session) || last {
++        if self.closing() || self.queue_mail_turn(&mut st, session) || (last && false) {
+             return None;
+         }
+         if let Some((actor, _)) = st.mail_waits.get(&session) {
