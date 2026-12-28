@@ -5291,7 +5291,8 @@ updates instead:
   `Preparing` with nothing preparing it; two adds of the same repository (same
   normalised URL or path) cannot be in flight together, the second answers
   `Conflict` until the first has settled; `retry_project` may carry a corrected
-  default branch; a `Preparing` row found at start-up is prepared again; a
+  default branch; a `Preparing` row found at start-up is prepared again,
+  if no add or retry since the start prepares it already; a
   project that is not `Ready` is neither fetched nor given worktrees. The
   synchronous call (no `background`) keeps its old contract: no row until the
   clone succeeded. A link can change between registration and a retry or

@@ -609,6 +609,7 @@ impl Inner {
                 OperationState::Succeeded,
                 serde_json::json!({ "project": id }),
             );
+            let _serial = self.locks.lock(prepare_lock_key(id)).await;
             let project = self
                 .register_preparing(id, &prepared, name, default_branch, &mirror_path, recorded)
                 .await?;
@@ -1982,6 +1983,13 @@ async fn resume_preparing(inner: Arc<Inner>) {
             if let Err(err) = check_stored_source(&project.source) {
                 remove_dir_blocking(&inner.deps.paths.mirror(project.id)).await;
                 inner.finish_failed(project.id, err.message).await;
+                continue;
+            }
+            // An add or a retry since the start has its own run. A second one would end it.
+            let _serial = inner.locks.lock(prepare_lock_key(project.id)).await;
+            let settled = matches!(inner.find(project.id).await, Ok(Some(now))
+                if !matches!(now.state, ProjectState::Preparing { .. }));
+            if settled || inner.preparing.lock().contains_key(&project.id) {
                 continue;
             }
             tracing::info!(project = %project.id, "resuming an unfinished project mirror");
