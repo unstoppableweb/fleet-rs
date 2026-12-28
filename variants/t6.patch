@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -714,7 +714,7 @@
+             // A start or a certain refusal. The undo of a refusal can keep the slot for longer.
+             let clear = front.verdict.borrow().as_ref().is_some_and(|(_, sent)| {
+                 let error = sent.as_ref().err();
+-                error.is_none_or(|error| error.not_sent)
++                error.is_none_or(|error| error.not_sent && error.message.is_empty())
+             });
+             if !starts || clear {
+                 return;

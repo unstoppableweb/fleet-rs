@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -687,7 +687,7 @@
+             cancel: self.deps.shutdown.child_token(),
+             ..RequestCtx::internal()
+         };
+-        tokio::spawn(Arc::clone(&self).limit_behind(attempt, Arc::clone(&send.receipt)));
++        drop(Arc::clone(&self).limit_behind(attempt, Arc::clone(&send.receipt)));
+         // Its notice comes before the next start and before the notices of younger texts.
+         let _place = self.start_place(child).await;
+         let sent = Arc::clone(&self)
