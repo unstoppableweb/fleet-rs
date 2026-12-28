@@ -77,10 +77,10 @@ impl Target {
                 {
                     return Err(refused());
                 }
-                if kernel.is_shutting_down()
-                    || Instant::now() >= self.deadline
-                    || (granted && self.selection.is_some_and(|seen| seen != selection))
-                {
+                if granted && self.selection.is_some_and(|seen| seen != selection) {
+                    return Err(queue::busy());
+                }
+                if kernel.is_shutting_down() || Instant::now() >= self.deadline {
                     return Err(queue::busy());
                 }
                 if granted && epoch.is_none_or(|seen| !kernel.reach.authority_settled(seen)) {
@@ -488,6 +488,9 @@ impl Kernel {
         .ok_or_else(refused)?;
         #[cfg(test)]
         tests::BEFORE_RECHECK.pause(owner).await;
+        if approved.1.retired.is_cancelled() {
+            return Err(refused());
+        }
         let (plugin, scope) = self
             .approved_extension(ctx, target, extension, epoch, None)
             .await?;
