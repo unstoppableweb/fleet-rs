@@ -362,6 +362,7 @@ pub(crate) struct Gates {
     pub(crate) settlement_trigger: crate::test_gate::Gate<bool>,
     pub(crate) settlement_exit: crate::test_gate::Gate,
     pub(crate) quiet_run_checked: crate::test_gate::Gate,
+    pub(crate) silence_checked: crate::test_gate::Gate,
     /// A `fleet_delegate` call of this parent, after its awaits and before
     /// it takes the state lock to decide admission.
     pub(crate) admit: crate::test_gate::Gate,

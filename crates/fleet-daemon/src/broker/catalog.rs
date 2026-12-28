@@ -198,7 +198,8 @@ If the tree already runs its maximum number of delegates, the task is queued fir
 (`status: queued`, `waiting_on: max_tree_concurrency`, with `queue_position`) and starts automatically; \
 pass `if_busy: reject` to fail instead. If the whole daemon is at its live-session limit, the task also \
 waits queued (`waiting_on: max_live_sessions`) and starts, in order, when a session frees; it never fails \
-for that. Either way the call returns at once: do not poll: its completion notice, or a notice that it did not start, arrives.
+for that. Either way the call returns at once: do not poll: its completion notice, or a notice that it did not start, arrives. \
+If it shows no event for hours, you get one line that says so and what you can do.
 
 Errors (`error.code`): `invalid_request`, `route_unavailable` (that agent family is not available), \
 `capability_unavailable`, `policy_blocked` (e.g. permission_mode above yours), `depth_limit_reached` \
