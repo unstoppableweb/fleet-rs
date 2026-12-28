@@ -465,6 +465,7 @@ mod tests {
                 rebuilt: false,
                 outcome: TransitionOutcome::Applied,
             })),
+            hosted_message_id: None,
         };
         let mut failed = item.clone();
         failed.id = ItemId::new();
@@ -635,6 +636,7 @@ mod tests {
             }),
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         let gui = AccountOutput {
             understands: true,

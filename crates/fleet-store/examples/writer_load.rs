@@ -132,6 +132,7 @@ fn item(s: &Stream) -> Item {
         order: Some(s.order),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 

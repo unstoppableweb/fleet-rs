@@ -39,6 +39,8 @@ mod mcp_stdio;
 mod no_start;
 #[path = "cli/remote.rs"]
 mod remote;
+#[path = "cli/run_ext.rs"]
+mod run_ext;
 #[path = "cli/skill_drift.rs"]
 mod skill_drift;
 #[cfg(unix)]
@@ -65,6 +67,8 @@ fn run_gh_pr_view_usage_and_offline() {
     ));
     assert!(help.contains("Windows sessions are refused"));
     assert!(help.contains("any repository the daemon GitHub account can read"));
+    assert!(help.contains("input from outside this computer"));
+    assert!(help.contains("before the first reply byte"));
     for extra in [&["--json", "title"][..], &["--no-start", "--json", "title"]] {
         let offline = invoke(extra);
         assert_eq!(offline.status.code(), Some(70));
@@ -128,25 +132,47 @@ async fn run_gh_pr_view_output() {
     };
     let object = json!({"headRefOid":"a".repeat(40),"title":"New title", "mergeCommit":null});
     let read = |data: Value| json!({"ok":{"type":"github_read","data":data}});
-    for (reply, code) in [
+    let external_refusal = "This chat has input from outside this computer, so Fleet does not lend its GitHub access here. Ask the person to start a new chat in the Fleet app for GitHub work.";
+    for (reply, code, expected, hidden) in [
         (
             read(json!({"kind":"view","login":"fixture-reader","fields":object})),
             0,
+            None,
+            None,
         ),
         (
             read(json!({"kind":"quota","retry_at":1_700_000_000_000_i64})),
             75,
+            Some("22:13:20 UTC"),
+            None,
         ),
-        (read(json!({"kind":"head_changed"})), 76),
+        (read(json!({"kind":"head_changed"})), 76, None, None),
         (
-            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"refused")}),
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,"hidden-detail")}),
             70,
+            Some(
+                "This works only in Claude sessions now. Support for Codex and ACP sessions comes later.",
+            ),
+            Some("hidden-detail"),
+        ),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unavailable,external_refusal)}),
+            70,
+            Some("Cannot read the pull request."),
+            Some(external_refusal),
+        ),
+        (
+            json!({"err":ProtoError::new(ErrorCode::Unauthorized,external_refusal)}),
+            70,
+            Some(external_refusal),
+            Some("Cannot read the pull request."),
         ),
     ] {
         let output = run_scripted_cli(&args, [(request.clone(), reply)]).await;
         assert_eq!(output.status.code(), Some(code));
+        let stderr = String::from_utf8_lossy(&output.stderr);
         if code == 0 {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("fixture-reader"));
+            assert!(stderr.contains("fixture-reader"));
             assert_eq!(
                 serde_json::from_slice::<Value>(&output.stdout).unwrap(),
                 object
@@ -154,15 +180,73 @@ async fn run_gh_pr_view_output() {
         } else {
             assert_eq!(output.stdout, b"");
             assert_ne!(output.stderr, b"");
-            if code == 70 {
-                assert!(String::from_utf8_lossy(&output.stderr).contains(
-                    "This works only in Claude sessions now. Support for Codex and ACP sessions comes later."
-                ));
-            } else if code == 75 {
-                assert!(String::from_utf8_lossy(&output.stderr).contains("22:13:20 UTC"));
+            if let Some(expected) = expected {
+                assert!(stderr.contains(expected), "{stderr}");
+            }
+            if let Some(hidden) = hidden {
+                assert!(!stderr.contains(hidden), "{stderr}");
             }
         }
     }
+}
+
+#[test]
+fn run_background_cmd_wrong_timeout_is_a_usage_error() {
+    let fleet = Fleet::new();
+    for value in ["soon", "0m", "5h"] {
+        let args = ["run", "background-cmd", "--timeout", value, "--", "true"];
+        let output = fleet.output(&args);
+        assert_eq!(output.status.code(), Some(2), "{value}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--timeout"), "{error}");
+    }
+    assert!(fleet.daemon_pid().is_none());
+}
+
+#[tokio::test]
+async fn run_background_cmd_output() {
+    use fleet_protocol::{RequestBody, request::BackgroundCommand};
+    use serde_json::json;
+
+    let start = BackgroundCommand::Start {
+        argv: vec!["make".into(), "test".into()],
+        cwd: std::env::current_dir().unwrap(),
+        path: std::env::var("PATH").ok(),
+        timeout: Some(std::time::Duration::from_hours(2)),
+    };
+    let (get, stop) = (BackgroundCommand::Get, BackgroundCommand::Stop);
+    for (args, request) in [
+        ("--timeout 2h -- make test", start),
+        ("--get j1", get("j1".into())),
+        ("--stop j1", stop("j1".into())),
+    ] {
+        let job = json!({"id": "j1", "status": {"exited": 7}, "stdout": "done", "stderr": "",
+            "stdout_cut": false, "stderr_cut": false});
+        let reply = json!({"ok": {"type": "background_job", "data": job}});
+        let request = RequestBody::BackgroundCommand(request);
+        let args: Vec<_> = ["run", "background-cmd"]
+            .into_iter()
+            .chain(args.split(' '))
+            .collect();
+        let output = run_scripted_cli(&args, [(request, reply)]).await;
+        assert_eq!(output.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.starts_with("j1 ") && text.contains("stdout: \"done\""),
+            "{text}"
+        );
+    }
+    // The daemon takes the request and goes away without an answer.
+    let lost = run_with_scripted_daemon(
+        &["run", "background-cmd", "--", "true"],
+        fleet_protocol::Manifest::current(),
+        async |mut command| command.output().await.unwrap(),
+        async |mut peer, _| drop(futures::StreamExt::next(&mut peer).await),
+    );
+    let lost = lost.await;
+    assert_eq!(lost.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&lost.stderr);
+    assert!(text.contains("may have started. Do not retry"), "{text}");
 }
 
 #[tokio::test]
@@ -2639,7 +2723,9 @@ fn session_lifecycle_commands() {
         fleet.json(&["session", "show", &id])["state"]["state"],
         "parked"
     );
-    fleet.ok(&["session", "stop", &id]);
+    let stop = fleet.output(&["session", "stop", &id]);
+    assert!(stop.status.success());
+    assert!(String::from_utf8_lossy(&stop.stderr).contains("Stopping"));
     assert_eq!(
         fleet.json(&["session", "show", &id])["state"]["state"],
         "stopped"
@@ -3281,6 +3367,33 @@ async fn session_discard_staged_uploads_json_and_exit_codes() {
         run_with_contract_daemon(&args, old, [], async |mut cmd| cmd.output().await.unwrap()).await;
     assert_eq!(gated.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&gated.stderr).contains("discard_staged_uploads"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_copy_store_json_refusal_and_an_old_daemon() {
+    use serde_json::json;
+
+    let args = ["--json", "daemon", "copy-store"];
+    let request = fleet_protocol::RequestBody::CopyStore;
+    let ok = run_model_guard_cli(&args, request.clone(), json!({"ok": {"type": "ok"}})).await;
+    assert_eq!(ok.status.code(), Some(0));
+    let shown = serde_json::from_slice::<Value>(&ok.stdout).unwrap();
+    assert_eq!(shown, json!({"status": "started"}));
+    let reason = json!({"err": {"code": "conflict", "message": "a copy of the store runs"}});
+    let refused = run_model_guard_cli(&args, request, reason).await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("a copy of the store runs"));
+    let mut old = fleet_protocol::Manifest::current();
+    old.methods.retain(|method| method != "copy_store");
+    let gated =
+        run_with_contract_daemon(&args, old, [], async |mut cmd| cmd.output().await.unwrap()).await;
+    assert_eq!(gated.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&gated.stderr);
+    assert!(
+        text.contains("the daemon does not support `copy_store`"),
+        "{text}"
+    );
 }
 
 #[cfg(unix)]
@@ -4001,7 +4114,7 @@ async fn run_with_scripted_daemon<T>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let serve = async move {
+    let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
         let mut peer = Framed::new(stream, ServerCodec::pre_auth(Codec::MessagePack));
         let ClientMessage::Hello(hello) = peer.next().await.unwrap().unwrap().unwrap() else {
@@ -4047,6 +4160,10 @@ async fn run_with_scripted_daemon<T>(
     })
     .await
     .unwrap();
+    assert_eq!(
+        listener.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     output
 }
 
@@ -4267,6 +4384,41 @@ fn session_in_a_worktree_by_slug() {
     assert_eq!(by_wt.as_array().unwrap().len(), 1);
     let by_project = fleet.json(&["session", "list", "--project", "demo"]);
     assert_eq!(by_project.as_array().unwrap().len(), 1);
+
+    let other = tempfile::tempdir().unwrap();
+    let cwd = other.path().to_str().unwrap();
+    fleet.ok(&["session", "new", "--harness", "fake", "--cwd", cwd]);
+    let second = fleet.json(&[
+        "session",
+        "new",
+        "--harness",
+        "fake",
+        "--worktree",
+        "demo/w1",
+    ]);
+    let mut args = vec!["session", "list", "--worktree", "demo/w1"];
+    let all = fleet.json(&args);
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert!(!fleet.ok(&args).contains("--cursor"));
+    args.extend(["--limit", "1"]);
+    let first = fleet.json(&args);
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    let cursor = first["next"].as_str().unwrap();
+    let more = format!("More sessions: run the same command with --cursor {cursor}");
+    assert_eq!(fleet.ok(&args).lines().last(), Some(more.as_str()));
+    args.extend(["--cursor", cursor]);
+    let last = fleet.json(&args);
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert!(last.get("next").is_none());
+    let ids = [&first["items"][0]["id"], &last["items"][0]["id"]];
+    assert!(ids.contains(&&session["id"]));
+    assert!(ids.contains(&&second["id"]));
+    let tail = fleet.ok(&args);
+    assert!(tail.contains(last["items"][0]["id"].as_str().unwrap()));
+    assert!(!tail.contains("--cursor"));
+    args.pop();
+    args.push("bad");
+    assert!(fleet.fail(&args).contains("invalid pagination cursor"));
 }
 
 #[test]
@@ -6518,7 +6670,7 @@ async fn approval_copies_on_an_older_daemon() {
     let mut old = fleet_protocol::Manifest::current();
     old.features
         .retain(|name| name != "extensions.copies" && name != "extensions.approval_snapshot");
-    let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.";
+    let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the person restarts Fleet.";
     let project = fleet_core::ProjectId::new();
     let id = project.to_string();
     let args = ["project", "plugins", &id, "--disable-extension", "notes"];

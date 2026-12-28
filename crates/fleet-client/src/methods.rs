@@ -513,7 +513,7 @@ impl Client {
         {
             return Err(ClientError::Daemon(fleet_protocol::ProtoError::new(
                 fleet_protocol::ErrorCode::Unsupported,
-                "the daemon is too old to change a project source; install the new build and run `fleet daemon restart`",
+                "the daemon is too old to change a project source; it works after the person restarts Fleet",
             )));
         }
         expect!(self, RequestBody::UpdateProject { id, local_repo: None, source: Some(source), allow_unrelated_history, reuse }, ResponseBody::Project(project) => project)
@@ -732,7 +732,7 @@ impl Client {
         }
         Err(ClientError::Daemon(fleet_protocol::ProtoError::new(
             fleet_protocol::ErrorCode::Unsupported,
-            "pinning is not supported by this daemon; install the new build and run `fleet daemon restart`",
+            "pinning is not supported by this daemon, which is too old; it works after the person restarts Fleet",
         )))
     }
 
@@ -914,7 +914,9 @@ impl Client {
                     dispatch_unconfirmed: None,
                     dispatch_repair: None,
                     last_turn_user_item: None,
+                    last_turn_hosted_message_id: None,
                     running_turn_user_item: None,
+                    running_turn_hosted_message_id: None,
                 },
                 false,
             )),
@@ -1404,7 +1406,7 @@ impl Client {
 
     // -- plugins ----------------------------------------------------------------
 
-    pub const APPROVAL_COPY_NOTICE: &str = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.";
+    pub const APPROVAL_COPY_NOTICE: &str = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the person restarts Fleet.";
 
     pub fn approval_copy_notice(&self) -> Option<&'static str> {
         use fleet_protocol::handshake::feature::EXTENSION_COPIES;

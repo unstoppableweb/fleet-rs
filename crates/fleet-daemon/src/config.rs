@@ -474,6 +474,10 @@ pub struct DaemonConfig {
     /// Interval between mirror fetches.
     #[serde(with = "secs")]
     pub fetch_interval: Duration,
+    /// Local time of the daily copy of the store (`"03:00"`). `None` (the
+    /// default): no daily copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_copy: Option<jiff::civil::Time>,
     /// Canopy data directories whose worktree labels are carried over when
     /// a checkout Canopy knows is attached (ARCHITECTURE section 9). `None`
     /// (the default) looks in Canopy's standard places (`$HOME/.canopy*`,
@@ -618,7 +622,7 @@ impl AgentBuild {
     /// Format an actionable, one-line error without quoting command output.
     pub fn refusal(reason: &str) -> String {
         format!(
-            "Ferric is not usable: {reason}. Check `[agents.build] ferric_home` or `FERRIC_HOME`. Run `ferric setup` and restart fleetd, or set `[agents.build] enabled = false` and restart fleetd to stop Fleet from adding ferric to the agent environment. Remove ferric from the inherited PATH to use plain cargo."
+            "Ferric is not usable: {reason}. Check `[agents.build] ferric_home` or `FERRIC_HOME`. Run `ferric setup`, or set `[agents.build] enabled = false` to stop Fleet from adding ferric to the agent environment. Each of the two works after the person restarts Fleet. Remove ferric from the inherited PATH to use plain cargo."
         )
     }
 
@@ -720,6 +724,7 @@ impl Default for DaemonConfig {
             limits: LimitsTable::default(),
             idle_exit_after: None,
             fetch_interval: Duration::from_mins(10),
+            daily_copy: None,
             delegation: true,
             delegate_retries: false,
             delegate_capacity_retries: true,

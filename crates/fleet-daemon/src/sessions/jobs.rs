@@ -19,6 +19,7 @@ use fleet_protocol::response::{BackgroundJob, JobStatus};
 use fleet_protocol::{ErrorCode, EventBody};
 use futures::FutureExt as _;
 use parking_lot::Mutex;
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -86,6 +87,7 @@ pub(super) enum Lookup<'a> {
 pub(super) enum Event {
     Started(Key),
     Finished(Key, Status, bool),
+    Unconfirmed,
     Failed(Key, ServiceError),
     Expired,
     Closed,
@@ -93,6 +95,8 @@ pub(super) enum Event {
 
 #[derive(Clone)]
 pub(super) struct Pool {
+    /// Names this run of Fleet in the records of its jobs.
+    pub(super) run: u64,
     // Scans take index -> owners. Close takes row -> job claim -> owners;
     // start takes credentials -> job claim -> owners. Owners is always last.
     // No store, process operation or wait under this lock.
@@ -100,6 +104,7 @@ pub(super) struct Pool {
     supervisor: Supervisor,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
+    observers: tokio_util::task::TaskTracker,
     #[cfg(test)]
     simulate_reap_timeout: bool,
     #[cfg(feature = "test-support")]
@@ -109,10 +114,12 @@ pub(super) struct Pool {
 impl Pool {
     pub(super) fn new(supervisor: Supervisor, shutdown: &CancellationToken) -> Self {
         Self {
+            run: rand::random(),
             owners: Arc::default(),
             supervisor,
             slots: Arc::new(Semaphore::new(64)),
             shutdown: shutdown.child_token(),
+            observers: tokio_util::task::TaskTracker::new(),
             #[cfg(test)]
             simulate_reap_timeout: false,
             #[cfg(feature = "test-support")]
@@ -179,7 +186,11 @@ enum JobAccess {
 }
 
 impl JobAccess {
-    fn checked<T>(&self, action: impl FnOnce() -> ServiceResult<T>) -> ServiceResult<T> {
+    fn checked<T>(
+        &self,
+        refusal: fn() -> ServiceError,
+        action: impl FnOnce() -> ServiceResult<T>,
+    ) -> ServiceResult<T> {
         let action = || {
             if let Self::Session { live, .. } | Self::LocalStart(live) = self
                 && !matches!(live.phase(), Phase::Idle | Phase::Busy)
@@ -204,7 +215,7 @@ impl JobAccess {
                 ..
             } => credentials
                 .with_job_authority(*session, *generation, *root, *tree_only, *epoch, action)
-                .ok_or_else(stopped)?,
+                .ok_or_else(refusal)?,
         }
     }
 }
@@ -234,12 +245,14 @@ enum Command {
 
 struct Claim {
     agent: bool,
+    program: Option<String>,
     deadline: Instant,
     pid: Option<u32>,
     failed: bool,
 }
 
 struct Seat {
+    reason: Option<&'static str>,
     jobs: HashMap<Key, Claim>,
     epoch: u64,
     worktree: Option<WorktreeId>,
@@ -256,7 +269,11 @@ impl Pool {
             .jobs
             .iter()
             .filter(|(_, job)| job.agent)
-            .find_map(|(key, job)| (now < job.deadline + REAP_GRACE).then(|| key.id.clone()))
+            .find(|(_, job)| now < job.deadline + REAP_GRACE)
+            .map(|(key, job)| match &job.program {
+                Some(name) => format!("{} ({name})", key.id),
+                None => key.id.clone(),
+            })
     }
 
     fn advance(&self, session: SessionId, ending: Option<&Key>) {
@@ -282,7 +299,14 @@ impl Pool {
     }
 
     pub(super) fn revoke(&self, id: SessionId) {
-        if let Some(seat) = self.owners.lock().get(&id) {
+        self.cancel_for(id, "revoked");
+    }
+
+    pub(super) fn cancel_for(&self, id: SessionId, reason: &'static str) {
+        if let Some(seat) = self.owners.lock().get_mut(&id)
+            && !seat.stop.is_cancelled()
+        {
+            seat.reason = Some(reason);
             seat.stop.cancel();
         }
     }
@@ -318,6 +342,8 @@ impl Pool {
         for tx in senders {
             tx.closed().await;
         }
+        self.observers.close();
+        self.observers.wait().await;
     }
 
     fn current(&self, (session, epoch): Owner) -> ServiceResult<()> {
@@ -456,6 +482,7 @@ impl SessionManager {
                         "background jobs require full_access",
                     ));
                 }
+                drop(Box::pin(self.job_origin(caller, session)).await?);
                 let checkout = live.worktree;
                 let (cwd, project, harness) =
                     live.with_shown_row(|row| (row.cwd.clone(), row.project_id, row.harness.kind));
@@ -509,15 +536,21 @@ impl SessionManager {
                     prepared.pause = Some((session, Arc::clone(&self.env.close_pauses.job_start)));
                 }
                 hold.set_project(project);
-                let reach = Arc::clone(reach);
+                let (reach, sessions) = (Arc::clone(reach), Arc::clone(self));
                 let caller = caller.clone();
                 let check = move |token: CancellationToken| {
+                    let verdict = async {
+                        #[cfg(feature = "test-support")]
+                        sessions.env.close_pauses.job_check.pause(session).await;
+                        let check = || authorize(&reach, &caller, session, agent);
+                        reach.settled_check(check).await?;
+                        prepared.origin = sessions.job_origin(&caller, session).await?;
+                        Ok(prepared)
+                    };
                     tokio::runtime::Handle::current().block_on(async {
                         tokio::select! {
                             () = token.cancelled() => Err(stopped()),
-                            verdict = reach.settled_check(|| authorize(&reach, &caller, session, agent)) => {
-                                verdict.map(|_| prepared)
-                            },
+                            verdict = verdict => verdict,
                         }
                     })
                 };
@@ -533,13 +566,13 @@ impl SessionManager {
                 return Err(crate::credentials::authority_unsettled());
             }
             let seat = if let Command::Start(_, _, lease, ..) = &command {
-                let live = live.ok_or_else(stopped)?;
+                let live = live.as_ref().ok_or_else(stopped)?;
                 if lease.cancel_token().is_cancelled()
                     || !matches!(live.phase(), Phase::Idle | Phase::Busy)
                     || live.jobs_revoked.load(Ordering::Acquire)
                     || live.mode_edits_pending()
                 {
-                    return Err(stopped());
+                    return Err(lowered(live, stopped()));
                 }
                 owners.entry(session).or_insert_with(|| {
                     let epoch = rand::random();
@@ -548,6 +581,7 @@ impl SessionManager {
                     let (tx, rx) = mpsc::channel(OPEN_LIMIT);
                     tokio::spawn(registry.serve(Arc::clone(self), rx));
                     Seat {
+                        reason: None,
                         jobs: HashMap::new(),
                         epoch,
                         worktree: lease.worktree_id(),
@@ -563,12 +597,19 @@ impl SessionManager {
             seat.tx.try_send(command).map_err(|_| full())?;
         }
         let answer = result.await.unwrap_or_else(|_| Err(stopped()));
-        if let (Err(_), Some(started)) = (&answer, receipt)
-            && let Ok(id) = started.await
-        {
+        let (Err(error), Some(started)) = (&answer, receipt) else {
+            return answer;
+        };
+        if let Ok(id) = started.await {
             return Err(start_error(&id));
         }
-        answer
+        // A session that loses full access cancels a start that waits.
+        match live {
+            Some(live) if *error == stopped() || *error == access_changed() => {
+                Err(lowered(&live, error.clone()))
+            }
+            _ => answer,
+        }
     }
 }
 
@@ -606,7 +647,24 @@ impl Drop for Registry {
 }
 
 fn stopped() -> ServiceError {
-    ServiceError::unavailable("background job stopped")
+    ServiceError::unavailable("Background job request unavailable.")
+}
+
+/// The refusal of a start on `live` that ended with `error`: another one if Fleet took its jobs.
+fn lowered(live: &super::index::Live, error: ServiceError) -> ServiceError {
+    let open = matches!(live.phase(), Phase::Idle | Phase::Busy);
+    if open && live.jobs_revoked.load(Ordering::Acquire) {
+        return ServiceError::new(
+            ErrorCode::Unauthorized,
+            "Full access of this session was lowered or withdrawn, so the command did not start. \
+             Background commands need full access.",
+        );
+    }
+    error
+}
+
+fn access_changed() -> ServiceError {
+    ServiceError::unavailable("Job access changed or is unknown. Check access before you retry.")
 }
 
 fn failed() -> ServiceError {
@@ -624,9 +682,9 @@ fn full() -> ServiceError {
 
 impl Registry {
     fn capacity_error(&self, access: &JobAccess) -> ServiceResult<BackgroundJob> {
-        access.checked(|| {
+        access.checked(full, || {
             let owners = self.pool.owners.lock();
-            let seat = owners.get(&self.owner.0).ok_or_else(stopped)?;
+            let seat = owners.get(&self.owner.0).ok_or_else(full)?;
             if seat.stop.is_cancelled()
                 || seat.jobs.len() != OPEN_LIMIT
                 || seat.jobs.values().any(|job| !job.agent)
@@ -689,7 +747,7 @@ impl Registry {
                         replies.clear();
                         rx = next;
                     }
-                    Event::Expired | Event::Finished(_, _, true) => (),
+                    Event::Expired | Event::Unconfirmed | Event::Finished(_, _, true) => (),
                     Event::Started(key) => {
                         if let Some(reply) = replies.remove(&key.id) {
                             let _ = reply.send(Ok(snapshot(key.id, Lookup::Running)));
@@ -717,6 +775,8 @@ impl Registry {
                                 replies.insert(key.id, reply);
                             }
                             Err(error) => {
+                                #[cfg(feature = "test-support")]
+                                sessions.env.close_pauses.job_inspection.pause(session).await;
                                 let result = match refusal {
                                     Some(access) if error == full() => self.capacity_error(&access),
                                     _ => Err(error),
@@ -729,7 +789,7 @@ impl Registry {
                         #[cfg(feature = "test-support")]
                         sessions.env.close_pauses.job_inspection.pause(session).await;
                         let key = Key { owner: self.owner, id };
-                        let result = access.checked(|| match kind {
+                        let result = access.checked(access_changed, || match kind {
                             Inspection::Legacy => self.legacy_snapshot(&key),
                             Inspection::Get => self.agent_snapshot(&key, false),
                             Inspection::Stop => self.agent_snapshot(&key, true),
@@ -756,6 +816,7 @@ impl Registry {
         seat.epoch = seat.epoch.wrapping_add(1);
         self.owner.1 = seat.epoch;
         self.stop = stop.clone();
+        seat.reason = None;
         seat.stop = stop;
         seat.tx = tx;
         Some(rx)
@@ -818,6 +879,7 @@ impl Registry {
                 proof: OnceLock::new(),
                 cause: OnceLock::new(),
                 key: key.clone(),
+                program: program_name(&argv),
                 store: store.clone(),
                 pool: pool.clone(),
                 changed: Arc::clone(&self.changed),
@@ -852,6 +914,7 @@ impl Registry {
             let supervisor = pool.supervisor.clone();
             let Launch {
                 checkout,
+                origin,
                 cwd,
                 env,
                 limit,
@@ -868,12 +931,20 @@ impl Registry {
             let delay: Option<oneshot::Receiver<()>> = None;
             let delayed = delay.is_some();
             let (ready, observed) = oneshot::channel();
+            let (done, outcome) = oneshot::channel();
             let (permit, sent) = if let Some(record) = record.clone() {
-                if agent {
-                    record.write().await?;
-                }
+                let (prepared, written) = oneshot::channel();
                 let (send, start) = oneshot::channel::<fleet_proc::Started>();
+                // Only agent jobs have a record for the shutdown drain to save.
+                let saving = agent.then(|| pool.observers.token());
                 tokio::spawn(async move {
+                    let _saving = saving;
+                    let result = if agent { record.write().await } else { Ok(()) };
+                    let refused = result.is_err();
+                    let _ = prepared.send(result);
+                    if refused {
+                        return;
+                    }
                     let Ok(start) = start.await else {
                         record.end();
                         drop(permit);
@@ -885,6 +956,13 @@ impl Registry {
                     let _ = receipt.send(record.key.id.clone());
                     record.started(start.pid);
                     let _ = ready.send(());
+                    let pid = start.pid;
+                    let start_time = start.start;
+                    if agent {
+                        let identity = json!({"state": "unknown", "pid": pid, "start": start_time});
+                        let pending = record.clone();
+                        tokio::spawn(async move { pending.persist(identity).await });
+                    }
                     if let Some(delay) = delay {
                         let _ = delay.await;
                     }
@@ -892,17 +970,30 @@ impl Registry {
                         let _ = record.proof.set(exit.into());
                         record.end();
                         drop(permit);
+                        if !agent {
+                            return;
+                        }
+                        let fallback = outcome.await.unwrap_or("error");
+                        let cause = record.cause.get().map_or(fallback, |pair| pair.0);
+                        let exit = JobStatus::from(Status::Exit(exit.into()));
+                        let end = json!({
+                            "state": "finished", "cause": cause, "exit": exit,
+                            "pid": pid, "start": start_time,
+                        });
+                        record.persist(end).await;
                     } else {
                         tracing::warn!(job = %record.key.id, "background job exit proof unavailable");
                         permit.forget();
                     }
                 });
+                written.await.map_err(|_| failed())??;
                 (None, Some(send))
             } else {
                 (Some(permit), None)
             };
             let tracking = record.clone();
             let spawned = tokio::task::spawn_blocking(move || {
+                let _origin = origin;
                 let spec = SpawnSpec::new("/usr/bin/env")
                     .label("background job")
                     .stdin(StdioMode::Null)
@@ -911,7 +1002,7 @@ impl Registry {
                     .private_stderr()
                     .args(argv)
                     .cwd(cwd);
-                let mut refused = false;
+                let mut refusal = None;
                 let mut deadline = None;
                 supervisor
                     .spawn_guarded_with_env_removals(&spec, removals.as_deref(), sent, |start| {
@@ -920,7 +1011,7 @@ impl Registry {
                             tokio::runtime::Handle::current().block_on(pause.pause(*session));
                         }
                         access
-                            .checked(|| {
+                            .checked(access_changed, || {
                                 if cancel.is_cancelled() || closing.is_cancelled() {
                                     return Err(stopped());
                                 }
@@ -930,13 +1021,13 @@ impl Registry {
                                 start();
                                 Ok(())
                             })
-                            .map_err(|_| {
-                                refused = true;
+                            .map_err(|error| {
+                                refusal = Some(error);
                                 std::io::ErrorKind::PermissionDenied.into()
                             })
                     })
                     .map(|child| (child, permit, deadline, notify))
-                    .map_err(|_| if refused { stopped() } else { failed() })
+                    .map_err(|_| refusal.unwrap_or_else(failed))
             })
             .await
             .unwrap_or_else(|_| Err(failed()));
@@ -954,7 +1045,9 @@ impl Registry {
                 record,
                 delayed,
             };
-            collect(child, pipe, deadline, job, pool, agent).await
+            let result = collect(child, pipe, deadline, job, pool, agent).await;
+            let _ = done.send("exit");
+            result
         });
         self.active.push(Slot {
             key: key.clone(),
@@ -1090,7 +1183,11 @@ impl Registry {
                         self.results.pop_front();
                     }
                     self.expire();
-                    Event::Finished(key, status, agent)
+                    if status == Status::ReapUnconfirmed {
+                        Event::Unconfirmed
+                    } else {
+                        Event::Finished(key, status, agent)
+                    }
                 }
             };
         }
@@ -1127,10 +1224,23 @@ fn clip(text: &mut String) -> bool {
     excess > 0
 }
 
+/// The file name of the program that runs. None when it is not certain: after an option of
+/// `/usr/bin/env`, or behind an `env` that PATH finds, which can be a program of the project.
+fn program_name(argv: &[String]) -> Option<String> {
+    let wrapper = |arg: &str| arg == "/usr/bin/env" || arg.contains('=') && !arg.starts_with('-');
+    let program = argv.iter().find(|arg| !wrapper(arg))?;
+    let name = std::path::Path::new(program).file_name()?.to_str()?;
+    let certain = program != "env" && !program.starts_with('-') && name.len() <= 80;
+    let mut name = certain.then(|| name.to_owned())?;
+    redact(&mut name);
+    Some(name)
+}
+
 struct Record {
     proof: OnceLock<ExitKind>,
-    cause: OnceLock<Status>,
+    cause: OnceLock<(&'static str, Option<Status>)>,
     key: Key,
+    program: Option<String>,
     store: fleet_store::Store,
     pool: Pool,
     changed: Arc<tokio::sync::Notify>,
@@ -1139,24 +1249,46 @@ struct Record {
 impl Record {
     fn confirmed(&self) -> Option<Status> {
         let exit = *self.proof.get()?;
-        Some(self.cause.get().copied().unwrap_or(Status::Exit(exit)))
+        let cause = self.cause.get().and_then(|pair| pair.1);
+        Some(cause.unwrap_or(Status::Exit(exit)))
     }
 
     fn name(&self) -> String {
         format!("agent-job:{}:{}", self.key.owner.0, self.key.id)
     }
 
+    fn apply(&self, data: serde_json::Value) -> fleet_store::WriteCmd {
+        fleet_store::WriteCmd::AgentJob(self.key.owner.0, self.key.id.clone(), data)
+    }
+
     async fn write(&self) -> ServiceResult<()> {
-        self.store
-            .write(fleet_store::WriteCmd::PutKv {
-                key: self.name(),
-                value: fleet_core::Timestamp::now()
-                    .as_millis()
-                    .to_le_bytes()
-                    .into(),
-            })
-            .await?;
+        let worktree = self.update(|seat| seat.worktree).ok_or_else(stopped)?;
+        let intent = json!({
+            "version": 1, "state": "intent", "worktree": worktree, "program": self.program,
+            "since": fleet_core::Timestamp::now(), "epoch": self.key.owner.1, "run": self.pool.run,
+        });
+        self.store.write(self.apply(intent)).await?;
         Ok(())
+    }
+
+    async fn persist(&self, data: serde_json::Value) {
+        let command = self.apply(data);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut result = self.store.write(command.clone()).await;
+        let retry = async {
+            while let Err(error) = result {
+                tracing::warn!(%error, job = %self.key.id, "could not save background job state");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                result = self.store.write(command.clone()).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = timeout_at(deadline, retry) => if result.is_err() {
+                tracing::warn!(job = %self.key.id, "background job write timed out");
+            },
+            () = self.pool.shutdown.cancelled() => (),
+        }
     }
 
     async fn discard(&self) {
@@ -1185,6 +1317,7 @@ impl Record {
                 .entry(self.key.clone())
                 .or_insert_with(|| Claim {
                     agent,
+                    program: self.program.clone(),
                     deadline: Instant::now() + limit,
                     pid: None,
                     failed: false,
@@ -1236,7 +1369,7 @@ impl RunningJob {
         shutdown_for(child, cause, self.record.as_deref()).await
     }
 
-    async fn finish(self, child: Child, result: &ServiceResult<Status>) {
+    fn finish(self, child: Child, result: &ServiceResult<Status>) {
         let Self { permit, record, .. } = self;
         if matches!(result, Ok(Status::ReapUnconfirmed)) {
             tracing::warn!("background job reap unconfirmed; retaining both capacity slots");
@@ -1250,13 +1383,10 @@ impl RunningJob {
                     record.end();
                 }
             });
-        } else if let Some(record) = record {
-            if permit.is_some() {
-                record.end();
-            }
-            if matches!(result, Ok(Status::Stopped)) {
-                record.discard().await;
-            }
+        } else if let Some(record) = record
+            && permit.is_some()
+        {
+            record.end();
         }
     }
 }
@@ -1266,6 +1396,15 @@ async fn shutdown_for(
     cause: ServiceResult<Status>,
     record: Option<&Record>,
 ) -> ServiceResult<Status> {
+    let reason = record.map(|record| match &cause {
+        Ok(Status::Stopped) => "stopped",
+        Ok(_) => "timed_out",
+        Err(_) => match record.update(|seat| seat.reason).flatten() {
+            Some(reason) => reason,
+            None if record.pool.shutdown.is_cancelled() => "shutdown",
+            None => "closed",
+        },
+    });
     let result = child.shutdown(ShutdownLadder::default()).await;
     let prior_exit = match &result {
         Ok(outcome) if outcome.stage == ShutdownStage::AlreadyExited => {
@@ -1276,8 +1415,8 @@ async fn shutdown_for(
         }
         _ => false,
     };
-    if !prior_exit && let (Some(record), Ok(status)) = (record, &cause) {
-        let _ = record.cause.set(*status);
+    if !prior_exit && let Some((record, reason)) = record.zip(reason) {
+        let _ = record.cause.set((reason, cause.as_ref().ok().copied()));
     }
     if result.is_err() {
         let Ok(Ok(exit)) = timeout(Duration::from_millis(250), child.wait()).await else {
@@ -1323,7 +1462,7 @@ async fn collect(
         .record
         .clone()
         .filter(|_| status == Ok(Status::ReapUnconfirmed));
-    job.finish(child, &status).await;
+    job.finish(child, &status);
     let status = status?;
     Ok(Output {
         expires: Instant::now() + RETENTION,

@@ -198,7 +198,7 @@ If the tree already runs its maximum number of delegates, the task is queued fir
 (`status: queued`, `waiting_on: max_tree_concurrency`, with `queue_position`) and starts automatically; \
 pass `if_busy: reject` to fail instead. If the whole daemon is at its live-session limit, the task also \
 waits queued (`waiting_on: max_live_sessions`) and starts, in order, when a session frees; it never fails \
-for that. Either way the call returns at once: do not poll, the completion notice still arrives.
+for that. Either way the call returns at once: do not poll: its completion notice, or a notice that it did not start, arrives.
 
 Errors (`error.code`): `invalid_request`, `route_unavailable` (that agent family is not available), \
 `capability_unavailable`, `policy_blocked` (e.g. permission_mode above yours), `depth_limit_reached` \
@@ -273,7 +273,7 @@ Send a message to another session in your project, e.g. to hand over information
 you found with `fleet_sessions`. The recipient receives it as a message from you and answers in its own \
 conversation; this tool returns only an acceptance receipt (`delivery`: `started_turn`, `steered`, \
 `queued` behind its current turn, or `held_until_next_turn`), never its reply. \
-With `next_turn: true`, queue behind a busy turn instead of steering, even on Claude and Codex. \
+With `next_turn: true`, queue behind a busy turn instead of steering; do not use it for a Claude session. \
 An idle recipient starts immediately. This does not change `wake` or delegate slot admission. \
 A peer message wakes an eligible parked top-level session by default. With `wake: false`, or when \
 the recipient is a parked delegate, the tool holds the message for the recipient’s next turn. \

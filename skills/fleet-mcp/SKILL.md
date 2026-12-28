@@ -33,6 +33,13 @@ were given.
 Restart continuations wait up to 30 seconds through a definite native Busy refusal;
 failures retain `resume_error`. Per-session `restart_resumed`, `restart_continued`, and
 `restart_resume_failed` notices and daemon logs report the outcome and failure reason.
+While Fleet must still continue a cut turn after a restart, it refuses an agent's message to that
+session at once with `conflict`. In the first moments it refuses this for each parked session,
+because it does not know the cut turns yet. Nothing was sent, and Fleet does not send it later:
+send it again in a minute. The hold ends 5 minutes after the start of the recovery at the latest.
+Scheduled sends, and queued mail for a live session, wait during the hold and then go by their usual
+rules, without a notice about the hold. `fleet_send_message` with `wake: false` to a parked session,
+or to a parked delegate, holds the message for the next turn. A person's message is not held.
 
 A usage or rate limit can also stop a turn. Its interruption has `cause: usage_limit` and
 `limit: {kind, resets_at?}`. `kind` is `account`, `rate` or `unknown`. `resets_at` is Unix
@@ -361,8 +368,8 @@ Create and change things:
   worktree. The moving group accepts an id or label; an anchor is a worktree id, group id, group label, or
   worktree slug or label (a name matching both a group and a worktree is refused: use an id).
 - `fleet_worktree_recycle` - mark a finished owned worktree recyclable (`undo: true` clears the
-  mark). Refused while sessions are live or changes are uncommitted, unless `force`, which stops
-  the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
+  mark). Refused while sessions are live, changes are uncommitted or a file that Git ignores lies
+  directly in the main folder, unless `force`, which stops the sessions. Recycling resets nothing. Requires the `worktree.reuse` daemon feature.
 - `fleet_session_create` - start a session (optionally with a first `prompt`).
   Use `fleet_delegate` for delegation. Pass `disable_native_subagents: true` to
   block native subagents, or `false` to leave the harness's tools alone. Omit
@@ -423,10 +430,11 @@ Create and change things:
 - `fleet_session_send` - send a message to an idle, parked or stopped (if it can resume) session; `wait` to get the reply; `attachments` to attach files by absolute path. `if_state` restricts delivery atomically. For Claude, Codex, and ACP agents that advertise steering, `steer: true` adds guidance to the running turn. A send from an agent (and a scheduled send an agent made) is not the user's: it does not reopen a stopped session (`Conflict`; use `fleet_session_resume`) and does not settle the target's open questions or plan.
   The first prompt and later sends use the same file checks. Protected stores cannot be attachments or local file references. Linux attachments must be on a supported data filesystem. On Windows, attachment delivery returns `Unsupported`, and local file references must be on a local drive (UNC, device, and non-local drive references are refused with `InvalidRequest`).
   File attachments and local references must not name a multiply linked regular file. An external attachment cannot come from another registered checkout.
+  Without full access, a caller cannot attach a file by path. Write the path into the text, or the person can attach the file in the app or with the CLI. An HTTP MCP client is such a caller. Such a caller can attach again only a copy that Fleet stored for the receiving session. The refusal is the same if the file does not exist.
   Claude and ACP sessions read the image bytes that Fleet checked.
   A Codex session gets an image by file path, so an image that is swapped after the check can be read.
   Configured credential stores are protected too. A refusal for a protected source does not identify the file or say whether it exists.
-- `fleet_session_steer` - add guidance to a running turn. Claude and Codex support it. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported`. For them, wait with `fleet_session_wait` or interrupt with `fleet_session_interrupt`, then use `fleet_session_send`. The broker can queue eligible peer messages through `fleet_send_message` for delivery after the turn ends.
+- `fleet_session_steer` - add guidance to a running turn. Claude and Codex support it. When too many steers wait (Claude: eight), the next one is refused as "not sent": send it again later. An ACP agent that advertises steering support at initialization takes one steer per running turn. Other ACP agents, and the Antigravity preset, return `Unsupported`. For them, wait with `fleet_session_wait` or interrupt with `fleet_session_interrupt`, then use `fleet_session_send`. The broker can queue eligible peer messages through `fleet_send_message` for delivery after the turn ends.
 - `fleet_schedule_send` - send a message to a session later (`at` or `in_s`); it goes
   through `fleet_session_send`'s path when due. See "Scheduled sends".
 - `fleet_scheduled_sends`, `fleet_scheduled_send` - list scheduled sends (pending, or
@@ -579,6 +587,10 @@ Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
+  `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
+  not return the result yet. A second Stop joins the active stop. Check the
+  session before you resume it. A timeout alone does not confirm acceptance.
+  With `scope: tree` a timeout is an error: descendants can still run, so stop the tree again.
   Unsent uploads stay for a day; a person can remove them at once with `fleet session discard-staged-uploads <session>`.
   If fleet cannot confirm an ACP native close, Stop fails visibly and keeps the
   session record. Follow the refusal's instructions for retrying Stop.
@@ -592,7 +604,19 @@ Destructive (confirm with the user first):
   notice, and stay resumable after confirmed termination. If fleet cannot
   confirm termination, resume and fork refuse them because the old process
   can still use the conversations.
-- `fleet_worktree_remove` - delete a worktree and its checkout; `force` loses uncommitted work.
+- `fleet_worktree_remove` - delete a worktree and its checkout. If a session has a peer message
+  waiting, open it and start a turn to receive the message before removing. `force` discards
+  waiting peer messages and uncommitted work.
+  Without `force`, a file that Git ignores directly in the main folder refuses. Ignored files in
+  folders, and the project's kept paths, are deleted without a question.
+  A program that Fleet started before its last restart and that still works in the folder refuses, too.
+  The message names it. Wait until it ends, or tell the person. Do not stop it by its pid, and do not
+  add `force` on your own. No removal stops such a program or one of the person: the note of a removal
+  names up to five that still work in the folder, and where the folder is until Fleet deletes it. When
+  the trash is on another disk, Fleet deletes the folder at once and names no place. A child of a
+  background job that has ended is only named: it does not refuse. Fleet looks for at most 5 seconds.
+  Then the removal goes on, and says that Fleet could not check. If a person replaced the checkout by a
+  link, a removal with `force` can name programs of the folder that the link shows.
   A Git worktree lock stops ordinary removal. Check the reason before retrying.
   Fleet checks Git status again before the move and reports up to five changed paths.
   Without `force`, commits of a detached `HEAD` that are on no branch, tag, stash or known remote
@@ -606,10 +630,14 @@ Destructive (confirm with the user first):
 - `fleet_worktree_reuse` - take a recycled checkout for a new task (same path and slug, new id
   and branch). The reset discards uncommitted and ignored files, except `target/` and the
   project's kept paths. On Unix, processes holding the checkout are stopped (TERM, then KILL)
-  before the reset. On Windows, reuse detects active or unverifiable same-user checkout holders,
+  before the reset. When Fleet cannot find out in 10 seconds which programs work in it, the reuse
+  is refused and nothing is reset or deleted, but programs can have got TERM or KILL. Try again
+  later with `worktree`. `force` does not help. When the folder was replaced meanwhile, the reuse is
+  refused, too: look at the folder first. On Windows, reuse detects active or unverifiable same-user
+  checkout holders,
   reports each PID and executable image name, and returns conflict without terminating
-  processes. A named checkout can also be clean and idle without being
-  recycled; `force` stops its sessions and permits discarding uncommitted work. Without
+  processes. A named checkout must be recycled and unchanged since, and no file that Git ignores
+  may lie directly in its main folder; `force` stops its sessions and permits discarding all of it. Without
   `worktree` it takes the most recently recycled one. Requires the `worktree.reuse` daemon
   feature.
 
@@ -662,6 +690,9 @@ If a legacy close returns
 `the wait expired; start a new delegate`, do not resume or send to that delegate.
 If the expiry check is unavailable, retry the request.
 Codex and ACP keep their existing turn-end settlement behavior.
+A completed delegate keeps its answer even if Fleet cannot confirm a child report.
+The notice and `fleet_delegate_output` (`unconfirmed_children`) name each child whose
+report the delegate may not have read, at most eight.
 
 **Idle is not always successful either.** A turn that fails (a provider error, an expired
 login) or is interrupted ends with the session `idle`, so `state` alone cannot tell. When the
@@ -848,8 +879,8 @@ a failed transcript write alone does not postpone the handoff. Fleet posts a
 fork still needs native history agreement.
 Needs a daemon with `session.handoff`; an older one is refused before anything is sent. A
 force also needs `session.handoff_named_force`: without it, `force: true` is refused before
-anything is sent ("this daemon cannot limit a force to the tasks you name; restart fleetd
-after upgrading"), since an older daemon could stop work nobody was shown.
+anything is sent ("this older daemon cannot limit a force to the tasks you name; it works
+after the person restarts Fleet"), since an older daemon could stop work nobody was shown.
 
 ### Model, effort and speed
 
@@ -1020,7 +1051,7 @@ Every result is bounded; nothing is unbounded text.
 ## Conditional sends
 
 `fleet_session_send {session, text, next_turn: true}` starts normally if idle.
-On a busy top-level Claude, Codex or ACP session it holds nonempty plain text for a
+On a busy top-level Codex or ACP session it holds nonempty plain text for a
 new turn, without steering. A held send returns `status: "held"` and its
 reserved `turn` immediately, even with `wait: true`. Do not resend. This is
 not a delegate slot (`if_busy`), and does not change the sender's authority.
@@ -1028,10 +1059,14 @@ Omit `steer`, attachments and `idempotency_key`. An `if_state` must allow
 `idle` to hold and is checked at delivery. Holds run in order after normal
 completion. Fleet skips a sender who loses permission and tries the next hold.
 An interrupt, failed start or turn, stop or shutdown cancels later holds; check the
-transcript for `held_turn_not_sent` or `delivery_unknown` on the reserved turn.
+transcript for `held_turn_not_sent` or `delivery_unknown` on the reserved turn. The session
+that sent the message gets the same notice in its transcript, and its agent reads it as one
+line (see `references/delegation.md`). Do not use `next_turn` with a
+Claude session: if it still has a late steer at the end of a turn, the held text can be lost
+or get the answer of the steer. Use `fleet_send_message`.
 The shared limit is 64 messages and 1 MiB of encoded input. Within that total, non-person
 callers together may hold 32 messages and 512 KiB. For peer mail, use
-`fleet_send_message` with `next_turn: true` instead (see delegation).
+`fleet_send_message` instead (see delegation).
 
 If the person sends to an idle delegate that is waiting and its tree has no
 free slot, `fleet_session_send` returns `status: "queued"`, `turn`, and
@@ -1124,20 +1159,28 @@ the next `due_at`, and `last_occurrence` when available. Cancel while the send i
 List pages reflect live data. Keep only the highest revision for each schedule ID across pages.
 When it is due the daemon sends it through `fleet_session_send`'s path: it resumes a parked
 session, and checks `if_state` and `steer` and reads attachments then. It holds text and files
-on disk only; a pasted upload is refused. It returns the record: `id` (`sch_...`), `state`,
+on disk only; a pasted upload is refused.
+Without full access, a caller cannot attach a file by path. Write the path into the text, or the person
+can attach the file in the app or with the CLI.
+Fleet checks this when you schedule and again when the send is due. It returns the record: `id` (`sch_...`), `state`,
 `due_at` (ms since the epoch), `revision`.
 States: `pending`, then `sending`, then `sent` (with `turn`), `failed` (with `error.code`,
 for example `state_mismatch`), `outcome_unknown` or `cancelled`. A send that came due while fleetd was down is
 sent once at start. Fleet waits for the session to start, resume, or complete another
 scheduled send, up to the settling deadline. Without `steer`, Fleet waits until the running
 turn ends, with no limit. Fleet retries a send without `steer` if the harness refuses it as busy.
+A stop of the session ends a due send that waits for it as `failed`; a repeating send keeps its
+next date.
 With `steer`, the send joins the running turn if the harness supports it, or waits
 to start a new turn. Fleet checks `if_state` at delivery.
 A send whose session is deleted fails `not_found`, unless its outcome is already known.
 Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome.
 Deleting the target ends the series and reports the terminal failure separately.
 When a send that an agent made ends `failed`, the session that made it gets one `scheduled_send_failed` notice
-with the reason, if Fleet knows that session. Consecutive recurring failures post one notice. A send that
+with the target and the reason, if Fleet knows that session. You can get a turn for it when you are idle
+(see "Lost messages" in `references/delegation.md`). It has no words of the message, because another session
+can have changed them: look at `fleet_scheduled_send`. After a person changed the text, you get no notice of a
+failure. Consecutive recurring failures post one notice. A send that
 shutdown cut off before anything reached the session goes back to `pending`; one cut off
 mid-send without a known outcome is `outcome_unknown`, never sent twice. If an idle park
 or harness handoff closes the actor before dispatch, Fleet resolves the session again and
@@ -1177,7 +1220,7 @@ moving on cancels it (`error.code` `superseded`). The owner turns it off with
 Messages name the failure class and the next step. Common ones: `NotFound` (list ids with
 `fleet_projects` / `fleet_worktrees` / `fleet_sessions`), `InvalidRequest` (fix arguments),
 `Conflict` (state does not allow it: a running session refuses a plain send;
-use `next_turn: true`, `fleet_session_wait`, `fleet_session_steer` or `fleet_session_interrupt`),
+use `next_turn: true` (not for Claude), `fleet_session_wait`, `fleet_session_steer` or `fleet_session_interrupt`),
 `Unavailable` / `ResourceExhausted` (transient: retry shortly), `Timeout` (the operation
 may have been applied: check state first). If the daemon cannot be reached the message
 says to check `fleetd` and `FLEET_HOME`.

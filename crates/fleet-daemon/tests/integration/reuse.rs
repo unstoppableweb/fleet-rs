@@ -317,8 +317,12 @@ async fn work_that_git_status_does_not_show_stays() -> TestResult {
     };
     sh("mkdir old; echo x > old/x; git add old")?;
     git(&wt.path, &["commit", "-qm", "folder"])?;
-    for case in ["new/", "old/", "old/x", "skip-worktree", "assume-unchanged"] {
-        let (name, hide, show) = if case == "old/x" {
+    let cases = ["new/", "old/", "old/x", "skip-worktree", "assume-unchanged"];
+    for case in cases.into_iter().chain(["scratch.log"]) {
+        let (name, hide, show) = if case == "scratch.log" {
+            let show = "grep mine scratch.log; rm scratch.log";
+            (case, "echo mine > scratch.log".into(), show.into())
+        } else if case == "old/x" {
             let show = "chmod 700 old; grep mine old/x; git checkout old/x";
             (case, "echo mine > old/x; chmod 400 old".into(), show.into())
         } else if case.ends_with('/') {
@@ -344,7 +348,8 @@ async fn work_that_git_status_does_not_show_stays() -> TestResult {
         }
     }
     let harmless = "git update-index --assume-unchanged README
-        git sparse-checkout set --no-cone /README";
+        git sparse-checkout set --no-cone /README
+        mkdir -p references; echo x > references/scratch.log; ln -sf README scratch.log";
     sh(harmless)?;
     svc.recycle(wt.id, true, false).await?;
     let next = reuse().await?.worktree;
@@ -426,7 +431,8 @@ async fn reuse_and_its_retry_keep_new_work() -> TestResult {
         let request = reuse_request(project.id, Some(id), branch);
         async move { svc.reuse(&Env::ctx(), reuse_origin(), request).await }
     };
-    std::fs::write(path.join("scratch.log"), "ignored")?;
+    std::fs::create_dir(path.join("references"))?;
+    std::fs::write(path.join("references/scratch.log"), "ignored")?;
     svc.recycle(wt.id, true, false).await?;
     let up = env.root.join("up");
     let save = "for file in README 1 2 3 4 5 6; do echo late > $file; done; exit";
@@ -450,7 +456,8 @@ async fn reuse_and_its_retry_keep_new_work() -> TestResult {
     for file in ["README", "1", "2", "3", "4", "5", "6"] {
         assert_eq!(std::fs::read_to_string(path.join(file))?, "late\n");
     }
-    assert_eq!(std::fs::read(path.join("scratch.log"))?, b"ignored");
+    let ignored = std::fs::read(path.join("references/scratch.log"))?;
+    assert_eq!(ignored, b"ignored");
     let rows = svc.list(Some(project.id), PageRequest::default()).await?;
     let failed = rows.items[0].worktree.clone();
     assert!(matches!(failed.state, WorktreeState::Failed { .. }));

@@ -71,6 +71,8 @@ pub struct ProtoError {
     /// Delivery uses `send_turn.options`, `send_turn.next_turn` or `steer_mid_turn`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_feature: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_accepted: bool,
     /// Why `remove_project` was refused: what only the mirror has, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_work: Vec<fleet_core::model::LocalWork>,
@@ -107,6 +109,7 @@ impl ProtoError {
             holder: None,
             actual_state: None,
             unsupported_feature: None,
+            stop_accepted: false,
             local_work: Vec::new(),
         }
     }

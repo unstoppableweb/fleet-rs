@@ -44,6 +44,28 @@ fn open() -> (tempfile::TempDir, PluginStore) {
     (dir, store)
 }
 
+#[test]
+fn extension_tools_require_matching_grants_and_the_complete_root() {
+    let (_dir, store) = open();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/probe");
+    let probe = store.ingest_dir(&path).unwrap();
+    let grants = [String::from("tools")];
+    let tools = store.extension_tools(&probe, "probe", &grants).unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "read");
+    assert_eq!(tools[0].description, "Return zero.");
+    assert_eq!(tools[0].input_schema["type"], "object");
+    assert!(store.extension_tools(&probe, "probe", &[]).is_none());
+    let root = store.root_path(&probe);
+    let replacement = root.with_extension("replacement");
+    fs::rename(&root, &replacement).unwrap();
+    fs::create_dir(&root).unwrap();
+    for file in ["fleet-extension.toml", "extension.wasm"] {
+        fs::copy(replacement.join(file), root.join(file)).unwrap();
+    }
+    assert!(store.extension_tools(&probe, "probe", &grants).is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn sealed_fixture_cleanup_does_not_follow_symlinks() {

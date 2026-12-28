@@ -66,6 +66,7 @@ pub(super) fn project(delivery: &SubscriptionItem, session: SessionId) -> Option
         body: ItemBody::Notice(notice.clone()),
         created_at: None,
         source: None,
+        hosted_message_id: None,
     };
     Some(SubscriptionItem::Event(EventEnvelope {
         sub: envelope.sub,

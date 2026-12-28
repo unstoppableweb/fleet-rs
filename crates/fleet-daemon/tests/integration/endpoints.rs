@@ -8071,9 +8071,10 @@ async fn test_endpoint_goes_through_the_resolved_route() {
     assert!(stub.seen()[0].request_line.starts_with("GET /v1/models"));
 
     // An upstream that refuses connections is a failed test, not an error.
-    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Bound, but it does not listen: it refuses, and nobody else gets the port.
+    let dead = tokio::net::TcpSocket::new_v4().unwrap();
+    dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let dead_url = format!("http://{}", dead.local_addr().unwrap());
-    drop(dead);
     let down = profile("down", &dead_url, EndpointVia::Gateway);
     rig.call(RequestBody::PutEndpoint {
         profile: down.clone(),
@@ -8245,9 +8246,10 @@ async fn test_endpoint_classifies_failures_without_echoing_the_answer() {
 
     // A refused connection: the gateway's own 502 becomes `unreachable`,
     // naming the address the profile points at.
-    let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Bound, but it does not listen: it refuses, and nobody else gets the port.
+    let dead = tokio::net::TcpSocket::new_v4().unwrap();
+    dead.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let dead_addr = dead.local_addr().unwrap().to_string();
-    drop(dead);
     let down = stored_profile(&rig, "down", &format!("http://{dead_addr}")).await;
     let t = test_of(&rig, down).await;
     assert_eq!(

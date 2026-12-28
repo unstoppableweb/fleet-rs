@@ -955,6 +955,7 @@ impl DemoWorld {
             outside_callers_limited: false,
             earlier_registry_problem: None,
             agent_build_error: None,
+            store_copy: None,
             rss_bytes: None,
             counters: DaemonCounters {
                 connections: 1,
@@ -1523,6 +1524,9 @@ pub(super) async fn run(
                     events.clear();
                     world.act(&action, &mut events);
                     batch.extend(events.drain(..).map(Update::Event));
+                    if let Action::Stop { session, .. } = &action {
+                        batch.push(Update::StopSettled(*session, None));
+                    }
                     mailbox.push_batch(&mut batch);
                     // A new (or retried) project gets its mirror "made".
                     match &action {

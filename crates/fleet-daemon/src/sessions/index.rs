@@ -280,6 +280,8 @@ pub(super) struct Live {
     /// Live background tasks or a delegate awaiting their native follow-up:
     /// never evicted or idle-parked while set. The row keeps only actual tasks.
     pub(super) background: AtomicBool,
+    /// The last turn of a delegate failed at a usage limit: queued mail waits for its next turn.
+    pub(super) limited: AtomicBool,
     pub(super) jobs_revoked: AtomicBool,
     /// The last background report dropped tasks past the cap: a forced
     /// handoff is refused while set (it would stop work nobody was shown).
@@ -313,6 +315,8 @@ pub(super) struct Live {
     pub(super) caps: Mutex<Option<Capabilities>>,
     /// The plugin selection generations and the harness's plugin lease.
     pub(super) plugins: super::plugins::PluginState,
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(super) scopes: crate::ext_scope::Scopes,
     /// The model and reasoning effort the harness runs, which can lag the
     /// row's until the next turn starts (see `sessions::settings`). Only the
     /// actor writes it.
@@ -341,6 +345,8 @@ pub(super) struct Live {
 pub(super) struct AcpClose {
     pub(super) mode: CloseMode,
     pub(super) tree_stop_admitted: bool,
+    /// Stops that joined before the harness accepted the close. `None`: it has.
+    pub(super) joined: Option<Vec<Arc<AtomicBool>>>,
     pub(super) result: watch::Sender<Option<ServiceResult<()>>>,
 }
 
@@ -446,14 +452,12 @@ impl Live {
     /// Check for one dedicated process without waiting for a binding update.
     pub(super) fn try_dedicated_root(
         &self,
-        root: crate::ctx::ProcessIdentity,
-    ) -> Result<bool, ToolBusy> {
+    ) -> Result<Option<crate::ctx::ProcessIdentity>, ToolBusy> {
         let state = self.process_bindings.state.try_lock().ok_or(ToolBusy)?;
-        Ok(state.active
-            && !state.pooled
-            && !state.unresolved
-            && state.identities.len() == 1
-            && state.identities.contains_key(&root))
+        if !state.active || state.pooled || state.unresolved || state.identities.len() != 1 {
+            return Ok(None);
+        }
+        Ok(state.identities.keys().next().copied())
     }
 
     pub(super) fn bound_harness_process(&self, pid: u32) -> Option<crate::ctx::ProcessIdentity> {
@@ -533,6 +537,7 @@ impl Live {
             evicting: AtomicBool::new(false),
             mode_edits: Arc::default(),
             background: AtomicBool::new(false),
+            limited: AtomicBool::new(false),
             jobs_revoked: AtomicBool::new(false),
             background_truncated: AtomicBool::new(false),
             native_wait: AtomicBool::new(false),
@@ -542,6 +547,8 @@ impl Live {
             approvals: Mutex::new(Vec::new()),
             caps: Mutex::new(None),
             plugins,
+            #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+            scopes: crate::ext_scope::Scopes::default(),
             settings: Mutex::new(settings),
             turn_mode: Mutex::new(None),
             replay_turn: Mutex::new(None),
@@ -614,6 +621,14 @@ impl Live {
 
     pub(super) fn set_phase(&self, phase: Phase) {
         let _claim = (phase == Phase::Closing).then(|| self.job_claim());
+        self.store_phase(phase);
+    }
+
+    fn store_phase(&self, phase: Phase) {
+        #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+        if phase == Phase::Closing {
+            self.scopes.close();
+        }
         self.phase.store(phase as u8, Ordering::Release);
     }
 
@@ -775,7 +790,7 @@ impl Index {
                 live.id
             )));
         }
-        live.phase.store(Phase::Closing as u8, Ordering::Release);
+        live.store_phase(Phase::Closing);
         Ok(())
     }
 

@@ -1,10 +1,10 @@
+use fleet_protocol::extension::{MAX_COMPONENT_DEPTH, MAX_COMPONENT_INSTANCES, MAX_CORE_INSTANCES};
 use wasmtime::wasmparser::{
     ComponentAlias as Alias, ComponentExternalKind::Component, ComponentInstance,
     ComponentOuterAliasKind, Instance, Parser, Payload,
 };
 
 use crate::Failure;
-use crate::limits::{MAX_COMPONENT_DEPTH, MAX_COMPONENT_INSTANCES, MAX_CORE_INSTANCES};
 
 #[derive(Clone, Copy, Default)]
 struct Counts {

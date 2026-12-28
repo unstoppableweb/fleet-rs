@@ -240,6 +240,8 @@ impl ExtensionMode {
 #[serde(default)]
 pub struct ApprovalStamp {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_from: Option<ProjectId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inherited_from: Option<ProjectId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_at: Option<Timestamp>,
@@ -349,7 +351,31 @@ pub struct ExtensionConsent {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ExtensionOperation {
+    Tool,
+    Panel,
+}
+
 impl ExtensionConsent {
+    pub fn allows(&self, operation: ExtensionOperation) -> bool {
+        use ExtensionMode::{
+            Declared, PanelOnly, StampedDeclared, StampedPanelOnly, StampedToolsOnly, ToolsOnly,
+        };
+        let required = match (operation, &self.mode) {
+            (
+                ExtensionOperation::Tool,
+                Declared | StampedDeclared | ToolsOnly | StampedToolsOnly,
+            ) => "tools",
+            (
+                ExtensionOperation::Panel,
+                Declared | StampedDeclared | PanelOnly | StampedPanelOnly,
+            ) => "ui.session_panel",
+            _ => return false,
+        };
+        self.grants.iter().any(|grant| grant == required)
+    }
+
     pub fn is_supported(&self) -> bool {
         self.extra.is_empty() && !matches!(self.mode, ExtensionMode::Unknown(_))
     }
@@ -776,6 +802,7 @@ impl PluginSelection {
     /// Only call for a plugin in the effective set. The catalog root must still match.
     pub fn active_extension(&self, entry: &PluginEntry) -> Option<&ExtensionConsent> {
         self.consent(&entry.name)
+            .filter(|approval| approval.stamp.pending_from.is_none())
             .filter(|approval| self.is_enabled(&entry.name) && approval.matches(entry))
     }
 
