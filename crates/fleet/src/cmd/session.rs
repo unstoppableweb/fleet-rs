@@ -1043,7 +1043,7 @@ async fn create_with_route_notice<T>(
 /// The session exists without a known first turn: a second one could run the prompt twice.
 fn first_prompt_failed(id: SessionId, error: &fleet_protocol::ProtoError) -> anyhow::Error {
     anyhow::anyhow!(
-        "start the initial prompt: {error}. Session {id} exists: do not start a second one. Look at the chat with `fleet session transcript {id}`. Only if the prompt is not there, send it with `fleet session send {id} \"<prompt>\"`."
+        "start the initial prompt: {error}. Session {id} exists: do not start a second one. Its commands: `fleet session transcript {id}` shows the chat, `fleet session park {id}` parks it, `fleet session send {id} \"<prompt>\"` sends the prompt."
     )
 }
 

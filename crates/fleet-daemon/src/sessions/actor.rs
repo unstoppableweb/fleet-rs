@@ -926,7 +926,9 @@ pub(super) fn initial_prompt_error(error: &ServiceError) -> String {
     if error.not_sent {
         return format!("the initial prompt was not started: {why}");
     }
-    format!("{} Reason: {why}", crate::broker::UNCONFIRMED)
+    // An idle chat can still get a late entry. A parked one cannot: its agent has ended.
+    let next = "If it is not there, park the session: after that no late entry comes. If it is still not there then, send it again.";
+    format!("{} {next} Reason: {why}", crate::broker::UNCONFIRMED)
 }
 
 /// The notice of a create's initial prompt that did not start.

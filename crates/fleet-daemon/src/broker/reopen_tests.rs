@@ -24748,7 +24748,7 @@ async fn first_prompts_with_no_known_start(
         }
     };
     let refused = "the initial prompt was not started: ";
-    let unknown = "Fleet does not know yet if this was sent. Look at the chat first. Reason: ";
+    let unknown = "Fleet does not know yet if this was sent. Look at the chat first. If it is not there, park the session: after that no late entry comes. If it is still not there then, send it again. Reason: ";
     for (answer, words) in [
         (HarnessError::Unsupported("no"), refused),
         (HarnessError::Timeout("no"), unknown),

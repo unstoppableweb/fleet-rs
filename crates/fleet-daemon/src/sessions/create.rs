@@ -1549,12 +1549,8 @@ impl Env {
                 result => result,
             };
             let delivery_unknown = first_turn.as_ref().is_err_and(|error| !error.not_sent);
-            let initial_turn = first_turn_id.map(|turn| {
-                first_turn.map(|()| turn).map_err(|mut error| {
-                    error.message = super::actor::initial_prompt_error(&error);
-                    error.into()
-                })
-            });
+            let initial_turn =
+                first_turn_id.map(|turn| first_turn.map(|()| turn).map_err(first_prompt_error));
             // A refused initial prompt of an ordinary session was announced on
             // it; the session itself exists, so the create succeeded. After a
             // failed retry of its first turn `opened.live` may
@@ -1632,6 +1628,13 @@ fn recorded_session(op: &Operation) -> Option<SessionId> {
     op.data.get("session")?.as_str()?.parse().ok()
 }
 
+/// The words of the notice. The reply to a resume would ask for a new session.
+fn first_prompt_error(mut error: ServiceError) -> ProtoError {
+    error.message = super::actor::initial_prompt_error(&error);
+    error.resume_reply = None;
+    error.into()
+}
+
 fn indeterminate_create() -> ServiceError {
     ServiceError::conflict(
         "the previous create_session outcome is indeterminate; Fleet will not send its prompt again",
@@ -1664,6 +1667,13 @@ impl Drop for InflightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_prompt_error_never_asks_for_a_second_session() {
+        let mut error = ServiceError::conflict("gone").not_sent();
+        error.resume_reply = Some(&crate::error::SESSION_GONE);
+        assert!(!first_prompt_error(error).message.contains("new session"));
+    }
 
     #[test]
     fn legacy_create_binding_is_byte_stable() {

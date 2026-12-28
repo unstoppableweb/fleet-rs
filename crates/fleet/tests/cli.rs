@@ -2652,8 +2652,7 @@ fn session_new_wait_streams_the_reply_and_exits_zero() {
 fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
     let (fleet, cwd) = (Fleet::new(), tempfile::tempdir().unwrap());
     let cwd = cwd.path().to_str().unwrap();
-    // The second agent takes this prompt. Only its answer is lost.
-    let took = fleet_core::plan::IMPLEMENT_PROMPT;
+    let took = fleet_core::plan::IMPLEMENT_PROMPT; // The agent takes it; its answer is lost.
     for (agent, prompt) in [
         ("fake:preflight_compact=1", "/compact"),
         ("fake:ambiguous_implement=2", took),
@@ -2670,7 +2669,7 @@ fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
             let id = stderr.split("Session ").nth(1).expect(&stderr);
             let id = id.split(' ').next().unwrap();
             let next = format!(
-                ". Session {id} exists: do not start a second one. Look at the chat with `fleet session transcript {id}`. Only if the prompt is not there, send it with `fleet session send {id} \"<prompt>\"`.\n"
+                ". Session {id} exists: do not start a second one. Its commands: `fleet session transcript {id}` shows the chat, `fleet session park {id}` parks it, `fleet session send {id} \"<prompt>\"` sends the prompt.\n"
             );
             assert!(stderr.contains(words), "{option}: {stderr}");
             assert!(stderr.ends_with(&next), "{option}: {stderr}");
