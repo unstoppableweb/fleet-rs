@@ -2508,6 +2508,17 @@ impl Inner {
             }
         }
         let continues = followup.is_some();
+        if !continues {
+            // A follow-up in line, or with a slot and not sent yet, ends with its run.
+            if let Some(job) = st.take_queued_message(child) {
+                self.fail_unsent(child, job.followups());
+            }
+            if let Some(run) = st.runs.get(&child)
+                && let Some((_, sender)) = &run.retry_sender
+            {
+                self.fail_unsent(child, &sender.followups);
+            }
+        }
         st.waiting.remove(&child);
         st.release_slot(child);
         st.intents.remove(&child);

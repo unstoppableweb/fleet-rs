@@ -295,6 +295,8 @@ If the run is over, they start an ordinary turn after it, but not at a usage lim
 
 An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A stop of the delegate or a daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
+The same notice comes when the run of the delegate ends while your follow-up waits for a slot or is about to start.
+
 A `steer` is your message, not the user's: it does not settle the delegate's open async
 questions or its offered plan, which stay for the user. A `steer` never alters the run in progress.
 Fleet returns `conflict` for a merge into a file prompt that waits for its first tree slot.
