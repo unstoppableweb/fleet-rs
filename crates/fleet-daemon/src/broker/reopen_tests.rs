@@ -27790,6 +27790,69 @@ async fn an_hour_behind_an_own_turn_goes_on_after_the_park() {
     rig.kernel.shutdown().await;
 }
 
+/// A turn of Fleet ends while its session closes, and the harness refuses the close. The end
+/// counts one time: the run gives its result, and a follow-up behind a turn without a slot
+/// starts. The same after a second refused close, and after a stop that is accepted.
+#[tokio::test]
+async fn a_refused_close_gives_back_the_end_of_a_turn() {
+    use DelegationStatus::{Completed, Stopped};
+    let done = "echo: !wait\n[steered -> done]";
+    for (slot, runs, status, answer) in [
+        (true, 2, Completed, done),
+        (true, 1, Stopped, ""),
+        (false, 2, Completed, "echo: next"),
+    ] {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+        let root = rig.root().await;
+        let child = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        if !slot {
+            release_retry_holder(&rig, child).await;
+            settled_record(&rig, root, child).await;
+            rig.send(child, "!wait").await;
+            follow_up(&rig, root, child, "next").await;
+        }
+        for close in 1..=if slot { runs } else { 1 } {
+            eprintln!("slot: {slot}, {status:?}, close {close}");
+            if close == 2 {
+                follow_up(&rig, root, child, "!wait").await;
+            }
+            let busy = || async { rig.state(child).await.is_busy().then_some(()) };
+            wait_for("a running turn", busy).await;
+            let SessionState::Running { turn } = rig.state(child).await else {
+                panic!("a turn must be running");
+            };
+            let agent = rig.probe.last_open.lock().clone();
+            let agent = agent.unwrap().upgrade().unwrap();
+            *refusal.lock() = Some(child);
+            let (closing, go) = rig.probe.close_without_exit.arm(child);
+            let (stopped, ()) = tokio::join!(rig.kernel.sessions.stop(child), async {
+                tokio::time::timeout(WAIT, closing).await.unwrap().unwrap();
+                // The agent ends its turn itself. Else it is busy, and dies at the next turn.
+                let end = if status == Stopped {
+                    agent.interrupt().await
+                } else {
+                    agent.steer(TurnInput::text("done")).await
+                };
+                end.unwrap();
+                rig.turn_ended(child, turn).await;
+                go.send(()).unwrap();
+            });
+            assert!(stopped.is_err(), "the harness refuses the close");
+            let ended = settled_record(&rig, root, child).await;
+            assert_eq!(ended.status, status);
+        }
+        rig.kernel.sessions.stop(child).await.unwrap();
+        drain_broker_events(rig.inner()).await;
+        let results = record(&rig, root, child).await.results;
+        assert_eq!(results.len(), runs);
+        assert_eq!(results.last().unwrap().excerpt, answer);
+        assert_eq!(rig.kernel.broker.tree_stats(root).running, 0);
+        rig.kernel.shutdown().await;
+    }
+}
+
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn the_hour_leaves_the_run_to_a_stop_before_it() {
