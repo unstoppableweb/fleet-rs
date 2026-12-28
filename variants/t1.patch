@@ -1,0 +1,17 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index 5af9e7b52..d4a387eef 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1982,12 +1982,6 @@ impl Inner {
+                         self.launch(self.undo_wake_locked(&mut st, child, attempt.reservation));
+                         return true;
+                     }
+-                    // A reopen drops the end of a new run, and the slot has no worker any more.
+-                    let outcome = st.ends.get(&child).map_or_else(
+-                        || Outcome::new(DelegationStatus::Stopped, Some("interrupted".into())),
+-                        |end| Outcome::new(end.status, Some(end.reason.clone())).silent(end.silent),
+-                    );
+-                    self.settle_locked(st, child, outcome);
+                     return true;
+                 }
+                 self.settle_locked(
