@@ -53,6 +53,8 @@ use crate::error::{ServiceError, ServiceResult, UnsentCause};
 const RETRY_PAUSE: Duration = Duration::from_millis(20);
 /// Attempts before giving up on a session that keeps closing (~1 s).
 const MAX_ATTEMPTS: u32 = 50;
+/// How long a start or a stop waits for the write of a notice in a parked chat.
+const NOTICE_WAIT: Duration = Duration::from_secs(5);
 /// How often a scheduled send asks a busy actor again.
 const BUSY_POLL: Duration = Duration::from_millis(250);
 
@@ -484,15 +486,17 @@ impl Env {
         let mut attempts = 0;
         let mut restart_park = None;
         let place = self.line_up(id, false);
+        let notice_until = Instant::now() + NOTICE_WAIT;
         while attempts < MAX_ATTEMPTS {
-            if plan.scheduled && request.caller.is_cancelled() {
-                return Err(self.send_cancelled());
-            }
             attempts += 1;
             let changed = self.index.slot_changed();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            match self.index.get(id) {
+            let slot = self.slot(id, notice_until).await;
+            if self.is_closing() || (plan.scheduled && request.caller.is_cancelled()) {
+                return Err(self.send_cancelled());
+            }
+            match slot {
                 Some(Slot::Live(live)) => {
                     let _pending = live.pending_send();
                     let sent = loop {
@@ -1386,7 +1390,7 @@ impl Env {
                 }
                 Some(Slot::Opening(_)) => {}
                 None => {
-                    if let Ok(_claim) = self.claim(id) {
+                    if let Ok(_claim) = self.claim_for(id, true) {
                         let row = self.load(id).await?;
                         let floor = self
                             .store()

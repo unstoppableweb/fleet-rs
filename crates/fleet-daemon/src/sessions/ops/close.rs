@@ -11,7 +11,7 @@ use fleet_store::WriteCmd;
 use super::super::actor::{CallError, CloseCmd, ClosePolicy, Command, Emitter, ParkGuard};
 use super::super::env::{Claim, Env};
 use super::super::index::{Generation, Slot};
-use super::{MAX_ATTEMPTS, RETRY_PAUSE, check_live_admission, kind_of};
+use super::{MAX_ATTEMPTS, NOTICE_WAIT, RETRY_PAUSE, check_live_admission, kind_of};
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
 use crate::reach::Reach;
@@ -29,11 +29,14 @@ impl Env {
         expected: Option<(&Generation, Option<&ParkGuard>)>,
     ) -> ServiceResult<Option<Generation>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        // A tree stop tries again by itself, and so does a send that restarts the harness.
+        let wait = [NOTICE_WAIT, Duration::ZERO][usize::from(ancestor || expected.is_some())];
+        let notice_until = tokio::time::Instant::now() + wait;
         let mut admitted = None;
         // Set when this stop goes on: then it ends the reopens that wait.
         let mut stop = None;
         for _ in 0..MAX_ATTEMPTS {
-            let slot = self.index.get(id);
+            let slot = self.slot(id, notice_until).await;
             #[cfg(feature = "test-support")]
             self.close_pauses.observed.pause(id).await;
             match slot {

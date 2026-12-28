@@ -105,6 +105,14 @@ impl PersonSend {
         }
     }
 
+    pub(super) fn starts(&self) {
+        let told = self.receipt.queued.load(Ordering::Relaxed);
+        if let Some(inner) = self.inner.upgrade().filter(|_| told) {
+            let key = (self.generation.child, self.receipt.wake.turn);
+            inner.unsent.lock().insert(key, None);
+        }
+    }
+
     fn end(&self, sent: ServiceResult<TurnId>) {
         let key = (self.generation.child, self.receipt.wake.turn);
         if let Err(error) = &sent
@@ -723,10 +731,6 @@ impl Inner {
             cancel: self.deps.shutdown.child_token(),
             ..RequestCtx::internal()
         };
-        if send.receipt.queued.load(Ordering::Relaxed) {
-            let key = (child, send.receipt.wake.turn);
-            self.unsent.lock().insert(key, None);
-        }
         tokio::spawn(Arc::clone(&self).limit_behind(attempt, Arc::clone(&send.receipt)));
         // Its notice comes before the next start and before the notices of younger texts.
         let _place = self.start_place(child).await;

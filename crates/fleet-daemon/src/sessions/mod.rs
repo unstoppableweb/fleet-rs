@@ -975,13 +975,13 @@ impl SessionManager {
     #[must_use]
     pub fn activity(&self, id: SessionId) -> Activity {
         match self.env.index.get(id) {
-            Some(index::Slot::Opening(_)) => Activity::Settling,
+            Some(index::Slot::Opening(claim)) if !claim.notice => Activity::Settling,
             Some(index::Slot::Live(live)) => match live.phase() {
                 index::Phase::Starting | index::Phase::Closing => Activity::Settling,
                 index::Phase::Busy => Activity::Busy,
                 index::Phase::Idle => Activity::Free,
             },
-            None => Activity::Free,
+            _ => Activity::Free,
         }
     }
 
@@ -2518,7 +2518,7 @@ impl SessionManager {
 
     pub(crate) async fn mail_actor_ended(&self, id: SessionId, actor: &ActorLife) {
         loop {
-            let changed = actor.0.notified();
+            let changed = actor.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             if self.mail_actor(id).as_ref() != Some(actor) {
