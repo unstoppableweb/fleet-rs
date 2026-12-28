@@ -12614,11 +12614,8 @@ apply**:
    (Canopy: `~/.canopy`, `-rc`, `-dev`, `-internal` and the `.unstoppable-code*` names,
    `$CANOPY_DATA_DIR`, plus any root the caller names), each with approximate
    counts from index files. A root is an install only if it holds one of
-   Canopy's own files. On Windows, discovery checks both `HOME` and
-   `USERPROFILE` (for `.canopy*` and `.unstoppable-code*` channels) as well as
-   `APPDATA` and `LOCALAPPDATA`, deduplicating base folders and installs by
-   directory identity and ignoring non-local, UNC, device, and symlinked or
-   junctioned roots. Electron's `Application Support` directory and the
+   Canopy's own files. Import from Canopy is not available on Windows yet.
+   Electron's `Application Support` directory and the
    `*-secure` directories (encrypted secrets, MCP OAuth tokens) are never read.
 2. *Scan* (`ScanImport`): a synchronous, read-only reader (`ImportSource`)
    turns a root into `SourceItem`s, each with a stable id, facts and notes for
