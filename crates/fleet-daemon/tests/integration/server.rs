@@ -491,21 +491,14 @@ async fn live_foreign_socket_without_lock_is_refused() {
 // -- handshake ---------------------------------------------------------------
 
 #[tokio::test]
-async fn raw_run_extension_without_a_live_target_cannot_start_a_worker() {
+async fn raw_run_extension_is_hidden_and_cannot_start_a_worker() {
     use serde_json::json;
 
     let daemon = start().await;
     let before = daemon.kernel.deps.supervisor.spawned_total();
     for codec in [Codec::MessagePack, Codec::Json] {
         let mut client = Client::connect(&daemon.paths, codec).await;
-        let enabled = cfg!(all(
-            feature = "ext-host",
-            any(target_os = "linux", target_os = "macos")
-        ));
-        assert_eq!(
-            client.welcome.manifest.serves_method("run_extension"),
-            enabled
-        );
+        assert!(!client.welcome.manifest.serves_method("run_extension"));
         for action in [
             json!({"kind":"list"}),
             json!({"kind":"tools","extension":"notes"}),
@@ -515,17 +508,10 @@ async fn raw_run_extension_without_a_live_target_cannot_start_a_worker() {
                 "session":SessionId::new(),"action":action
             }}))
             .unwrap();
-            let result = client.call(body).await;
-            if enabled {
-                assert_eq!(
-                    result.unwrap(),
-                    ResponseBody::ExtensionOutcome(
-                        fleet_protocol::response::ExtensionOutcome::Refused
-                    )
-                );
-            } else {
-                assert_eq!(result.unwrap_err().code, ErrorCode::Unauthorized);
-            }
+            assert_eq!(
+                client.call(body).await.unwrap_err().code,
+                ErrorCode::Unauthorized
+            );
         }
         assert_eq!(
             client.call(RequestBody::Ping).await.unwrap(),
