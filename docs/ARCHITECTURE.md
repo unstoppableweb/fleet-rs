@@ -10604,14 +10604,34 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     chooses the answer and gives it to the broker at each turn end (`Run::answer`),
     or, if the session closes at that time, after the close (`Actor::tell_own_end`),
     so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
-    over and which item is the last complete answer (`WAIT_OVER`), and how to read
-    it. The first line says "may be not final" when a job was listed at the end of
-    that turn, or at expiry if the turn ended before it. So the mark belongs to the
-    answer that the result names: a turn that completes after expiry and before the
-    settlement gives a newer answer with its own mark. `fleet_delegate_output` gives
-    the line as `note`. It is stored with the result, so it does not change when the
-    job ends later. Without such an answer, and after a restart of Fleet, the result
-    has only the reason.
+    over, which item is the last complete answer (`WAIT_OVER`) and that it may be
+    not final; and how to read it. The first line always says "may be not final":
+    a run in which nothing is open does not wait for the hour (see below).
+    `fleet_delegate_output` gives it as `note`. Without such an answer, and after a
+    restart of Fleet, the result has only the reason.
+    *The close after an own turn.* A turn that the agent starts itself has no slot
+    and no owned end. When it ends, Fleet waits five seconds (`OWN_TURN_QUIET`),
+    because a next one can start at once and nothing tells Fleet before. Then the
+    answer of that turn closes the run, if no later turn ended and nothing is open.
+    Else the hour goes on. A stop also goes first. Fleet looks one time: when what was
+    open is over, the end of the turn that follows looks again. This is open:
+    - a job that the live row lists;
+    - an active delegate;
+    - a report that the agent did not get;
+    - a message: one of the person or a follow-up of the parent that is held, waits
+      for a slot or is on its way, and mail that can start a turn now;
+    - an open question of the agent;
+    - a usage limit, and each other turn that failed, was interrupted or gave no
+      answer: then the last turn has no answer (`Run::answer`).
+
+    If the store refuses the end because a next own turn started, the end is
+    repeated with the answer of the last complete turn. The row of the session reads
+    idle before the hook gives this answer. So each try first asks the actor
+    (`actor_step`) and waits at most five seconds. The look after the quiet time asks
+    it, too, and waits for its word. Without its word the older answer
+    does not close the run, and the timer tries again.
+    A turn that the agent starts after the close belongs to no run. Its text is only
+    in the transcript of the delegate, and the parent hears nothing of it.
     A parked session stays parked. Resume adds no second result.
     The actor accepts and settles a native turn that starts while the release-only
     marker from `FailReleasedWait` is present.
