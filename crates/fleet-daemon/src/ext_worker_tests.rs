@@ -282,11 +282,18 @@ fn free(workers: &ExtWorkers) -> (usize, usize) {
 /// The slots come back only after the confirmed exit.
 pub(crate) async fn all_slots_return(workers: &ExtWorkers) {
     let start = Instant::now();
-    while free(workers) != (MAX_WORKERS, MAX_COMPILES) {
-        assert!(start.elapsed() < LONG, "slots: {:?}", free(workers));
+    // The slot can return before the supervisor removes the child entry.
+    while start.elapsed() < LONG
+        && (free(workers) != (MAX_WORKERS, MAX_COMPILES) || workers.supervisor.live_count() != 0)
+    {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(workers.supervisor.live_count(), 0);
+    assert_eq!(free(workers), (MAX_WORKERS, MAX_COMPILES), "slots");
+    assert_eq!(
+        workers.supervisor.live_count(),
+        0,
+        "worker processes still in the supervisor"
+    );
 }
 
 #[tokio::test]
