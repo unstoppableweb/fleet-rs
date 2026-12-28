@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1207,7 +1207,7 @@
+                         let ready = waiting && !fenced && refusal.is_none();
+                         // A session that has gone or is silent. The store checks the rest.
+                         let pending = |run: &super::state::Run| run.pending_end.is_some();
+-                        let ends = (self.state.lock().runs.get(&child)).is_none_or(pending);
++                        let ends = (self.state.lock().runs.get(&child)).is_none_or(pending) && silent;
+                         let gone = parked.is_some() && !self.sessions.has_slot(child) && !ends;
+                         let by_store = silent || gone;
+                         if !((live || by_store) && (expiring || ready)) {

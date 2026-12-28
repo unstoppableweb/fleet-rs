@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1969,8 +1969,6 @@
+                 }
+                 drop(state);
+                 // The run waits again. What came during the end looks again.
+-                inner.resume_held(child);
+-                inner.after_idle(child);
+                 #[cfg(test)]
+                 inner.gates.settlement_exit.signal(child);
+                 return;

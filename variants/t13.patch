@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1380,8 +1380,7 @@ impl Inner {
+     ) -> Option<OwnedEnd> {
+         let mut state = self.state.lock();
+         // The epoch starts again from zero in the next run.
+-        let run = (state.runs.get_mut(&child))
+-            .filter(|run| Some(run.rec.generation) == proof.key.generation)?;
++        let run = state.runs.get_mut(&child)?;
+         let wait = run
+             .background_wait
+             .as_mut()

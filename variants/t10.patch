@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2049,9 +2049,6 @@
+         let EndEvidence::Waiting(wait) = original.evidence else {
+             return None;
+         };
+-        if record.reason.as_deref() == Some(NO_EVENT) {
+-            return None;
+-        }
+         let store = &self.deps.store;
+         while self.state.lock().runs.get(&child).is_some_and(&same_run) {
+             let notified = tokio::select! {

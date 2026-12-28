@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1401,7 +1401,7 @@
+             return None;
+         }
+         // The session opens or closes: look again. The store knows the key, also of a lost proof.
+-        let owner = current.filter(|_| run.pending_end.is_none());
++        let owner = current;
+         let next = owner.map(|owner| match owner.phase {
+             OwnerPhase::Waiting => owner.key,
+             _ => proof.key,

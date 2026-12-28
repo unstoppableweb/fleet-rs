@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -1765,7 +1765,7 @@
+                     reply,
+                 }))
+             });
+-        let word = tokio::time::timeout(std::time::Duration::from_mins(1), word).await;
++        let word = tokio::time::timeout(std::time::Duration::from_hours(24), word).await;
+         word.unwrap_or_else(|_| Err(ServiceError::unavailable("background_wait_silent")))
+     }
+ 

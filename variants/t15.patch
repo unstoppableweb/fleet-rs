@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1186,7 +1186,8 @@
+             self.gates.background_observed.pause_bounded(child).await;
+             let aside = |run: &Run| run.person_waits || run.background_epoch != epoch;
+             if self.state.lock().runs.get(&child).is_some_and(aside) {
+-                return; // The hour is put aside. It starts again when the person acts.
++                (self.state.lock().runs.get_mut(&child)).map(|run| run.background_wait.take());
++                return;
+             }
+             let (current, native) = 'observe: {
+                 match observation {

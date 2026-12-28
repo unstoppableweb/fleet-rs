@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1786,7 +1786,7 @@
+         run.background_wait
+             .take_if(|wait| matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred));
+         run.wait_completion
+-            .take_if(|_| record.reason.as_deref() != Some(NO_EVENT));
++            .take();
+         run.settlement_retry = proof
+             .and_then(SettlementProof::waiting)
+             .map(|_| Arc::default());

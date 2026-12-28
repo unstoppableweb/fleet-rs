@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -12280,7 +12280,6 @@
+             {
+                 hooks.uncharged_turn_released(self.id, turn, terminal == SessionState::Parked);
+             }
+-            self.tell_own_end(terminal == SessionState::Parked && !turn_cut);
+         }
+         if report_wait && confirmed {
+             self.reg.unregister();

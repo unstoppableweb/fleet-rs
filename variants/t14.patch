@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1184,7 +1184,7 @@
+                 .await;
+             #[cfg(all(test, feature = "test-support"))]
+             self.gates.background_observed.pause_bounded(child).await;
+-            let aside = |run: &Run| run.person_waits || run.background_epoch != epoch;
++            let aside = |run: &Run| run.background_epoch != epoch;
+             if self.state.lock().runs.get(&child).is_some_and(aside) {
+                 return; // The hour is put aside. It starts again when the person acts.
+             }

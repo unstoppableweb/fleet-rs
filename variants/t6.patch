@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1102,7 +1102,7 @@
+                 return;
+             }
+             let kept = run.background_wait.as_ref().and_then(|wait| wait.proof);
+-            let proof = run.owned_wait.or(kept);
++            let proof = run.owned_wait.filter(|_| kept.is_some());
+             if self.delivery.get().is_some() && proof.is_none() {
+                 return;
+             }

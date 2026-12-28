@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 7a5f14889..3b6e51752 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -796,6 +796,7 @@ impl SessionHooks for Hooks {
+         if let Some(inner) = self.0.upgrade()
+             && let Some(run) = inner.state.lock().runs.get_mut(&session)
+             && std::mem::replace(&mut run.person_waits, waits)
++            && run.settling
+             && run.background_wait.is_some()
+         {
+             inner.wait_for_background(session, run);

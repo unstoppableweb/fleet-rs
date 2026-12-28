@@ -1,0 +1,16 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1443,6 +1443,13 @@
+         });
+         if let Some(run) = state.runs.get_mut(&session) {
+             run.notify_wake_undo();
++            if let Some(wait) = &run.background_wait
++                && let Some(proof) = wait.proof
++                && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
++                && !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying)
++            {
++                run.background_wait = None;
++            }
+         }
+     }
+ 
