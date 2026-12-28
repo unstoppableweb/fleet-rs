@@ -2120,7 +2120,8 @@ impl State {
                         Job::Resume(j) if j.authority.is_some() => {
                             run.retry_sender = j.authority.clone().map(|auth| (j.from, auth));
                         }
-                        Job::Resume(_) | Job::Person(_) => {}
+                        Job::Person(send) => send.starts(), // A stop counts it until its `end`.
+                        Job::Resume(_) => {}
                     }
                     tree.running += 1;
                     launched.push(GrantedJob { job, reservation });
