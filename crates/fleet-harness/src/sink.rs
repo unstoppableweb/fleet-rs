@@ -342,6 +342,8 @@ struct Shared {
 #[derive(Debug)]
 struct StreamState {
     open: bool,
+    /// The last event of an ended stream (see [`EventSink::end`]).
+    end: Option<Box<HarnessEvent>>,
     transcript_gap_after: Option<NonZeroU64>,
 }
 
@@ -415,6 +417,7 @@ pub fn channel_with_delta_cap(capacity: usize, delta_cap: usize) -> (EventSink, 
         turn_enqueue: OnceLock::new(),
         stream: Mutex::new(StreamState {
             open: true,
+            end: None,
             transcript_gap_after: None,
         }),
     });
@@ -674,6 +677,18 @@ impl EventSink {
         self.shared.notify.notify_one();
     }
 
+    /// Ends the stream behind the events already queued: the reader gets
+    /// `last`, then `None`, also while a handle still keeps a sink. It takes
+    /// no slot, so it never waits. A stream has one end: later calls do nothing.
+    pub fn end(&self, last: Option<HarnessEvent>) {
+        let mut stream = self.shared.stream.lock();
+        if std::mem::replace(&mut stream.open, false) {
+            stream.end = last.map(Box::new);
+        }
+        drop(stream);
+        self.shared.notify.notify_one();
+    }
+
     /// Waits until the daemon no longer receives events, even if no send is pending.
     pub async fn closed(&self) {
         self.tx.closed().await;
@@ -893,14 +908,17 @@ impl EventStream {
     /// been returned.
     pub async fn recv(&mut self) -> Option<HarnessEvent> {
         loop {
+            // Read before the queue: all that was sent before the end is then in it.
+            let open = self.shared.stream.lock().open;
             match self.try_recv_durable() {
                 Ok(event) => return Some(event),
-                Err(mpsc::error::TryRecvError::Empty) => {}
-                Err(mpsc::error::TryRecvError::Disconnected) => {
+                Err(mpsc::error::TryRecvError::Empty) if open => {}
+                Err(_) => {
                     return self
                         .next_delta(true)
                         .map(delta_event)
-                        .or_else(|| self.next_approval_display(true));
+                        .or_else(|| self.next_approval_display(true))
+                        .or_else(|| self.shared.stream.lock().end.take().map(|event| *event));
                 }
             }
             if let Some(d) = self.next_delta(false) {
@@ -913,7 +931,7 @@ impl EventStream {
                 biased;
                 event = Self::recv_durable(&mut self.rx, &mut self.received, &self.shared) => match event {
                     Some(event) => return Some(event),
-                    None => return self.next_delta(true).map(delta_event).or_else(|| self.next_approval_display(true)),
+                    None => {}
                 },
                 () = self.shared.notify.notified() => {}
             }
@@ -1240,6 +1258,27 @@ mod tests {
         assert_eq!(stream.drain_into(&mut out, 10), 3);
         assert_eq!(out[1], HarnessEvent::Event(text(a, "1")));
         assert_eq!(out[2], HarnessEvent::Event(text(b, "2")));
+    }
+
+    /// The end takes no slot, comes behind all that was sent, and is the only one.
+    #[tokio::test]
+    async fn the_end_of_a_full_stream_comes_last_and_once() {
+        let exited = |error: Option<&str>| HarnessEvent::Exited {
+            error: error.map(Into::into),
+        };
+        let (sink, mut stream) = channel(1);
+        let item = ItemId::new();
+        sink.emit(upsert(item)).await.unwrap();
+        sink.emit(text(item, "a")).await.unwrap();
+        sink.end(Some(exited(None)));
+        sink.end(Some(exited(Some("again"))));
+        assert_eq!(stream.recv().await, Some(HarnessEvent::Event(upsert(item))));
+        assert_eq!(
+            stream.recv().await,
+            Some(HarnessEvent::Event(text(item, "a")))
+        );
+        assert_eq!(stream.recv().await, Some(exited(None)));
+        assert_eq!(stream.recv().await, None);
     }
 
     /// A commit under `while_open` and the stream's close never overlap: the

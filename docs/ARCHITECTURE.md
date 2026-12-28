@@ -8434,7 +8434,15 @@ and any wait for `Exited` sink space. Urgent reports stay queued until the
 sink accepts them, including when teardown interrupts a blocked drain.
 On stop, detach the route and wait for native `session/close` up to its
 own timeout before publishing `Exited`. If the drain deadline has already
-passed, enqueue `Exited` only if the sink has room. While an earlier mode edit is
+passed, enqueue `Exited` only if the sink has room. An `Exited` that found no
+room is not lost: after everything is released, `EventSink::end` keeps it
+beside the full queue. It takes no slot and nothing waits. A late reader gets
+all queued events, then this `Exited`, then the end of the stream. The first
+end counts, a later one does nothing. An exit that the daemon did not confirm
+within 5 s (or by the watchdog commit cutoff) gives its journal attempt back,
+so a late reader writes the final row without it. After a lost connection the
+drain gets at most 4/5 of the close timeout; the rest is for the journal
+record, because an open record refuses the next resume. While an earlier mode edit is
 unconfirmed, the mode cache is only what was asked for: an edit that would be
 "nothing to send" against it is sent again, so a retried downgrade is
 confirmed by the agent or fails, never reported applied from the cache. A
@@ -8451,7 +8459,8 @@ taken before the close is used. One deadline (the stall timeout) bounds the
 whole drain, the work per message included (a full sink on a prompt reply or the
 open's events); when the deadline passes, or the sink closes under an event,
 what is left is settled (requests cancelled) and logged, and nothing more is
-emitted, so no step blocks on that sink. Each mode edit
+queued, so no step blocks on that sink; only the end of the stream still comes
+(`EventSink::end`). Each mode edit
 has an id and a generation: only its own completion settles it, and a
 completion that is not of the newest edit, or that comes while closing, is
 dropped with an error and changes nothing else. A compaction turn denies every
