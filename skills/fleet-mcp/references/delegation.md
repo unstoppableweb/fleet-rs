@@ -293,7 +293,7 @@ These messages and all previously queued peer mail stay queued until the retry t
 If the run of the delegate is still open then, they start a turn in it when the tree has a free slot and the delegate can start one. A message of the person that waits goes first. A stop and a usage limit hold them.
 If the run is over, they start an ordinary turn after it, but not at a usage limit. A restart of Fleet loses them.
 
-If the agent of a waiting delegate dies in a turn that it started itself, its run ends as `interrupted`. While that end is on its way, Fleet refuses a follow-up with a retryable `conflict` that starts with "Not sent". Send it again when you have the result.
+If the agent of a waiting delegate dies in a turn that it started itself, its run ends as `interrupted`. While that end is on its way and no other turn is about to start, Fleet refuses a follow-up with a retryable error that says that it was not sent. Send it again when you have the result.
 
 An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A stop of the delegate or a daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
