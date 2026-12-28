@@ -23614,10 +23614,9 @@ fn refuse_retry_competitor(rig: &Rig, child: SessionId) {
 #[tokio::test]
 async fn a_queued_text_of_the_person_is_never_gone() {
     let fails = ["!fail plain", "!limit 100\n!fail limit"];
-    for reason in fails
-        .iter()
-        .chain(&["time", "stop", "stops", "tree", "refused"])
-    {
+    for reason in fails.iter().chain(&[
+        "time", "stop", "stops", "tree", "refused", "unknown", "hangs",
+    ]) {
         Box::pin(end_queued_text(reason)).await;
     }
 }
@@ -23654,10 +23653,12 @@ async fn end_queued_text(reason: &str) {
     };
     send("next", "one more").await.unwrap();
     let gate = &inner.gates.person_leaves;
-    let leave = (reason != "refused").then(|| (gate.arm(child), gate.arm_any()));
+    let leave =
+        (!["refused", "hangs"].contains(&reason)).then(|| (gate.arm(child), gate.arm_any()));
     let sessions = &rig.kernel.sessions;
+    let hang = (reason == "hangs").then(|| sessions.before_owned_input_commit().arm(child));
     match reason {
-        "time" => {
+        "time" | "unknown" | "hangs" => {
             expire_background(&rig, child);
             settled_record(&rig, root, child).await;
         }
@@ -23667,7 +23668,7 @@ async fn end_queued_text(reason: &str) {
         "refused" => refuse_retry_competitor(&rig, child),
         _ => {}
     }
-    if !["tree", "time"].contains(&reason) {
+    if !["tree", "time", "unknown", "hangs"].contains(&reason) {
         release_retry_holder(&rig, holder).await;
     }
     if fails {
@@ -23685,6 +23686,32 @@ async fn end_queued_text(reason: &str) {
         let new = new.unwrap_err();
         assert!(new.not_sent && new.message.contains("goes first"), "{new}");
         go.send(()).unwrap();
+    }
+    if let Some((starts, go)) = hang {
+        mail_step("the older text hangs", starts).await.unwrap();
+        // Longer than all waits for both texts. The chat takes no notice, too.
+        for _ in 0..12 {
+            advance_retry_time(Duration::from_secs(30)).await;
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+        }
+        for text in inner.state.lock().person_receipts.values() {
+            assert!(!text.waits(), "a text has no answer");
+        }
+        go.send(()).unwrap();
+        // The older one goes after all, and the younger one does not.
+        let attempt = retry_dispatch(&mut attempts).await;
+        assert_eq!(attempt.turn, turn);
+        attempt.reply.send(Ok(())).unwrap();
+        rig.wait_state(child, &SessionState::Running { turn }).await;
+        release_retry_holder(&rig, child).await;
+    }
+    if reason == "unknown" {
+        // The agent may have the older text. The younger one must not go without it.
+        let attempt = retry_dispatch(&mut attempts).await;
+        let lost = Err(HarnessError::Timeout("dispatch"));
+        attempt.reply.send(lost).unwrap();
     }
     if fails || reason == "time" {
         let attempt = retry_dispatch(&mut attempts).await;
@@ -23705,10 +23732,12 @@ async fn end_queued_text(reason: &str) {
         assert!(matches!(again, ResponseBody::TurnReplayed { turn: same, .. } if same == turn));
     } else {
         let code = [super::QUEUED_NOT_SENT];
+        let unclear = ["unknown", "hangs"].contains(&reason);
+        let plain = unclear || reason == "refused";
         for text in [TEXT, "one more"] {
             let told = async || {
                 let told = stored_notices(&rig, child, &code).await;
-                let why = |told: &str| told.contains("send_cancelled") != (reason == "refused");
+                let why = |told: &str| told.contains("send_cancelled") != plain;
                 told.into_iter()
                     .find(|(_, told)| told.ends_with(text) && why(told))
             };
@@ -23716,7 +23745,10 @@ async fn end_queued_text(reason: &str) {
         }
         let told = stored_notices(&rig, child, &code).await;
         assert!(told[0].1.ends_with(TEXT), "{reason}: the order");
-        assert!(send("text", TEXT).await.is_err(), "{reason}");
+        let says = told[1].1.contains("no clear answer");
+        assert!(says || !unclear, "{told:?}");
+        let went = send("text", TEXT).await.is_ok();
+        assert_eq!(went, reason == "hangs", "{reason}");
     }
     assert!(attempts.try_recv().is_err(), "{reason}: a second time");
     rig.kernel.shutdown().await;
