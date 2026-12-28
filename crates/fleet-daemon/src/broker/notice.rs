@@ -212,9 +212,11 @@ fn line(e: &NoticeEntry) -> String {
     s
 }
 
-/// What a notice adds about the recipient's active runs (running or queued).
-fn remaining(kids: u32) -> String {
-    match kids {
+/// What a notice adds about the recipient's active runs (running or queued). A silent one gets
+/// no promise.
+fn remaining((kids, silent): (u32, u32)) -> String {
+    match kids - silent {
+        0 if silent > 0 => format!("({silent} of your delegates showed no event for hours)"),
         0 => "(none of your delegates is still running)".to_owned(),
         1 => "(1 of your delegates is still running; its notice will come)".to_owned(),
         n => format!("({n} of your delegates are still running; their notices will come)"),
@@ -1846,8 +1848,8 @@ impl Inner {
         }
     }
 
-    fn report_batch(&self, entries: &[NoticeEntry], kids: u32) -> String {
-        if kids == 0 && entries.iter().all(|entry| entry.told.is_some()) {
+    fn report_batch(&self, entries: &[NoticeEntry], kids: (u32, u32)) -> String {
+        if kids.0 == kids.1 && entries.iter().all(|entry| entry.told.is_some()) {
             return notice_text(entries);
         }
         let mut text = format!("{}\n{}", notice_text(entries), remaining(kids));

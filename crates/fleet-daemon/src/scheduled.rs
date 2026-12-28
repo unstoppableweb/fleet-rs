@@ -117,6 +117,7 @@ pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
         notice.code.as_str(),
         RETRY_EXHAUSTED_CODE
             | CAPACITY_RETRY_CODE
+            | "delegate_silent"
             | "held_turn_not_sent"
             | "delivery_unknown"
             | "delegate_not_started"
