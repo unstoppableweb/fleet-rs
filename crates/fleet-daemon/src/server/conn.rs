@@ -389,6 +389,7 @@ async fn serve_inner(
         #[cfg(unix)]
         list_peer,
         lifecycle_caller: accepted.lifecycle_caller,
+        direct_proof: accepted.direct_proof,
         tool_credential_generation: accepted.tool_credential_generation,
         local_repair: matches!(accepted.caller, crate::ctx::Caller::Person)
             .then(|| Arc::new(crate::ctx::LocalRepair::new(uid))),
@@ -492,6 +493,7 @@ struct Conn {
     #[cfg(unix)]
     list_peer: Option<super::ListPeer>,
     lifecycle_caller: crate::ctx::Caller,
+    direct_proof: bool,
     tool_credential_generation: Option<u64>,
     local_repair: Option<Arc<crate::ctx::LocalRepair>>,
     /// Set when the earlier-run limit made this peer unverified (it would
@@ -695,6 +697,7 @@ impl Conn {
             #[cfg(unix)]
             list_peer: self.list_peer,
             tool_credential_generation: self.tool_credential_generation,
+            direct_proof: self.direct_proof,
             local_repair: self.local_repair.clone(),
             create_id: None,
         };
@@ -714,7 +717,11 @@ impl Conn {
             subscribed_create,
         )
         .instrument(tracing::debug_span!("request", conn = self.id, id, method));
-        self.shared.requests.spawn(task);
+        self.shared.requests.spawn(async move {
+            let running = Running(Some(method));
+            task.await;
+            running.done();
+        });
         Flow::Continue
     }
 
@@ -1033,6 +1040,23 @@ impl CreateSubscription {
     }
 }
 
+/// Names in the log the request that the end of the daemon cancels.
+struct Running(Option<&'static str>);
+
+impl Running {
+    fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(method) = self.0 {
+            tracing::warn!(method, "request still ran at exit; cancelled");
+        }
+    }
+}
+
 /// Runs one service request to completion and queues its response.
 ///
 /// - A panic in a service becomes an `Internal` error response instead of a
@@ -1328,6 +1352,7 @@ async fn queued_reply(
             list_peer: ctx.list_peer,
             lifecycle_caller: caller.clone(),
             tool_credential_generation: ctx.tool_credential_generation,
+            direct_proof: ctx.direct_proof,
             local_repair: None,
             earlier_run_hint: None,
         };

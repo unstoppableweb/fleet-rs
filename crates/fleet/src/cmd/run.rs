@@ -4,7 +4,9 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, bail};
 use fleet_core::mcp_servers::MAX_MANAGED_MCP_LINE;
 use fleet_protocol::request::BackgroundCommand;
+use fleet_protocol::request::{ExtensionAction as Action, RunExtension};
 use fleet_protocol::response::BackgroundJob;
+use fleet_protocol::response::ExtensionOutcome as Ext;
 use fleet_protocol::{CallSessionMcpTool, ErrorCode, MAX_FRAME_LEN, RequestBody, ResponseBody};
 use serde_json::Value;
 
@@ -80,8 +82,13 @@ fn input_bytes(arguments: String, limit: usize) -> Result<Vec<u8>> {
     let mut input = arguments.into_bytes();
     if input == b"-" {
         input.clear();
-        let mut stdin = std::io::stdin().take(limit as u64 + 1);
-        stdin.read_to_end(&mut input).context("read stdin")?;
+        let stdin = std::io::stdin();
+        #[cfg(unix)]
+        let stdin = std::fs::File::from(std::os::fd::AsFd::as_fd(&stdin).try_clone_to_owned()?);
+        stdin
+            .take(limit as u64 + 1)
+            .read_to_end(&mut input)
+            .context("read stdin")?;
         anyhow::ensure!(input.len() <= limit, "stdin exceeds the limit");
     } else {
         anyhow::ensure!(input.len() <= limit, "input exceeds the limit");
@@ -91,6 +98,15 @@ fn input_bytes(arguments: String, limit: usize) -> Result<Vec<u8>> {
 
 pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     let (name, arguments) = match command {
+        RunCommand::Ext {
+            session,
+            extension,
+            tool,
+            arguments,
+        } => {
+            let request = extension_input(session, extension, tool, arguments);
+            return Ok(run_extension(ctx, request).await);
+        }
         RunCommand::Gh { command } => return Ok(github(ctx, command).await),
         RunCommand::Mcp { server: None, .. } => return list_mcp(ctx).await,
         RunCommand::Mcp {
@@ -141,6 +157,137 @@ pub(crate) async fn tool(ctx: &Ctx, command: RunCommand) -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn extension_input(
+    session: Option<String>,
+    extension: Option<String>,
+    tool: Option<String>,
+    arguments: Option<String>,
+) -> Option<RunExtension> {
+    let session = session.map(|id| id.parse()).transpose().ok()?;
+    let action = match (extension, tool, arguments) {
+        (None, None, None) => Action::List,
+        (Some(extension), None, None) => Action::Tools { extension },
+        (Some(extension), Some(tool), Some(arguments)) => {
+            let bytes = input_bytes(arguments, fleet_protocol::extension::MAX_FRAME).ok()?;
+            Action::Call {
+                extension,
+                tool,
+                arguments: serde_json::from_slice(&bytes).ok()?,
+            }
+        }
+        _ => return None,
+    };
+    Some(RunExtension { session, action })
+}
+
+pub(crate) fn extension_note(json: bool, code: u8, message: &str) -> ExitCode {
+    if json {
+        out::note(&serde_json::json!({"code":code,"message":message}).to_string());
+    } else {
+        out::note(message);
+    }
+    ExitCode::from(code)
+}
+
+async fn extension_reply(ctx: &Ctx, request: RunExtension) -> Ext {
+    let Ok(Some(client)) = ctx.running_client().await else {
+        return Ext::Unavailable;
+    };
+    if !client.manifest().serves_method("run_extension") {
+        return Ext::Unavailable;
+    }
+    let call = matches!(request.action, Action::Call { .. });
+    let list = matches!(request.action, Action::List);
+    let client = client.with_timeout(Some(std::time::Duration::from_secs(65)));
+    let lost = if call { Ext::Unknown } else { Ext::Unavailable };
+    let reply = client.request(RequestBody::RunExtension(request)).await;
+    let Ok(ResponseBody::ExtensionOutcome(answer)) = reply else {
+        return lost;
+    };
+    match answer {
+        Ext::Extensions { .. } if !list => lost,
+        Ext::Tools { .. } if call || list => lost,
+        Ext::Result { .. } | Ext::Unknown | Ext::ReplyBusy if !call => lost,
+        _ => answer,
+    }
+}
+
+async fn run_extension(ctx: &Ctx, request: Option<RunExtension>) -> ExitCode {
+    use crate::cli::{EXT_USAGE, EXT_WARNING};
+
+    let Some(request) = request else {
+        return extension_note(ctx.json, 2, EXT_USAGE);
+    };
+    extension_note(ctx.json, 0, EXT_WARNING);
+    let answer = extension_reply(ctx, request).await;
+    let code = u8::from(matches!(answer, Ext::Result { is_error: true, .. }));
+    let failure = "Cannot write extension output. Do not repeat the call.";
+    extension_output(ctx.json, answer, code)
+        .unwrap_or_else(|_| extension_note(ctx.json, code, failure))
+}
+
+fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<ExitCode> {
+    use crate::cli::EXT_USAGE;
+    use crate::render::terminal_safe;
+    use serde_json::json;
+
+    let (code, message) = match answer {
+        Ext::InvalidInput => (2, EXT_USAGE),
+        Ext::Unavailable => (3, "Extension unavailable. The tool did not run."),
+        Ext::Busy => (3, "Busy, try again."),
+        Ext::SessionBusy => (3, "Busy, try again. This session has two waiting calls."),
+        Ext::EarlierWorker => (3, "An earlier worker may still be running."),
+        Ext::StartFailed => (3, "The extension worker could not start."),
+        Ext::ComponentRefused => (3, "The extension worker refused the component."),
+        Ext::Refused => (4, "Extension tool call refused."),
+        Ext::MissingSession => (4, "A person must specify --session."),
+        Ext::SessionOverride => (4, "An agent cannot specify --session."),
+        Ext::Unknown => (5, "The tool may have run. Do not repeat the call."),
+        Ext::ReplyBusy => (
+            5,
+            "The call may have run. The answer could not be checked. Do not repeat the call.",
+        ),
+        Ext::Extensions {
+            extensions,
+            temporary,
+        } => {
+            if json {
+                out::json(&json!({"extensions":extensions,"temporary":temporary}))?;
+            } else {
+                for name in extensions {
+                    out::line(&terminal_safe(&name))?;
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Ext::Tools { tools, temporary } => {
+            if json {
+                out::json(&json!({"tools":tools,"temporary":temporary}))?;
+            } else {
+                for tool in tools {
+                    let schema = Value::Object(tool.input_schema);
+                    let line = format!("{} {} {schema}", tool.name, tool.description);
+                    out::line(&terminal_safe(&line))?;
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Ext::Result {
+            text,
+            is_error,
+            temporary,
+        } => {
+            if json {
+                out::json(&json!({"text":text,"is_error":is_error,"temporary":temporary}))?;
+            } else {
+                out::line(&terminal_safe(&text))?;
+            }
+            return Ok(ExitCode::from(status));
+        }
+    };
+    Ok(extension_note(json, code, message))
 }
 
 fn start_command(argv: Vec<String>, timeout: std::time::Duration) -> Result<BackgroundCommand> {

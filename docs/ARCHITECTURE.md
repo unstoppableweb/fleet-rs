@@ -44,6 +44,13 @@ Code, ACP, Claude stream-json, Codex app-server, account-proxy routing).
 - **One daemon per data root** (`$FLEET_HOME`, default `~/.fleet`). The
   advisory lock `run/fleetd.lock` is the single-instance lock, acquired before
   orphan recovery and store opening. The socket binds only after initialization.
+  After the server, `fleetd` keeps the lock while it stops the MCP listeners and the
+  agents that outlived their sessions (one limit for both), and cancels the requests
+  that still run (a second limit). What a limit cuts off ends with the process.
+  The build checks that the sum of the fixed limits of the whole stop stays below the
+  time that `fleet daemon restart` waits. Broker writes, open MCP calls and the close
+  of the database have no fixed limit and are not in that sum. An error, a panic and a
+  second stop signal give the lock up at once.
 - **Startup visibility.** The instance-lock owner publishes mode-0600
   `run/starting.json` (`{"pid": <pid>, "state": "starting"}`), atomically on
   Unix and via a two-rename move-aside sequence on Windows (replace-publish on
@@ -10263,7 +10270,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   the outbound room first, then checks and submits synchronously, and it
   answers the daemon only after that decision. Claude: the engine reserves
   room on its writer queue, then checks (after the busy check) and queues
-  the line, and emits the turn's events after it. Codex: the handle
+  the line, and emits the turn's events after it. At its time limit the
+  handle closes the reply and looks at it one last time. If the engine accepted
+  the start before, the start is sent; its line can still go to the queue after
+  this look. If not, the engine cannot accept the start any more and queues no
+  line for it: the start is "not dispatched". Codex: the handle
   reserves room on the connection's writer, then checks and sends
   `turn/start` under its state lock; a steer that waits in the actor for
   the Codex turn id carries its epoch and is checked in its own task when
@@ -10315,7 +10326,22 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   and a forced worktree removal. The claim of a message decides if it may go
   again: only when it was never submitted, or when the harness refused it. This
   holds also when the save of the refusal fails: the message then waits until the
-  session is free. After an unknown result Fleet does not send it again, also not
+  session is free. In a turn of its own, a message stays after a refusal that can
+  pass (busy, no room, a time limit, not reachable). A timer then tries it again
+  on the same live session, only while that is idle: 8 times
+  (`MAX_RESUME_RETRIES`), with a wait of 0.5 to 5 s before each. After that the
+  message rests. The next message turn or turn of the person takes it. The tries
+  start again with new mail, a report, the end of the run and when the session
+  opens again, not with a change of the settings. It is the same count as for a
+  message turn in an open run (`State::mail_tries`). Any other refusal takes it
+  out of the queue, and its sender is told. Fleet then wakes the next message; it
+  goes when the session is idle and its last turn is settled. An actor that ends
+  a turn after two refusals, or because its store did not save the submission,
+  answers `Ok`, too: the claim shows that the message did not go, so it stays
+  and waits for the timer. In the claim "taken" wins over each other answer, and
+  "unknown" wins over "refused", in any order. So a message that the harness
+  took and cancels later does not go again.
+  After an unknown result Fleet does not send it again, also not
   under a new turn ID. It leaves the queue, and Fleet tells its sender. The agent
   of the sender reads the same text (see "Fleet's own lines"). The notice is
   posted once, without a second try. If its write fails and the sender is a
@@ -10465,7 +10491,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   mail turn also arms the timer of the reports, because a report that came due
   during the try found no slot. The undo of a report turn does not, so mail
   and reports cannot start each other without end. The count starts again only
-  with a turn of the delegate, a report or new mail. If the turn must restart
+  with a turn of the delegate, a report, new mail, the end of the run or when
+  the session opens again. If the turn must restart
   the session for a changed setting or plugin and the session can restart, it
   parks, and the mail waits until the delegate has its next turn. If it cannot
   restart, some changes wait and the turn goes on. An agent that must confirm
@@ -10499,7 +10526,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   hold the message for an eligible parked recipient.
   The `note` gives the error code. The tool returns an error and holds
   nothing if the recipient is stopped, failed, or removed, if authority or
-  launch policy blocks the request, or if the outcome is unknown. Each
+  launch policy blocks the request, or if the outcome is unknown. A session
+  that ends empties its queue one time and raises `State::terminal_epoch` under
+  the same lock. So the tool notes this number, reads the recipient, and queues
+  only if the number is still the same; else it looks again. After 8 looks the
+  message is not sent, and the sender can try again. Each
   sender may send a burst of `send_message_burst` (10) messages and then one per
   `send_message_interval` (3 s; see "Limits"). There is no per-recipient wake
   rate: each wake by `fleet_send_message` is a cold start, bounded by the
@@ -10578,6 +10609,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The failed result keeps the answer of the delegate's last turn, if that turn
     completed with one. It can be a turn that the agent started itself. The actor
     chooses the answer and gives it to the broker at each turn end (`Run::answer`),
+    or, if the session closes at that time, after the close (`Actor::tell_own_end`),
     so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
     over and which item is the last complete answer (`WAIT_OVER`), and how to read
     it. The first line says "may be not final" when a job was listed at the end of
@@ -10640,9 +10672,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
-    The wait holds no tree slot. A retry that is cancelled during a turn that the
-    agent started itself ends the run after that turn (`provider_turn_ended`),
-    unless a message of the person stands in line.
+    The wait holds no tree slot. When a turn that the agent started itself ends,
+    Fleet looks again at a retry that was cancelled (`reconcile_retry`). It ends
+    the run if nothing else can go on: no turn is about to start, nothing stands
+    in line, and the session is not in a reopen.
 
     `[daemon].delegate_retries` defaults to `false` for HTTP hints.
     `[daemon].delegate_capacity_retries` defaults to `true` for Codex delegates only.
@@ -10686,7 +10719,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     metered. A delegate has at most one job in the queue: a follow-up that
     arrives while its follow-up or notice turn is queued is merged into it, and
     one that finds the delegate running already is held for the end of that run
-    (a conflict starting a turn never fails the delegate).
+    (a conflict starting a turn never fails the delegate). A start that is undone
+    gives a held follow-up its place in the queue. If the run ends while a follow-up
+    is in the queue, or has a slot and is not sent yet, its sender gets the notice
+    (`Inner::finish_settlement`).
   - *The daemon's queue for live sessions.* A turn that needs a session that
     is not live (a spawn's first, a follow-up or notice turn of a parked
     delegate) also needs one of the daemon's `max_live_sessions`. When none is
@@ -10777,14 +10813,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
 
     A successful queued mail send arms one timer for the next waiting message
     on that actor life. An active timer takes priority over idle wakes, and
-    checks a store snapshot before claiming the next head. The durable write that
-    accepts the reports of a turn does not consume the mail riding that turn:
+    checks a store snapshot before it wakes the next head. This holds also for
+    the timer after a refusal (`State::mail_tries`): the end of the refused turn
+    is no reason to try again at once. The durable write that accepts the reports
+    of a turn does not consume the mail riding that turn:
     the mail stays claimed until the verdict of the dispatch. A sent turn
     consumes it. A definite refusal, before or by the agent, puts it back in
     the queue in its order. An unknown result, or a refusal after the turn
-    started, retires it, and its sender is told. The same holds for a turn without
-    a report, for mail in a turn of its own, and when a panic ends the actor
-    during the submission. Fleet relies on one order of the adapters: a definite
+    started, retires it, and its sender is told. An unknown result has the same
+    end in a turn without a report, in a turn that the message has for itself,
+    and when a panic ends the actor during the submission. For a refusal of a
+    message in a turn of its own, see "The claim of a message" above.
+    Fleet relies on one order of the adapters: a definite
     refusal never comes together with the start of the same submission, because
     an adapter refuses before it submits. ACP keeps the mail
     prefix claimed after local enqueue, including mail riding another turn.
@@ -11870,6 +11910,27 @@ in `fleetd`. With `--install`, the script installs the worker before the daemon
 so the new daemon can find it at startup. A default install does not remove a
 worker from an earlier install or enable its use.
 
+**Extension CLI.** `fleet run ext` uses one connection to a running daemon
+in the selected home. It requires `run_extension` in that connection's
+manifest, even if the manifest is empty. The socket does not yet advertise
+the method. Valid commands therefore exit 3 with this daemon. The CLI never
+starts a daemon, tries another home, uses MCP or repeats a request.
+
+With no arguments, list approved extensions. With one extension ID, list
+its tools and their object schemas. A call also needs a tool name and one
+JSON object or `-` for stdin. Read at most 1 MiB plus one byte to detect
+excess input. A person adds `--session <ID>` to each form. The daemon checks
+the caller and target. Warn on stderr before use that a store can reopen
+empty. Keep results on stdout. `--json` changes the format, not the status.
+Identify `run ext` from the arguments, not the program name or usage text.
+Report syntax errors with a fixed message. If stdout fails, report the
+write failure on stderr in the selected format. Keep the known exit status.
+
+Exit 0 for success, 1 for a known tool error, 2 for invalid input, 3 for
+unavailability before execution and 4 for refusal. If the connection fails
+after submission, discovery exits 3. A call exits 5 because the tool may
+have run. Never use error text to decide whether a call ran.
+
 **Extension admission.** On Linux and macOS, the same feature adds a daemon
 service for discovery and tool calls. The socket does not advertise or accept
 `run_extension`. Direct kernel requests also remain closed. The service binds
@@ -11877,8 +11938,8 @@ one caller kind to one session ID, process identity and live generation.
 
 | Check | Rule |
 | --- | --- |
-| Local person | Only `Caller::Person` can select a target. Require an explicit session. Read its live generation from the daemon. Do not issue or accept an agent credential as proof for the person. |
-| Agent | Require the peer process tree and the current credential to identify the same session. Refuse any explicit target, even the agent's own ID. |
+| Local person | Require `Caller::Person`, a direct GUI or CLI client, and the local daemon proof without a session claim. An inherited proof does not qualify here, even on a nested daemon. Require an explicit session. Read its live generation from the daemon. |
+| Agent | Require the CLI, the peer process tree and the current credential for the same session. Refuse any explicit target, even the agent's own ID. |
 | Claude only | Require a live Claude session for both caller kinds. A single process binding does not qualify another harness. |
 | Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse internal, remote and unverified callers. |
 | Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
@@ -11892,8 +11953,10 @@ If the target still qualifies but the authority check cannot finish, return
 `Busy` before the call or `ReplyBusy` after it. Do not repeat a sent call.
 Check the root mark under the same lock that orders hosted input. Keep the
 lock for one nonblocking action. If the action must wait, release the lock
-and check the mark again on wake. A delegate uses its session root, not its
-own ID. A fork keeps an inherited mark.
+and check the mark again on wake. For each check, limit the wait to three
+seconds from the first root wait or the request deadline, whichever comes
+first. A pending poll does not restart the timer. A delegate uses its
+session root, not its own ID. A fork keeps an inherited mark.
 The check reads but does not change stored approvals.
 It can create a scope in the live session. Only the scope number, not a new
 number for each call, identifies the activation in the worker.
@@ -11970,16 +12033,19 @@ approval after withdrawal also gets a new, empty store.
 The daemon checks the caller and the scope when it writes the first byte of
 `open` or `invoke` and again when it accepts the tool reply. Start the
 three-second exchange clock after the first guarded write. A wait for the
-root lock uses the request deadline, not the worker clock. A lower permission
-mode blocks the reply but does not close the store. The daemon never repeats
-a sent call.
+root lock uses the earlier root or request deadline, not the worker clock.
+A lower permission mode blocks the reply but does not close the store. The
+daemon never repeats a sent call.
 
 Return tool text with a flag for a tool error. Use fixed text for a trap or
 an oversized reply. Mark data as temporary. After the first `invoke` byte,
 report an unknown result if the caller loses permission or the reply is
 missing or invalid. Distinguish a busy reply check from a busy admission.
-Audit the caller kind, session, phase and result. Do not log input, output,
-credentials or unchecked names.
+Write one final audit record when the caller gets the answer or Fleet gives
+up the request. Record a discarded answer as abandoned, not delivered.
+Include the caller kind, phase and result. Include a session ID only after
+admission proves the target. Do not log input, output, credentials or
+unchecked names.
 
 Keep up to four stores per worker in order of last use. Close retired stores
 first. For a fifth session, close the least recently used store under the
@@ -12001,8 +12067,12 @@ hold dispatch or use the queue deadline.
 If a caller lock stays busy for 50 ms or a change to the authority number
 prevents a decision, do not report a permission failure. Before the first
 byte of `invoke`, return `Busy, try again`. At the reply check, discard the
-reply and report that the check was busy and the call may have run. Do the
-same if that check times out. Do not send the call again.
+reply and report that the call may have run and Fleet could not check the
+answer. Do the same if that check times out. Do not send the call again.
+
+At compile time, `capacity` means the component exceeds the instance or
+nesting limit. Return `ComponentRefused`. At `open`, the same code means
+all stores are in use. Return `Busy` because a store can become free.
 
 An end notice clears the worker and its stores from dispatch, even when idle.
 Dispatch also checks for an end before reuse and after each call. A late notice

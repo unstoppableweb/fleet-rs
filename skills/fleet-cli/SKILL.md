@@ -338,6 +338,34 @@ Exit codes for `fleet run gh`:
 - `75`: quota stop. Wait until the UTC reset or retry time on stderr.
 - `76`: the head changed or a page contains data for different heads. Discard the read and request a new view.
 
+## List extensions and call a tool
+
+The daemon does not yet offer this method. A valid command exits `3`.
+Use one running Linux or macOS daemon with extension support. Fleet does not
+start a daemon, change homes, switch to MCP or repeat the call.
+Extension data is temporary. A store can reopen empty.
+
+- `fleet run ext` lists approved extension IDs. An empty list is a success.
+- `fleet run ext probe` lists tool names, descriptions and input schemas.
+- `fleet run ext probe read '{}'` calls one tool. Supply one JSON object
+  of at most 1 MiB. Use `-` for stdin. Escaping can make the request too large.
+  Use `--help` for command help. `help` can be a tool name.
+- A person adds `--session <ID>` to each form, for example
+  `fleet run ext --session <ID> probe read -`. An agent must omit it.
+  Both paths need a live local Claude session with full access, a dedicated
+  process, Fleet tools and approval for the extension.
+
+Read results on stdout. With `--json`, the object contains `extensions`,
+`tools`, or `text` and `is_error`. Each object also has `temporary: true`.
+Read the warning and diagnostics on stderr, one `{code,message}` object per
+line with `--json`. Exit `0` means success, `1` a known tool error, `2` invalid
+input, `3` unavailable or busy before execution, and `4` refusal. Exit `5`
+means the tool may have run. Do not repeat the call.
+If Fleet cannot check the answer after the call, it also exits `5`.
+This differs from a busy service before the call, which gives exit `3`.
+If Fleet cannot write the result to stdout, it reports the write failure on
+stderr and keeps the tool's exit code. Do not repeat the call in this case.
+
 ## Run a Fleet tool
 
 Use `fleet run tool <tool-name> [<arguments>]` from a live local session with Fleet tools.
@@ -419,7 +447,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 ## Ground rules
 
 - Commands that need the daemon normally start it on demand, except
-  `fleet run gh`, `fleet run tool`, `fleet run mcp`, `fleet run background-cmd`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
+  `fleet run gh`, `fleet run ext`, `fleet run tool`, `fleet run mcp`, `fleet run background-cmd`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
 - Use the global `--no-start` or `FLEET_NO_START=1` to forbid daemon startup.
   For example, `fleet --no-start session show <session>` exits 3 if fleetd is down.
   With `--json`, stderr carries one object with `code: "daemon_not_running"` and
@@ -629,7 +657,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
-- Exit codes except for `fleet run gh`: `0` success; `1` any failure (including a `--wait` turn that did not
+- Exit codes except for `fleet run gh` and `fleet run ext`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
   or a command that `--no-start` keeps from starting fleetd, including `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`
   (with a running daemon, `--no-start` refuses a restart and a foreground start with `1`);

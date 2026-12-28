@@ -297,6 +297,8 @@ If the agent of a waiting delegate dies in a turn that it started itself, its ru
 
 An accepted follow-up can return `followup_id`. If a delegate enters a retry wait with an accepted follow-up still pending, Fleet records a `followup_requires_new_request` notice in the sender's transcript. The notice is available on the next transcript read or refresh. A stop of the delegate or a daemon restart before admission produces a notice with the same code. The notice gives the follow-up ID and target. Match the tool reply's `followup_id` to the notice item's `id`. Send a new request if the work is still needed.
 
+The same notice comes when the run of the delegate ends while your follow-up waits for a slot or is about to start.
+
 A `steer` is your message, not the user's: it does not settle the delegate's open async
 questions or its offered plan, which stay for the user. A `steer` never alters the run in progress.
 Fleet returns `conflict` for a merge into a file prompt that waits for its first tree slot.
@@ -359,7 +361,9 @@ delegates, a job or a report are open gets a turn for the message when the tree 
 and the delegate can start a turn. If it cannot (for example, its model change needs a restart that is
 not possible now), Fleet tries some times, and then the message waits for a turn, a report or a new
 message there. When an idle recipient cannot take its settings, a new message is not sent and not
-held: the tool returns a `conflict` with `retryable: true` that starts with "Not sent".
+held: the tool returns a `conflict` with `retryable: true` that starts with "Not sent". If other
+sessions end again and again while Fleet looks at the recipient, the tool returns "not sent: busy, try
+again" (`conflict`, `retryable: true`): nothing was sent or held, so send it again.
 One turn takes all messages that wait when it starts. A message of the person that waits goes first.
 The last answer of its run goes to its parent, and the turn tells it so. If that turn fails, the run ends
 `failed`. The reason says that the message failed and not the task: send a follow-up to continue.

@@ -23,11 +23,12 @@ mod signals;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::Parser;
 use fleet_core::endpoint::GOOGLE_ACCOUNT_RISK_NOTICE;
-use fleet_daemon::server::{InstanceLock, Server};
+use fleet_daemon::server::{self, InstanceHold, InstanceLock, Server};
 use fleet_daemon::{Kernel, Paths};
 use fleet_proc::{OrphanRegistry, ShutdownLadder, Supervisor, SupervisorConfig};
 
@@ -87,10 +88,34 @@ fn lead_own_session() {
 #[cfg(not(unix))]
 fn lead_own_session() {}
 
-#[tokio::main]
-async fn daemon_main() -> ExitCode {
+/// The limit of the last steps after the server: two MCP listeners, then the
+/// agents that outlived their sessions, also ones that just start.
+const LAST_AGENTS_LIMIT: Duration = Duration::from_secs(20);
+/// The limit for the work that is cancelled at the end, and for file work.
+const LAST_WORK_LIMIT: Duration = Duration::from_secs(5);
+/// `fleet daemon restart` waits longer than the sum of all fixed limits.
+const _: () = assert!(
+    server::STOP_LIMIT
+        .saturating_add(LAST_AGENTS_LIMIT)
+        .saturating_add(LAST_WORK_LIMIT)
+        .as_secs()
+        < fleet_client::DAEMON_EXIT_WAIT_SECS
+);
+
+fn daemon_main() -> ExitCode {
     let args = Args::parse();
-    match run(args).await {
+    let stopped = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("start the runtime")
+        .and_then(|runtime| {
+            let held = runtime.block_on(run(args));
+            // Cancels the requests that still run, and ends their git.
+            runtime.shutdown_timeout(LAST_WORK_LIMIT);
+            held
+        });
+    // Now nothing of this daemon works any more: the next one can start.
+    match stopped.map(drop) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // Logging may not be up (or may have failed); stderr always works.
@@ -103,7 +128,7 @@ async fn daemon_main() -> ExitCode {
     }
 }
 
-async fn run(args: Args) -> anyhow::Result<()> {
+async fn run(args: Args) -> anyhow::Result<InstanceHold> {
     #[cfg(windows)]
     let agents_job = fleet_proc::create_agents_job().context("create daemon agents Job Object")?;
     let paths = Paths::resolve(args.home.as_deref());
@@ -246,22 +271,27 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let remote = remote::start(remote_service, remote_connector);
 
     let served = server.run_with_pre_shutdown(remote.stop()).await;
-    listeners.stop().await;
-    served?;
-
     // Safety net: drivers stop their own children during `Kernel::shutdown`;
     // anything still alive (a driver bug, a straggler) is stopped here so the
     // daemon never exits leaving agents running.
-    let leftover = supervisor.shutdown_all(ShutdownLadder::default()).await;
-    if leftover.total > 0 {
-        tracing::warn!(?leftover, "stopped children that outlived their sessions");
+    let last = async {
+        listeners.stop().await;
+        let leftover = supervisor.shutdown_all(ShutdownLadder::default()).await;
+        if leftover.total > 0 {
+            tracing::warn!(?leftover, "stopped children that outlived their sessions");
+        }
+    };
+    if tokio::time::timeout(LAST_AGENTS_LIMIT, last).await.is_err() {
+        let running = supervisor.children();
+        tracing::warn!(?running, "children still run at exit");
     }
+    let held = served?;
     tracing::info!("fleetd stopped");
-    Ok(())
+    Ok(held)
 }
 
 /// How often the earlier run's leftovers are looked at again.
-const LEFTOVER_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
+const LEFTOVER_RECHECK: Duration = Duration::from_secs(10);
 
 /// Looks again, read only, at what the earlier fleetd run left, until every
 /// recorded identity (pid and start time) is proven gone and its recovery
