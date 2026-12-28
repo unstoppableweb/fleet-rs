@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2494,7 +2494,7 @@
+         let continues = followup.is_some();
+         // An ended run needs no slot: its texts leave now, all together.
+         let stopped = (status == DelegationStatus::Stopped).then_some(STOPPED_BEFORE);
+-        st.cancel_waiting_person_sends(child, stopped);
++        let _ = stopped;
+         st.waiting.remove(&child);
+         st.release_slot(child);
+         st.intents.remove(&child);

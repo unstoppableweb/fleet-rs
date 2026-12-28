@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -1238,7 +1238,7 @@
+                     hold_policy,
+                     send,
+                     turn: queued,
+-                    wait_until: queued.map(|_| Instant::now() + SCHEDULED_RACE_WAIT),
++                    wait_until: None,
+                     explicit: true,
+                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
+                     ..ops::TurnPlan::default()

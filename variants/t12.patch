@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -673,7 +673,7 @@
+                 caller: Caller::Person,
+                 ..RequestCtx::internal()
+             };
+-            let queued = (HoldPolicy::Never, Some((binding, owner)), Some(wake.turn));
++            let queued = (HoldPolicy::Never, Some((binding, owner)).filter(|_| false), Some(wake.turn));
+             let sent = inner
+                 .sessions
+                 .submit_send(&ctx, child, input, options, None, queued);

@@ -1,0 +1,34 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2174,7 +2174,8 @@
+             match job {
+                 Job::Person(send) if send.generation.child == child => {
+                     self.queued_bytes = self.queued_bytes.saturating_sub(send.bytes);
+-                    send.refused(reason);
++                    let _ = reason;
++                    send.refused(None);
+                 }
+                 other => keep.push_back(other),
+             }
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -649,7 +649,7 @@
+ 
+     async fn unqueue_person(self: Arc<Self>, send: PersonSend, reason: Option<&'static str>) {
+         let (child, wake) = (send.generation.child, send.receipt.wake);
+-        let stops = self.state.lock().intents.contains_key(&child);
++        let stops = false;
+         let reason = reason.or_else(|| stops.then_some("send_cancelled: the delegate stops"));
+         let clear = send.after_older().await;
+         #[cfg(test)]
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -1218,7 +1218,7 @@
+         options
+             .validate()
+             .map_err(crate::error::ServiceError::invalid)?;
+-        if queued.is_some() {
++        if false && queued.is_some() {
+             use fleet_protocol::SessionStateKind::{AwaitingApproval, Idle, Parked, Running};
+             // It waits a short time for a running turn, and it opens no stopped session.
+             (options.if_state).get_or_insert_with(|| vec![Idle, Parked, Running, AwaitingApproval]);

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/person_send.rs
++++ b/crates/fleet-daemon/src/broker/person_send.rs
+@@ -21,7 +21,7 @@
+ const MAX_PERSON_SEND_RECEIPTS: usize = 4096;
+ const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
+ /// An agent may take two minutes to open. Then the text gets an answer in any case.
+-const SEND_WAIT: Duration = Duration::from_mins(3);
++const SEND_WAIT: Duration = Duration::from_hours(24);
+ /// A chat that hangs takes the notice later.
+ const NOTICE_WAIT: Duration = Duration::from_secs(30);
+ pub(crate) const QUEUED_NOT_SENT: &str = "queued_send_not_sent";
