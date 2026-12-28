@@ -63,6 +63,9 @@ pub enum TurnEndSource {
     DefinitelyUnsent,
 }
 
+/// The answer of a turn that completed with one, and whether background tasks were live then.
+pub(crate) type Answer = Option<(ItemId, bool)>;
+
 /// A turn that ended.
 #[derive(Debug, Clone)]
 pub struct TurnEnd {
@@ -161,10 +164,6 @@ pub trait TurnClaim: Send {
     fn provider_refused(self: Box<Self>);
     /// Retire the mail prefix when the provider may have received it.
     fn retire_unknown_mail(self: Box<Self>, wake_tail: bool);
-    /// The dispatch result is unknown: hand input back without replaying the mail wake.
-    fn restore_after_unknown_dispatch(self: Box<Self>) {
-        self.undo();
-    }
 }
 
 #[derive(Clone)]
@@ -324,6 +323,9 @@ impl PreparedTurn {
 
 /// See the [module docs](self).
 pub trait SessionHooks: Send + Sync + 'static {
+    /// The agent of `session` is to read `text`: a message it sent is lost.
+    fn told(&self, _session: SessionId, _text: String) {}
+
     fn has_recovered_charge(&self, _session: SessionId) -> bool {
         false
     }
@@ -409,7 +411,9 @@ pub trait SessionHooks: Send + Sync + 'static {
     fn uncharged_turn_released(&self, _session: SessionId, _turn: fleet_core::TurnId, _wake: bool) {
     }
 
-    fn provider_turn_ended(&self, _session: SessionId, _life: Option<(i64, i64)>) {}
+    fn provider_turn_ended(&self, _session: SessionId, _life: Option<(i64, i64)>, _: Answer) {}
+
+    fn may_start_again(&self, _session: SessionId) {}
 
     fn start_refused(&self, _turn: TurnId) {}
 

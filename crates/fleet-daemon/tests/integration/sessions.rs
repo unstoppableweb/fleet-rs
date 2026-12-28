@@ -3620,6 +3620,7 @@ async fn codex_stderr() {
 }
 
 fn trace_stderr(log: &Path) -> tracing::subscriber::DefaultGuard {
+    tempfile::keep_log_lines();
     tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_env_filter("off,fleet_proc::stderr=debug")
@@ -11556,6 +11557,87 @@ async fn fork_checkpoint_scheduled_supersession_respects_the_final_cutoff() {
     }
 }
 
+#[tokio::test]
+async fn a_lost_job_is_told_until_a_turn_with_the_line_completes() {
+    use fleet_core::model::InterruptionCause;
+
+    let (observer, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let probe = || {
+        Arc::new(Probe {
+            start_observer: Some(observer.clone()),
+            ..Probe::default()
+        })
+    };
+    let first = probe();
+    let rig = rig_with(limits(4, 4), probe_registry(&first, true)).await;
+    let id = rig.create(None, None).await.id;
+    let data = serde_json::json!({"state": "intent", "since": 0});
+    let write = fleet_store::WriteCmd::AgentJob(id, "old".into(), data);
+    rig.kernel.deps.store.write(write).await.unwrap();
+    let mut next = move || {
+        let (turn, input) = starts.try_recv().expect("the agent has a start");
+        let text = format!("{:?}", input.content);
+        let lines = text
+            .matches("A background command (program unknown, job old) was lost")
+            .count();
+        (turn, lines)
+    };
+
+    first.definite_start_refusal.store(true, Ordering::Release);
+    rig.send(id, "refused").await.unwrap_err();
+    assert_eq!(next().1, 1);
+    first.definite_start_refusal.store(false, Ordering::Release);
+
+    let limited = rig.send(id, "a limit stops it").await.unwrap();
+    assert_eq!(next(), (limited, 1));
+    let notice = fleet_core::event::Notice {
+        severity: fleet_core::event::Severity::Error,
+        code: "rate_limited".into(),
+        message: "limit".into(),
+        limit: Some(fleet_core::event::LimitNotice {
+            window: "five_hour".into(),
+            percent: Some(100),
+            resets_at: None,
+            change: None,
+            kind: None,
+        }),
+        compaction: None,
+    };
+    hold_start_event(&first, id, limited).await;
+    let sink = first.sink(id);
+    sink.emit(EventKind::Notice { notice }).await.unwrap();
+    let failed = TurnOutcome::Failed {
+        message: "limit".into(),
+        retryable: false,
+    };
+    hold_end(&first, id, limited, failed).await;
+    wait::turn_ended(&rig.kernel, id, limited).await;
+    let stop = rig.kernel.sessions.get(id).await.unwrap().interrupted;
+    assert_eq!(stop.unwrap().cause, InterruptionCause::UsageLimit);
+
+    let mut events = rig.subscribe();
+    let crashed = rig.send(id, "a crash cuts it").await.unwrap();
+    assert_eq!(next(), (crashed, 1));
+    hold_start_event(&first, id, crashed).await;
+    collect_until(&mut events, |label| label.starts_with("turn_started")).await;
+    let image = fork_crash_image(&rig);
+    let second = probe();
+    let kernel = open_probe_checkpoint_image(image.path(), &second).await;
+    let rig = Rig {
+        kernel,
+        home: image,
+        cwd: rig.cwd,
+    };
+    for lines in [1, 0] {
+        let turn = rig.send(id, "it completes").await.unwrap();
+        assert_eq!(next(), (turn, lines));
+        hold_start_event(&second, id, turn).await;
+        hold_end(&second, id, turn, TurnOutcome::Completed).await;
+        wait::turn_ended(&rig.kernel, id, turn).await;
+    }
+    rig.kernel.shutdown().await;
+}
+
 fn fork_crash_image(rig: &Rig) -> TempDir {
     let home = TempDir::new().unwrap();
     let sqlite = rusqlite::Connection::open(Paths::new(rig.home.path()).db).unwrap();
@@ -15718,6 +15800,10 @@ mod leases {
         async fn open(drivers: DriverRegistry) -> Self {
             let provider = Provider::new().await;
             let rig = wt_rig_at(Limits::default(), drivers, provider.origin.clone()).await;
+            Self::with(rig, provider).await
+        }
+
+        async fn with(rig: WtRig, provider: Provider) -> Self {
             let source = Self::connect(&rig.kernel).await;
             let ctx = RequestCtx::internal();
             let create = rig.kernel.sessions.create(&ctx, full_access_claude(&rig));
@@ -17429,6 +17515,29 @@ mod leases {
         kernel.shutdown().await;
     }
 
+    /// Recovery starts right before the send and does not know the cut turns yet.
+    /// The test has one thread: recovery cannot end between the two.
+    #[tokio::test]
+    async fn slack_says_when_to_send_again_after_a_restart() {
+        let (rig, _provider) = slack_rig().await;
+        let kernel = &rig.kernel;
+        let id = slack_thread(kernel, rig.worktree).await;
+        kernel.sessions.park(id).await.unwrap();
+        let remote = kernel.remote_control();
+        remote.advance_slack_time();
+        let (ready, go) = remote.pause_slack();
+        let send = remote.deliver_slack("two", "thread", "early", "too early", || true);
+        let (reply, ()) = tokio::join!(send, async {
+            assert_eq!(ready.await.unwrap(), id);
+            kernel.hold_restart_turns();
+            go.send(()).unwrap();
+        });
+        let later = "Slack message could not be delivered. Fleet is continuing this session. \
+                     Send it again in a minute.";
+        assert_eq!(reply, Err(later));
+        kernel.shutdown().await;
+    }
+
     #[tokio::test]
     async fn slack_stops_new_chat_on_loss_of_access() {
         let (rig, provider) = slack_rig().await;
@@ -17966,7 +18075,7 @@ mod leases {
         }
 
         #[tokio::test]
-        async fn settings_restart_keeps_the_job_and_parent_stop_ends_it() {
+        async fn settings_restart_keeps_the_job_and_stop_ends_it() {
             Box::pin(exercise(Race::Restart)).await;
         }
 
@@ -18199,11 +18308,7 @@ mod leases {
                 first
             } else if matches!(race, Race::Restart) {
                 req.model = Some("fake-deep".into());
-                kernel
-                    .sessions
-                    .create_child(&person, other, req)
-                    .await
-                    .unwrap()
+                kernel.sessions.create(&person, req).await.unwrap()
             } else {
                 kernel.sessions.create(&person, req).await.unwrap()
             }
@@ -18237,7 +18342,7 @@ mod leases {
                     .is_err()
             );
             assert!(run(start(&cwd)).await.is_err());
-            let binding =
+            let _binding =
                 credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
             if let Race::Handoff(kind) = race {
                 let (queued, release) = kernel.sessions.close_pauses().job_reply.arm(owner);
@@ -18322,7 +18427,7 @@ mod leases {
                     let refusal = kernel.handle(&agent, park()).await.unwrap_err().message;
                     assert!(!refusal.contains("--stop"), "{refusal}");
                     for part in [
-                        &job.id[..],
+                        &format!("{} (cat)", job.id)[..],
                         "retry",
                         "time limit, Fleet tries to stop the job",
                         "whole session",
@@ -18372,21 +18477,9 @@ mod leases {
                             .message
                             .contains(&job.id)
                     );
-                    drop(binding);
-                    let _parent = credentials.bind_process(
-                        pid,
-                        start_time,
-                        other,
-                        PermissionMode::FullAccess,
-                    );
-                    agent.caller = Caller::Session(SessionCaller {
-                        session: Some(other),
-                        harness: Some(root),
-                        evidence: Evidence::Tree,
-                    });
                     kernel
                         .handle(
-                            &agent,
+                            &person,
                             RequestBody::StopSession {
                                 id: owner,
                                 scope: StopScope::Session,
@@ -18422,6 +18515,7 @@ mod leases {
                             ids.push(id);
                         }
                         let log = home.path().join("timer");
+                        tempfile::keep_log_lines();
                         let _guard = tracing::subscriber::set_default(
                             tracing_subscriber::fmt()
                                 .with_ansi(false)
@@ -18595,6 +18689,288 @@ mod leases {
                 }
                 assert!(error.message.contains("access changed"), "{error}");
             }
+            kernel.shutdown().await;
+        }
+
+        async fn texts(rig: &WtRig, owner: SessionId) -> Vec<String> {
+            let page = PageRequest::first(50);
+            let page = rig.kernel.sessions.transcript(owner, page).await.unwrap();
+            let text = |item: fleet_core::event::Item| match item.body {
+                ItemBody::Message {
+                    role: Role::User,
+                    content,
+                } => Some(format!("{content:?}")),
+                _ => None,
+            };
+            page.items.into_iter().filter_map(text).collect()
+        }
+
+        #[tokio::test]
+        async fn a_session_reads_once_at_its_next_turn_which_jobs_a_restart_took() {
+            let (_home, mut rig, owner) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let credentials = &rig.kernel.deps.credentials;
+            let _binding =
+                credentials.bind_process(pid, start_time, owner, PermissionMode::FullAccess);
+            let mut agent = RequestCtx::internal();
+            agent.caller = Caller::Session(SessionCaller {
+                session: Some(owner),
+                harness: Some(ProcessIdentity { pid, start_time }),
+                evidence: Evidence::Tree,
+            });
+            let mut fifo = Command::new("/usr/bin/mkfifo");
+            assert!(fifo.arg(rig.path.join("gate")).status().unwrap().success());
+            let start = BackgroundCommand::Start {
+                argv: ["/usr/bin/env", "TOKEN=hidden", "/bin/cat", "gate"]
+                    .map(String::from)
+                    .into(),
+                cwd: rig.path.clone(),
+                path: None,
+                timeout: None,
+            };
+            let job = rig.kernel.run_background_command(&agent, start).await;
+            let job = job.unwrap().id;
+            let store = rig.kernel.deps.store.clone();
+            let ended = serde_json::json!({"state": "finished", "cause": "exit"});
+            for (id, end) in [("crashed", None), ("ended", Some(ended))] {
+                let intent = serde_json::json!({"state": "intent", "program": "make"});
+                for data in std::iter::once(intent).chain(end) {
+                    let write = fleet_store::WriteCmd::AgentJob(owner, id.into(), data);
+                    store.write(write).await.unwrap();
+                }
+            }
+            drop(store);
+
+            // The line waits for a turn over two restarts, and is not repeated by a third one.
+            for (n, restarts) in [2, 0, 1].into_iter().enumerate() {
+                for _ in 0..restarts {
+                    rig.kernel = reopen_slack(&rig.kernel, fake(FakeConfig::default())).await;
+                    // Returns when the worktrees are loaded.
+                    rig.kernel.worktrees.refresh(Vec::new()).await.unwrap();
+                    assert_eq!(texts(&rig, owner).await.len(), n);
+                }
+                let mut events = (rig.kernel.bus())
+                    .subscribe(SubscriptionFilter::default(), None)
+                    .unwrap();
+                let (sessions, person) = (&rig.kernel.sessions, hold_person());
+                let turn = sessions.send_turn(&person, owner, TurnInput::text("go on"));
+                turn.await.unwrap();
+                collect_until(&mut events, |label| label == "turn_ended:completed").await;
+                let read = &texts(&rig, owner).await[n];
+                assert!(read.contains("go on"), "{read}");
+                for part in [
+                    &*format!(
+                        "A background command (cat, job {job}) was lost at a restart of Fleet"
+                    ),
+                    "Fleet stopped it for a restart.",
+                    "A background command (make, job crashed) was lost at a restart of Fleet",
+                    "It can still run",
+                    "Fleet does not start it again.",
+                ] {
+                    assert_eq!(read.contains(part), n == 0, "{part}: {read}");
+                }
+                assert!(
+                    !read.contains("job ended") && !read.contains("hidden"),
+                    "{read}"
+                );
+            }
+            rig.kernel.shutdown().await;
+        }
+
+        fn agent_of(kernel: &Kernel, id: SessionId) -> (impl Sized + use<>, RequestCtx) {
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let mut ctx = RequestCtx::internal();
+            ctx.caller = Caller::Session(SessionCaller {
+                session: Some(id),
+                harness: Some(ProcessIdentity { pid, start_time }),
+                evidence: Evidence::Tree,
+            });
+            let (credentials, mode) = (&kernel.deps.credentials, PermissionMode::FullAccess);
+            (credentials.bind_process(pid, start_time, id, mode), ctx)
+        }
+
+        fn start_true(cwd: &Path) -> BackgroundCommand {
+            BackgroundCommand::Start {
+                argv: vec!["/usr/bin/true".into()],
+                cwd: cwd.into(),
+                path: None,
+                timeout: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn only_a_top_level_session_without_outside_input_starts_a_job() {
+            let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let kernel = &rig.kernel;
+            let mut req = rig.create_in_worktree(None);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let sessions = &kernel.sessions;
+            let person = RequestCtx::internal();
+            let child = sessions.create_child(&person, owner, req);
+            let child = child.await.unwrap().id;
+            let command = || RequestBody::BackgroundCommand(start_true(&rig.path));
+            let legacy = |session| {
+                let argv = vec!["/usr/bin/true".into()];
+                let action = Start { argv };
+                RequestBody::BackgroundJob { session, action }
+            };
+            let refused = async |ctx: &RequestCtx, body, part: &str| {
+                let error = kernel.handle(ctx, body).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Unauthorized);
+                assert!(error.message.contains(part), "{error}");
+            };
+            let binding = agent_of(kernel, child);
+            refused(&binding.1, command(), "A delegate cannot").await;
+            refused(&binding.1, legacy(child), "A delegate cannot").await;
+            kernel.handle(&person, legacy(child)).await.unwrap();
+            drop(binding);
+            let (_binding, ctx) = agent_of(kernel, owner);
+            kernel.handle(&ctx, command()).await.unwrap();
+
+            // Input from outside arrives after the first check of a start.
+            let (checked, go_on) = sessions.close_pauses().job_check.arm(owner);
+            let mark = async {
+                checked.await.unwrap();
+                mark_fixture_external_root(kernel, owner).await;
+                go_on.send(()).unwrap();
+            };
+            tokio::join!(refused(&ctx, command(), "input from outside"), mark);
+            refused(&ctx, command(), "input from outside").await;
+            refused(&ctx, legacy(owner), "input from outside").await;
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_message_from_outside_waits_while_a_job_starts() {
+            let home = TempDir::new().unwrap();
+            let supervisor = Supervisor::with_config(SupervisorConfig {
+                orphans: Some(OrphanRegistry::in_run_dir(home.path()).unwrap()),
+                ..SupervisorConfig::default()
+            });
+            let provider = Provider::new().await;
+            let origin = provider.origin.clone();
+            let rig = wt_rig_with(Limits::default(), slack_read_drivers(), origin, supervisor);
+            let web = Web::with(rig.await, provider).await;
+            let (kernel, chat) = (&web.rig.kernel, web.request.chat);
+            let (_binding, agent) = agent_of(kernel, chat);
+            let run = || kernel.run_background_command(&agent, start_true(&web.rig.path));
+
+            let (starting, go_on) = kernel.sessions.close_pauses().job_start.arm(chat);
+            let message = async {
+                starting.await.unwrap();
+                let mut sent = Box::pin(web.send());
+                // It comes to the lock that the start holds, and no further.
+                while !kernel.remote_control().root_lock_contended(chat) {
+                    assert!(futures::poll!(&mut sent).is_pending());
+                    tokio::task::yield_now().await;
+                }
+                assert!(!web.marked().await);
+                go_on.send(()).unwrap();
+                sent.await
+            };
+            let both = async { tokio::join!(run(), message) };
+            let (job, sent) = tokio::time::timeout(WAIT, both).await.unwrap();
+            assert_eq!(job.unwrap().status, JobStatus::Running);
+            assert!(matches!(sent, Ok(Started(_))), "{sent:?}");
+            let refusal = run().await.unwrap_err().message;
+            assert!(refusal.contains("input from outside"), "{refusal}");
+            kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_start_that_a_lower_mode_cancels_says_so() {
+            use fleet_core::Change::Keep;
+
+            let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let sessions = &rig.kernel.sessions;
+            let (_binding, agent) = agent_of(&rig.kernel, owner);
+            let (checked, go_on) = sessions.close_pauses().job_check.arm(owner);
+            let lower = async {
+                checked.await.unwrap();
+                let mode = Some(PermissionMode::Ask);
+                let change = sessions.update_settings(owner, Keep, Keep, mode, None);
+                change.await.unwrap();
+                // The check stays paused until here. The lower mode has cancelled it.
+                drop(go_on);
+            };
+            let start = (rig.kernel).run_background_command(&agent, start_true(&rig.path));
+            let both = Box::pin(async { tokio::join!(start, lower) });
+            let (start, ()) = tokio::time::timeout(WAIT, both).await.unwrap();
+            let error = start.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unauthorized, "{error}");
+            assert!(
+                error
+                    .message
+                    .contains("Full access of this session was lowered or withdrawn")
+            );
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_supervisor_error_keeps_the_record_and_the_hold_until_the_exit() {
+            let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::FailRegistration).await;
+            let sessions = &rig.kernel.sessions;
+            let (_binding, agent) = agent_of(&rig.kernel, owner);
+            let (release, baseline) = (sessions.delay_next_job_reap(), rig.leases());
+            let start = rig
+                .kernel
+                .run_background_command(&agent, start_true(&rig.path));
+            let error = start.await;
+            assert_eq!(error.unwrap_err().code, ErrorCode::StartedCleanupPending);
+            let refusal = sessions.park(owner).await.unwrap_err().message;
+            assert!(refusal.contains("(true) prevents park"), "{refusal}");
+            let store = &rig.kernel.deps.store;
+            let warnings = || store.read(|conn| fleet_store::kv::job_warnings(conn, "agent-job:*"));
+            assert_eq!(warnings().await.unwrap().len(), 1);
+            release.send(()).unwrap();
+            rig.wait_leases(baseline).await;
+            sessions.park(owner).await.unwrap();
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_job_of_the_present_run_is_not_lost_after_the_clock_went_back() {
+            let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let (kernel, person) = (&rig.kernel, hold_person());
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let mode = PermissionMode::FullAccess;
+            let credentials = &kernel.deps.credentials;
+            let _binding = credentials.bind_process(pid, start_time, owner, mode);
+            let mut agent = RequestCtx::internal();
+            agent.caller = Caller::Session(SessionCaller {
+                session: Some(owner),
+                harness: Some(ProcessIdentity { pid, start_time }),
+                evidence: Evidence::Tree,
+            });
+            let mut fifo = Command::new("/usr/bin/mkfifo");
+            assert!(fifo.arg(rig.path.join("gate")).status().unwrap().success());
+            let start = BackgroundCommand::Start {
+                argv: vec!["/bin/cat".into(), "gate".into()],
+                cwd: rig.path.clone(),
+                path: None,
+                timeout: None,
+            };
+            let job = kernel.run_background_command(&agent, start).await.unwrap();
+            // A clock that went back gives the job a time before the start of Fleet.
+            let since = serde_json::json!({"since": 0});
+            let write = fleet_store::WriteCmd::AgentJob(owner, job.id, since);
+            assert_eq!(kernel.deps.store.write(write).await.unwrap().rows, 1);
+            let park = RequestBody::ParkSession { id: owner };
+            kernel.handle(&person, park).await.unwrap();
+            let mut events = (kernel.bus())
+                .subscribe(SubscriptionFilter::default(), None)
+                .unwrap();
+            let turn = (kernel.sessions).send_turn(&person, owner, TurnInput::text("go on"));
+            turn.await.unwrap();
+            collect_until(&mut events, |label| label == "turn_ended:completed").await;
+            let read = texts(&rig, owner).await;
+            assert!(
+                read[0].contains("go on") && !read[0].contains("was lost"),
+                "{read:?}"
+            );
             kernel.shutdown().await;
         }
 

@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail};
 use fleet_client::resolve_fleetd;
 use fleet_client::{BuildMatch, Client};
 use fleet_protocol::{
-    CallerKind, DaemonStatus, GithubAuth, GithubStatus, LeftoverReason, RateLimit,
+    CallerKind, DaemonStatus, GithubAuth, GithubStatus, LeftoverReason, RateLimit, RequestBody,
 };
 use serde::Serialize;
 
@@ -38,6 +38,15 @@ pub(crate) async fn run(ctx: &Ctx, command: DaemonCommand) -> Result<ExitCode> {
         DaemonCommand::Restart { timeout } => restart(ctx, Duration::from_secs(timeout))
             .await
             .map_err(|error| restart_error(error, &ctx.paths.home)),
+        DaemonCommand::CopyStore => {
+            ctx.client().await?.request(RequestBody::CopyStore).await?;
+            if ctx.json {
+                json(&serde_json::json!({ "status": "started" }))?;
+            } else {
+                line("started; `fleet daemon status` shows the result")?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         DaemonCommand::Limits { command } => super::limits::run(ctx, command).await,
         DaemonCommand::Settings { command } => super::settings::run(ctx, command).await,
     }
@@ -366,7 +375,7 @@ fn stale_warning(found: BuildMatch, pid: u32, daemon_build: Option<&str>) -> Opt
         _ => return None,
     };
     Some(format!(
-        "warning: fleetd (pid {pid}) is running {what}; run `fleet daemon restart` to use this version's features"
+        "warning: fleetd (pid {pid}) is running {what}; this version's features work after the person restarts Fleet"
     ))
 }
 
@@ -574,6 +583,19 @@ fn print_status(status: &DaemonStatus, home: &str) -> std::io::Result<()> {
     }
     if let Some(error) = &status.agent_build_error {
         out::line(&format!("{:<width$}  {error}", "agent builds"))?;
+    }
+    if let Some(copy) = &status.store_copy {
+        let utc = fleet_core::Timestamp::utc;
+        if let Some(path) = &copy.path {
+            let at = copy.taken_at.map(utc).unwrap_or_default();
+            let size = mib(copy.bytes.unwrap_or_default());
+            let shown = format!("{path} (store of {at}, {size:.1} MiB)");
+            out::line(&format!("{:<width$}  {shown}", "store copy"))?;
+        }
+        if let Some(reason) = &copy.failed {
+            let at = copy.failed_at.map(utc).unwrap_or_default();
+            out::line(&format!("{:<width$}  {at}: {reason}", "no new copy"))?;
+        }
     }
     Ok(())
 }
@@ -858,7 +880,7 @@ mod tests {
             older.contains("pid 7") && older.contains("predates build ids"),
             "{older}"
         );
-        assert!(older.contains("fleet daemon restart") && !older.contains('\n'));
+        assert!(older.contains("after the person restarts Fleet") && !older.contains('\n'));
         let other = stale_warning(BuildMatch::Differs, 7, Some("abc")).unwrap();
         assert!(other.contains("(abc,"), "{other}");
         assert_eq!(stale_warning(BuildMatch::Same, 7, Some("x")), None);

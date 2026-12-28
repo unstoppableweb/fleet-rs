@@ -1142,6 +1142,12 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
                 argv: vec!["true".into()],
             },
         },
+        RequestBody::BackgroundCommand(fleet_protocol::request::BackgroundCommand::Start {
+            argv: vec!["true".into()],
+            cwd: "/work".into(),
+            path: Some("/bin".into()),
+            timeout: Some(std::time::Duration::from_mins(30)),
+        }),
         RequestBody::CallSessionMcpTool(CallSessionMcpTool {
             server: "docs".parse().unwrap(),
             tool: "search".into(),
@@ -1165,6 +1171,15 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             },
             action: fleet_core::plugins::ApprovalAction::Seen,
         },
+        RequestBody::CopyStore,
+        RequestBody::RunExtension(fleet_protocol::request::RunExtension {
+            session: None,
+            action: fleet_protocol::request::ExtensionAction::Call {
+                extension: "notes".into(),
+                tool: "add".into(),
+                arguments: serde_json::Map::new(),
+            },
+        }),
     ]
 }
 
@@ -1468,6 +1483,12 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             outside_callers_limited: false,
             earlier_registry_problem: None,
             agent_build_error: None,
+            store_copy: Some(Box::new(fleet_core::store_copy::StoreCopy {
+                path: Some("/home/me/.fleet/copies/fleet.db".into()),
+                taken_at: Some(T0),
+                bytes: Some(21_000_000_000),
+                ..Default::default()
+            })),
         }),
         ResponseBody::Subscribed {
             sub: SubscriptionId(5),

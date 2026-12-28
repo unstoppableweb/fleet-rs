@@ -124,7 +124,7 @@ fn client_message(error: &ClientError) -> String {
         }
         ClientError::Disconnected(_) => format!(
             "{error}. The connection to fleetd was lost; call the tool again (it reconnects, and \
-             starts the daemon unless startup is disabled; then start fleetd first). A mutation may have been applied: check state first or reuse the idempotency_key."
+             starts the daemon unless startup is disabled; then the person must start Fleet). A mutation may have been applied: check state first or reuse the idempotency_key."
         ),
         ClientError::Timeout { .. } => format!(
             "{error}. The operation may still complete on the daemon; check state before retrying."
@@ -134,11 +134,13 @@ fn client_message(error: &ClientError) -> String {
         } => {
             format!(
                 "{error}. The running fleetd does not support usage-limit interruption filters; \
-                 update it."
+                 they work after the person restarts Fleet."
             )
         }
         ClientError::Unsupported { .. } => {
-            format!("{error}. The running fleetd is older than this MCP server; restart it.")
+            format!(
+                "{error}. The running fleetd is older than this MCP server; it works after the person restarts Fleet."
+            )
         }
         other => other.to_string(),
     }

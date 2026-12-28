@@ -99,6 +99,7 @@ async fn private_tails_survive_reap_without_trace_output() {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(std::fs::File::create(&log).unwrap())
         .finish();
+    crate::test_tempdir::keep_log_lines();
     let capture = tracing::subscriber::set_default(subscriber);
     tracing::debug!(target: "fleet_proc::stderr", "capture-ready");
     let mut jobs = rig.open();
@@ -610,6 +611,7 @@ async fn recorded_job(rig: &Rig) -> (RunningJob, fleet_store::Store, Instant) {
             owner: rig.owner,
             id: "test".into(),
         },
+        program: Some("test".into()),
         pool: rig.pool.clone(),
         store: store.clone(),
     };
@@ -635,6 +637,21 @@ async fn recorded(store: &fleet_store::Store) -> bool {
         .read(|conn| fleet_store::kv::has_prefix(conn, "agent-job:"))
         .await
         .unwrap()
+}
+
+#[test]
+fn a_record_names_only_a_program_that_is_certain() {
+    for (argv, name) in [
+        (&["./tools/make", "test"][..], Some("make")),
+        (&["/usr/bin/env", "A=1", "/opt/make", "test"], Some("make")),
+        (&["/usr/bin/env", "-u", "LANG", "make"], None),
+        (&["/usr/bin/env", "--unset=LANG", "make"], None),
+        // A program of the project can have this name.
+        (&["./env", "make"], Some("env")),
+        (&["env", "A=1", "make"], None),
+    ] {
+        assert_eq!(program_name(&args(argv)).as_deref(), name, "{argv:?}");
+    }
 }
 
 #[tokio::test]
@@ -714,7 +731,7 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
     tokio::time::advance(before_cutoff - Instant::now()).await;
     assert!(output.expires < Instant::now());
     let owner = rig.owner.0;
-    assert_eq!(rig.pool.blocking_job(owner).as_deref(), Some("test"));
+    assert_eq!(rig.pool.blocking_job(owner).as_deref(), Some("test (test)"));
     tokio::time::advance(Duration::from_millis(1)).await;
     assert!(rig.pool.blocking_job(owner).is_none());
     assert_eq!(rig.pool.slots.available_permits(), 63);
@@ -731,6 +748,7 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
             key,
             Claim {
                 agent: true,
+                program: None,
                 deadline: cutoff + LIFETIME,
                 pid: None,
                 failed: false,
@@ -743,7 +761,8 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
     drop(timeout(Duration::from_secs(5), all).await.unwrap().unwrap());
     rig.drained();
     assert!(recorded(&store).await);
-    assert!(rig.pool.blocking_job(owner).is_some());
+    // Without a certain name the text has only the ID.
+    assert_eq!(rig.pool.blocking_job(owner).as_deref(), Some("test"));
 }
 
 #[tokio::test]

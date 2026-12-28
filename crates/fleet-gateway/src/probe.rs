@@ -1309,12 +1309,10 @@ mod tests {
 
     #[tokio::test]
     async fn closed_port_is_refused() {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Bound, but it does not listen: it refuses, and nobody else gets the port.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
         let error = probe(&format!("http://127.0.0.1:{port}/"), None, SECS, 16).await;
         assert_eq!(error.unwrap_err(), ProbeError::Refused);
     }
@@ -1405,12 +1403,10 @@ mod tests {
             truncated: false,
         };
         assert!(!format!("{echoed:?}").contains(TOKEN));
-        let port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Bound, but it does not listen: it refuses, and nobody else gets the port.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
         let (tls_addr, _) = fake_with("HTTP/1.1 400 Bad Request\r\n\r\n", false).await;
         let (garbage_addr, _) = fake("not http at all\r\n\r\n").await;
         for url in [

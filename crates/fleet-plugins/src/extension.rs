@@ -80,9 +80,20 @@ struct Manifest {
 #[serde(deny_unknown_fields)]
 struct Tool {
     name: String,
-    #[serde(rename = "description")]
-    _description: String,
+    description: String,
     input_schema: TomlValue,
+}
+
+pub struct ExtensionTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Map<String, Value>,
+}
+
+impl std::fmt::Debug for ExtensionTool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExtensionTool(<redacted>)")
+    }
 }
 
 #[derive(Deserialize)]
@@ -119,14 +130,40 @@ pub fn validate_extension(
     Ok(parse_extension(files, plugin_name)?.map(|manifest| manifest.grants))
 }
 
+fn approved_tools(files: &FileMap, plugin_name: &str, grants: &[String]) -> Option<Vec<Tool>> {
+    let manifest = parse_extension(files, plugin_name).ok()??;
+    (manifest.grants == grants && grants.iter().any(|grant| grant == "tools"))
+        .then_some(manifest.tools)
+}
+
+pub(crate) fn tool_metadata(
+    files: &FileMap,
+    plugin_name: &str,
+    grants: &[String],
+) -> Option<Vec<ExtensionTool>> {
+    approved_tools(files, plugin_name, grants)?
+        .into_iter()
+        .map(|tool| {
+            let Value::Object(input_schema) = serde_json::to_value(tool.input_schema).ok()? else {
+                return None;
+            };
+            Some(ExtensionTool {
+                name: tool.name,
+                description: tool.description,
+                input_schema,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn tool_component(
     mut files: FileMap,
     plugin_name: &str,
     grants: &[String],
     tool: &str,
 ) -> Option<bytes::Bytes> {
-    let manifest = parse_extension(&files, plugin_name).ok()??;
-    if manifest.grants != grants || !manifest.tools.iter().any(|item| item.name == tool) {
+    let tools = approved_tools(&files, plugin_name, grants)?;
+    if !tools.iter().any(|item| item.name == tool) {
         return None;
     }
     files.remove(COMPONENT)

@@ -813,7 +813,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_worktree_remove",
-        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes, live sessions, waiting peer messages or a file that Git ignores directly in the main folder; ignored files in folders, and paths in Project.reuse.keep, are deleted without a refusal. With force=true waiting peer messages and uncommitted work are permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
+        description = "DESTRUCTIVE: remove a worktree and its checkout directory. Without force it is refused if there are uncommitted changes, live sessions, waiting peer messages, a file that Git ignores directly in the main folder, or a program that Fleet started before its last restart and that still works there; ignored files in folders, and paths in Project.reuse.keep, are deleted without a refusal. With force=true waiting peer messages and uncommitted work are permanently lost. Local submodule data requires force=true even after git submodule deinit. Confirm with the user before using force.",
         annotations(
             title = "Remove worktree",
             read_only_hint = false,
@@ -886,7 +886,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_session_send",
-        description = "Send a message, starting a turn when idle; attachments names files to attach by absolute path. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. Running and awaiting_approval in if_state require steer=true. Use next_turn=true to hold plain text on a busy top-level Codex or ACP session instead of steering; for a Claude session use fleet_send_message. Omit steer, attachments and idempotency_key. A held send returns status held and its turn immediately even with wait=true; do not resend. Otherwise a busy plain send returns Conflict. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. Reuse idempotency_key for the same start or queued send. A steer stores no key and can add the message again. The turn ID alone does not distinguish a start from a steer. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later. A repeated start with a known end returns its original outcome immediately; end_unknown: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.",
+        description = "Send a message, starting a turn when idle; attachments names files to attach by absolute path. Without full access, a caller cannot attach a file by path. Write the path into the text, or the person can attach the file in the app or with the CLI. An HTTP MCP client is such a caller. A parked session is resumed by it, and so is a stopped one that can resume (refused with the reason otherwise); delegate reports the session missed while it was away lead the same turn. if_state limits delivery to the listed session states, checked atomically; a mismatch returns state_mismatch and actual_state without resuming or copying attachments. steer=true adds guidance to the running turn of a Claude or Codex session, or of an ACP agent that advertises steering (one steer per turn). Other ACP agents, and the Antigravity preset, return unsupported. Running and awaiting_approval in if_state require steer=true. Use next_turn=true to hold plain text on a busy top-level Codex or ACP session instead of steering; for a Claude session use fleet_send_message. Omit steer, attachments and idempotency_key. A held send returns status held and its turn immediately even with wait=true; do not resend. Otherwise a busy plain send returns Conflict. A person's send to an idle waiting delegate can queue for a slot; it returns status queued, turn, and queue_position immediately, even with wait=true. Reuse idempotency_key for the same start or queued send. A steer stores no key and can add the message again. The turn ID alone does not distinguish a start from a steer. Otherwise with wait=true (up to timeout_s) it returns when the turn ends: outcome plus the final assistant message (truncated), or pending_approvals if the agent needs a decision (answer with fleet_session_approve). Without wait it returns the turn id immediately; use fleet_session_wait later. A repeated start with a known end returns its original outcome immediately; end_unknown: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.",
         annotations(
             title = "Send message to session",
             read_only_hint = false,
@@ -1158,6 +1158,8 @@ impl FleetMcp {
             A send whose session is deleted fails `not_found`, unless its outcome is already known. \
             Deletion removes the stored record but does not change a `sent` or `outcome_unknown` outcome. \
             A scheduled message does not answer open questions or plans. Use only text and files on disk. Fleet refuses pasted uploads. \
+            Without full access, a caller cannot attach a file by path. \
+            Write the path into the text, or the person can attach the file in the app or with the CLI. An HTTP MCP client is such a caller. \
             Set `every_s` to repeat at a fixed interval until cancelled. `at` or `in_s` sets the first due time. \
             Fleet returns `id` (sch_…), `state` (pending), `due_at` (ms since the epoch), and `revision`. \
             Use fleet_scheduled_sends to list sends. Use fleet_scheduled_update to change a send. Use fleet_scheduled_cancel to cancel a send. \
@@ -1779,7 +1781,7 @@ impl FleetMcp {
                 .has_feature(fleet_protocol::handshake::feature::SESSIONS_INTERRUPTED)
         {
             return Err(ToolError::failed(
-                "this fleetd does not track interrupted sessions; update it",
+                "this older fleetd does not track interrupted sessions; it works after the person restarts Fleet",
             ));
         }
         let filter = SessionFilter {
@@ -2240,7 +2242,7 @@ impl FleetMcp {
             .has_feature(fleet_protocol::handshake::feature::SESSIONS_INTERRUPTED)
         {
             return Err(ToolError::failed(
-                "this fleetd does not track interrupted sessions; update it",
+                "this older fleetd does not track interrupted sessions; it works after the person restarts Fleet",
             ));
         }
         let outcome = client
@@ -2394,7 +2396,7 @@ impl FleetMcp {
         {
             // An older daemon would ignore the field and answer success.
             return Err(ToolError::failed(
-                "this daemon cannot change a session's permission mode; restart fleetd after upgrading",
+                "this older daemon cannot change a session's permission mode; it works after the person restarts Fleet",
             ));
         }
         let body = RequestBody::UpdateSessionSettings {
@@ -2512,7 +2514,7 @@ impl FleetMcp {
             // An older daemon would ignore the field and apply the model to
             // the current harness.
             return Err(ToolError::failed(
-                "this daemon cannot change a session's harness; restart fleetd after upgrading",
+                "this older daemon cannot change a session's harness; it works after the person restarts Fleet",
             ));
         }
         let body = RequestBody::UpdateSessionSettings {
@@ -2573,7 +2575,7 @@ impl FleetMcp {
             .has_feature(fleet_protocol::handshake::feature::SESSION_ENDPOINT)
         {
             return Err(ToolError::failed(
-                "this daemon cannot change a session's auth; restart fleetd after upgrading",
+                "this older daemon cannot change a session's auth; it works after the person restarts Fleet",
             ));
         }
         let endpoint = match args.endpoint {
@@ -2614,7 +2616,7 @@ impl FleetMcp {
             .has_feature(fleet_protocol::handshake::feature::SCHEDULED_SENDS)
         {
             return Err(ToolError::failed(
-                "this fleetd cannot schedule sends; update it",
+                "this older fleetd cannot schedule sends; it works after the person restarts Fleet",
             ));
         }
         Ok(client)
@@ -2728,8 +2730,8 @@ impl FleetMcp {
         let (client, _lease) = self.watching(wait, budget).await?;
         if !client.can_answer_questions() {
             return Err(ToolError::invalid(
-                "this fleetd cannot take answers to questions; restart it to update, or answer \
-                 in words with fleet_session_approve and `answer`",
+                "this older fleetd cannot take answers to questions; it works after the person \
+                 restarts Fleet. Until then, answer in words with fleet_session_approve and `answer`",
             ));
         }
         let pending = pending_approvals(&client, session).await?;

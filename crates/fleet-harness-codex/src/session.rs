@@ -372,7 +372,12 @@ impl CodexSession {
         let (close_tx, close_rx) = watch::channel(None);
         let (compact_proof, compact_release) = watch::channel(None);
         let enqueue = sink.turn_enqueue_fence();
-        let mut core = Engine::new(Arc::clone(&shared), fleet_tool_names, host.is_some());
+        let mut core = Engine::new(
+            &thread_id,
+            Arc::clone(&shared),
+            fleet_tool_names,
+            host.is_some(),
+        );
         core.set_rate_limits(conn.rate_limits());
         let actor = Actor {
             build_check: build_check.clone(),
@@ -904,12 +909,14 @@ impl HarnessSession for CodexSession {
     async fn interrupt(&self) -> Result<(), HarnessError> {
         let permit = self.reserve().await?;
         let fleet = {
-            let st = self.shared.lock();
+            let mut st = self.shared.lock();
             if st.closed {
                 return Err(HarnessError::Closed);
             }
             let Some(turn) = &st.turn else { return Ok(()) };
-            turn.fleet
+            let fleet = turn.fleet;
+            st.interrupt_requested = true;
+            fleet
         };
         permit.send(Cmd::Interrupt(fleet));
         Ok(())
@@ -1804,12 +1811,17 @@ impl Actor {
                         return RpcDone::Steer(Ok(()));
                     }
                     st.attach(&given);
+                    st.pending_steers += 1;
                     conn.submit(slot, client::TURN_STEER, &params)
                 };
                 let result = match submitted {
                     Ok(submitted) => submitted.response::<Value>(timeout).await.map(|_| ()),
                     Err(err) => Err(err),
                 };
+                let mut state = shared.lock();
+                if state.turn.as_ref().is_some_and(|turn| turn.fleet == fleet) {
+                    state.pending_steers -= 1;
+                }
                 RpcDone::Steer(result)
             });
         }

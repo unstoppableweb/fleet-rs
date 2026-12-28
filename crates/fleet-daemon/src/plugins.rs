@@ -400,9 +400,9 @@ impl PluginService {
         let _ = self.sessions.set(sessions);
     }
 
-    pub(crate) fn invalidate_mcp_list(&self, id: SessionId) {
+    pub(crate) fn selection_changing(&self, id: SessionId, selection: &PluginSelection) {
         if let Some(sessions) = self.sessions.get().and_then(Weak::upgrade) {
-            sessions.invalidate_mcp_list(id);
+            sessions.selection_changing(id, selection);
         }
     }
 
@@ -826,7 +826,7 @@ impl PluginService {
             let scope = match scope.as_str() {
                 "session" => {
                     let session = SessionId::from_uuid(uuid::Uuid::from_bytes(id));
-                    self.invalidate_mcp_list(session);
+                    self.selection_changing(session, selection);
                     change.affected_sessions.push(session);
                     SelectionScope::Session(session)
                 }
@@ -1473,7 +1473,7 @@ impl PluginService {
             return Ok(());
         }
         self.validate_for_target(&record.selection, target).await?;
-        self.invalidate_mcp_list(session);
+        self.selection_changing(session, &record.selection);
         self.db
             .write(WriteCmd::PutPluginSelection {
                 scope: SelectionScope::Session(session),
@@ -1490,7 +1490,7 @@ impl PluginService {
         exists: bool,
     ) -> ServiceResult<()> {
         if let SelectionScope::Session(session) = scope {
-            self.invalidate_mcp_list(session);
+            self.selection_changing(session, &record.selection);
         }
         let write = if exists {
             WriteCmd::UpdatePluginSelection {
@@ -3121,6 +3121,19 @@ fn read_marketplace_json(file: std::fs::File) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    impl PluginService {
+        pub(crate) async fn insert_duplicate_selection(
+            &self,
+            id: SessionId,
+            record: SelectionRecord,
+        ) -> ServiceResult<()> {
+            let _guard = self.selection_lock.lock().await;
+            self.save_selection(SelectionScope::Session(id), record, false)
+                .await
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn reclaim_only_the_oldest_idle_approval_list() {
