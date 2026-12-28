@@ -2755,7 +2755,7 @@ async fn check_parked_antigravity_recovery(case: AntigravityRecoveryCase<'_>, re
 
 #[tokio::test]
 async fn idle_antigravity_delegate_without_agy_keeps_its_interruption() {
-    let reason = "agy executable not found; install agy and restart fleetd";
+    let reason = "agy executable not found; Antigravity works after agy is installed and the person restarts Fleet";
     assert_parked_antigravity_recovery(AntigravityRecoveryCase::Unavailable(reason), reason).await;
 }
 

@@ -1007,8 +1007,26 @@ pub(crate) struct PluginToggles {
     pub(crate) only: Vec<String>,
 }
 
+pub(crate) const EXT_WARNING: &str = "Extension data is temporary. A store can reopen empty.";
+pub(crate) const EXT_USAGE: &str = "Supply a tool and a JSON object or -.";
+
 #[derive(Subcommand)]
 pub(crate) enum RunCommand {
+    #[command(
+        about = "List approved extensions, list tools or call one tool through a running daemon.",
+        after_help = EXT_WARNING
+    )]
+    Ext {
+        #[arg(
+            long,
+            help = "Target session for a person. An agent must omit this option."
+        )]
+        session: Option<String>,
+        extension: Option<String>,
+        tool: Option<String>,
+        #[arg(help = "One JSON object or - for stdin (at most 1 MiB)")]
+        arguments: Option<String>,
+    },
     /// Read live GitHub data through Fleet's broker.
     Gh {
         #[command(subcommand)]
@@ -1027,8 +1045,9 @@ pub(crate) enum RunCommand {
     /// Start a command that goes on after your turn, read its result, or stop it.
     ///
     /// For a local top-level session with full access, on Linux and macOS. The command runs in
-    /// this folder, which must be in the checkout of the session, with this PATH. It takes argv,
-    /// not a shell: use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
+    /// this folder, which must be in the checkout of the session. Fleet keeps only the absolute
+    /// entries of a supplied PATH. The command takes argv, not a shell: use
+    /// `-- env FOO=1 make test`, not `-- FOO=1 make test`.
     /// No message comes at its end: read the status with --get. A restart of Fleet stops it.
     /// If Fleet says that the job may have started, do not retry. Inspect the worktree.
     BackgroundCmd {
@@ -1039,8 +1058,8 @@ pub(crate) enum RunCommand {
         #[arg(long, value_name = "ID", conflicts_with_all = ["get", "argv", "timeout"])]
         stop: Option<String>,
         /// Stop the command after this time (at most 4h).
-        #[arg(long, value_name = "DURATION", default_value = "30m")]
-        timeout: String,
+        #[arg(long, value_name = "DURATION", default_value = "30m", value_parser = job_timeout)]
+        timeout: std::time::Duration,
         #[arg(last = true, required_unless_present_any = ["get", "stop"])]
         argv: Vec<String>,
     },
@@ -1054,9 +1073,19 @@ pub(crate) enum RunCommand {
     },
 }
 
+fn job_timeout(text: &str) -> Result<std::time::Duration, String> {
+    let end = fleet_client::when::after(text, fleet_core::Timestamp(0))?;
+    let limit = std::time::Duration::from_millis(end.as_millis().unsigned_abs());
+    if limit > std::time::Duration::from_hours(4) {
+        return Err("the longest time is 4h".into());
+    }
+    Ok(limit)
+}
+
 impl std::fmt::Debug for RunCommand {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::Ext { .. } => "Ext(<redacted>)",
             Self::Gh { .. } => "Gh(<redacted>)",
             Self::Mcp { .. } => "Mcp(<redacted>)",
             Self::Tool { .. } => "Tool(<redacted>)",
@@ -2737,6 +2766,22 @@ pub(crate) struct McpArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_ext_debug_hides_the_target_and_arguments() {
+        let cli = Cli::try_parse_from([
+            "fleet",
+            "run",
+            "ext",
+            "--session",
+            "private-target",
+            "private-id",
+            "private-tool",
+            r#"{"private":true}"#,
+        ])
+        .unwrap();
+        assert!(!format!("{cli:?}").contains("private"));
+    }
 
     #[test]
     fn session_new_accepts_explicit_native_subagent_choices() {

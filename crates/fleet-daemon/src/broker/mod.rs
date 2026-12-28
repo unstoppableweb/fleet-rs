@@ -149,8 +149,8 @@ use crate::config::AgentLimits;
 use crate::error::{ServiceError, ServiceResult};
 use crate::kernel::{Deps, DriverRegistry};
 use crate::sessions::{
-    OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SessionManager, TurnEnd,
-    TurnFrom,
+    Answer, OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SessionManager,
+    TurnEnd, TurnFrom,
 };
 use crate::worktrees::WorktreeService;
 use persist::Persister;
@@ -289,7 +289,7 @@ pub(crate) struct Gates {
     pub(crate) run_tool_dispatch: crate::test_gate::Gate,
     pub(crate) run_tool_response: crate::test_gate::Gate,
     pub(crate) run_tool_entries: std::sync::atomic::AtomicUsize,
-    pub(crate) retry_reopen_checks: std::sync::atomic::AtomicUsize,
+    pub(crate) retry_checks: std::sync::atomic::AtomicUsize,
     /// A reopen, right after it marked the parent and before it loads.
     pub(crate) load: crate::test_gate::Gate,
     /// The same, before it reads the row of the parent.
@@ -303,6 +303,8 @@ pub(crate) struct Gates {
     pub(crate) late_snapshot: crate::test_gate::Gate,
     /// A notice delivery, with its entries taken, before the turn is sent.
     pub(crate) send: crate::test_gate::Gate,
+    /// A report steer has its answer; its reports are not back in the batch yet.
+    pub(crate) steer_answered: crate::test_gate::Gate,
     /// Signals when the broker spawns a peer-mail worker.
     pub(crate) mail_spawned: crate::test_gate::Gate,
     pub(crate) skip_mail_end_wake: crate::test_gate::FailOnce,
@@ -324,6 +326,7 @@ pub(crate) struct Gates {
     /// An overdue listing, after reading the dropped-report evidence.
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
+    pub(crate) background_decided: crate::test_gate::Gate,
     pub(crate) wake_probing: crate::test_gate::Gate,
     pub(crate) wake_reading: crate::test_gate::Gate,
     pub(crate) before_wake_undo: crate::test_gate::Gate,
@@ -746,16 +749,22 @@ impl SessionHooks for Hooks {
         }
     }
 
-    fn provider_turn_ended(&self, session: SessionId, life: Option<(i64, i64)>) {
+    fn provider_turn_ended(&self, session: SessionId, life: Option<(i64, i64)>, answer: Answer) {
         if let Some(inner) = self.0.upgrade() {
             inner.arm_notice(session);
+            (inner.state.lock().mail_tries.entry(session)).and_modify(|n| *n = 0);
             if inner.state.lock().mail.contains_key(&session) {
                 inner.spawn_mail(session, true);
             }
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+                run.answer = answer;
                 run.notify_wake_undo();
                 let proof = run.owned_wait?;
                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
+                if run.retry_wait.is_some() {
+                    // A retry that was cancelled in this turn could not end the run.
+                    inner.reconcile_retry(session);
+                }
                 let wait = run.background_wait.as_mut()?;
                 let same_life = life == Some((proof.key.incarnation, proof.key.life?));
                 if same_life && open {
@@ -769,6 +778,12 @@ impl SessionHooks for Hooks {
             if let Some((proof, epoch)) = check {
                 inner.spawn_due(session, epoch, Some(proof));
             }
+        }
+    }
+
+    fn may_start_again(&self, session: SessionId) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.after_idle(session);
         }
     }
 
@@ -915,6 +930,7 @@ impl SessionHooks for Hooks {
                 return;
             }
             st.away.insert(session, state::Away::Stopped);
+            st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
             st.drop_batch(session);
             inner.tell_senders(session, st.take_mail(session));
             inner.interest_changed(&st, session);

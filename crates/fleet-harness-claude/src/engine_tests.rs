@@ -503,7 +503,6 @@ async fn gate230_closed_command_queue_proves_no_turn_submitted() {
         matches!(&error, HarnessError::NotDispatched(cause) if matches!(**cause, HarnessError::Closed)),
         "{error:?}"
     );
-    // The queue ends with the start in it.
     let (sender, mut mailbox) = mpsc::channel(1);
     let _closed = session.replace_test_mailbox(sender);
     let start = session.start_turn_checked(TurnId::new(), TurnInput::text("not sent"), None);
@@ -4639,10 +4638,8 @@ async fn a_start_is_not_dispatched_only_when_the_engine_never_took_it() {
         matches!(&answer, Err(HarnessError::NotDispatched(cause)) if matches!(**cause, HarnessError::Timeout(_))),
         "{answer:?}"
     );
-
     r.shared.late_start.set(Barrier::new(2)).unwrap();
     let session = Arc::clone(&r.session);
-    // As the daemon: only what was not dispatched goes again.
     let send = tokio::spawn(async move {
         let mut answer = Err(HarnessError::Busy.not_dispatched());
         while matches!(answer, Err(HarnessError::NotDispatched(_))) {

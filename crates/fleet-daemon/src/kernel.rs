@@ -707,19 +707,14 @@ impl LocalReadGuard {
         generation: Option<u64>,
         mut write: impl FnMut(&mut Context<'_>) -> Poll<T>,
     ) -> ServiceResult<T> {
-        let origin = self.origin.clone();
-        let mut pending = None;
+        let mut origin = self
+            .origin
+            .clone()
+            .map(|(remote, root)| Kernel::root_check(remote, root));
         self.retry_guarded(caller, |guard, cx, retry| {
             let mut _lock = None;
-            if let Some((remote, root)) = &origin {
-                let check = pending.get_or_insert_with(|| {
-                    Box::pin(async {
-                        let lock = remote.root_lock(*root).await;
-                        (lock, remote.is_external_root(*root).await)
-                    })
-                });
-                let (lock, marked) = ready!(check.as_mut().poll(cx));
-                pending = None;
+            if let Some(check) = &mut origin {
+                let (lock, marked) = ready!(check(cx));
                 if marked.map_err(|_| Self::github_refused())? {
                     let message = fleet_core::pull_request::EXTERNAL_ROOT_GITHUB_REFUSAL;
                     let error = ServiceError::new(fleet_protocol::ErrorCode::Unauthorized, message);
@@ -858,6 +853,26 @@ impl Kernel {
             shutdown: self.deps.shutdown.clone(),
             epochs: None,
         })
+    }
+
+    pub(crate) fn root_check(
+        remote: Arc<crate::canopy::remote::RemoteService>,
+        root: SessionId,
+    ) -> impl FnMut(&mut Context<'_>) -> Poll<(crate::worktrees::ledger::KeyGuard, ServiceResult<bool>)>
+    {
+        let mut pending = None;
+        move |cx| {
+            let check = pending.get_or_insert_with(|| {
+                let remote = Arc::clone(&remote);
+                Box::pin(async move {
+                    let lock = remote.root_lock(root).await;
+                    (lock, remote.is_external_root(root).await)
+                })
+            });
+            let result = ready!(check.as_mut().poll(cx));
+            pending = None;
+            Poll::Ready(result)
+        }
     }
 
     pub(crate) async fn full_access_authority(

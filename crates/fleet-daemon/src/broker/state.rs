@@ -395,10 +395,13 @@ pub(crate) struct Run {
     pub(super) retries: u8,
     pub(super) capacity_progress: Option<TurnStamp>,
     pub(super) retry_sender: Option<RetrySender>,
+    pub(super) mail_slot: Option<ReservationId>,
     pub(super) pending_retry: Option<(TurnStamp, Option<CapacitySettings>, Option<RetrySender>)>,
     pub(super) retry_wait: Option<RetryWait>,
     pub(super) submitting: Option<TurnStamp>,
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
+    /// The answer of the last turn that ended, also of one that the agent started itself.
+    pub(super) answer: crate::sessions::Answer,
     pub(super) installing: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
@@ -538,10 +541,12 @@ impl Run {
             retries: 0,
             capacity_progress: None,
             retry_sender: None,
+            mail_slot: None,
             pending_retry: None,
             retry_wait: None,
             submitting: None,
             wait_completion: None,
+            answer: None,
             installing: None,
             owned_wait: None,
             failed_reports: HashSet::new(),
@@ -1487,6 +1492,8 @@ pub(crate) struct State {
     // A refusal holds the prefix through idle wakes until new mail or a person turn.
     pub(super) mail_refused: HashSet<SessionId>,
     pub(super) mail_waits: HashMap<SessionId, MailWait>,
+    /// How many times the first mail did not start its turn. Its timer waits longer each time.
+    pub(super) mail_tries: HashMap<SessionId, u32>,
     /// Parents that cannot take a notice now (see [`Away`]).
     pub(crate) away: HashMap<SessionId, Away>,
     /// The last [`Life`] handed out.
@@ -1773,10 +1780,13 @@ impl State {
         u64::try_from(held.saturating_add(extra)).is_ok_and(|n| n <= limit)
     }
 
+    /// A wake holds no text, and a delegate has one at most: it takes no place.
     pub(super) fn queue_full(&self, root: SessionId, cap: usize, replacing: bool) -> bool {
-        self.trees
-            .get(&root)
-            .is_some_and(|tree| tree.queue.len().saturating_sub(usize::from(replacing)) >= cap)
+        self.trees.get(&root).is_some_and(|tree| {
+            let full = |jobs: usize| jobs.saturating_sub(usize::from(replacing)) >= cap;
+            let other = |job: &&Job| !matches!(job, Job::Wake { .. });
+            full(tree.queue.len()) && full(tree.queue.iter().filter(other).count())
+        })
     }
 
     /// The refusal for work that would exceed the daemon-wide budget.
@@ -2421,20 +2431,14 @@ impl State {
                     attempt: current,
                     outcome,
                 },
-                MailEvidence::Adapter(submission, verdict),
+                MailEvidence::Adapter(submission, verdict)
+                | MailEvidence::Receipt(submission, verdict),
             ) if *current == submission => {
-                if outcome.is_none() || *outcome == Some(MailVerdict::Unknown) {
+                // In any order: taken wins, then unknown. Refused is only the first answer.
+                let taken = *outcome == Some(MailVerdict::Sent);
+                if outcome.is_none() || (verdict != MailVerdict::Refused && !taken) {
                     *outcome = Some(verdict);
                 }
-            }
-            (
-                MailPhase::Submitting {
-                    attempt: current,
-                    outcome,
-                },
-                MailEvidence::Receipt(submission, verdict),
-            ) if *current == submission => {
-                *outcome = Some(verdict);
             }
             _ => return false,
         }
@@ -2504,6 +2508,7 @@ impl State {
         self.queued_bytes += mail.text.len();
         queue.push_back(mail);
         self.mail_refused.remove(&to);
+        self.mail_tries.remove(&to);
         Ok(())
     }
 

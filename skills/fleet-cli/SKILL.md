@@ -97,13 +97,16 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - **`fleet run background-cmd`** (Linux and macOS) starts a command that goes on after
   your turn: `fleet run background-cmd [--timeout 2h] -- <program> [args...]`. Only a local
   top-level session with full access can use it. Run it in the folder of your own checkout.
-  - The command gets this folder and this `PATH`, no input and no shell. It has no Fleet
-    credential, so `fleet` does not work in it. Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
+  - The command gets this folder, no input and no shell. Fleet keeps only the absolute entries of
+    a supplied `PATH`. The command has no Fleet credential, so `fleet` does not work in it.
+    Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
   - Keep the ID. `--get <id>` prints the status and, after the end, the last 4 KiB of each
     stream. `--stop <id>` asks for the stop. Default limit 30 minutes, at most 4 hours.
+    A wrong time value exits 2.
   - **No message comes at the end, and nothing wakes you.** Look with `--get` in a later turn.
     For work whose end must wake you, use the background tool of your harness.
-  - A result stays for 15 minutes after the end. A restart of Fleet stops the command and
+  - A result stays for at most 15 minutes after the end, and only the last 16 of your session
+    stay. A stop of the session or a lower mode loses them. A restart of Fleet stops the command and
     loses the result. You read this at your next turn. After a crash the program can still run.
   - While it runs, Fleet does not park your session by itself.
   - Exit code 0: Fleet did the request. It does not say that the command was successful.
@@ -335,6 +338,34 @@ Exit codes for `fleet run gh`:
 - `75`: quota stop. Wait until the UTC reset or retry time on stderr.
 - `76`: the head changed or a page contains data for different heads. Discard the read and request a new view.
 
+## List extensions and call a tool
+
+The daemon does not yet offer this method. A valid command exits `3`.
+Use one running Linux or macOS daemon with extension support. Fleet does not
+start a daemon, change homes, switch to MCP or repeat the call.
+Extension data is temporary. A store can reopen empty.
+
+- `fleet run ext` lists approved extension IDs. An empty list is a success.
+- `fleet run ext probe` lists tool names, descriptions and input schemas.
+- `fleet run ext probe read '{}'` calls one tool. Supply one JSON object
+  of at most 1 MiB. Use `-` for stdin. Escaping can make the request too large.
+  Use `--help` for command help. `help` can be a tool name.
+- A person adds `--session <ID>` to each form, for example
+  `fleet run ext --session <ID> probe read -`. An agent must omit it.
+  Both paths need a live local Claude session with full access, a dedicated
+  process, Fleet tools and approval for the extension.
+
+Read results on stdout. With `--json`, the object contains `extensions`,
+`tools`, or `text` and `is_error`. Each object also has `temporary: true`.
+Read the warning and diagnostics on stderr, one `{code,message}` object per
+line with `--json`. Exit `0` means success, `1` a known tool error, `2` invalid
+input, `3` unavailable or busy before execution, and `4` refusal. Exit `5`
+means the tool may have run. Do not repeat the call.
+If Fleet cannot check the answer after the call, it also exits `5`.
+This differs from a busy service before the call, which gives exit `3`.
+If Fleet cannot write the result to stdout, it reports the write failure on
+stderr and keeps the tool's exit code. Do not repeat the call in this case.
+
 ## Run a Fleet tool
 
 Use `fleet run tool <tool-name> [<arguments>]` from a live local session with Fleet tools.
@@ -416,7 +447,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 ## Ground rules
 
 - Commands that need the daemon normally start it on demand, except
-  `fleet run gh`, `fleet run tool`, `fleet run mcp`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
+  `fleet run gh`, `fleet run ext`, `fleet run tool`, `fleet run mcp`, `fleet run background-cmd`, `fleet daemon status` (exit 3 when cleanly down; exit 1 on Windows when a leftover `run/daemon.json` exists with no live daemon or verified startup marker) and `fleet daemon stop`.
 - Use the global `--no-start` or `FLEET_NO_START=1` to forbid daemon startup.
   For example, `fleet --no-start session show <session>` exits 3 if fleetd is down.
   With `--json`, stderr carries one object with `code: "daemon_not_running"` and
@@ -626,9 +657,9 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
 - `--json` works on every command: one JSON value on stdout, or JSON lines for
   streams (`fleet watch`, `--wait`, `session attach`). Prefer it when you parse.
   Human tables are for humans and change freely.
-- Exit codes except for `fleet run gh`: `0` success; `1` any failure (including a `--wait` turn that did not
+- Exit codes except for `fleet run gh` and `fleet run ext`: `0` success; `1` any failure (including a `--wait` turn that did not
   complete); `2` usage error (clap message); `3` `fleet daemon status` with no daemon (on Windows, a leftover `run/daemon.json` with no live daemon or verified startup marker exits `1`),
-  or a command that `--no-start` keeps from starting fleetd, including `fleet run tool` and `fleet run mcp`
+  or a command that `--no-start` keeps from starting fleetd, including `fleet run tool`, `fleet run mcp` and `fleet run background-cmd`
   (with a running daemon, `--no-start` refuses a restart and a foreground start with `1`);
   `4` conditional send `state_mismatch`;
   `5` the daemon lacks conditional-send options or the harness cannot steer
@@ -641,7 +672,7 @@ a PR targets a nondefault base; inspect it before changing it. Requires the
   and stdout stays empty. So does a `project rm` refused for local work. Others keep their text. Busy sends remain
   `Conflict`, exit 1, with commands to steer or wait.
   With `fleet run tool --json`, Fleet prints broker tool errors as JSON to stdout and returns exit `1`.
-  With `--no-start` and no fleetd, `fleet run tool` and `fleet run mcp` return exit `3`, and `--json` puts `daemon_not_running` on stderr.
+  With `--no-start` and no fleetd, `fleet run tool`, `fleet run mcp` and `fleet run background-cmd` return exit `3`, and `--json` puts `daemon_not_running` on stderr.
   Request errors, including `Unauthorized`, use stderr even with `--json`.
 - Account sign-in is the person's decision. fleetd refuses `fleet canopy login`,
   `fleet canopy logout`, `fleet canopy open` and `fleet mcp-server login` from an agent
@@ -913,7 +944,8 @@ is then out of reach, the send fails.
 
 Update and cancel refuse a send that is no longer pending, and so does a send that starts
 while you change it: exactly one of them wins. `--json` prints the record. Due times print
-in local time with the offset. An older fleetd answers "update it".
+in local time with the offset. An older fleetd answers that
+it works after the person restarts Fleet.
 
 When a session's turn fails on a usage or rate limit (Claude's usage-limit or
 rate-limit rejection, a Claude 429, Codex's `usageLimitExceeded` or `rateLimitExceeded`),
@@ -1074,9 +1106,11 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   **Ignored files in folders are deleted without a question, also without `--force`:** build output,
   logs, notes. Before you remove a worktree that you did not make, look with
   `git status --porcelain --ignored` in it, and save what somebody needs.
-  A program that Fleet started before its last restart (a `fleet bg` job after a crash) and that still
-  works in the folder refuses a removal, too. The message names it with its pid. Wait until it ends, or
-  tell the person. Do not stop it by its pid, and do not add `--force` on your own.
+  A removal without `--force` also refuses with proof that a program of an earlier Fleet (a `fleet bg`
+  job after a crash) still works in the folder. The proof needs Fleet's record of the process, the same
+  pid and start time, and a look at the running programs that succeeds. The message names at most five
+  such programs with their pids and counts the others. Wait until they end, or tell the person. Do not
+  stop them by their pids, and do not add `--force` on your own.
   No removal stops such a program or one of the person. When the removal goes on, its answer names up to
   five programs that still work in the folder, and the folder's new place in Fleet's trash. Fleet deletes
   the folder there, so the place is no backup. When the trash is on another disk, Fleet deletes the folder
@@ -1535,7 +1569,7 @@ fleet session answer <ses> <req> --dismiss                    # close them all u
   questions` with `delivery` and `questions[]`: `id`, `header`, `prompt`, `input` with its
   `options`, `required`, `secret`), and their answers as `decision: answers`; `fleet session
   show` lists the pending ones under the session, as above.
-- Against an older fleetd, `answer` says to restart it; `approve -m "text"` still answers in
+- Against an older fleetd, `answer` says that it works after the person restarts Fleet; `approve -m "text"` still answers in
   words (one line per question).
 
 ### Plans from the agent
@@ -1749,8 +1783,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   `--no-continue` is given. Shutdown and crash resumes wait for the worktree index if
   the daemon is still loading it. Unlike `session resume`, it reports `resumed`, `continued`,
   `queued` and `failed` ids. It exits non-zero if any resume failed. IDs are full `ses_...` ids.
-  These commands require a `fleetd` that advertises `sessions.interrupted`; update it if the CLI
-  reports that the feature is missing.
+  These commands require a `fleetd` that advertises `sessions.interrupted`. If the CLI
+  reports that the feature is missing, they work after the person restarts Fleet.
   `--cause` (`shutdown`, `crash` or `usage-limit`) filters `list`, `resume` and `dismiss`. With
   `--all`, it selects only sessions with that cause; an id with another cause fails, and the
   command exits 1. It needs a `fleetd` that advertises `sessions.usage_limited`; an older one
@@ -1922,8 +1956,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   `--no-endpoint`, `--speed` or `--mode`. Requires `fleetd` feature `session.handoff`;
   an older daemon is refused locally (it would apply `--model` to the current harness).
   `--force` also requires `session.handoff_named_force`; without it the force is refused
-  before anything is sent ("this daemon cannot limit a force to the tasks you name; restart
-  fleetd after upgrading"), since an older daemon could stop work nobody was shown.
+  before anything is sent ("this older daemon cannot limit a force to the tasks you name; it
+  works after the person restarts Fleet"), since an older daemon could stop work nobody was shown.
 - `fleet session commands <ses>` lists the skills and slash commands the session offers
   (`$name` on Codex). Right after creation it may say "(still discovering)": the agent
   reports them once it has started. Codex lists enabled plugin commands as

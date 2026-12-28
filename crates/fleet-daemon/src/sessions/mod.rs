@@ -128,7 +128,7 @@ use crate::worktrees::WorktreeService;
 use actor::{CallError, CloseCmd, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
 use env::Env;
-pub(crate) use hooks::OwnedEnd;
+pub(crate) use hooks::{Answer, OwnedEnd};
 pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
@@ -829,7 +829,7 @@ impl SessionManager {
                     if !session.state.is_live() {
                         return Ok(None);
                     }
-                    probed.try_with_authority(None, || Some(use_caller(session)))
+                    probed.try_with_authority(false, || Some(use_caller(session)))
                 })
             })
         })
@@ -2535,7 +2535,9 @@ impl SessionManager {
             let phase = live.phase();
             // An idle row can precede actor readiness. Let wakes use the actor queue.
             (!row.hidden
+                && (self.env.reopen_lines.lock().get(&id)).is_none_or(|line| line.stops == 0)
                 && row.state == SessionState::Idle
+                && !live.limited.load(Ordering::Acquire)
                 && (phase == index::Phase::Idle
                     || (allow_pending && phase != index::Phase::Closing)))
                 .then(|| live.generation.clone())

@@ -655,6 +655,8 @@ impl Inner {
             let launched =
                 self.undo_wake_locked(&mut self.state.lock(), child, attempt.reservation);
             self.launch(launched);
+            // A report that came due during this start looks again.
+            self.arm_notice(child);
         });
         if error.not_sent && error.unsent_cause != Some(crate::error::UnsentCause::WaitExpiryCheck)
         {

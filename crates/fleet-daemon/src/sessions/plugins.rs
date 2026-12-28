@@ -42,6 +42,7 @@ use sha2::{Digest, Sha256};
 
 use super::env::Env;
 use crate::credentials::{ToolBusy, ToolRetry};
+use crate::ctx::ProcessIdentity;
 use crate::error::ServiceResult;
 use crate::plugins::{Materialized, PluginLease, SelectionChange, Target};
 
@@ -78,6 +79,23 @@ pub(super) struct PluginState {
 
 impl super::SessionManager {
     #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn extension_binding(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<(ProcessIdentity, u64, SessionId)>, ToolBusy> {
+        self.env.index.try_with_live(id, |live| {
+            let Some(process) = live.try_dedicated_root()? else {
+                return Ok(None);
+            };
+            live.try_with_shown_row(|row| {
+                Ok(live
+                    .credential_generation
+                    .map(|generation| (process, generation, row.root)))
+            })
+        })
+    }
+
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn extension_scope(
         &self,
         id: SessionId,
@@ -106,6 +124,17 @@ impl super::SessionManager {
             return;
         };
         live.row.lock().harness.kind = HarnessKind::Fake;
+    }
+
+    #[cfg(all(
+        test,
+        feature = "ext-host",
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    pub(crate) fn set_extension_test_root(&self, id: SessionId, root: SessionId) {
+        if let Some(live) = self.env.index.live(id) {
+            live.row.lock().root = root;
+        }
     }
 
     pub(crate) fn invalidate_mcp_list(&self, id: SessionId) {
@@ -152,8 +181,6 @@ impl super::SessionManager {
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)], bool) -> T,
     ) -> Result<Option<T>, ToolBusy> {
         use crate::ctx::{Caller, Evidence, SessionCaller};
-        use fleet_core::model::PermissionMode::FullAccess;
-
         let Caller::Session(SessionCaller {
             session: Some(id),
             harness: Some(root),
@@ -165,15 +192,41 @@ impl super::SessionManager {
         let Some(generation) = generation else {
             return Ok(None);
         };
+        self.with_full_access_target(
+            retry,
+            (id, root, generation),
+            managed_mcp,
+            |current, opened, grant, _| {
+                self.env
+                    .deps
+                    .credentials
+                    .authority_settled(epoch)
+                    .then(|| use_caller(current, opened, grant))
+            },
+        )
+        .map(Option::flatten)
+    }
+
+    /// Proves the target only. The caller must be verified first.
+    /// Each caller must check the authority number.
+    pub(crate) fn with_full_access_target<T>(
+        &self,
+        retry: &mut ToolRetry,
+        (id, root, generation): (&SessionId, &ProcessIdentity, u64),
+        managed_mcp: bool,
+        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)], bool, &Session) -> T,
+    ) -> Result<Option<T>, ToolBusy> {
+        use fleet_core::model::PermissionMode::FullAccess;
+
         let credentials = &self.env.deps.credentials;
-        credentials.with_tool_probe(retry, caller, generation, |probed| {
+        credentials.with_bound_probe(retry, id, root, generation, |probed| {
             self.env.index.try_with_live(*id, |live| {
                 if !cfg!(any(target_os = "macos", target_os = "linux"))
                     || (managed_mcp && (!live.tool_grant || !live.fleet_tools))
                     || live.credential_generation != Some(generation)
                     || live.mode_edits_pending()
                     || live.try_autonomy()?.floor != FullAccess
-                    || !live.try_dedicated_root(*root)?
+                    || live.try_dedicated_root()? != Some(*root)
                 {
                     return Ok(None);
                 }
@@ -190,14 +243,14 @@ impl super::SessionManager {
                     {
                         return Ok(None);
                     }
-                    probed.try_with_authority(Some(epoch), || {
+                    probed.try_with_authority(true, || {
                         if live.phase() == super::index::Phase::Closing {
                             return None;
                         }
                         let opened = &live.plugins.managed_at_open;
                         Some(match selection {
-                            Some(epoch) => use_caller(*epoch, opened, live.tool_grant),
-                            None => use_caller(0, &[], live.tool_grant),
+                            Some(epoch) => use_caller(*epoch, opened, live.tool_grant, session),
+                            None => use_caller(0, &[], live.tool_grant, session),
                         })
                     })
                 })

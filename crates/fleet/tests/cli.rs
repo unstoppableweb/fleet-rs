@@ -39,6 +39,8 @@ mod mcp_stdio;
 mod no_start;
 #[path = "cli/remote.rs"]
 mod remote;
+#[path = "cli/run_ext.rs"]
+mod run_ext;
 #[path = "cli/skill_drift.rs"]
 mod skill_drift;
 #[cfg(unix)]
@@ -186,6 +188,19 @@ async fn run_gh_pr_view_output() {
             }
         }
     }
+}
+
+#[test]
+fn run_background_cmd_wrong_timeout_is_a_usage_error() {
+    let fleet = Fleet::new();
+    for value in ["soon", "0m", "5h"] {
+        let args = ["run", "background-cmd", "--timeout", value, "--", "true"];
+        let output = fleet.output(&args);
+        assert_eq!(output.status.code(), Some(2), "{value}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--timeout"), "{error}");
+    }
+    assert!(fleet.daemon_pid().is_none());
 }
 
 #[tokio::test]
@@ -4099,7 +4114,7 @@ async fn run_with_scripted_daemon<T>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let serve = async move {
+    let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
         let mut peer = Framed::new(stream, ServerCodec::pre_auth(Codec::MessagePack));
         let ClientMessage::Hello(hello) = peer.next().await.unwrap().unwrap().unwrap() else {
@@ -4145,6 +4160,10 @@ async fn run_with_scripted_daemon<T>(
     })
     .await
     .unwrap();
+    assert_eq!(
+        listener.into_std().unwrap().accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     output
 }
 
@@ -6651,7 +6670,7 @@ async fn approval_copies_on_an_older_daemon() {
     let mut old = fleet_protocol::Manifest::current();
     old.features
         .retain(|name| name != "extensions.copies" && name != "extensions.approval_snapshot");
-    let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the owner restarts Fleet.";
+    let notice = "The running Fleet daemon is older than this command and cannot list switched-off copies. They show after the person restarts Fleet.";
     let project = fleet_core::ProjectId::new();
     let id = project.to_string();
     let args = ["project", "plugins", &id, "--disable-extension", "notes"];
