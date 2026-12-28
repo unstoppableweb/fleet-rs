@@ -1134,6 +1134,42 @@ async fn service_discovery_checks_selection_and_never_starts_a_worker() {
 }
 
 #[tokio::test]
+async fn service_returns_the_same_refusal_before_install_and_without_approval() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    rig.call(&ctx).await.unwrap();
+    let output = rig.dir.path().join("audit.jsonl");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&output).unwrap())
+        .json()
+        .finish();
+    test_tempdir::keep_log_lines();
+    let capture = tracing::subscriber::set_default(subscriber);
+    let absent = rig.run(&ctx, probe_call()).await;
+    install_probe(&rig).await;
+    rig.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
+        .await;
+    let unapproved = rig.run(&ctx, probe_call()).await;
+    drop(capture);
+    assert_eq!(json!(absent), json!({"kind":"refused"}));
+    assert_eq!(json!(unapproved), json!(absent));
+    let audit: Vec<_> = fs::read_to_string(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| {
+            entry["target"] == "fleet::audit" && entry["fields"]["message"] == "run_extension"
+        })
+        .map(|mut entry| entry["fields"].take())
+        .collect();
+    let fields = json!({
+        "message":"run_extension", "caller":"session", "phase":"call", "result":"refused"
+    });
+    assert_eq!(audit, [fields.clone(), fields]);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
 async fn service_audits_results_without_input_or_unchecked_names() {
     let rig = approved().await;
     install_probe(&rig).await;
