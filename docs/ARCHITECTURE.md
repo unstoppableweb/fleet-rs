@@ -5619,7 +5619,9 @@ updates instead:
   (`submodule_data`): a submodule folder that holds anything or that Fleet cannot read, or
   a `modules` in the registration that holds anything or is a link. Fleet fills no submodule,
   and no Git command names a file in such a folder. The refusal names the folder.
-  It repeats the submodule check after the final status, directly before the move.
+  The list of marked files, which stands directly before each such status, also names these
+  folders. The last look into them is the last step before the move. For a checkout on a branch,
+  no Git call stands between the final status and the move: such a call can wait for a free slot.
   Removal, recycle and reuse refuse a file that Git ignores directly in the checkout,
   but not a folder, a link, `.DS_Store` or a `reuse.keep` path (`refuse_ignored_files`).
   A removal looks again directly before the final status, a reuse directly before the reset.
@@ -5759,8 +5761,8 @@ updates instead:
   7. The reset: on Windows, acquire the mirror lock first, re-prove ownership,
      run a locked pre-reset holder sweep, run the reset steps under the held
      lock, and run a locked post-reset holder sweep before dropping the lock
-     and marking the row `Ready`. Without force, `check_reset` looks at files and
-     commits again first and refuses new work. Then quit any in-progress
+     and marking the row `Ready`. Without force, `check_reset` looks at files,
+     commits and submodules again first and refuses new work. Then quit any in-progress
      operation (only with force). In each mode, disable a sparse checkout and
      delete the admin dir's `config.worktree` and `info/sparse-checkout`
      (per-worktree state `switch` keeps), `switch` (`--discard-changes` only with

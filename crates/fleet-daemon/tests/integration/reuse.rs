@@ -485,6 +485,64 @@ async fn reuse_and_its_retry_keep_new_work() -> TestResult {
     Ok(())
 }
 
+/// A program that the reuse stops commits a submodule, after the preflight. The
+/// status is clean, and `git clean` would delete the files in the folder.
+#[tokio::test]
+async fn a_late_submodule_refuses_a_reuse_and_the_worktree_can_be_removed() -> TestResult {
+    let env = Env::new(false, false).await?;
+    let project = env.project().await?;
+    let svc = &env.kernel.worktrees;
+    let wt = env.worktree(project.id).await?;
+    let path = &wt.path;
+    let admin = git_admin(path)?;
+    let link = format!("160000,{},child", git(path, &["rev-parse", "HEAD"])?);
+    git(path, &["update-index", "--add", "--cacheinfo", &link])?;
+    git(path, &["commit", "-qm", "submodule"])?;
+    git(path, &["branch", "late"])?;
+    std::fs::copy(admin.join("index"), admin.join("index.late"))?;
+    git(path, &["reset", "-q", "--hard", "HEAD~1"])?;
+    std::fs::create_dir(path.join("child"))?;
+    svc.recycle(wt.id, true, false).await?;
+    let (up, a) = (env.root.join("up"), admin.display());
+    let head = format!("echo \"ref: refs/heads/late\" > \"{a}/HEAD\"");
+    let save =
+        format!("(cd /; mv \"{a}/index.late\" \"{a}/index\"); {head}; echo mine > child/note");
+    let script = format!(
+        "trap '{save}; exit' TERM; : > {}; sleep 60 & wait",
+        up.display()
+    );
+    let _saves = holder(path, &script)?;
+    tokio::time::timeout(WAIT, async {
+        while !up.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let mut request = reuse_request(project.id, Some(wt.id), "first");
+    let refused = svc
+        .reuse(&Env::ctx(), reuse_origin(), request.clone())
+        .await;
+    let text = refused.expect_err("a late submodule").message;
+    assert!(text.contains("does not support submodules"), "{text}");
+    assert_eq!(std::fs::read(path.join("child/note"))?, b"mine\n");
+    let rows = svc.list(Some(project.id), PageRequest::default()).await?;
+    let failed = &rows.items[0].worktree;
+    assert_eq!(failed.state, WorktreeState::Failed { reason: text });
+    // No reuse takes it, also not with force. A removal can.
+    request.worktree = Some(failed.id);
+    request.force = true;
+    let refused = svc.reuse(&Env::ctx(), reuse_origin(), request).await;
+    let text = refused.expect_err("force").message;
+    assert!(text.contains("does not support submodules"), "{text}");
+    let kept = svc.remove(failed.id, false).await;
+    let kept = kept.expect_err("files in the folder").message;
+    assert!(kept.contains("/child. Move its files out"), "{kept}");
+    assert_eq!(std::fs::read(path.join("child/note"))?, b"mine\n");
+    svc.remove(failed.id, true).await?;
+    assert!(!path.exists());
+    Ok(())
+}
+
 /// A removal after a failed reuse was interrupted: that ends each retry.
 #[tokio::test]
 async fn reuse_refuses_a_row_that_failed_in_another_way() -> TestResult {
