@@ -11893,8 +11893,8 @@ one caller kind to one session ID, process identity and live generation.
 
 | Check | Rule |
 | --- | --- |
-| Local person | Only `Caller::Person` can select a target. Require an explicit session. Read its live generation from the daemon. Do not issue or accept an agent credential as proof for the person. |
-| Agent | Require the peer process tree and the current credential to identify the same session. Refuse any explicit target, even the agent's own ID. |
+| Local person | Require `Caller::Person`, a direct GUI or CLI client, and the local daemon proof without a session claim. An inherited proof does not qualify here, even on a nested daemon. Require an explicit session. Read its live generation from the daemon. |
+| Agent | Require the CLI, the peer process tree and the current credential for the same session. Refuse any explicit target, even the agent's own ID. |
 | Claude only | Require a live Claude session for both caller kinds. A single process binding does not qualify another harness. |
 | Target | Require a dedicated process, full access, no pending mode change and a Fleet tool grant. Refuse internal, remote and unverified callers. |
 | Local input | Bind the session root. As for GitHub reads, refuse a root with hosted input or an unknown origin. This rule also applies to a person's target. |
@@ -11908,7 +11908,9 @@ If the target still qualifies but the authority check cannot finish, return
 `Busy` before the call or `ReplyBusy` after it. Do not repeat a sent call.
 Check the root mark under the same lock that orders hosted input. Keep the
 lock for one nonblocking action. If the action must wait, release the lock
-and check the mark again on wake. A delegate uses its session root, not its
+and check the mark again on wake. Limit the wait to three seconds from the
+first root wait or the request deadline, whichever comes first. A pending
+poll does not restart the timer. A delegate uses its session root, not its
 own ID. A fork keeps an inherited mark.
 The check reads but does not change stored approvals.
 It can create a scope in the live session. Only the scope number, not a new
@@ -11986,16 +11988,19 @@ approval after withdrawal also gets a new, empty store.
 The daemon checks the caller and the scope when it writes the first byte of
 `open` or `invoke` and again when it accepts the tool reply. Start the
 three-second exchange clock after the first guarded write. A wait for the
-root lock uses the request deadline, not the worker clock. A lower permission
-mode blocks the reply but does not close the store. The daemon never repeats
-a sent call.
+root lock uses the earlier root or request deadline, not the worker clock.
+A lower permission mode blocks the reply but does not close the store. The
+daemon never repeats a sent call.
 
 Return tool text with a flag for a tool error. Use fixed text for a trap or
 an oversized reply. Mark data as temporary. After the first `invoke` byte,
 report an unknown result if the caller loses permission or the reply is
 missing or invalid. Distinguish a busy reply check from a busy admission.
-Audit the caller kind, session, phase and result. Do not log input, output,
-credentials or unchecked names.
+Write one final audit record when the caller gets the answer or Fleet gives
+up the request. Record a discarded answer as abandoned, not delivered.
+Include the caller kind, phase and result. Include a session ID only after
+admission proves the target. Do not log input, output, credentials or
+unchecked names.
 
 Keep up to four stores per worker in order of last use. Close retired stores
 first. For a fifth session, close the least recently used store under the
@@ -12017,8 +12022,8 @@ hold dispatch or use the queue deadline.
 If a caller lock stays busy for 50 ms or a change to the authority number
 prevents a decision, do not report a permission failure. Before the first
 byte of `invoke`, return `Busy, try again`. At the reply check, discard the
-reply and report that the check was busy and the call may have run. Do the
-same if that check times out. Do not send the call again.
+reply and report that the call may have run and Fleet could not check the
+answer. Do the same if that check times out. Do not send the call again.
 
 An end notice clears the worker and its stores from dispatch, even when idle.
 Dispatch also checks for an end before reuse and after each call. A late notice

@@ -10,8 +10,7 @@ impl Kernel {
         ctx: &RequestCtx,
         request: RunExtension,
         received: Instant,
-    ) -> Outcome {
-        let session = ctx.caller.session().copied().or(request.session);
+    ) -> (Outcome, Audit) {
         let list = matches!(request.action, Action::List);
         let (phase, name, tool, args) = match request.action {
             Action::List => ("list", "probe".into(), None, json!({})),
@@ -22,6 +21,12 @@ impl Kernel {
                 arguments,
             } => ("call", extension, Some(tool), Value::Object(arguments)),
         };
+        let mut audit = Audit {
+            caller: ctx.caller.kind(),
+            session: None,
+            phase,
+            result: "abandoned",
+        };
         let target = self
             .extension_target_at(ctx, request.session, received, tool.is_none())
             .await;
@@ -31,6 +36,7 @@ impl Kernel {
             Ok(target) => self
                 .admit_package(ctx, target, &name, tool, &args, Self::pinned)
                 .await
+                .inspect(|_| audit.session = Some(target.id))
                 .map_err(|error| match (error.code, error.unsent_cause) {
                     (ErrorCode::Unauthorized, _) => Outcome::Refused,
                     (ErrorCode::InvalidRequest, _) => Outcome::InvalidInput,
@@ -68,7 +74,20 @@ impl Kernel {
                 Err(error) => failure(&error),
             },
         };
-        let result = match outcome {
+        (outcome, audit)
+    }
+}
+
+pub(crate) struct Audit {
+    caller: &'static str,
+    session: Option<fleet_core::SessionId>,
+    phase: &'static str,
+    result: &'static str,
+}
+
+impl Audit {
+    pub(crate) fn delivered(mut self, outcome: &Outcome) {
+        self.result = match outcome {
             Outcome::Result { is_error: true, .. } => "tool_error",
             Outcome::Result { .. } | Outcome::Tools { .. } | Outcome::Extensions { .. } => {
                 "success"
@@ -79,8 +98,13 @@ impl Kernel {
             Outcome::InvalidInput => "invalid",
             _ => "unavailable",
         };
-        tracing::info!(target: "fleet::audit", caller = ctx.caller.kind(), ?session, phase, result, "run_extension");
-        outcome
+    }
+}
+
+impl Drop for Audit {
+    fn drop(&mut self) {
+        let session = self.session.map(tracing::field::display);
+        tracing::info!(target: "fleet::audit", caller = self.caller, session, phase = self.phase, result = self.result, "run_extension");
     }
 }
 
@@ -91,7 +115,12 @@ pub(super) fn failure(reason: &WorkerError) -> Outcome {
         WorkerError::ReplyBusy => Outcome::ReplyBusy,
         WorkerError::EarlierWorker => Outcome::EarlierWorker,
         WorkerError::Start => Outcome::StartFailed,
-        WorkerError::Refused(_) => Outcome::ComponentRefused,
+        WorkerError::Refused(reply) => match reply["error"].as_str() {
+            Some("compile" | "contract" | "import" | "instantiate") => Outcome::ComponentRefused,
+            Some("capacity") => Outcome::Busy,
+            Some("engine") => Outcome::StartFailed,
+            _ => Outcome::Unavailable,
+        },
         WorkerError::Denied { may_have_run } if !may_have_run => Outcome::Refused,
         WorkerError::Ended { may_have_run, .. } if !may_have_run => Outcome::Unavailable,
         _ => Outcome::Unknown,

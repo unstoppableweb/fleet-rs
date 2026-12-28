@@ -247,7 +247,7 @@ fn extension_output(json: bool, answer: Ext, status: u8) -> std::io::Result<Exit
         Ext::Unknown => (5, "The tool may have run. Do not repeat the call."),
         Ext::ReplyBusy => (
             5,
-            "Reply check busy. The tool may have run. Do not repeat the call.",
+            "The call may have run. The answer could not be checked. Do not repeat the call.",
         ),
         Ext::Extensions {
             extensions,
