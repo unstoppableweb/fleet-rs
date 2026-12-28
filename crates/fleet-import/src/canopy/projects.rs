@@ -303,7 +303,7 @@ fn resolve_windows_dir_with(
 }
 
 #[cfg(windows)]
-pub const WINDOWS_GIT_CONFIG_ERROR: &str = "Fleet on Windows cannot use a checkout whose own Git config has include files or core.worktree. Use a fresh clone of the project instead.";
+pub const WINDOWS_GIT_CONFIG_ERROR: &str = "Fleet on Windows cannot use a checkout whose own Git config has include files, core.worktree, or config that Git cannot read. Use a fresh clone of the project instead.";
 #[cfg(windows)]
 pub const WINDOWS_GIT_ALTERNATES_ERROR: &str = "Fleet on Windows cannot use a checkout that borrows Git objects from another folder (objects/info/alternates). Use a fresh clone of the project instead.";
 #[cfg(windows)]

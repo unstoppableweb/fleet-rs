@@ -430,7 +430,12 @@ impl GitRunner {
             call = call.env(k, v);
         }
         let tmp = std::env::temp_dir();
-        if tmp.is_dir() { call.cwd(tmp) } else { call }
+        if tmp.is_dir() {
+            let ceil = tmp.parent().unwrap_or(&tmp);
+            call = call.env("GIT_CEILING_DIRECTORIES", ceil.as_os_str());
+            call = call.cwd(tmp);
+        }
+        call
     }
 
     /// Runs a mutating call, serialised with every other mutating call on
@@ -1970,38 +1975,37 @@ mod common_tests {
     async fn list_config_stdin_parses_ignores_env_and_bounds_permit_wait() {
         let r = GitRunner::new(RunnerConfig::default());
         let t = Duration::from_secs(10);
-        let good = b"[core]\n\tbare = false\n".to_vec();
-        let ok = r.list_config_stdin(good.clone(), 65_536, t, t).await;
+        let (good, bad) = (b"[core]\n\tbare = false\n", b"[core\n\tbare = false\n");
+        let ok = r.list_config_stdin(good.to_vec(), 65_536, t, t).await;
         assert_eq!(ok.unwrap().stdout, b"core.bare\nfalse\0");
-        let bad = b"[core\n\tbare = false\n".to_vec();
-        let err = r.list_config_stdin(bad, 65_536, t, t).await;
-        let is_128 = matches!(
-            err,
+        let err = r.list_config_stdin(bad.to_vec(), 65_536, t, t).await;
+        match err {
             Err(GitError::Failed {
-                code: Some(128),
-                ..
-            })
-        );
-        assert!(is_128);
-        let call = GitRunner::list_config_stdin_call(Vec::new(), 65_536, t);
-        let cmd = r.command(&call, false);
+                code: Some(128), ..
+            }) => {}
+            other => panic!("expected exit 128, got {other:?}"),
+        }
+        let cmd = r.command(&GitRunner::list_config_stdin_call(vec![], 65_536, t), false);
         let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
         for (k, v) in GitRunner::CFG_STDIN_ENV {
             let got = envs.get(OsStr::new(k)).copied().flatten();
             assert_eq!(got, Some(OsStr::new(v)));
         }
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::write(p.join(".gitconfig"), "[core]\n\tworktree = x\n[broken\n").unwrap();
+        let tp = p.to_string_lossy();
         let kv = |k: &str, v: &str| (k.into(), v.into());
-        let extra = vec![
-            kv("GIT_CONFIG_KEY_0", "core.worktree"),
-            kv("GIT_CONFIG_VALUE_0", "x"),
-        ];
+        let mut extra = vec![kv("GIT_CONFIG_KEY_0", "core.worktree")];
+        extra.push(kv("GIT_CONFIG_VALUE_0", "x"));
+        extra.extend(["HOME", "USERPROFILE", "XDG_CONFIG_HOME"].map(|k| kv(k, &tp)));
         let busy = GitRunner::new(RunnerConfig {
             extra_env: extra,
             max_concurrency: 1,
             ..Default::default()
         });
-        let ok2 = busy.list_config_stdin(good, 65_536, t, t).await.unwrap();
-        assert_eq!(ok2.stdout, b"core.bare\nfalse\0");
+        let ok2 = busy.list_config_stdin(good.to_vec(), 65_536, t, t).await;
+        assert_eq!(ok2.unwrap().stdout, b"core.bare\nfalse\0");
         let held = busy.acquire(Priority::Interactive).await;
         let (t0, w) = (Instant::now(), Duration::from_millis(60));
         let err = busy.list_config_stdin(Vec::new(), 65_536, w, t).await;

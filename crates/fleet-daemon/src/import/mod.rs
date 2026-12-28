@@ -135,6 +135,8 @@ impl ImportService {
         source: Option<ImportSourceKind>,
         extra_roots: Vec<PathBuf>,
     ) -> ServiceResult<Vec<ImportInstall>> {
+        #[cfg(windows)]
+        source.map(Self::refuse_canopy).transpose()?;
         for root in &extra_roots {
             require_absolute(root, "import root")?;
         }
@@ -619,7 +621,8 @@ pub(crate) fn short_hash(text: &str) -> String {
     HEXLOWER.encode(&Sha256::digest(text.as_bytes())[..4])
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
+#[cfg(not(windows))]
 pub(crate) mod tests {
     #[cfg(windows)]
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1705,7 +1708,8 @@ pub(crate) mod tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod win_tests {
     use super::*;
     use crate::config::{DaemonConfig, Paths};
@@ -1723,10 +1727,9 @@ mod win_tests {
         let env = DetectEnv::from_process(vec![canopy.clone()]);
         assert_eq!(imp.detect_with(None, env.clone()).await.unwrap().len(), 0);
         let msg = "Import from Canopy is not available on Windows yet";
-        let chk = |e: ServiceError| {
-            assert_eq!(e.code, fleet_protocol::ErrorCode::Unsupported);
-            assert_eq!(e.message, msg);
-        };
+        let u = fleet_protocol::ErrorCode::Unsupported;
+        let chk = |e: ServiceError| assert_eq!((e.code, e.message.as_str()), (u, msg));
+        chk(imp.detect(Some(src), vec!["rel".into()]).await.unwrap_err());
         chk(imp.detect_with(Some(src), env).await.unwrap_err());
         chk(imp.scan(src, &canopy).await.unwrap_err());
         let (ctx, opt) = (RequestCtx::internal(), ImportOptions::default());

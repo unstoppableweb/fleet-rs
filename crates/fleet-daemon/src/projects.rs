@@ -4903,14 +4903,15 @@ mod tests {
         let repo = tmp.path().join("r");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         let canon = canonicalize_path(&repo).await.unwrap();
+        let cf = repo.join(".git/config");
         let bads = "[include]\npath = x\n|[core]\nworktree = ../w\n|[core\nbare = false\n";
         for cfg in bads.split('|') {
-            std::fs::write(repo.join(".git/config"), cfg).unwrap();
+            std::fs::write(&cf, cfg).unwrap();
             let err = git_path_for(&canon).await.unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidData);
             assert_eq!(rf(&err), Some(fleet_import::WINDOWS_GIT_CONFIG_ERROR));
         }
-        std::fs::write(repo.join(".git/config"), "[core]\nbare = false\n").unwrap();
+        std::fs::write(&cf, "# [include]\n[core]\nbare = false\n").unwrap();
         assert!(git_path_for(&canon).await.is_ok());
     }
 }
