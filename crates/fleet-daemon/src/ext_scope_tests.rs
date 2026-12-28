@@ -42,16 +42,24 @@ pub(super) static AFTER_REFUSAL: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static CALLER_READ: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::default);
 
-struct Driver(HarnessKind, FakeDriver);
+#[path = "ext_scope/socket_tests.rs"]
+mod socket;
+
+struct Driver {
+    kind: HarnessKind,
+    fake: FakeDriver,
+    pid: Mutex<Option<u32>>,
+    credential: Mutex<Option<fleet_core::session_credential::SessionCredential>>,
+}
 
 #[async_trait::async_trait]
 impl HarnessDriver for Driver {
     fn kind(&self) -> HarnessKind {
-        self.0
+        self.kind
     }
 
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
-        self.1.capabilities(agent)
+        self.fake.capabilities(agent)
     }
 
     async fn open(
@@ -59,12 +67,14 @@ impl HarnessDriver for Driver {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
-        spec.on_process.as_ref().unwrap()(std::process::id());
-        self.1.open(spec, sink).await
+        spec.on_process.as_ref().unwrap()(self.pid.lock().unwrap_or_else(std::process::id));
+        *self.credential.lock() = spec.credential.clone();
+        self.fake.open(spec, sink).await
     }
 }
 
 struct Fixture {
+    driver: Arc<Driver>,
     kernel: Arc<Kernel>,
     id: SessionId,
     entry: PluginEntry,
@@ -150,16 +160,23 @@ impl Fixture {
 
     async fn with_config(kind: HarnessKind, config: DaemonConfig) -> Self {
         let dir = test_tempdir::tempdir().unwrap();
+        let driver = Arc::new(Driver {
+            kind,
+            fake: FakeDriver::default(),
+            pid: Mutex::default(),
+            credential: Mutex::default(),
+        });
         let kernel = test_support::open(
             Paths::new(dir.path().join("home")),
             config,
-            DriverRegistry::new().with(Arc::new(Driver(kind, FakeDriver::default()))),
+            DriverRegistry::new().with(driver.clone()),
             fleet_proc::Supervisor::new(),
         )
         .await
         .unwrap();
         let entry = Self::install(&kernel, dir.path(), "notes").await;
         Self {
+            driver,
             kernel,
             id: SessionId::new(),
             entry,

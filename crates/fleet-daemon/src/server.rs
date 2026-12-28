@@ -77,6 +77,32 @@ pub(crate) use peer::ListPeer;
 pub(crate) fn test_peer(root: crate::ctx::ProcessIdentity) -> ListPeer {
     ListPeer(root, u32::MAX - 1)
 }
+#[cfg(all(
+    test,
+    feature = "ext-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+tokio::task_local! {
+    static EXTENSION_TEST_PID: Option<u32>;
+}
+
+#[cfg(all(
+    test,
+    feature = "ext-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl Server {
+    pub(crate) fn extension_test_stream(&self, pid: Option<u32>) -> Stream {
+        let (client, server) = Stream::pair().unwrap();
+        let shared = Arc::clone(&self.inner.shared);
+        let guard = ConnGuard::new(&shared.metrics);
+        let id = shared
+            .next_conn
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(EXTENSION_TEST_PID.scope(pid, conn::serve(shared, server, id, guard)));
+        client
+    }
+}
 #[cfg(any(unix, windows))]
 mod sub;
 #[cfg(windows)]

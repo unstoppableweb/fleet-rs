@@ -227,6 +227,14 @@ async fn serve_inner(
             tracing::warn!("rejecting connection from a different user");
             return;
         };
+        #[cfg(all(
+            test,
+            feature = "ext-host",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        let peer_pid = super::EXTENSION_TEST_PID
+            .try_with(|pid| *pid)
+            .unwrap_or(peer_pid);
         let mut accepted = None;
         let class = super::peer::classify_with_peer(peer_pid, me, &shared.sessions, &mut accepted);
         let (read_half, write_half) = stream.into_split();
