@@ -90,7 +90,10 @@ impl Broker {
         &self,
         (origin, account, command): (&str, &str, &str),
         (worktree, thread, message): (fleet_core::WorktreeId, &str, &str),
-    ) -> ServiceResult<(Option<crate::sessions::OwnedSend>, Option<SessionId>)> {
+    ) -> ServiceResult<(
+        Option<crate::sessions::OwnedSend>,
+        Option<(SessionId, TurnId)>,
+    )> {
         let inner = &self.inner;
         if !inner.deps.config.delegation || inner.delivery.get().is_none() {
             return Ok((None, None));
@@ -123,10 +126,7 @@ impl Broker {
             })
             .await?;
         let replay = match stored {
-            Some((chat, verdict)) => {
-                Self::claimed_turn(verdict.as_ref())?;
-                Some(chat)
-            }
+            Some((chat, verdict)) => Some((chat, Self::claimed_turn(verdict.as_ref())?)),
             None => None,
         };
         Ok((Some((binding, owner)), replay))
