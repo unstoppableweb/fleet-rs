@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2511,7 +2511,6 @@
+         self.queued_bytes += mail.text.len();
+         queue.push_back(mail);
+         self.mail_refused.remove(&to);
+-        self.mail_tries.remove(&to);
+         Ok(())
+     }
+ 

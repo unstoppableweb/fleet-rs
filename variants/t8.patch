@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -1218,7 +1218,7 @@
+                     Err(e) if e.message == crate::sessions::RESTART_REFUSAL => {
+                         return Err(ToolError::from(e).retryable());
+                     }
+-                    Err(mut e) if e.unsent_cause == Some(UnsentCause::SettingsRefused) => {
++                    Err(mut e) if false && e.unsent_cause == Some(UnsentCause::SettingsRefused) => {
+                         e.message = format!("Not sent. Send it again later. {}", e.message);
+                         return Err(ToolError::from(e).retryable());
+                     }
