@@ -103,6 +103,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   - Keep the ID. `--get <id>` prints the status and, after the end, the last 4 KiB of each
     stream. `--stop <id>` asks for the stop. Default limit 30 minutes, at most 4 hours.
     A wrong time value exits 2.
+  - If the job still runs, `--stop` prints `Stop requested` or adds `"stop_requested": true` in JSON.
   - **No message comes at the end, and nothing wakes you.** Look with `--get` in a later turn.
     For work whose end must wake you, use the background tool of your harness.
   - A result stays for at most 15 minutes after the end, and only the last 16 of your session
