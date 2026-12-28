@@ -19744,6 +19744,39 @@ async fn cutover_busy_conflict_during_settlement_holds_the_accepted_followup() {
     assert_busy_conflict_holds_followup(false).await;
 }
 
+/// The time for the tries of run 2 is over, and the run gives up its start while an own turn ends.
+/// The end of that turn is not lost, and the next message runs.
+#[tokio::test]
+async fn the_end_of_an_own_turn_is_kept_when_a_run_gives_up_its_start() {
+    let rig = Rig::new().await;
+    let busy = busy_followup_at_conflict_read(&rig, "first", false).await;
+    let (root, child, turn) = (busy.parent, busy.child, busy.provider);
+    let (read, write) = crate::sessions::BEFORE_FENCE_WRITE.arm(child);
+    let end = fleet_core::EventKind::TurnEnded {
+        turn,
+        outcome: fleet_core::event::TurnOutcome::Completed,
+        usage: None,
+    };
+    rig.probe.sink(child).emit(end).await.unwrap();
+    tokio::time::timeout(WAIT, read).await.unwrap().unwrap();
+    advance_retry_time(Duration::from_secs(6)).await;
+    busy.decide.send(()).unwrap();
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.reason.as_deref(), Some("reopen_timeout"));
+    write.send(()).unwrap();
+    rig.turn_ended(child, turn).await;
+    rig.actor_idle(child).await;
+    let over = async || (rig.kernel.broker.tree_stats(root).active == 0).then_some(());
+    wait_for("the end of run 2", over).await;
+    expiry_follow_up(&rig, root, child).await.unwrap();
+    wait_for("the next message", async || {
+        let texts = rig.user_texts(child).await;
+        (texts.last()? == "continue").then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
 #[tokio::test]
 async fn cutover_busy_conflict_retries_a_read_without_resending_the_followup() {
     assert_busy_conflict_holds_followup(true).await;
