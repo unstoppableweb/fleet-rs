@@ -106,6 +106,7 @@ pub(crate) const RETRY_EXHAUSTED_CODE: &str = "retry_exhausted";
 pub(crate) const RETRY_EXHAUSTED_TEXT: &str =
     "The provider kept refusing the turn; there are no more automatic tries.";
 pub(crate) const CAPACITY_RETRY_CODE: &str = "capacity_retry";
+pub(crate) const QUEUED_NOT_SENT: &str = "queued_send_not_sent";
 
 /// What the sender of a lost message can do; the second when the agent may have it.
 pub(crate) const NEXT_STEP: [&str; 2] = ["You can send it again.", "Look at its chat first."];
@@ -120,6 +121,7 @@ pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
             | "delivery_unknown"
             | "delegate_not_started"
             | "scheduled_send_failed"
+            | QUEUED_NOT_SENT
     )
 }
 

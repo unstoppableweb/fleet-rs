@@ -41,9 +41,11 @@ use super::state::{
 use super::{HookEvent, Inner};
 use crate::error::{ServiceError, ServiceResult};
 use crate::scheduled::{
-    CAPACITY_RETRY_CODE, RETRY_EXHAUSTED_CODE, RETRY_EXHAUSTED_TEXT, RETRY_TRIES, short_retry_delay,
+    CAPACITY_RETRY_CODE, QUEUED_NOT_SENT, RETRY_EXHAUSTED_CODE, RETRY_EXHAUSTED_TEXT, RETRY_TRIES,
+    short_retry_delay,
 };
 use crate::sessions::{OpenGrant, OwnedEnd, Reopen, ReopenId, SessionEnd, TurnEnd, TurnEndSource};
+use crate::worktrees::ledger::KeyGuard;
 
 /// Longest failure reason kept in a record, in characters.
 const MAX_REASON_CHARS: usize = 300;
@@ -60,6 +62,8 @@ pub(super) const CUT: [&str; 3] = [DAEMON_RESTARTED, "daemon_restarted_tried", "
 /// Rows read per store query while recovering; recovery pages through all.
 const RECOVERY_PAGE: u32 = 2_000;
 const UNREAD_PAGE: u32 = fleet_store::MAX_PAGE_LIMIT;
+/// How long a chat that hangs holds up the next start or notice of a queued text.
+const PLACE_LIMIT: Duration = Duration::from_secs(5);
 const REPORT_REOPEN_READ_BUDGET: Duration = Duration::from_secs(5);
 const REPORT_READ_RETRY_MIN: Duration = Duration::from_millis(100);
 const REPORT_READ_RETRY_MAX: Duration = Duration::from_secs(2);
@@ -958,6 +962,34 @@ impl Inner {
         true
     }
 
+    /// The start of a queued text and each notice of one: one at a time for each delegate.
+    pub(super) async fn start_place(&self, child: SessionId) -> Option<KeyGuard> {
+        let place = self.send_keys.lock(format!("start:{child}"));
+        tokio::time::timeout(PLACE_LIMIT, place).await.ok()
+    }
+
+    /// Shows the oldest queued text of `child` that did not go. Only the wait has a limit.
+    pub(super) async fn show_unsent(self: &Arc<Self>, child: SessionId) {
+        let inner = Arc::clone(self);
+        let write = tokio::spawn(async move {
+            let _turn = inner.send_keys.lock(format!("unsent:{child}")).await;
+            let line = {
+                let unsent = inner.unsent.lock();
+                let mut lines = unsent.iter().map(|(key, line)| (*key, line.clone()));
+                lines.find(|((id, _), _)| *id == child)
+            };
+            if let Some((key, line)) = line {
+                // A chat that closes takes nothing. A closed one does.
+                while inner.closing() && inner.sessions.is_live(child) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
+                inner.unsent.lock().remove(&key);
+            }
+        });
+        let _ = tokio::time::timeout(PLACE_LIMIT, write).await;
+    }
+
     pub(super) fn reconcile_retry(self: &Arc<Self>, child: SessionId) {
         if self.closing() {
             return;
@@ -1460,7 +1492,12 @@ impl Inner {
         }
         if delivery {
             st.senders.remove(&ev.session);
-            st.cancel_waiting_person_sends(ev.session);
+            let why = if ev.state == SessionState::Stopped {
+                "the delegate was stopped"
+            } else {
+                "the session of the delegate failed"
+            };
+            st.cancel_waiting_person_sends(ev.session, why, |_| true);
         }
         // It can no longer take notices or messages; delegates it started
         // keep running and their records stay unnotified until a reopen
@@ -2521,6 +2558,17 @@ impl Inner {
                 self.fail_unsent(child, &sender.followups);
             }
         }
+        // No slot could start a queued text of the person now: say it with the true reason.
+        let why = match record.reason.as_deref() {
+            Some("interrupted") if status == DelegationStatus::Stopped => {
+                "the turn was interrupted".into()
+            }
+            Some("background_wait_timeout") => "the wait of the delegate ran out".into(),
+            _ if status == DelegationStatus::Stopped => "the delegate was stopped".into(),
+            Some(reason) => format!("the run of the delegate ended: {reason}"),
+            None => super::state::RUN_OVER.to_owned(),
+        };
+        st.cancel_waiting_person_sends(child, &why, |_| true);
         st.waiting.remove(&child);
         st.release_slot(child);
         st.intents.remove(&child);

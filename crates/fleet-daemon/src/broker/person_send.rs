@@ -1,7 +1,9 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
+use fleet_core::event::ContentBlock;
 use fleet_core::{SessionId, TurnId};
 use fleet_protocol::SessionStateKind::{AwaitingApproval, Running};
 use fleet_protocol::request::{SendOptions, SendTurnIfBusy, TurnInput};
@@ -21,6 +23,10 @@ use crate::sessions::Activity;
 
 const MAX_PERSON_SEND_RECEIPTS: usize = 4096;
 const PERSON_SEND_REPLAY_WINDOW: Duration = Duration::from_mins(10);
+const NOT_SENT: &str = "This message was not sent. Send it again if you still want it.";
+/// How long each text waits behind one that hangs in its start.
+const BEHIND_LIMIT: Duration = Duration::from_mins(3);
+const HANGS: &str = "The message before this one still hangs, so this one was not sent.";
 const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the chat first.";
 
 pub(crate) enum PersonSendResponse {
@@ -32,15 +38,19 @@ pub(crate) enum PersonSendResponse {
 
 pub(super) struct PersonSendReceipt {
     pub(super) wake: PersonWake,
+    /// A caller read `queued`: only the chat can tell it more.
+    queued: AtomicBool,
     verdict: watch::Sender<Option<(Instant, ServiceResult<TurnId>)>>,
 }
 
 impl PersonSendReceipt {
-    fn queue_position(&self, child: SessionId, state: &super::state::State) -> Option<u32> {
+    fn queue_position(&self, child: SessionId, request: &[u8; 32], state: &State) -> Option<u32> {
         let root = state.runs.get(&child)?.rec.root;
         let position = state.trees.get(&root)?.queue.iter().position(
             |job| matches!(job, Job::Person(send) if send.receipt.wake.turn == self.wake.turn),
         )?;
+        // Another request with this key never reads `queued`.
+        (self.wake.request == *request).then(|| self.queued.store(true, Ordering::Relaxed))?;
         u32::try_from(position + 1).ok()
     }
 
@@ -76,16 +86,81 @@ pub(crate) struct PersonSend {
     options: SendOptions,
     origin: OpenOrigin,
     receipt: Arc<PersonSendReceipt>,
+    pub(super) since: tokio::time::Instant,
+    inner: Weak<Inner>,
 }
 
 impl PersonSend {
-    pub(super) fn refused(self, reason: &'static str) {
-        self.receipt
-            .remember(Err(ServiceError::conflict(reason).not_sent()));
+    pub(super) fn refused(&self, reason: &str) {
+        let reason = format!("send_cancelled: {reason}");
+        self.end(Err(ServiceError::conflict(reason).not_sent()));
+        if let Some(inner) = self.inner.upgrade() {
+            let child = self.generation.child;
+            tokio::spawn(async move {
+                let _place = inner.start_place(child).await;
+                inner.show_unsent(child).await;
+            });
+        }
+    }
+
+    fn end(&self, sent: ServiceResult<TurnId>) {
+        if let Err(error) = &sent
+            && self.receipt.queued.load(Ordering::Relaxed)
+            && let Some(inner) = self.inner.upgrade()
+        {
+            let own = error.message.strip_prefix("send_cancelled: ");
+            let why = match own {
+                None if !self.input.attachments.is_empty() => "an error at its start",
+                _ => own.unwrap_or(&error.message),
+            };
+            let first = if error.not_sent {
+                NOT_SENT
+            } else {
+                UNCONFIRMED
+            };
+            let mut line = format!("{first} Reason: {why}\n");
+            if let files @ 1.. = self.input.attachments.len() {
+                line = format!("{line}(with {files} file(s); add them again)\n");
+            }
+            for block in &self.input.content {
+                if let ContentBlock::Text { text } = block {
+                    line = line + "\n" + text;
+                }
+            }
+            let key = (self.generation.child, self.receipt.wake.turn);
+            inner.unsent.lock().insert(key, line);
+        }
+        self.receipt.remember(sent);
     }
 }
 
 impl Broker {
+    /// A stop calls this before and after the chats close. The wait is 1 second each time.
+    pub(crate) async fn end_queued_texts(&self) {
+        let inner = &self.inner;
+        inner.reservation_issuer.write().take(); // From here no new text can come in.
+        {
+            let mut st = inner.state.lock();
+            for child in st.runs.keys().copied().collect::<Vec<_>>() {
+                st.cancel_waiting_person_sends(child, "Fleet stopped", |_| true);
+            }
+        }
+        let left = || {
+            let st = inner.state.lock();
+            let texts = st.person_receipts.values();
+            let starting = texts.filter(|text| text.verdict.borrow().is_none());
+            starting.count() + inner.unsent.lock().len()
+        };
+        let saved = tokio::time::timeout(Duration::from_secs(1), async {
+            while left() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        if saved.await.is_err() && inner.closing() {
+            tracing::warn!(texts = left(), "queued texts have no notice at the stop");
+        }
+    }
+
     pub(crate) async fn claim_slack_send(
         &self,
         (origin, account, command): (&str, &str, &str),
@@ -340,7 +415,7 @@ impl Broker {
                 }
                 let position = ctx
                     .queued_turn_replies
-                    .then(|| receipt.queue_position(child, state))
+                    .then(|| receipt.queue_position(child, &fingerprint, state))
                     .flatten();
                 return Some((Arc::clone(receipt), position));
             }
@@ -448,6 +523,7 @@ impl Broker {
                                 key: digest,
                                 request: fingerprint,
                             },
+                            queued: AtomicBool::new(false),
                             verdict: watch::channel(None).0,
                         });
                         state.person_receipts.insert(key, Arc::clone(&receipt));
@@ -461,6 +537,8 @@ impl Broker {
                                 options: options.clone(),
                                 origin: ctx.caller.open_origin(),
                                 receipt: Arc::clone(&receipt),
+                                since: tokio::time::Instant::now(),
+                                inner: Arc::downgrade(inner),
                             })),
                             false,
                         );
@@ -470,7 +548,7 @@ impl Broker {
                     };
                 let position = ctx
                     .queued_turn_replies
-                    .then(|| receipt.queue_position(child, &state))
+                    .then(|| receipt.queue_position(child, &fingerprint, &state))
                     .flatten();
                 (receipt, launched, position)
             };
@@ -628,23 +706,45 @@ impl Inner {
                 .and_then(|run| ResumeAttempt::new(run, id))
         });
         let Some(attempt) = attempt.filter(|attempt| attempt.key == send.generation) else {
-            send.refused("reservation_stale");
+            send.refused(super::state::RUN_OVER);
             return;
         };
         let ctx = RequestCtx {
             cancel: self.deps.shutdown.child_token(),
             ..RequestCtx::internal()
         };
-        let sent = self
+        tokio::spawn(Arc::clone(&self).limit_behind(attempt, Arc::clone(&send.receipt)));
+        // Its notice comes before the next start and before the notices of younger texts.
+        let _place = self.start_place(child).await;
+        let sent = Arc::clone(&self)
             .send_person(
                 (&ctx, send.origin),
                 attempt,
                 Some(send.receipt.wake),
-                send.input,
+                send.input.clone(),
                 &send.options,
             )
             .await;
-        send.receipt.remember(sent);
+        send.end(sent);
+        self.show_unsent(child).await;
+    }
+
+    async fn limit_behind(self: Arc<Self>, attempt: ResumeAttempt, front: Arc<PersonSendReceipt>) {
+        let (child, began) = (attempt.key.child, tokio::time::Instant::now());
+        let tick = || tokio::time::timeout(BEHIND_LIMIT / 6, self.deps.shutdown.cancelled());
+        while tick().await.is_err() {
+            let mut st = self.state.lock();
+            let starts = st.runs.get(&child).is_some_and(|run| {
+                attempt.owns(run) && run.turn.is_none_or(|stamp| stamp.turn != front.wake.turn)
+            });
+            if !starts || matches!(&*front.verdict.borrow(), Some((_, Ok(_)))) {
+                return;
+            }
+            st.cancel_waiting_person_sends(child, HANGS, |send| {
+                send.since.max(began).elapsed() >= BEHIND_LIMIT
+            });
+            self.publish_waits(&mut st);
+        }
     }
 
     async fn send_person(
