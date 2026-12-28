@@ -27617,6 +27617,56 @@ async fn a_wait_that_ran_out_gives_the_last_complete_answer() {
     }
 }
 
+/// The end of an own turn inside a close reaches the broker after the close, but not after a stop.
+#[tokio::test]
+async fn an_own_turn_that_ends_in_a_close_gives_its_answer() {
+    for end in ["refused", "parked", "stopped"] {
+        let rig = Rig::new().await;
+        enable_cutover(&rig).await;
+        let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+        let root = rig.root().await;
+        let child = start_background(&rig, root).await;
+        clear_background(&rig, child).await;
+        // Else the session holds itself for the next own turn and refuses the park.
+        let sessions = &rig.kernel.sessions;
+        sessions.release_wait_install(child).await.unwrap();
+        let answer = || rig.inner().state.lock().runs[&child].answer;
+        let (before, stop) = (answer(), end == "stopped");
+        let handled = stop.then(|| rig.inner().gates.end.arm(child));
+        *refusal.lock() = (end == "refused").then_some(child);
+        let (closing, close) = rig.probe.close_without_exit.arm(child);
+        let own_turn = async {
+            tokio::time::timeout(WAIT, closing).await.unwrap().unwrap();
+            let turn = native_start(&rig, child).await;
+            if stop {
+                queue_peer_mail(&rig, child, "new mail");
+            }
+            say(&rig, child, turn, &TEXTS[..1]).await;
+            native_end(&rig, child, turn).await;
+            close.send(()).unwrap();
+        };
+        let closed = if stop {
+            tokio::join!(sessions.stop(child), own_turn).0
+        } else {
+            tokio::join!(sessions.park(child), own_turn).0
+        };
+        assert_eq!(closed.is_err(), end == "refused");
+        if let Some((seen, _handle)) = handled {
+            // The session is over and its run is still there: a hook shows in the answer.
+            tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
+            assert_eq!(answer(), before, "a hook came after the stop");
+            assert_eq!(mail_queue(&rig, child).len(), 0);
+        } else {
+            expire_background(&rig, child);
+            check_timeout(&rig, root, child).await;
+            let args = json!({"delegate": child});
+            let out = rig.tool(root, "fleet_delegate_output", args).await;
+            assert_eq!(out["answer"]["text"], TEXTS[0], "the close was {end}");
+        }
+        rig.kernel.shutdown().await;
+    }
+}
+
 /// If only a subagent wrote in the turn, the result has no answer. In plan mode its text is a
 /// proposed plan, which goes before other texts.
 #[tokio::test]
@@ -31075,6 +31125,57 @@ async fn call_tool(rig: &Rig, from: SessionId, name: &str, args: Value) -> (bool
     let call = host.call(ToolCallCtx::default(), name, args);
     let out = tokio::time::timeout(WAIT, call).await.unwrap();
     (out.is_error, serde_json::from_str(&out.text).unwrap())
+}
+
+/// A recipient that ends before a message is in its queue: the message is not sent. The end of
+/// another session changes nothing.
+#[tokio::test]
+async fn a_message_does_not_come_into_the_queue_of_an_ended_session() {
+    use crate::sessions::SessionHooks;
+    for case in ["next turn", "steer", "report wait", "another session"] {
+        let rig = Box::pin(Rig::new()).await;
+        Box::pin(enable_cutover(&rig)).await;
+        let target = rig.root_with("fake:chunks=1,steer=1").await;
+        let (peer, other, inner) = (rig.root().await, rig.root().await, rig.inner());
+        native_start(&rig, target).await;
+        let (sending, queue) = inner.gates.peer_sending.arm(target);
+        let (looked, go) = inner.gates.peer_conflict_read.arm(target);
+        let args = json!({"to": target, "message": "late", "next_turn": case != "steer"});
+        let call = call_tool(&rig, peer, "fleet_send_message", args);
+        let events = async {
+            let stop = |id| Box::pin(rig.kernel.sessions.stop(id));
+            mail_step("the send", sending).await.unwrap();
+            if case == "steer" {
+                stop(target).await.unwrap();
+                return drop(queue);
+            }
+            drop(queue);
+            mail_step("the look", looked).await.unwrap();
+            if case == "report wait" {
+                let (again, last) = inner.gates.peer_conflict_read.arm(target);
+                super::Hooks(Arc::downgrade(inner)).report_wait_exit(target, false);
+                drop(go);
+                mail_step("one more look", again).await.unwrap();
+                stop(target).await.unwrap();
+                return drop(last);
+            }
+            let ends = [target, other][usize::from(case == "another session")];
+            stop(ends).await.unwrap();
+            drop(go);
+        };
+        let ((refused, answer), ()) = tokio::join!(Box::pin(call), Box::pin(events));
+        let sent = case == "another session";
+        assert_eq!(refused, !sent, "{case}: {answer}");
+        if sent {
+            assert_eq!(answer["delivery"], "queued");
+        } else {
+            let error = &answer["error"]["message"];
+            assert_eq!(error, "not sent: that session has ended", "{case}");
+        }
+        assert_eq!(mail_queue(&rig, target).len(), usize::from(sent), "{case}");
+        assert_eq!(all_mail_notices(&rig, peer).await.len(), 0, "{case}");
+        Box::pin(rig.kernel.shutdown()).await;
+    }
 }
 
 /// The user texts of `id` once one has `text`, which must be there one time.

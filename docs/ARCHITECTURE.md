@@ -10499,7 +10499,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   hold the message for an eligible parked recipient.
   The `note` gives the error code. The tool returns an error and holds
   nothing if the recipient is stopped, failed, or removed, if authority or
-  launch policy blocks the request, or if the outcome is unknown. Each
+  launch policy blocks the request, or if the outcome is unknown. A session
+  that ends empties its queue one time and raises `State::terminal_epoch` under
+  the same lock. So the tool notes this number, reads the recipient, and queues
+  only if the number is still the same; else it looks again. After 8 looks the
+  message is not sent, and the sender can try again. Each
   sender may send a burst of `send_message_burst` (10) messages and then one per
   `send_message_interval` (3 s; see "Limits"). There is no per-recipient wake
   rate: each wake by `fleet_send_message` is a cold start, bounded by the
@@ -10578,6 +10582,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     The failed result keeps the answer of the delegate's last turn, if that turn
     completed with one. It can be a turn that the agent started itself. The actor
     chooses the answer and gives it to the broker at each turn end (`Run::answer`),
+    or, if the session closes at that time, after the close (`Actor::tell_own_end`),
     so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
     over and which item is the last complete answer (`WAIT_OVER`), and how to read
     it. The first line says "may be not final" when a job was listed at the end of
@@ -10640,9 +10645,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   - *Retry wait.* The daemon can retry a failed delegate turn with an HTTP
     retry hint or a Codex capacity hint. It allows up to five
     retries. A new turn from the person in the delegate session ends the wait.
-    The wait holds no tree slot. A retry that is cancelled during a turn that the
-    agent started itself ends the run after that turn (`provider_turn_ended`),
-    unless a message of the person stands in line.
+    The wait holds no tree slot. When a turn that the agent started itself ends,
+    Fleet looks again at a retry that was cancelled (`reconcile_retry`). It ends
+    the run if nothing else can go on: no turn is about to start, nothing stands
+    in line, and the session is not in a reopen.
 
     `[daemon].delegate_retries` defaults to `false` for HTTP hints.
     `[daemon].delegate_capacity_retries` defaults to `true` for Codex delegates only.
