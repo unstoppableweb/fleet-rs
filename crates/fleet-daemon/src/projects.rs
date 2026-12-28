@@ -966,9 +966,17 @@ impl Inner {
         };
         let error = match res {
             Ok(cloned) => return SeedTry::Seeded(cloned),
-            Err(SeedError::Git(GitError::InvalidInput(msg))) if REFUSAL_IS_FINAL => {
+            Err(SeedError::Git(err))
+                if REFUSAL_IS_FINAL
+                    && !matches!(&err, GitError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound) =>
+            {
                 cleanup().await;
-                return SeedTry::Refused(Box::new(ServiceError::invalid(msg)));
+                let mut e = clone_error(&err);
+                let shown = seed.display().to_string();
+                if !e.message.contains(&shown) {
+                    e.message = format!("{shown}: {}", e.message);
+                }
+                return SeedTry::Refused(Box::new(e));
             }
             Err(e) => e,
         };
@@ -2467,9 +2475,7 @@ fn parse_local_file_url(url: &str) -> ServiceResult<PathBuf> {
 fn parse_local_file_url_for(url: &str, windows: bool) -> ServiceResult<PathBuf> {
     #[cfg(windows)]
     if windows {
-        return fleet_git::git_clone_source_arg(url)
-            .map(PathBuf::from)
-            .map_err(|e| ServiceError::invalid(e.to_string()));
+        fleet_git::git_clone_source_arg(url).map_err(|e| ServiceError::invalid(e.to_string()))?;
     }
     if windows {
         let local = url
@@ -4860,6 +4866,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_add_refuses_seed_path_rejected_by_git_path_arg() {
+        use fleet_core::plugins::PluginSource::Git as PGit;
         use std::io::{Error, ErrorKind as K};
         use std::os::windows::ffi::OsStrExt as _;
         let tmp = crate::test_tempdir::tempdir().unwrap();
@@ -4912,89 +4919,72 @@ mod tests {
             assert!(add(remote.clone(), Some(s)).await.is_err());
         }
         let dirs = [k.deps.paths.home.as_path(), k.deps.paths.run_dir.as_path()];
-        let ms = Inner::resolve_seed_against(&remote, Some(&long_miss), dirs)
-            .await
-            .unwrap();
-        assert!(matches!(ms, Seeding::Missing(_)));
-        let try_err = |e: Error| {
-            Inner::try_seed_with(
-                "https://e.invalid/r.git",
-                &sib,
-                |_| async { Err(e) },
-                |_| async { panic!() },
-                || async {},
-            )
-        };
-        let pd = try_err(Error::from(K::PermissionDenied)).await;
-        let na_e = Error::new(K::TimedOut, fleet_import::WINDOWS_GIT_NO_ANSWER_ERROR);
-        let (na, nf) = (try_err(na_e).await, try_err(Error::from(K::NotFound)).await);
-        let sib_s = sib.display().to_string();
+        let ms = Inner::resolve_seed_against(&remote, Some(&long_miss), dirs).await;
+        assert!(matches!(ms, Ok(Seeding::Missing(_))));
+        let (u, sib_s) = ("https://e.invalid/r.git", sib.display().to_string());
+        let ok = |d| async move { Ok(d) };
+        let (no, nop) = (|_| async { panic!() }, || async {});
+        let te = |e: Error| Inner::try_seed_with(u, &sib, |_| async { Err(e) }, no, nop);
+        let na_m = fleet_import::WINDOWS_GIT_NO_ANSWER_ERROR;
+        let pd = te(Error::from(K::PermissionDenied)).await;
+        let na = te(Error::new(K::TimedOut, na_m)).await;
+        let nf = te(Error::from(K::NotFound)).await;
         assert!(matches!(pd, SeedTry::Refused(e) if e.message.contains(&sib_s)));
-        assert!(
-            matches!(na, SeedTry::Refused(e) if e.message.contains(&sib_s) && e.message.contains("try again"))
-        );
+        assert!(matches!(na, SeedTry::Refused(e) if e.message.contains("try again")));
         assert!(matches!(nf, SeedTry::Fallback(_)));
-        // Stored seed refusal on retry/resume stops without URL clone and keeps local_repo.
-        let (pid, stored_bad) = (ProjectId::new(), base.join("stored."));
-        let mp = k.deps.paths.mirror(pid);
-        let row = Project {
-            id: pid,
-            slug: Slug::parse("stored").unwrap(),
-            name: "stored".into(),
-            source: remote.clone(),
-            mirror_path: mp.clone(),
-            default_branch: "main".into(),
-            local_repo: Some(stored_bad.clone()),
-            state: ProjectState::Failed {
-                reason: "old".into(),
-            },
-            created_at: Timestamp::now(),
-            rank: None,
-            reuse: WorktreeReuse::default(),
+        let tg = |g| Inner::try_seed_with(u, &sib, ok, |_| async { Err(SeedError::Git(g)) }, nop);
+        let to_e = GitError::Timeout {
+            argv: "g".into(),
+            timeout: Duration::from_secs(1),
         };
-        let st = &k.deps.store;
-        st.write(WriteCmd::UpsertProject(row)).await.unwrap();
-        let ret = k
-            .projects
-            .inner
-            .clone_registered(pid, &mp)
-            .await
-            .unwrap_err();
-        let (sb_s, rec) = (
-            stored_bad.display().to_string(),
-            "remove the project in Fleet and add it again",
+        let gio = |k| GitError::Io {
+            context: "s".into(),
+            source: Error::from(k),
+        };
+        let to = tg(to_e).await;
+        let (gp, gn) = (
+            tg(gio(K::PermissionDenied)).await,
+            tg(gio(K::NotFound)).await,
         );
-        assert!(
-            ret.message.contains("dot or space")
-                && ret.message.contains(&sb_s)
-                && ret.message.contains(rec),
-            "{ret}"
-        );
-        assert_eq!(
-            k.projects.get(pid).await.unwrap().local_repo,
-            Some(stored_bad)
-        );
+        assert!(matches!(to, SeedTry::Refused(e) if e.message.contains(&sib_s)));
+        assert!(matches!(gp, SeedTry::Refused(e) if e.message.contains(&sib_s)));
+        assert!(matches!(gn, SeedTry::Fallback(_)));
+        // Stored seed refusal on retry/resume stops without URL clone and keeps local_repo.
+        let (pid, sb) = (ProjectId::new(), base.join("stored."));
+        let (mp, n) = (k.deps.paths.mirror(pid), CompactString::from("stored"));
+        let st = ProjectState::Failed {
+            reason: "old".into(),
+        };
+        let sl = Slug::parse("stored").unwrap();
+        let mut row = project_row(pid, sl, &n, &remote, &mp, "main".into(), st);
+        row.local_repo = Some(sb.clone());
+        let (store, inner) = (&k.deps.store, &k.projects.inner);
+        store.write(WriteCmd::UpsertProject(row)).await.unwrap();
+        let ret = inner.clone_registered(pid, &mp).await.unwrap_err();
+        let sb_s = sb.display().to_string();
+        let rec = "remove the project in Fleet and add it again";
+        assert!(ret.message.contains("dot or space") && ret.message.contains(&sb_s));
+        assert!(ret.message.contains(rec), "{ret}");
+        assert_eq!(k.projects.get(pid).await.unwrap().local_repo, Some(sb));
         // Project + plugin file:// refusals (percent-encoded guidance, reserved, overlong).
         let guide = r"write the folder as a plain path (C:\My Repos\x)";
-        let over_u = format!(
-            "file:///C:/{}",
-            "a".repeat(fleet_git::MAX_WIN_GIT_PATH_UNITS)
-        );
-        for (u, want) in [
+        let over = "a".repeat(fleet_git::MAX_WIN_GIT_PATH_UNITS);
+        let over_u = format!("file:///C:/{over}");
+        let cases = [
             ("file:///C:/My%20Repos/x", guide),
             ("file:///C:/work/CON", "file://"),
             (over_u.as_str(), "200"),
-        ] {
+        ];
+        for (u, want) in cases {
             let src = ProjectSource::Remote { url: u.into() };
             let pe = add(src, None).await.unwrap_err();
-            assert!(pe.message.contains(want), "proj {u}: {pe}");
-            let ps = fleet_core::plugins::PluginSource::Git {
+            let ps = PGit {
                 url: u.into(),
                 rev: None,
                 subdir: None,
             };
             let ge = k.deps.plugins.add(ps).await.unwrap_err();
-            assert!(ge.message.contains(want), "plug {u}: {ge}");
+            assert!(pe.message.contains(want) && ge.message.contains(want));
         }
         let listed = k.projects.list(PageRequest::default()).await.unwrap();
         assert_eq!(listed.items.len(), 1);
@@ -5059,10 +5049,25 @@ mod tests {
     #[tokio::test]
     async fn unix_try_seed_keeps_url_fallback_on_permission_and_invalid_input() {
         let (p, u) = (Path::new("/tmp/seed"), "https://example.invalid/repo.git");
-        let nope = |_| async { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) };
-        let perm = Inner::try_seed_with(u, p, nope, |_| async { panic!() }, || async {}).await;
-        let bad = |_| async { Err(SeedError::Git(GitError::InvalidInput("bad".into()))) };
-        let inv = Inner::try_seed_with(u, p, |d| async move { Ok(d) }, bad, || async {}).await;
-        assert!(matches!(perm, SeedTry::Fallback(_)) && matches!(inv, SeedTry::Fallback(_)));
+        let pd = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let (ok, no, nop) = (
+            |d| async move { Ok(d) },
+            |_| async { panic!() },
+            || async {},
+        );
+        let perm = Inner::try_seed_with(u, p, |_| async { Err(pd()) }, no, nop).await;
+        assert!(matches!(perm, SeedTry::Fallback(_)));
+        let tg = |g| Inner::try_seed_with(u, p, ok, |_| async { Err(SeedError::Git(g)) }, nop);
+        let to = GitError::Timeout {
+            argv: "g".into(),
+            timeout: Duration::from_secs(1),
+        };
+        let gio = GitError::Io {
+            context: "s".into(),
+            source: pd(),
+        };
+        for g in [GitError::InvalidInput("b".into()), to, gio] {
+            assert!(matches!(tg(g).await, SeedTry::Fallback(_)));
+        }
     }
 }

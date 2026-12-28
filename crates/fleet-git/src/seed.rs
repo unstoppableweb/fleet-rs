@@ -187,8 +187,13 @@ async fn has_promisor_pack(packs: &Path) -> bool {
 async fn inspect(runner: &GitRunner, url: &str, seed: &Path) -> Result<Upstream, SeedError> {
     let unusable = |why: &str| SeedError::Unusable(why.to_owned());
 
-    if !tokio::fs::metadata(seed).await.is_ok_and(|m| m.is_dir()) {
-        return Err(unusable("it is not a directory that exists"));
+    match tokio::fs::metadata(seed).await {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(unusable("it is not a directory that exists")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(unusable("it is not a directory that exists"));
+        }
+        Err(e) => return Err(GitError::io("stat seed", e).into()),
     }
 
     // One process: is it a repository, is it shallow, does it borrow objects?
@@ -259,10 +264,11 @@ async fn inspect(runner: &GitRunner, url: &str, seed: &Path) -> Result<Upstream,
 
     // Same repository? Its origin is the URL; failing that, it must hold the
     // commit the URL's HEAD is at (a fork or a mirror of the same history).
-    let origin = origin_url(runner, seed, Priority::Interactive)
-        .await
-        .ok()
-        .flatten();
+    let origin = match origin_url(runner, seed, Priority::Interactive).await {
+        Ok(origin) => origin,
+        Err(e @ (GitError::Timeout { .. } | GitError::Io { .. })) => return Err(e.into()),
+        Err(_) => None,
+    };
     let matches = origin
         .as_deref()
         .is_some_and(|o| normalize_url(o) == normalize_url(url));

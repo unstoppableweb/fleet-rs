@@ -296,7 +296,8 @@ pub(crate) mod win_path {
                         "unsupported Windows file:// URL: {source}"
                     ))
                 })?;
-            return validate_path(&path, true).map(PathBuf::into_os_string);
+            validate_path(&path, true)?;
+            return Ok(OsString::from(source));
         }
         let b = source.as_bytes();
         let win_local = (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
@@ -735,7 +736,7 @@ mod win_path_tests {
         }
         assert_eq!(
             git_clone_source_arg("file:///C:/work/repo").unwrap(),
-            OsStr::new(r"C:\work\repo")
+            OsStr::new("file:///C:/work/repo")
         );
         assert_eq!(
             git_clone_source_arg(r"\\?\C:\work\src").unwrap(),
@@ -799,6 +800,13 @@ mod win_path_tests {
             .await
             .unwrap();
         assert_eq!(outcome.default_branch, "main");
+        let (fm, fu) = (
+            root.join("f.git"),
+            format!("file:///{}", src_plain.to_string_lossy().replace('\\', "/")),
+        );
+        mirror::clone_mirror(&r, &fu, &fm).await.unwrap();
+        let fc = GitCall::new(["config", "--get", "remote.origin.url"]).git_dir(&fm);
+        assert_eq!(r.run(fc).await.unwrap().stdout_trimmed(), fu);
 
         // --git-dir with verbatim mirror succeeds, and a 210-char plain --git-dir is not refused.
         let tip = r
