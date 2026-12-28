@@ -33,7 +33,8 @@ pub fn person_wake_session(conn: &Connection, key: [u8; 32]) -> Result<Option<Se
     Ok(conn
         .prepare_cached(
             "SELECT session_id FROM broker_delivery_owner_operations INDEXED BY broker_person_wake_key
-             WHERE person_key = ?1 AND (person_ended_at IS NULL OR person_ended_at > ?2) LIMIT 1",
+             WHERE person_key = ?1 AND person_verdict IS NOT 'unsent'
+               AND (person_ended_at IS NULL OR person_ended_at > ?2) LIMIT 1",
         )?
         .query_row(params![key.as_slice(), cutoff(Timestamp::now())], |row| {
             Ok(SessionId::from_uuid(row.get(0)?))
@@ -95,7 +96,8 @@ pub(crate) fn prune_person_wakes(
              person_verdict = NULL, person_ended_at = NULL
          WHERE sequence IN (SELECT sequence FROM broker_delivery_owner_operations
                             WHERE person_ended_at <= ?1 ORDER BY person_ended_at LIMIT ?2)
-            OR (session_id = ?3 AND person_key = ?4 AND person_ended_at <= ?1)",
+            OR (session_id = ?3 AND person_key = ?4
+                AND (person_ended_at <= ?1 OR person_verdict = 'unsent'))",
     )?
     .execute(params![
         cutoff(Timestamp::now()),

@@ -12013,6 +12013,27 @@ async fn keyed_send_preserves_the_first_refusal() {
 }
 
 #[tokio::test]
+async fn keyed_send_runs_once_when_its_session_closes_before_the_message() {
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    let root = Box::pin(rig.root_with("fake:dispatch_gate=1")).await;
+    let send = retry_person_send_input(&rig, root, "hello");
+    let first = retry_dispatch(&mut attempts).await;
+    let refused = Err(HarnessError::Closed.not_dispatched());
+    first.reply.send(refused).unwrap();
+    let exited = HarnessEvent::Exited { error: None };
+    assert!(rig.probe.sink(root).try_send(exited));
+    let second = retry_dispatch(&mut attempts).await;
+    second.reply.send(Ok(())).unwrap();
+    let started = ResponseBody::TurnStarted { turn: second.turn };
+    assert_eq!(send.await.unwrap().unwrap(), started);
+    rig.turn_ended(root, second.turn).await;
+    let repeat = retry_person_send_input(&rig, root, "hello");
+    assert_eq!(repeat.await.unwrap().unwrap(), started);
+    assert!(attempts.try_recv().is_err());
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+#[tokio::test]
 async fn ordinary_send_retries_across_instance_restart() {
     use fleet_protocol::response::TurnReplay;
 
