@@ -897,6 +897,21 @@ impl Inner {
         }
     }
 
+    /// Each end of a session comes here: its queue is emptied, and each sender is told. `ran`: an
+    /// agent may have a claimed message. Else the claim decides, as a lost start can hide a turn.
+    /// No text of a person is in this queue: only `tool_send` and `queue_reclaim` fill it.
+    pub(super) fn close_mail(self: &Arc<Self>, st: &mut State, session: SessionId, ran: bool) {
+        st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
+        let claim = st.mail_claims.get(&session).map(|claim| claim.token);
+        let sent = ran || claim.is_some_and(|id| st.claim_was_sent(session, id) == Some(true));
+        let mut mail = st.take_mail(session);
+        for (_, may_have) in &mut mail {
+            *may_have &= sent;
+        }
+        self.tell_senders(session, mail);
+        self.interest_changed(st, session);
+    }
+
     /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
     pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
         let mut st = self.state.lock();
@@ -1437,7 +1452,6 @@ impl Inner {
         if !ended {
             return scope;
         }
-        st.terminal_epoch = st.terminal_epoch.wrapping_add(1);
         if ev.state == SessionState::Stopped && !shutting_down {
             self.drop_waiting_messages(&mut st, ev.session);
             self.tell_held(ev.session);
@@ -1449,16 +1463,11 @@ impl Inner {
         // It can no longer take notices or messages; delegates it started
         // keep running and their records stay unnotified until a reopen
         // loads them (a report the reopen could not load stays, held).
-        let mail = st.take_mail(ev.session);
-        let had = st.notices.contains_key(&ev.session) || !mail.is_empty();
-        self.tell_senders(ev.session, mail);
         st.drop_batch(ev.session);
+        self.close_mail(&mut st, ev.session, true);
         if st.kids_of(ev.session) > 0 {
             st.away.insert(ev.session, Away::Stopped);
             self.cancel_child_retries(&mut st, ev.session);
-        }
-        if had {
-            self.interest_changed(&st, ev.session);
         }
         // A delegate's end is recorded here, before anything can reopen it
         // (a reopen clears the record, `hold_undelivered`): a message that
