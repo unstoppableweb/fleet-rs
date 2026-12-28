@@ -42,16 +42,24 @@ pub(super) static AFTER_REFUSAL: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static CALLER_READ: LazyLock<Gate> = LazyLock::new(Gate::default);
 pub(super) static GRANT_REMOVED: LazyLock<Switch> = LazyLock::new(Switch::default);
 
-struct Driver(HarnessKind, FakeDriver);
+#[path = "ext_scope/socket_tests.rs"]
+pub(crate) mod socket;
+
+struct Driver {
+    kind: HarnessKind,
+    fake: FakeDriver,
+    pid: Mutex<Option<u32>>,
+    credential: Mutex<Option<fleet_core::session_credential::SessionCredential>>,
+}
 
 #[async_trait::async_trait]
 impl HarnessDriver for Driver {
     fn kind(&self) -> HarnessKind {
-        self.0
+        self.kind
     }
 
     fn capabilities(&self, agent: Option<&str>) -> fleet_core::Capabilities {
-        self.1.capabilities(agent)
+        self.fake.capabilities(agent)
     }
 
     async fn open(
@@ -59,12 +67,14 @@ impl HarnessDriver for Driver {
         spec: SessionSpec,
         sink: EventSink,
     ) -> Result<Arc<dyn HarnessSession>, HarnessError> {
-        spec.on_process.as_ref().unwrap()(std::process::id());
-        self.1.open(spec, sink).await
+        spec.on_process.as_ref().unwrap()(self.pid.lock().unwrap_or_else(std::process::id));
+        *self.credential.lock() = spec.credential.clone();
+        self.fake.open(spec, sink).await
     }
 }
 
 struct Fixture {
+    driver: Arc<Driver>,
     kernel: Arc<Kernel>,
     id: SessionId,
     entry: PluginEntry,
@@ -125,7 +135,7 @@ impl Package {
         let Self::Call(call) = self else {
             panic!("expected a call")
         };
-        call
+        *call
     }
 }
 
@@ -150,16 +160,26 @@ impl Fixture {
 
     async fn with_config(kind: HarnessKind, config: DaemonConfig) -> Self {
         let dir = test_tempdir::tempdir().unwrap();
+        let driver = Arc::new(Driver {
+            kind,
+            fake: FakeDriver::new(fleet_harness::fake::FakeConfig {
+                plan: true,
+                ..Default::default()
+            }),
+            pid: Mutex::default(),
+            credential: Mutex::default(),
+        });
         let kernel = test_support::open(
             Paths::new(dir.path().join("home")),
             config,
-            DriverRegistry::new().with(Arc::new(Driver(kind, FakeDriver::default()))),
+            DriverRegistry::new().with(driver.clone()),
             fleet_proc::Supervisor::new(),
         )
         .await
         .unwrap();
         let entry = Self::install(&kernel, dir.path(), "notes").await;
         Self {
+            driver,
             kernel,
             id: SessionId::new(),
             entry,
@@ -954,7 +974,7 @@ impl Fixture {
         let session = matches!(ctx.caller, Caller::Person).then_some(self.id);
         let (outcome, audit) = self
             .kernel
-            .run_extension(ctx, RunExtension { session, action }, Instant::now())
+            .run_extension(ctx, RunExtension { session, action }, Some(Instant::now()))
             .await;
         audit.delivered(&outcome);
         outcome
@@ -1113,13 +1133,13 @@ async fn service_audits_results_without_input_or_unchecked_names() {
     };
     let (outcome, audit) = rig
         .kernel
-        .run_extension(&person(), request.clone(), Instant::now())
+        .run_extension(&person(), request.clone(), Some(Instant::now()))
         .await;
     assert_eq!(outcome, ExtensionOutcome::Refused);
     audit.delivered(&outcome);
     let _ = rig
         .kernel
-        .run_extension(&unverified, request, Instant::now())
+        .run_extension(&unverified, request, Some(Instant::now()))
         .await;
     let (reading, release) = DURING_READ.arm(rig.id);
     let mut waiting = Box::pin(rig.run(&ctx, probe_call()));
@@ -1144,7 +1164,7 @@ async fn service_audits_results_without_input_or_unchecked_names() {
     };
     let (outcome, undelivered) = rig
         .kernel
-        .run_extension(&ctx, request, Instant::now())
+        .run_extension(&ctx, request, Some(Instant::now()))
         .await;
     assert_eq!(
         outcome,

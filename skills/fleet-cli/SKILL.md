@@ -361,7 +361,7 @@ Read the warning and diagnostics on stderr, one `{code,message}` object per
 line with `--json`. Exit `0` means success, `1` a known tool error, `2` invalid
 input, `3` unavailable or busy before execution, and `4` refusal. Exit `5`
 means the tool may have run. Do not repeat the call.
-If Fleet cannot check the answer after the call, it also exits `5`.
+If Fleet cannot check or release the answer after the call, it also exits `5`.
 This differs from a busy service before the call, which gives exit `3`.
 If Fleet cannot write the result to stdout, it reports the write failure on
 stderr and keeps the tool's exit code. Do not repeat the call in this case.

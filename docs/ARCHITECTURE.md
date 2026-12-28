@@ -3566,7 +3566,7 @@ that harness is gone or at its usage limit and costs no model call.
     If a valid `run_extension` request reaches kernel dispatch while the
     daemon accepts work, the kernel returns `Unauthorized`.
     It does not consult consent, reserve a place or start a worker.
-    This separates wire compatibility from permission to run code.
+    No client can call an extension through the daemon.
 
     The request has an optional target `session` and one `action`.
     `list` and `tools` are reads. `tools` names an extension.
@@ -3575,7 +3575,8 @@ that harness is gone or at its usage limit and costs no model call.
     errors omit payloads. The `extension_outcome` response distinguishes
     discovery, tool results, invalid input, unavailability, refusal and an
     unknown outcome. Discovery and tool results include `temporary`.
-    `unknown` and `reply_busy` mean the tool may have run. Do not retry.
+    `unknown`, `reply_busy` and `not_released` mean the tool may have run.
+    Do not repeat the call.
   - *Extension consent.* `update_session_plugins` normally requires `Change`.
     A nonempty `patch.extensions` makes the entire request `Person(Code)`.
     Both project writes remain `Person(Code)`. Explicit consent requires a
@@ -11989,7 +11990,8 @@ Discovery uses the same caller and selection checks. It starts no worker.
 An eligible caller can get an empty list if no approved probe is available.
 Read tool names, descriptions and object schemas only from the verified
 manifest. Allow up to 32 tools and 16 KiB per schema. Check the activation
-again before returning the metadata. A list grants no right to call a tool.
+again before returning the metadata. Check the session selection number
+even for an empty list. A list grants no right to call a tool.
 
 **Extension queue.** One daemon service owns the worker pool. Before a read,
 reserve one of 32 waiting places and one of 16 for the extension across all
@@ -12005,7 +12007,9 @@ After the read, charge only the component and argument bytes. Return the
 place at handoff, but keep the byte charge until the job ends. A refusal
 returns both.
 
-Use the receipt time for the request deadline. Allow up to 5 seconds for
+Start the deadline at socket receipt, before the connection and daemon
+request permits. If either permit is unavailable, return `Busy` without
+starting a task. Do not use the generic request timeout. Allow up to 5 seconds for
 discovery or 60 seconds for a call. Use a shorter client limit if present.
 The target lookup, package read and all waits use this same deadline.
 Check it before submitting the read and before returning the admission.
@@ -12053,8 +12057,18 @@ Return tool text with a flag for a tool error. Use fixed text for a trap or
 an oversized reply. Mark data as temporary. After the first `invoke` byte,
 report an unknown result if the caller loses permission or the reply is
 missing or invalid. Distinguish a busy reply check from a busy admission.
+Send the response in a separate frame through the guarded writer. Before
+each attempt to write its first byte, check the caller, root, target,
+activation and deadline again. This includes tool errors. If the check
+fails, discard the frame. For discovery, send a refusal or a busy status.
+For a tool result, send `NotReleased` (exit 5). Do not repeat the call.
+At shutdown before the first byte, send `NotReleased` for a tool result
+or `Busy` for discovery data. Keep a prior refusal. Send the queued replies
+in order before `Goodbye` if the connection still accepts writes.
+After the first byte, finish that frame or disconnect.
 Write one final audit record when the caller gets the answer or Fleet gives
-up the request. Record a discarded answer as abandoned, not delivered.
+up the request. Count delivery only after the complete frame write.
+Record a discarded answer as abandoned, not delivered.
 Include the caller kind, phase and result. Include a session ID only after
 admission proves the target. Do not log input, output, credentials or
 unchecked names.

@@ -84,6 +84,7 @@ fn run_extension_frames_hide_payloads() {
         json!({"kind":"session_override"}),
         json!({"kind":"unknown"}),
         json!({"kind":"reply_busy"}),
+        json!({"kind":"not_released"}),
     ] {
         let raw = json!({"type":"response","data":{"id":7,"result":{"ok":{
             "type":"extension_outcome","data":outcome}}}});

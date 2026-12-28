@@ -23,6 +23,7 @@ use crate::{Kernel, ServiceError, ServiceResult};
 mod queue;
 mod run;
 pub(crate) use queue::Queue;
+pub(crate) use run::Audit;
 
 const PROBE_ROOT: &str = "67fd3f8b225031ddc3b66a70776ded14b7aaf9a0359958fbf46a7cb107e19526";
 
@@ -34,6 +35,7 @@ struct Target {
     process: ProcessIdentity,
     generation: u64,
     person: bool,
+    selection: Option<u64>,
 }
 
 impl Target {
@@ -66,13 +68,17 @@ impl Target {
             retry,
             binding,
             false,
-            |_, _, granted, row| {
+            self.selection.is_some(),
+            |selection, _, granted, row| {
                 if row.root != self.root
                     || row.harness.kind != HarnessKind::Claude
                     || peer.is_some_and(|check| !check())
                     || ctx.cancel.is_cancelled()
                 {
                     return Err(refused());
+                }
+                if granted && self.selection.is_some_and(|seen| seen != selection) {
+                    return Err(queue::busy());
                 }
                 if kernel.is_shutting_down() || Instant::now() >= self.deadline {
                     return Err(queue::busy());
@@ -89,8 +95,8 @@ impl Target {
 
 enum Package {
     Absent,
-    Tools(Vec<fleet_plugins::ExtensionTool>),
-    Call(Admission),
+    Tools(Vec<fleet_plugins::ExtensionTool>, Arc<Scope>),
+    Call(Box<Admission>),
 }
 
 struct Admission {
@@ -105,6 +111,19 @@ struct Admission {
 pub(crate) struct Scope {
     activation: u64,
     approval: ExtensionConsent,
+    release: ReleaseGate,
+}
+
+impl std::ops::Deref for Scope {
+    type Target = ReleaseGate;
+
+    fn deref(&self) -> &ReleaseGate {
+        &self.release
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ReleaseGate {
     gate: Mutex<()>,
     released: Notify,
     retired: CancellationToken,
@@ -148,9 +167,7 @@ impl Scopes {
         let scope = Arc::new(Scope {
             activation: activation?,
             approval: approval.clone(),
-            gate: Mutex::new(()),
-            released: Notify::new(),
-            retired: CancellationToken::new(),
+            release: ReleaseGate::default(),
         });
         scopes.push(Arc::clone(&scope));
         Some(scope)
@@ -215,6 +232,10 @@ impl Kernel {
         received: Instant,
         discovery: bool,
     ) -> Result<Target, ExtensionOutcome> {
+        #[cfg(test)]
+        if let Some(id) = ctx.caller.session() {
+            assert!(!tests::socket::PANIC.take(*id), "test request panic");
+        }
         let (id, person) = match (&ctx.caller, requested) {
             (Caller::Person, _) if !ctx.is_direct_person() || !ctx.direct_proof => {
                 return Err(ExtensionOutcome::Refused);
@@ -237,7 +258,7 @@ impl Kernel {
         let lookup = std::future::poll_fn(|cx| {
             retry.poll(cx, refused, |_, _| self.sessions.extension_binding(id))
         });
-        let (process, generation, root) = timeout_at(deadline, lookup)
+        let (process, generation, root, selection) = timeout_at(deadline, lookup)
             .await
             .map_err(|_| ExtensionOutcome::Busy)?
             .map_err(|error| match error.code {
@@ -254,6 +275,7 @@ impl Kernel {
             process,
             generation,
             person,
+            selection: discovery.then_some(selection),
         })
     }
 
@@ -446,7 +468,7 @@ impl Kernel {
             let (plugin, scope) = &approved;
             let Some(requested) = tool else {
                 let tools = store.extension_tools(plugin, &name, &scope.approval.grants)?;
-                return Some((Package::Tools(tools), approved));
+                return Some((Package::Tools(tools, Arc::clone(scope)), approved));
             };
             let component =
                 store.extension_tool(plugin, &name, &scope.approval.grants, &requested)?;
@@ -459,13 +481,16 @@ impl Kernel {
                 arguments,
                 charge,
             };
-            Some((Package::Call(call), approved))
+            Some((Package::Call(Box::new(call)), approved))
         })
         .await
         .map_err(|_| ServiceError::unavailable("extension read failed"))?
         .ok_or_else(refused)?;
         #[cfg(test)]
         tests::BEFORE_RECHECK.pause(owner).await;
+        if target.selection.is_some() && approved.1.retired.is_cancelled() {
+            return Err(refused());
+        }
         let (plugin, scope) = self
             .approved_extension(ctx, target, extension, epoch, None)
             .await?;
@@ -483,7 +508,7 @@ pub(crate) struct CallerCheck<'a> {
     kernel: &'a Kernel,
     ctx: &'a RequestCtx,
     target: Target,
-    scope: &'a Scope,
+    scope: &'a ReleaseGate,
 }
 
 impl CallerCheck<'_> {
@@ -681,7 +706,7 @@ impl Dispatch {
         });
     }
 
-    fn watch(&self, key: Value, scope: &Scope) -> Store {
+    fn watch(&self, key: Value, scope: &ReleaseGate) -> Store {
         let slot = Arc::downgrade(&self.0);
         let retired = scope.retired.child_token();
         let wait = retired.clone();
@@ -860,6 +885,13 @@ impl Dispatch {
             running.worker.pause = Some(id);
         }
         let reply = running.worker.guarded(request, Some(&caller)).await?;
+        #[cfg(test)]
+        {
+            let id = caller.target.id;
+            if tests::socket::ERROR.is_on(id) {
+                return Ok(json!({"output":{"tool":{"Err":"guest-output-marker"}}}));
+            }
+        }
         if reply["error"] == "trap" {
             running.stores.retain(|store| store.key != key);
         }

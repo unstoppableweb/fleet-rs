@@ -323,7 +323,9 @@ async fn four_full_stores_fit_under_the_memory_limit() {
         assert_eq!(reply, json!({"ok": true}), "store {session}");
     }
     assert!(worker.exchange(&invoke()).await.unwrap()["output"].is_object());
+    let reaped = worker.shared.child.reap_notification();
     worker.stop().await;
+    tokio::time::timeout(LONG, reaped).await.unwrap().unwrap();
     all_slots_return(&workers).await;
 }
 

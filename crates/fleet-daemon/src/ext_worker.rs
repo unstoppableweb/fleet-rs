@@ -751,6 +751,7 @@ impl Worker {
         if request["request"]["op"] != "close"
             && let Some(id) = self.pause.take()
         {
+            crate::ext_scope::tests::socket::count_invoke(id);
             tests::INVOKE_SENT
                 .pause_with(id, Arc::downgrade(&self.shared))
                 .await;
