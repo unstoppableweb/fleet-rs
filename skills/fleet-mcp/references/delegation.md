@@ -335,8 +335,14 @@ mode, with an open plan or question, at a usage limit, or when your session is p
 Then the line comes with the next turn from the person or with the next report. A stop or a restart
 of Fleet can lose it.
 
-**If you are a delegate with an open run, you do not hear of a lost message.** Only your transcript has
-the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
+**If you are a delegate with an open run, no turn starts for a lost message.** The line is in front of
+your next turn. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
+
+**Lost follow-ups.** The same line comes when Fleet did not send your `fleet_delegate_message`: "Follow-up to
+<delegate> (<first words>) was not sent. You can resend it." If you stop the delegate yourself, you get no line:
+read `unsent_followups` in the answer of `fleet_delegate_stop`.
+No line does not mean that the follow-up arrived: when Fleet does not know it, it says nothing. If you wait
+for the work, look at the transcript of the delegate before you send it again.
 
 A line about a delegate that did not start comes as a completion notice does.
 
