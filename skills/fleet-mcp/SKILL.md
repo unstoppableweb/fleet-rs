@@ -1084,7 +1084,7 @@ stopping the session does.
 If a queued send cannot go (the run ended first, a stop, its start is refused before the
 agent gets it, 3 minutes behind a message that hangs in its start, or a restart of Fleet),
 Fleet does not send it later: a notice in the chat of the delegate has the whole text and
-the reason.
+the reason. A chat that hangs while Fleet stops can miss its notice.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,

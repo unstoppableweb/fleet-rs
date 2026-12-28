@@ -974,17 +974,24 @@ impl Inner {
         let write = tokio::spawn(async move {
             let _turn = inner.send_keys.lock(format!("unsent:{child}")).await;
             let line = {
-                let unsent = inner.unsent.lock();
-                let mut lines = unsent.iter().map(|(key, line)| (*key, line.clone()));
-                lines.find(|((id, _), _)| *id == child)
+                let mut unsent = inner.unsent.lock();
+                let first = (child, TurnId::from_uuid(Uuid::nil()));
+                let mut texts = unsent
+                    .range_mut(first..)
+                    .take_while(|((id, _), _)| *id == child);
+                // The entry stays until the line is saved. The next task takes the next line.
+                texts.find_map(|(key, line)| Some((*key, line.take()?)))
             };
             if let Some((key, line)) = line {
-                // A chat that closes takes nothing. A closed one does.
-                while inner.closing() && inner.sessions.is_live(child) {
+                let say = || inner.capacity_notice(child, QUEUED_NOT_SENT, line.clone());
+                let first = say().await;
+                // At a stop a chat that opens or closes takes nothing. A free one does.
+                while !first && inner.closing() && inner.sessions.has_slot(child) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                inner.capacity_notice(child, QUEUED_NOT_SENT, line).await;
-                inner.unsent.lock().remove(&key);
+                if first || !inner.closing() || say().await {
+                    inner.unsent.lock().remove(&key);
+                }
             }
         });
         let _ = tokio::time::timeout(PLACE_LIMIT, write).await;
