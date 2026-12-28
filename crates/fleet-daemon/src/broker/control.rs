@@ -291,11 +291,15 @@ impl Inner {
             let own_turn = row.is_some_and(|row| row.state.is_busy());
             let snapshot = st.runs.get(&child).map(|r| {
                 let ending = r.settling || r.pending_end.is_some();
+                // A start with its slot works, too, before its worker says so.
+                let works = own_turn
+                    || r.reservation.is_some()
+                    || r.queued_followup.is_some() && if_busy == IfBusy::Reject;
                 (
                     r.rec.generation,
                     r.rec.status,
                     match r.rec.phase {
-                        DelegationPhase::Idle if own_turn && !ending => DelegationPhase::Running,
+                        DelegationPhase::Idle if works && !ending => DelegationPhase::Running,
                         phase => phase,
                     },
                     // A message does not go before one that is held.
@@ -1067,7 +1071,11 @@ impl Inner {
                 ScopeArg::Tree => StopScope::Tree,
             };
             if let Err(e) = self.sessions.stop_scoped(child, stop_scope).await {
+                #[cfg(test)]
+                self.gates.stop_refused.pause(child).await;
                 self.state.lock().intents.remove(&child);
+                // With the intent, the line refused the person who held it back.
+                self.resume_held(child);
                 return Err(e.into());
             }
         } else if !was_queued && !rec.status.is_terminal() {

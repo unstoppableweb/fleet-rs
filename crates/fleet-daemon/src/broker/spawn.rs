@@ -1592,9 +1592,10 @@ impl Inner {
 
     /// Starts a queued follow-up turn on an existing delegate.
     ///
-    /// A conflict does not fail the delegate: it means the session is busy
-    /// with another turn (the follow-up then continues when that turn ends)
-    /// or is momentarily opening (retried).
+    /// A conflict means that the session is busy with another turn (the
+    /// follow-up is then held for the end of that turn) or is momentarily
+    /// opening (retried). It fails the delegate only if the tries are over, or
+    /// if the start of a new run is stored and cannot wait for the turn.
     pub(super) async fn run_resume(
         self: Arc<Self>,
         job: ResumeJob,
@@ -2172,7 +2173,8 @@ impl Inner {
                 }
                 self.publish_run_update(&mut st, child);
                 if unused {
-                    self.launch(self.undo_wake_locked(&mut st, child, attempt.reservation));
+                    // Nothing counts these refusals, so what waits in line goes first.
+                    self.launch(self.undo_wake_at(&mut st, child, attempt.reservation, false));
                     return Conflict::Done;
                 }
             }
