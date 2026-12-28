@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -2187,7 +2187,7 @@ impl Inner {
+         };
+         // Under one lock with the text: the run can end before the next start.
+         if let Some(run) = st.runs.get_mut(&child) {
+-            run.retry_sender = held.2.clone().map(|auth| (held.0, auth));
++            let _ = (run, held.0);
+         }
+         Conflict::Retry(Some(Box::new(held)))
+     }
