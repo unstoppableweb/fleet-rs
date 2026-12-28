@@ -61,8 +61,9 @@ cannot grant consent or change an extension mode.
    items may be missing. Reading never changes the delegate.
 4. For a follow-up, `fleet_delegate_message {delegate, message}`: the delegate keeps its
    conversation, so you can refer to earlier work. If it is idle a new run (generation 2,
-   3, ...) starts at once and ends with a new notice; if it is working the message waits
-   and starts the next run when the current one ends. After a daemon restart the notice
+   3, ...) starts at once and ends with a new notice; if it is working the message waits,
+   and then continues the run if that is still open, else it starts the next run. If the
+   run fails or is stopped first, the message is not sent, and a notice says so. After a daemon restart the notice
    says which delegates were interrupted (`status: stopped`, `reason: daemon_restarted`):
    their sessions are kept. The notice says what to do for each of them. When a later run
    of it exists, look at that run in `fleet_delegates` first: it can work, have finished or have

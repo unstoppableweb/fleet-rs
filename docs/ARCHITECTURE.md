@@ -10745,19 +10745,23 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     to the head of the queue. Sessions started by humans or peers are not
     metered. A delegate has at most one job in the queue: a follow-up that
     arrives while its follow-up or notice turn is queued is merged into it, and
-    one that finds the delegate running already is held for the end of that run
-    (a conflict starting a turn never fails the delegate). A start that is undone
-    gives a held follow-up its place in the queue, if it may start (see below). If
+    one that finds the delegate running already is held for the end of that run.
+    A conflict at the start of a turn holds the follow-up, too, and does not fail the
+    delegate, with the exceptions below. A start that is undone gives a held
+    follow-up its place in the queue, if it may start (`Inner::wake_held`). If
     the run ends while a follow-up is in the queue, or has a slot and is not sent
     yet, its sender gets the notice (`Inner::finish_settlement`).
     A waiting delegate can run a turn that its agent started itself. This turn has
     no slot, but a follow-up is held for its end, too (`Inner::resume_held`), and
     then continues the run. If the turn is cut and its end is on its way to the
-    broker, the follow-up does not start: that end takes it, and its sender is told
-    (`held_may_start`). A steer goes into the turn. If the follow-up has its slot
+    broker, the follow-up does not start: that end takes it, and its sender is told.
+    A steer goes into the turn. If the follow-up has its slot
     already, the store refuses its claim (`receiver_busy`). It then gives the slot
     back and is held, before messages that came later. If the turn starts after the
-    claim, the start is refused, and the same follows. The store gives the same
+    claim, the start is refused. The claim can go back only when this turn is over,
+    so the slot stays taken until then. In a tree with one slot, a helper that the
+    turn waits for cannot start in that time. The end of the turn, a stop or a
+    restart of Fleet gives the slot back. The store gives the same
     refusal to a second claim with one slot, after a refused start: the follow-up
     then tries again with a new slot, at most 20 times before the run fails.
     A new run is different when its start is in the store already: only an end with
@@ -10767,20 +10771,23 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     (`Inner::resume_conflict`).
     The reason of the run says to send the message again when the agent is idle.
     A message of the person that waits for a slot goes before a held follow-up.
-    Each place that gives back a slot, a wait or a refusal calls the look for what is
-    held. Three kinds can be held: a follow-up of the parent, mail, and a report.
+    A follow-up that comes while another one is held stays behind it.
+    Each place that gives back a slot, a wait or a refusal asks for what is held. For
+    a follow-up this is one function, `Inner::wake_held`. It does not ask for the
+    phase of the run, but if something works on it: a slot, an open turn, or an end
+    on its way. Three kinds can be held: a follow-up of the parent, mail, and a report.
 
     | Event | Follow-up | Mail | Report |
     |---|---|---|---|
     | A turn of the run ends | Taken when the wait is written, or by the end of the run | `after_idle` | `after_idle`; an open report keeps the run open |
     | A turn that the agent started itself ends | `resume_held` | `spawn_mail` | `arm_notice` |
     | An ordinary turn ends | `resume_held` | `after_idle` | `after_idle` |
-    | A start is undone (`undo_wake_locked`) | Taken there, if `held_may_start` | `arm_mail_wait` | The start gives back the reports that it took. The delivery of a report that came due while another start held the slot looks again by itself |
+    | A start is undone (`undo_wake_locked`) | `wake_held` | `arm_mail_wait` | The start gives back the reports that it took. The delivery of a report that came due while another start held the slot looks again by itself |
     | A refused close | `resume_held` | `after_idle`; after a refused stop it waits for the next event | `after_idle` |
     | A park | `resume_held` opens the session | None: mail opens no parked delegate | None: its own send tries again and opens a waiting delegate |
     | A report comes | None: the turn that holds the follow-up looks at its end | None: the turn of the report takes the mail | Its timer starts |
     | The run ends | Starts the next run, or its sender is told | `spawn_mail` | After a failed run it stays unread and goes with the next turn |
-    | A reopen without a turn | None: the park before it looked already | None: it goes with the next turn or new mail | `reopen_ended` |
+    | A reopen without a turn | `resume_held`: the end of a cut turn that held it can be gone | None: it goes with the next turn or new mail | `reopen_ended` |
   - *The daemon's queue for live sessions.* A turn that needs a session that
     is not live (a spawn's first, a follow-up or notice turn of a parked
     delegate) also needs one of the daemon's `max_live_sessions`. When none is

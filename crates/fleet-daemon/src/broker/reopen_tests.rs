@@ -28293,6 +28293,192 @@ async fn a_follow_up_refused_after_its_claim_starts_after_the_turn() {
     rig.kernel.shutdown().await;
 }
 
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn an_undone_start_of_the_person_starts_a_held_follow_up() {
+    undone_start_before_a_held_follow_up(true).await;
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn an_undone_start_of_a_report_starts_a_held_follow_up() {
+    undone_start_before_a_held_follow_up(false).await;
+}
+
+/// An own turn refuses the first follow-up, and a second one joins it. Another start then gets the
+/// slot, and a turn ends while it has it. The start is undone: an own turn refuses the message of
+/// the person, or the report was read already. The follow-ups start, in their order.
+#[cfg(feature = "test-support")]
+async fn undone_start_before_a_held_follow_up(person: bool) {
+    let (rig, root, child) = job_over(1).await;
+    let inner = rig.inner();
+    let gates = &inner.gates;
+    let slots = |used| inner.state.lock().trees.get_mut(&root).unwrap().running = used;
+    let (claimed, send) = gates.followup_wake_claimed.arm(child);
+    let (refused, _wait) = gates.wake_waiting.arm(child);
+    let (restored, go) = gates.wake_restored.arm(child);
+    let (finished, _end) = gates.resume_finished.arm(child);
+    follow_up(&rig, root, child, "first").await;
+    mail_step("the claim", claimed).await.unwrap();
+    if person {
+        drop(retry_person_send_input(&rig, child, "from the person"));
+        let queued = || rig.kernel.broker.tree_stats(root).queued == 1;
+        wait_for("the person waits", async || queued().then_some(())).await;
+    } else {
+        let report = super::state::Job::Wake { parent: child };
+        inner.state.lock().push_job(root, report, false);
+    }
+    let turn = native_start(&rig, child).await;
+    follow_up(&rig, root, child, "second").await;
+    send.send(()).unwrap();
+    mail_step("the refusal", refused).await.unwrap();
+    native_end(&rig, child, turn).await;
+    mail_step("the wait is back", restored).await.unwrap();
+    let next = native_start(&rig, child).await;
+    // The slot that comes back is not free for the other start yet.
+    slots(2);
+    go.send(()).unwrap();
+    mail_step("the slot is back", finished).await.unwrap();
+    if person {
+        native_end(&rig, child, next).await;
+        let (claimed, send) = gates.person_wake_claimed.arm(child);
+        let (refused, _wait) = gates.wake_waiting.arm(child);
+        slots(0);
+        inner.admit_waiting();
+        mail_step("the claim of the person", claimed).await.unwrap();
+        let last = native_start(&rig, child).await;
+        send.send(()).unwrap();
+        mail_step("its refusal", refused).await.unwrap();
+        native_end(&rig, child, last).await;
+    } else {
+        slots(0);
+        let report = inner.pump(&mut inner.state.lock(), root, 1);
+        assert_eq!(report.len(), 1);
+        native_end(&rig, child, next).await;
+        inner.launch(report);
+    }
+    assert_answered(&rig, root, child, "first\n\nsecond").await;
+}
+
+/// The first follow-up is held, because the person waits for the slot. The second one finds an
+/// idle run, and stays behind the first.
+#[tokio::test]
+async fn a_later_follow_up_stays_behind_a_held_one() {
+    let (rig, root, child) = job_over(1).await;
+    let holder = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+    drop(retry_person_send_input(&rig, child, "from the person"));
+    let queued = || rig.kernel.broker.tree_stats(root).queued == 1;
+    wait_for("the person waits", async || queued().then_some(())).await;
+    let turn = native_start(&rig, child).await;
+    follow_up(&rig, root, child, "first").await;
+    native_end(&rig, child, turn).await;
+    follow_up(&rig, root, child, "second").await;
+    release_retry_holder(&rig, holder).await;
+    let texts = wait_for("the message of the parent", async || {
+        Some(rig.user_texts(child).await).filter(|texts| texts.len() == 3)
+    })
+    .await;
+    assert_eq!(texts[1..], ["from the person", "first\n\nsecond"]);
+    rig.kernel.shutdown().await;
+}
+
+/// The agent dies in its own turn while a follow-up for run 2 is held. The session is open again
+/// before the broker reads that end. Run 2 has no wait for this end, so the follow-up starts it.
+#[tokio::test]
+async fn a_reopen_starts_a_follow_up_that_is_held_for_a_new_run() {
+    let (rig, root, child) = closed_run().await;
+    native_start(&rig, child).await;
+    let gates = &rig.inner().gates;
+    let (finished, _done) = gates.resume_finished.arm(child);
+    let (seen, handle) = gates.end.arm(child);
+    follow_up(&rig, root, child, "first").await;
+    mail_step("the slot is back", finished).await.unwrap();
+    let exit = HarnessEvent::Exited { error: None };
+    rig.probe.sink(child).send(exit).await.unwrap();
+    mail_step("the end waits", seen).await.unwrap();
+    let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
+    wait_for("the exit", gone).await;
+    rig.resume(child).await;
+    handle.send(()).unwrap();
+    let record = settled_record(&rig, root, child).await;
+    let done = (2, DelegationStatus::Completed);
+    assert_eq!((record.generation, record.status), done);
+    assert_eq!(rig.user_texts(child).await[1..], ["first"]);
+    rig.kernel.shutdown().await;
+}
+
+/// Run 2 is refused, and its end is in the store. The session parks and is opened again before the
+/// broker hears of it. The run still ends: both senders are told, and no slot stays taken.
+#[tokio::test]
+async fn a_reopen_does_not_lose_the_stored_end_of_a_refused_run() {
+    let rig = Rig::new().await;
+    let busy = busy_followup_at_conflict_read(&rig, "first", false).await;
+    let (root, child, turn) = (busy.parent, busy.child, busy.provider);
+    expiry_follow_up(&rig, root, child).await.unwrap();
+    let (stored, finish) = rig.inner().gates.settlement_receipt_ready.arm(child);
+    busy.decide.send(()).unwrap();
+    mail_step("the stored end", stored).await.unwrap();
+    native_end(&rig, child, turn).await;
+    rig.actor_idle(child).await;
+    rig.kernel.sessions.park(child).await.unwrap();
+    rig.resume(child).await;
+    finish.send(()).unwrap();
+    wait_for_unsent(&rig, root, 2).await;
+    wait_for("no run and no slot", async || {
+        let stats = rig.kernel.broker.tree_stats(root);
+        ((stats.active, stats.running) == (0, 0)).then_some(())
+    })
+    .await;
+    rig.kernel.shutdown().await;
+}
+
+/// The agent itself runs a turn that ends only when it takes a steer.
+#[tokio::test]
+async fn the_agent_takes_a_steer_in_its_own_turn() {
+    let (rig, root, child) = job_over(2).await;
+    let agent = rig.probe.last_open.lock().take().unwrap();
+    let turn = TurnId::new();
+    let input = TurnInput::text("!wait");
+    let agent = agent.upgrade().unwrap();
+    agent.start_turn(turn, input).await.unwrap();
+    rig.wait_state(child, &SessionState::Running { turn }).await;
+    follow_up(&rig, root, child, "first").await;
+    let steer = json!({"delegate": child, "message": "steer", "operation": "steer"});
+    let sent = rig.tool(root, "fleet_delegate_message", steer).await;
+    assert_eq!(sent["delivery"], "steered");
+    rig.turn_ended(child, turn).await;
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.results.last().unwrap().excerpt, "echo: first");
+    let texts = rig.user_texts(child).await;
+    assert_eq!(texts.iter().filter(|text| *text == "steer").count(), 1);
+    assert_eq!(texts.last().unwrap(), "first");
+    rig.kernel.shutdown().await;
+}
+
+/// The harness refuses the first stop: the follow-up stays held. The second stop takes it.
+#[tokio::test]
+async fn a_second_stop_takes_a_follow_up_that_a_refused_stop_left() {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    let child = rig.idle_waiting_delegate(root).await;
+    let before = rig.user_texts(child).await;
+    native_start(&rig, child).await;
+    follow_up(&rig, root, child, "first").await;
+    *refusal.lock() = Some(child);
+    rig.kernel.sessions.stop(child).await.unwrap_err();
+    assert!(
+        rig.inner().state.lock().runs[&child]
+            .queued_followup
+            .is_some()
+    );
+    rig.kernel.sessions.stop(child).await.unwrap();
+    wait_for_unsent(&rig, root, 1).await;
+    assert_eq!(rig.user_texts(child).await, before);
+    rig.kernel.shutdown().await;
+}
+
 /// The start of run 2 is in the store, and an own turn refuses its follow-up. Run 2 fails, its text
 /// is nowhere left, and the parent knows what to do. The own turn ends while the store writes that
 /// failure, and its end is not lost. The same text then runs one time in run 3.

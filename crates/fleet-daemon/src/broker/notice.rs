@@ -1611,15 +1611,7 @@ impl Inner {
                 st.waiting.remove(&parent);
             }
         }
-        if st
-            .runs
-            .get(&parent)
-            .is_some_and(|run| run.rec.phase == DelegationPhase::Idle && !run.settling)
-            && self.held_may_start(st, parent)
-            && let Some((from, text, authority)) = st.take_followup(parent)
-        {
-            st.enqueue_resume(root, parent, from, text, true, authority);
-        }
+        self.wake_held(st, parent, true);
         self.reconcile_parent_wait_locked(st, parent);
         if st.runs[&parent]
             .retry_wait
@@ -1641,29 +1633,34 @@ impl Inner {
         launched
     }
 
-    /// A held follow-up waits for the end of a turn that the agent started itself, and goes
-    /// behind a message of the person that waits for a slot. An end on its way takes it.
-    fn held_may_start(&self, st: &State, child: SessionId) -> bool {
-        let waits = |run: &super::state::Run| {
-            run.pending_end.is_some() || st.has_waiting_person_send(run.rec.root, child)
-        };
+    /// Puts the held follow-up of `child` in line if nothing works on its run, and gives the root
+    /// of its tree. The phase does not say that. A slot, an open turn and an end on its way do:
+    /// each of them asks here when it is over, or takes the text itself. A message of the person
+    /// that waits for a slot goes first.
+    fn wake_held(&self, st: &mut State, child: SessionId, front: bool) -> Option<SessionId> {
+        let run = st.runs.get(&child)?;
+        run.queued_followup.as_ref()?;
+        let root = run.rec.root;
+        let works = run.reservation.is_some()
+            || run.settling
+            || run.pending_end.is_some()
+            || run.owned_wait.is_none() && run.observed_turn().is_some();
         let row = self.sessions.live_row(child);
-        !(row.is_some_and(|row| row.state.is_busy()) || st.runs.get(&child).is_some_and(waits))
+        if works
+            || row.is_some_and(|row| row.state.is_busy())
+            || st.has_waiting_person_send(root, child)
+        {
+            return None;
+        }
+        let (from, text, authority) = st.take_followup(child)?;
+        st.enqueue_resume(root, child, from, text, front, authority);
+        Some(root)
     }
 
-    /// What held the follow-up of `child` is over: a turn without a slot, or a close.
+    /// What held the follow-up of `child` can be over: a turn without a slot, a close or a reopen.
     pub(super) fn resume_held(self: &Arc<Self>, child: SessionId) {
         let mut st = self.state.lock();
-        let run = st.runs.get(&child).filter(|run| {
-            (run.owned_wait.is_some() || run.observed_turn().is_none())
-                && run.reservation.is_none()
-                && !run.settling
-        });
-        if let Some(root) = run.map(|run| run.rec.root)
-            && self.held_may_start(&st, child)
-            && let Some((from, text, authority)) = st.take_followup(child)
-        {
-            st.enqueue_resume(root, child, from, text, false, authority);
+        if let Some(root) = self.wake_held(&mut st, child, false) {
             let launched = self.pump(&mut st, root, self.limits().tree_concurrency_cap());
             self.publish_waits(&mut st);
             self.launch(launched);

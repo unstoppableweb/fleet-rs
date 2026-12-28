@@ -1744,11 +1744,7 @@ impl Inner {
                             break Err(error);
                         };
                         run.refused_claims += 1;
-                        let later = st.take_followup(child);
                         st.hold_accepted(child, from, &text, authority);
-                        if let Some((from, text, authority)) = later {
-                            st.hold_accepted(child, from, &text, authority);
-                        }
                     }
                     undo(&mut self.state.lock());
                     return;
@@ -2165,19 +2161,13 @@ impl Inner {
                     && run
                         .observed_turn()
                         .is_none_or(|turn| turn.reservation != Some(attempt.reservation));
-                let root = run.rec.root;
                 st.hold_accepted(child, from, text, authority);
                 if let Some(run) = st.runs.get_mut(&child) {
                     run.rec.phase = DelegationPhase::Running;
                 }
                 self.publish_run_update(&mut st, child);
                 if unused {
-                    st.release_slot(child);
-                    let launched = self.pump(&mut st, root, self.limits().tree_concurrency_cap());
-                    self.publish_waits(&mut st);
-                    drop(st);
-                    self.launch(launched);
-                    self.resume_held(child);
+                    self.launch(self.undo_wake_locked(&mut st, child, attempt.reservation));
                     return Conflict::Done;
                 }
             }

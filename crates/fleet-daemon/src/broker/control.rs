@@ -298,7 +298,8 @@ impl Inner {
                         DelegationPhase::Idle if own_turn && !ending => DelegationPhase::Running,
                         phase => phase,
                     },
-                    r.settling,
+                    // A message does not go before one that is held.
+                    r.settling || r.pending_end.is_none() && r.queued_followup.is_some(),
                     r.reservation.is_some(),
                 )
             });
@@ -308,7 +309,7 @@ impl Inner {
                 generation,
                 status,
                 phase,
-                settling,
+                waits_behind,
                 holds_slot,
             )) = snapshot
             {
@@ -356,7 +357,7 @@ impl Inner {
                             Delivery::BehindRun
                         }
                     }
-                    DelegationPhase::Idle if settling => {
+                    DelegationPhase::Idle if waits_behind => {
                         st.hold_followup(child, caller, &text, caps, authority.clone())?;
                         Delivery::BehindRun
                     }

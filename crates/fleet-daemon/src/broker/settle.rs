@@ -1716,7 +1716,6 @@ impl Inner {
         let Some(run) = st.runs.get_mut(&child) else {
             return;
         };
-        let life = run.turn_life;
         let proof = proof.or_else(|| {
             matches!(
                 record.status,
@@ -1745,13 +1744,12 @@ impl Inner {
         let ticket = self.persist.settle_tracked(record.clone(), proof);
         let signal = run.settlement_retry.clone();
         let inner = Arc::clone(self);
-        tokio::spawn(inner.run_settlement(record, life, proof, ticket, exhausted, signal));
+        tokio::spawn(inner.run_settlement(record, proof, ticket, exhausted, signal));
     }
 
     async fn run_settlement(
         self: Arc<Self>,
         record: Delegation,
-        life: Uuid,
         proof: Option<SettlementProof>,
         mut ticket: SettlementTicket,
         exhausted: bool,
@@ -1773,7 +1771,8 @@ impl Inner {
                     && GenerationId::from(&run.rec) == generation
                     && match (&signal, &run.settlement_retry) {
                         (Some(ours), Some(active)) => Arc::ptr_eq(ours, active),
-                        (None, None) => run.turn_life == life,
+                        // One end of a generation is pending at a time, also after a reopen.
+                        (None, None) => true,
                         _ => false,
                     }
             };
@@ -3354,6 +3353,7 @@ impl Inner {
             news || waiting
         };
         self.repin(parent);
+        self.resume_held(parent);
         if wake {
             self.arm_notice(parent);
         }
