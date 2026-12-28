@@ -31178,6 +31178,95 @@ async fn a_message_does_not_come_into_the_queue_of_an_ended_session() {
     }
 }
 
+/// The first start of a session fails: who wrote to it in that time is told, and nothing waits.
+/// A session that goes back to parked keeps its message.
+#[tokio::test]
+async fn a_failed_first_start_tells_who_wrote_to_the_session() {
+    use super::MailEvidence::{Bind, Submit};
+    use crate::sessions::SessionHooks;
+    let limits = Limits {
+        max_tree_concurrency: 2,
+        ..quiet()
+    };
+    let rig = Box::pin(Rig::with(limits)).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (root, peer, tab) = (rig.root().await, rig.root().await, rig.root().await);
+    let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+    let first = queue_first_task_with_followup(&rig, root, LONG, "too late");
+    let (blocker, child, _sent) = Box::pin(first).await;
+    let (starting, open) = sessions.starting_gate().arm(child);
+    *rig.probe.fail_open.lock() = Some(child);
+    Box::pin(rig.finish(root, blocker)).await;
+    mail_step("the first start", starting).await.unwrap();
+    let args = |to, text| json!({"to": to, "message": text, "next_turn": true});
+    let tool = "fleet_send_message";
+    let out = rig.tool(peer, tool, args(child, "one")).await;
+    assert_eq!(out["delivery"], "queued");
+    let claim = inner.state.lock().claim_mail(child, 1, false, None);
+    assert!(claim.is_some(), "a start holds the message");
+    let (looked, go) = inner.gates.peer_conflict_read.arm(child);
+    let fails = async {
+        mail_step("the look", looked).await.unwrap();
+        open.send(()).unwrap();
+        settled_record(&rig, root, child).await;
+        go.send(()).unwrap();
+    };
+    let late = call_tool(&rig, peer, tool, args(child, "two"));
+    let ((refused, answer), ()) = tokio::join!(Box::pin(late), Box::pin(fails));
+    assert!(refused, "{answer}");
+    assert_eq!(mail_queue(&rig, child).len(), 0);
+    assert!(!inner.interest.contains(child));
+    let told = Box::pin(all_mail_notices(&rig, peer)).await;
+    let one = matches!(told.as_slice(), [(code, text)]
+        if code == "held_turn_not_sent" && text.contains("(one)"));
+    assert!(one, "{told:?}");
+
+    Box::pin(sessions.park(tab)).await.unwrap();
+    let (starting, open) = sessions.starting_gate().arm(tab);
+    *rig.probe.fail_open.lock() = Some(tab);
+    let ctx = RequestCtx::internal();
+    let resume = sessions.resume(&ctx, tab, StopScope::Session);
+    let write = async {
+        mail_step("the open", starting).await.unwrap();
+        rig.tool(peer, tool, args(tab, "three")).await;
+        open.send(()).unwrap();
+    };
+    let (opened, ()) = tokio::join!(Box::pin(resume), Box::pin(write));
+    assert!(opened.is_err());
+    assert_eq!(rig.state(tab).await, SessionState::Parked);
+    assert_eq!(mail_queue(&rig, tab), ["three"]);
+
+    // A guarded reopen that fails leaves the session stopped.
+    let stopped = rig.root().await;
+    Box::pin(sessions.stop(stopped)).await.unwrap();
+    guarded_mail(&rig, stopped, peer, "four");
+    *rig.probe.fail_open.lock() = Some(stopped);
+    let (id, scope) = (stopped, StopScope::Session);
+    let reopen = rig
+        .kernel
+        .handle(&ctx, RequestBody::ResumeSession { id, scope });
+    assert!(Box::pin(reopen).await.is_err());
+    assert_eq!(rig.state(stopped).await, SessionState::Stopped);
+    assert_eq!(mail_queue(&rig, stopped).len(), 0);
+
+    // A start that lost its end. The message was on its way to the agent.
+    let (actor, id) = (sessions.mail_actor(root).unwrap(), uuid::Uuid::now_v7());
+    {
+        let mut st = inner.state.lock();
+        let token = st.claim_mail(tab, 1, false, None).unwrap();
+        for step in [Bind, Submit(id)] {
+            assert!(st.transition_mail(tab, token, &actor, id, step));
+        }
+    }
+    super::Hooks(Arc::downgrade(inner)).mail_ended(tab);
+    let told = Box::pin(all_mail_notices(&rig, peer)).await;
+    let three = told.iter().find(|(_, text)| text.contains("(three)"));
+    assert_eq!(three.unwrap().0, "delivery_unknown", "{told:?}");
+    let four = told.iter().find(|(_, text)| text.contains("(four)"));
+    assert_eq!(four.unwrap().0, "held_turn_not_sent", "{told:?}");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
 /// The user texts of `id` once one has `text`, which must be there one time.
 async fn texts_with(rig: &Rig, id: SessionId, text: &str) -> Vec<String> {
     let texts = wait_for(text, || async {
