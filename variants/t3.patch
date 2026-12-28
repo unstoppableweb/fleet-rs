@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/worktrees/boot.rs
++++ b/crates/fleet-daemon/src/worktrees/boot.rs
+@@ -113,7 +113,7 @@
+         }
+         let pause = match &read {
+             // A row that does not decode fails in the same way each time.
+-            Ok(_) | Err(StoreError::Serde(_) | StoreError::Corrupt(_)) => None,
++            Ok(_) => None,
+             Err(error) => pauses.next().inspect(|pause| {
+                 tracing::warn!(%error, ?pause, "could not load worktrees; trying again");
+             }),
