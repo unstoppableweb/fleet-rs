@@ -10,6 +10,7 @@ use fleet_core::model::{
     Delegation, DelegationPhase, DelegationStatus, DelegationWait, PermissionMode, Session,
     SessionState,
 };
+use fleet_core::session_credential::cut_end;
 use fleet_core::{Change, SessionId};
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::StopScope;
@@ -31,16 +32,21 @@ use super::settle::Outcome;
 use super::spawn::launch_ctx;
 use super::state::{Caps, Job, Mail, ResumeJob, Run, State};
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
+type Events = tokio::sync::mpsc::UnboundedSender<super::HookEvent>;
 
 #[cfg(test)]
 pub(super) static FAIL_DISCARD_HELD: std::sync::LazyLock<crate::test_gate::FailOnce> =
     std::sync::LazyLock::new(crate::test_gate::FailOnce::default);
 
-async fn fail_held(store: fleet_store::Store, followups: Vec<Uuid>) {
-    let fail = |id| WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(id)));
-    let batch = WriteCmd::Batch(followups.into_iter().map(fail).collect());
-    if let Err(error) = store.write(batch).await {
-        tracing::warn!(%error, "Could not record the unsent follow-up.");
+/// The agent of a sender reads a line only when the store wrote the notice: nothing arrived.
+pub(super) async fn fail_held(store: fleet_store::Store, events: Events, followups: Vec<Uuid>) {
+    for id in followups {
+        let fail = WriteCmd::BrokerDelivery(Box::new(Write::FailHeldFollowup(id)));
+        match store.write(fail).await {
+            Ok(written) if written.rows == 0 => {}
+            Ok(_) => drop(events.send(super::HookEvent::Unsent(id))),
+            Err(error) => tracing::warn!(%error, "Could not record the unsent follow-up."),
+        }
     }
 }
 
@@ -260,6 +266,13 @@ impl Inner {
                 })))
                 .await?;
             authority.followups.push(id);
+            let words = &text[..cut_end(&text, 80)];
+            let line = format!("Follow-up to {child} ({words}) was not sent. You can resend it.");
+            let lines = &mut self.state.lock().followup_lines;
+            lines.insert(id, (caller, child, line));
+            if lines.len() > 4096 {
+                lines.pop_first();
+            }
             Some(id)
         } else {
             None
@@ -620,7 +633,8 @@ impl Inner {
         if let Some(answer) = st.stop_answers.get(&child).and_then(Weak::upgrade) {
             answer.lock().extend(followups);
         }
-        tokio::spawn(fail_held(self.deps.store.clone(), followups.to_vec()));
+        let (store, events) = (self.deps.store.clone(), self.events.clone());
+        tokio::spawn(fail_held(store, events, followups.to_vec()));
     }
 
     /// Tells the senders of `followups` that a failed start did not take them,
@@ -661,7 +675,7 @@ impl Inner {
         if let Some(answer) = answer {
             answer.lock().extend(&held);
         }
-        fail_held(store, held).await;
+        fail_held(store, self.events.clone(), held).await;
     }
 
     async fn discard_held_followup(
@@ -984,6 +998,8 @@ impl Inner {
             let st = &mut *self.state.lock();
             st.stop_answers
                 .retain(|_, answer| answer.strong_count() > 0);
+            let own = (me.id, child); // The answer of this call names them.
+            st.followup_lines.retain(|_, line| (line.0, line.1) != own);
             let answer = st.stop_answers.entry(child).or_default();
             unsent = answer.upgrade().unwrap_or_default();
             *answer = Arc::downgrade(&unsent);
