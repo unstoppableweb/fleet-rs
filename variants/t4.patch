@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -54,7 +54,7 @@
+ /// Attempts before giving up on a session that keeps closing (~1 s).
+ const MAX_ATTEMPTS: u32 = 50;
+ /// How long a start or a stop waits for the write of a notice in a parked chat.
+-const NOTICE_WAIT: Duration = Duration::from_secs(5);
++const NOTICE_WAIT: Duration = Duration::from_mins(5);
+ /// How often a scheduled send asks a busy actor again.
+ const BUSY_POLL: Duration = Duration::from_millis(250);
+ 

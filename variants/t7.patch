@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 80af0b22e..30cedd474 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2120,8 +2120,7 @@ impl State {
+                         Job::Resume(j) if j.authority.is_some() => {
+                             run.retry_sender = j.authority.clone().map(|auth| (j.from, auth));
+                         }
+-                        Job::Person(send) => send.starts(), // A stop counts it until its `end`.
+-                        Job::Resume(_) => {}
++                        Job::Resume(_) | Job::Person(_) => {}
+                     }
+                     tree.running += 1;
+                     launched.push(GrantedJob { job, reservation });

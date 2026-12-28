@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops.rs
++++ b/crates/fleet-daemon/src/sessions/ops.rs
+@@ -1389,7 +1389,7 @@
+                 }
+                 Some(Slot::Opening(_)) => {}
+                 None => {
+-                    if let Ok(_claim) = self.claim_for(id, true) {
++                    if let Ok(_claim) = self.claim_for(id, false) {
+                         let row = self.load(id).await?;
+                         let floor = self
+                             .store()
