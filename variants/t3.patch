@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/worktrees/boot.rs b/crates/fleet-daemon/src/worktrees/boot.rs
+index ef57aa80c..7aee8ca26 100644
+--- a/crates/fleet-daemon/src/worktrees/boot.rs
++++ b/crates/fleet-daemon/src/worktrees/boot.rs
+@@ -107,10 +107,6 @@ pub(super) async fn boot(inner: Arc<Inner>) {
+     let mut pauses = [1, 4, 10].into_iter().map(Duration::from_secs);
+     let boot_data = loop {
+         let read = load().await;
+-        // A stop ends the load: the answer of this read is not used.
+-        if inner.deps.shutdown.is_cancelled() {
+-            return;
+-        }
+         let pause = match &read {
+             // A row that does not decode fails in the same way each time.
+             Ok(_) | Err(StoreError::Serde(_) | StoreError::Corrupt(_)) => None,

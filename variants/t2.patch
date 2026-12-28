@@ -1,0 +1,22 @@
+diff --git a/crates/fleet-daemon/tests/integration/broker.rs b/crates/fleet-daemon/tests/integration/broker.rs
+index 8479a999d..0b11fda25 100644
+--- a/crates/fleet-daemon/tests/integration/broker.rs
++++ b/crates/fleet-daemon/tests/integration/broker.rs
+@@ -12000,11 +12000,15 @@ async fn a_start_loads_the_worktrees_again_after_a_store_error() {
+         sql(harm);
+         tokio::time::pause();
+         let start = tokio::time::Instant::now();
++        kernel.worktrees.start();
+         if case == "a stop" {
+-            // Before the start, so the answer of the first read always comes after the stop.
++            // The read begins. The load sees its answer only after this task waits again.
++            for _ in 0..200 {
++                tokio::task::yield_now().await;
++                std::thread::sleep(Duration::from_millis(1));
++            }
+             kernel.deps.shutdown.cancel();
+         }
+-        kernel.worktrees.start();
+         tokio::time::sleep(Duration::from_millis(500)).await;
+         tokio::time::resume();
+         if case == "a stop" {
