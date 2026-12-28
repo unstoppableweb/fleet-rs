@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -9402,9 +9402,6 @@
+                     Ok(Ok(()))
+                 )
+             };
+-            if emit {
+-                self.sink.end(None);
+-            }
+         }
+         if let Some((committed, key, attempt)) = committed {
+             let ack_by = if timed_out {

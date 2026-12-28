@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -9130,7 +9130,7 @@
+             .min(Duration::from_secs(10));
+         // After a loss `run` ends this at `close_timeout`: the last part is for the journal.
+         let local_limit = if connection_lost {
+-            local_limit.min(self.tuning.close_timeout * 4 / 5)
++            local_limit
+         } else {
+             local_limit
+         };
