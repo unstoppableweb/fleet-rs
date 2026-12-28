@@ -73,6 +73,7 @@ pub mod when;
 mod client;
 mod conn;
 mod error;
+mod field;
 mod import;
 mod methods;
 mod options;
@@ -88,6 +89,7 @@ mod tests;
 
 pub use client::{Client, Connector, OpenOptions, detach_spawned_daemon, targets_session_home};
 pub use error::{ClientError, DisconnectReason, Result, SpawnError};
+pub use field::FieldText;
 pub use fleet_core::build_id::BuildMatch;
 pub use methods::{
     AddProject, CompactResult, CompactStarted, CreateWorktree, ReuseWorktree, TurnSubmission,
