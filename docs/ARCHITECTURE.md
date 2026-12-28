@@ -10747,9 +10747,40 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     arrives while its follow-up or notice turn is queued is merged into it, and
     one that finds the delegate running already is held for the end of that run
     (a conflict starting a turn never fails the delegate). A start that is undone
-    gives a held follow-up its place in the queue. If the run ends while a follow-up
-    is in the queue, or has a slot and is not sent yet, its sender gets the notice
-    (`Inner::finish_settlement`).
+    gives a held follow-up its place in the queue, if it may start (see below). If
+    the run ends while a follow-up is in the queue, or has a slot and is not sent
+    yet, its sender gets the notice (`Inner::finish_settlement`).
+    A waiting delegate can run a turn that its agent started itself. This turn has
+    no slot, but a follow-up is held for its end, too (`Inner::resume_held`), and
+    then continues the run. If the turn is cut and its end is on its way to the
+    broker, the follow-up does not start: that end takes it, and its sender is told
+    (`held_may_start`). A steer goes into the turn. If the follow-up has its slot
+    already, the store refuses its claim (`receiver_busy`). It then gives the slot
+    back and is held, before messages that came later. If the turn starts after the
+    claim, the start is refused, and the same follows. The store gives the same
+    refusal to a second claim with one slot, after a refused start: the follow-up
+    then tries again with a new slot, at most 20 times before the run fails.
+    A new run is different when its start is in the store already: only an end with
+    the same slot takes this start back. If its follow-up is then refused, it is held
+    and keeps the slot. A second look decides: if the session is free, the follow-up
+    starts; if a turn still runs, the run fails, and the sender is told
+    (`Inner::resume_conflict`).
+    The reason of the run says to send the message again when the agent is idle.
+    A message of the person that waits for a slot goes before a held follow-up.
+    Each place that gives back a slot, a wait or a refusal calls the look for what is
+    held. Three kinds can be held: a follow-up of the parent, mail, and a report.
+
+    | Event | Follow-up | Mail | Report |
+    |---|---|---|---|
+    | A turn of the run ends | Taken when the wait is written, or by the end of the run | `after_idle` | `after_idle`; an open report keeps the run open |
+    | A turn that the agent started itself ends | `resume_held` | `spawn_mail` | `arm_notice` |
+    | An ordinary turn ends | `resume_held` | `after_idle` | `after_idle` |
+    | A start is undone (`undo_wake_locked`) | Taken there, if `held_may_start` | `arm_mail_wait` | The start gives back the reports that it took. The delivery of a report that came due while another start held the slot looks again by itself |
+    | A refused close | `resume_held` | `after_idle`; after a refused stop it waits for the next event | `after_idle` |
+    | A park | `resume_held` opens the session | None: mail opens no parked delegate | None: its own send tries again and opens a waiting delegate |
+    | A report comes | None: the turn that holds the follow-up looks at its end | None: the turn of the report takes the mail | Its timer starts |
+    | The run ends | Starts the next run, or its sender is told | `spawn_mail` | After a failed run it stays unread and goes with the next turn |
+    | A reopen without a turn | None: the park before it looked already | None: it goes with the next turn or new mail | `reopen_ended` |
   - *The daemon's queue for live sessions.* A turn that needs a session that
     is not live (a spawn's first, a follow-up or notice turn of a parked
     delegate) also needs one of the daemon's `max_live_sessions`. When none is
@@ -10780,7 +10811,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       goes on with that turn. While a kept end is on its way, a
       `fleet_delegate_message` to an idle run is refused (`ENDING_RUN`; a run
       that waits for a retry refuses it before that, `State::check_followup`).
-      Behind a start it is held, as always. A `fleet_delegate_message` that
+      Behind a start whose phase is no longer `idle` it goes the usual way: it is
+      held, or refused with `if_busy: reject`, and a steer goes to the agent if the
+      agent can take one. A `fleet_delegate_message` that
       read the delegate as parked before the stop is refused if the record is
       there when it takes the lock; otherwise its new run exists before the
       end is handled, and the end settles it. A run whose turn finds its
