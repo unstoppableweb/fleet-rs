@@ -4310,6 +4310,8 @@ async fn a_background_add_answers_at_once_and_prepares_the_mirror_afterwards() -
     let project = env
         .add_in_background(ProjectSource::Local { path: src.clone() }, None)
         .await?;
+    // A late look at start-up finds this row, too. It must leave the mirror alone.
+    env.kernel.projects.start();
     // What the caller gets back is the registered project, not yet usable.
     assert_eq!(
         project.state,
@@ -4402,6 +4404,8 @@ async fn a_background_add_that_cannot_clone_is_failed_and_a_retry_recovers() -> 
     let project = env
         .add_in_background(ProjectSource::Remote { url: url.clone() }, None)
         .await?;
+    // On a busy machine the look at start-up comes only now, and finds the row of this add.
+    env.kernel.projects.start();
     assert!(!project.is_ready());
     let failed = expect(&mut sub, "the failed project", |e| {
         matches!(e, EventBody::ProjectUpserted(p)
