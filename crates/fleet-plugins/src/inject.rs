@@ -326,21 +326,10 @@ fn encode_windows_file_url(raw: &str) -> Option<String> {
 }
 
 fn encode_posix_file_url(raw: &str) -> Option<String> {
-    use std::fmt::Write as _;
-
     if !raw.starts_with('/') || raw.contains('\0') {
         return None;
     }
-    let mut out = String::with_capacity("file://".len() + raw.len());
-    out.push_str("file://");
-    for &byte in raw.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    Some(out)
+    fleet_core::file_uri::path_to_encoded_uri(Path::new(raw))
 }
 
 #[cfg(test)]

@@ -609,6 +609,7 @@ impl Inner {
                 OperationState::Succeeded,
                 serde_json::json!({ "project": id }),
             );
+            let _serial = self.locks.lock(prepare_lock_key(id)).await;
             let project = self
                 .register_preparing(id, &prepared, name, default_branch, &mirror_path, recorded)
                 .await?;
@@ -701,12 +702,14 @@ impl Inner {
                 SeedTry::Seeded(cloned) => (cloned, Some(seed.clone())),
                 SeedTry::Fallback(note) => {
                     tracing::warn!(project = %id, "{note}");
-                    (self.clone_from_url(&clone_source, mirror_path).await?, None)
+                    let cloned = self.clone_from_url(&clone_source, mirror_path).await;
+                    (cloned.map_err(|error| after_seed(&note, error))?, None)
                 }
             },
             Seeding::Missing(note) => {
                 tracing::warn!(project = %id, "{note}");
-                (self.clone_from_url(&clone_source, mirror_path).await?, None)
+                let cloned = self.clone_from_url(&clone_source, mirror_path).await;
+                (cloned.map_err(|error| after_seed(note, error))?, None)
             }
             Seeding::Off => (self.clone_from_url(&clone_source, mirror_path).await?, None),
         };
@@ -803,7 +806,7 @@ impl Inner {
         .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(windows, test))]
     async fn resolve_seed_against(
         source: &ProjectSource,
         seed_from: Option<&Path>,
@@ -873,6 +876,7 @@ impl Inner {
             }
         };
         Self::refuse_fleet_dirs(&canon, dirs).await?;
+        fleet_git::git_path_arg(&canon).map_err(|e| ServiceError::invalid(e.to_string()))?;
         match git_path_for_on(git, &canon).await {
             Ok(git_path) => {
                 Self::check_candidates(git, &git_path, true, dirs, canonicalize_candidate).await?;
@@ -1238,10 +1242,11 @@ impl Inner {
             Some(SeedTry::Seeded(cloned)) => (cloned, Origin::Seeded),
             Some(SeedTry::Fallback(note)) => {
                 tracing::warn!(project = %id, "{note}");
-                self.set_step(id, PrepareStep::Cloning, Change::Set(note))
+                self.set_step(id, PrepareStep::Cloning, Change::Set(note.clone()))
                     .await;
+                let cloned = self.clone_from_url(&clone_source, mirror_path).await;
                 (
-                    self.clone_from_url(&clone_source, mirror_path).await?,
+                    cloned.map_err(|error| after_seed(&note, error))?,
                     Origin::FellBack,
                 )
             }
@@ -1797,7 +1802,7 @@ impl Inner {
                     )?;
                     for w in page.rows {
                         if matches!(w.state, WorktreeState::Archived) {
-                            archived.push(w.id);
+                            archived.push((w.id, w.slug, w.path));
                         } else {
                             blocking += 1;
                         }
@@ -1816,6 +1821,16 @@ impl Inner {
                 project.slug
             )));
         }
+        for (id, slug, path) in &archived {
+            // A link that leads nowhere is something at the path, too.
+            let found = tokio::fs::symlink_metadata(path).await;
+            if !found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                return Err(ServiceError::conflict(format!(
+                    "archived worktree {slug} exists or cannot be checked; remove it first with \
+                     fleet wt rm {id}"
+                )));
+            }
+        }
         if !force {
             self.refuse_local_work(&project).await?;
         }
@@ -1825,7 +1840,7 @@ impl Inner {
         if !person {
             cmds.push(WriteCmd::RequireNoProjectApprovals(id));
         }
-        cmds.extend(archived.into_iter().map(WriteCmd::DeleteWorktree));
+        cmds.extend(archived.into_iter().map(|w| WriteCmd::DeleteWorktree(w.0)));
         cmds.push(WriteCmd::DeleteProject(id));
         cmds.push(WriteCmd::DeleteKv(fetch_key(id)));
         cmds.push(WriteCmd::DeleteKv(crate::worktrees::status_snapshot_key(
@@ -1890,7 +1905,7 @@ impl Inner {
             return Ok(());
         }
         let mut refused = refuse(describe_local_work(&work));
-        refused.local_work = work;
+        refused.local_work = work.into();
         Err(refused)
     }
 
@@ -1990,6 +2005,13 @@ async fn resume_preparing(inner: Arc<Inner>) {
             if let Err(err) = check_stored_source(&project.source) {
                 remove_dir_blocking(&inner.deps.paths.mirror(project.id)).await;
                 inner.finish_failed(project.id, err.message).await;
+                continue;
+            }
+            // An add or a retry since the start has its own run. A second one would end it.
+            let _serial = inner.locks.lock(prepare_lock_key(project.id)).await;
+            let settled = matches!(inner.find(project.id).await, Ok(Some(now))
+                if !matches!(now.state, ProjectState::Preparing { .. }));
+            if settled || inner.preparing.lock().contains_key(&project.id) {
                 continue;
             }
             tracing::info!(project = %project.id, "resuming an unfinished project mirror");
@@ -3251,6 +3273,12 @@ fn clone_error(e: &GitError) -> ServiceError {
     }
 }
 
+/// The seed was no help and the URL failed too: the error says both.
+fn after_seed(note: &str, mut error: ServiceError) -> ServiceError {
+    error.message = format!("{note} That failed, too: {}", error.message);
+    error
+}
+
 /// A project row, as stored.
 fn project_row(
     id: ProjectId,
@@ -3475,18 +3503,23 @@ pub(crate) fn validate_reuse(reuse: &WorktreeReuse) -> ServiceResult<()> {
 mod tests {
     use super::*;
 
-    pub(super) fn test_git() -> fleet_git::GitRunner {
-        fleet_git::GitRunner::new(fleet_git::RunnerConfig::default())
+    #[cfg(windows)]
+    pub(super) fn test_git() -> GitRunner {
+        GitRunner::new(fleet_git::RunnerConfig::default())
     }
+    #[cfg(windows)]
     async fn stored_git_path(p: &Path) -> std::io::Result<PathBuf> {
         stored_git_path_on(&test_git(), p).await
     }
+    #[cfg(windows)]
     async fn git_path_for(c: &Path) -> std::io::Result<PathBuf> {
         git_path_for_on(&test_git(), c).await
     }
+    #[cfg(windows)]
     async fn prepare(s: ProjectSource, d: [&Path; 2]) -> ServiceResult<Prepared> {
         prepare_on(&test_git(), s, d).await
     }
+    #[cfg(windows)]
     impl Inner {
         async fn validate_source_url(u: &str, d: [&Path; 2]) -> ServiceResult<()> {
             Self::validate_source_url_on(&test_git(), u, d).await
@@ -3963,7 +3996,7 @@ mod tests {
         std::fs::write(unc.join(".git"), "gitdir: \\\\s\\sh\\r\n").unwrap();
         let r = |p| Inner::resolve_seed_against(&remote, Some(p), dirs);
         for (s, w) in [
-            (&dot, "local drive"),
+            (&dot, "ends with a dot or space"),
             (&bad, fleet_import::WINDOWS_GIT_CONFIG_ERROR),
             (&unc, "local drive"),
         ] {
@@ -4776,10 +4809,63 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    async fn windows_add_refuses_seed_path_rejected_by_git_path_arg() {
+        use std::os::windows::ffi::OsStrExt as _;
+        let tmp = crate::test_tempdir::tempdir().unwrap();
+        let (p, sup) = (
+            crate::Paths::new(tmp.path().join("h")),
+            fleet_proc::Supervisor::new(),
+        );
+        let k = crate::Kernel::open(
+            p,
+            crate::DaemonConfig::default(),
+            crate::DriverRegistry::new(),
+            sup,
+        )
+        .await
+        .unwrap();
+        let (base, lim) = (
+            std::fs::canonicalize(tmp.path()).unwrap(),
+            fleet_git::MAX_WIN_GIT_PATH_UNITS,
+        );
+        let plain_len = |p: &Path| p.as_os_str().encode_wide().count().saturating_sub(4);
+        let mut seed = tmp.path().to_path_buf();
+        while plain_len(&std::fs::canonicalize(&seed).unwrap()) <= lim {
+            seed.push("s".repeat(40));
+            std::fs::create_dir_all(&seed).unwrap();
+        }
+        assert!(plain_len(&std::fs::canonicalize(&seed).unwrap()) > lim);
+        let remote = ProjectSource::Remote {
+            url: "https://example.invalid/org/repo.git".into(),
+        };
+        let ctx = crate::ctx::RequestCtx::internal();
+        let err = k
+            .projects
+            .add_with(&ctx, None, remote.clone(), None, true, Some(seed))
+            .await
+            .unwrap_err();
+        assert!(
+            err.code == ErrorCode::InvalidRequest && err.message.contains("200"),
+            "{err}"
+        );
+        let dot = base.join("repo.");
+        std::fs::create_dir(&dot).unwrap();
+        let res = k
+            .projects
+            .add_with(&ctx, None, remote, None, true, Some(dot.clone()))
+            .await;
+        let _ = std::fs::remove_dir(&dot);
+        assert_eq!(res.unwrap_err().code, ErrorCode::InvalidRequest);
+        let listed = k.projects.list(PageRequest::default()).await.unwrap();
+        assert_eq!(listed.items.len(), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
     async fn windows_git_config_three_way_classification_and_real_git_enforcement() {
         use fleet_git::{GitError as E, GitOutput};
         use fleet_import::{GitConfigCheck as C, windows_checkout_refusal as rf};
-        use std::{io::ErrorKind, time::Duration};
+        use std::io::ErrorKind;
         let (cl, s) = (classify_git_config_result, String::new);
         let out = |b: &[u8]| {
             Ok(GitOutput {
@@ -4790,29 +4876,25 @@ mod tests {
             })
         };
         let fail = |c| {
-            Err(E::Failed {
+            cl(Err(E::Failed {
                 argv: s(),
                 code: Some(c),
                 stderr: s(),
-            })
+            }))
         };
-        let ool = Err(E::OutputTooLarge {
+        let ool = cl(Err(E::OutputTooLarge {
             argv: s(),
             limit: 1,
-        });
-        let to = Err(E::Timeout {
-            argv: s(),
-            timeout: Duration::from_secs(1),
-        });
+        }));
+        let to = cl(Err(E::InvalidInput(s())));
         assert_eq!(cl(out(b"core.bare\nfalse\0")), C::Good);
         assert_eq!(cl(out(b"core.worktree\nx\0")), C::Refused);
-        assert_eq!((cl(ool), cl(fail(128))), (C::Refused, C::Refused));
-        assert_eq!((cl(fail(-1)), cl(to)), (C::NoAnswer, C::NoAnswer));
-        let mc = fleet_git::RunnerConfig {
+        assert_eq!((ool, fail(128)), (C::Refused, C::Refused));
+        assert_eq!((fail(-1), to), (C::NoAnswer, C::NoAnswer));
+        let mg = GitRunner::new(fleet_git::RunnerConfig {
             git_bin: "no-git.exe".into(),
             ..Default::default()
-        };
-        let mg = GitRunner::new(mc);
+        });
         let okb = vec![b"[core]\nbare = false\n".to_vec()];
         let na = check_windows_git_configs(&mg, okb).await.unwrap_err();
         assert_eq!(na.kind(), ErrorKind::TimedOut);

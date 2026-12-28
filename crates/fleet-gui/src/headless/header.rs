@@ -142,6 +142,10 @@ fn choose_with_keys(app: &mut HeadlessApp, downs: usize, want: &Action) -> Resul
     app.press("enter")?;
     expect(!app.has_overlay(), "Enter closes the menu")?;
     let sent = app.drain_sent();
+    if let Action::Stop { session, .. } = *want {
+        app.push(&mut vec![crate::bridge::Update::StopSettled(session, None)]);
+        app.settle();
+    }
     expect(
         sent.as_slice() == std::slice::from_ref(want),
         &format!("Enter sent {sent:?}, wanted {want:?}"),

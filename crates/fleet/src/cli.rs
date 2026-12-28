@@ -59,10 +59,16 @@ pub(crate) enum Command {
     Status,
     /// Run a daemon-owned command in a full-access session or read its result.
     ///
+    /// Under Fleet's worktree root or in an attached checkout, use a session
+    /// bound to that worktree. Other directories need no checkout.
+    /// A delegate, and a chat with input from outside this computer, cannot
+    /// start one.
     /// Model calls that require Fleet credentials are unavailable in the job.
     /// The job takes argv, not a shell. Use `-- env FOO=1 make test`, not
     /// `-- FOO=1 make test`. A shell profile, hook or earlier export in the
     /// same call does not supply variables to `fleet bg`.
+    /// If Fleet says the job may have started, do not retry. Keep the job ID
+    /// and inspect the worktree. A result may not be available.
     Bg {
         session: String,
         /// Read the status and, after the job ends, its output.
@@ -520,6 +526,8 @@ pub(crate) enum PluginCommand {
     /// Re-read plugins from the source they were added from (a directory is
     /// read again, a git repository is cloned again).
     Update(PluginUpdateArgs),
+    /// List current project and session extension approvals without marking them seen.
+    Approvals,
     /// Show which projects and sessions select plugins.
     Usage {
         /// Plugin name; omit to list every plugin that is selected somewhere.
@@ -946,6 +954,7 @@ fn parse_extension_review(text: &str) -> Result<ExtensionConsent, String> {
         grants,
         mode,
         stale: false,
+        stamp: fleet_core::plugins::ApprovalStamp::default(),
         extra: serde_json::Map::new(),
     })
 }
@@ -998,8 +1007,26 @@ pub(crate) struct PluginToggles {
     pub(crate) only: Vec<String>,
 }
 
+pub(crate) const EXT_WARNING: &str = "Extension data is temporary. A store can reopen empty.";
+pub(crate) const EXT_USAGE: &str = "Supply a tool and a JSON object or -.";
+
 #[derive(Subcommand)]
 pub(crate) enum RunCommand {
+    #[command(
+        about = "List approved extensions, list tools or call one tool through a running daemon.",
+        after_help = EXT_WARNING
+    )]
+    Ext {
+        #[arg(
+            long,
+            help = "Target session for a person. An agent must omit this option."
+        )]
+        session: Option<String>,
+        extension: Option<String>,
+        tool: Option<String>,
+        #[arg(help = "One JSON object or - for stdin (at most 1 MiB)")]
+        arguments: Option<String>,
+    },
     /// Read live GitHub data through Fleet's broker.
     Gh {
         #[command(subcommand)]
@@ -1015,6 +1042,27 @@ pub(crate) enum RunCommand {
         #[arg(help = "JSON object (default: {}), or - to read it from stdin")]
         arguments: Option<String>,
     },
+    /// Start a command that goes on after your turn, read its result, or stop it.
+    ///
+    /// For a local top-level session with full access, on Linux and macOS. The command runs in
+    /// this folder, which must be in the checkout of the session. Fleet keeps only the absolute
+    /// entries of a supplied PATH. The command takes argv, not a shell: use
+    /// `-- env FOO=1 make test`, not `-- FOO=1 make test`.
+    /// No message comes at its end: read the status with --get. A restart of Fleet stops it.
+    /// If Fleet says that the job may have started, do not retry. Inspect the worktree.
+    BackgroundCmd {
+        /// Read the status and, after the end, the output.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["argv", "timeout"])]
+        get: Option<String>,
+        /// Ask Fleet to stop the command.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["get", "argv", "timeout"])]
+        stop: Option<String>,
+        /// Stop the command after this time (at most 4h).
+        #[arg(long, value_name = "DURATION", default_value = "30m", value_parser = job_timeout)]
+        timeout: std::time::Duration,
+        #[arg(last = true, required_unless_present_any = ["get", "stop"])]
+        argv: Vec<String>,
+    },
     /// Call a read-only Fleet tool.
     Tool {
         /// Fleet tool name.
@@ -1025,12 +1073,23 @@ pub(crate) enum RunCommand {
     },
 }
 
+fn job_timeout(text: &str) -> Result<std::time::Duration, String> {
+    let end = fleet_client::when::after(text, fleet_core::Timestamp(0))?;
+    let limit = std::time::Duration::from_millis(end.as_millis().unsigned_abs());
+    if limit > std::time::Duration::from_hours(4) {
+        return Err("the longest time is 4h".into());
+    }
+    Ok(limit)
+}
+
 impl std::fmt::Debug for RunCommand {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::Ext { .. } => "Ext(<redacted>)",
             Self::Gh { .. } => "Gh(<redacted>)",
             Self::Mcp { .. } => "Mcp(<redacted>)",
             Self::Tool { .. } => "Tool(<redacted>)",
+            Self::BackgroundCmd { .. } => "BackgroundCmd(<redacted>)",
         })
     }
 }
@@ -1048,7 +1107,7 @@ pub(crate) enum GhCommand {
 pub(crate) enum GhPrCommand {
     /// Read a live pull request. Always includes headRefOid.
     #[command(
-        after_help = "Requires a running daemon and a local person or verified local session with full access.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.\nReads any repository the daemon GitHub account can read. Prints its login on stderr.\nWindows sessions are refused. A local person can still read on Windows.\nFleet refuses Slack sessions and their delegates, not independent sessions they start.\n\nOne read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.\n\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, detected token change, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
+        after_help = "Requires a running daemon and a local person or verified local session with full access.\nFor session callers: This works only in Claude sessions now. Support for Codex and ACP sessions comes later.\nReads any repository the daemon GitHub account can read. Prints its login on stderr.\nWindows sessions are refused. A local person can still read on Windows.\nFleet refuses sessions with input from outside this computer (such as Slack or web messages), their delegates and their forks, not independent local sessions. Fleet checks this mark again before the first reply byte.\n\nOne read = one token. The token is taken once at the start and used for all pages and retries. If Fleet sees that the token changed, the read stops (exit 70). A change that happens while a request is under way may not be seen; one answer always comes wholly from one token. In that case, a quota stop (75) can report the old account's quota.\n\nExit codes: 0 success, 1 reserved for a failed check, 2 usage or unknown field, 70 access, authority, detected token change, network or other error, 75 quota stop (reset time on stderr), 76 changed or mixed heads."
     )]
     View {
         #[arg(value_parser = clap::value_parser!(i32).range(1..))]
@@ -1257,9 +1316,12 @@ pub(crate) enum DaemonCommand {
     /// from the `fleetd` next to `fleet` (e.g. after rebuilding).
     Restart {
         /// How long to wait for the old process to exit, in seconds.
-        #[arg(long, value_name = "SECS", default_value_t = 30)]
+        #[arg(long, value_name = "SECS", default_value_t = fleet_client::DAEMON_EXIT_WAIT_SECS)]
         timeout: u64,
     },
+    /// Copy fleet's database to `copies/fleet.db` in the data folder, while
+    /// fleetd works on. Returns when the copy runs. Only for the person.
+    CopyStore,
     /// Show or change the daemon's agent limits: delegation depth and
     /// concurrency, prompt sizes, agent messaging, session caps. With no
     /// subcommand, `show`.
@@ -1638,6 +1700,12 @@ pub(crate) enum WorktreeCommand {
         after: Option<String>,
     },
     /// Remove a worktree.
+    ///
+    /// Without --force, a file that Git ignores directly in the main folder
+    /// refuses. Ignored files in folders, and paths that a reuse keeps
+    /// (`fleet project set --reuse-keep`), are deleted with the worktree.
+    /// A program that Fleet started before its last restart and that still
+    /// works in the folder refuses, too.
     #[command(visible_alias = "remove")]
     Rm {
         /// Worktree id, slug, or `<project>/<slug>`.
@@ -1648,6 +1716,9 @@ pub(crate) enum WorktreeCommand {
         force: bool,
     },
     /// Mark a finished worktree recyclable, or undo that mark.
+    ///
+    /// Without --force, a file that Git ignores directly in the main folder
+    /// refuses, except a path that a reuse keeps.
     Recycle {
         /// Worktree id, slug, or `<project>/<slug>`.
         worktree: String,
@@ -2087,6 +2158,17 @@ pub(crate) struct SessionNew {
     pub(crate) disable_skill: Vec<SkillRef>,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct SessionPage {
+    /// Return one page in ID order (1 to 500 sessions). JSON has items and an optional next cursor.
+    /// Tab moves do not change ID order. Changes to filter matches can add or remove sessions ahead of the cursor.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+    pub(crate) limit: Option<u32>,
+    /// Continue after the ID in the previous page's next cursor. Each page uses the filters you specify.
+    #[arg(long, requires = "limit")]
+    pub(crate) cursor: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum SessionCommand {
     /// Create a session, optionally running a first prompt.
@@ -2106,6 +2188,8 @@ pub(crate) enum SessionCommand {
         /// Also list closed (hidden) sessions.
         #[arg(long)]
         hidden: bool,
+        #[command(flatten)]
+        page: SessionPage,
     },
     /// List, resume or dismiss sessions interrupted by a daemon shutdown or crash, or a usage limit.
     #[command(args_conflicts_with_subcommands = true)]
@@ -2273,9 +2357,10 @@ pub(crate) enum SessionCommand {
         steer: bool,
         /// Start now if idle; on a busy top-level session hold nonempty text for
         /// the next turn instead of steering. A held receipt returns even with --wait.
+        /// A Claude session that still has a late steer can lose the held text.
         #[arg(long, conflicts_with_all = ["steer", "attach", "idempotency_key"])]
         next_turn: bool,
-        /// Reuse this key to retry the same queued send. A key prevents holding.
+        /// Retry a start or queued send, not a steer. A key prevents holding.
         /// Fleet generates a key for delegate queueing if you omit it.
         #[arg(long)]
         idempotency_key: Option<String>,
@@ -2680,6 +2765,22 @@ pub(crate) struct McpArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_ext_debug_hides_the_target_and_arguments() {
+        let cli = Cli::try_parse_from([
+            "fleet",
+            "run",
+            "ext",
+            "--session",
+            "private-target",
+            "private-id",
+            "private-tool",
+            r#"{"private":true}"#,
+        ])
+        .unwrap();
+        assert!(!format!("{cli:?}").contains("private"));
+    }
 
     #[test]
     fn session_new_accepts_explicit_native_subagent_choices() {

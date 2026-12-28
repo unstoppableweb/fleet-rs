@@ -1,6 +1,7 @@
 //! Thin platform layer: signalling process groups and priorities.
 //!
-//! All Unix paths use safe `rustix` wrappers; non-Unix targets return
+//! Unix paths use safe `rustix` wrappers, except one `libc` call that reads a
+//! child's memory use on macOS; non-Unix targets return
 //! [`ProcError::Unsupported`]. Every signal goes through `pid_of`, which
 //! refuses anything that is not a positive pid greater than 1.
 
@@ -115,6 +116,16 @@ fn valid_pid(raw: u32) -> bool {
     i32::try_from(raw).is_ok_and(|p| p > 1)
 }
 
+/// The `VmHWM` value of a `/proc/<pid>/status` text, in bytes. A missing line is
+/// an error and not zero: the caller must not take it for a good check.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn peak_from_status(status: &str) -> std::io::Result<u64> {
+    let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+    line.and_then(|line| line.trim().strip_suffix(" kB")?.parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024))
+        .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+}
+
 /// Nice value applied for [`crate::Priority::Background`].
 pub(crate) const BACKGROUND_NICE: i32 = 10;
 
@@ -130,6 +141,53 @@ mod imp {
             return None;
         }
         i32::try_from(raw).ok().and_then(Pid::from_raw)
+    }
+
+    /// The highest memory footprint of `raw` since its start, in bytes.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn peak_memory(raw: u32) -> std::io::Result<u64> {
+        let pid = pid_of(raw).ok_or(std::io::ErrorKind::InvalidInput)?;
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: `usage` is a writable buffer of the type that this flavor
+        // fills. The call keeps no pointer to it.
+        let result = unsafe {
+            libc::proc_pid_rusage(
+                pid.as_raw_nonzero().get(),
+                libc::RUSAGE_INFO_V4,
+                usage.as_mut_ptr().cast(),
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the buffer started zeroed, a valid value for this all-integer
+        // struct, and the call succeeded.
+        let usage = unsafe { usage.assume_init() };
+        Ok(usage
+            .ri_lifetime_max_phys_footprint
+            .max(usage.ri_phys_footprint))
+    }
+
+    /// The highest resident memory of `raw` since its start, in bytes.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn peak_memory(raw: u32) -> std::io::Result<u64> {
+        super::peak_from_status(&std::fs::read_to_string(format!("/proc/{raw}/status"))?)
+    }
+
+    /// Limits the address space of `raw`. The second call returns the limit that
+    /// the first one set.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn limit_address_space(raw: u32, bytes: u64) -> std::io::Result<()> {
+        let pid = pid_of(raw).ok_or(std::io::ErrorKind::InvalidInput)?;
+        let limit = process::Rlimit {
+            current: Some(bytes),
+            maximum: Some(bytes),
+        };
+        process::prlimit(Some(pid), process::Resource::As, limit)?;
+        if process::prlimit(Some(pid), process::Resource::As, limit)? != limit {
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        Ok(())
     }
 
     /// A non-reaping look at our child `raw` (see [`super::ChildState`]).
@@ -294,9 +352,30 @@ mod imp {
 
 #[cfg(all(unix, test))]
 pub(crate) use imp::group_exists;
+#[cfg(target_os = "linux")]
+pub(crate) use imp::limit_address_space;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use imp::peak_memory;
 #[cfg(not(windows))]
 pub(crate) use imp::{child_state, kill_group, kill_pid, leads_own_group};
 pub(crate) use imp::{claim_sigchld, is_own_group, set_group_nice};
+
+#[cfg(all(unix, test))]
+#[test]
+fn peak_memory_needs_one_valid_line() {
+    let read = |line: &str| peak_from_status(&format!("Name:\tx\n{line}Threads:\t1\n")).ok();
+    assert_eq!(read("VmHWM:\t    2048 kB\n"), Some(2048 * 1024));
+    let large = format!("VmHWM:\t{} kB\n", u64::MAX);
+    for bad in [
+        "",
+        "VmHWM:\t2048\n",
+        "VmHWM:\tx kB\n",
+        "VmHWM:\t-1 kB\n",
+        &large,
+    ] {
+        assert_eq!(read(bad), None, "{bad:?}");
+    }
+}
 
 #[cfg(test)]
 mod target_tests {

@@ -133,6 +133,56 @@ impl std::fmt::Debug for GithubRead {
     }
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Map<String, serde_json::Value>,
+}
+
+impl std::fmt::Debug for ExtensionTool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExtensionTool(<redacted>)")
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExtensionOutcome {
+    Extensions {
+        extensions: Vec<String>,
+        temporary: bool,
+    },
+    Tools {
+        tools: Vec<ExtensionTool>,
+        temporary: bool,
+    },
+    Result {
+        text: String,
+        is_error: bool,
+        temporary: bool,
+    },
+    InvalidInput,
+    Unavailable,
+    Busy,
+    SessionBusy,
+    EarlierWorker,
+    StartFailed,
+    ComponentRefused,
+    Refused,
+    MissingSession,
+    SessionOverride,
+    Unknown,
+    ReplyBusy,
+    NotReleased,
+}
+
+impl std::fmt::Debug for ExtensionOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ExtensionOutcome(<redacted>)")
+    }
+}
+
 /// A thread-level compaction does not have a Fleet turn identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactThreadResult {
@@ -593,6 +643,9 @@ pub struct DaemonStatus {
     /// Why the agent build environment could not be prepared at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_build_error: Option<String>,
+    /// The daily copy of the store. Absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_copy: Option<Box<fleet_core::store_copy::StoreCopy>>,
 }
 
 /// The recovery from an earlier fleetd run's leftovers: the same steps
@@ -604,7 +657,8 @@ pub struct DaemonStatus {
 pub fn leftover_recovery(fleetd_pid: u32, home: &str) -> String {
     let registry = format!("{}/run/children.json", home.trim_end_matches('/'));
     format!(
-        "To recover: (1) for each `still running` row, check that `ps -o lstart=,command= -p \
+        "To recover, the person does these steps: (1) for each `still running` row, \
+         check that `ps -o lstart=,command= -p \
          <pid>` shows exactly the start time and the program that the row shows, then stop it \
          yourself; never stop a row that cannot be confirmed. The limit lifts by itself within \
          about 10 seconds once every row is gone. Only if a row that cannot be confirmed, or a \
@@ -835,7 +889,23 @@ pub enum TurnReplay {
     Ended {
         outcome: fleet_core::event::TurnOutcome,
     },
+    /// Handed to the adapter; neither agent acceptance nor execution is known.
     EndUnknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectPluginsReply {
+    #[serde(flatten)]
+    pub selection: PluginSelection,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub copies: String,
+}
+
+impl From<PluginSelection> for ProjectPluginsReply {
+    fn from(selection: PluginSelection) -> Self {
+        let copies = String::new();
+        Self { selection, copies }
+    }
 }
 
 /// Successful result of a request. Wire shape:
@@ -980,6 +1050,9 @@ pub enum ResponseBody {
         #[serde(deserialize_with = "crate::decode_mcp_payload")] SessionMcpToolResult,
     ),
     GithubRead(GithubRead),
+    ExtensionOutcome(
+        #[serde(deserialize_with = "crate::request::decode_extension")] ExtensionOutcome,
+    ),
     /// Answer to `list_harnesses`.
     Harnesses(Vec<HarnessInfo>),
     /// Answer to `list_endpoints`.
@@ -992,6 +1065,8 @@ pub enum ResponseBody {
     SessionRoute(Option<SessionRoute>),
     /// Answer to `list_plugins` and `add_marketplace`.
     Plugins(Vec<PluginEntry>),
+    ExtensionApprovals(fleet_core::plugins::ApprovalPage),
+    ExtensionApprovalEdited(String),
     /// Answer to `add_plugin`.
     Plugin(PluginEntry),
     /// Answer to `preview_marketplace`.
@@ -1008,7 +1083,7 @@ pub enum ResponseBody {
     /// Answer to `get_session_commands`.
     SessionCommands(SessionCommands),
     /// Answer to the project-default requests.
-    ProjectPlugins(PluginSelection),
+    ProjectPlugins(ProjectPluginsReply),
     /// Answer to `detect_imports`.
     ImportInstalls(Vec<ImportInstall>),
     /// Answer to `scan_import`.
@@ -1069,6 +1144,8 @@ pub enum ResponseBody {
     RemovalWarning(String),
 }
 
+pub const HANDOFF_NOTE: &str =
+    "Fleet gave this to the agent, but does not know if it ran. Look at the chat first.";
 pub const HELD_TURN_MESSAGE: &str = "Message accepted. Fleet sends it when its turn can start. If a notice says Fleet did not send the message, it was not sent. Otherwise, check the session before you send the message again.";
 
 impl ResponseBody {
@@ -1451,6 +1528,14 @@ pub struct SessionDetail {
     /// daemon that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_user_item: Option<fleet_core::ItemId>,
+    /// The remote client's message ID for the row's last turn (`last_turn`),
+    /// when that turn came from a hosted send and its opening user item is
+    /// stored (`last_turn_user_item` is `Some`). Carries an opaque message
+    /// identity only: never an account, email, token, sender name, or message
+    /// text. Absent for non-hosted turns and from daemons that predate the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_hosted_message_id: Option<String>,
     /// The user item that started the turn the row's state names as running
     /// (`Running` or `AwaitingApproval`), read from the store like
     /// `last_turn_user_item`. `None` when no turn runs, when the running
@@ -1459,6 +1544,14 @@ pub struct SessionDetail {
     /// that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_turn_user_item: Option<fleet_core::ItemId>,
+    /// The remote client's message ID for the running turn, when that turn
+    /// came from a hosted send and its opening user item is stored
+    /// (`running_turn_user_item` is `Some`). Carries an opaque message
+    /// identity only: never an account, email, token, sender name, or message
+    /// text. Absent for non-hosted turns and from daemons that predate the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_turn_hosted_message_id: Option<String>,
 }
 
 /// A repair receipt without the local principal or confirmation challenge.
@@ -1605,6 +1698,12 @@ pub struct TurnUsage {
     pub started_at: fleet_core::Timestamp,
     /// Turn end time, absent while running or after a crash.
     pub ended_at: Option<fleet_core::Timestamp>,
+    /// How the turn ended, from its stored end; a failure message is clipped.
+    /// Absent without a stored end, from an older daemon, and when only Fleet
+    /// observed a `completed` end or an older turn has no native evidence for
+    /// it. Absent never means "completed".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<fleet_core::event::TurnOutcome>,
     /// Native counts, model and effort for this turn.
     pub usage: Option<Box<fleet_core::usage::TokenUsage>>,
 }

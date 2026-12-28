@@ -69,7 +69,7 @@ const OCCURRENCE_ERROR_RESERVE: usize = MAX_ERROR_BYTES + 32;
 /// a send that does not steer until the turn ends, with no limit.
 const DEFER_LIMIT_MS: i64 = 120_000;
 /// How long shutdown waits for sends being delivered to record their outcome.
-const DRAIN_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const DRAIN_WAIT: Duration = Duration::from_secs(10);
 /// How often a waiting send looks at its session again.
 const DEFER_STEP_MS: i64 = 1_000;
 /// How often a send held by a running turn looks again: turns run for
@@ -107,10 +107,19 @@ pub(crate) const RETRY_EXHAUSTED_TEXT: &str =
     "The provider kept refusing the turn; there are no more automatic tries.";
 pub(crate) const CAPACITY_RETRY_CODE: &str = "capacity_retry";
 
+/// What the sender of a lost message can do; the second when the agent may have it.
+pub(crate) const NEXT_STEP: [&str; 2] = ["You can send it again.", "Look at its chat first."];
+const SCHEDULED_NEXT_STEP: &str = "Look at the scheduled send before you send it again.";
+
 pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
     matches!(
         notice.code.as_str(),
-        RETRY_EXHAUSTED_CODE | CAPACITY_RETRY_CODE
+        RETRY_EXHAUSTED_CODE
+            | CAPACITY_RETRY_CODE
+            | "held_turn_not_sent"
+            | "delivery_unknown"
+            | "delegate_not_started"
+            | "scheduled_send_failed"
     )
 }
 
@@ -558,9 +567,6 @@ pub struct ScheduledSendService {
     /// The caller authority checks (session-credentials phase 04): who may
     /// schedule for, change and cancel a send, and the re-check at delivery.
     reach: Arc<crate::reach::Reach>,
-    /// fleet's attachment folders (`$FLEET_HOME/attachments`): what a send
-    /// attaches from there (a staged upload) is swept after a day or when its
-    /// session stops, so it cannot wait for a due time.
     attachments: PathBuf,
     started: AtomicBool,
     shutdown: CancellationToken,
@@ -2144,6 +2150,9 @@ impl ScheduledSendService {
         // steers) running a turn: wait here, in line, without a slot.
         let wait = if open.sending.contains(&session) {
             Some(false)
+        } else if self.sessions.restart_refusal(session).is_some() {
+            // Before the reservation, and without the limit of a settling session.
+            Some(true)
         } else {
             match self.sessions.activity(session) {
                 Activity::Settling => Some(false),
@@ -2329,7 +2338,9 @@ impl ScheduledSendService {
         };
         let mut ctx = RequestCtx::internal();
         ctx.cancel = self.shutdown.child_token();
-        let creator_guard = match send.creator.as_ref() {
+        let files = !send.input.attachments.is_empty();
+        let unknown = files.then_some(ScheduledCreator::Unknown);
+        let creator_guard = match send.creator.clone().or(unknown).as_ref() {
             Some(ScheduledCreator::Session {
                 tree,
                 floor,
@@ -2350,13 +2361,17 @@ impl ScheduledSendService {
                         // closure avoids copying it for every retry.
                         let authority = crate::reach::CallerAuthority {
                             floor: Some(floor),
-                            tree: Vec::new(),
+                            tree: if files { tree.to_vec() } else { Vec::new() },
                             process,
                             own: crate::reach::OwnSessions::default(),
                         };
-                        reach.check_reach(&authority, target).await
+                        reach.check_reach(&authority, target).await?;
+                        reach.check_files(&authority, files).await
                     })
                 });
+                if files {
+                    guard().await.map_err(ServiceError::not_sent)?;
+                }
                 Some(guard)
             }
             Some(ScheduledCreator::Unknown) => {
@@ -2526,6 +2541,38 @@ impl ScheduledSendService {
             error.message =
                 error.message[..error.message.floor_char_boundary(MAX_ERROR_BYTES)].to_owned();
         }
+    }
+
+    /// A stop of `session` ends the sends that were due before it and wait for
+    /// the session: each fails, and a repeating one keeps its next date.
+    pub(crate) fn refuse_waiting(self: &Arc<Self>, session: SessionId, error: ServiceError) {
+        let this = Arc::clone(self);
+        self.deliveries.spawn(async move {
+            let mut waiting = Vec::new();
+            {
+                let mut open = this.open.lock().await;
+                let ids: Vec<_> = open.deferred.iter().map(|(id, at)| (*id, at.0)).collect();
+                for (id, until) in ids {
+                    if let Some(send) = open.by_id.get_mut(&id)
+                        && send.session == session
+                        && matches!(send.created_by, ScheduledBy::Client { .. })
+                    {
+                        waiting.push(send.clone());
+                        // A cancel or an edit is refused from here on.
+                        send.state = ScheduledState::Failed;
+                        open.deferred.remove(&id);
+                        open.due.remove(&(until, id));
+                    }
+                }
+            }
+            #[cfg(feature = "test-support")]
+            if !waiting.is_empty() {
+                this.delivery_gate.pause().await;
+            }
+            for send in waiting {
+                this.finish(send, Err(error.clone())).await;
+            }
+        });
     }
 
     /// Records the outcome, retrying only the write and not delivery.
@@ -2704,6 +2751,8 @@ impl ScheduledSendService {
         check_input(&input)?;
         let authority = self.reach.authority(&ctx.caller).await;
         self.reach.check_reach(&authority, session).await?;
+        let files = !input.attachments.is_empty();
+        self.reach.check_files(&authority, files).await?;
         self.check_attachments(&input).await?;
         let row = self.sessions.get(session).await?;
         if row.hidden {
@@ -3336,6 +3385,12 @@ impl ScheduledSendService {
         if let Some(text) = change.text {
             let before = weight(&send);
             send.set_text(text);
+            // The person took the send over, so its failure is no longer the agent's.
+            if !matches!(caller, Caller::Session(_))
+                && let Some(ScheduledCreator::Session { notify, .. }) = &mut send.creator
+            {
+                *notify = None;
+            }
             check_input(&send.input)?;
             open.room_for(send.session, false, weight(&send).saturating_sub(before))?;
         }
@@ -3448,7 +3503,7 @@ impl ScheduledSendService {
     }
 
     /// Every attached file exists, and none is one of fleet's own uploads:
-    /// those are swept after a day or when their session stops, so they
+    /// those are swept after a day, so they
     /// cannot wait for a due time. Paths are compared resolved (`..`,
     /// symlinks), not as written.
     async fn check_attachments(&self, input: &TurnInput) -> ServiceResult<()> {
@@ -3665,10 +3720,12 @@ impl ScheduledSendService {
             .error
             .as_ref()
             .map_or("the cause is unknown", |e| e.message.as_str());
+        // Without words of the message: somebody else can have changed them.
+        let what = format!("Scheduled message {} to {}", send.id, send.session);
         let notice = fleet_core::event::Notice {
             severity: fleet_core::event::Severity::Warning,
             code: "scheduled_send_failed".into(),
-            message: format!("scheduled send {} failed: {reason}", send.id),
+            message: format!("{what} was not sent: {reason}. {SCHEDULED_NEXT_STEP}"),
             limit: None,
             compaction: None,
         };

@@ -1302,6 +1302,7 @@ mod tests {
             outside_callers_limited: false,
             earlier_registry_problem: None,
             agent_build_error: None,
+            store_copy: None,
         }
     }
 
@@ -1501,6 +1502,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         }
     }
 
@@ -1535,6 +1537,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         let view = ItemView::new(&item, 20);
         assert_eq!(view.kind, "tool");
@@ -1580,6 +1583,7 @@ mod tests {
             order: None,
             created_at: None,
             source: None,
+            hosted_message_id: None,
         };
         let view = ItemView::new(&body, 50_000);
         assert_eq!(view.kind, "plan");

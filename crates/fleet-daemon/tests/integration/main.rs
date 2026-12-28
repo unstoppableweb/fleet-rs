@@ -89,6 +89,10 @@ mod setting_sources;
 #[cfg(unix)]
 mod settings;
 mod shutdown_resume;
+// The fixture sets Unix permissions.
+#[cfg(unix)]
+#[path = "../../../fleet/tests/fixtures/steer_agent.rs"]
+mod steer_agent;
 // Not enabled on this platform yet.
 #[cfg(unix)]
 mod tabs_transcripts;

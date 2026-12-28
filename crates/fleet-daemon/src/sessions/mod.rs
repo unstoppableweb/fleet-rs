@@ -80,6 +80,7 @@ mod interrupted;
 mod jobs;
 pub use jobs::BackgroundCommand;
 mod lifecycle;
+pub(crate) use lifecycle::SHUTDOWN_LIMIT;
 mod open;
 mod ops;
 mod order;
@@ -115,7 +116,7 @@ use fleet_core::{
 use fleet_protocol::page::{Page, PageRequest};
 use fleet_protocol::request::{CreateSession, SessionFilter, StopScope};
 use fleet_store::Store;
-use fleet_store::broker_delivery::{WaitExpiryState, wait_expiry_state};
+use fleet_store::broker_delivery::{SendBinding, WaitExpiryState, wait_expiry_state};
 use tokio::time::Instant;
 
 use crate::credentials::{ToolBusy, ToolRetry};
@@ -125,10 +126,10 @@ use crate::kernel::{Deps, DriverRegistry};
 use crate::plugins::SelectionChange;
 use crate::reach::{CallerAuthority, Reach};
 use crate::worktrees::WorktreeService;
-use actor::{CallError, Command, ReportSteerCmd, SteerCmd};
+use actor::{CallError, CloseCmd, Command, ReportSteerCmd, SteerCmd};
 pub(crate) use actor::{REPORT_STEER_BUDGET, ReportSteer, ReportSteerOutcome};
 use env::Env;
-pub(crate) use hooks::OwnedEnd;
+pub(crate) use hooks::{Answer, OwnedEnd};
 pub use hooks::{
     OpenGrant, PreparedTurn, Reopen, ReopenId, SessionEnd, SessionHooks, SharedHooks, TurnClaim,
     TurnEnd, TurnEndSource, TurnFrom, TurnRider, UsageLimitHit,
@@ -144,6 +145,11 @@ pub use turn_signal::{
 };
 
 pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
+pub(crate) type OwnedSend = (SendBinding, Arc<crate::worktrees::ledger::KeyGuard>);
+
+tokio::task_local! {
+    pub(crate) static STOP_ACCEPTED: (Instant, Arc<std::sync::atomic::AtomicBool>);
+}
 type SettingsCapture = Arc<FollowupSettings>;
 type RetryRoute = (Option<u64>, Option<CompactString>);
 
@@ -154,11 +160,19 @@ struct FollowupSettings {
 }
 
 #[cfg(test)]
+pub(crate) static BEFORE_ORDINARY_SEND: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
 pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
 pub(crate) static BEFORE_EDIT_REPLY: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
+pub(crate) static BEFORE_FENCE_WRITE: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
@@ -417,6 +431,11 @@ impl SessionManager {
     #[cfg(feature = "test-support")]
     pub fn acp_retry_intent_committed_pause(&self) -> &env::TestPause {
         &acp::ACP_RETRY_INTENT_COMMITTED
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn acp_recovery_pause(&self) -> &env::TestPause {
+        &acp::ACP_RECOVERY_PAUSE
     }
 
     #[cfg(feature = "test-support")]
@@ -815,7 +834,7 @@ impl SessionManager {
                     if !session.state.is_live() {
                         return Ok(None);
                     }
-                    probed.try_with_authority(None, || Some(use_caller(session)))
+                    probed.try_with_authority(false, || Some(use_caller(session)))
                 })
             })
         })
@@ -833,7 +852,7 @@ impl SessionManager {
         self.env.index.check_tool_locks_free(id);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-support")))]
     pub(crate) fn run_tool_generation(&self, id: SessionId) -> Option<u64> {
         let live = self.env.index.live(id)?;
         live.credential_generation
@@ -867,6 +886,13 @@ impl SessionManager {
         if let Some(live) = self.env.index.live(parent) {
             let _ = live.call_nowait(Command::NoteDelegation { turn }).await;
         }
+    }
+
+    /// What [`Self::set_active_delegates`] set for the live session `id`.
+    #[cfg(test)]
+    pub(crate) fn active_delegates(&self, id: SessionId) -> Option<u32> {
+        let live = self.env.index.live(id)?;
+        Some(live.delegates.load(Ordering::Relaxed))
     }
 
     /// Tells the live session `id` how many of its delegates are still
@@ -1011,24 +1037,63 @@ impl SessionManager {
         input: TurnInput,
         guard: crate::reach::SendGuard,
         check: crate::reach::CommitCheck,
+        send: Option<OwnedSend>,
     ) -> ServiceResult<TurnId> {
+        let options = send
+            .as_ref()
+            .filter(|(binding, _)| binding.hosted)
+            .map(|_| fleet_protocol::request::SendOptions {
+                if_state: Some(vec![fleet_protocol::SessionStateKind::Idle]),
+                steer: false,
+            });
         let provenance = ctx.caller.provenance();
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         let plan = ops::TurnPlan {
             guard: Some(guard),
             commit_check: Some(check),
+            send,
             ..ops::TurnPlan::default()
         };
         let wait = create::wait_of(ctx);
         let request = OpenRequest::new(&wait, &ctx.cancel, origin);
         self.env
-            .send_turn_inner(id, input, provenance, request, None, plan)
+            .send_turn_inner(id, input, provenance, request, options.as_ref(), plan)
             .await
             .map(|(turn, _, _)| turn)
     }
 
+    pub(crate) fn restart_turns(&self) -> &interrupted::RestartTurns {
+        &self.env.restart_turns
+    }
+
+    pub(crate) fn restart_refusal(&self, id: SessionId) -> Option<ServiceError> {
+        self.env.restart_refusal(id)
+    }
+
     pub(crate) fn tab_closed(&self, id: SessionId) -> Arc<std::sync::atomic::AtomicBool> {
         self.env.tab_closed(id, false)
+    }
+
+    /// Holds the row of `id` until its actor waits for it at a park decision, then runs `act`.
+    #[cfg(test)]
+    pub(crate) async fn at_park_decision(
+        &self,
+        id: SessionId,
+        act: impl FnOnce() + Send + 'static,
+    ) {
+        let live = self.env.index.live(id).unwrap();
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _row = live.row.lock();
+            locked.send(()).unwrap();
+            let start = std::time::Instant::now();
+            while !live.provisional.is_locked() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(30));
+                std::thread::yield_now();
+            }
+            act();
+        });
+        ready.await.unwrap();
     }
 
     #[cfg(test)]
@@ -1140,7 +1205,7 @@ impl SessionManager {
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.submit_send(ctx, id, input, options, guard, HoldPolicy::Never)
+        self.submit_send(ctx, id, input, options, guard, (HoldPolicy::Never, None))
             .await
             .map(|(turn, _)| turn)
     }
@@ -1152,8 +1217,10 @@ impl SessionManager {
         input: TurnInput,
         options: fleet_protocol::request::SendOptions,
         guard: Option<crate::reach::SendGuard>,
-        hold_policy: HoldPolicy,
+        (hold_policy, send): (HoldPolicy, Option<OwnedSend>),
     ) -> ServiceResult<(TurnId, bool)> {
+        #[cfg(test)]
+        BEFORE_ORDINARY_SEND.pause(id).await;
         options
             .validate()
             .map_err(crate::error::ServiceError::invalid)?;
@@ -1170,6 +1237,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     hold_policy,
+                    send,
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
@@ -1287,6 +1355,7 @@ impl SessionManager {
                     hand_off: false,
                     handoff_deferred: false,
                     hold_policy: HoldPolicy::Never,
+                    send: None,
                 },
             )
             .await
@@ -1499,7 +1568,7 @@ impl SessionManager {
 
     #[cfg(feature = "test-support")]
     pub async fn run_idle_park(&self) -> usize {
-        self.env.park_idle(std::time::Duration::ZERO, 1).await
+        self.env.park_idle(std::time::Duration::ZERO, 2).await
     }
 
     /// Pauses a turn's end right after the session reads idle, before the
@@ -1668,7 +1737,7 @@ impl SessionManager {
     ) -> ServiceResult<()> {
         self.env
             .live_command(id, "end unresolved report wait", None, |reply| {
-                Command::EndReportWait { turn, claim, reply }
+                Command::EndReportWait(Box::new(actor::EndReportWaitCmd { turn, claim, reply }))
             })
             .await
     }
@@ -1828,18 +1897,21 @@ impl SessionManager {
     /// Parks a session (releases its process; resumable). Only an idle,
     /// parkable session can be parked; parking a parked session is a no-op.
     pub async fn park(&self, id: SessionId) -> ServiceResult<()> {
-        self.env.park(id, None).await
+        self.env.park(id, actor::ClosePolicy::IdleOnly, None).await
     }
 
     pub(crate) async fn stop_if_unused(&self, id: SessionId) {
         if let Some(live) = self.env.index.live(id) {
-            let stop = live.call(|reply| Command::Close {
-                mode: fleet_harness::CloseMode::Stop,
-                policy: actor::ClosePolicy::Unused,
-                reply,
-                ancestor: false,
-                tree_stop: None,
-                guard: None,
+            let stop = live.call(|reply| {
+                Command::Close(Box::new(CloseCmd {
+                    mode: fleet_harness::CloseMode::Stop,
+                    policy: actor::ClosePolicy::Unused,
+                    reply,
+                    ancestor: false,
+                    tree_stop: None,
+                    accepted: None,
+                    guard: None,
+                }))
             });
             let _ = stop.await;
         }
@@ -1871,6 +1943,10 @@ impl SessionManager {
         let limit =
             std::time::Duration::from_millis(ctx.meta.deadline_ms.unwrap_or(40_000).min(40_000));
         let deadline = start + limit;
+        let reply_margin = std::time::Duration::from_secs(1).min(limit / 2);
+        let deadline = STOP_ACCEPTED
+            .try_with(|(at, _)| *at + limit - reply_margin)
+            .unwrap_or(deadline);
         let close = async {
             match mode {
                 fleet_harness::CloseMode::Park => self
@@ -1907,7 +1983,10 @@ impl SessionManager {
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => Err(crate::error::ServiceError::unavailable("ACP close requester disconnected")),
-            () = tokio::time::sleep_until(deadline) => Err(crate::error::ServiceError::unavailable("ACP close deadline expired")),
+            () = tokio::time::sleep_until(deadline) => Err(STOP_ACCEPTED.try_with(|(_, flag)| ServiceError {
+                stop_accepted: flag.load(Ordering::Acquire),
+                ..ServiceError::new(fleet_protocol::ErrorCode::Timeout, "ACP close deadline expired")
+            }).unwrap_or_else(|_| ServiceError::unavailable("ACP close deadline expired"))),
             result = close => result,
         }
     }
@@ -2444,6 +2523,10 @@ impl SessionManager {
         }
     }
 
+    pub(crate) fn live_row(&self, id: SessionId) -> Option<Session> {
+        self.env.index.live(id).map(|live| live.shown_row())
+    }
+
     pub(crate) fn mail_timer_ready(&self, id: SessionId, actor: &ActorLife) -> bool {
         self.env.index.live(id).is_some_and(|live| {
             if &live.generation != actor || !live.idle_without_input() {
@@ -2460,7 +2543,9 @@ impl SessionManager {
             let phase = live.phase();
             // An idle row can precede actor readiness. Let wakes use the actor queue.
             (!row.hidden
+                && (self.env.reopen_lines.lock().get(&id)).is_none_or(|line| line.stops == 0)
                 && row.state == SessionState::Idle
+                && !live.limited.load(Ordering::Acquire)
                 && (phase == index::Phase::Idle
                     || (allow_pending && phase != index::Phase::Closing)))
                 .then(|| live.generation.clone())
@@ -2585,6 +2670,10 @@ impl SessionManager {
         matches!(self.env.index.get(id), Some(index::Slot::Opening(_)))
     }
 
+    pub(crate) fn ended_for_restart(&self, row: &Session) -> bool {
+        self.env.ended_for_restart(row)
+    }
+
     /// Stops every session in `worktree` for a forced removal (the
     /// architecture's "kill processes in sessions bound to it") and returns
     /// once none holds the checkout any more. Call it after
@@ -2702,6 +2791,11 @@ impl SessionManager {
     }
 }
 
+/// The refusal of a message that is not the person's before that turn.
+pub(crate) const RESTART_REFUSAL: &str = "Fleet first continues this session after a restart. \
+    Nothing was sent. Send again in a minute.";
 /// The single turn sent after a daemon restart interrupts work.
-pub(crate) const RESTART_CONTINUATION: &str =
-    "The fleet daemon restarted and interrupted your last turn. Continue where you left off.";
+pub(crate) const RESTART_CONTINUATION: &str = "The fleet daemon restarted and interrupted your last turn. \
+    Continue where you left off. If all of that work was already complete, do not do it again: \
+    give its result once more. If you are not sure, check the state first \
+    (files, branch, tasks) and then go on.";

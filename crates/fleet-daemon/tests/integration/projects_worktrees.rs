@@ -1539,6 +1539,31 @@ async fn removed_trash_root_keeps_the_worktree_tracked() -> TestResult {
     .await?
 }
 
+/// The rows of archived worktrees go with their project, but not while anything
+/// is left at the path of one, even a link that leads nowhere.
+#[tokio::test]
+async fn project_removal_needs_empty_archived_paths() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let mut wt = env.create_wt(project.id).await?.worktree;
+    wt.state = WorktreeState::Archived;
+    let row = fleet_store::WriteCmd::UpsertWorktree(wt.clone());
+    env.kernel.deps.store.write(row).await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    let refused = || async {
+        let err = kernel.projects.remove(project.id).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(err.message.contains(wt.slug.as_str()) && err.message.contains("fleet wt rm"));
+    };
+    refused().await;
+    std::fs::remove_dir_all(&wt.path)?;
+    std::os::unix::fs::symlink("nowhere", &wt.path)?;
+    refused().await;
+    std::fs::remove_file(&wt.path)?;
+    kernel.projects.remove(project.id).await?;
+    Ok(())
+}
+
 /// Without force, a removal needs the clean checkout of this worktree, in
 /// every state of the row, and also when a restart finishes the removal.
 #[tokio::test]
@@ -1864,6 +1889,75 @@ async fn removal_retry_only_deletes_the_row_when_the_checkout_returns() -> TestR
     Ok(())
 }
 
+/// A removal whose row could not be deleted, and whose checkout then came
+/// back with an ignored file in it. Returns the row and that file.
+async fn returned_after_removal(env: &Env) -> TestResult<(Worktree, PathBuf)> {
+    let source = env.source("repo", 2)?;
+    std::fs::write(source.join(".gitignore"), ".env\n")?;
+    git(&source, &["add", ".gitignore"])?;
+    git(&source, &["commit", "-qm", "ignore .env"])?;
+    let project = env.add_project(&source).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    let held = wt.path.with_extension("held");
+    std::fs::rename(&wt.path, &held)?;
+    let db = rusqlite::Connection::open(&env.paths.db)?;
+    db.execute_batch(
+        "CREATE TRIGGER refuse_delete BEFORE DELETE ON worktrees
+         BEGIN SELECT RAISE(ABORT, 'test refused delete'); END;",
+    )?;
+    let refused = env.kernel.worktrees.remove(wt.id, false).await;
+    let error = refused.err().ok_or("DELETE must fail")?;
+    assert!(error.message.contains("test refused delete"), "{error:?}");
+    db.execute_batch("DROP TRIGGER refuse_delete")?;
+    std::fs::rename(held, &wt.path)?;
+    let secret = wt.path.join(".env");
+    std::fs::write(&secret, "mine")?;
+    assert_eq!(git(&wt.path, &["status", "--porcelain"])?, "");
+    Ok((wt, secret))
+}
+
+/// Waits until recovery has settled a row that was left in flight.
+async fn settled(kernel: &Kernel, id: WorktreeId) -> TestResult {
+    eventually("the row is settled", || async {
+        !matches!(
+            kernel.worktrees.get(id).await.map(|row| row.state),
+            Ok(WorktreeState::Creating { .. } | WorktreeState::Removing { .. })
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+async fn restart_keeps_a_checkout_that_returned_after_its_removal() -> TestResult {
+    let env = Env::new().await?;
+    let (wt, secret) = returned_after_removal(&env).await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, wt.id).await?;
+    assert_eq!(
+        std::fs::read_to_string(&secret).ok().as_deref(),
+        Some("mine"),
+        "the returned checkout must stay after a restart"
+    );
+    let state = kernel.worktrees.get(wt.id).await?.state;
+    let kept = format!("checkout kept at {}", wt.path.display());
+    assert!(matches!(state, WorktreeState::Failed { reason } if reason.contains(&kept)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn second_removal_finishes_the_row_cleanup() -> TestResult {
+    for force in [false, true] {
+        let env = Env::new().await?;
+        let (wt, secret) = returned_after_removal(&env).await?;
+        let svc = &env.kernel.worktrees;
+        let second = svc.remove(wt.id, force).await;
+        assert!(second.is_ok(), "the second removal is stuck: {second:?}");
+        assert_eq!(code(svc.get(wt.id).await), ErrorCode::NotFound);
+        assert_eq!(std::fs::read_to_string(secret)?, "mine");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn removal_of_missing_checkout_stays_row_only() -> TestResult {
     let env = Env::new().await?;
@@ -1917,15 +2011,33 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     let script = std::fs::read_to_string(&log.wrapper)?;
     let (setup, command) = script.split_once("exec ").expect("git wrapper");
     let held = wt.path.with_extension("held");
+    let last = log.wrapper.with_extension("last");
     std::fs::write(
         &log.wrapper,
         format!(
-            "{setup}if [ \"$PWD\" = '{path}' ]; then\n  {command} || exit $?\n  mv '{path}' '{held}'\n  exit $?\nfi\nexec {command}\n",
+            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
             path = wt.path.display(),
+            last = last.display(),
             held = held.display(),
             command = command.trim_end(),
         ),
     )?;
+    // The last check looks, and a program saves a file.
+    std::fs::write(&last, "save")?;
+    let late = kernel.worktrees.remove(wt.id, false).await;
+    let late = late.expect_err("a new file").message;
+    assert!(late.contains("uncommitted changes"), "{late}");
+    assert_eq!(std::fs::read(wt.path.join("late"))?, b"mine\n");
+    std::fs::remove_file(wt.path.join("late"))?;
+    // Gone directly after the status of the removal, not of a refresh. First, the
+    // look before it also fails.
+    std::fs::write(&last, "look")?;
+    let early = kernel.worktrees.remove(wt.id, false).await;
+    let early = early.expect_err("the check did not end");
+    assert_eq!(early.code, ErrorCode::Conflict);
+    assert!(early.message.contains("could not check"), "{early}");
+    std::fs::rename(&held, &wt.path)?;
+    std::fs::write(&last, "gone")?;
     let err = kernel
         .worktrees
         .remove(wt.id, false)
@@ -2020,7 +2132,8 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     // Whatever the number of worktrees; the last status is directly before the move.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
     let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
-    assert_eq!(commands, ["status", "ls-files", "ls-files", "status"]);
+    let all = "ls-files status ls-files check-ignore ls-files check-ignore ls-files status";
+    assert_eq!(commands.join(" "), all);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
     std::fs::rename(wt.path.with_extension("offline"), &wt.path)?;
@@ -2136,6 +2249,100 @@ async fn remove_clean_worktree() -> TestResult {
     Ok(())
 }
 
+/// A `cat` that works in a checkout until this handle closes its input. A shell
+/// starts it: as after a crash, it is no child of the daemon.
+struct Program {
+    shell: std::process::Child,
+    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    pid: u32,
+}
+
+impl Program {
+    fn start(dir: &Path) -> TestResult<Self> {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        let script = "exec 3<&0; cd \"$1\" && { cat <&3 & echo $!; wait; }";
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", script, "sh"])
+            .arg(dir)
+            .process_group(0)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        let output = shell.stdout.take().ok_or("no output")?;
+        let mut lines = std::io::BufReader::new(output).lines();
+        let pid = lines.next().ok_or("no pid")??.parse()?;
+        let mut program = Self { shell, lines, pid };
+        program.answers()?;
+        Ok(program)
+    }
+
+    fn answers(&mut self) -> TestResult {
+        use std::io::Write as _;
+        writeln!(self.shell.stdin.as_mut().ok_or("no input")?, "ready")?;
+        assert_eq!(self.lines.next().ok_or("it ended")??, "ready");
+        Ok(())
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        drop(self.shell.stdin.take());
+        let _ = self.shell.wait();
+    }
+}
+
+/// A program that a crashed fleetd left in a checkout refuses its removal. With
+/// force it is named. So is a program without a true record, also without force.
+#[tokio::test]
+async fn a_removal_sees_the_programs_in_its_checkout() -> TestResult {
+    use fleet_proc::{OrphanRecord, OrphanRegistry, SupervisorConfig};
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let first = env.create_wt(project.id).await?.worktree;
+    let second = env.create_wt(project.id).await?.worktree;
+    let mut job = Program::start(&first.path)?;
+    let mut reused = Program::start(&second.path)?;
+    let mut person = Program::start(&second.path)?;
+    // The second record names a process that ended. Its pid has a new process.
+    let record = |program: &Program| OrphanRecord::for_pid(program.pid, program.pid, "job");
+    let mut stale = record(&reused);
+    stale.start_time = stale.start_time.map(|start| start - 1);
+    let left = OrphanRegistry::in_run_dir(&env.paths.run_dir)?;
+    left.record(record(&job));
+    left.record(stale);
+    assert!(left.flush().await);
+    env.kernel.shutdown().await;
+    drop(env.kernel);
+    let paths = env.paths.clone();
+    let supervisor = Supervisor::with_config(SupervisorConfig {
+        orphans: Some(OrphanRegistry::in_run_dir(&paths.run_dir)?),
+        ..SupervisorConfig::default()
+    });
+    let (config, drivers) = (DaemonConfig::default(), DriverRegistry::new());
+    let (trash, watch) = (paths.trash.display().to_string(), fake(&paths));
+    let kernel = Kernel::open_with_watch_source(paths, config, drivers, supervisor, watch).await?;
+    let svc = &kernel.worktrees;
+    let says = |text: &str, part: &str| assert!(text.contains(part), "{text}");
+    let refused = svc.remove(first.id, false).await.expect_err("a job works");
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    says(&refused.message, &format!("(pid {}). Wait", job.pid));
+    assert!(first.path.join("README").exists());
+    assert_eq!(svc.get(first.id).await?.state, WorktreeState::Ready);
+    let forced = svc.remove(first.id, true).await?.unwrap_or_default();
+    says(&forced, &format!("(pid {}, started by Fleet", job.pid));
+    says(&forced, &format!("they go on. The folder is now {trash}"));
+    let removed = svc.remove(second.id, false).await?.unwrap_or_default();
+    for pid in [reused.pid, person.pid] {
+        says(&removed, &format!("(pid {pid})"));
+    }
+    assert_eq!(removed.matches("(pid ").count(), 2, "no child: {removed}");
+    assert!(!first.path.exists() && !second.path.exists());
+    job.answers()?;
+    reused.answers()?;
+    person.answers()
+}
+
 #[tokio::test]
 async fn remove_dirty_worktree_needs_force() -> TestResult {
     let env = Env::new().await?;
@@ -2229,12 +2436,78 @@ async fn list_pages_across_projects() -> TestResult {
 }
 
 #[tokio::test]
+async fn restart_adopts_complete_create_with_relative_registration() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let config = ["config", "worktree.useRelativePaths", "true"];
+    git(&project.mirror_path, &config)?;
+    let ctx = Env::ctx(Some("relative"));
+    let service = &env.kernel.worktrees;
+    let entry = service.create(&ctx, project.id, None, None, None).await?;
+    let wt = entry.worktree;
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    let link = admin.join("gitdir");
+    if Path::new(std::fs::read_to_string(&link)?.trim()).is_absolute() {
+        let relative = wt.path.strip_prefix(&env.paths.home)?;
+        std::fs::write(link, format!("../../../../{}/.git\n", relative.display()))?;
+    }
+    let edit = wt.path.join("later");
+    std::fs::write(&edit, "keep")?;
+    rewind_create(&env.kernel, "relative", &wt).await?;
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    eventually("create settled", || async {
+        let state = kernel.worktrees.get(wt.id).await.unwrap().state;
+        !matches!(state, WorktreeState::Creating { .. })
+    })
+    .await?;
+    assert_eq!(std::fs::read_to_string(edit)?, "keep");
+    let recovered = kernel.worktrees.get(wt.id).await?;
+    assert_eq!(recovered.state, WorktreeState::Ready);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_create_preserves_checkout_on_read_error() -> TestResult {
+    for admin in [false, true] {
+        let env = Env::new().await?;
+        let project = env.add_project(&env.source("repo", 2)?).await?;
+        let ctx = Env::ctx(Some("creating"));
+        let service = &env.kernel.worktrees;
+        let entry = service.create(&ctx, project.id, None, None, None).await?;
+        let wt = entry.worktree;
+        rewind_create(&env.kernel, "creating", &wt).await?;
+        let blocked = if admin {
+            PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?).join("gitdir")
+        } else {
+            wt.path.clone()
+        };
+        let saved = env.root.join("saved");
+        std::fs::rename(&blocked, &saved)?;
+        std::os::unix::fs::symlink(&blocked, &blocked)?;
+        let (kernel, _paths, _tmp) = restart(env).await?;
+        eventually("create failed", || async {
+            let state = kernel.worktrees.get(wt.id).await.unwrap().state;
+            matches!(state, WorktreeState::Failed { .. })
+        })
+        .await?;
+        std::fs::remove_file(&blocked)?;
+        std::fs::rename(saved, blocked)?;
+        assert!(wt.path.join("README").exists());
+        let state = kernel.worktrees.get(wt.id).await?.state;
+        let what = if admin { "registration" } else { ".git" };
+        assert!(matches!(state, WorktreeState::Failed { reason } if reason.contains(what)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult {
     let env = Env::new().await?;
     let project = env.add_project(&env.source("repo", 2)?).await?;
     let keep = env.create_wt(project.id).await?.worktree;
     let finishing = env.create_wt(project.id).await?.worktree;
     let complete = env.create_wt(project.id).await?.worktree;
+    std::fs::write(project.mirror_path.join("worktrees/.DS_Store"), "stray")?;
     eventually("statuses", || async {
         env.kernel.worktrees.status(complete.id).is_some()
     })
@@ -2313,23 +2586,24 @@ async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult
         matches!(state_of(ghost.id).await, Ok(WorktreeState::Failed { reason }) if reason == "interrupted")
     })
     .await?;
-    // Creating with a partial dir -> Failed, partial dir deleted.
+    // Creating with a dir that Git did not link -> Failed, the dir stays.
+    let kept = |path: &Path| format!("files kept at {}", path.display());
     eventually("partial failed", || async {
-        matches!(state_of(partial.id).await, Ok(WorktreeState::Failed { .. }))
+        matches!(state_of(partial.id).await, Ok(WorktreeState::Failed { reason }) if reason.contains(&kept(&partial.path)))
     })
     .await?;
-    assert!(!partial.path.exists(), "partial checkout cleaned up");
+    assert!(partial.path.join("sub/half.txt").exists());
     // Creating but the checkout is complete and registered -> Ready.
     eventually("complete ready", || async {
         matches!(state_of(complete.id).await, Ok(WorktreeState::Ready))
     })
     .await?;
-    // Removing -> removal finished: row gone, checkout gone.
-    eventually("removal finished", || async {
-        matches!(state_of(finishing.id).await, Err(e) if e.code == ErrorCode::NotFound)
+    // Removing, checkout still there -> Failed, the checkout stays.
+    eventually("removal failed", || async {
+        matches!(state_of(finishing.id).await, Ok(WorktreeState::Failed { reason }) if reason.contains("removal interrupted"))
     })
     .await?;
-    assert!(!finishing.path.exists());
+    assert!(finishing.path.join("README").exists());
     // Untouched Ready worktree stays Ready; trash reaped.
     assert_eq!(state_of(keep.id).await?, WorktreeState::Ready);
     eventually("trash reaped", || async {
@@ -2338,13 +2612,14 @@ async fn crash_recovery_settles_interrupted_work_and_reaps_trash() -> TestResult
     .await?;
     assert_eq!(
         kernel.worktrees.count(),
-        4,
-        "keep + complete + failed ghost and partial"
+        5,
+        "keep + complete + failed ghost, partial and finishing"
     );
     // Failed rows can be cleaned up like any other.
-    for id in [ghost.id, partial.id] {
-        kernel.worktrees.remove(id, false).await?;
+    for (id, force) in [(ghost.id, false), (partial.id, true), (finishing.id, false)] {
+        kernel.worktrees.remove(id, force).await?;
     }
+    assert!(!partial.path.exists() && !finishing.path.exists());
     assert_eq!(kernel.worktrees.count(), 2, "keep + complete");
     Ok(())
 }
@@ -2883,6 +3158,69 @@ async fn retried_create_after_refused_rollback_leaves_the_path_alone() -> TestRe
     Ok(())
 }
 
+/// A create is refused because a person's folder is at its path, and the store
+/// refuses to delete the row. The next start keeps that folder.
+#[tokio::test]
+async fn restart_keeps_files_at_the_path_of_an_interrupted_create() -> TestResult {
+    let mut lost = Vec::new();
+    for kind in ["plain folder", "own repository"] {
+        let env = Env::new().await?;
+        let project = env.add_project(&env.source("repo", 2)?).await?;
+        let db = rusqlite::Connection::open(&env.paths.db)?;
+        db.execute_batch(
+            "CREATE TRIGGER refuse_delete BEFORE DELETE ON worktrees
+             BEGIN SELECT RAISE(ABORT, 'test refused rollback'); END;",
+        )?;
+        let mut sub = env.subscribe()?;
+        let lock = env.kernel.deps.git.lock_repo(&project.mirror_path).await;
+        let occupy = async {
+            let event = expect(&mut sub, "reserved row", |event| {
+                matches!(event, EventBody::WorktreeUpserted(_))
+            })
+            .await?;
+            let EventBody::WorktreeUpserted(row) = &*event else {
+                return Err("not a worktree event".into());
+            };
+            std::fs::create_dir(&row.path)?;
+            if kind == "own repository" {
+                git(&row.path, &["init", "-q"])?;
+            }
+            std::fs::write(row.path.join("personal.txt"), "mine")?;
+            drop(lock);
+            Ok::<_, Box<dyn std::error::Error>>(row.clone())
+        };
+        let ctx = Env::ctx(None);
+        let slug = Slug::parse("reserved");
+        let create = env
+            .kernel
+            .worktrees
+            .create(&ctx, project.id, slug, None, None);
+        let (refused, row) = tokio::join!(create, occupy);
+        let row = row?;
+        let error = refused.expect_err("occupied path");
+        assert!(error.message.contains("path already exists"), "{error:?}");
+        db.execute_batch("DROP TRIGGER refuse_delete")?;
+        drop(db);
+        let personal = row.path.join("personal.txt");
+        assert_eq!(std::fs::read_to_string(&personal)?, "mine");
+
+        let (kernel, _paths, _tmp) = restart(env).await?;
+        settled(&kernel, row.id).await?;
+        if std::fs::read_to_string(&personal).ok().as_deref() != Some("mine") {
+            lost.push(kind);
+            continue;
+        }
+        let state = kernel.worktrees.get(row.id).await?.state;
+        let kept = format!("files kept at {}", row.path.display());
+        assert!(matches!(state, WorktreeState::Failed { reason } if reason.contains(&kept)));
+    }
+    assert!(
+        lost.is_empty(),
+        "files at the path must stay after a restart: {lost:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn retried_create_after_a_crash_adopts_the_complete_checkout() -> TestResult {
     let env = Env::new().await?;
@@ -2910,6 +3248,54 @@ async fn retried_create_after_a_crash_adopts_the_complete_checkout() -> TestResu
     Ok(())
 }
 
+/// The daemon ended while Git still filled the folder of a new worktree.
+#[tokio::test]
+async fn restart_does_not_call_a_half_filled_checkout_ready() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let ctx = Env::ctx(Some("cut"));
+    let service = &env.kernel.worktrees;
+    let create = service.create(&ctx, project.id, None, None, None);
+    let wt = create.await?.worktree;
+    rewind_create(&env.kernel, "cut", &wt).await?;
+    // What Git leaves when it is killed at this point.
+    let admin = PathBuf::from(git(&wt.path, &["rev-parse", "--absolute-git-dir"])?);
+    std::fs::remove_file(admin.join("index"))?;
+    std::fs::write(admin.join("locked"), "initializing")?;
+    std::fs::rename(wt.path.join("README"), wt.path.join("other"))?;
+    // Here only Git's own lock is left: the index says that the folder is full.
+    let ctx = Env::ctx(Some("full"));
+    let create = service.create(&ctx, project.id, None, None, None);
+    let full = create.await?.worktree;
+    rewind_create(&env.kernel, "full", &full).await?;
+    let lock = PathBuf::from(git(&full.path, &["rev-parse", "--absolute-git-dir"])?);
+    std::fs::write(lock.join("locked"), "initializing")?;
+
+    let (kernel, _paths, _tmp) = restart(env).await?;
+    settled(&kernel, full.id).await?;
+    let state = kernel.worktrees.get(full.id).await?.state;
+    assert_eq!(state, WorktreeState::Ready);
+    settled(&kernel, wt.id).await?;
+    assert!(wt.path.join("other").exists());
+    let state = kernel.worktrees.get(wt.id).await?.state;
+    let kept = format!("files kept at {}", wt.path.display());
+    assert!(
+        matches!(&state, WorktreeState::Failed { reason } if reason.contains(&kept)),
+        "{state:?}"
+    );
+    kernel.worktrees.remove(wt.id, true).await?;
+    assert!(!wt.path.exists());
+    // The next create takes the name and the branch again.
+    let ctx = Env::ctx(None);
+    let create = kernel
+        .worktrees
+        .create(&ctx, project.id, Some(wt.slug), None, Some(wt.branch));
+    let again = create.await?.worktree;
+    assert_eq!(again.state, WorktreeState::Ready);
+    assert!(again.path.join("README").exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> TestResult {
     let env = Env::new().await?;
@@ -2931,6 +3317,10 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
         .worktree;
     rewind_create(&env.kernel, "locked", &locked).await?;
     let kept = PathBuf::from(git(&locked.path, &["rev-parse", "--absolute-git-dir"])?);
+    // A relative link here, an absolute one above: the start keeps both.
+    let up = locked.path.strip_prefix(&env.paths.home)?;
+    let link = format!("../../../../{}/.git\n", up.display());
+    std::fs::write(kept.join("gitdir"), &link)?;
     std::fs::write(kept.join("locked"), "initializing")?;
     std::fs::remove_dir_all(&locked.path)?;
     let other = env.create_wt(project.id).await?.worktree.path;
@@ -2946,10 +3336,12 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
     assert_ne!(again.worktree.id, wt.id);
     assert_eq!(again.worktree.state, WorktreeState::Ready);
     assert!(again.worktree.path.join("README").exists());
-    assert!(matches!(
-        kernel.worktrees.get(wt.id).await?.state,
-        WorktreeState::Failed { .. }
-    ));
+    for row in [&wt, &locked] {
+        settled(&kernel, row.id).await?;
+        let state = kernel.worktrees.get(row.id).await?.state;
+        let named = format!("registration kept for {}", row.path.display());
+        assert!(matches!(state, WorktreeState::Failed { reason } if reason.contains(&named)));
+    }
     // A second retry is now served from the ledger.
     let third = kernel
         .worktrees
@@ -2961,8 +3353,9 @@ async fn retried_create_after_a_crash_without_a_checkout_creates_afresh() -> Tes
         .worktrees
         .create(&Env::ctx(None), project.id, slug, None, None)
         .await?;
-    assert!(!Path::new(&admin).try_exists()?);
+    assert!(Path::new(&admin).join("index").is_file());
     assert!(kept.join("index").is_file());
+    assert_eq!(std::fs::read_to_string(kept.join("gitdir"))?, link);
     std::fs::rename(other.with_extension("offline"), &other)?;
     assert_eq!(git(&other, &["show", ":README"])?, "staged");
     Ok(())
@@ -3616,6 +4009,34 @@ async fn an_existing_branch_without_a_checkout_is_reattached() -> TestResult {
     Ok(())
 }
 
+/// Only a person gets the Git command for Fleet's own copy.
+#[tokio::test]
+async fn refused_reattach_tells_an_agent_to_ask_the_person() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let wt = env.create_wt(project.id).await?.worktree;
+    std::fs::write(wt.path.join("README"), "mine")?;
+    git(&wt.path, &["add", "README"])?;
+    std::fs::rename(&wt.path, wt.path.with_extension("held"))?;
+    let person = |kind| client_ctx(kind, "fleet", "1");
+    for (ctx, command) in [
+        (Env::ctx(None), false),
+        (person(ClientKind::Cli), true),
+        (person(ClientKind::McpStdio), false),
+        (person(ClientKind::Other), false),
+    ] {
+        let branch = Some(wt.branch.clone());
+        let svc = &env.kernel.worktrees;
+        let refused = svc.create(&ctx, project.id, None, None, branch).await;
+        let error = refused.expect_err("the staged version must stay");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains(&*wt.path.to_string_lossy()));
+        assert_eq!(error.message.contains("git --git-dir="), command);
+        assert_eq!(error.message.contains("Ask the person"), !command);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn fetch_freshness_is_persisted_updated_and_removed_with_the_project() -> TestResult {
     let env = Env::with_config(DaemonConfig {
@@ -3889,6 +4310,8 @@ async fn a_background_add_answers_at_once_and_prepares_the_mirror_afterwards() -
     let project = env
         .add_in_background(ProjectSource::Local { path: src.clone() }, None)
         .await?;
+    // A late look at start-up finds this row, too. It must leave the mirror alone.
+    env.kernel.projects.start();
     // What the caller gets back is the registered project, not yet usable.
     assert_eq!(
         project.state,
@@ -3981,6 +4404,8 @@ async fn a_background_add_that_cannot_clone_is_failed_and_a_retry_recovers() -> 
     let project = env
         .add_in_background(ProjectSource::Remote { url: url.clone() }, None)
         .await?;
+    // On a busy machine the look at start-up comes only now, and finds the row of this add.
+    env.kernel.projects.start();
     assert!(!project.is_ready());
     let failed = expect(&mut sub, "the failed project", |e| {
         matches!(e, EventBody::ProjectUpserted(p)

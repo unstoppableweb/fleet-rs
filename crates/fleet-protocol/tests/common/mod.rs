@@ -442,6 +442,7 @@ pub(crate) fn delegation() -> Delegation {
         tool_item: Some(item_id()),
         reason: None,
         results: vec![DelegationResult {
+            unconfirmed_children: Vec::new(),
             generation: 1,
             status: DelegationStatus::Completed,
             item: Some(item_id()),
@@ -469,6 +470,7 @@ pub(crate) fn item() -> Item {
         order: None,
         created_at: None,
         source: None,
+        hosted_message_id: None,
     }
 }
 
@@ -1140,6 +1142,12 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
                 argv: vec!["true".into()],
             },
         },
+        RequestBody::BackgroundCommand(fleet_protocol::request::BackgroundCommand::Start {
+            argv: vec!["true".into()],
+            cwd: "/work".into(),
+            path: Some("/bin".into()),
+            timeout: Some(std::time::Duration::from_mins(30)),
+        }),
         RequestBody::CallSessionMcpTool(CallSessionMcpTool {
             server: "docs".parse().unwrap(),
             tool: "search".into(),
@@ -1154,6 +1162,24 @@ pub(crate) fn all_requests() -> Vec<RequestBody> {
             session: session_id(),
             request: request_id(),
         },
+        RequestBody::ListExtensionApprovals { after: None },
+        RequestBody::EditExtensionApproval {
+            key: fleet_core::plugins::ApprovalKey {
+                scope: fleet_core::plugins::ApprovalScope::Project(project_id()),
+                id: "notes".into(),
+                generation: 1,
+            },
+            action: fleet_core::plugins::ApprovalAction::Seen,
+        },
+        RequestBody::CopyStore,
+        RequestBody::RunExtension(fleet_protocol::request::RunExtension {
+            session: None,
+            action: fleet_protocol::request::ExtensionAction::Call {
+                extension: "notes".into(),
+                tool: "add".into(),
+                arguments: serde_json::Map::new(),
+            },
+        }),
     ]
 }
 
@@ -1457,6 +1483,12 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             outside_callers_limited: false,
             earlier_registry_problem: None,
             agent_build_error: None,
+            store_copy: Some(Box::new(fleet_core::store_copy::StoreCopy {
+                path: Some("/home/me/.fleet/copies/fleet.db".into()),
+                taken_at: Some(T0),
+                bytes: Some(21_000_000_000),
+                ..Default::default()
+            })),
         }),
         ResponseBody::Subscribed {
             sub: SubscriptionId(5),
@@ -1541,7 +1573,9 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             dispatch_unconfirmed: None,
             dispatch_repair: None,
             last_turn_user_item: Some(item_id()),
+            last_turn_hosted_message_id: None,
             running_turn_user_item: Some(ItemId::from_uuid(Uuid::from_u128(0x0506))),
+            running_turn_hosted_message_id: None,
         })),
         ResponseBody::Plugins(vec![plugin_entry()]),
         ResponseBody::Plugin(plugin_entry()),
@@ -1558,7 +1592,7 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             sessions_live: 1,
         }]),
         ResponseBody::SessionPlugins(session_plugins_info()),
-        ResponseBody::ProjectPlugins(plugin_selection()),
+        ResponseBody::ProjectPlugins(plugin_selection().into()),
         ResponseBody::Harnesses(vec![HarnessInfo {
             kind: HarnessKind::Acp,
             agents: vec![
@@ -1894,6 +1928,8 @@ pub(crate) fn all_responses() -> Vec<ResponseBody> {
             structured_content: None,
         }),
         ResponseBody::GithubRead(response::GithubRead::Quota { retry_at: T0 }),
+        ResponseBody::ExtensionApprovals(fleet_core::plugins::ApprovalPage::default()),
+        ResponseBody::ExtensionApprovalEdited("Marked as seen".into()),
     ]
 }
 

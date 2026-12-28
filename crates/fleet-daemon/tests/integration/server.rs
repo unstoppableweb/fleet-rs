@@ -30,7 +30,7 @@ use fleet_core::{ItemId, ProjectId, SessionEvent, SessionId, Timestamp};
 use fleet_daemon::bus::BusConfig;
 #[cfg(unix)]
 use fleet_daemon::server::Discovery;
-use fleet_daemon::server::{Server, ServerError, ServerOptions};
+use fleet_daemon::server::{InstanceLock, Server, ServerError, ServerOptions};
 use fleet_daemon::{DaemonConfig, DriverRegistry, Kernel, Paths};
 use fleet_harness::fake::FakeDriver;
 use fleet_proc::Supervisor;
@@ -73,7 +73,7 @@ async fn open_kernel(config: DaemonConfig) -> (TempDir, Paths, Arc<Kernel>) {
     #[cfg(windows)]
     let supervisor = Supervisor::with_outer_job(
         fleet_proc::SupervisorConfig::default(),
-        fleet_proc::create_agents_job().expect("agents job"),
+        fleet_proc::create_anonymous_job().expect("agents job"),
     );
     #[cfg(not(windows))]
     let supervisor = Supervisor::new();
@@ -489,6 +489,38 @@ async fn live_foreign_socket_without_lock_is_refused() {
 }
 
 // -- handshake ---------------------------------------------------------------
+
+#[tokio::test]
+async fn raw_run_extension_is_hidden_and_cannot_start_a_worker() {
+    use serde_json::json;
+
+    let daemon = start().await;
+    let before = daemon.kernel.deps.supervisor.spawned_total();
+    for codec in [Codec::MessagePack, Codec::Json] {
+        let mut client = Client::connect(&daemon.paths, codec).await;
+        assert!(!client.welcome.manifest.serves_method("run_extension"));
+        for action in [
+            json!({"kind":"list"}),
+            json!({"kind":"tools","extension":"notes"}),
+            json!({"kind":"call","extension":"notes","tool":"add","arguments":{}}),
+        ] {
+            let body = serde_json::from_value(json!({"method":"run_extension","params":{
+                "session":SessionId::new(),"action":action
+            }}))
+            .unwrap();
+            assert_eq!(
+                client.call(body).await.unwrap_err().code,
+                ErrorCode::Unauthorized
+            );
+        }
+        assert_eq!(
+            client.call(RequestBody::Ping).await.unwrap(),
+            ResponseBody::Pong
+        );
+    }
+    assert_eq!(daemon.kernel.deps.supervisor.spawned_total(), before);
+    daemon.finish().await;
+}
 
 #[tokio::test]
 async fn handshake_succeeds_with_either_codec() {
@@ -982,6 +1014,39 @@ async fn idle_connections_lose_their_lease() {
     d.finish().await;
 }
 
+/// Every read connection of the store is taken. A status still answers, so the
+/// connection goes on and its lease can be renewed.
+#[tokio::test]
+async fn status_answers_while_the_store_is_busy() {
+    let d = start().await;
+    let mut c = d.client().await;
+    assert!(c.call(RequestBody::DaemonStatus).await.is_ok());
+    let (taken, mut all) = tokio::sync::mpsc::unbounded_channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(std::sync::Mutex::new(held));
+    for _ in 0..fleet_store::StoreConfig::default().read_pool_size {
+        let (store, taken, held) = (d.kernel.deps.store.clone(), taken.clone(), held.clone());
+        tokio::spawn(async move {
+            store
+                .read(move |_| {
+                    let _ = taken.send(());
+                    // Ends when the test drops `release`.
+                    let _ = held.lock().map(|held| held.recv());
+                    Ok(())
+                })
+                .await
+        });
+        all.recv().await.unwrap();
+    }
+    let status = tokio::time::timeout(Duration::from_secs(5), c.call(RequestBody::DaemonStatus));
+    let Ok(Ok(ResponseBody::DaemonStatus(status))) = status.await else {
+        panic!("the status waits for the store");
+    };
+    assert_eq!(status.counters.projects, 0);
+    drop(release);
+    d.finish().await;
+}
+
 // -- subscriptions -----------------------------------------------------------
 
 #[tokio::test]
@@ -1306,6 +1371,8 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("clear_mcp_server_secret", Routing),
         // 3. Code that loads into the person's sessions.
         ("add_plugin", Code),
+        ("list_extension_approvals", Code),
+        ("edit_extension_approval", Code),
         ("remove_plugin", Code),
         ("update_plugin", Code),
         ("add_marketplace", Code),
@@ -1320,6 +1387,7 @@ const PERSON_ONLY: &[(&str, fleet_daemon::policy::PersonOnly)] = {
         ("reaffirm_model_choice", Lifecycle),
         ("dismiss_plan", Lifecycle),
         ("discard_staged_uploads", Lifecycle),
+        ("copy_store", Lifecycle),
         ("repair_compaction_marker", Lifecycle),
         ("repair_acp_binding", NativeBinding),
         ("acp_fences", NativeBinding),
@@ -1797,8 +1865,13 @@ async fn a_new_daemon_can_start_after_a_clean_shutdown() {
         .await
         .unwrap();
     server.stop_token().cancel();
-    server.run().await.unwrap();
+    let hold = server.run_with_pre_shutdown(std::future::ready(())).await;
+    let hold = hold.unwrap();
     drop(kernel);
+    // The caller ends the last work of the daemon before the lock goes.
+    let refused = InstanceLock::acquire(&paths).await;
+    assert!(matches!(refused, Err(ServerError::AlreadyRunning { .. })));
+    drop(hold);
 
     let (_home2, _paths2, kernel2) = {
         let drivers = DriverRegistry::new().with(Arc::new(FakeDriver::default()));
@@ -2293,6 +2366,7 @@ async fn focused_responses_are_negotiated_per_client() {
         body: ItemBody::FocusedResponse {
             text: "The build is green.".into(),
         },
+        hosted_message_id: None,
     };
     d.kernel
         .deps
@@ -2408,6 +2482,7 @@ async fn harness_transitions_are_negotiated_per_client() {
                 code: fleet_core::handoff::HandoffFailure::SignIn,
             },
         })),
+        hosted_message_id: None,
     };
     d.kernel
         .deps

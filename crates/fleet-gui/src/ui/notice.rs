@@ -80,6 +80,7 @@ impl RenderOnce for Notice {
         let t = *cx.global::<Theme>();
         let hw = hairline(window);
         let (icon, ink) = self.intent.glyph(&t);
+        let title = div().min_w_0().max_w_full();
         div()
             .w_full()
             .flex()
@@ -110,7 +111,7 @@ impl RenderOnce for Notice {
                     .flex_row()
                     .flex_wrap()
                     .gap_x(px(6.))
-                    .child(div().medium().text_color(t.fg_primary).child(self.title))
+                    .child(title.medium().text_color(t.fg_primary).child(self.title))
                     .children(self.body.map(|body| {
                         div()
                             .min_w_0()

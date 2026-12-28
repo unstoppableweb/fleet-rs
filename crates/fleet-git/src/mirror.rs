@@ -59,6 +59,8 @@ pub async fn clone_mirror(
             "mirror path must be absolute".into(),
         ));
     }
+    let git_source = crate::git_clone_source_arg(source)?;
+    let git_mirror = crate::git_path_arg(mirror)?;
     let guard = runner.lock_repo(mirror).await;
     if tokio::fs::try_exists(mirror)
         .await
@@ -71,7 +73,7 @@ pub async fn clone_mirror(
             .await
             .map_err(|e| GitError::io(format!("create {}", parent.display()), e))?;
     }
-    let result = clone_steps(runner, &guard, source, mirror).await;
+    let result = clone_steps(runner, &guard, &git_source, &git_mirror, mirror).await;
     if result.is_err()
         && let Err(e) = tokio::fs::remove_dir_all(mirror).await
         && e.kind() != std::io::ErrorKind::NotFound
@@ -84,7 +86,8 @@ pub async fn clone_mirror(
 async fn clone_steps(
     runner: &GitRunner,
     guard: &RepoGuard,
-    source: &str,
+    git_source: &std::ffi::OsStr,
+    git_mirror: &Path,
     mirror: &Path,
 ) -> Result<CloneOutcome, GitError> {
     let p = Priority::Interactive;
@@ -95,8 +98,8 @@ async fn clone_steps(
                 .arg("-c")
                 .arg("core.logAllRefUpdates=true")
                 .arg("--")
-                .arg(source)
-                .arg(mirror)
+                .arg(git_source)
+                .arg(git_mirror)
                 .priority(p)
                 .timeout(runner.config().long_timeout),
         )

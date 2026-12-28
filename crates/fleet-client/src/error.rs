@@ -161,11 +161,17 @@ pub enum ClientError {
     /// `feature::SESSION_HANDOFF_NAMED_FORCE`: it could stop work nobody was
     /// shown, so nothing was sent.
     #[error(
-        "this daemon cannot limit a force to the tasks you name; restart fleetd after upgrading"
+        "this older daemon cannot limit a force to the tasks you name; it works after the person restarts Fleet"
     )]
     NamedForceUnsupported,
-    #[error("This daemon cannot set an ACP select option. Upgrade and restart fleetd.")]
+    #[error(
+        "This older daemon cannot set an ACP select option. It works after the person restarts Fleet."
+    )]
     SelectUnsupported,
+    #[error(
+        "The running Fleet daemon is too old to list more than one page of approvals. It works after the person restarts Fleet."
+    )]
+    ApprovalSnapshotUnsupported,
     /// The daemon answered with a response variant the method never returns.
     #[error("unexpected response to `{method}`: {got}")]
     UnexpectedResponse {

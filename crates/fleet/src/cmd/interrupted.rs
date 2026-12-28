@@ -14,7 +14,7 @@ use crate::ctx::Ctx;
 use crate::out::{Table, ago, clip, json, line};
 use crate::resolve;
 
-const UNSUPPORTED: &str = "this fleetd does not track interrupted sessions; update it";
+const UNSUPPORTED: &str = "this older fleetd does not track interrupted sessions; it works after the person restarts Fleet";
 
 pub(crate) fn require_feature(client: &Client) -> Result<()> {
     if !client

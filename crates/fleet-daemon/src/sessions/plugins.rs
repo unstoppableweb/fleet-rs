@@ -42,6 +42,7 @@ use sha2::{Digest, Sha256};
 
 use super::env::Env;
 use crate::credentials::{ToolBusy, ToolRetry};
+use crate::ctx::ProcessIdentity;
 use crate::error::ServiceResult;
 use crate::plugins::{Materialized, PluginLease, SelectionChange, Target};
 
@@ -77,7 +78,43 @@ pub(super) struct PluginState {
 }
 
 impl super::SessionManager {
-    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn extension_binding(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<(ProcessIdentity, u64, SessionId, u64)>, ToolBusy> {
+        self.env.index.try_with_live(id, |live| {
+            let Some(process) = live.try_dedicated_root()? else {
+                return Ok(None);
+            };
+            let selection = *live.plugins.list_epoch.try_lock().ok_or(ToolBusy)?;
+            live.try_with_shown_row(|row| {
+                Ok(live
+                    .credential_generation
+                    .map(|generation| (process, generation, row.root, selection)))
+            })
+        })
+    }
+
+    #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn extension_scope(
+        &self,
+        id: SessionId,
+        generation: u64,
+        approval: &fleet_core::plugins::ExtensionConsent,
+        activation: Option<u64>,
+    ) -> Option<Arc<crate::ext_scope::Scope>> {
+        let live = self.env.index.live(id)?;
+        let _claim = live.job_claim();
+        if live.credential_generation != Some(generation)
+            || live.phase() == super::index::Phase::Closing
+        {
+            return None;
+        }
+        live.scopes.bind(approval, activation)
+    }
+
+    #[cfg(test)]
     pub(crate) fn close_started_gate(&self) -> &crate::test_gate::Gate {
         &self.env.close_started_gate
     }
@@ -90,9 +127,30 @@ impl super::SessionManager {
         live.row.lock().harness.kind = HarnessKind::Fake;
     }
 
+    #[cfg(all(
+        test,
+        feature = "ext-host",
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    pub(crate) fn set_extension_test_root(&self, id: SessionId, root: SessionId) {
+        if let Some(live) = self.env.index.live(id) {
+            live.row.lock().root = root;
+        }
+    }
+
     pub(crate) fn invalidate_mcp_list(&self, id: SessionId) {
         if let Some(live) = self.env.index.live(id) {
             *live.plugins.list_epoch.lock() += 1;
+        }
+    }
+
+    pub(crate) fn selection_changing(&self, id: SessionId, selection: &PluginSelection) {
+        self.invalidate_mcp_list(id);
+        #[cfg(not(all(feature = "ext-host", any(target_os = "linux", target_os = "macos"))))]
+        let _ = selection;
+        #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
+        if let Some(live) = self.env.index.live(id) {
+            live.scopes.retain(selection);
         }
     }
 
@@ -104,7 +162,14 @@ impl super::SessionManager {
         epoch: u64,
         use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
     ) -> Result<Option<T>, ToolBusy> {
-        self.with_full_access_caller(retry, caller, generation, epoch, true, use_caller)
+        self.with_full_access_caller(
+            retry,
+            caller,
+            generation,
+            epoch,
+            true,
+            |current, opened, _| use_caller(current, opened),
+        )
     }
 
     pub(crate) fn with_full_access_caller<T>(
@@ -114,11 +179,9 @@ impl super::SessionManager {
         generation: Option<u64>,
         epoch: u64,
         managed_mcp: bool,
-        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)]) -> T,
+        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)], bool) -> T,
     ) -> Result<Option<T>, ToolBusy> {
         use crate::ctx::{Caller, Evidence, SessionCaller};
-        use fleet_core::model::PermissionMode::FullAccess;
-
         let Caller::Session(SessionCaller {
             session: Some(id),
             harness: Some(root),
@@ -130,19 +193,47 @@ impl super::SessionManager {
         let Some(generation) = generation else {
             return Ok(None);
         };
+        self.with_full_access_target(
+            retry,
+            (id, root, generation),
+            managed_mcp,
+            managed_mcp,
+            |current, opened, grant, _| {
+                self.env
+                    .deps
+                    .credentials
+                    .authority_settled(epoch)
+                    .then(|| use_caller(current, opened, grant))
+            },
+        )
+        .map(Option::flatten)
+    }
+
+    /// Proves the target only. The caller must be verified first.
+    /// Each caller must check the authority number.
+    pub(crate) fn with_full_access_target<T>(
+        &self,
+        retry: &mut ToolRetry,
+        (id, root, generation): (&SessionId, &ProcessIdentity, u64),
+        managed_mcp: bool,
+        check_selection: bool,
+        use_caller: impl FnOnce(u64, &[(compact_str::CompactString, u64)], bool, &Session) -> T,
+    ) -> Result<Option<T>, ToolBusy> {
+        use fleet_core::model::PermissionMode::FullAccess;
+
         let credentials = &self.env.deps.credentials;
-        credentials.with_tool_probe(retry, caller, generation, |probed| {
+        credentials.with_bound_probe(retry, id, root, generation, |probed| {
             self.env.index.try_with_live(*id, |live| {
                 if !cfg!(any(target_os = "macos", target_os = "linux"))
                     || (managed_mcp && (!live.tool_grant || !live.fleet_tools))
                     || live.credential_generation != Some(generation)
                     || live.mode_edits_pending()
                     || live.try_autonomy()?.floor != FullAccess
-                    || !live.try_dedicated_root(*root)?
+                    || live.try_dedicated_root()? != Some(*root)
                 {
                     return Ok(None);
                 }
-                let selection = if managed_mcp {
+                let selection = if check_selection {
                     Some(live.plugins.list_epoch.try_lock().ok_or(ToolBusy)?)
                 } else {
                     None
@@ -155,13 +246,14 @@ impl super::SessionManager {
                     {
                         return Ok(None);
                     }
-                    probed.try_with_authority(Some(epoch), || {
+                    probed.try_with_authority(true, || {
                         if live.phase() == super::index::Phase::Closing {
                             return None;
                         }
+                        let opened = &live.plugins.managed_at_open;
                         Some(match selection {
-                            Some(epoch) => use_caller(*epoch, &live.plugins.managed_at_open),
-                            None => use_caller(0, &[]),
+                            Some(epoch) => use_caller(*epoch, opened, live.tool_grant, session),
+                            None => use_caller(0, &[], live.tool_grant, session),
                         })
                     })
                 })
@@ -628,15 +720,20 @@ impl Env {
 
     /// After a harness is up: a change that landed while it was opening is
     /// not lost (the opener read the selection before the actor existed).
-    pub(super) async fn sync_plugin_generation(&self, id: SessionId) {
+    pub(super) async fn sync_plugin_generation(&self, id: SessionId) -> bool {
         let Some(live) = self.index.live(id) else {
-            return;
+            return false;
         };
-        if let Ok(Some(record)) = self.deps.plugins.session_selection(id).await {
+        let Ok(selection) = self.deps.plugins.session_selection(id).await else {
+            return true;
+        };
+        selection.is_some_and(|record| {
             live.plugins
                 .desired
                 .fetch_max(record.generation, Ordering::AcqRel);
-        }
+            let copies = record.selection.extensions;
+            copies.iter().any(|copy| copy.stamp.pending_from.is_some())
+        })
     }
 }
 
@@ -1081,11 +1178,23 @@ mod tests {
         let ctx = crate::ctx::RequestCtx::internal();
         let sess = kd.sessions.create(&ctx, req).await.unwrap();
         let live = kd.sessions.env.index.live(sess.id).unwrap();
+        let roots_dir = kd.deps.paths.plugins.join("roots");
+        let is_store_root = |p: &std::path::Path| {
+            p.parent() == Some(roots_dir.as_path())
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        };
         let ln = &live.plugins.claude_launch_links;
-        assert!(ln.len() == 1 && ln[0].exists() && ln[0].iter().all(|c| c != "links"));
+        assert!(
+            ln.len() == 1
+                && is_store_root(&ln[0])
+                && ln[0].join(".claude-plugin/plugin.json").is_file()
+        );
         let caps: Capabilities = from_value(json!({"plugins": true})).unwrap();
         let want = Some("Claude must restart to replace loaded plugin directories");
         let sk = json!({"enable":["ud-perf"],"disable_skills":[{"plugin":"fleet-codeword","skill":"codeword-alpha"}]});
+        let mut added_root = None;
         for (raw, er, en) in [
             (json!({"disable":["fleet-codeword"]}), want, 0),
             (json!({"enable":["fleet-codeword","ud-perf"]}), None, 2),
@@ -1106,10 +1215,21 @@ mod tests {
             };
             assert_eq!((restart, set.roots.len()), (er, en));
             if er.is_none() {
+                added_root = set.roots.iter().find(|r| *r != &ln[0]).cloned();
                 change.unwrap().commit().await.unwrap();
                 super::mark_applied(&live, generation, Some(set.fingerprint));
             }
         }
+        let added = added_root.expect("live-added root");
+        assert!(is_store_root(&added) && added.join(".claude-plugin/plugin.json").is_file());
+        pl.remove("ud-perf").await.unwrap();
+        drop(super::prepare(&kd.sessions.env, &live, &caps, None).await);
+        let gc = pl.gc_older_than(std::time::Duration::ZERO).await.unwrap();
+        assert!(
+            added.is_dir()
+                && added.join(".claude-plugin/plugin.json").is_file()
+                && !gc.removed.iter().any(|id| added.ends_with(id.to_hex()))
+        );
         kd.sessions.shutdown().await;
         kd.deps.shutdown.cancel();
     }

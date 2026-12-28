@@ -645,7 +645,7 @@ async fn migrate_mcp_atomic(
         let scope = match scope.as_str() {
             "session" => {
                 let session = fleet_core::SessionId::from_uuid(uuid);
-                deps.plugins.invalidate_mcp_list(session);
+                deps.plugins.selection_changing(session, &record.selection);
                 affected_sessions.push(session);
                 SelectionScope::Session(session)
             }

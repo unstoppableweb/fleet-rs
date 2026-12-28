@@ -18,6 +18,7 @@ use crate::sessions::OwnedEnd;
 
 #[derive(Clone, Copy)]
 pub(super) struct OwnedTurn {
+    pub(super) confirm_start: bool,
     pub(super) key: InputOwner,
     pub(super) stamp: TurnStamp,
     attempt: Option<DispatchAttempt>,
@@ -166,7 +167,22 @@ impl Actor {
         .then_some(current.key)
     }
 
+    /// The store refuses an end when the owner changed between the read and the write. The mark of
+    /// the turn lets only one change through: the end of the run that has a slot. If the start of
+    /// the turn was refused, there is no mark, and more changes can come. So an end has five tries.
     pub(super) async fn write_provider_fence(&mut self, turn: TurnId, ended: bool) -> bool {
+        for _ in 0..if ended { 5 } else { 1 } {
+            if self.try_provider_fence(turn, ended).await {
+                return true;
+            }
+        }
+        if ended {
+            tracing::error!(session = %self.id, %turn, "an ended turn is not stored: the session stays busy");
+        }
+        false
+    }
+
+    async fn try_provider_fence(&mut self, turn: TurnId, ended: bool) -> bool {
         use fleet_store::broker_delivery::{OwnerPhase, WaitExpiryState, wait_expiry_state};
 
         if ended && self.provider_unfenced && self.provider_turn == Some(turn) {
@@ -192,6 +208,8 @@ impl Actor {
                     Ok((snapshot, unfenced))
                 })
                 .await?;
+            #[cfg(test)]
+            crate::sessions::BEFORE_FENCE_WRITE.pause(session).await;
             let current =
                 snapshot.ok_or_else(|| StoreError::Refused("turn_owner_missing".into()))?;
             if (current.key.incarnation, current.key.life) != (incarnation, Some(life)) {
@@ -286,6 +304,7 @@ impl Actor {
         Ok(key.life.map(|life| {
             (
                 OwnedTurn {
+                    confirm_start: key.reservation.is_some(),
                     key,
                     stamp: TurnStamp {
                         life,

@@ -955,6 +955,7 @@ impl DemoWorld {
             outside_callers_limited: false,
             earlier_registry_problem: None,
             agent_build_error: None,
+            store_copy: None,
             rss_bytes: None,
             counters: DaemonCounters {
                 connections: 1,
@@ -1362,6 +1363,11 @@ pub(super) async fn run(
                     });
                 }
                 Some(Command::ListPlugins) => mailbox.push(Update::PluginCatalog(plugins.catalog())),
+                Some(Command::ListApprovals(read, _)) => {
+                    let page = fleet_core::plugins::ApprovalPage { session_totals: Some((0, 0)), ..fleet_core::plugins::ApprovalPage::default() };
+                    mailbox.push(Update::Approvals(read, Ok(page)));
+                }
+                Some(Command::EditApproval(..)) => mailbox.push(Update::ApprovalEdited(Err("No approvals in demo mode".into()))),
                 Some(Command::ListPluginUsage) => {
                     mailbox.push(Update::PluginUsage(plugins.usage(|s| {
                         world.session_state(s).is_some_and(SessionState::is_live)
@@ -1518,6 +1524,9 @@ pub(super) async fn run(
                     events.clear();
                     world.act(&action, &mut events);
                     batch.extend(events.drain(..).map(Update::Event));
+                    if let Action::Stop { session, .. } = &action {
+                        batch.push(Update::StopSettled(*session, None));
+                    }
                     mailbox.push_batch(&mut batch);
                     // A new (or retried) project gets its mirror "made".
                     match &action {
