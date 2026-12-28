@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -12303,7 +12303,7 @@
+     fn tell_kept_ends(&mut self) {
+         (self.cut_turn, self.person_waits) = (false, false);
+         if let Some(hooks) = self.env.hooks() {
+-            if let Some(tell) = self.kept_end.take() {
++            if let Some(tell) = self.kept_end.take().filter(|_| self.finished) {
+                 tell(hooks, self.closing_owned_end.take().map(|end| *end));
+             }
+             if let Some(turn) = self.closed_uncharged.take() {

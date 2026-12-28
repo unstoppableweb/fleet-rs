@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -12306,7 +12306,7 @@
+             if let Some(tell) = self.kept_end.take() {
+                 tell(hooks, self.closing_owned_end.take().map(|end| *end));
+             }
+-            if let Some(turn) = self.closed_uncharged.take() {
++            if let Some(turn) = self.closed_uncharged.take().filter(|_| self.finished) {
+                 hooks.uncharged_turn_released(self.id, turn, true);
+             }
+         }
