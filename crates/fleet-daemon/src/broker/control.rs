@@ -47,6 +47,7 @@ async fn fail_held(store: fleet_store::Store, followups: Vec<Uuid>) {
 /// The refusal of a message to a stopped delegate.
 const STOPPED_DELEGATE: &str =
     "that delegate was stopped and cannot take messages; start a new one with fleet_delegate";
+const ENDING_RUN: &str = "Not sent: this run is ending. Send it again when its result is there.";
 
 /// The model and effort a delegate will run after a message changed them.
 struct Applied {
@@ -290,7 +291,7 @@ impl Inner {
                     r.rec.generation,
                     r.rec.status,
                     r.rec.phase,
-                    r.settling || r.pending_end.is_some(),
+                    r.settling,
                     r.reservation.is_some(),
                 )
             });
@@ -351,6 +352,9 @@ impl Inner {
                     DelegationPhase::Idle if settling => {
                         st.hold_followup(child, caller, &text, caps, authority.clone())?;
                         Delivery::BehindRun
+                    }
+                    DelegationPhase::Idle if st.runs[&child].pending_end.is_some() => {
+                        return Err(ToolError::conflict(ENDING_RUN).retryable());
                     }
                     // Waiting for its own delegates: continue the run.
                     DelegationPhase::Idle => {

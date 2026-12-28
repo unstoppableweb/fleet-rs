@@ -21314,7 +21314,7 @@ async fn reserved_reopen_clears_the_previous_turn() {
 
 /// The agent dies in a turn that it started itself, and its session is open again before the
 /// broker reads the end. That end still ends the run, in each kind of wait. A follow-up that comes
-/// before it is held, and its sender is told. If a follow-up stood in line before, the run goes on.
+/// before it is refused, and one after it works. If one stood in line before, the run goes on.
 #[tokio::test]
 async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
     for case in ["a retry", "a job", "a delegate", "in line", "a new run"] {
@@ -21328,7 +21328,9 @@ async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
         };
         let send = async |text| {
             let args = json!({"delegate": child, "message": text});
-            rig.tool(root, "fleet_delegate_message", args).await
+            let host = rig.kernel.broker.tool_host(root);
+            let sent = host.call(ToolCallCtx::default(), "fleet_delegate_message", args);
+            sent.await.text
         };
         if case == "a new run" {
             send("!background clear\nanswer").await;
@@ -21354,9 +21356,10 @@ async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
         let gone = || async { (!rig.kernel.sessions.has_slot(child)).then_some(()) };
         wait_for("the exit", gone).await;
         rig.resume(child).await;
-        if !goes_on && case != "a retry" {
-            let sent = send("too late").await;
-            assert_eq!(sent["delivery"], "queued_behind_current_run", "{case}");
+        let late = !goes_on && case != "a retry";
+        if late {
+            let refused = send("too late").await;
+            assert!(refused.contains("run is ending"), "{case}: {refused}");
         }
         handle.send(()).unwrap();
         drain_broker_events(rig.inner()).await;
@@ -21372,8 +21375,11 @@ async fn a_reopen_keeps_the_end_of_a_cut_own_turn() {
         let ended = (!goes_on).then_some("interrupted");
         assert_eq!(record.reason.as_deref(), ended, "{case}");
         assert_eq!(record.generation, 1 + u32::from(case == "a new run"));
-        let unsent = usize::from(["a job", "a delegate"].contains(&case));
-        wait_for_unsent(&rig, root, unsent).await;
+        if late {
+            let sent = send("again").await;
+            assert!(sent.contains("\"generation\":2"), "{case}: {sent}");
+        }
+        wait_for_unsent(&rig, root, 0).await;
         rig.kernel.shutdown().await;
     }
 }
