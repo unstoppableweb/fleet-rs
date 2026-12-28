@@ -50,11 +50,14 @@ struct RepairConfirmation {
     until: std::time::Instant,
 }
 
+/// How long shutdown waits for confirmed compaction work.
+pub(super) const DRAIN_WAIT: Duration = Duration::from_secs(5);
+
 impl CompactionReleases {
     pub(super) async fn drain(&self) {
         self.draining.cancel();
         self.tasks.close();
-        if tokio::time::timeout(Duration::from_secs(5), self.tasks.wait())
+        if tokio::time::timeout(DRAIN_WAIT, self.tasks.wait())
             .await
             .is_err()
         {
