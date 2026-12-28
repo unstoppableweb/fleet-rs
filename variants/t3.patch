@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -10804,7 +10804,7 @@
+         }
+         if !provider_end && let Some(hooks) = self.env.hooks() {
+             let parent = self.live.row.lock().parent;
+-            let closing = self.closing.is_some() && !defer_owned_end;
++            let closing = self.closing.is_some();
+             self.cut_turn |= closing;
+             let event = TurnEnd {
+                 session: self.id,
