@@ -28407,14 +28407,22 @@ async fn quiet_run(prompt: &str) -> (Rig, SessionId, SessionId) {
     let args = json!({"agent": "fake:chunks=1,steer=1,plan=1", "prompt": prompt});
     let out = rig.tool(root, "fleet_delegate", args).await;
     let child = out["delegate"].as_str().unwrap().parse().unwrap();
-    background_idle(&rig, root, child).await;
-    clear_background(&rig, child).await;
+    lose_the_job(&rig, root, child).await;
+    (rig, root, child)
+}
+
+async fn lose_the_job(rig: &Rig, root: SessionId, child: SessionId) {
     let sessions = &rig.kernel.sessions;
+    wait_for("the job", || async {
+        let row = sessions.live_row(child)?;
+        (!row.background.is_empty()).then_some(())
+    })
+    .await;
+    background_idle(rig, root, child).await;
+    clear_background(rig, child).await;
     sessions.release_wait_install(child).await.unwrap();
     let mut state = rig.inner().state.lock();
     state.runs.get_mut(&child).unwrap().background_wait = None;
-    drop(state);
-    (rig, root, child)
 }
 
 const ASK: &str = r#"!ask-async [{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
@@ -28502,6 +28510,216 @@ async fn a_run_knows_that_a_person_has_the_next_word() {
         assert!(!marked(), "the person acts: {prompt} {by:?}");
         rig.kernel.shutdown().await;
     }
+}
+
+async fn looks(rig: &Rig, count: u8) {
+    for _ in 0..count {
+        rig.inner().look_at_idle_runs().await;
+    }
+}
+
+fn quiet_looks(rig: &Rig, child: SessionId, case: &str) -> u8 {
+    let state = rig.inner().state.lock();
+    let Some(run) = state.runs.get(&child) else {
+        panic!("{case}: the run is gone");
+    };
+    assert!(!run.settling, "{case}: the run ends");
+    run.quiet_looks
+}
+
+/// Each entry of the list in ARCHITECTURE keeps an idle run alive.
+#[tokio::test]
+async fn an_idle_run_goes_on_while_something_is_open() {
+    let tomorrow = Timestamp(Timestamp::now().0 + 86_400_000);
+    for (case, prompt) in [
+        ("a question over night", ASK),
+        ("a question", ASK),
+        ("an approval", ""),
+        ("a park by the person", ""),
+        ("a helper", ""),
+        ("a job", ""),
+        ("a turn", ""),
+        ("a message in line", ""),
+        ("a message of an agent", ""),
+        ("a report on its way", ""),
+        ("a scheduled send", ""),
+        ("a reopen after the read", ""),
+    ] {
+        let (rig, root, child) = Box::pin(quiet_run(prompt)).await;
+        let (inner, sink) = (rig.inner(), rig.probe.sink(child));
+        match case {
+            "a question over night" => rig.kernel.sessions.park(child).await.unwrap(),
+            "an approval" => {
+                let turn = native_start(&rig, child).await;
+                let request = fleet_core::event::ApprovalRequest {
+                    id: fleet_core::RequestId::new(),
+                    turn,
+                    item: None,
+                    subject: fleet_core::event::ApprovalSubject::Question {
+                        prompt: "Go?".into(),
+                    },
+                    options: Vec::new(),
+                };
+                let ask = fleet_core::EventKind::ApprovalRequested { request };
+                sink.emit(ask).await.unwrap();
+                let waits = SessionState::AwaitingApproval { turn };
+                rig.wait_state(child, &waits).await;
+            }
+            "a park by the person" => person_parks(&rig, child).await,
+            "a helper" => {
+                rig.delegate(child, "fake:steer=1", "!wait").await;
+            }
+            "a job" => {
+                use fleet_core::background::{BackgroundKind, BackgroundTask};
+                let tasks = vec![BackgroundTask::new("job", BackgroundKind::Shell, "job")];
+                let truncated = false;
+                let work = HarnessEvent::BackgroundWork { tasks, truncated };
+                sink.send(work).await.unwrap();
+                let row = || rig.kernel.sessions.live_row(child).unwrap();
+                let listed = || (!row().background.is_empty()).then_some(());
+                wait_for("the job", async || listed()).await;
+            }
+            "a turn" => {
+                native_start(&rig, child).await;
+            }
+            "a message in line" => {
+                let changes = crate::limits::LimitChanges::parse(&[fleet_protocol::LimitChange {
+                    key: "max_tree_concurrency".into(),
+                    value: Some(1),
+                }]);
+                let limits = &inner.deps.limits;
+                let set = limits.set(changes.unwrap(), &crate::ctx::Caller::Person);
+                set.await.unwrap();
+                rig.delegate(root, "fake:steer=1", "!wait").await;
+                follow_up(&rig, root, child, "next").await;
+            }
+            "a message of an agent" => queue_peer_mail(&rig, child, "from a peer"),
+            "a report on its way" => {
+                rig.report(child, rig.root().await);
+                inner.arm_notice(child);
+            }
+            "a scheduled send" => {
+                let (ctx, input) = (RequestCtx::internal(), TurnInput::text("later"));
+                let options = fleet_protocol::request::SendOptions::default();
+                let scheduled = &rig.kernel.scheduled;
+                let send = scheduled.schedule(&ctx, child, input, options, tomorrow, None);
+                send.await.unwrap();
+            }
+            "a reopen after the read" => {
+                let mut state = inner.state.lock();
+                let run = state.runs.get_mut(&child).unwrap();
+                run.owned_wait.as_mut().unwrap().key.revision += 1;
+            }
+            _ => {}
+        }
+        looks(&rig, 12).await;
+        // Only the last look asks the store.
+        let last = matches!(case, "a scheduled send" | "a reopen after the read");
+        let quiet = [0, 12][usize::from(last)];
+        assert_eq!(quiet_looks(&rig, child, case), quiet, "{case}");
+        if quiet > 0 {
+            let (checked, _) = inner.gates.quiet_run_checked.arm(child);
+            looks(&rig, 1).await;
+            mail_step(case, checked).await.unwrap();
+            assert_eq!(quiet_looks(&rig, child, case), 0, "{case}");
+        }
+        rig.kernel.shutdown().await;
+    }
+    let (rig, mut attempts) = Box::pin(retry_rig(2)).await;
+    let root = rig.root().await;
+    let child = retry_delegate(&rig, root, &mut attempts, "!fail-retry 503", 0).await;
+    assert_retry_wait(&rig, root, child).await;
+    looks(&rig, 12).await;
+    assert_eq!(quiet_looks(&rig, child, "a retry time"), 0);
+    rig.kernel.shutdown().await;
+}
+
+/// Nothing is open and no event comes: the run ends as failed, with the last complete answer.
+#[tokio::test]
+async fn an_idle_run_with_nothing_open_ends_after_an_hour() {
+    use fleet_core::event::{LimitNotice, Notice, Severity, TurnOutcome};
+    let answer = "The delegate's last complete answer is";
+    let limit = "usage limit; provider reset at 2100-01-01T00:00:00Z";
+    for (case, excerpt) in [
+        ("a lost event", answer),
+        ("a report that rests", answer),
+        ("a park by Fleet", answer),
+        ("the person opened it", answer),
+        ("a turn of Fleet", answer),
+        ("a limit", limit),
+    ] {
+        let (rig, root, child) = Box::pin(quiet_run("")).await;
+        match case {
+            "a report that rests" => rig.report(child, rig.root().await),
+            "a park by Fleet" => rig.kernel.sessions.park(child).await.unwrap(),
+            "the person opened it" => {
+                person_parks(&rig, child).await;
+                looks(&rig, 13).await;
+                assert_eq!(quiet_looks(&rig, child, case), 0, "{case}");
+                person_opens(&rig, child).await;
+            }
+            "a turn of Fleet" => {
+                looks(&rig, 12).await;
+                follow_up(&rig, root, child, "!background shell test").await;
+                lose_the_job(&rig, root, child).await;
+                rig.kernel.sessions.park(child).await.unwrap();
+            }
+            "a limit" => {
+                looks(&rig, 12).await;
+                native_start(&rig, child).await;
+                let notice = Notice {
+                    severity: Severity::Error,
+                    code: "rate_limited".into(),
+                    message: "usage limit".into(),
+                    limit: Some(LimitNotice {
+                        window: "five_hour".into(),
+                        percent: Some(100),
+                        resets_at: Some(4_102_444_800),
+                        change: None,
+                        kind: None,
+                    }),
+                    compaction: None,
+                };
+                let notice = fleet_core::EventKind::Notice { notice };
+                rig.probe.sink(child).emit(notice).await.unwrap();
+                let failed = TurnOutcome::Failed {
+                    message: "usage limit".into(),
+                    retryable: false,
+                };
+                end_own_turn(&rig, child, "half", failed).await;
+            }
+            _ => {}
+        }
+        looks(&rig, 12).await;
+        assert_eq!(quiet_looks(&rig, child, case), 12, "{case}");
+        // The last look comes by the clock.
+        advance_retry_time(Duration::from_mins(5)).await;
+        let record = settled_record(&rig, root, child).await;
+        let reason = Some(super::settle::NO_EVENT);
+        assert_eq!(record.reason.as_deref(), reason, "{case}");
+        let result = &record.results[0].excerpt;
+        assert!(result.contains(excerpt), "{case}: {result}");
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// A turn of the agent starts after the last look, before the store has the end.
+#[tokio::test]
+async fn an_own_turn_goes_before_the_end_of_a_quiet_run() {
+    let (rig, root, child) = Box::pin(quiet_run("")).await;
+    let inner = rig.inner();
+    let (ending, end) = inner.persist.before_settle.arm(child);
+    let (given_back, _) = inner.gates.settlement_exit.arm(child);
+    looks(&rig, 13).await;
+    mail_step("the end begins", ending).await.unwrap();
+    native_start(&rig, child).await;
+    end.send(()).unwrap();
+    mail_step("the run waits again", given_back).await.unwrap();
+    assert_eq!(quiet_looks(&rig, child, "the run waits again"), 0);
+    own_turn(&rig, child, "own answer").await;
+    assert!(quiet_time_ends_run(&rig, child).await);
+    assert_one_result(&rig, root, child, "own answer").await;
+    rig.kernel.shutdown().await;
 }
 
 async fn quiet_time_ends_run(rig: &Rig, child: SessionId) -> bool {
