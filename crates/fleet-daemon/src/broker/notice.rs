@@ -52,7 +52,7 @@ use super::settle::{
     CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING, Outcome,
 };
 use super::state::{
-    Away, Continuation, GrantedJob, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
+    Away, Continuation, GrantedJob, Guard, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
 };
 use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
@@ -626,7 +626,7 @@ impl Inner {
             };
             return Box::pin(self.run_resume(job, grant)).await;
         }
-        let (reservation, life, launched) = {
+        let (held, life, launched) = {
             let mut st = self.state.lock();
             let Some(reservation) = grant
                 .live_id_for(parent)
@@ -654,12 +654,15 @@ impl Inner {
             } else {
                 Vec::new()
             };
-            (reservation, life, launched)
+            (
+                (reservation, st.runs[&parent].works.clone()),
+                life,
+                launched,
+            )
         };
         self.launch(launched);
         if let Some(life) = life {
-            self.deliver_claimed(parent, Some(reservation), life, false)
-                .await;
+            self.deliver_claimed(parent, Some(held), life, false).await;
         }
     }
 
@@ -670,7 +673,7 @@ impl Inner {
     async fn deliver_claimed(
         self: &Arc<Self>,
         parent: SessionId,
-        mut reservation: Option<ReservationId>,
+        mut reservation: Option<(ReservationId, Guard)>,
         life: Life,
         fallback_only: bool,
     ) -> Delivery {
@@ -693,9 +696,9 @@ impl Inner {
         }
         let (retries, redo, launched) = {
             let mut st = self.state.lock();
-            let launched = match reservation {
-                Some(id) if !matches!(outcome, Delivery::Delivered | Delivery::InFlight) => {
-                    self.undo_wake_locked(&mut st, parent, id)
+            let launched = match &reservation {
+                Some((id, _)) if !matches!(outcome, Delivery::Delivered | Delivery::InFlight) => {
+                    self.undo_wake_locked(&mut st, parent, *id)
                 }
                 _ => Vec::new(),
             };
@@ -867,7 +870,7 @@ impl Inner {
     async fn deliver(
         self: &Arc<Self>,
         parent: SessionId,
-        reservation: &mut Option<ReservationId>,
+        reservation: &mut Option<(ReservationId, Guard)>,
         life: Life,
         fallback_only: bool,
         continuation: &mut Option<WakeReservation>,
@@ -971,12 +974,12 @@ impl Inner {
         // A delegate's notice turn is part of its run: it needs a slot (a
         // steered notice rides the turn that holds one).
         if steer.is_none() {
-            match self.take_slot_for_wake(&row, *reservation) {
+            match self.take_slot_for_wake(&row, reservation.clone()) {
                 Ok(slot) => *reservation = slot,
                 Err(later) => return later,
             }
         }
-        if let Some(reservation) = *reservation
+        if let Some((reservation, _)) = *reservation
             && self.delivery.get().is_some()
         {
             let attempt = self
@@ -1048,8 +1051,9 @@ impl Inner {
             // pause of a send that found the actor gone) can still deliver a
             // report the reopen also loaded. Claiming the batch in the
             // session's own turn preparation would close it by construction.
-            let wake_attempt =
-                reservation.and_then(|id| ResumeAttempt::new(st.runs.get(&parent)?, id));
+            let wake_attempt = reservation
+                .as_ref()
+                .and_then(|(id, _)| ResumeAttempt::new(st.runs.get(&parent)?, *id));
             if let Some(batch) = st.notices_in(parent, life) {
                 if reservation.is_some() && wake_attempt.is_none() {
                     batch.restore(entries);
@@ -1123,7 +1127,7 @@ impl Inner {
         });
         match sent {
             Ok(_) => {
-                if let Some(id) = *reservation {
+                if let Some((id, _)) = *reservation {
                     let mut st = self.state.lock();
                     if Self::owns_wake(&st, parent, id)
                         && let Some(run) = st.runs.get_mut(&parent)
@@ -1517,8 +1521,8 @@ impl Inner {
     fn take_slot_for_wake(
         &self,
         row: &Session,
-        reserved: Option<ReservationId>,
-    ) -> Result<Option<ReservationId>, Delivery> {
+        reserved: Option<(ReservationId, Guard)>,
+    ) -> Result<Option<(ReservationId, Guard)>, Delivery> {
         let parent = row.id;
         if row.depth == 0 && reserved.is_none() {
             return Ok(None);
@@ -1540,12 +1544,12 @@ impl Inner {
             return Err(Delivery::Later);
         }
         let root = run.rec.root;
-        if let Some(id) = reserved {
+        if let Some((id, works)) = reserved {
             if run.reservation.as_ref().is_none_or(|slot| slot.id() != id) {
                 return Err(Delivery::Later);
             }
             run.rec.phase = DelegationPhase::Starting;
-            return Ok(Some(id));
+            return Ok(Some((id, works)));
         }
         if run.reservation.is_some() {
             // A turn of this delegate is being started by someone else.
@@ -1564,11 +1568,12 @@ impl Inner {
             return Ok(None);
         };
         if take {
-            let id = run.reserve_slot(issuer).id();
+            let (slot, works) = run.reserve_slot(issuer);
+            let id = slot.id();
             run.rec.status = DelegationStatus::Running;
             run.rec.phase = DelegationPhase::Starting;
             st.trees.entry(root).or_default().running += 1;
-            Ok(Some(id))
+            Ok(Some((id, works)))
         } else if run.wake_queued || in_line {
             Err(Delivery::Later)
         } else {
