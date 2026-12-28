@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index eee0d74..8a0f0d8 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -1104,7 +1104,7 @@ impl Inner {
+             "stopped": true,
+             "scope": match scope { ScopeArg::Session => "session", ScopeArg::Tree => "tree" },
+             "was_queued": was_queued,
+-            "note": holds().then_some(RUN_STAYS),
++            "note": holds().then_some(RUN_STAYS).filter(|_| false),
+             "unsent_followups": unsent().await,
+         }))
+     }

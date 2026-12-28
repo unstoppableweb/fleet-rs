@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index f09c099..00a3686 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1387,7 +1387,7 @@ impl Broker {
+             notice_overdue: overdue
+                 .contains(&delegation.child)
+                 .then(|| read::NOTICE_OVERDUE.to_owned()),
+-            no_event: silent.remove(&delegation.child),
++            no_event: silent.remove(&delegation.child).filter(|_| false),
+             delegation,
+         }))
+     }

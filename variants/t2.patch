@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/read.rs b/crates/fleet-daemon/src/broker/read.rs
+index 6b4c615..f7fc42c 100644
+--- a/crates/fleet-daemon/src/broker/read.rs
++++ b/crates/fleet-daemon/src/broker/read.rs
+@@ -402,7 +402,7 @@ impl Inner {
+                 if overdue.contains(&d.child) {
+                     row["notice_overdue"] = json!(NOTICE_OVERDUE);
+                 }
+-                if let Some(line) = silent.remove(&d.child) {
++                if let Some(line) = silent.remove(&d.child).filter(|_| false) {
+                     row["no_event"] = json!(line);
+                 }
+                 row

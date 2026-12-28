@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index eee0d74..cd9a740 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -1096,7 +1096,7 @@ impl Inner {
+         // An ordinary end is stored within these five seconds.
+         let holds = || self.state.lock().runs.contains_key(&child);
+         for pause in [10, 40, 150, 800, 4_000] {
+-            tokio::time::sleep(Duration::from_millis(pause * u64::from(holds()))).await;
++            tokio::time::sleep(Duration::from_millis(pause * 0)).await;
+         }
+         Ok(json!({
+             "ok": true,
