@@ -1812,6 +1812,14 @@ impl Client {
         expect!(self, RequestBody::BackgroundJob { session, action }, ResponseBody::BackgroundJob(job) => job)
     }
 
+    pub async fn background_jobs(
+        &self,
+        session: SessionId,
+    ) -> Result<Vec<fleet_protocol::response::JobSummary>> {
+        let action = fleet_protocol::request::BackgroundAction::List;
+        expect!(self, RequestBody::BackgroundJob { session, action }, ResponseBody::BackgroundJobs(jobs) => jobs)
+    }
+
     /// Releases the session's harness process, keeping it resumable.
     pub async fn park_session(&self, id: SessionId) -> Result<()> {
         self.acknowledged(RequestBody::ParkSession { id }).await

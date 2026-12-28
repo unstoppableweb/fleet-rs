@@ -52,6 +52,12 @@ impl std::fmt::Display for JobStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub id: String,
+    pub status: JobStatus,
+}
+
 /// Owner-only result. Jobs return empty tails until completion.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJob {
@@ -918,6 +924,7 @@ impl From<PluginSelection> for ProjectPluginsReply {
 pub enum ResponseBody {
     /// Answer to `background_job`.
     BackgroundJob(BackgroundJob),
+    BackgroundJobs(Vec<JobSummary>),
     /// Answer to `ping`.
     Pong,
     /// Generic success with no payload.
