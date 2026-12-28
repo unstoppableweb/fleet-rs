@@ -202,6 +202,16 @@ impl Inner {
         })
     }
 
+    /// The lines about delegates that show no event.
+    pub(super) fn silent_lines(&self, rows: &[Delegation]) -> HashMap<SessionId, String> {
+        let st = self.state.lock();
+        let line = |id| {
+            let run = st.runs.get(&id)?;
+            Some((id, super::settle::silent_line(&run.rec, run.silent()?)))
+        };
+        rows.iter().filter_map(|row| line(row.child)).collect()
+    }
+
     /// Uses live report identities, plus durable unread evidence for dropped batches.
     pub(super) async fn overdue_receivers(&self, rows: &[Delegation]) -> HashSet<SessionId> {
         let dropped: Vec<_> = {
@@ -351,6 +361,7 @@ impl Inner {
             self.gates.overdue.pause(row.child).await;
         }
         let overdue = self.overdue_receivers(&page.items).await;
+        let mut silent = self.silent_lines(&page.items);
         // Where each waiting delegate is in line: its tree's queue, or the
         // daemon's queue for a live session (a ticket, placed below without
         // the broker's lock).
@@ -390,6 +401,9 @@ impl Inner {
                 let mut row = delegate_json(d, s.as_ref(), pos);
                 if overdue.contains(&d.child) {
                     row["notice_overdue"] = json!(NOTICE_OVERDUE);
+                }
+                if let Some(line) = silent.remove(&d.child) {
+                    row["no_event"] = json!(line);
                 }
                 row
             })

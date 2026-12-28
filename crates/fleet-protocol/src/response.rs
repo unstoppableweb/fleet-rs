@@ -861,6 +861,9 @@ pub struct DelegationRow {
     /// This delegate is overdue to receive a report from one of its children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_overdue: Option<String>,
+    /// This delegate has shown no event for hours: what Fleet knows, and what helps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_event: Option<String>,
 }
 
 impl From<Delegation> for DelegationRow {
@@ -868,6 +871,7 @@ impl From<Delegation> for DelegationRow {
         Self {
             delegation,
             notice_overdue: None,
+            no_event: None,
         }
     }
 }
