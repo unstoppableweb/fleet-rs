@@ -1881,6 +1881,8 @@ impl Inner {
                     // meanwhile: send it all.
                     if let Some(held) = again {
                         (from, text, authority) = *held;
+                        #[cfg(test)]
+                        self.gates.resume_taken.pause(child).await;
                     }
                     conflicts += 1;
                     if !self.pause_resume_retry(deadline, RESUME_RETRY_PAUSE).await {
@@ -1968,14 +1970,17 @@ impl Inner {
         }
         if !self.closing() {
             let child = attempt.key.child;
-            let st = self.state.lock();
-            if st
-                .runs
-                .get(&child)
-                .is_some_and(|run| attempt.can_send(run) && run.pending_end.is_none())
-            {
+            let mut st = self.state.lock();
+            if st.runs.get(&child).is_some_and(|run| attempt.can_send(run)) {
                 if let Some((_, authority)) = &st.runs[&child].retry_sender {
                     self.fail_unsent(child, &authority.followups);
+                }
+                if st.runs[&child].pending_end.is_some() {
+                    // That end ends a run that waits. A reopen keeps it only when the slot is free.
+                    if st.runs[&child].owned_wait.is_some() {
+                        self.launch(self.undo_wake_locked(&mut st, child, attempt.reservation));
+                    }
+                    return true;
                 }
                 self.settle_locked(
                     st,
