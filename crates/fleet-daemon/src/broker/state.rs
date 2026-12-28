@@ -269,6 +269,7 @@ pub(crate) enum Job {
 pub(crate) struct GrantedJob {
     pub(crate) job: Job,
     pub(crate) reservation: SlotReservationProof,
+    pub(super) works: Guard,
 }
 
 impl Job {
@@ -421,8 +422,25 @@ pub(crate) struct Run {
     /// One bounded wait for a harness background-task follow-up.
     pub(crate) background_wait: Option<BackgroundWait>,
     pub(crate) background_epoch: u64,
+    pub(super) works: Guard,
+    /// What the last looks saw while nothing worked on the run, and how many saw the same.
+    pub(super) stuck: (Option<Seen>, u8),
     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
     pub(crate) dropped_reports: HashMap<Key, DroppedReport>,
+}
+
+/// Each task that starts or ends a turn of a run holds one (`Inner::stuck`).
+pub(super) type Guard = std::sync::Arc<()>;
+
+/// What a look sees of a stuck run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Seen {
+    pub(super) generation: u32,
+    pub(super) slot: Option<ReservationId>,
+    pub(super) settling: bool,
+    pub(super) pending_end: bool,
+    /// The last event of its live session.
+    pub(super) active: Option<Timestamp>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -564,6 +582,8 @@ impl Run {
             live_ticket: None,
             background_wait: None,
             background_epoch: 0,
+            works: Guard::default(),
+            stuck: (None, 0),
             dropped_reports: HashMap::new(),
         }
     }
@@ -794,9 +814,11 @@ impl Run {
         }
     }
 
-    pub(super) fn reserve_slot(&mut self, issuer: &ReservationIssuer) -> &SlotReservation {
+    /// The one way to a slot. The task that uses it holds the guard until it is done.
+    pub(super) fn reserve_slot(&mut self, issuer: &ReservationIssuer) -> (&SlotReservation, Guard) {
         debug_assert!(self.reservation.is_none());
-        self.reservation.insert(issuer.grant(&self.rec))
+        let slot = self.reservation.insert(issuer.grant(&self.rec));
+        (slot, self.works.clone())
     }
 
     /// Adds `text` to the follow-up held for the end of the current run.
@@ -2102,7 +2124,8 @@ impl State {
                     run.wake_queued = false;
                 }
                 Some(run) if run.reservation.is_none() && !run.settlement_pending => {
-                    let reservation = run.reserve_slot(issuer).proof();
+                    let (slot, works) = run.reserve_slot(issuer);
+                    let reservation = slot.proof();
                     match &job {
                         Job::Wake { .. } => run.wake_queued = false,
                         Job::Spawn(j) => {
@@ -2123,7 +2146,11 @@ impl State {
                         Job::Resume(_) | Job::Person(_) => {}
                     }
                     tree.running += 1;
-                    launched.push(GrantedJob { job, reservation });
+                    launched.push(GrantedJob {
+                        job,
+                        reservation,
+                        works,
+                    });
                 }
                 Some(run) => match job {
                     Job::Wake { .. } => run.wake_queued = false,
