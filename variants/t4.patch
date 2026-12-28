@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4050,9 +4050,6 @@
+             // The sender can use its key again.
+             let free = WriteCmd::RefusePersonStart(self.id, turn);
+             let _ = self.env.store().write(free).await;
+-            if let Some(hooks) = self.env.hooks() {
+-                hooks.start_refused(turn);
+-            }
+             result = Err(error.not_sent().into());
+         }
+         if self.held_start.is_none()

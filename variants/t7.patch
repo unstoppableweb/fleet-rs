@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5356,6 +5356,7 @@
+                     return Err(error.into());
+                 }
+                 self.end_refused_input(turn, error).await;
++                self.refused_input = None;
+                 return Ok(());
+             }
+             if pending {

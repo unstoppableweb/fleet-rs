@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4045,7 +4045,7 @@
+             .await;
+         if let Some(error) = self.refused_input.take()
+             && sender
+-            && result.is_ok()
++            && result.is_err()
+         {
+             // The sender can use its key again.
+             let free = WriteCmd::RefusePersonStart(self.id, turn);

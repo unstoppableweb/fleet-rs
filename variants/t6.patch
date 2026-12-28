@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -4035,7 +4035,7 @@
+         // The others read the end of the turn, their claim or their notice.
+         let sender = match provenance {
+             Provenance::Human => true,
+-            Provenance::Agent { .. } => additions.dispatch_fence.is_none(),
++            Provenance::Agent { .. } => true,
+             _ => false,
+         } && additions.mail.is_none()
+             && self.held_start.is_none();
