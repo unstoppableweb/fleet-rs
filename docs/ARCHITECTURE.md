@@ -14364,8 +14364,8 @@ macOS Apple Silicon first. Linux: daemon + CLI must build and pass tests
 (CI). Windows: headless libraries and binaries compile for ARM64 and x64.
 `fleet-proc` uses anonymous per-child `KILL_ON_JOB_CLOSE` Job Objects, a named
 per-daemon outer Job Object (`Local\fleet-agents-v1-<pid>-<start_time>`), and
-`RegisterWaitForSingleObject`. Agents-job scans inspect same-user live daemons
-and skip other-user daemons on a shared computer. A child is created suspended and resumes
+`RegisterWaitForSingleObject`. Agents-job scans inspect live same-user daemon
+agents Job Objects. A child is created suspended and resumes
 after job assignment. If the supervisor ends between creation and
 assignment, the suspended child stays suspended and runs no user code.
 Windows does not recover named jobs after a supervisor restart. Daemon IPC

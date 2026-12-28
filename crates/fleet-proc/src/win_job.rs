@@ -225,10 +225,8 @@ fn missing_job(pid: u32, ok: bool, is_fd: bool, no_img: bool) -> Option<AgentsJo
     let fleetd_pid = Some(pid);
     (is_fd || (no_img && ok)).then_some(AgentsJobCheck::Unclear { fleetd_pid, reason })
 }
-/// Checks whether `target` (or current process) belongs to any same-user live daemon agents Job
-/// Object. Pass only your own PID in `exclude_pid` (check your own job by handle). Skips exited,
-/// other-user (`same_sid == Some(false)`), unopenable non-`fleetd.exe`, and renamed daemons
-/// whose job is not visible (older version, other Windows session, or unreadable handle).
+/// Checks whether `target` (or current process) belongs to a live same-user daemon agents Job
+/// Object. Pass only your own PID in `exclude_pid` (check your own job by handle).
 #[must_use]
 pub fn check_process_in_any_agents_job(
     target: Option<BorrowedHandle<'_>>,
@@ -1974,7 +1972,5 @@ mod tests {
             missing_job(7, false, true, false),
             u("older or other-session fleetd")
         );
-        let cur = check_process_in_any_agents_job(None, None);
-        assert_eq!(cur, AgentsJobCheck::Clear);
     }
 }

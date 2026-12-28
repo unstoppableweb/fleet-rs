@@ -473,7 +473,12 @@ fn check_job_fallback() -> Result<(), io::Error> {
 }
 
 #[cfg(windows)]
-fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Child, SpawnError> {
+fn spawn_with_job_check(
+    mut cmd: Command,
+    bin: &Path,
+    detach: bool,
+    check_fb: fn() -> Result<(), io::Error>,
+) -> Result<Child, SpawnError> {
     use std::os::windows::io::AsRawHandle as _;
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -484,9 +489,7 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
         source,
     };
     let in_job = detach && current_process_in_job();
-    if in_job {
-        check_job_fallback().map_err(path_free_err)?;
-    }
+    let pre = in_job.then(check_fb);
     let flags = if detach {
         CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
     } else {
@@ -496,6 +499,9 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
     let mut child = match cmd.creation_flags(flags).spawn() {
         Ok(child) => child,
         Err(source) if in_job && source.raw_os_error() == Some(5) => {
+            if let Some(Err(e)) = pre {
+                return Err(path_free_err(e));
+            }
             fallback = true;
             cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
                 .spawn()
@@ -516,7 +522,12 @@ fn spawn_with_job_check(mut cmd: Command, bin: &Path, detach: bool) -> Result<Ch
         let f = |c: &mut Child| terminate_and_wait(c, Child::kill, Child::wait, Child::try_wait, b);
         match process_is_in_job(child.as_raw_handle()) {
             Ok(false) => {}
-            Ok(true) if in_job => {}
+            Ok(true) if in_job => {
+                if let Some(Err(e)) = pre {
+                    let msg = format!("{e}{}", f(&mut child));
+                    return Err(path_free_err(io::Error::new(e.kind(), msg)));
+                }
+            }
             Ok(true) => {
                 let n = f(&mut child);
                 return Err(path_free_err(io::Error::new(
@@ -549,7 +560,7 @@ fn launch(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
-    spawn_with_job_check(cmd, bin, detach)
+    spawn_with_job_check(cmd, bin, detach, check_job_fallback)
 }
 
 #[cfg(not(windows))]
@@ -1808,7 +1819,7 @@ mod tests {
 
         let op_deadline = std::time::Instant::now() + fleet_core::win_ipc_acl::SHARING_RETRY_BUDGET;
         match expect.as_str() {
-            "ok" | "deny" | "nested" => {
+            "ok" | "ok_unclear" | "deny" | "nested" => {
                 let mut cmd = Command::new(&bin);
                 cmd.args(&child_argv)
                     .stdin(Stdio::null())
@@ -1817,7 +1828,17 @@ mod tests {
                         open_stderr_until(&paths, op_deadline)
                             .map_or_else(|_| Stdio::null(), Stdio::from),
                     );
-                let mut child = spawn_with_job_check(cmd, &bin, true)
+                let check_fb: fn() -> Result<(), io::Error> = if expect == "ok_unclear" {
+                    || {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "cannot confirm this process is outside fleetd (unclear)",
+                        ))
+                    }
+                } else {
+                    check_job_fallback
+                };
+                let mut child = spawn_with_job_check(cmd, &bin, true, check_fb)
                     .unwrap_or_else(|e| panic!("detached launch in {expect} job failed: {e}"));
                 write_result(&format!("OK:{}", child.id()));
                 // Stay alive inside the job until the parent closes the job handle.
@@ -1973,7 +1994,8 @@ mod tests {
             let result_line = wait_for_result_file(&mut launcher, &result_file);
 
             match mode {
-                "ok" | "deny" | "nested" => {
+                "ok" | "ok_unclear" | "deny" | "nested" => {
+                    let breaks = matches!(mode, "ok" | "ok_unclear");
                     let pid: u32 = result_line
                         .strip_prefix("OK:")
                         .unwrap_or_else(|| panic!("expected OK:<pid>, got {result_line}"))
@@ -1997,13 +2019,13 @@ mod tests {
                         )
                     };
                     assert_ne!(ok, 0);
-                    assert_eq!(in_job, i32::from(mode != "ok"), "{mode} job membership");
+                    assert_eq!(in_job, i32::from(!breaks), "{mode} job membership");
 
-                    // Closing the job ends `launcher`; detached child survives iff `mode == "ok"`.
+                    // Closing the job ends `launcher`; detached child survives iff `breaks`.
                     drop(job);
                     let _ = launcher.wait().unwrap();
                     drop(stdin);
-                    if mode == "ok" {
+                    if breaks {
                         // SAFETY: `child_guard.0` has `SYNCHRONIZE`.
                         let wait = unsafe {
                             WaitForSingleObject(child_guard.0.as_raw_handle().cast(), 100)
@@ -2015,7 +2037,7 @@ mod tests {
                     let done =
                         unsafe { WaitForSingleObject(child_guard.0.as_raw_handle().cast(), 5_000) };
                     assert_eq!(done, WAIT_OBJECT_0, "{mode} child did not exit cleanly");
-                    if mode == "ok" {
+                    if breaks {
                         assert!(ran.exists(), "detached child did not execute");
                     }
                 }
@@ -2037,6 +2059,7 @@ mod tests {
         // Single-level breakaway survival runs when the test runner has no enclosing job.
         if !current_process_in_job() {
             run_case("ok", true);
+            run_case("ok_unclear", true);
         }
     }
 

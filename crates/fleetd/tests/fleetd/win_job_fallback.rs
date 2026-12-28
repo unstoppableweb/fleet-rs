@@ -62,9 +62,11 @@ fn enter_breakaway_job() -> OwnedHandle {
     }
 }
 async fn run_role(sup: &Supervisor, role: &str, home: &Path) {
+    let res = home.join(format!("{role}.res"));
     let e = EnvPolicy::inherit()
         .set("FJ_ROLE", role)
-        .set("FJ_HOME", home);
+        .set("FJ_HOME", home)
+        .set("FJ_RES", &res);
     let e = e.remove(SESSION_CREDENTIAL_ENV).remove(SESSION_HOME_ENV);
     let ch = sup.spawn(spec(e, StdioMode::Piped)).unwrap();
     let ex = tokio::time::timeout(Duration::from_secs(30), ch.wait()).await;
@@ -72,6 +74,11 @@ async fn run_role(sup: &Supervisor, role: &str, home: &Path) {
         ex.unwrap().unwrap().success(),
         "{role}: {}",
         ch.stderr_tail()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&res).unwrap_or_default(),
+        "OK",
+        "{role} missing OK result"
     );
 }
 async fn conn(h: &Path, g: &mut Guard, opts: &ConnectOptions) -> Client {
@@ -84,9 +91,10 @@ async fn conn(h: &Path, g: &mut Guard, opts: &ConnectOptions) -> Client {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
-async fn wait_until(mut ok: impl FnMut() -> bool, secs: u64) {
+async fn wait_until(mut ok: impl FnMut() -> bool, secs: u64, what: &str) {
     let dead = Instant::now() + Duration::from_secs(secs);
-    while !ok() && Instant::now() < dead {
+    while !ok() {
+        assert!(Instant::now() < dead, "timed out waiting for {what}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -115,6 +123,7 @@ async fn job_helper() {
             assert!(st.connected_to_spawned() && ds.in_job);
             assert_eq!(ds.caller.map(|x| x.kind), Some(CallerKind::Person));
             c.shutdown_and_wait(wait).await.unwrap();
+            std::fs::write(ev("FJ_RES"), "OK").unwrap();
         }
         "daemon_c" => {
             let (dp, dc) = (fleet_daemon::Paths::new(&home), DaemonConfig::default());
@@ -128,6 +137,7 @@ async fn job_helper() {
             stop.cancel();
             task.await.unwrap().unwrap();
             k.shutdown().await;
+            std::fs::write(ev("FJ_RES"), "OK").unwrap();
         }
         "agent_c" => {
             let c = Client::connect_with(&paths, &opts).await.unwrap();
@@ -135,15 +145,16 @@ async fn job_helper() {
             assert!(ds.in_job && ds.caller.map(|x| x.kind) == Some(CallerKind::Session));
             let e = c.request(RequestBody::Shutdown).await.unwrap_err();
             assert!(matches!(e, ClientError::Daemon(ref d) if d.code == ErrorCode::Unauthorized));
+            std::fs::write(ev("FJ_RES"), "OK").unwrap();
         }
         "agent_d1" => {
             let e = EnvPolicy::inherit().set("FJ_ROLE", "inner_keeper");
             let _c = job_sup().spawn(spec(e, StdioMode::Null)).unwrap();
-            wait_until(|| Path::new(&ev("FJ_DONE")).exists(), 25).await;
+            wait_until(|| Path::new(&ev("FJ_DONE")).exists(), 25, "agent_d1 done").await;
         }
         "inner_keeper" => {
             let _ = cmd("mid").spawn().unwrap().wait();
-            wait_until(|| Path::new(&ev("FJ_DONE")).exists(), 25).await;
+            wait_until(|| Path::new(&ev("FJ_DONE")).exists(), 25, "keeper done").await;
         }
         "mid" => {
             let mut c = cmd("grandchild");
@@ -155,7 +166,7 @@ async fn job_helper() {
         }
         "grandchild" => {
             let (done, h3, mid) = (ev("FJ_DONE"), ev("FJ_HOME3"), ev("FJ_MID").parse().unwrap());
-            wait_until(|| fleet_proc::process_exists(mid) == Some(false), 5).await;
+            wait_until(|| fleet_proc::process_exists(mid) == Some(false), 5, "mid").await;
             let fb = Client::connect_or_spawn_with_status(&Paths::new(&h3), &opts, &sp).await;
             let fb_ok = matches!(&fb, Err(ClientError::Spawn(SpawnError::Launch { source, .. })) if source.kind() == std::io::ErrorKind::PermissionDenied && source.to_string().contains("running fleetd's Windows job object"));
             if let Ok((c, _)) = fb {
@@ -212,7 +223,7 @@ async fn windows_cross_daemon_inner_job_orphan_is_isolated() {
     let req: CreateSession = serde_json::from_value(j).unwrap();
     let c1 = d1.clone();
     let _s = tokio::spawn(async move { c1.request(RequestBody::CreateSession(req)).await });
-    wait_until(|| done.exists(), 25).await;
+    wait_until(|| done.exists(), 25, "grandchild done").await;
     let res = std::fs::read_to_string(&done).unwrap_or_else(|_| "TIMEOUT".into());
     let _ = d1.shutdown_and_wait(wait).await;
     let _ = d2.shutdown_and_wait(wait).await;
