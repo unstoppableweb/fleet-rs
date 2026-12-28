@@ -350,7 +350,9 @@ recorded as failed, and the parent gets the reason. The first-turn check
 still applies.
 
 `fleet_delegate_stop`: `delegate`*, `scope` (`session` default: only this delegate;
-`tree`: it and everything below). Stopping is idempotent and, for
+`tree`: it and everything below). `stopped: true` says that the agent has ended. If the run of
+`delegate` still holds its place after five seconds, a `note` says so and what you can do. It says
+nothing about the delegates below. Stopping is idempotent and, for
 you, final: only a user can reopen it (`fleet session resume`). A
 queued delegate (waiting for a slot or a live session) is cancelled. Its result so far
 stays readable. A stop also ends every reopen that waits for the end of the last run or for

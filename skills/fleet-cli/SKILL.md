@@ -2063,6 +2063,9 @@ is not retried. This view does not accept reports or change their wakes. A separ
 the delegate on that row is still owed a completion notice from one of its own
 children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. The diagnostic does not change the run or queue place.
+A line `has shown no event for` (optional `no_event` in `--json`) names a delegate with no
+event for 2 hours without a turn, or 4 hours in one. It may still work. The line goes away with
+the next event. Its parent hears it one time for each run.
 A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a
