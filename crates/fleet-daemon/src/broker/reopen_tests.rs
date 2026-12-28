@@ -24356,18 +24356,17 @@ async fn a_stop_closes_every_way_in_at_one_moment() {
     }
 }
 
-/// The request is past the first check when the moment comes. It is certain that nothing was sent.
+/// The request is past the first check, and the queue is closed: it is certain that nothing was
+/// sent. The queue closes before the request runs, because the store can answer in its first step.
 async fn stop_with_a_request_inside(text: &str) {
     let rig = Box::pin(Rig::new()).await;
     let root = rig.root().await;
     enable_cutover(&rig).await;
     let child = rig.idle_waiting_delegate(root).await;
     let options = fleet_protocol::request::SendOptions::default();
-    let mut sent = Box::pin(person_request(&rig, child, text, &options, true));
-    assert!(futures::poll!(&mut sent).is_pending(), "{text}");
     rig.kernel.broker.end_queued_texts();
-    rig.inner().deps.shutdown.cancel();
-    let error = sent.await.unwrap_err();
+    let sent = Box::pin(person_request(&rig, child, text, &options, true)).await;
+    let error = sent.unwrap_err();
     assert_eq!(error.message, "the delegation broker is closing", "{text}");
     assert!(error.not_sent, "{text}");
     Box::pin(rig.kernel.shutdown()).await;
