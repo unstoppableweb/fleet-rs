@@ -2325,14 +2325,10 @@ async fn watchdog_delivers_reap_after_sink_pressure() {
             assert_eq!(session.shared.sink.queued(), 0, "expired send held a slot");
         }
         let exit = tokio::time::timeout(STALL, events.recv()).await;
-        if hold < STORE_TIMEOUT {
-            assert!(
-                matches!(exit, Ok(Some(HarnessEvent::Exited { error: None }))),
-                "confirmed watchdog exit lost under pressure"
-            );
-        } else {
-            assert!(exit.is_err(), "watchdog send outlived the commit window");
-        }
+        assert!(
+            matches!(exit, Ok(Some(HarnessEvent::Exited { error: None }))),
+            "confirmed watchdog exit lost under pressure"
+        );
     }
 }
 
@@ -2358,9 +2354,14 @@ async fn watchdog_rechecks_exit_deadline_after_reserving_space() {
         assert!(Instant::now() > deadline);
         assert!(matches!(events.try_recv(), Some(HarnessEvent::Event(_))));
         assert_eq!(sink.queued(), 1, "exit sender must own the freed slot");
+        tokio::time::sleep(STALL / 2).await;
+        assert_eq!(sink.queued(), 0, "watchdog published exit after cutoff");
         assert!(
-            tokio::time::timeout(STALL, events.recv()).await.is_err(),
-            "watchdog published exit after cutoff"
+            matches!(
+                tokio::time::timeout(STALL, events.recv()).await,
+                Ok(Some(HarnessEvent::Exited { .. }))
+            ),
+            "the end needs no slot"
         );
         assert_eq!(sink.queued(), 0);
     }
@@ -2384,11 +2385,74 @@ async fn watchdog_observes_pool_shutdown_after_reap() {
     assert!(Instant::now() > cutoff);
     assert!(matches!(events.try_recv(), Some(HarnessEvent::Event(_))));
     assert_eq!(sink.queued(), 1, "exit sender must own the freed slot");
-    assert!(
-        tokio::time::timeout(STALL, events.recv()).await.is_err(),
+    tokio::time::sleep(STALL / 2).await;
+    assert_eq!(
+        sink.queued(),
+        0,
         "watchdog published exit after pool shutdown cutoff"
     );
+    assert!(
+        matches!(
+            tokio::time::timeout(STALL, events.recv()).await,
+            Ok(Some(HarnessEvent::Exited { .. }))
+        ),
+        "the end needs no slot"
+    );
     assert_eq!(sink.queued(), 0);
+}
+
+/// Rulings of the watchdog way: past its commit window or the shutdown cutoff, an
+/// exit never goes out with its journal attempt. The late reader still gets the end.
+#[tokio::test(start_paused = true)]
+async fn a_late_watchdog_exit_comes_without_its_journal_attempt() {
+    for (reaped, shutdown) in [(true, false), (true, true), (false, false)] {
+        let journal = BoundJournal {
+            journal: Arc::new(RestoreJournal {
+                detach: true,
+                ..Default::default()
+            }),
+            key: NativeKey {
+                namespace: Namespace {
+                    agent: ANTIGRAVITY_ID.into(),
+                    store: NativeStore::Primary,
+                },
+                native_id: "synthetic-session".into(),
+            },
+            session: SessionId::new(),
+            generation: None,
+        };
+        let (pool, session, mut events, _peer) = watchdog_setup(STALL, false, Some(journal)).await;
+        let conn = &session.shared.conn;
+        let notice = notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
+        assert!(session.shared.sink.try_send(HarnessEvent::Event(notice)));
+        if reaped {
+            conn.prompts.exited();
+        }
+        if shutdown {
+            // The attempt is there, and its commit window is still open at the cutoff.
+            tokio::time::sleep(STALL / 2).await;
+            assert!(session.shared.acp_exit.lock().is_some());
+            pool.begin_shutdown(Instant::now() + STALL);
+            tokio::time::sleep(STALL * 2).await;
+        } else {
+            tokio::time::sleep(STALL * 60).await;
+        }
+        assert!(matches!(events.recv().await, Some(HarnessEvent::Event(_))));
+        let exit = tokio::time::timeout(STALL, events.recv()).await;
+        if reaped {
+            assert!(matches!(
+                exit,
+                Ok(Some(HarnessEvent::Exited { error: None }))
+            ));
+        } else {
+            assert!(matches!(
+                exit,
+                Ok(Some(HarnessEvent::UnconfirmedExit { .. }))
+            ));
+            assert!(conn.prompts.pending("synthetic-session"), "the fence stays");
+        }
+        assert!(session.take_acp_exit().is_none(), "{reaped} {shutdown}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -3669,6 +3733,8 @@ struct RestoreJournal {
     pending: Mutex<Option<OperationId>>,
     completed: AtomicBool,
     unsent: AtomicUsize,
+    /// The store gives no answer.
+    hang: bool,
     fork_begin: Option<(tokio::sync::Semaphore, tokio::sync::Semaphore)>,
 }
 
@@ -3696,6 +3762,9 @@ impl AcpJournal for RestoreJournal {
         work: AcpWork,
     ) -> Result<(), HarnessError> {
         assert!(self.pending.lock().replace(attempt).is_none());
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
         if let Some((entered, ack)) = &self.fork_begin {
             assert!(matches!(work, AcpWork::Fork));
             entered.add_permits(1);
@@ -4277,6 +4346,159 @@ async fn native_close_has_its_own_budget_after_draining() {
         Ok(agent)
     });
     tokio::time::timeout(STALL * 4, connected)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LateEnd {
+    Stall,
+    /// The line has room all the time.
+    StallInTime,
+    /// Nothing proves that the process of the stalled session ended.
+    StallNotReaped,
+    StallThenStop,
+    Crash,
+}
+
+/// The reader comes long after each limit of the teardown: it gets what was
+/// queued, then the one end.
+#[tokio::test(start_paused = true)]
+async fn a_late_reader_gets_the_one_end_after_what_was_queued() {
+    for late in [
+        LateEnd::Stall,
+        LateEnd::StallInTime,
+        LateEnd::StallNotReaped,
+        LateEnd::StallThenStop,
+        LateEnd::Crash,
+    ] {
+        let (client, _agent) = Channel::duplex();
+        let connected = Client.v1().connect_with(client, async move |cx| {
+            let mut conn = Connection::in_memory(STALL);
+            Arc::get_mut(&mut conn).unwrap().key.dedicated = true;
+            let (session, mut events) = attach(cx, Arc::clone(&conn), false);
+            let shared = &session.shared;
+            let notice = notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
+            let full = late != LateEnd::StallInTime;
+            if full {
+                assert!(shared.sink.try_send(HarnessEvent::Event(notice)));
+            }
+            if late == LateEnd::Crash {
+                conn.prompts.exited();
+                conn.lose_in_memory(Lost::Crashed("synthetic loss".into()));
+            } else {
+                let token = shared.route_token.load(Ordering::Acquire);
+                conn.router.overflowed_updates("synthetic-session", token);
+            }
+            if late == LateEnd::StallThenStop {
+                session.close(CloseMode::Stop).await.unwrap();
+            }
+            tokio::time::sleep(STALL * 3).await;
+            if late != LateEnd::StallNotReaped {
+                conn.prompts.exited();
+            }
+            tokio::time::sleep(STALL * 60).await;
+            if full {
+                assert!(matches!(events.recv().await, Some(HarnessEvent::Event(_))));
+            }
+            let end = tokio::time::timeout(STALL, events.recv()).await;
+            let proven = match &end {
+                Ok(Some(HarnessEvent::Exited { error: Some(_) })) => true,
+                Ok(Some(HarnessEvent::UnconfirmedExit { error: Some(_) })) => false,
+                other => panic!("{late:?}: {other:?}"),
+            };
+            assert_eq!(proven, late != LateEnd::StallNotReaped, "{late:?}");
+            assert_eq!(
+                tokio::time::timeout(STALL, events.recv()).await,
+                Ok(None),
+                "{late:?}"
+            );
+            Ok(())
+        });
+        tokio::time::timeout(STALL * 90, connected)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// An end that found room in time is the only one.
+#[tokio::test(start_paused = true)]
+async fn nothing_comes_after_an_end_in_time() {
+    let (client, _agent) = Channel::duplex();
+    let connected = Client.v1().connect_with(client, async move |cx| {
+        let (session, mut events) = attach(cx, Connection::in_memory(STALL), false);
+        session.close(CloseMode::Stop).await.unwrap();
+        let end = tokio::time::timeout(STALL, events.recv()).await;
+        assert!(
+            matches!(
+                &end,
+                Ok(Some(HarnessEvent::UnconfirmedExit { error: None }))
+            ),
+            "{end:?}"
+        );
+        assert_eq!(tokio::time::timeout(STALL, events.recv()).await, Ok(None));
+        Ok(())
+    });
+    tokio::time::timeout(STALL * 4, connected)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// The connection is lost and the store gives no answer, so the teardown is
+/// cut: the reader still gets the end.
+#[tokio::test(start_paused = true)]
+async fn a_cut_teardown_still_gives_the_end() {
+    let (client, _agent) = Channel::duplex();
+    let connected = Client.v1().connect_with(client, async move |cx| {
+        let conn = Connection::in_memory(STALL);
+        let (launch, mut events) =
+            launch_in_mode(cx, Arc::clone(&conn), false, PermissionMode::Ask);
+        let journal = BoundJournal {
+            journal: Arc::new(RestoreJournal {
+                detach: true,
+                hang: true,
+                ..Default::default()
+            }),
+            key: NativeKey {
+                namespace: Namespace {
+                    agent: "mock".into(),
+                    store: NativeStore::Primary,
+                },
+                native_id: "synthetic-session".into(),
+            },
+            session: SessionId::new(),
+            generation: None,
+        };
+        let (inbox, rx) = mpsc::channel(SESSION_INBOX);
+        let _session = launch
+            .attach_owned(
+                &acp::SessionId::new("synthetic-session"),
+                Slot::in_memory(Arc::clone(&conn)),
+                &inbox,
+                rx,
+                false,
+                Attachment {
+                    journal: Some(journal),
+                    ..Attachment::default()
+                },
+            )
+            .unwrap();
+        conn.lose_in_memory(Lost::Crashed("synthetic loss".into()));
+        let end = tokio::time::timeout(STALL * 4, events.recv()).await;
+        assert!(
+            matches!(
+                &end,
+                Ok(Some(HarnessEvent::UnconfirmedExit { error: Some(_) }))
+            ),
+            "{end:?}"
+        );
+        assert_eq!(tokio::time::timeout(STALL, events.recv()).await, Ok(None));
+        Ok(())
+    });
+    tokio::time::timeout(STALL * 8, connected)
         .await
         .unwrap()
         .unwrap();
