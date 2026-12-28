@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/mod.rs b/crates/fleet-daemon/src/sessions/mod.rs
+index c333ef912..b720af2f0 100644
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -1003,7 +1003,7 @@ impl SessionManager {
+         provenance: Provenance,
+         guard: Option<crate::reach::SendGuard>,
+     ) -> ServiceResult<TurnId> {
+-        let send = Some(Waits(None));
++        let send = None;
+         self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false, send)
+             .await
+             .map(|(turn, _)| turn)

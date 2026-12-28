@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/spawn.rs b/crates/fleet-daemon/src/broker/spawn.rs
+index 6df0d351c..1791edda1 100644
+--- a/crates/fleet-daemon/src/broker/spawn.rs
++++ b/crates/fleet-daemon/src/broker/spawn.rs
+@@ -1786,7 +1786,7 @@ impl Inner {
+                         Some(guard),
+                         dispatch_fence,
+                         false,
+-                        None,
++                        Some(crate::sessions::Waits(None)),
+                     )
+                     .await
+                     .map(|_| ())
