@@ -10665,6 +10665,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       nobody;
     - a scheduled send, also one that is days away.
 
+    *A silent delegate.* The hour ends only an idle run without a slot. A run that holds
+    its slot, settles or runs a turn can also show no event any more. The same looks
+    compare the generation, the phase and `last_active_at` of the live row
+    (`look_for_silence`). After 24 equal looks (2 hours), or 48 in a turn (4 hours), the
+    parent gets one line for each generation, and the chat of the delegate a notice
+    (`delegate_silent`). Fleet ends nothing. A person who has the next word, a scheduled
+    send, a retry with a time, a run that waits for its first slot, and a helper that is
+    not silent are a reason, and the count stays at zero. A slot, a message in line and a
+    report are none. A silent helper excuses its parent no more, so the line goes up the
+    tree if a parent does not react. A restart of Fleet starts the count and the mark
+    again.
+
     A usage limit is not open: nothing goes on by itself in an open run. The result
     says when the limit ends, if Fleet knows it. If a turn, a start or a reopen comes
     before the store has the end, the run waits again (`NO_EVENT`).
@@ -10954,11 +10966,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     undeliverable, the record stays `notified: false` until the session is
     resumed (see "Missed delegate reports"). Held notices survive a restart (`delegations.notified`;
     recovery pages through all of them).
-  - *Fleet's own lines.* Five notices also join the report batch of their
+  - *Fleet's own lines.* Six notices also join the report batch of their
     session as one line each, so that the agent reads them:
     `held_turn_not_sent`, `delivery_unknown`, `scheduled_send_failed` and
     `followup_requires_new_request` for the agent that sent the message, and
-    `delegate_not_started` for the parent. The line says why, and what the agent can do. It names a message
+    `delegate_not_started` and `delegate_silent` for the parent. The line says why, and what the agent can do. It names a message
     with its first 80 bytes at most. It names a scheduled send only by its ID and
     target, because another session can have changed the text. After a person
     changed it, the agent gets no notice of a failure. A message of the
