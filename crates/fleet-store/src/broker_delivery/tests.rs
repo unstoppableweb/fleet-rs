@@ -4007,10 +4007,27 @@ async fn a_stuck_run_has_the_proofs_of_a_restart_or_the_end_of_its_agent() {
             (found, want) => panic!("{columns}: {found:?}, not {want:?}"),
         }
     }
+    // The slot of the next run has no turn. A turn of the session outside that run can be open.
     let mut other = id;
     other.generation = 2;
-    let unused = matches!(ask(other), StuckRun::Unused);
-    assert!(unused, "the turn of another run");
+    for (fence, reopening, phase, unused) in [
+        ("NULL", 0, "reserved", true),
+        ("zeroblob(16)", 0, "reserved", false),
+        ("NULL", 1, "reserved", false),
+        ("NULL", 0, "unresolved", false),
+    ] {
+        let sql = format!(
+            "UPDATE broker_delivery_turn_owners SET provider_fence_id = {fence},
+             reopening = {reopening}, phase = '{phase}' WHERE session_id = ?1"
+        );
+        assert_eq!(db.execute(&sql, [id.child.as_uuid()]).unwrap(), 1);
+        let found = match ask(other) {
+            StuckRun::Unused => true,
+            StuckRun::Open => false,
+            found => panic!("{fence} {reopening} {phase}: {found:?}"),
+        };
+        assert_eq!(found, unused, "{fence} {reopening} {phase}");
+    }
     // A run that the store put aside has no end.
     for (state, status, ended) in [
         ("quarantined", "running", false),

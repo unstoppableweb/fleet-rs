@@ -10733,6 +10733,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     | A start with a slot: a job, also in the line for a live session or behind a slow worktree; a report; a text of the person without a key | Its task holds the guard of the run (`Run::works`) |
     | The write of a wait, the write of an end with a proof | The same guard |
     | A turn, an approval, an input on its way | The live session is not idle, or counts a send |
+    | A background job that the live session lists, as at the end of a turn | `Session.background` is not empty |
     | A session that opens or closes | `Activity::Settling` |
     | An undo of a start that is tried again | `wake_undo` is open |
     | A delegate of this run | It is active |
@@ -10741,7 +10742,13 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     slot. The one who takes the slot keeps both until the start is done or undone. **What
     the type cannot see is a task that such a start leaves behind: it takes a copy of the
     guard, or has a sign of its own, as `wake_undo`.** A task that hangs for ever keeps
-    the guard, so the net does not end its run.
+    the guard, so the net does not end its run. The same is true for a job that never
+    ends. When the last job ends, the count starts: a turn that the agent then starts
+    is work again, and if none comes, the third look acts.
+
+    This is not work: an open question or a proposed plan (a normal end does not wait
+    for them), an agent message in the queue, and an end of a turn that is still on its way to the
+    broker. Such an end normally needs less than one look.
 
     The store gives the act (`stuck_run`). It uses what a restart takes as a proof. A
     restart also uses the exit of the process. Here the process can still live, so the end
@@ -10751,15 +10758,20 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     |---|---|
     | A free slot, and a job in line can start | The line goes on. The run is not ended |
     | The end of the run is stored | The broker takes this end, with its report |
-    | No turn under the slot | The run ends: the start was never used |
+    | A turn of the agent itself, or a reopen, of any run of the session | Nothing. It is tried again after three more looks |
+    | No turn under the slot, and no sent turn of the session outside this run | The run ends: the start was never used |
     | A wait; an input that never went out; a turn whose end the agent reported | The run ends with this proof |
-    | Anything else: an open turn, a claimed wait, a reopen, a turn of the agent itself | Nothing. It is tried again after three more looks |
+    | Anything else: an open turn, a claimed wait | Nothing. It is tried again after three more looks |
 
-    Before the end, Fleet looks again under its lock: if the state changed, it does
-    nothing. The store then asks for the exact owner, revision and turn, so a turn that
-    starts in this moment goes first. A run that the net ends is `failed`, with the reason
+    Fleet looks again before each of these acts: if the state changed, it does nothing.
+    For the end of a run, the store then asks for the exact owner and revision, and for the turn
+    if there is one. If it refuses the end because a turn started in this moment, the
+    turn goes on, but the run can stay marked as ending until a later look. The store does
+    not ask for a turn that the agent starts itself in this moment: the run ends, and that
+    turn goes on in the session. A run that the net ends is `failed`, with the reason
     `Fleet lost the start or the end of its last turn`. Its result names the last complete
-    answer that Fleet knows. A held follow-up is told as not sent, and nothing starts
+    answer of this run that Fleet knows, and no answer of the run before it. A held
+    follow-up is told as not sent, and nothing starts
     again by itself. The session stays as it is, so its chat takes messages again. Each
     act, and each try without a proof, writes one log line `stuck run` with the session,
     the state, the count of looks and the proof, and with no text.

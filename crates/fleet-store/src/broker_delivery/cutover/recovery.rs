@@ -558,7 +558,7 @@ pub fn process_recovery_write(
 pub enum StuckRun {
     /// The end is stored already.
     Ended(Box<Generation>),
-    /// No turn is stored under the slot.
+    /// No turn is stored under the slot, and no other turn of the session can be open.
     Unused,
     /// The exact end of the stored turn, or of the wait.
     Proved(InputOwner, TurnStamp, EndEvidence),
@@ -572,11 +572,17 @@ pub fn stuck_run(conn: &Connection, id: GenerationId) -> Result<StuckRun> {
     if let Some(row) = generation(conn, id)?.filter(|row| row.record.status.is_terminal()) {
         return Ok(StuckRun::Ended(Box::new(row)));
     }
-    let turn = owner_snapshot(conn, id.child)?.filter(|owner| {
+    let owner = owner_snapshot(conn, id.child)?;
+    // A turn of the agent itself, or a reopen. It can belong to any run.
+    if owner.is_some_and(|owner| owner.provider_fence.is_some() || owner.reopening) {
+        return Ok(StuckRun::Open);
+    }
+    let ours = owner.filter(|owner| {
         (owner.key.parent, owner.key.generation) == (Some(id.parent), Some(id.generation))
     });
-    let Some((owner, turn)) = turn.and_then(|owner| Some((owner, owner.turn?))) else {
-        return Ok(StuckRun::Unused);
+    let Some((owner, turn)) = ours.and_then(|owner| Some((owner, owner.turn?))) else {
+        let open = owner.filter(|owner| owner.has_dispatch_fence());
+        return Ok(open.map_or(StuckRun::Unused, |_| StuckRun::Open));
     };
     let attempt = match owner.dispatch_attempt {
         Some(1) => Some(DispatchAttempt::First),
@@ -584,7 +590,6 @@ pub fn stuck_run(conn: &Connection, id: GenerationId) -> Result<StuckRun> {
         _ => None,
     };
     let evidence = match owner.phase {
-        _ if owner.provider_fence.is_some() || owner.reopening => None,
         OwnerPhase::Waiting => owner.wait.map(EndEvidence::Waiting),
         OwnerPhase::InputCommitted => Some(EndEvidence::DefinitelyUnsent(attempt)),
         OwnerPhase::Submitting | OwnerPhase::Running | OwnerPhase::Unresolved => {

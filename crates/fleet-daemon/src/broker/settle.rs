@@ -1674,6 +1674,7 @@ impl Inner {
             || (run.wake_undo.as_ref()).is_some_and(|undo| !undo.notify.is_closed())
             || st.kids_of(child) > 0
             || self.sessions.activity(child) == Activity::Settling
+            || row.as_ref().is_some_and(|row| !row.background.is_empty())
             || row.is_some() && !self.sessions.idle_without_input(child);
         let seen = Seen {
             generation: run.rec.generation,
@@ -1719,11 +1720,14 @@ impl Inner {
         let log = |proof: &dyn std::fmt::Debug| {
             tracing::warn!(session = %child, ?seen, looks = STUCK_LOOKS, ?proof, "stuck run");
         };
+        #[cfg(test)]
+        self.gates.stuck_acting.pause(child).await;
         let (id, jobs) = {
             let mut st = self.state.lock();
-            let Some(rec) = st.runs.get(&child).map(|run| run.rec.clone()) else {
+            if self.stuck(&st, child) != Some(seen) {
                 return;
-            };
+            }
+            let rec = st.runs[&child].rec.clone();
             // Perhaps the line only missed its event.
             let jobs = self.pump(&mut st, rec.root, self.limits().tree_concurrency_cap());
             self.publish_waits(&mut st);
@@ -1736,6 +1740,7 @@ impl Inner {
         let known = self.deps.store.read(move |conn| stuck_run(conn, id)).await;
         #[cfg(test)]
         self.gates.stuck_read.pause(child).await;
+        let same = self.stuck(&self.state.lock(), child) == Some(seen);
         let proof = match known {
             Ok(StuckRun::Unused) => None,
             Ok(StuckRun::Proved(key, turn, evidence)) => Some(OwnedEnd {
@@ -1743,7 +1748,7 @@ impl Inner {
                 turn,
                 evidence,
             }),
-            Ok(StuckRun::Ended(row)) => {
+            Ok(StuckRun::Ended(row)) if same => {
                 let Generation { record, report, .. } = *row;
                 let finish = |st: &mut State| {
                     let end = self.stuck(st, child) == Some(seen);
@@ -1756,7 +1761,7 @@ impl Inner {
                 }
                 return;
             }
-            Ok(StuckRun::Open) | Err(_) => return log(&"none, the run stays"),
+            Ok(StuckRun::Open | StuckRun::Ended(_)) | Err(_) => return log(&"none, the run stays"),
         };
         let mut st = self.state.lock();
         let same = self.stuck(&st, child) == Some(seen);
@@ -2785,6 +2790,7 @@ impl Inner {
                 run.live_ticket = None;
                 run.retries = 0;
                 run.capacity_progress = None;
+                run.answer = None;
             }
             st.bind_notice_generation(child, generation + 1);
             if let Some((from, text, authority)) = followup {

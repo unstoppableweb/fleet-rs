@@ -363,6 +363,8 @@ pub(crate) struct Gates {
     pub(crate) settlement_receipt_ready: crate::test_gate::Gate,
     pub(crate) settlement_trigger: crate::test_gate::Gate<bool>,
     pub(crate) settlement_exit: crate::test_gate::Gate,
+    /// A run with equal looks, before the net does anything.
+    pub(crate) stuck_acting: crate::test_gate::Gate,
     /// A run with equal looks, after the store was read and before the second look.
     pub(crate) stuck_read: crate::test_gate::Gate,
     pub(crate) stuck_checked: crate::test_gate::Gate,

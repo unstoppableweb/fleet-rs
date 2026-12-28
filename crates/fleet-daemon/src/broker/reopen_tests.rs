@@ -30033,6 +30033,15 @@ fn mark_ending(rig: &Rig, child: SessionId, ending: bool) {
     (run.settling, run.settlement_pending) = (ending, ending);
 }
 
+/// The worker of a start leaves, or the broker loses the end of a turn.
+async fn worker_leaves(rig: &Rig, child: SessionId, go: tokio::sync::oneshot::Sender<()>) {
+    mark_ending(rig, child, true);
+    go.send(()).unwrap();
+    left_alone(rig, child).await;
+    drain_broker_events(rig.inner()).await;
+    mark_ending(rig, child, false);
+}
+
 /// Ten more looks start nothing and tell nobody again. `unsent`: the notices of the sender.
 async fn over_for_good(rig: &Rig, root: SessionId, child: SessionId, unsent: usize) {
     let stats = || rig.kernel.broker.tree_stats(root);
@@ -30043,8 +30052,14 @@ async fn over_for_good(rig: &Rig, root: SessionId, child: SessionId, unsent: usi
     looks(rig, 10).await;
     drain_broker_events(rig.inner()).await;
     assert!(over());
+    // One more notice that is told after all of them: so each one that was on its way is there.
+    let last = rig.delegate(root, "fake:chunks=1", "!wait").await;
+    let held = follow_up(rig, root, last, "the last one").await;
+    assert_eq!(held["delivery"], "queued_behind_current_run");
+    rig.tool(root, "fleet_delegate_stop", json!({"delegate": last}))
+        .await;
+    wait_for_unsent(rig, root, unsent + 1).await;
     assert_eq!(rig.user_texts(child).await, texts);
-    wait_for_unsent(rig, root, unsent).await;
 }
 
 /// A run that is left in one of these states ends at the third look, with the proof of the store.
@@ -30059,6 +30074,7 @@ async fn a_stuck_run_is_ended_with_the_proof_of_the_store() {
         ("an old mark", "shell build", 0),
         ("a turn that ended", "continue", 1),
         ("a start with no worker", "", 1),
+        ("a held start with no worker", "", 1),
     ] {
         eprintln!("case: {case}");
         mail_step(case, Box::pin(end_a_stuck_run(case, answer, unsent))).await;
@@ -30082,6 +30098,18 @@ async fn end_a_stuck_run(case: &str, answer: &str, unsent: usize) {
             state.uncharged_turns.insert(child, TurnId::new());
             state.enqueue_resume(root, child, root, "continue".into(), false, None);
         }
+        "a held start with no worker" => {
+            let (ended, end) = inner.gates.turn.arm(child);
+            follow_up(&rig, root, child, "one").await;
+            mail_step(case, ended).await.unwrap();
+            let held = follow_up(&rig, root, child, "continue").await;
+            assert_eq!(held["delivery"], "queued_behind_current_run");
+            let (reached, go) = inner.gates.resume_sending.arm(child);
+            // Run 1 ends with its answer, and the held message starts run 2.
+            end.send(()).unwrap();
+            mail_step(case, reached).await.unwrap();
+            worker_leaves(&rig, child, go).await;
+        }
         _ => {
             let new_run = case == "a start with no worker";
             if new_run {
@@ -30096,12 +30124,7 @@ async fn end_a_stuck_run(case: &str, answer: &str, unsent: usize) {
                 let held = follow_up(&rig, root, child, "held").await;
                 assert_eq!(held["delivery"], "queued_behind_current_run");
             }
-            // The worker leaves, or the broker loses the end of the turn.
-            mark_ending(&rig, child, true);
-            go.send(()).unwrap();
-            left_alone(&rig, child).await;
-            drain_broker_events(inner).await;
-            mark_ending(&rig, child, false);
+            worker_leaves(&rig, child, go).await;
         }
     }
     let output = rig.home.join("stuck");
@@ -30118,6 +30141,7 @@ async fn end_a_stuck_run(case: &str, answer: &str, unsent: usize) {
     let args = json!({"delegate": child});
     let out = rig.tool(root, "fleet_delegate_output", args).await;
     let text = out["answer"]["text"].as_str().unwrap();
+    assert_eq!(text.is_empty(), answer.is_empty(), "{case}: {out}");
     assert!(text.ends_with(answer), "{case}: {out}");
     let known = result.item.map(|item| item.to_string());
     let known = known.unwrap_or_else(|| "no complete answer".into());
@@ -30138,8 +30162,6 @@ async fn end_a_stuck_run(case: &str, answer: &str, unsent: usize) {
 /// The line only missed its event, or the store has the end already. The run gets what is there.
 #[tokio::test]
 async fn a_stuck_run_goes_on_with_what_is_there() {
-    use fleet_store::broker_delivery::{GenerationId, GenerationState, generation};
-
     let (rig, root, child) = job_over(2).await;
     {
         let mut state = rig.inner().state.lock();
@@ -30150,15 +30172,27 @@ async fn a_stuck_run_goes_on_with_what_is_there() {
     mail_step("the answer", answered).await;
 
     let (rig, root, child) = job_over(2).await;
+    store_an_end(&rig, root, child).await;
+    third_look(&rig, child).await;
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.status, DelegationStatus::Completed);
+    assert_eq!(rig.queued(root), [child], "the parent gets the report");
+    over_for_good(&rig, root, child, 0).await;
+    mail_step("the stop", Box::pin(rig.kernel.shutdown())).await;
+}
+
+/// The store has the end of the run, and nobody hears of it.
+async fn store_an_end(rig: &Rig, root: SessionId, child: SessionId) {
+    use fleet_store::broker_delivery::{GenerationId, GenerationState, generation};
+
     let inner = rig.inner();
-    mark_ending(&rig, child, true);
+    mark_ending(rig, child, true);
     let mut record = inner.state.lock().runs[&child].rec.clone();
     let end = inner.state.lock().runs[&child].owned_wait.unwrap();
     (record.status, record.phase) = (DelegationStatus::Completed, DelegationPhase::Idle);
     record.results = settled_delegate(root, child).results;
     record.notified = false; // An end that its parent must hear of.
     let id = GenerationId::from(&record);
-    // Nobody hears that the store has this end.
     let proof = super::persist::SettlementProof::Turn(end);
     drop(inner.persist.settle_tracked(record, Some(proof)));
     wait_for("the stored end", async || {
@@ -30167,12 +30201,47 @@ async fn a_stuck_run_goes_on_with_what_is_there() {
         (row.unwrap()?.state == GenerationState::Settled).then_some(())
     })
     .await;
+}
+
+/// The state changes after the third look. The net does not move the line, and does not take the
+/// report of a stored end. When the state is quiet again, the next looks do it.
+#[tokio::test]
+async fn a_late_look_changes_nothing() {
+    for stored in [false, true] {
+        eprintln!("a stored end: {stored}");
+        mail_step("a late look", Box::pin(look_too_late(stored))).await;
+    }
+}
+
+async fn look_too_late(stored: bool) {
+    let (rig, root, child) = job_over(2).await;
+    let inner = rig.inner();
+    if stored {
+        store_an_end(&rig, root, child).await;
+    } else {
+        let mut state = inner.state.lock();
+        state.enqueue_resume(root, child, root, "continue".into(), false, None);
+    }
+    let gate = [&inner.gates.stuck_acting, &inner.gates.stuck_read][usize::from(stored)];
+    let (reached, go) = gate.arm(child);
+    let (checked, _) = inner.gates.stuck_checked.arm(child);
+    looks(&rig, 3).await;
+    mail_step("the third look", reached).await.unwrap();
+    let turn = native_start(&rig, child).await;
+    go.send(()).unwrap();
+    mail_step("the second look", checked).await.unwrap();
+    let queued = rig.kernel.broker.tree_stats(root).queued;
+    assert_eq!(queued, u32::from(!stored), "the line stays");
+    assert_eq!(rig.queued(root), [] as [SessionId; 0], "no report");
+    native_end(&rig, child, turn).await;
+    if !stored {
+        return Box::pin(assert_answered(&rig, root, child, "continue")).await;
+    }
+    rig.actor_idle(child).await;
     third_look(&rig, child).await;
-    let record = settled_record(&rig, root, child).await;
-    assert_eq!(record.status, DelegationStatus::Completed);
+    settled_record(&rig, root, child).await;
     assert_eq!(rig.queued(root), [child], "the parent gets the report");
-    over_for_good(&rig, root, child, 0).await;
-    mail_step("the stop", Box::pin(rig.kernel.shutdown())).await;
+    rig.kernel.shutdown().await;
 }
 
 /// An event between two looks starts the count again. A turn that starts after the store was read
@@ -30184,6 +30253,10 @@ async fn a_stuck_run_stays_without_a_proof_or_with_news() {
     let ends = || inner.state.lock().runs[&child].settling;
     reserve_report_start(inner, root, child);
     looks(&rig, 2).await;
+    // The stamp of an event has milliseconds, so the event comes in a later one.
+    let stamp = rig.kernel.sessions.get(child).await.unwrap().last_active_at;
+    let later = async || (Timestamp::now() > stamp).then_some(());
+    wait_for("a later millisecond", later).await;
     let turn = native_start(&rig, child).await;
     native_end(&rig, child, turn).await;
     rig.actor_idle(child).await;
@@ -30237,6 +30310,7 @@ async fn no_look_ends_a_run_that_works() {
         "a text without a key",
         "a full tree",
         "a turn",
+        "a job",
         "a helper",
         "an open",
         "a report",
@@ -30276,6 +30350,7 @@ async fn look_at_a_slow_machine(case: &str) {
     let root = rig.root().await;
     if case == "a store before its change" {
         let child = start_background(&rig, root).await;
+        clear_background(&rig, child).await;
         mark_ending(&rig, child, true);
         ten_looks(&rig, child, case).await;
         mark_ending(&rig, child, false);
@@ -30304,8 +30379,8 @@ async fn look_at_a_slow_machine(case: &str) {
         return completes(&rig, root, child, case).await;
     }
     if case == "the line for a live session" {
-        let other = rig.root_with(LONG).await;
-        rig.send(other, &"x".repeat(400)).await;
+        let other = rig.root().await;
+        rig.send(other, "!wait").await;
         let out = rig.tool(root, "fleet_delegate", args).await;
         assert_eq!(out["waiting_on"], "max_live_sessions", "{out}");
         let child = out["delegate"].as_str().unwrap().parse().unwrap();
@@ -30333,6 +30408,7 @@ async fn look_at_a_slow_machine(case: &str) {
     let child = out["delegate"].as_str().unwrap().parse().unwrap();
     if waits {
         mail_step(case, wait_kept).await.unwrap();
+        clear_background(&rig, child).await;
     } else {
         mail_step(case, end_kept).await.unwrap();
     }
@@ -30389,6 +30465,19 @@ async fn look_at_work(case: &str) {
             left_alone(&rig, child).await;
             ten_looks(&rig, child, case).await;
         }
+        "a job" => {
+            // The broker loses the end of a turn that leaves a job.
+            let (reached, go) = gates.turn.arm(child);
+            follow_up(&rig, root, child, "!background shell job").await;
+            mail_step(case, reached).await.unwrap();
+            worker_leaves(&rig, child, go).await;
+            ten_looks(&rig, child, case).await;
+            // The end of the job starts the count.
+            clear_background(&rig, child).await;
+            third_look(&rig, child).await;
+            let record = settled_record(&rig, root, child).await;
+            assert_eq!(record.reason.as_deref(), Some(super::settle::STUCK));
+        }
         "a helper" => {
             reserve_report_start(inner, root, child);
             rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
@@ -30434,8 +30523,12 @@ async fn look_at_work(case: &str) {
             mail_step(case, undoing).await.unwrap();
             native_end(&rig, child, turn).await;
             rig.actor_idle(child).await;
-            // The send waits five seconds for the undo, at most.
-            advance_retry_time(Duration::from_secs(6)).await;
+            // The send waits five seconds for the undo, from whenever it starts to wait.
+            wait_for("the end of the send", async || {
+                advance_retry_time(Duration::from_secs(1)).await;
+                text.is_finished().then_some(())
+            })
+            .await;
             let _ = text.await.unwrap();
             left_alone(&rig, child).await;
             ten_looks(&rig, child, case).await;
@@ -30487,12 +30580,21 @@ async fn stuck_chat() -> (Rig, SessionId, SessionId) {
 async fn chat_after_a_stuck_run(stuck: (Rig, SessionId, SessionId), parks: bool) {
     let (rig, root, child) = stuck;
     let inner = rig.inner();
-    for look in 1..=3 {
-        advance_retry_time(Duration::from_mins(5)).await;
-        if look < 3 {
-            let count = || inner.state.lock().runs[&child].stuck.1;
-            wait_for("a look", async || (count() == look).then_some(())).await;
-        }
+    // The third look sets the count to 0. A look that does not come gets five minutes more.
+    for count in [1, 2, 0] {
+        let seen = || {
+            let state = inner.state.lock();
+            let run = state.runs.get(&child);
+            run.is_none_or(|run| run.stuck.0.is_some() && run.stuck.1 == count)
+        };
+        wait_for("a look", async || {
+            if seen() {
+                return Some(());
+            }
+            advance_retry_time(Duration::from_mins(5)).await;
+            None
+        })
+        .await;
     }
     let record = settled_record(&rig, root, child).await;
     assert_eq!(record.reason.as_deref(), Some(super::settle::STUCK));
