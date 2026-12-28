@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index bc021c62e..4e0fe823b 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1348,6 +1348,7 @@ impl Inner {
+                     } else if !row.background.is_empty() && timer.is_some() {
+                         // The delegate still works: its hour starts again.
+                         inner.wait_for_background(child, run);
++                        run.background_epoch += 1;
+                     }
+                     // Something else is open: the hour goes on.
+                     if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {

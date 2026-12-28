@@ -1,0 +1,15 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index bc021c62e..ceeffb757 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1344,7 +1344,9 @@ impl Inner {
+                         .background_wait
+                         .take_if(|wait| wait.phase == ExpiryPhase::Armed);
+                     if row.background.is_empty() && row.open_questions == 0 {
+-                        inner.reconcile_parent_wait_locked(&mut st, child);
++                        if let Some((_, outcome)) = run.wait_completion.take() {
++                            inner.begin_durable_settlement(&mut st, child, outcome);
++                        }
+                     } else if !row.background.is_empty() && timer.is_some() {
+                         // The delegate still works: its hour starts again.
+                         inner.wait_for_background(child, run);
