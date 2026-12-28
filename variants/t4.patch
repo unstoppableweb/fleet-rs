@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops/close.rs
++++ b/crates/fleet-daemon/src/sessions/ops/close.rs
+@@ -291,7 +291,7 @@
+             .await?;
+         #[cfg(feature = "test-support")]
+         self.close_pauses.close_accepted.pause(id).await;
+-        self.cold_end(session, ancestor);
++        self.bus().publish(EventBody::SessionUpserted(session));
+         Ok(())
+     }
+ 

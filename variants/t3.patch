@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops/close.rs
++++ b/crates/fleet-daemon/src/sessions/ops/close.rs
+@@ -177,7 +177,7 @@
+                             env.supersede_usage_resume(id, usage).await;
+                             Ok(None)
+                         };
+-                        let closed = tokio::spawn(close).await;
++                        let closed = Ok::<_, tokio::task::JoinError>(close.await);
+                         return closed
+                             .map_err(|_| ServiceError::internal("session close task failed"))?;
+                     }

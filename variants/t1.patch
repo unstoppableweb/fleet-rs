@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/ops/close.rs
++++ b/crates/fleet-daemon/src/sessions/ops/close.rs
+@@ -229,7 +229,7 @@
+             {
+                 let closed = self.retry_cold_acp_close(session, key, record).await;
+                 // Also a close that fails can store the end of the session.
+-                let told = self.load(id).await.map(|row| self.cold_end(row, ancestor));
++                let told = self.load(id).await.map(|row| self.bus().publish(EventBody::SessionUpserted(row)));
+                 return closed.and(told);
+             }
+         }

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/open.rs
++++ b/crates/fleet-daemon/src/sessions/open.rs
+@@ -2205,7 +2205,7 @@
+             &env.turn_signal_tap,
+         )
+         .await?;
+-    if session.state != SessionState::Parked
++    if matches!(session.state, SessionState::Failed { .. })
+         && let Some(hooks) = env.hooks()
+     {
+         hooks.mail_ended(session.id);
