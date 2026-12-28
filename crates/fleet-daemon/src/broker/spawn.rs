@@ -1870,9 +1870,6 @@ impl Inner {
                     // meanwhile: send it all.
                     if let Some(held) = again {
                         (from, text, authority) = *held;
-                        self.update_scoped_run(child, Some(attempt), |run| {
-                            run.retry_sender = authority.clone().map(|auth| (from, auth));
-                        });
                     }
                     conflicts += 1;
                     if !self.pause_resume_retry(deadline, RESUME_RETRY_PAUSE).await {
@@ -2185,8 +2182,14 @@ impl Inner {
         {
             return Conflict::Done;
         }
-        st.take_followup(child)
-            .map_or(Conflict::Done, |held| Conflict::Retry(Some(Box::new(held))))
+        let Some(held) = st.take_followup(child) else {
+            return Conflict::Done;
+        };
+        // Under one lock with the text: the run can end before the next start.
+        if let Some(run) = st.runs.get_mut(&child) {
+            run.retry_sender = held.2.clone().map(|auth| (held.0, auth));
+        }
+        Conflict::Retry(Some(Box::new(held)))
     }
 
     /// Changes the record of an active delegation and persists it. A
