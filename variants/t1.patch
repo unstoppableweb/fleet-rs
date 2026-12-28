@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs b/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
+index 6edd9412d..0c124b895 100644
+--- a/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
++++ b/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
+@@ -170,7 +170,6 @@ impl Actor {
+     /// Tries an end twice: a run that ends can change the owner between the read and the write.
+     pub(super) async fn write_provider_fence(&mut self, turn: TurnId, ended: bool) -> bool {
+         self.try_provider_fence(turn, ended).await
+-            || ended && self.try_provider_fence(turn, ended).await
+     }
+ 
+     async fn try_provider_fence(&mut self, turn: TurnId, ended: bool) -> bool {
