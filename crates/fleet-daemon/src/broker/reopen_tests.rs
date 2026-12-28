@@ -24156,6 +24156,54 @@ async fn a_text_behind_a_start_with_no_clear_answer_waits_three_minutes() {
     for case in ["unknown", "hangs", "runs"] {
         Box::pin(wait_behind_a_start(case)).await;
     }
+    Box::pin(wait_behind_a_refused_start()).await;
+}
+
+/// The older text is refused for certain while the agent works on a turn of its own. That turn keeps
+/// the slot for longer than the limit. The younger text goes when it ends.
+async fn wait_behind_a_refused_start() {
+    let (rig, [root, child, holder], mut attempts) = Box::pin(queue_rig()).await;
+    let options = fleet_protocol::request::SendOptions::default();
+    queue_texts(&rig, child, &["first", "second"], &options).await;
+    let (claimed, go) = rig.inner().gates.person_wake_claimed.arm(child);
+    release_retry_holder(&rig, holder).await;
+    mail_step("the first text has the slot", claimed)
+        .await
+        .unwrap();
+    let own = native_start(&rig, child).await;
+    go.send(()).unwrap();
+    let told = async || stored_notices(&rig, child, &["queued_send_not_sent"]).await;
+    let refused = wait_for("the notice of the first text", async || {
+        let told = told().await;
+        (told.len() == 1).then_some(told)
+    })
+    .await;
+    assert!(
+        refused[0].1.starts_with("This message was not sent."),
+        "{refused:?}"
+    );
+    assert!(refused[0].1.ends_with("\n\nfirst"), "{refused:?}");
+    for _ in 0..2 {
+        advance_retry_time(Duration::from_mins(3)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let stats = rig.kernel.broker.tree_stats(root);
+    assert_eq!(
+        (stats.running, stats.queued),
+        (1, 1),
+        "the own turn has no limit"
+    );
+    native_end(&rig, child, own).await;
+    let next = retry_dispatch(&mut attempts).await;
+    assert_eq!(
+        next.input.content.last(),
+        TurnInput::text("second").content.last()
+    );
+    next.reply.send(Ok(())).unwrap();
+    assert_eq!(told().await.len(), 1, "the second text has no notice");
+    rig.kernel.shutdown().await;
 }
 
 async fn wait_behind_a_start(case: &str) {

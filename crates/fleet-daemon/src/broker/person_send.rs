@@ -711,7 +711,12 @@ impl Inner {
             let starts = st.runs.get(&child).is_some_and(|run| {
                 attempt.owns(run) && run.turn.is_none_or(|stamp| stamp.turn != front.wake.turn)
             });
-            if !starts || matches!(&*front.verdict.borrow(), Some((_, Ok(_)))) {
+            // A start or a certain refusal. The undo of a refusal can keep the slot for longer.
+            let clear = front.verdict.borrow().as_ref().is_some_and(|(_, sent)| {
+                let error = sent.as_ref().err();
+                error.is_none_or(|error| error.not_sent)
+            });
+            if !starts || clear {
                 return;
             }
             st.cancel_waiting_person_sends(child, HANGS, |send| {
