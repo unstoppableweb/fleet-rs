@@ -1524,6 +1524,14 @@ async fn open_session_inner(
     {
         hooks.fresh_actor_ready(live.id);
     }
+    // A message that came during a first start with no turn has no end of a turn to wake it.
+    if is_new
+        && !spawning
+        && reopen.is_none()
+        && let Some(hooks) = env.hooks()
+    {
+        hooks.may_start_again(live.id);
+    }
     let removed = removal.is_cancelled();
     let reopen_before_close = reopen.is_some();
     // A removed or closing session is not opened again; a turn that
