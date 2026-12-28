@@ -3013,11 +3013,15 @@ impl Inner {
             // again.
             let current = st.runs.get(&parent);
             let pending = current.is_some_and(|run| run.report_park_pending);
+            let line = current.and_then(|r| st.queue_position(r.rec.root, parent));
             if !(durable && (reopen.was_stopped || pending)) {
                 st.ends.remove(&parent);
                 if let Some(run) = st.runs.get_mut(&parent) {
-                    run.reset_turns(run.pending_end.is_none());
-                    run.pending_end = None;
+                    run.reset_turns(true);
+                    // The end of a cut turn still ends its wait. A run that starts a turn goes on.
+                    let starts = line.is_some() || run.reservation.is_some();
+                    let goes_on = starts || run.owned_wait.is_none();
+                    run.pending_end.take_if(|_| goes_on);
                 }
             }
             st.reopen_dropped_reports(parent);
