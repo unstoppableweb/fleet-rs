@@ -146,6 +146,10 @@ pub use turn_signal::{
 
 pub(crate) type ModelEffort = (Option<CompactString>, Option<CompactString>);
 pub(crate) type OwnedSend = (SendBinding, Arc<crate::worktrees::ledger::KeyGuard>);
+/// The sender of a message, with its key if it has one. It waits for the answer of the start and
+/// gets a text back that the agent never got. A start without it reads the end of its turn.
+#[derive(Clone)]
+pub(crate) struct Waits(pub(crate) Option<OwnedSend>);
 
 tokio::task_local! {
     pub(crate) static STOP_ACCEPTED: (Instant, Arc<std::sync::atomic::AtomicBool>);
@@ -999,7 +1003,8 @@ impl SessionManager {
         provenance: Provenance,
         guard: Option<crate::reach::SendGuard>,
     ) -> ServiceResult<TurnId> {
-        self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false)
+        let send = Some(Waits(None));
+        self.send_turn_with_dispatch_fence(ctx, id, input, provenance, guard, None, false, send)
             .await
             .map(|(turn, _)| turn)
     }
@@ -1014,6 +1019,7 @@ impl SessionManager {
         guard: Option<crate::reach::SendGuard>,
         dispatch_fence: Option<Arc<crate::broker::FollowupDispatch>>,
         explicit: bool,
+        send: Option<Waits>,
     ) -> ServiceResult<(TurnId, ActorLife)> {
         let origin = OpenOrigin::from_turn(&ctx.caller, &provenance);
         self.env
@@ -1025,6 +1031,7 @@ impl SessionManager {
                 None,
                 ops::TurnPlan {
                     guard,
+                    send,
                     dispatch_fence,
                     explicit,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
@@ -1056,7 +1063,7 @@ impl SessionManager {
         let plan = ops::TurnPlan {
             guard: Some(guard),
             commit_check: Some(check),
-            send,
+            send: Some(Waits(send)),
             ..ops::TurnPlan::default()
         };
         let wait = create::wait_of(ctx);
@@ -1242,7 +1249,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     guard,
                     hold_policy,
-                    send,
+                    send: Some(Waits(send)),
                     explicit: true,
                     interactive_person: matches!(ctx.caller, crate::ctx::Caller::Person),
                     ..ops::TurnPlan::default()
@@ -1271,6 +1278,7 @@ impl SessionManager {
                 ops::TurnPlan {
                     turn: Some(turn),
                     dispatch_fence: Some(dispatch_fence),
+                    send: Some(Waits(None)),
                     explicit: true,
                     interactive_person: true,
                     ..ops::TurnPlan::default()
@@ -1360,7 +1368,7 @@ impl SessionManager {
                     hand_off: false,
                     handoff_deferred: false,
                     hold_policy: HoldPolicy::Never,
-                    send: None,
+                    send: Some(Waits(None)),
                 },
             )
             .await

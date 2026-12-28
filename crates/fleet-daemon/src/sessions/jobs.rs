@@ -1545,6 +1545,7 @@ impl SessionManager {
             Some(guard),
             None,
             true,
+            None,
         );
         let _ = Box::pin(wake).await;
     }
