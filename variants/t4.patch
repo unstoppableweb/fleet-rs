@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -12301,7 +12301,6 @@
+ 
+     /// What a close kept for the exit. The close is refused, or there was none.
+     fn tell_kept_ends(&mut self) {
+-        (self.cut_turn, self.person_waits) = (false, false);
+         if let Some(hooks) = self.env.hooks() {
+             if let Some(tell) = self.kept_end.take() {
+                 tell(hooks, self.closing_owned_end.take().map(|end| *end));
