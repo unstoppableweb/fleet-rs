@@ -806,7 +806,7 @@ impl Inner {
         force: bool,
     ) -> ServiceResult<(Busy, Draining, Worktree)> {
         let mut st = self.state.write();
-        let entry = st.get_mut(id).ok_or_else(|| ServiceError::not_found(id))?;
+        let entry = st.get_mut(id).ok_or_else(|| self.unknown(id))?;
         if entry.busy || (entry.draining && !force) {
             return Err(ServiceError::conflict(
                 "worktree removal already in progress",

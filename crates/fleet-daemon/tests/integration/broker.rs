@@ -11795,15 +11795,57 @@ async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
     rig.held_question(root.id).await;
     rig.kernel.shutdown().await;
     drop(rig.kernel);
+    let config = || DaemonConfig {
+        limits: limits().into(),
+        fetch_interval: Duration::from_hours(24),
+        ..DaemonConfig::default()
+    };
+
+    // One project that does not decode: this start cannot load any worktree.
+    let sql = |sql| {
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    sql(
+        "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'bad', '', '{}', 0)",
+    );
+    let kernel = Kernel::open(
+        Paths::new(&rig.home),
+        config(),
+        drivers(),
+        Supervisor::new(),
+    );
+    let kernel = kernel.await.unwrap();
+    let stopped = kernel.sessions.get(root.id).await.unwrap().interrupted;
+    assert!(stopped.is_some());
+    let refused = wait_for("the end of the failed load", || async {
+        let ctx = RequestCtx::internal();
+        let sent = kernel
+            .sessions
+            .send_turn(&ctx, root.id, TurnInput::text("hi"));
+        sent.await
+            .err()
+            .filter(|error| error.retry_after_ms.is_none())
+    })
+    .await;
+    let kept = kernel.sessions.get(root.id).await.unwrap().interrupted;
+    assert_eq!(kept, stopped, "the cut turn is still to be continued");
+    assert_eq!(refused.code, Unavailable, "{refused}");
+    let (id, worktrees) = (rig.worktree, &kernel.worktrees);
+    let refused = worktrees.remove(id, false).await.unwrap_err();
+    assert_eq!(refused.code, Unavailable, "remove: {refused}");
+    let refused = worktrees.recycle(id, true, false).await.unwrap_err();
+    assert_eq!(refused.code, Unavailable, "recycle: {refused}");
+    let refused = worktrees.detach(id, false).await.unwrap_err();
+    assert_eq!(refused.code, Unavailable, "detach: {refused}");
+    kernel.shutdown().await;
+    drop(kernel);
+    sql("DELETE FROM projects WHERE slug = 'bad'");
 
     let wait_entered = Arc::new(tokio::sync::Notify::new());
     let kernel = Kernel::open_with_deferred_worktrees(
         Paths::new(&rig.home),
-        DaemonConfig {
-            limits: limits().into(),
-            fetch_interval: Duration::from_hours(24),
-            ..DaemonConfig::default()
-        },
+        config(),
         drivers(),
         Supervisor::new(),
         Arc::clone(&wait_entered),

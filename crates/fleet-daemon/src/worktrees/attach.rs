@@ -646,7 +646,7 @@ impl Inner {
         let _guard = self.attach_lock.lock().await;
         let (row, common) = {
             let mut st = self.state.write();
-            let entry = st.get_mut(id).ok_or_else(|| ServiceError::not_found(id))?;
+            let entry = st.get_mut(id).ok_or_else(|| self.unknown(id))?;
             if !entry.row.origin.is_attached() {
                 return Err(ServiceError::invalid(format!(
                     "worktree {} is owned by fleet; use remove",
