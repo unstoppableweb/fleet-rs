@@ -5,8 +5,8 @@ use anyhow::{Context as _, Result, bail};
 use fleet_core::mcp_servers::MAX_MANAGED_MCP_LINE;
 use fleet_protocol::request::BackgroundCommand;
 use fleet_protocol::request::{ExtensionAction as Action, RunExtension};
-use fleet_protocol::response::BackgroundJob;
 use fleet_protocol::response::ExtensionOutcome as Ext;
+use fleet_protocol::response::{BackgroundJob, JobStatus};
 use fleet_protocol::{CallSessionMcpTool, ErrorCode, MAX_FRAME_LEN, RequestBody, ResponseBody};
 use serde_json::Value;
 
@@ -307,11 +307,22 @@ async fn background(ctx: &Ctx, command: BackgroundCommand) -> Result<ExitCode> {
     use fleet_client::ClientError::{Disconnected, Timeout};
 
     let starts = matches!(command, BackgroundCommand::Start { .. });
+    let stops = matches!(command, BackgroundCommand::Stop(_));
     let client = connect_tool_client(ctx).await?;
     match client
         .request(RequestBody::BackgroundCommand(command))
         .await
     {
+        Ok(ResponseBody::BackgroundJob(job)) if stops && job.status == JobStatus::Running => {
+            if ctx.json {
+                let mut reply = serde_json::to_value(&job)?;
+                reply["stop_requested"] = true.into();
+                out::json(&reply)?;
+            } else {
+                out::line(&format!("{} Stop requested", job.id))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Ok(ResponseBody::BackgroundJob(job)) => print_job(ctx, job),
         Err(Disconnected(_) | Timeout { .. }) if starts => {
             bail!("No answer. The job may have started. Do not retry. Inspect the worktree.")

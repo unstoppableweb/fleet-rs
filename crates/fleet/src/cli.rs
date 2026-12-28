@@ -1054,7 +1054,7 @@ pub(crate) enum RunCommand {
         /// Read the status and, after the end, the output.
         #[arg(long, value_name = "ID", conflicts_with_all = ["argv", "timeout"])]
         get: Option<String>,
-        /// Ask Fleet to stop the command.
+        /// Ask Fleet to stop the command and report the request if the command still runs.
         #[arg(long, value_name = "ID", conflicts_with_all = ["get", "argv", "timeout"])]
         stop: Option<String>,
         /// Stop the command after this time (at most 4h).

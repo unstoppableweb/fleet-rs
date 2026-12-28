@@ -215,25 +215,44 @@ async fn run_background_cmd_output() {
         timeout: Some(std::time::Duration::from_hours(2)),
     };
     let (get, stop) = (BackgroundCommand::Get, BackgroundCommand::Stop);
-    for (args, request) in [
-        ("--timeout 2h -- make test", start),
-        ("--get j1", get("j1".into())),
-        ("--stop j1", stop("j1".into())),
+    let exited = json!({"exited": 7});
+    for (args, request, status) in [
+        ("--timeout 2h -- make test", start, exited.clone()),
+        ("--get j1", get("j1".into()), exited.clone()),
+        ("--stop j1", stop("j1".into()), exited),
+        ("--stop j1", stop("j1".into()), json!("running")),
     ] {
-        let job = json!({"id": "j1", "status": {"exited": 7}, "stdout": "done", "stderr": "",
+        let running = status == "running";
+        let stdout = if running { "" } else { "done" };
+        let job = json!({"id": "j1", "status": status, "stdout": stdout, "stderr": "",
             "stdout_cut": false, "stderr_cut": false});
         let reply = json!({"ok": {"type": "background_job", "data": job}});
         let request = RequestBody::BackgroundCommand(request);
-        let args: Vec<_> = ["run", "background-cmd"]
+        let mut args: Vec<_> = ["run", "background-cmd"]
             .into_iter()
             .chain(args.split(' '))
             .collect();
-        let output = run_scripted_cli(&args, [(request, reply)]).await;
+        let output = run_scripted_cli(&args, [(request.clone(), reply.clone())]).await;
         assert_eq!(output.status.code(), Some(0));
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            text.starts_with("j1 ") && text.contains("stdout: \"done\""),
-            "{text}"
+        let line = if running {
+            "j1 Stop requested"
+        } else {
+            "j1 Exited(7)"
+        };
+        assert_eq!(text.lines().next(), Some(line), "{text}");
+        assert_eq!(text.contains("stdout: \"done\""), !running);
+
+        args.insert(0, "--json");
+        let output = run_scripted_cli(&args, [(request, reply)]).await;
+        assert_eq!(output.status.code(), Some(0));
+        let mut expected = job;
+        if running {
+            expected["stop_requested"] = json!(true);
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
         );
     }
     // The daemon takes the request and goes away without an answer.
