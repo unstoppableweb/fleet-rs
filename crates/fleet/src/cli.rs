@@ -76,6 +76,7 @@ pub(crate) enum Command {
         get: Option<String>,
         /// List IDs and states for up to four running jobs and 16 results.
         /// Results expire after 15 minutes.
+        /// A missing ID does not mean that the command did not run.
         /// The list is empty after a restart of Fleet, so an empty list does
         /// not prove that a command never ran.
         #[arg(long, conflicts_with_all = ["get", "argv"])]
