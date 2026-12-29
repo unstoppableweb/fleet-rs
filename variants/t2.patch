@@ -1,0 +1,1138 @@
+diff --git a/crates/fleet-daemon/src/broker/continuation.rs b/crates/fleet-daemon/src/broker/continuation.rs
+index 829278a33..569eac81d 100644
+--- a/crates/fleet-daemon/src/broker/continuation.rs
++++ b/crates/fleet-daemon/src/broker/continuation.rs
+@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
+ use tokio_util::sync::CancellationToken;
+ use uuid::Uuid;
+ 
+-use super::state::{Continuation, WakeUndo};
++use super::state::{Continuation, ExpiryPhase, WakeUndo};
+ use super::{Inner, ResumeAttempt};
+ use crate::error::{EarlierTurn, ServiceError, ServiceResult, UnsentCause};
+ 
+@@ -96,7 +96,6 @@ fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>)
+         return;
+     };
+     let mut state = inner.state.lock();
+-    inner.ask_hour(&mut state, session);
+     let Some(run) = state.runs.get_mut(&session) else {
+         return;
+     };
+@@ -118,13 +117,7 @@ fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>)
+     inner.launch(launched);
+ }
+ 
+-#[cfg(test)]
+-pub(super) static BEFORE_REOPEN_ABORT: std::sync::LazyLock<crate::test_gate::Gate> =
+-    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+-
+ async fn abort_reopen(store: &Store, session: SessionId, begun: OwnerSnapshot) -> bool {
+-    #[cfg(test)]
+-    BEFORE_REOPEN_ABORT.pause(session).await;
+     matches!(
+         store
+             .write(reopen_command(session, begun, ReopenUpdate::Abort))
+@@ -160,8 +153,7 @@ impl Inner {
+         };
+         let inner = Arc::clone(self);
+         tokio::spawn(async move {
+-            let retry_broker = Arc::downgrade(&inner);
+-            {
++            let retry_broker = {
+                 let mut state = inner.state.lock();
+                 if expected.phase == OwnerPhase::Waiting
+                     && let Some(run) = state.runs.get_mut(&session)
+@@ -174,8 +166,11 @@ impl Inner {
+                         return Err(stale());
+                     }
+                     retry.reopening = true;
++                    Arc::downgrade(&inner)
++                } else {
++                    Weak::new()
+                 }
+-            }
++            };
+             if let Err(error) = inner
+                 .deps
+                 .store
+@@ -452,6 +447,7 @@ impl Inner {
+         #[cfg(all(test, feature = "test-support"))]
+         self.gates.wake_restored.pause_bounded(session).await;
+         let mut state = self.state.lock();
++        let mut check = None;
+         let mut settlement = None;
+         if let Some(run) = state.runs.get_mut(&session)
+             && run.matches_owner(owner)
+@@ -488,9 +484,11 @@ impl Inner {
+             if let Some(wait) = run.background_wait.as_mut()
+                 && wait.epoch == run.background_epoch
+                 && wait.proof == Some(previous)
++                && (wait.phase == ExpiryPhase::Armed || previous.key.life == end.key.life)
+             {
+                 wait.proof = Some(*end);
+                 let (old_grant, new_grant) = ((previous, wait.epoch), (*end, wait.epoch));
++                check = wait.notify_expiry();
+                 if let Some(grant) = state.idle_wait_grants.get_mut(&session)
+                     && *grant == old_grant
+                 {
+@@ -501,7 +499,10 @@ impl Inner {
+         if let Some((outcome, proof)) = settlement {
+             self.begin_durable_settlement_with(&mut state, session, *outcome, Some(proof));
+         }
+-        self.ask_hour(&mut state, session);
++        drop(state);
++        if let Some((proof, epoch)) = check {
++            self.spawn_due(session, epoch, Some(proof));
++        }
+         Ok(())
+     }
+ 
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 99565b10f..a06fe489c 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -337,7 +337,6 @@ pub(crate) struct Gates {
+     pub(crate) overdue_read: crate::test_gate::Gate,
+     pub(crate) background_expiring: crate::test_gate::Gate,
+     pub(crate) own_turn_asks: crate::test_gate::Gate<Option<tokio::time::Instant>>,
+-    pub(crate) own_turn_acts: crate::test_gate::Gate,
+     pub(crate) own_turn_checked: crate::test_gate::Gate,
+     pub(crate) wake_probing: crate::test_gate::Gate,
+     pub(crate) wake_reading: crate::test_gate::Gate,
+@@ -782,11 +781,10 @@ impl SessionHooks for Hooks {
+                 inner.spawn_mail(session, true);
+             }
+             inner.resume_held(session);
+-            let mut st = inner.state.lock();
+-            let _ = st.runs.get_mut(&session).and_then(|run| {
++            let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+                 // A run that is queued and had no turn does not take the answer of another one.
+                 run.answer = answer.filter(|_| run.turn.is_some());
+-                run.owed = run.answer.map(|item| (item, false));
++                inner.own_turn_ended(session, answer);
+                 run.notify_wake_undo();
+                 let proof = run.owned_wait?;
+                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
+@@ -799,17 +797,30 @@ impl SessionHooks for Hooks {
+                 if same_life && open {
+                     wait.proof = Some(proof);
+                 }
+-                Some(())
++                if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
++                    return None;
++                }
++                let armed = wait.over && wait.phase == state::ExpiryPhase::Armed;
++                if armed || wait.phase == state::ExpiryPhase::Deferred {
++                    // The look decides first. As an armed wait it outlives a park and a reopen.
++                    wait.over = answer.is_some();
++                    wait.phase = if wait.over {
++                        state::ExpiryPhase::Armed
++                    } else {
++                        state::ExpiryPhase::Deferred
++                    };
++                }
++                wait.notify_expiry()
+             });
+-            inner.ask_hour(&mut st, session);
++            if let Some((proof, epoch)) = check {
++                inner.spawn_due(session, epoch, Some(proof));
++            }
+         }
+     }
+ 
+     fn may_start_again(&self, session: SessionId) {
+         if let Some(inner) = self.0.upgrade() {
+             inner.resume_held(session);
+-            // A look can have met the close that failed.
+-            inner.ask_hour(&mut inner.state.lock(), session);
+             inner.after_idle(session);
+         }
+     }
+@@ -1044,24 +1055,9 @@ impl SessionHooks for Hooks {
+     fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
+         if let Some(inner) = self.0.upgrade() {
+             inner.release_idle_grant(session, life);
+-            inner.ask_hour(&mut inner.state.lock(), session);
+         }
+     }
+ 
+-    fn claim_released(&self, session: SessionId) {
+-        if let Some(inner) = self.0.upgrade() {
+-            inner.ask_hour(&mut inner.state.lock(), session);
+-        }
+-    }
+-
+-    fn check_begins_again(&self, session: SessionId) -> bool {
+-        self.0.upgrade().is_some_and(|inner| {
+-            let state = inner.state.lock();
+-            let wait = (state.runs.get(&session)).and_then(|run| run.background_wait.as_ref());
+-            wait.is_some_and(|wait| wait.phase == state::ExpiryPhase::CheckingAgain)
+-        })
+-    }
+-
+     fn session_resumed(&self, session: SessionId, reopen: Reopen) -> BoxFuture<'_, ()> {
+         // Awaited by the call that reopened the session (never on an actor's
+         // task): the notices are held before it can be given a turn.
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index ea7b62378..c2532a886 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -29526,7 +29526,7 @@ async fn check_timeout(rig: &Rig, root: SessionId, child: SessionId) {
+         (!rig.inner().state.lock().runs.contains_key(&child)).then_some(())
+     })
+     .await;
+-    let result = settled_record(rig, root, child).await;
++    let result = record(rig, root, child).await;
+     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
+     assert_eq!(result.results.len(), 1);
+ }
+@@ -30460,13 +30460,6 @@ async fn quiet_time_ends_run(rig: &Rig, child: SessionId, (before, over, look):
+     state.runs.get(&child).is_none_or(|run| run.settling)
+ }
+ 
+-/// An own turn that gave no answer gets no look, and the run goes on.
+-async fn no_look(rig: &Rig, child: SessionId) {
+-    advance_retry_time(super::settle::OWN_TURN_QUIET).await;
+-    let state = rig.inner().state.lock();
+-    assert!(state.runs[&child].owed.is_none() && !state.runs[&child].settling);
+-}
+-
+ async fn assert_one_result(rig: &Rig, root: SessionId, child: SessionId, answer: &str) {
+     let results = settled_record(rig, root, child).await.results;
+     assert_eq!((results.len(), &*results[0].excerpt), (1, answer));
+@@ -30494,10 +30487,10 @@ async fn the_last_own_turn_closes_the_run_after_the_quiet_time() {
+         message: "usage limit".into(),
+         retryable: false,
+     };
+-    drop(end_own_turn(&rig, child, "half", limit).await);
++    let quiet = end_own_turn(&rig, child, "half", limit).await;
+     let limited = rig.kernel.sessions.idle_mail_actor(child, true);
+     assert!(limited.is_none(), "the session waits at its limit");
+-    no_look(&rig, child).await;
++    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+     let quiet = own_turn(&rig, child, "half").await;
+     mark_ending(&rig, child, true);
+     quiet_time_ends_run(&rig, child, quiet).await;
+@@ -30555,11 +30548,7 @@ async fn an_own_turn_with_a_job_listed_starts_the_hour_again() {
+         let epoch = || rig.inner().state.lock().runs[&child].background_epoch;
+         let first = epoch();
+         let quiet = end_own_turn(&rig, child, "the job goes on", outcome).await;
+-        if again {
+-            assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+-        } else {
+-            no_look(&rig, child).await;
+-        }
++        assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+         assert_eq!(epoch() != first, again);
+         expire_background(&rig, child);
+         check_timeout(&rig, root, child).await;
+@@ -30678,11 +30667,7 @@ async fn refused_end(case: &str) {
+     if case == "a next turn" {
+         native_start(&rig, child).await;
+     }
+-    if case == "a limit" {
+-        no_look(&rig, child).await;
+-    } else {
+-        assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+-    }
++    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+     assert_eq!(hour() != before, case == "a job");
+     if case == "a limit" {
+         expire_background(&rig, child);
+@@ -30756,271 +30741,12 @@ async fn an_old_mark_from_the_future_does_not_refuse_the_end() {
+     rig.kernel.shutdown().await;
+ }
+ 
+-/// The running turn of the agent leaves a job.
+-async fn leave_a_job(rig: &Rig, child: SessionId) {
+-    use fleet_core::background::{BackgroundKind, BackgroundTask};
+-
+-    let tasks = vec![BackgroundTask::new("new", BackgroundKind::Shell, "new")];
+-    let truncated = false;
+-    let work = HarnessEvent::BackgroundWork { tasks, truncated };
+-    rig.probe.sink(child).send(work).await.unwrap();
+-}
+-
+-/// An end is on its way, a turn of the agent leaves a job, and the store refuses that end. When the
+-/// job leaves, a next turn can follow. A wait for a retry has no end on its way: it holds nothing.
+-#[tokio::test]
+-async fn a_session_stays_after_a_job_only_for_a_refused_end() {
+-    for refused in [true, false] {
+-        let (rig, mut attempts) = retry_rig_with_option(2, false).await;
+-        let inner = rig.inner();
+-        let child = if refused {
+-            let root = rig.root().await;
+-            start_background_with(&rig, root, "fake:chunks=1,steer=1").await
+-        } else {
+-            capacity_delegate(&rig, &mut attempts, None, None).await.1
+-        };
+-        let (_, write) = inner.persist.before_settle.arm(child);
+-        if refused {
+-            clear_background(&rig, child).await;
+-            let quiet = own_turn(&rig, child, "half").await;
+-            assert!(quiet_time_ends_run(&rig, child, quiet).await);
+-        }
+-        native_start(&rig, child).await;
+-        leave_a_job(&rig, child).await;
+-        let _quiet = own_turn(&rig, child, "own answer").await;
+-        let _look = inner.gates.own_turn_asks.arm(child);
+-        write.send(()).unwrap();
+-        let waits = async || (!inner.state.lock().runs[&child].settling).then_some(());
+-        wait_for("the run waits again", waits).await;
+-        clear_background(&rig, child).await;
+-        let parked = rig.kernel.sessions.park(child).await;
+-        assert_eq!(parked.is_err(), refused, "{parked:?}");
+-        rig.kernel.shutdown().await;
+-    }
+-}
+-
+-/// The hour runs out, or its check has begun, when the session closes or opens. Then the check goes
+-/// on, and the wait fails. An old answer does not close the run, and a cut turn goes first. An own
+-/// turn that ends with an answer meanwhile closes the run.
+-#[cfg(feature = "test-support")]
+-#[tokio::test]
+-async fn an_hour_that_meets_a_close_or_an_open_fails_the_wait() {
+-    for case in [
+-        "left", "undone", "whole", "refused", "parked", "slow", "broken", "failed", "answer", "cut",
+-    ] {
+-        eprintln!("case: {case}");
+-        mail_step(case, Box::pin(hour_meets_a_close_or_an_open(case))).await;
+-    }
+-}
+-
+-#[cfg(feature = "test-support")]
+-async fn hour_meets_a_close_or_an_open(case: &str) {
+-    let (rig, root, child) = job_over(2).await;
+-    let ctx = RequestCtx::internal();
+-    let_park(&rig, child).await;
+-    let (sessions, gates) = (&rig.kernel.sessions, &rig.inner().gates);
+-    let check = async || {
+-        let (checked, _) = gates.background_checked.arm(child);
+-        expire_background(&rig, child);
+-        mail_step("the check of the hour", checked).await.unwrap();
+-    };
+-    match case {
+-        "left" => {
+-            // The caller of a resume leaves while the program starts. The open goes on.
+-            sessions.park(child).await.unwrap();
+-            let (opens, open) = rig.probe.opening.arm(child);
+-            tokio::select! {
+-                _ = sessions.resume(&ctx, child, StopScope::Session) => panic!("no start"),
+-                opens = mail_step("the start", opens) => opens.unwrap(),
+-            }
+-            check().await;
+-            open.send(()).unwrap();
+-        }
+-        "undone" => {
+-            // The turn of a message that opens it is refused. An own turn ends before the undo.
+-            sessions.park(child).await.unwrap();
+-            let (opens, open) = rig.probe.opening.arm(child);
+-            let (first, dispatch) = sessions.before_first_turn_dispatch().arm(child);
+-            let (undo, restore) = gates.wake_probing.arm(child);
+-            let sent = retry_person_send(&rig, child);
+-            mail_step("the start", opens).await.unwrap();
+-            check().await;
+-            open.send(()).unwrap();
+-            mail_step("the first turn", first).await.unwrap();
+-            crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
+-            dispatch.send(()).unwrap();
+-            mail_step("the undo", undo).await.unwrap();
+-            drop(own_turn(&rig, child, "own answer").await);
+-            restore.send(()).unwrap();
+-            assert!(sent.await.unwrap().is_err());
+-        }
+-        "refused" => {
+-            // An agent writes, and its access ends before the session has its new life.
+-            sessions.park(child).await.unwrap();
+-            let (starting, start) = sessions.starting_gate().arm(child);
+-            let (undo, store) = super::continuation::BEFORE_REOPEN_ABORT.arm(child);
+-            let access = Arc::new(AtomicUsize::new(1));
+-            let left = Arc::clone(&access);
+-            let guard: crate::reach::SendGuard = Arc::new(move || {
+-                let left = left.load(Ordering::Relaxed) == 1;
+-                let no = || crate::error::ServiceError::conflict("no access");
+-                Box::pin(async move { left.then_some(()).ok_or_else(no) })
+-            });
+-            let from = fleet_core::event::Provenance::Agent { from: root };
+-            let text = TurnInput::text("next");
+-            let send = sessions.send_turn_as_guarded(&ctx, child, text, from, Some(guard));
+-            let hour = async {
+-                mail_step("the start", starting).await.unwrap();
+-                check().await;
+-                let (claim, _) = gates.background_checked.arm(child);
+-                access.store(0, Ordering::Relaxed);
+-                start.send(()).unwrap();
+-                mail_step("the undo", undo).await.unwrap();
+-                mail_step("the claim ends before it", claim).await.unwrap();
+-                store.send(()).unwrap();
+-            };
+-            let error = tokio::join!(send, hour).0.unwrap_err();
+-            assert!(error.message.contains("no access"), "{error:?}");
+-        }
+-        "parked" | "whole" => {
+-            let (read, go_on) = gates.background_observed.arm(child);
+-            expire_background(&rig, child);
+-            mail_step("the check reads", read).await.unwrap();
+-            if case == "parked" {
+-                sessions.park(child).await.unwrap();
+-            } else {
+-                drop(own_turn(&rig, child, "own answer").await);
+-            }
+-            go_on.send(()).unwrap();
+-        }
+-        "slow" | "broken" | "failed" => {
+-            sessions.park(child).await.unwrap();
+-            let (opens, open) = rig.probe.opening.arm(child);
+-            let hour = async {
+-                mail_step("the start", opens).await.unwrap();
+-                check().await;
+-                open.send(()).unwrap();
+-            };
+-            *rig.probe.fail_open.lock() = (case != "slow").then_some(child);
+-            if case == "slow" || case == "broken" {
+-                let resume = sessions.resume(&ctx, child, StopScope::Session);
+-                let error = tokio::join!(resume, hour).0.err();
+-                let why = |error: crate::error::ServiceError| error.message.contains("open failed");
+-                assert_eq!(error.map(why), (case == "broken").then_some(true));
+-            } else {
+-                let (sent, ()) = tokio::join!(retry_person_send(&rig, child), hour);
+-                assert!(sent.unwrap().is_err());
+-            }
+-        }
+-        "answer" => {
+-            // With this probe a harness that opens from now on waits in its close.
+-            rig.probe.close_refusal.get_or_init(Arc::default);
+-            sessions.park(child).await.unwrap();
+-            rig.resume(child).await;
+-            let (closing, close) = rig.probe.close_without_exit.arm(child);
+-            let turn = async {
+-                mail_step("the close", closing).await.unwrap();
+-                let turn = native_start(&rig, child).await;
+-                check().await;
+-                say(&rig, child, turn, &TEXTS[..1]).await;
+-                native_end(&rig, child, turn).await;
+-                close.send(()).unwrap();
+-            };
+-            tokio::join!(sessions.park(child), turn).0.unwrap();
+-        }
+-        _ => {
+-            native_start(&rig, child).await;
+-            check().await;
+-            let (_, end) = gates.end.arm(child);
+-            let (mut again, _) = gates.background_checked.arm(child);
+-            let exit = HarnessEvent::Exited { error: None };
+-            rig.probe.sink(child).send(exit).await.unwrap();
+-            let early = tokio::time::timeout(Duration::from_millis(500), &mut again).await;
+-            assert!(early.is_err(), "the end of the session goes first");
+-            end.send(()).unwrap();
+-            let result = settled_record(&rig, root, child).await;
+-            assert_eq!(result.reason.as_deref(), Some("interrupted"));
+-            return rig.kernel.shutdown().await;
+-        }
+-    }
+-    if case == "undone" || case == "whole" {
+-        assert_one_result(&rig, root, child, "own answer").await;
+-    } else {
+-        check_timeout(&rig, root, child).await;
+-    }
+-    drain_broker_events(rig.inner()).await;
+-    assert_eq!(record(&rig, root, child).await.results.len(), 1);
+-    rig.kernel.shutdown().await;
+-}
+-
+-/// An own turn ends with a job listed while the check runs. It gets one look, for a new hour.
+-#[cfg(feature = "test-support")]
+-#[tokio::test]
+-async fn one_answer_gets_one_look() {
+-    let (rig, root, child) = job_over(2).await;
+-    let gates = &rig.inner().gates;
+-    let (read, go_on) = gates.background_observed.arm(child);
+-    let (checked, _) = gates.background_checked.arm(child);
+-    expire_background(&rig, child);
+-    mail_step("the check reads", read).await.unwrap();
+-    native_start(&rig, child).await;
+-    leave_a_job(&rig, child).await;
+-    let (_, over, look) = own_turn(&rig, child, "half").await;
+-    advance_retry_time(Duration::from_secs(2)).await; // A look of the check comes later.
+-    go_on.send(()).unwrap();
+-    mail_step("the check leaves", checked).await.unwrap();
+-    advance_retry_time(Duration::from_secs(3)).await;
+-    mail_step("the look", over).await.unwrap();
+-    let (mut second, _) = gates.own_turn_asks.arm(child);
+-    let (acted, _) = gates.own_turn_checked.arm(child);
+-    look.send(()).unwrap();
+-    mail_step("the new hour", acted).await.unwrap();
+-    clear_background(&rig, child).await;
+-    advance_retry_time(super::settle::OWN_TURN_QUIET).await;
+-    let early = tokio::time::timeout(Duration::from_millis(500), &mut second).await;
+-    assert!(early.is_err(), "a second look for one answer");
+-    // A turn of the run comes before the look: its answer takes the place of the own one.
+-    let quiet = own_turn(&rig, child, "half").await;
+-    follow_up(&rig, root, child, "!background shell job").await;
+-    owned_wait(&rig, child).await;
+-    clear_background(&rig, child).await;
+-    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+-    let quiet = own_turn(&rig, child, "own answer").await;
+-    assert!(quiet_time_ends_run(&rig, child, quiet).await);
+-    assert_one_result(&rig, root, child, "own answer").await;
+-    rig.kernel.shutdown().await;
+-}
+-
+-/// The look meets the start of a message, which is undone. It comes again before the hour is over.
+-#[tokio::test]
+-async fn a_look_that_meets_a_start_comes_again() {
+-    let (rig, root, child) = job_over(2).await;
+-    let gates = &rig.inner().gates;
+-    let quiet = own_turn(&rig, child, "own answer").await;
+-    let (claimed, send) = gates.person_wake_claimed.arm(child);
+-    let sent = retry_person_send(&rig, child);
+-    mail_step("the message", claimed).await.unwrap();
+-    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+-    let (over, look) = gates.own_turn_asks.arm(child);
+-    let quiet = (tokio::time::Instant::now(), over, look);
+-    crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
+-    send.send(()).unwrap();
+-    assert!(sent.await.unwrap().is_err());
+-    wait_for_wake_restore(rig.inner(), child).await;
+-    assert!(quiet_time_ends_run(&rig, child, quiet).await);
+-    assert_one_result(&rig, root, child, "own answer").await;
+-    rig.kernel.shutdown().await;
+-}
+-
+ /// The hour runs out in a turn of the agent. A completed turn gets its look first: it closes the
+ /// run or starts the hour again. Only when something else is open, the wait fails then.
+ #[cfg(feature = "test-support")]
+ #[tokio::test]
+ async fn the_look_goes_before_an_hour_that_ran_out_in_a_turn() {
+-    for case in [
+-        "no close", "met", "inside", "slot", "claimed", "done", "a job", "a helper", "failed",
+-        "parked", "opened",
+-    ] {
++    for case in ["done", "a job", "a helper", "failed", "parked", "opened"] {
+         eprintln!("case: {case}");
+         mail_step(case, Box::pin(hour_over_in_a_turn(case))).await;
+     }
+@@ -31028,19 +30754,13 @@ async fn the_look_goes_before_an_hour_that_ran_out_in_a_turn() {
+ 
+ #[cfg(feature = "test-support")]
+ async fn hour_over_in_a_turn(case: &str) {
++    use fleet_core::background::{BackgroundKind, BackgroundTask};
+     use fleet_core::event::TurnOutcome::{Completed, Interrupted};
+ 
+     use super::state::ExpiryPhase;
+ 
+     let (rig, root, child) = job_over(2).await;
+-    let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+-    if case == "no close" {
+-        // With this probe a harness that opens from now on can refuse its close.
+-        rig.probe.close_refusal.get_or_init(Arc::default);
+-        let_park(&rig, child).await;
+-        sessions.park(child).await.unwrap();
+-        rig.resume(child).await;
+-    }
++    let inner = rig.inner();
+     native_start(&rig, child).await;
+     let (checked, _) = inner.gates.background_checked.arm(child);
+     expire_background(&rig, child);
+@@ -31049,7 +30769,10 @@ async fn hour_over_in_a_turn(case: &str) {
+     let phase = || phase(&inner.state.lock().runs[&child]);
+     assert!(matches!(phase(), Some(ExpiryPhase::Deferred)));
+     if case == "a job" {
+-        leave_a_job(&rig, child).await;
++        let tasks = vec![BackgroundTask::new("new", BackgroundKind::Shell, "new")];
++        let truncated = false;
++        let work = HarnessEvent::BackgroundWork { tasks, truncated };
++        rig.probe.sink(child).send(work).await.unwrap();
+     } else if case == "a helper" {
+         rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+     }
+@@ -31059,86 +30782,8 @@ async fn hour_over_in_a_turn(case: &str) {
+         Completed
+     };
+     let quiet = end_own_turn(&rig, child, "own answer", outcome).await;
+-    if case == "slot" {
+-        // The store has undone a start. The slot goes back to the run only after the look.
+-        let slot = reserve_report_start(inner, root, child);
+-        quiet_time_ends_run(&rig, child, quiet).await;
+-        assert!(matches!(phase(), Some(ExpiryPhase::Deferred)), "a check");
+-        inner.undo_wake_locked(&mut inner.state.lock(), child, slot);
+-        assert_one_result(&rig, root, child, "own answer").await;
+-        return rig.kernel.shutdown().await;
+-    }
+-    if case == "no close" {
+-        // The look meets a close that the harness then refuses. Nothing else comes after it.
+-        let (acts, act) = inner.gates.own_turn_acts.arm(child);
+-        let (closing, close) = rig.probe.close_without_exit.arm(child);
+-        *rig.probe.close_refusal.get().unwrap().lock() = Some(child);
+-        let park = async {
+-            mail_step("the look", acts).await.unwrap();
+-            sessions.park(child).await
+-        };
+-        let start = async {
+-            mail_step("the close", closing).await.unwrap();
+-            act.send(()).unwrap();
+-        };
+-        let look = async {
+-            assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+-            close.send(()).unwrap();
+-        };
+-        assert!(tokio::join!(park, start, look).0.is_err());
+-        advance_retry_time(super::settle::OWN_TURN_QUIET).await;
+-        assert_one_result(&rig, root, child, "own answer").await;
+-        return rig.kernel.shutdown().await;
+-    }
+-    if !["done", "a job", "a helper", "failed"].contains(&case) {
+-        sessions.park(child).await.unwrap();
+-    }
+-    if case == "inside" {
+-        // The look acts inside a reopen. It starts no check: the end of that open asks again.
+-        let (acts, act) = inner.gates.own_turn_acts.arm(child);
+-        let (_read, _go_on) = inner.gates.background_observed.arm(child);
+-        let (opens, open) = rig.probe.opening.arm(child);
+-        let reopen = async {
+-            mail_step("the look", acts).await.unwrap();
+-            rig.resume(child).await;
+-        };
+-        let start = async {
+-            mail_step("the start", opens).await.unwrap();
+-            act.send(()).unwrap();
+-        };
+-        let look = async {
+-            quiet_time_ends_run(&rig, child, quiet).await;
+-            assert!(matches!(phase(), Some(ExpiryPhase::Deferred)), "a check");
+-            open.send(()).unwrap();
+-        };
+-        tokio::join!(reopen, start, look);
+-        assert_one_result(&rig, root, child, "own answer").await;
+-        return rig.kernel.shutdown().await;
+-    }
+-    if ["claimed", "met"].contains(&case) {
+-        // The look and the read of the check find a parked session.
+-        let (read, go_on) = inner.gates.background_observed.arm(child);
+-        quiet_time_ends_run(&rig, child, quiet).await;
+-        mail_step("the check reads", read).await.unwrap();
+-        if case == "met" {
+-            // The whole reopen is over before the check goes on.
+-            rig.resume(child).await;
+-            go_on.send(()).unwrap();
+-            assert_one_result(&rig, root, child, "own answer").await;
+-            return rig.kernel.shutdown().await;
+-        }
+-        let (claimed, release) = crate::sessions::BEFORE_RESTORE_APPLY.arm(child);
+-        let (checked, _) = inner.gates.background_checked.arm(child);
+-        let check = async {
+-            mail_step("the claim", claimed).await.unwrap();
+-            go_on.send(()).unwrap();
+-            mail_step("the check meets it", checked).await.unwrap();
+-            release.send(()).unwrap();
+-        };
+-        let edit = sessions.update_with_pin(child, Some("new".into()), None, None, None, None);
+-        tokio::join!(edit, check).0.unwrap();
+-        check_timeout(&rig, root, child).await;
+-        return rig.kernel.shutdown().await;
++    if case == "parked" || case == "opened" {
++        rig.kernel.sessions.park(child).await.unwrap();
+     }
+     if case == "opened" {
+         let (opens, open) = rig.probe.opening.arm(child);
+@@ -31155,7 +30800,7 @@ async fn hour_over_in_a_turn(case: &str) {
+         assert_one_result(&rig, root, child, "own answer").await;
+         return rig.kernel.shutdown().await;
+     }
+-    let ends = case != "failed" && quiet_time_ends_run(&rig, child, quiet).await;
++    let ends = quiet_time_ends_run(&rig, child, quiet).await;
+     match case {
+         "done" => assert_one_result(&rig, root, child, "own answer").await,
+         "parked" => {
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 96e276b07..bbabf0872 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -5,7 +5,6 @@
+ //! advances) the run under the state lock, and a second attempt finds nothing
+ //! to settle. Callers that must read the answer first (a turn end) mark the
+ //! run `settling` so that no other path settles it in between.
+-//! Before a change of the hour of a wait, its check or the look, run a model of all their orders.
+ 
+ use std::collections::HashSet;
+ use std::ops::Bound::{Excluded, Unbounded};
+@@ -414,7 +413,6 @@ impl Inner {
+         // A turn in the slot of a run belongs to it, also when the run had no turn yet.
+         let ours = run.turn.is_some() || ev.owned.is_some_and(|end| run.matches_owner(end.key));
+         run.answer = (ev.final_message).filter(|_| completed && ours);
+-        run.owed = None;
+         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
+         if ev.background
+             && !ev.closing
+@@ -1122,7 +1120,6 @@ impl Inner {
+         st: &mut State,
+         parent: SessionId,
+     ) {
+-        self.ask_hour(st, parent);
+         // A shutdown cuts the last delegate, too. The next start ends such a wait.
+         if self.delivery.get().is_none()
+             || self.closing()
+@@ -1193,44 +1190,21 @@ impl Inner {
+         generation: u32,
+         epoch: u64,
+     ) {
+-        let mut st = self.state.lock();
+-        if let Some(run) = st.runs.get_mut(&child)
+-            && run.rec.generation == generation
+-            && let Some(wait) = run.background_wait.as_mut().filter(|w| w.epoch == epoch)
+-        {
+-            wait.over = true;
+-            // The hour does not wait for a look that is on its way.
+-            run.owed.take_if(|(_, looking)| *looking);
+-            self.ask_hour(&mut st, child);
+-        }
+-    }
+-
+-    /// The one question for a run that waits, in the lock of the event that asks it. An answer
+-    /// that is owed a look gets one look. Without one, an hour that is over gets its check. A
+-    /// check that runs begins again.
+-    pub(super) fn ask_hour(self: &Arc<Self>, st: &mut State, child: SessionId) {
+-        let (proof, epoch) = {
++        let proof = {
++            let mut st = self.state.lock();
+             let Some(run) = st.runs.get_mut(&child) else {
+                 return;
+             };
+-            if let Some((item, false)) = run.owed {
+-                run.owed = Some((item, true));
+-                self.own_turn_ended(child, item);
+-            }
+-            if self.closing() || run.settling || run.pending_end.is_some() {
+-                return;
+-            }
+-            let Some(wait) = run.background_wait.as_mut().filter(|wait| wait.over) else {
+-                return;
+-            };
+-            if wait.phase == ExpiryPhase::Checking {
+-                wait.phase = ExpiryPhase::CheckingAgain;
+-            }
+-            let rests = matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred);
+-            if !rests || run.owed.is_some() {
++            if self.closing()
++                || run.settling
++                || run.rec.generation != generation
++                || run
++                    .background_wait
++                    .as_ref()
++                    .is_none_or(|w| w.epoch != epoch || w.phase != ExpiryPhase::Armed)
++            {
+                 return;
+             }
+-            let epoch = wait.epoch;
+             let proof = run.owned_wait;
+             if self.delivery.get().is_some() && proof.is_none() {
+                 return;
+@@ -1249,7 +1223,7 @@ impl Inner {
+                 run.settling = true;
+                 run.background_wait = None;
+             }
+-            (proof, epoch)
++            proof
+         };
+         self.spawn_due(child, epoch, proof);
+     }
+@@ -1285,7 +1259,8 @@ impl Inner {
+     }
+ 
+     async fn expire_owned_wait(self: &Arc<Self>, child: SessionId, epoch: u64, proof: OwnedEnd) {
+-        let operation = Uuid::now_v7();
++        let mut proof = proof;
++        let mut operation = Uuid::now_v7();
+         let mut refusal = None;
+         let store = &self.deps.store;
+         let mut delay = REPORT_READ_RETRY_MIN;
+@@ -1310,7 +1285,7 @@ impl Inner {
+                 .await;
+             #[cfg(all(test, feature = "test-support"))]
+             self.gates.background_observed.pause_bounded(child).await;
+-            let phase = 'observe: {
++            let (current, native) = 'observe: {
+                 match observation {
+                     Ok((Some(current), parked))
+                         if current.turn == Some(proof.turn) && current.wait == Some(wait) =>
+@@ -1335,7 +1310,8 @@ impl Inner {
+                         let ready = waiting && !fenced && refusal.is_none();
+                         let parked = ready && parked && !self.sessions.has_slot(child);
+                         if !(live && (expiring || ready) || parked) {
+-                            break 'observe Some(current.phase);
++                            let native = live && waiting && (fenced || refusal == Some(true));
++                            break 'observe ((live && available).then_some(current), native);
+                         }
+                         #[cfg(test)]
+                         self.gates.background_expiring.pause(child).await;
+@@ -1399,7 +1375,7 @@ impl Inner {
+                             break 'check expired;
+                         }
+                     }
+-                    Ok(_) => break 'observe None,
++                    Ok(_) => break 'observe (None, false),
+                     Err(error) => {
+                         tracing::warn!(session = %child, %error, "retrying expired background owner lookup");
+                     }
+@@ -1411,20 +1387,14 @@ impl Inner {
+                 delay = (delay * 2).min(REPORT_READ_RETRY_MAX);
+                 continue 'check;
+             };
+-            let mut state = self.state.lock();
+-            if let Some(run) = state.runs.get_mut(&child)
+-                && let Some(wait) = run.background_wait.as_mut().filter(|w| w.epoch == epoch)
+-            {
+-                let met = wait.phase == ExpiryPhase::CheckingAgain;
+-                wait.phase = ExpiryPhase::Deferred;
+-                // While the store has the wait, the end of what is in the way asks again.
+-                let waits = matches!(phase, Some(OwnerPhase::Waiting | OwnerPhase::Reserved));
+-                run.background_wait.take_if(|_| !waits);
+-                if met {
+-                    self.ask_hour(&mut state, child);
+-                }
++            let Some(next) = self.retire_expiry_probe(child, epoch, proof, current, native) else {
++                return;
++            };
++            if next != proof {
++                operation = Uuid::now_v7();
++                proof = next;
+             }
+-            return;
++            refusal = None;
+         };
+         let mut state = self.state.lock();
+         if let Some(run) = state.runs.get_mut(&child).filter(|run| {
+@@ -1442,7 +1412,7 @@ impl Inner {
+ 
+     /// The agent ended a turn that it started itself. If no turn follows in the quiet time, its
+     /// answer closes the run, or its own open work (`open_work`) starts the hour again.
+-    pub(super) fn own_turn_ended(self: &Arc<Self>, child: SessionId, item: ItemId) {
++    pub(super) fn own_turn_ended(self: &Arc<Self>, child: SessionId, answer: Option<ItemId>) {
+         let quiet = tokio::time::sleep(OWN_TURN_QUIET);
+         let inner = Arc::clone(self);
+         tokio::spawn(async move {
+@@ -1456,34 +1426,25 @@ impl Inner {
+                 let next = tokio::time::sleep(REPORT_READ_RETRY_MAX);
+                 over = inner.deps.shutdown.run_until_cancelled(next).await;
+             }
+-            if over.is_some() {
++            if let Some(item) = answer.filter(|_| over.is_some()) {
+                 let text = inner.excerpt_of(child, item).await;
+                 // The row reads idle before the hook of a next turn. The actor answers after it.
+                 let asked = inner.sessions.actor_step(child).await;
+-                #[cfg(test)]
+-                inner.gates.own_turn_acts.pause(child).await;
+                 let mut st = inner.state.lock();
+                 let row = inner.sessions.live_row(child);
+                 let (own, _) = Self::open_work(&st, child, row.as_ref());
+-                let met = st.away.contains_key(&child)
+-                    || inner.sessions.activity(child) == Activity::Settling;
+-                let ours = |run: &mut super::state::Run| run.owed.take_if(|o| *o == (item, true));
+-                let mut again = st.runs.get_mut(&child).and_then(ours).is_some();
+                 if asked.is_ok()
+-                    && again
+-                    && !met
+                     && inner.waking_mail(&st, child).is_none()
+                     && row
+                         .as_ref()
+                         .is_some_and(|row| row.state == SessionState::Idle)
+                     && let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling)
++                    && run.answer == Some(item)
+                     && let Some((_, saved)) = &mut run.wait_completion
+                     && saved.status == DelegationStatus::Completed
+                 {
+                     (saved.item, saved.excerpt) = (Some(item), text);
+-                    let timer = (run.background_wait)
+-                        .take_if(|w| matches!(w.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred));
+-                    again = run.background_wait.is_some();
++                    let timer = (run.background_wait).take_if(|w| w.phase == ExpiryPhase::Armed);
+                     if !own {
+                         inner.reconcile_parent_wait_locked(&mut st, child);
+                     } else if timer.is_some() {
+@@ -1492,17 +1453,17 @@ impl Inner {
+                     // Something else is open: the hour goes on.
+                     if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
+                         run.background_wait = run.background_wait.take().or(timer);
+-                        again |= !own;
+                     }
+                 }
+-                // The run is still open: an hour that is over counts now. A start in line asks later.
+-                let starts = (st.runs.get(&child)).is_some_and(|run| run.reservation.is_some());
+-                if again && !met && !starts && row.is_none_or(|row| !row.state.is_busy()) {
+-                    inner.ask_hour(&mut st, child);
+-                }
+-                // The next event asks for this look again.
+-                if let Some(run) = st.runs.get_mut(&child).filter(|_| again) {
+-                    run.owed = Some((item, false));
++                // The hour ran out in that turn, and the run is still open: now the hour counts.
++                if row.is_none_or(|row| !row.state.is_busy())
++                    && let Some(run) = st.runs.get(&child)
++                    && run.answer == Some(item)
++                    && let Some(wait) = run.background_wait.as_ref().filter(|wait| wait.over)
++                {
++                    let (generation, epoch) = (run.rec.generation, wait.epoch);
++                    drop(st);
++                    inner.background_expired(child, generation, epoch);
+                 }
+             }
+             #[cfg(test)]
+@@ -1510,6 +1471,49 @@ impl Inner {
+         });
+     }
+ 
++    fn retire_expiry_probe(
++        &self,
++        child: SessionId,
++        epoch: u64,
++        proof: OwnedEnd,
++        current: Option<OwnerSnapshot>,
++        native: bool,
++    ) -> Option<OwnedEnd> {
++        let mut state = self.state.lock();
++        let run = state.runs.get_mut(&child)?;
++        let wait = run
++            .background_wait
++            .as_mut()
++            .filter(|wait| wait.epoch == epoch)?;
++        if wait.phase == ExpiryPhase::CheckingAgain
++            && let Some(next) = wait.proof.filter(|next| run.owned_wait == Some(*next))
++        {
++            wait.phase = ExpiryPhase::Checking;
++            return Some(next);
++        }
++        let waking = current
++            .zip(run.reservation.as_ref())
++            .is_some_and(|(owner, wake)| {
++                let mut key = proof.key;
++                let (advance, reservation) = match (owner.phase, owner.slot_held) {
++                    (OwnerPhase::Reserved, true) => (1, Some(wake.id())),
++                    (OwnerPhase::Waiting, false) => (2, key.reservation),
++                    _ => return false,
++                };
++                key.reservation = reservation;
++                key.revision = key.revision.saturating_add(advance);
++                owner.key == key
++            });
++        if wait.proof == Some(proof) && wait.phase != ExpiryPhase::Armed {
++            if run.owned_wait == Some(proof) && (native || waking) {
++                wait.phase = ExpiryPhase::Deferred;
++            } else {
++                run.background_wait = None;
++            }
++        }
++        None
++    }
++
+     /// The start of the answer item `item` of `session`, bounded.
+     async fn excerpt_of(&self, session: SessionId, item: ItemId) -> String {
+         let row = self
+@@ -1539,6 +1543,13 @@ impl Inner {
+         });
+         if let Some(run) = state.runs.get_mut(&session) {
+             run.notify_wake_undo();
++            if let Some(wait) = &run.background_wait
++                && let Some(proof) = wait.proof
++                && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
++                && !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying)
++            {
++                run.background_wait = None;
++            }
+         }
+     }
+ 
+@@ -2167,8 +2178,10 @@ impl Inner {
+                     let outcome = Outcome::new(DelegationStatus::Completed, None);
+                     run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
+                     inner.wait_for_background(child, run);
+-                    // That turn can be over, and its look can have met the end on its way.
+-                    inner.ask_hour(&mut state, child);
++                    if inner.sessions.idle_without_input(child) {
++                        // That turn is over, and its look can have met the end on its way.
++                        inner.own_turn_ended(child, run.answer);
++                    }
+                     drop(state);
+                     inner.resume_held(child);
+                     inner.after_idle(child);
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index c11f45e65..600228259 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -403,8 +403,6 @@ pub(crate) struct Run {
+     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
+     /// The answer of the last turn that ended, also of one that the agent started itself.
+     pub(super) answer: crate::sessions::Answer,
+-    /// The answer of an own turn that needs a look, and whether that look is on its way.
+-    pub(super) owed: Option<(fleet_core::ItemId, bool)>,
+     pub(super) installing: Option<crate::sessions::OwnedEnd>,
+     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
+     pub(super) failed_reports: HashSet<(SessionId, u32)>,
+@@ -495,7 +493,7 @@ pub(crate) struct BackgroundWait {
+     pub(crate) epoch: u64,
+     pub(crate) timer: tokio::task::AbortHandle,
+     pub(super) phase: ExpiryPhase,
+-    /// The hour ran out, and the wait is still there.
++    /// Its hour ran out in a turn of the agent, and the look after that turn decides first.
+     pub(super) over: bool,
+     pub(super) proof: Option<crate::sessions::OwnedEnd>,
+ }
+@@ -515,6 +513,18 @@ pub(super) enum WaitView {
+     Applying,
+ }
+ 
++impl BackgroundWait {
++    pub(super) fn notify_expiry(&mut self) -> Option<(crate::sessions::OwnedEnd, u64)> {
++        let previous = self.phase;
++        self.phase = match previous {
++            ExpiryPhase::Deferred => ExpiryPhase::Checking,
++            ExpiryPhase::Checking => ExpiryPhase::CheckingAgain,
++            _ => previous,
++        };
++        (previous == ExpiryPhase::Deferred).then_some((self.proof?, self.epoch))
++    }
++}
++
+ impl Drop for BackgroundWait {
+     fn drop(&mut self) {
+         self.timer.abort();
+@@ -561,7 +571,6 @@ impl Run {
+             submitting: None,
+             wait_completion: None,
+             answer: None,
+-            owed: None,
+             installing: None,
+             owned_wait: None,
+             failed_reports: HashSet::new(),
+@@ -650,10 +659,7 @@ impl Run {
+             return Some(WaitView::Installing(end.key));
+         }
+         let end = self.owned_wait?;
+-        // An end that is on its way can still be refused.
+-        let Some(wait) = self.background_wait.as_ref() else {
+-            return self.settling.then_some(WaitView::Open(end.key));
+-        };
++        let wait = self.background_wait.as_ref()?;
+         let mut proof = wait.proof?;
+         if wait.phase == ExpiryPhase::Armed
+             && end.key.life == Some(end.key.revision)
+diff --git a/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs b/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
+index 3831a73a6..93712e9ab 100644
+--- a/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
++++ b/crates/fleet-daemon/src/sessions/actor/owned_dispatch.rs
+@@ -96,8 +96,7 @@ impl Actor {
+             let _ = reply.send(Err(ServiceError::conflict("background_wait_stale").into()));
+             return;
+         }
+-        let again = (self.env.hooks()).is_some_and(|hooks| hooks.check_begins_again(self.id));
+-        if !confirming && (again || self.provider_turn.is_some()) {
++        if !confirming && self.provider_turn.is_some() {
+             let _ = reply.send(Err(ServiceError::conflict("background_wait_blocked").into()));
+             return;
+         }
+diff --git a/crates/fleet-daemon/src/sessions/env.rs b/crates/fleet-daemon/src/sessions/env.rs
+index 8f442d119..4bd367ffd 100644
+--- a/crates/fleet-daemon/src/sessions/env.rs
++++ b/crates/fleet-daemon/src/sessions/env.rs
+@@ -905,9 +905,6 @@ impl Drop for Claim {
+             // A reopen dropped while it waited did not take its entry back.
+             self.env.queued_opens.lock().remove(&self.id);
+             self.env.index.release_opening(self.id, &self.generation);
+-            if let Some(hooks) = self.env.hooks() {
+-                hooks.claim_released(self.id);
+-            }
+         }
+     }
+ }
+diff --git a/crates/fleet-daemon/src/sessions/hooks.rs b/crates/fleet-daemon/src/sessions/hooks.rs
+index 577c53c43..92735cb51 100644
+--- a/crates/fleet-daemon/src/sessions/hooks.rs
++++ b/crates/fleet-daemon/src/sessions/hooks.rs
+@@ -16,8 +16,6 @@
+ //! | [`SessionHooks::session_resumed`] | a `stopped` session is being reopened, or a `parked` one opened without a turn; awaited, so what was held for it is in place before the call that reopened it returns |
+ //! | [`SessionHooks::settle_stopped_reopen`] | before publishing a stopped session's reopened row or actor; awaited so the old run can settle first |
+ //! | [`SessionHooks::reopen_ended`] | that reopen is over (it succeeded, failed, or its caller went away) |
+-//! | [`SessionHooks::claim_released`] | an open is over and its actor is ready, or an open failed, or the edit of a cold session is over |
+-//! | [`SessionHooks::check_begins_again`] | before an actor ends the wait of its session: did an event meet the check of the hour? |
+ //! | [`SessionHooks::prepare_turn`] | before a turn is sent to a session: may prepend held input |
+ //! | [`SessionHooks::tree_stopping`] | a tree stop found its subtree, before anything is stopped |
+ //! | [`SessionHooks::user_echoed`] | the running turn's harness echoed a user message (a steer it took, or the turn's own input) |
+@@ -553,14 +551,6 @@ pub trait SessionHooks: Send + Sync + 'static {
+ 
+     fn actor_unregistered(&self, _session: SessionId, _writer_life: (i64, i64)) {}
+ 
+-    /// An open is over, or the edit of a session that is not live.
+-    fn claim_released(&self, _session: SessionId) {}
+-
+-    /// Whether an event met the check of the hour of `session`, so that it has to begin again.
+-    fn check_begins_again(&self, _session: SessionId) -> bool {
+-        false
+-    }
+-
+     /// Whether `session` is a delegate with an active delegation run: a
+     /// turn of it that fails is reported to the parent, so the session gets
+     /// no usage-limit resume of its own. A lookup; it must not block.
+diff --git a/crates/fleet-daemon/src/sessions/open.rs b/crates/fleet-daemon/src/sessions/open.rs
+index 2909ebc8a..993ed0ade 100644
+--- a/crates/fleet-daemon/src/sessions/open.rs
++++ b/crates/fleet-daemon/src/sessions/open.rs
+@@ -1600,10 +1600,6 @@ async fn open_session_inner(
+             let _ = close.await;
+         }
+     }
+-    // What this open was in the way of asks again now, whoever still waits for the open.
+-    if let Some(hooks) = env.hooks() {
+-        hooks.claim_released(live.id);
+-    }
+     Ok(Opened {
+         live,
+         first_turn,
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index c7c6a6cab..630d256f0 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -10762,10 +10762,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     and no owned end. When it ends, Fleet waits five seconds (`OWN_TURN_QUIET`),
+     because a next one can start at once and nothing tells Fleet before. Then the
+     answer of that turn closes the run, if no later turn ended and nothing is open.
+-    Else the hour goes on. A stop also goes first. The run keeps the answer that needs a
+-    look (`Run::owed`), and one look runs for it. Only a look that decides takes it away: it
+-    closes the run, or it starts the hour again for a job or a question of the agent. If
+-    something else is open, the next event that can end it asks again. One function has the
++    Else the hour goes on. A stop also goes first. Fleet looks one time: when what was
++    open is over, the end of the turn that follows looks again. One function has the
+     list (`Inner::open_work`). This look asks for all of it. The normal end of a turn asks
+     for a listed job and for the work of others, but not for an open question. This is
+     open:
+@@ -10784,22 +10782,6 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     look goes first. If the run is still open after it and got no new hour, the wait fails.
+     The wait keeps that its hour is over (`BackgroundWait::over`), also when the session
+     parks or opens again before the look. The look waits until a reopen or a close is over.
+-    An hour that runs out while a look is on its way does not wait for that look.
+-    The hour can also run out while the session closes or opens, or while a turn starts.
+-    Then the check of the hour cannot end the wait, and it leaves the wait as `Deferred`.
+-    The end of the turn, of the close (`actor_unregistered`) or the undo of the start asks
+-    again. So does the end of an open, when the actor is ready, and the end of a claim
+-    (`claim_released`): an edit of a parked session, for example its title, takes its slot
+-    for a moment. An open can also fail before the session has its new life. Then the store
+-    still has the mark of the reopen when the claim ends, so the undo of that mark asks, too
+-    (`retry_reopened`). There is one question (`ask_hour`), and it decides in the state lock of
+-    the event that asks: an answer that needs a look gets it, else an hour that is over gets its
+-    check. An event that meets a running check makes it begin again with this question. The
+-    session asks for that before it ends the wait (`check_begins_again`). A look that acts
+-    inside an open or a close, or while a start has the slot, starts no check: the end of that
+-    asks, also the end of a close that fails (`may_start_again`). It is the same wait if it has
+-    the same turn and wait ID, also when a reopen gave it a new owner. The end of a cut turn
+-    goes first.
+     A run takes an answer only when it had a turn, or when the turn that ends used its
+     slot: a turn that ends while the next run is still queued belongs to no run.
+     If a next own turn started after the end began, the store refuses the end, also when
+@@ -10813,8 +10795,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     are repeated.
+     When a run has ended and no follow-up continues it, its session no longer stays for a
+     turn after the last job, so it can park. While a wait is open the session keeps this hold, also
+-    when a release of an earlier end arrives late, and while the end is on its way and the
+-    store can still refuse it. A wait for a delegate only, or for a retry, has no hold.
++    when a release of an earlier end arrives late.
+     The look at stuck runs and this close never end one run two times. A run that only
+     waits is not stuck, and both act under the state lock, only if no end has begun.
+     A turn that the agent starts after the close belongs to no run. Its text is only
