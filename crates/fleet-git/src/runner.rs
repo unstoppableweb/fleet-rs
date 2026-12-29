@@ -883,6 +883,12 @@ impl GitRunner {
         timeout: Duration,
         mut cancelled: std::pin::Pin<&mut impl Future<Output = ()>>,
     ) -> Result<WinSpawned, GitError> {
+        if let Some(dir) = &call.git_dir {
+            crate::win_path::verified_plain_dir_path(dir)?;
+        }
+        if let Some(cwd) = &call.cwd {
+            crate::win_path::verified_plain_dir_path(cwd)?;
+        }
         let c = &self.inner.counters;
         let cancellation_error =
             || GitError::io("git call cancelled", std::io::ErrorKind::Interrupted.into());
