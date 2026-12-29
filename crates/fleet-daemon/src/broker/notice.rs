@@ -215,8 +215,8 @@ fn line(e: &NoticeEntry) -> String {
 fn remaining(kids: u32) -> String {
     match kids {
         0 => "(none of your delegates is still running)".to_owned(),
-        1 => "(1 of your delegates is still running; its notice will come)".to_owned(),
-        n => format!("({n} of your delegates are still running; their notices will come)"),
+        1 => "(1 of your delegates is still running; its notice comes when it ends)".to_owned(),
+        n => format!("({n} of your delegates are still running; each notice comes when it ends)"),
     }
 }
 

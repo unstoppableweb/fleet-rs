@@ -6,7 +6,7 @@
 //! to settle. Callers that must read the answer first (a turn end) mark the
 //! run `settling` so that no other path settles it in between.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -82,6 +82,8 @@ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where yo
 /// Fleet looks at all runs this often, and ends a stuck one after this many equal looks.
 const LOOK_EVERY: Duration = Duration::from_mins(5);
 const STUCK_LOOKS: u8 = 3;
+/// After this many looks with no event, 4 hours, the parent of a run is told.
+const SILENT_LOOKS: u8 = 48;
 pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
 const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
@@ -172,6 +174,16 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
             }
         }
     }
+}
+
+/// The line about a run with no event. It is true in a turn, in a wait and for a parked session.
+fn silent_line(rec: &Delegation) -> String {
+    let (child, title) = (rec.child, &rec.description);
+    format!(
+        "Delegate {child} ({title}) has shown no event for 4 hours. Fleet does not see what it \
+         waits for: a long command, a timer or a person can be the reason. Look at its \
+         transcript, then wait, write to it or stop it."
+    )
 }
 
 /// Looks at all runs until Fleet stops. An event can be lost, so no event starts a look.
@@ -1748,6 +1760,9 @@ impl Inner {
     pub(super) async fn look_at_runs(self: &Arc<Self>) {
         let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
         for child in runs {
+            if let Some((parent, line)) = self.look_for_silence(child) {
+                self.told(parent, line, false);
+            }
             if let Some(seen) = self.look(child) {
                 let inner = Arc::clone(self);
                 tokio::spawn(async move {
@@ -1769,6 +1784,43 @@ impl Inner {
         // Without a proof it is tried again later.
         run.stuck = (seen, looks % STUCK_LOOKS);
         seen.filter(|_| looks == STUCK_LOOKS)
+    }
+
+    /// Gives the parent and its line, one time for each run. Ends nothing.
+    fn look_for_silence(&self, child: SessionId) -> Option<(SessionId, String)> {
+        let mut st = self.state.lock();
+        let row = self.sessions.live_row(child);
+        let (own, others) = Self::open_work(&st, child, row.as_ref());
+        let run = st.runs.get(&child)?;
+        // A report behind a turn is no reason for the turn.
+        let reason = match row.as_ref().map(|row| &row.state) {
+            Some(SessionState::AwaitingApproval { .. }) => true,
+            Some(SessionState::Running { .. }) => own || st.kids_of(child) > 0,
+            _ => own || others || run.retry_wait.is_some() || run.rec.waiting_on.is_some(),
+        };
+        let seen = (!reason).then(|| (run.rec.generation, row.map(|row| row.last_active_at)));
+        let run = st.runs.get_mut(&child)?;
+        let (was, looks, told) = &mut run.silence;
+        let same = seen.is_some() && *was == seen;
+        (*was, *looks) = (seen, if same { looks.saturating_add(1) } else { 0 });
+        let tells = *looks == SILENT_LOOKS && *told != run.rec.generation;
+        tells.then(|| {
+            *told = run.rec.generation;
+            (run.rec.parent, silent_line(&run.rec))
+        })
+    }
+
+    /// The lines of the runs in `rows` that still show no event.
+    pub(super) fn silent_lines(&self, rows: &[Delegation]) -> HashMap<SessionId, String> {
+        let st = self.state.lock();
+        let runs = rows.iter().filter_map(|row| st.runs.get(&row.child));
+        let last = |id| self.sessions.live_row(id).map(|row| row.last_active_at);
+        let silent = runs.filter(|run| {
+            let now = Some((run.rec.generation, last(run.rec.child)));
+            run.silence.1 >= SILENT_LOOKS && run.silence.0 == now
+        });
+        let line = |run: &super::state::Run| (run.rec.child, silent_line(&run.rec));
+        silent.map(line).collect()
     }
 
     /// Ends a stuck run with the proof of the store. A turn, a start, a reopen or another end goes

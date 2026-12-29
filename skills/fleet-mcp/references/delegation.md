@@ -219,7 +219,9 @@ session exists, `harness`, `model` and `reasoning_effort` (absent = the agent's 
 Status `running` with phase `idle` means the delegate waits for its own delegates,
 reported background work, or a retry. An optional `notice_overdue` diagnostic is on the receiving
 delegate's row: that delegate is still owed a completion notice from one of its
-own children. The receiving delegate can read the child's result with
+own children. An optional `no_event` says that the delegate has shown no event for 4 hours and that
+Fleet sees no reason. You also get this line one time for each run. Fleet ends nothing: look at the
+transcript, then wait, write to the delegate or stop it. The receiving delegate can read the child's result with
 `fleet_delegate_output`. This does not mark the report read or change the
 delegate's status or queue place. A queued one (status or
 phase `queued`) carries `waiting_on`: `max_tree_concurrency` (a slot of your tree) or

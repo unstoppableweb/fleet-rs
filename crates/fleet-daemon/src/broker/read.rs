@@ -351,6 +351,7 @@ impl Inner {
             self.gates.overdue.pause(row.child).await;
         }
         let overdue = self.overdue_receivers(&page.items).await;
+        let silent = self.silent_lines(&page.items);
         // Where each waiting delegate is in line: its tree's queue, or the
         // daemon's queue for a live session (a ticket, placed below without
         // the broker's lock).
@@ -390,6 +391,9 @@ impl Inner {
                 let mut row = delegate_json(d, s.as_ref(), pos);
                 if overdue.contains(&d.child) {
                     row["notice_overdue"] = json!(NOTICE_OVERDUE);
+                }
+                if let Some(line) = silent.get(&d.child) {
+                    row["no_event"] = json!(line);
                 }
                 row
             })
