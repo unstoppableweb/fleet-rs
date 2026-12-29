@@ -772,6 +772,17 @@ impl Attachments {
                 None => admitted.open_regular(),
             }
             .map_err(|error| {
+                #[cfg(windows)]
+                if let Some(e) = error.get_ref()
+                    && e.is::<directory::OwLocked>()
+                {
+                    let raw = leaf.map_or("attachment".into(), OsStr::to_string_lossy);
+                    let name = if staging.is_some() { plain_name(&raw) } else { &raw };
+                    return ServiceError::invalid(format!(
+                        "{name}: Fleet can't send this upload, because an earlier crash left it read-only. Attach the original file again."
+                    ))
+                    .not_sent();
+                }
                 if error.kind() == io::ErrorKind::IsADirectory {
                     ServiceError::invalid(format!(
                         "cannot attach {shown}: it is a folder; attach the files in it"
@@ -3015,5 +3026,49 @@ fn main() {
 
         kernel.deps.shutdown.cancel();
         drop((kernel, lock));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_ow_locked_upload_refuses_cleanly_preserves_siblings_and_stays_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = crate::config::Paths::new(tmp.path());
+        let lock = crate::server::InstanceLock::acquire(&paths).await.unwrap();
+        let (store, sid) = (Attachments::new(&paths), SessionId::new());
+        let st = |n: &str, b: &[u8]| store.stage_local(sid, n.into(), b.to_vec());
+        let (n1, r1) = (
+            st("normal.txt", b"ok").await.unwrap(),
+            st("report.pdf", b"pdf").await.unwrap(),
+        );
+        crate::win_fs::test_apply_sddl(&r1.path, "D:P(A;;FR;;;OW)", false);
+        let go = |ps: &[&Path]| {
+            let atts: Vec<_> = ps.iter().map(AttachmentRequest::new).collect();
+            store.resolve_local(
+                sid,
+                TurnInput::text("hi").with_attachments(atts),
+                false,
+                None,
+            )
+        };
+        let err = go(&[&n1.path, &r1.path]).await.unwrap_err();
+        let want = "report.pdf: Fleet can't send this upload, because an earlier crash left it read-only. Attach the original file again.";
+        assert_eq!(
+            (err.code, err.not_sent, err.message.as_str()),
+            (fleet_protocol::ErrorCode::InvalidRequest, true, want)
+        );
+        assert!(n1.path.exists() && r1.path.exists());
+        let r2 = st("report.pdf", b"fresh").await.unwrap();
+        assert!(go(&[&r2.path]).await.is_ok() && go(&[&n1.path]).await.is_ok());
+        let root = Arc::new(cleanup::Root::open(&paths.home).unwrap());
+        let f = root.folder(sid).unwrap();
+        let ex = f
+            .expire(SystemTime::now() + Duration::from_secs(60))
+            .unwrap_err();
+        assert_eq!(ex.kind(), io::ErrorKind::PermissionDenied);
+        assert!(store.staged_uploads_local(sid, None).await.is_err());
+        store.sweep_startup_leftovers(&lock).unwrap();
+        assert!(r1.path.exists());
+        let dc = root.folder_for_discard(sid).unwrap().discard().unwrap_err();
+        assert!(dc.kind() == io::ErrorKind::PermissionDenied && r1.path.exists());
     }
 }
