@@ -10820,8 +10820,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     If a next own turn started or ended after the end got its ID, the store refuses the end, also
     when that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
     order of the version 7 IDs, which holds inside one process. The look makes the ID before it
-    asks the actor (`Outcome::since`), and an end that is repeated keeps it. So no turn can
-    come between the answer and the end without a refusal. An old mark with an ID
+    asks the actor (`Outcome::since`), and an end that is repeated keeps it. The
+    answer of the first turn has its ID from the start of the wait. So no turn can
+    come between the answer and the end without a refusal. One gap stays: a turn that is over
+    before Fleet has used the end of the first turn. An old mark with an ID
     from the future does not count: the clock was set back while Fleet was off.
     The run waits again at once, and its hour starts at this refusal. The end is not
     repeated: only the look after that turn closes the run, with the answer of that turn.

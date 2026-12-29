@@ -712,6 +712,8 @@ impl Inner {
         });
         run.retry_wait.clone_from(&retry_wait);
         if outcome.status == DelegationStatus::Completed {
+            // A later turn of the agent refuses the end with this answer, as after a look.
+            outcome.since = Some(Uuid::now_v7());
             run.retries = 0;
             run.capacity_progress = None;
         }
