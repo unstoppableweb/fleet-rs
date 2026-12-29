@@ -6927,6 +6927,8 @@ one registry per logical owner (session ID, random epoch), allocated on
 demand and retired when empty. Each job leases the live admission's checkout.
 Fleet checks the resolved job directory against that admission. Only a plain
 directory outside the worktree root and attached checkouts needs no lease.
+Before this check, a start waits up to five seconds for the worktree index and
+refuses with `Unavailable` if the index still loads or if its load failed.
 The job does not hold a harness permit: idle parking and eviction release the harness
 without revoking jobs. Stop (including cold stop), handoff, permission
 withdrawal, forced checkout removal and shutdown cancel work. Completion

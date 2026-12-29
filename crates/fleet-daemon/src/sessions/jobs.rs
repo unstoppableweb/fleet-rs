@@ -504,7 +504,8 @@ impl SessionManager {
         action: Action,
     ) -> ServiceResult<ResponseBody> {
         let caller = &ctx.caller;
-        let (access, seen, live) = self.job_access(reach, ctx, session, agent, &action).await?;
+        let (mut access, mut seen, live) =
+            self.job_access(reach, ctx, session, agent, &action).await?;
         let pool = &self.env.jobs;
         let (reply, result) = oneshot::channel();
         let mut receipt = None;
@@ -555,16 +556,43 @@ impl SessionManager {
                     launch.removals = Some(self.env.deps.endpoints.gateway_env_names_for(harness));
                     *launch
                 } else {
-                    let cwd = tokio::fs::canonicalize(cwd).await.map_err(|_| failed())?;
+                    #[cfg(feature = "test-support")]
+                    self.env.close_pauses.job_index.pause(session).await;
+                    let index = self.env.worktrees.wait_for_reference_index();
+                    let index = timeout(Duration::from_secs(5), index).await;
+                    self.env.check_open()?;
+                    index
+                        .map_err(|_| ServiceError::unavailable(
+                            "Fleet still loads the worktrees. No job started. Try again later.",
+                        ))?
+                        .map_err(|_| ServiceError::unavailable(
+                            "Fleet could not load the worktrees. No job started. Restart Fleet and try again.",
+                        ))?;
+                    // Permissions can change during the wait, so check them again.
+                    let check = || authorize(reach, caller, session, agent);
+                    seen = reach.settled_check(check).await?;
+                    if live.autonomy().floor != PermissionMode::FullAccess {
+                        return Err(access_changed());
+                    }
+                    if let JobAccess::Session { epoch, .. } = &mut access {
+                        *epoch = seen;
+                    }
+                    let shown = cwd;
+                    let cwd = tokio::fs::canonicalize(&shown)
+                        .await
+                        .map_err(|_| failed())?;
                     let dir = tokio::fs::metadata(&cwd).await.map_err(|_| failed())?;
                     if !dir.is_dir() {
                         return Err(failed());
                     }
                     if !self.env.worktrees.job_directory_matches(&cwd, checkout) {
-                        return Err(ServiceError::invalid(
-                            "Fleet cannot match the job directory to the session's worktree. \
-                             Start a session in the target worktree.",
-                        ));
+                        return access.checked(access_changed, || {
+                            Err(ServiceError::invalid(format!(
+                                "Fleet cannot match {} to the session's worktree. \
+                                 Start a session in a worktree or outside Fleet's worktree root and all attached checkouts.",
+                                shown.display()
+                            )))
+                        });
                     }
                     Launch::legacy(cwd)
                 };
