@@ -10693,7 +10693,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   cancelled by the same stop (they have no session row for the walk to find),
   and a child is never created under a parent that was stopped while the child
   waited. `fleet_delegate_stop` cancels such a spawn the same way (it settles
-  `stopped_by_parent`), and any stop of a session whose reopen waits abandons
+  `stopped_by_parent`). The reason of a stop by this tool is noted before the session
+  closes (`StopIntent`), and the end of the session takes the note. When the session
+  goes on, the note goes with the last call that holds it, also when a caller left
+  during the stop: it refuses no message and holds back no end after that.
+  Any stop of a session whose reopen waits abandons
   that wait (`Env::cancel_queued_open`) instead of finding the session
   "starting". A reopen of a stopped session waits first until the store has the
   end of its old run, then for a live session, so the first wait holds none.
