@@ -436,6 +436,38 @@ fn ceased(transport: DispatchTransport, gone: &HashSet<TransportProcess>) -> boo
     }
 }
 
+/// The process that ran the open turn of `owner`, if it was recorded.
+pub fn owner_process(
+    conn: &Connection,
+    session: SessionId,
+    owner: OwnerSnapshot,
+) -> Result<Option<TransportProcess>> {
+    let transport = if owner.provider_fence.is_some() {
+        provider_transport(conn, session, owner)?.map(|(_, transport)| transport)
+    } else {
+        submission_transport(conn, session, owner)?
+    };
+    Ok(match transport {
+        Some(DispatchTransport::Process(process)) => Some(process),
+        _ => None,
+    })
+}
+
+/// The recorded process of each turn without an end, but not that of an expiring wait.
+pub fn open_turn_processes(conn: &Connection) -> Result<Vec<TransportProcess>> {
+    let mut processes = Vec::new();
+    let mut page = process_recovery_page(conn, None)?;
+    while let Some(&last) = page.last() {
+        for session in page {
+            if let Some(owner) = owner_snapshot(conn, session)? {
+                processes.extend(owner_process(conn, session, owner)?);
+            }
+        }
+        page = process_recovery_page(conn, Some(last))?;
+    }
+    Ok(processes)
+}
+
 /// Page the owners which can depend on orphan process evidence.
 pub fn process_recovery_page(
     conn: &Connection,

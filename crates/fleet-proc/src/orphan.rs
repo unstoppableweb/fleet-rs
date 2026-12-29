@@ -35,7 +35,7 @@
 //! - leader gone, but members of its group that started at or after the
 //!   recorded leader start time remain (grandchildren such as MCP servers):
 //!   a survivor;
-//! - otherwise: stale.
+//! - otherwise: stale, if nothing of it ran at the start of the check.
 //!
 //! `sweep` keeps the survivor records and replaces exact gone records with
 //! their cessation proofs. A crash before owner recovery commits does not
@@ -605,6 +605,35 @@ impl OrphanRegistry {
     }
 }
 
+/// What the system says about one recorded process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessLook {
+    /// Proven gone, with its whole process group.
+    Gone,
+    /// This one runs: the recorded process, or a member of its group.
+    Runs(u32),
+    /// Not provable either way.
+    Unknown,
+}
+
+/// The check of [`OrphanRegistry::sweep`] for a child that no list names any
+/// more. Reads only. Blocking: on Linux it can read the process table twice.
+#[must_use]
+pub fn look_at_process(pid: u32, start_time: StartTime) -> ProcessLook {
+    if sys::is_own_group(pid) {
+        return ProcessLook::Unknown;
+    }
+    let mut record = OrphanRecord::for_pid(pid, pid, "");
+    (record.start_time, record.job_owned) = (Some(start_time), cfg!(windows));
+    match discover(&record, &Os) {
+        Discovery::Stale => ProcessLook::Gone,
+        Discovery::Survivor(running) => running
+            .first()
+            .map_or(ProcessLook::Unknown, |&(pid, _)| ProcessLook::Runs(pid)),
+        Discovery::Unknown(_) => ProcessLook::Unknown,
+    }
+}
+
 /// What [`OrphanRegistry::sweep`] learned about one record.
 #[derive(Debug, PartialEq, Eq)]
 enum Discovery {
@@ -650,14 +679,23 @@ impl Reads for Os {
 /// that now names a process with another start time is gone for the record.
 /// A process is a survivor only when the same identity is read before and
 /// after the group listings and its state reads as not a zombie.
+/// A process that ends during the check may have started another one that no
+/// list shows. Then this looks again at once: some callers ask only one time.
 fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
+    let mut looks = (0..3).map(|_| look_once(rec, os));
+    looks.find(|found| *found != ENDED).unwrap_or(ENDED)
+}
+
+const ENDED: Discovery = Discovery::Unknown("a process of it ended during the check");
+
+fn look_once(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
     let own_group = rec.pgid == rec.pid && !rec.job_owned;
     let Some(recorded) = rec.start_time else {
         // Without a start time the leader's identity cannot be proven; only
         // proof that nothing of it can still exist makes it stale.
         let leader_gone = os.exists(rec.pid) == Some(false);
         // Nothing of the group may run: proven by the same two-pass check.
-        let group_empty = !own_group || group_running(rec, 0, os).is_some_and(|r| r.is_empty());
+        let group_empty = !own_group || group_running(rec, 0, os) == Some((Vec::new(), false));
         return if leader_gone && group_empty {
             Discovery::Stale
         } else {
@@ -677,12 +715,12 @@ fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
             _ => return Discovery::Unknown("the leader's state cannot be read"),
         },
     };
-    let mut running = Vec::new();
+    let (mut running, mut ran) = (Vec::new(), leader_runs);
     if own_group {
         // A launcher's real program runs in its group and may outlive it,
         // so callers that wait (the Codex quarantine) must know each one.
         match group_running(rec, recorded, os) {
-            Some(members) => running = members,
+            Some((members, any)) => (running, ran) = (members, ran || any),
             None => return Discovery::Unknown("its group's members cannot be read"),
         }
     }
@@ -694,7 +732,9 @@ fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
             _ => return Discovery::Unknown("the leader changed during the check"),
         }
     }
-    if running.is_empty() {
+    if running.is_empty() && ran {
+        ENDED
+    } else if running.is_empty() {
         Discovery::Stale
     } else {
         Discovery::Survivor(running)
@@ -707,12 +747,12 @@ fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
 /// reads the same (pid, start time) pair as the first, and the first read
 /// its state as not a zombie. `None` when the list is incomplete: the group
 /// cannot be enumerated, a member that still exists cannot be read, or the
-/// second pass finds a pair the first did not.
+/// second pass finds a pair the first did not. Also whether any ran at all.
 fn group_running(
     rec: &OrphanRecord,
     leader_start: StartTime,
     os: &impl Reads,
-) -> Option<Vec<(u32, StartTime)>> {
+) -> Option<(Vec<(u32, StartTime)>, bool)> {
     let own_pid = std::process::id();
     // Every member seen in the first pass: its pid, its start time, and
     // whether it runs as a descendant of the leader.
@@ -731,6 +771,7 @@ fn group_running(
             None => return None,
         }
     }
+    let mut ran = seen.iter().any(|&(_, _, runs)| runs);
     let mut running = Vec::new();
     for member in os.group_members(rec.pgid)? {
         if member == own_pid || member == rec.pid {
@@ -747,11 +788,11 @@ fn group_running(
                     running.push((member, started));
                 }
             }
-            None if os.exists(member) == Some(false) => {}
+            None if os.exists(member) == Some(false) => ran = true,
             None => return None,
         }
     }
-    Some(running)
+    Some((running, ran))
 }
 
 /// Whether `pid` runs: `Some(true)` when it reads as not a zombie,
@@ -1513,6 +1554,35 @@ mod decision_tests {
             .borrow_mut()
             .extend([Some(Vec::new()), Some(Vec::new())]);
         assert_eq!(discover(&record(Some(7)), &os), Discovery::Stale);
+    }
+
+    /// What ended in the check may have started the worker 702 behind the lists.
+    #[test]
+    fn a_process_that_ends_during_the_check_proves_nothing() {
+        // The leader ends, a member ends, or the second list names one that is gone.
+        for (ran, lists) in [
+            (500, [vec![], vec![]]),
+            (701, [vec![701], vec![]]),
+            (0, [vec![], vec![703]]),
+        ] {
+            let mut os = Fake::default();
+            os.zombie.insert(ran, false);
+            os.starts.borrow_mut().insert(ran, [8].into());
+            os.listings.borrow_mut().extend(lists.map(Some));
+            os.groups.insert(500, Some(vec![702]));
+            os.start.insert(702, 8);
+            let found = discover(&record(Some(8)), &os);
+            assert_eq!(found, Discovery::Survivor(vec![(702, 8)]), "{ran}");
+        }
+        // The next look is the proof. When each look sees an end, there is none.
+        for (start, looks, gone) in [(Some(8), 1, true), (Some(8), 3, false), (None, 1, false)] {
+            let mut os = Fake::default();
+            os.zombie.insert(701, false);
+            os.starts.borrow_mut().insert(701, vec![8; looks].into());
+            let lists = std::iter::repeat_n([Some(vec![701]), Some(Vec::new())], looks);
+            os.listings.borrow_mut().extend(lists.flatten());
+            assert_eq!(discover(&record(start), &os) == Discovery::Stale, gone);
+        }
     }
 
     /// Between the two passes the member's pid came to name another

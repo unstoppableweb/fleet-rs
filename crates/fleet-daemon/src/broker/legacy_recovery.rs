@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fleet_core::model::{DelegationPhase, DelegationResult, DelegationStatus};
 use fleet_core::{SessionId, Timestamp, TurnId};
+use fleet_proc::ProcessLook;
 use fleet_protocol::error::ErrorCode;
 use fleet_protocol::request::StopScope;
 use fleet_store::broker_delivery::{
@@ -18,7 +20,73 @@ use super::{Broker, Inner};
 use crate::ctx::{Caller, RequestCtx};
 use crate::error::{ServiceError, ServiceResult};
 
+/// [`fleet_proc::look_at_process`] off the async threads. No answer in 2 s is no proof.
+pub(crate) async fn look_at_process(pid: u32, start_time: u64) -> ProcessLook {
+    let look = tokio::task::spawn_blocking(move || fleet_proc::look_at_process(pid, start_time));
+    match tokio::time::timeout(Duration::from_secs(2), look).await {
+        Ok(Ok(look)) => look,
+        _ => ProcessLook::Unknown,
+    }
+}
+
+/// Those of `processes` that the system proves gone, one for each open turn. It asks
+/// for 5 s. When one question hangs, the start goes on after 6 s, and all count as running.
+pub(crate) async fn gone_processes(processes: Vec<TransportProcess>) -> Vec<TransportProcess> {
+    let (turns, began) = (processes.len(), Instant::now());
+    if turns == 0 {
+        return processes;
+    }
+    let look = tokio::task::spawn_blocking(move || {
+        let mut gone = processes;
+        gone.retain(|process| {
+            began.elapsed() < Duration::from_secs(5)
+                && fleet_proc::look_at_process(process.pid, process.start_time) == ProcessLook::Gone
+        });
+        gone
+    });
+    let gone = match tokio::time::timeout(Duration::from_secs(6), look).await {
+        Ok(Ok(gone)) => gone,
+        _ => Vec::new(),
+    };
+    let (ended, waited) = (gone.len(), began.elapsed());
+    tracing::info!(turns, ended, ?waited, "the start looked at open turns");
+    gone
+}
+
 impl Inner {
+    /// The refusal to release `owner` while the program of its turn is seen running.
+    async fn held_by_program(
+        &self,
+        session: SessionId,
+        owner: OwnerSnapshot,
+    ) -> ServiceResult<Option<ServiceError>> {
+        use fleet_core::model::{HarnessKind, SessionState};
+
+        let store = &self.deps.store;
+        let read = store.read(move |conn| cutover::owner_process(conn, session, owner));
+        let Some(leader) = read.await? else {
+            return Ok(None);
+        };
+        let look = look_at_process(leader.pid, leader.start_time).await;
+        let row = self.sessions.get(session).await?;
+        let pid = match look {
+            // Codex sessions share a process: it can run without this turn.
+            ProcessLook::Runs(pid) if row.harness.kind != HarnessKind::Codex => pid,
+            _ => return Ok(None),
+        };
+        let agent = fleet_core::handoff::harness_name(&row.harness);
+        let by = if pid == leader.pid { "" } else { "started by " };
+        let (state, next) = match row.state {
+            SessionState::Failed { .. } => ("has failed", "start a new one to go on"),
+            _ => ("is stopped", "send your message"),
+        };
+        Ok(Some(ServiceError::conflict(format!(
+            "The session {state}. A program of its last turn still runs ({by}{agent}, process \
+             {pid}). It can still work in this conversation. Wait until it ends, or end that \
+             program yourself. Then stop this session again, and {next}."
+        ))))
+    }
+
     fn reconcile_recovery_release(
         self: &Arc<Self>,
         session: SessionId,
@@ -370,6 +438,9 @@ impl Broker {
             )
             .await?;
         let Some(owner) = stale else { return Ok(()) };
+        if let Some(held) = self.inner.held_by_program(session, owner).await? {
+            return Err(held);
+        }
         self.tasks
             .spawn(Arc::clone(&self.inner).release_recovery_owner(session, owner, ctx.conn))
             .await

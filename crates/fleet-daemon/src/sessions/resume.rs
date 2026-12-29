@@ -60,7 +60,7 @@ const MAX_ATTEMPTS: u32 = 50;
 const ACP_REOPEN_GATE: Duration = Duration::from_secs(40);
 
 /// What to do when an earlier turn of the session is not settled.
-fn earlier_turn_message(turn: EarlierTurn) -> String {
+pub(crate) fn earlier_turn_message(turn: EarlierTurn) -> String {
     const RETRY: &str =
         "Fleet couldn't finish the previous turn. Try resuming this session again shortly.";
     let unknown = match turn {
@@ -77,7 +77,7 @@ fn earlier_turn_message(turn: EarlierTurn) -> String {
         }
         EarlierTurn::Settling => return RETRY.into(),
     };
-    format!("{unknown} To continue, stop this session, then resume it.")
+    format!("{unknown} To continue, stop this session, then resume it or send your message again.")
 }
 
 #[cfg(feature = "test-support")]
@@ -570,7 +570,7 @@ impl Env {
                     if let Ok(claim) = self.claim(id)
                         && place.may_open()?
                     {
-                        let mut result = Box::pin(self.reopen_cold(
+                        return Box::pin(self.reopen_cold(
                             claim,
                             id,
                             (reach, gate_deadline),
@@ -579,12 +579,6 @@ impl Env {
                             guard,
                         ))
                         .await;
-                        if let Err(error) = &mut result
-                            && let Some(UnsentCause::EarlierTurn(turn)) = error.unsent_cause
-                        {
-                            error.message = earlier_turn_message(turn);
-                        }
-                        return result;
                     }
                 }
             }

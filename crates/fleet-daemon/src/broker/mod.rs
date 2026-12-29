@@ -117,6 +117,7 @@ mod control;
 mod error;
 mod host;
 mod legacy_recovery;
+pub(crate) use legacy_recovery::{gone_processes, look_at_process};
 mod notice;
 #[doc(hidden)]
 pub use notice::{MailAttempt, MailClaimHandle};
