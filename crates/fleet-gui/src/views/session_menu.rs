@@ -149,7 +149,7 @@ impl MenuAction {
             Self::Resume => Some((
                 "Start this agent again",
                 "Starts the agent on its saved conversation, idle and ready, without sending \
-                 anything. Sending it a message also resumes it, and runs the message as its \
+                 anything. A message also resumes a stopped session, and runs as its \
                  first turn.",
             )),
             Self::Fork => Some((
@@ -232,7 +232,7 @@ pub(crate) fn fork_offer(
                 Some("A turn is running. Fork once it ends.")
             }
             SessionState::Starting => Some("The agent is still starting."),
-            SessionState::Failed { .. } => Some("A failed session cannot be forked."),
+            SessionState::Failed { .. } => Some("This session failed. Resume it, then fork it."),
             SessionState::Idle | SessionState::Parked | SessionState::Stopped
                 if !row.has_history || !row.has_native =>
             {
@@ -264,7 +264,7 @@ pub(crate) fn entries(
     let mut rows: SmallVec<[Entry; 7]> = SmallVec::new();
     rows.push(row(MenuAction::EditLabel, true));
     rows.push(row(MenuAction::EditPlugins, true));
-    rows.push(if matches!(state, SessionState::Stopped) {
+    rows.push(if !live && !matches!(state, SessionState::Parked) {
         row(MenuAction::Resume, true)
     } else {
         row(MenuAction::Park, live)
@@ -279,7 +279,7 @@ pub(crate) fn entries(
     }
     rows.push(row(
         MenuAction::Stop,
-        live || matches!(state, SessionState::Parked),
+        live || matches!(state, SessionState::Parked | SessionState::Failed { .. }),
     ));
     if has_children {
         rows.push(row(MenuAction::StopTree, true));
@@ -425,6 +425,7 @@ impl SessionMenu {
             let harness_forks = s.harnesses.entry(&row.harness).map(|e| e.caps.fork);
             let fork = fork_offer(row, s.can_fork(), harness_forks);
             let mut rows = entries(&row.state, s.model.has_delegates(id), fork);
+            rows[2].enabled &= row.has_native || !matches!(row.state, SessionState::Failed { .. });
             if let Some(plan) = s.plan_dismissal(id).filter(|plan| !plan.listed) {
                 rows.insert(
                     3,
@@ -679,6 +680,9 @@ mod tests {
 
     #[test]
     fn a_stopped_session_offers_resume_in_parks_place() {
+        let failed = SessionState::Failed { reason: "x".into() };
+        assert_eq!(actions(&failed, true)[2], (MenuAction::Resume, true));
+        assert!(actions(&failed, true).contains(&(MenuAction::Stop, true)));
         let rows = actions(&SessionState::Stopped, true);
         assert_eq!(rows[2], (MenuAction::Resume, true));
         assert!(!rows.iter().any(|(a, _)| *a == MenuAction::Park));

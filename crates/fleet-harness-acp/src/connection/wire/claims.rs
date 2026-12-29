@@ -330,6 +330,8 @@ struct RouteAdmission {
     token: u64,
     state: RouteState,
     attached: bool,
+    /// The agent sent a request since the last prompt, whatever Fleet answers to it.
+    asked: bool,
     load_replay: LoadReplay,
 }
 
@@ -718,6 +720,7 @@ impl Claims {
                 token,
                 state: RouteState::Open,
                 attached: true,
+                asked: false,
                 load_replay: LoadReplay::Pending {
                     discard: discard_load_replay || self.pooled_slots.is_some(),
                 },
@@ -773,7 +776,13 @@ impl Claims {
         if route.state == RouteState::Interrupted {
             route.state = RouteState::Open;
         }
+        route.asked &= original.is_some();
         Ok(())
+    }
+
+    pub(crate) fn asked(&self, session: &str) -> bool {
+        let live = self.live.lock();
+        live.routes.get(session).is_some_and(|route| route.asked)
     }
 
     #[cfg(test)]
@@ -932,6 +941,9 @@ impl Claims {
         let mut live = self.live.lock();
         if live.sealed || live.lost || live.by_wire.contains_key(id) {
             return Ok(Admission::Ignored);
+        }
+        if let Some(route) = session.and_then(|session| live.routes.get_mut(session)) {
+            route.asked = true;
         }
         let registered_route = session.and_then(|session| live.routes.get(session).copied());
         // Keep unclassified requests unattributed; see ARCHITECTURE.md's Ingress accounting table.

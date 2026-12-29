@@ -90,7 +90,9 @@ Without `--install`, the binaries stay in `target/release`.
 On Linux and macOS, `scripts/build.sh --ext-host --install` also builds and
 installs the experimental `fleet-ext-host` worker beside `fleetd`. Use a
 trusted directory and regular files, not symbolic links. The worker is off
-by default. No client can send it a tool call yet.
+by default. With `ext-host`, a local user or Claude agent can use
+`fleet run ext` to call the approved `probe` extension in a live Claude
+session with full access, a dedicated process and a Fleet tool grant.
 
 <details>
 <summary>Prefer plain <code>cargo install</code>?</summary>
@@ -313,7 +315,7 @@ Fleet refuses an approval from an agent that Fleet started.
 Another program running as your user can approve an extension. Use
 `fleet plugin approvals` to see current approvals. The notice reports a
 change but does not prove who made it.
-Removing a project approval does not remove copies in existing sessions.
+Removing a project approval removes pending session copies but keeps ready copies.
 
 ### Import from Canopy
 

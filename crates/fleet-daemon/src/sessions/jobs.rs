@@ -10,12 +10,10 @@ use fleet_core::event::{Provenance, TurnInput};
 use fleet_core::model::PermissionMode;
 use fleet_core::session_credential::{cut_start, redact};
 use fleet_core::{SessionId, WorktreeId};
-use fleet_proc::{
-    Child, ExitKind, ShutdownLadder, ShutdownStage, SpawnSpec, StdioMode, Supervisor,
-};
+use fleet_proc::{Child, ExitKind, ShutdownLadder, SpawnSpec, StdioMode, Supervisor};
 use fleet_protocol::request::BackgroundAction;
 pub use fleet_protocol::request::BackgroundCommand;
-use fleet_protocol::response::{BackgroundJob, JobStatus};
+use fleet_protocol::response::{BackgroundJob, JobStatus, JobSummary, ResponseBody};
 use fleet_protocol::{ErrorCode, EventBody};
 use futures::FutureExt as _;
 use parking_lot::Mutex;
@@ -40,6 +38,7 @@ const TAIL: usize = 4096;
 const KEEP: usize = TAIL + 1;
 const LIFETIME: Duration = Duration::from_mins(30);
 const RETENTION: Duration = Duration::from_mins(15);
+const RESULT_LIMIT: usize = 16;
 const REAP_GRACE: Duration = Duration::from_mins(15);
 pub(super) const OPEN_LIMIT: usize = 4;
 
@@ -81,6 +80,7 @@ impl fmt::Debug for Output {
 #[derive(Clone, Copy)]
 pub(super) enum Lookup<'a> {
     Running,
+    Unproven,
     Complete(&'a Output),
 }
 
@@ -161,13 +161,12 @@ impl Drop for Wake {
     }
 }
 
-type Reply = oneshot::Sender<ServiceResult<BackgroundJob>>;
+type Reply = oneshot::Sender<ServiceResult<ResponseBody>>;
 type Authorize = Box<dyn FnOnce(CancellationToken) -> ServiceResult<Launch> + Send>;
 
 enum Action {
     Start(Vec<String>, Option<Box<Launch>>),
-    Get(String),
-    Stop(String),
+    Inspect(Inspection),
 }
 
 #[derive(Clone)]
@@ -221,9 +220,10 @@ impl JobAccess {
 }
 
 enum Inspection {
-    Legacy,
-    Get,
-    Stop,
+    Legacy(String),
+    List,
+    Get(String),
+    Stop(String),
 }
 
 enum Command {
@@ -236,7 +236,6 @@ enum Command {
         Reply,
     ),
     Inspect {
-        id: String,
         kind: Inspection,
         access: JobAccess,
         reply: Reply,
@@ -400,22 +399,54 @@ impl SessionManager {
         ctx: &RequestCtx,
         session: SessionId,
         action: BackgroundAction,
-    ) -> ServiceResult<BackgroundJob> {
+    ) -> ServiceResult<ResponseBody> {
+        let list = action == BackgroundAction::List;
         let action = match action {
-            BackgroundAction::Get { id } => Action::Get(id),
+            BackgroundAction::Get { id } => Action::Inspect(Inspection::Legacy(id)),
+            BackgroundAction::List => Action::Inspect(Inspection::List),
             BackgroundAction::Start { argv } => Action::Start(argv, None),
         };
-        self.request_job(reach, ctx, session, false, action).await
+        let result = self.request_job(reach, ctx, session, false, action).await;
+        match result {
+            Err(error)
+                if list
+                    && !ctx.caller.is_person()
+                    && matches!(
+                        error.code,
+                        ErrorCode::Unauthorized
+                            | ErrorCode::NotFound
+                            | ErrorCode::Unavailable
+                            | ErrorCode::Conflict
+                    ) =>
+            {
+                let inspect = Action::Inspect(Inspection::List);
+                if (matches!(error.code, ErrorCode::Unavailable | ErrorCode::Conflict)
+                    || error == crate::credentials::authority_unsettled())
+                    && let Ok((access, ..)) =
+                        self.job_access(reach, ctx, session, false, &inspect).await
+                    && access.checked(access_changed, || Ok(())).is_ok()
+                {
+                    return Err(ServiceError::unavailable(
+                        "Cannot list background jobs now. Try again.",
+                    ));
+                }
+                Err(ServiceError::new(
+                    ErrorCode::Unauthorized,
+                    "Cannot list background jobs for this session.",
+                ))
+            }
+            other => other,
+        }
     }
 
-    async fn request_job(
-        self: &Arc<Self>,
-        reach: &Arc<Reach>,
+    async fn job_access(
+        &self,
+        reach: &Reach,
         ctx: &RequestCtx,
         session: SessionId,
         agent: bool,
-        action: Action,
-    ) -> ServiceResult<BackgroundJob> {
+        action: &Action,
+    ) -> ServiceResult<(JobAccess, u64, Option<Arc<super::index::Live>>)> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(ServiceError::unsupported(
                 "background jobs require Linux or macOS",
@@ -423,13 +454,20 @@ impl SessionManager {
         }
         let caller = &ctx.caller;
         let live = self.env.index.live(session);
+        if matches!(action, Action::Inspect(Inspection::List))
+            && caller.is_person()
+            && live.is_none()
+            && self.env.get_optional_session(session).await?.is_none()
+        {
+            return Err(ServiceError::new(ErrorCode::NotFound, "no such session"));
+        }
         let seen = reach
             .settled_check(|| authorize(reach, caller, session, agent))
             .await?;
         let access = if caller.is_person() && !agent {
             match action {
                 Action::Start(..) => JobAccess::LocalStart(live.clone().ok_or_else(stopped)?),
-                _ => JobAccess::Local,
+                Action::Inspect(_) => JobAccess::Local,
             }
         } else {
             let current = live
@@ -454,23 +492,25 @@ impl SessionManager {
                 epoch: seen,
             }
         };
+        Ok((access, seen, live))
+    }
+
+    async fn request_job(
+        self: &Arc<Self>,
+        reach: &Arc<Reach>,
+        ctx: &RequestCtx,
+        session: SessionId,
+        agent: bool,
+        action: Action,
+    ) -> ServiceResult<ResponseBody> {
+        let caller = &ctx.caller;
+        let (access, seen, live) = self.job_access(reach, ctx, session, agent, &action).await?;
         let pool = &self.env.jobs;
         let (reply, result) = oneshot::channel();
         let mut receipt = None;
         let command = match action {
-            Action::Get(id) => Command::Inspect {
-                id,
-                kind: if agent {
-                    Inspection::Get
-                } else {
-                    Inspection::Legacy
-                },
-                access,
-                reply,
-            },
-            Action::Stop(id) => Command::Inspect {
-                id,
-                kind: Inspection::Stop,
+            Action::Inspect(kind) => Command::Inspect {
+                kind,
                 access,
                 reply,
             },
@@ -589,12 +629,22 @@ impl SessionManager {
                         tx,
                     }
                 })
+            } else if let Some(seat) = owners.get_mut(&session) {
+                seat
+            } else if let Command::Inspect {
+                kind: Inspection::List,
+                access,
+                ..
+            } = command
+            {
+                drop(owners);
+                return access.checked(access_changed, || Ok(ResponseBody::BackgroundJobs(vec![])));
             } else {
-                owners
-                    .get_mut(&session)
-                    .ok_or_else(|| ServiceError::not_found("background job"))?
+                return Err(ServiceError::not_found("background job"));
             };
-            seat.tx.try_send(command).map_err(|_| full())?;
+            seat.tx.try_send(command).map_err(|_| {
+                ServiceError::unavailable("Fleet did not take this job request. Try again.")
+            })?;
         }
         let answer = result.await.unwrap_or_else(|_| Err(stopped()));
         let (Err(error), Some(started)) = (&answer, receipt) else {
@@ -624,7 +674,7 @@ impl Reservation {
 struct Slot {
     key: Key,
     stop: CancellationToken,
-    agent: bool,
+    agent: Option<bool>,
     started: Option<oneshot::Receiver<bool>>,
     worker: JoinHandle<ServiceResult<Output>>,
 }
@@ -681,7 +731,7 @@ fn full() -> ServiceError {
 }
 
 impl Registry {
-    fn capacity_error(&self, access: &JobAccess) -> ServiceResult<BackgroundJob> {
+    fn capacity_error(&self, access: &JobAccess) -> ServiceResult<ResponseBody> {
         access.checked(full, || {
             let owners = self.pool.owners.lock();
             let seat = owners.get(&self.owner.0).ok_or_else(full)?;
@@ -716,6 +766,13 @@ impl Registry {
         let mut replies = HashMap::<String, Reply>::new();
         loop {
             self.expire();
+            // An exit proof can come after the result of a `fleet bg` job. Tell it one time.
+            for (key, output) in self.results.iter_mut().filter(|(_, output)| !output.agent) {
+                let late = output.pending.as_deref().and_then(Record::confirmed);
+                let Some(status) = late else { continue };
+                (output.status, output.pending) = (status, None);
+                tokio::spawn(sessions.clone().job_finished(key.clone(), status.into()));
+            }
             let cutoff = {
                 let mut owners = self.pool.owners.lock();
                 let jobs = &owners[&session].jobs;
@@ -750,7 +807,7 @@ impl Registry {
                     Event::Expired | Event::Unconfirmed | Event::Finished(_, _, true) => (),
                     Event::Started(key) => {
                         if let Some(reply) = replies.remove(&key.id) {
-                            let _ = reply.send(Ok(snapshot(key.id, Lookup::Running)));
+                            let _ = reply.send(Ok(ResponseBody::BackgroundJob(snapshot(key.id, Lookup::Running))));
                         }
                     }
                     Event::Failed(key, error) => {
@@ -785,14 +842,26 @@ impl Registry {
                             }
                         }
                     }
-                    Command::Inspect { id, kind, access, reply } => {
+                    Command::Inspect { kind, access, reply } => {
                         #[cfg(feature = "test-support")]
                         sessions.env.close_pauses.job_inspection.pause(session).await;
-                        let key = Key { owner: self.owner, id };
-                        let result = access.checked(access_changed, || match kind {
-                            Inspection::Legacy => self.legacy_snapshot(&key),
-                            Inspection::Get => self.agent_snapshot(&key, false),
-                            Inspection::Stop => self.agent_snapshot(&key, true),
+                        let owner = self.owner;
+                        let key = |id| Key { owner, id };
+                        let result = access.checked(access_changed, || {
+                            let job = match kind {
+                                Inspection::List => {
+                                    let rows = self.legacy_jobs(Some(OPEN_LIMIT + RESULT_LIMIT))
+                                        .map(|(key, found)| JobSummary { id: key.id.clone(), status: job_status(found) })
+                                        .collect();
+                                    // Cancellation can race the owner filter.
+                                    return (!self.closed()).then_some(ResponseBody::BackgroundJobs(rows))
+                                        .ok_or_else(|| ServiceError::unavailable("Cannot list background jobs now. Try again."));
+                                }
+                                Inspection::Legacy(id) => self.legacy_snapshot(&key(id)),
+                                Inspection::Get(id) => self.agent_snapshot(&key(id), false),
+                                Inspection::Stop(id) => self.agent_snapshot(&key(id), true),
+                            };
+                            job.map(ResponseBody::BackgroundJob)
                         });
                         let _ = reply.send(result);
                     }
@@ -1051,7 +1120,7 @@ impl Registry {
         });
         self.active.push(Slot {
             key: key.clone(),
-            agent: false,
+            agent: None,
             stop: cancel_job,
             started: Some(started),
             worker,
@@ -1066,28 +1135,61 @@ impl Registry {
         }
     }
 
-    fn legacy_snapshot(&mut self, key: &Key) -> ServiceResult<BackgroundJob> {
-        let missing = || ServiceError::not_found("background job");
-        if self
+    /// The answer without a result here. The exit of a job from before a stop can lack its proof.
+    fn unlisted(&self, key: &Key, agent: bool) -> ServiceResult<BackgroundJob> {
+        if key.owner != self.owner {
+            return Err(ServiceError::not_found("background job"));
+        }
+        let pending = |(old, job): (&Key, &Claim)| {
+            old.id == key.id && job.agent == agent && (old.owner != key.owner || self.closed())
+        };
+        let open = |seat: &Seat| seat.jobs.iter().any(pending);
+        if self.pool.owners.lock().get(&key.owner.0).is_some_and(open) {
+            return Ok(snapshot(key.id.clone(), Lookup::Unproven));
+        }
+        Err(self.setup_error(key, ServiceError::not_found("background job"), Some(agent)))
+    }
+
+    fn legacy_jobs(&mut self, limit: Option<usize>) -> impl Iterator<Item = (&Key, Lookup<'_>)> {
+        self.expire();
+        let running = self
             .active
             .iter()
-            .any(|slot| slot.key == *key && (slot.agent || slot.started.is_some()))
-        {
-            return Err(missing());
-        }
-        self.lookup(key)
-            .filter(|found| !matches!(found, Lookup::Complete(output) if output.agent))
-            .map(|found| snapshot(key.id.clone(), found))
-            .ok_or_else(|| self.setup_error(key, missing(), Some(false)))
+            .filter(|slot| slot.agent == Some(false))
+            .map(|slot| (&slot.key, Lookup::Running));
+        let ended = self
+            .results
+            .iter()
+            .filter(|(_, output)| !output.agent)
+            .map(|(key, output)| (key, Lookup::Complete(output)));
+        // A worker can still appear here after its admission slot returns.
+        let result_limit = limit.map_or(usize::MAX, |limit| {
+            limit.saturating_sub(running.clone().count())
+        });
+        let owner = (!self.closed()).then_some(self.owner);
+        running
+            .chain(ended.rev().take(result_limit))
+            .filter(move |(key, _)| Some(key.owner) == owner)
+    }
+
+    fn legacy_snapshot(&mut self, key: &Key) -> ServiceResult<BackgroundJob> {
+        let job = self
+            .legacy_jobs(None)
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, found)| snapshot(key.id.clone(), found));
+        job.map_or_else(|| self.unlisted(key, false), Ok)
     }
 
     fn agent_snapshot(&mut self, key: &Key, stop: bool) -> ServiceResult<BackgroundJob> {
         let missing = || ServiceError::not_found("background job");
-        if self.closed() || key.owner != self.owner {
+        if key.owner != self.owner {
             return Err(missing());
         }
+        if self.closed() {
+            return self.unlisted(key, true);
+        }
         if let Some(slot) = self.active.iter().find(|slot| slot.key == *key) {
-            if !slot.agent {
+            if slot.agent != Some(true) {
                 return Err(missing());
             }
             if stop {
@@ -1099,7 +1201,7 @@ impl Registry {
             Some(Lookup::Complete(output)) if output.agent => {
                 Ok(snapshot(key.id.clone(), Lookup::Complete(output)))
             }
-            _ => Err(self.setup_error(key, missing(), Some(true))),
+            _ => self.unlisted(key, true),
         }
     }
 
@@ -1126,7 +1228,7 @@ impl Registry {
                     };
                     slot.started = None;
                     if let Ok(agent) = result {
-                        slot.agent = agent;
+                        slot.agent = Some(agent);
                         return Poll::Ready((slot.key.clone(), None));
                     }
                 }
@@ -1179,7 +1281,7 @@ impl Registry {
                         .results
                         .partition_point(|row| row.1.expires <= output.expires);
                     self.results.insert(index, (key.clone(), output));
-                    if self.results.len() > 16 {
+                    if self.results.len() > RESULT_LIMIT {
                         self.results.pop_front();
                     }
                     self.expire();
@@ -1273,8 +1375,8 @@ impl Record {
 
     async fn persist(&self, data: serde_json::Value) {
         let command = self.apply(data);
-        let deadline = Instant::now() + Duration::from_secs(5);
         let mut result = self.store.write(command.clone()).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
         let retry = async {
             while let Err(error) = result {
                 tracing::warn!(%error, job = %self.key.id, "could not save background job state");
@@ -1405,24 +1507,23 @@ async fn shutdown_for(
             None => "closed",
         },
     });
-    let result = child.shutdown(ShutdownLadder::default()).await;
-    let prior_exit = match &result {
-        Ok(outcome) if outcome.stage == ShutdownStage::AlreadyExited => {
+    let mut stopped_running = false;
+    let stop = || {
+        stopped_running = true;
+        if let Some((record, reason)) = record.zip(reason) {
+            let _ = record.cause.set((reason, cause.as_ref().ok().copied()));
+        }
+    };
+    let result = child.shutdown_with(ShutdownLadder::default(), stop).await;
+    if let Ok(outcome) = result {
+        if !stopped_running {
             return Ok(Status::Exit(outcome.kind()));
         }
-        Err(fleet_proc::ProcError::ReapTimeout { stage, .. }) => {
-            *stage == ShutdownStage::AlreadyExited
-        }
-        _ => false,
-    };
-    if !prior_exit && let Some((record, reason)) = record.zip(reason) {
-        let _ = record.cause.set((reason, cause.as_ref().ok().copied()));
-    }
-    if result.is_err() {
+    } else {
         let Ok(Ok(exit)) = timeout(Duration::from_millis(250), child.wait()).await else {
             return Ok(Status::ReapUnconfirmed);
         };
-        if prior_exit {
+        if !stopped_running {
             return Ok(Status::Exit(exit.into()));
         }
     }
@@ -1490,18 +1591,25 @@ impl From<Status> for JobStatus {
     }
 }
 
-fn snapshot(id: String, found: Lookup<'_>) -> BackgroundJob {
-    let output = match found {
-        Lookup::Complete(output) => Some(output),
-        Lookup::Running => None,
-    };
-    let status = output.map_or(JobStatus::Running, |out| {
-        out.pending
+fn job_status(found: Lookup<'_>) -> JobStatus {
+    match found {
+        Lookup::Running => JobStatus::Running,
+        Lookup::Unproven => JobStatus::ReapUnconfirmed,
+        Lookup::Complete(out) => out
+            .pending
             .as_deref()
             .and_then(Record::confirmed)
             .unwrap_or(out.status)
-            .into()
-    });
+            .into(),
+    }
+}
+
+fn snapshot(id: String, found: Lookup<'_>) -> BackgroundJob {
+    let status = job_status(found);
+    let output = match found {
+        Lookup::Complete(output) => Some(output),
+        Lookup::Running | Lookup::Unproven => None,
+    };
     let output = output.filter(|_| status != JobStatus::ReapUnconfirmed);
     BackgroundJob {
         id,
@@ -1545,6 +1653,7 @@ impl SessionManager {
             Some(guard),
             None,
             true,
+            None,
         );
         let _ = Box::pin(wake).await;
     }

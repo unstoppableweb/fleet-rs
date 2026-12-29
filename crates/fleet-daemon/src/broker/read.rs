@@ -532,7 +532,7 @@ impl Inner {
             None => String::new(),
         };
         // The first line of such an excerpt is about the answer. The second says how to read it.
-        if result.reason.as_deref() == Some("background_wait_timeout") && !text.is_empty() {
+        if result.status == DelegationStatus::Failed && !text.is_empty() {
             out["note"] = json!(result.excerpt.lines().next());
         }
         let offset = args.offset.unwrap_or(0);

@@ -531,12 +531,12 @@ impl HarnessSession for ClaudeSession {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    async fn close(&self, _mode: CloseMode) -> Result<NativeRef, HarnessError> {
+    async fn close(&self, mode: CloseMode) -> Result<NativeRef, HarnessError> {
         // The process exits and the conversation stays resumable from its
         // transcript for both modes; there is nothing to release for `Park`
         // beyond the process itself. The exit is reported as `Exited`.
         match tokio::time::timeout(CALL_BUDGET, self.link.cmd_tx.reserve()).await {
-            Ok(Ok(permit)) => permit.send(Cmd::Close),
+            Ok(Ok(permit)) => permit.send(Cmd::Close(mode)),
             // The engine is already gone: closing twice is harmless.
             Ok(Err(_)) => return Ok(self.native_ref()),
             // The engine is wedged (for example the daemon stopped draining

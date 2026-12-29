@@ -120,6 +120,16 @@ fn json<T: Serialize>(value: &T) -> String {
 
 #[test]
 fn background_job_result_round_trips_privately() {
+    let list = r#"{"kind":"list"}"#;
+    assert_eq!(
+        json(&serde_json::from_str::<request::BackgroundAction>(list).unwrap()),
+        list
+    );
+    let rows = r#"{"type":"background_jobs","data":[{"id":"job","status":"running"}]}"#;
+    assert_eq!(
+        json(&serde_json::from_str::<ResponseBody>(rows).unwrap()),
+        rows
+    );
     let command = request::BackgroundCommand::Start {
         argv: vec!["make".into()],
         cwd: "/work".into(),

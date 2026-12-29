@@ -298,6 +298,27 @@ impl Inner {
         }
 
         let project = self.ready_project(project_id).await?;
+        #[cfg(windows)]
+        {
+            let (wt, ps, sl) = (
+                self.deps.paths.worktrees.clone(),
+                project.slug.clone(),
+                slug.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                let p = wt.join(ps.as_str());
+                let c = std::fs::canonicalize(&p)
+                    .unwrap_or_else(|_| std::fs::canonicalize(&wt).unwrap_or(wt).join(ps.as_str()));
+                if let Some(s) = &sl {
+                    fleet_git::git_path_arg(&c.join(s.as_str())).map_err(map_git)?;
+                } else {
+                    pick_auto_slug(&c)?;
+                }
+                ServiceResult::Ok(())
+            })
+            .await
+            .map_err(|e| ServiceError::internal(format!("preflight worktree path: {e}")))??;
+        }
         self.ensure_watcher(&project).await;
         if let Some(b) = &branch {
             self.check_branch(b).await?;
@@ -1187,6 +1208,7 @@ impl Inner {
             self.publish_group_removals(change);
         }
         drop(order);
+        self.end_mail(row.id).await;
         if empty {
             // No worktrees left: stop watching so the mirror can be deleted
             // (a live watcher would recreate its `worktrees/` directory).
@@ -1792,10 +1814,13 @@ mod win_path_tests {
         ctx.meta.idempotency_key = Some(key.into());
         let err = k
             .worktrees
-            .create(&ctx, pid, None, None, None)
+            .create(&ctx, pid, None, None, Some("no-such-base-ref".into()))
             .await
             .unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidRequest, "{err}");
+        assert!(
+            err.code == ErrorCode::InvalidRequest && err.message.contains("200"),
+            "{err}"
+        );
         assert!(
             !k.deps.paths.worktrees.join("demo").exists(),
             "refused path must not create parent directory"

@@ -61,6 +61,8 @@ enum NativeProof {
 pub(super) struct RecoveryAttempts {
     live: Mutex<HashMap<OperationId, Weak<()>>>,
     proof: Mutex<BTreeMap<OperationId, (NativeKey, NativeProof)>>,
+    /// What an earlier run left open, until its processes are proven gone.
+    earlier: Mutex<Vec<(NativeKey, OperationId, OperationKind)>>,
 }
 
 impl RecoveryAttempts {
@@ -285,6 +287,11 @@ impl Journal {
                         OperationState::Pending => {
                             "ACP native session has an unconfirmed lifecycle operation".into()
                         }
+                        // Only a Close gets here settled. Its retry is the way out.
+                        OperationState::Failed {
+                            reason,
+                            settled: true,
+                        } => format!("{reason}. Stop this session, then send the message again."),
                         OperationState::Failed { reason, .. } => reason,
                     };
                     return Err(StoreError::Refused(message));
@@ -404,13 +411,17 @@ impl Journal {
 }
 
 /// A settled failure left no native work, so the next Restore replaces it, as
-/// the start-up recovery does. A failed Close stays for its own retry.
+/// the start-up recovery does. A failed Close stays for its own retry. A
+/// detach asks nothing of the agent, so its failure needs no proof.
 fn clears_on_restore(operation: &acp_lifecycle::Operation) -> bool {
-    operation.kind != OperationKind::Close
-        && matches!(
-            operation.state,
-            OperationState::Failed { settled: true, .. }
-        )
+    let OperationState::Failed { settled, .. } = operation.state else {
+        return false;
+    };
+    match operation.kind {
+        OperationKind::Close => false,
+        OperationKind::Detach => true,
+        OperationKind::Restore | OperationKind::Fork => settled,
+    }
 }
 
 fn unavailable(error: StoreError) -> HarnessError {
@@ -733,8 +744,12 @@ impl AcpJournal for Journal {
         } else {
             change
         };
-        self.store.write(write).await.map_err(unavailable)?;
-        Ok(())
+        let begun = self.store.write(write).await.map_err(unavailable);
+        if begun.is_err() && kind == OperationKind::Restore {
+            // It says what stands in the way, and the way out.
+            self.check_clear(session).await?;
+        }
+        begun.map(drop)
     }
 
     async fn not_dispatched(
@@ -828,12 +843,15 @@ impl AcpJournal for Journal {
         let outcome = result.map_err(failure);
         let success = outcome.is_ok();
         let command = if let Some(mut row) = self.draft.clone() {
-            row.state = match &outcome {
-                Ok(()) => SessionState::Stopped,
-                Err(error) => SessionState::Failed {
-                    reason: error.reason.clone(),
-                },
-            };
+            // A second Stop keeps the first failure and its reason.
+            if !matches!(row.state, SessionState::Failed { .. }) {
+                row.state = match &outcome {
+                    Ok(()) => SessionState::Stopped,
+                    Err(error) => SessionState::Failed {
+                        reason: error.reason.clone(),
+                    },
+                };
+            }
             row.last_active_at = Timestamp::now();
             WriteCmd::FinishAcpClose {
                 key: key.clone(),
@@ -1380,6 +1398,65 @@ impl Env {
         }
         if exhausted {
             *cursor = None;
+        }
+        Ok(())
+    }
+
+    /// Notes what an earlier run left open, before this run begins an attempt.
+    /// A fork keeps its own receipt rules.
+    pub(super) async fn note_earlier_acp(&self) -> ServiceResult<()> {
+        let open = self
+            .store()
+            .read(|conn| acp_lifecycle::list_operations(conn, None, NonZeroU32::MAX))
+            .await?;
+        *self.acp_attempts.earlier.lock() = open
+            .into_iter()
+            .map(|(key, record)| (key, record.operation))
+            .filter(|(_, operation)| {
+                operation.kind != OperationKind::Fork
+                    && !matches!(
+                        operation.state,
+                        OperationState::Failed { settled: true, .. }
+                    )
+            })
+            .map(|(key, operation)| (key, operation.attempt, operation.kind))
+            .collect();
+        Ok(())
+    }
+
+    /// Settles what [`Self::note_earlier_acp`] noted. Only for a caller with
+    /// proof that every process of the earlier run is gone: then none of this
+    /// work can be in flight. A refusal means that the attempt is no longer the
+    /// recorded one, so nothing is left to settle.
+    pub(super) async fn settle_earlier_acp(&self) -> ServiceResult<()> {
+        let earlier = self.acp_attempts.earlier.lock().clone();
+        for (key, attempt, kind) in earlier {
+            // Still Pending unless the sweep came first. The second change takes both.
+            let closed =
+                (kind == OperationKind::Close).then_some(OperationChange::RecoverAbandoned {
+                    attempt,
+                    restored: false,
+                    closed: true,
+                });
+            let settled = OperationChange::Reconcile {
+                attempt,
+                proof: Reconciliation::Settled,
+            };
+            for change in closed.into_iter().chain([settled]) {
+                let key = key.clone();
+                match self
+                    .store()
+                    .write(WriteCmd::ChangeAcpOperation { key, change })
+                    .await
+                {
+                    Ok(_) | Err(StoreError::Refused(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            self.acp_attempts
+                .earlier
+                .lock()
+                .retain(|(_, noted, _)| *noted != attempt);
         }
         Ok(())
     }

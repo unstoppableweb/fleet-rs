@@ -113,6 +113,8 @@ pub(super) struct OpenParams {
     pub(super) session: Session,
     /// Whether the row is new (counts toward `total`).
     pub(super) is_new: bool,
+    /// `None` = not a creation.
+    pub(super) creation: Option<super::actor::Creation>,
     pub(super) existing_acp: Option<Arc<super::acp::ExistingOpen>>,
     pub(super) acp_launch: Option<Arc<super::acp::DelegatedOpen>>,
     pub(super) acp_deadline: Option<tokio::time::Instant>,
@@ -271,6 +273,7 @@ async fn open_session_inner(
         origin,
         mut session,
         is_new,
+        creation,
         existing_acp,
         acp_launch,
         acp_deadline,
@@ -341,7 +344,8 @@ async fn open_session_inner(
 
     // 1. Record and announce `Starting` before any process exists.
     let previous = (!is_new).then(|| session.state.clone());
-    let was_stopped = previous == Some(SessionState::Stopped);
+    let was_failed = matches!(previous, Some(SessionState::Failed { .. }));
+    let was_stopped = was_failed || previous == Some(SessionState::Stopped);
     let reopen_guard = launch_guard.as_ref().filter(|_| !is_new);
     let writer_reopen = if !is_new && let Some(hooks) = env.hooks() {
         env.check_reopen_guard(reopen_guard).await?;
@@ -353,7 +357,9 @@ async fn open_session_inner(
         OnFailure::KeepExisting
     } else if guarded_new {
         OnFailure::GuardedNew
-    } else if !is_new && uses_acp_journal && resume.is_some() && handoff.is_none() && !is_fork {
+    } else if was_failed
+        || !is_new && uses_acp_journal && resume.is_some() && handoff.is_none() && !is_fork
+    {
         restore_prior_state(previous.clone(), on_failure)
     } else if was_stopped && reopen_guard.is_some() {
         OnFailure::Restop
@@ -421,7 +427,8 @@ async fn open_session_inner(
             &mut emitter,
             previous.clone(),
             is_new,
-            false,
+            // Stored as failed until it is open: a crash must not leave it parked.
+            was_failed,
         )
         .await
     {
@@ -527,7 +534,7 @@ async fn open_session_inner(
                 &env,
                 handoff.map_or(session, |_| starting.clone()),
                 emitter,
-                if !on_failure.needs_published_row() && (was_stopped || stopped) {
+                if !on_failure.needs_published_row() && !was_failed && (was_stopped || stopped) {
                     OnFailure::Restop
                 } else {
                     on_failure
@@ -1160,6 +1167,8 @@ async fn open_session_inner(
             copied.last_turn = fork.last_turn;
             let attempt = &fork.attempt;
             copied.native = handle.native_ref();
+            // Fleet can end before the mode is decided. The change to `Idle` writes the mode.
+            copied.permission_mode = creation.map_or(session.permission_mode, |new| new.strictest);
             let acp = if uses_acp_journal {
                 Some(
                     attempt
@@ -1238,6 +1247,7 @@ async fn open_session_inner(
                 }
             };
             attempt.release_holds(&env);
+            copied.permission_mode = session.permission_mode;
             session = copied;
             #[cfg(feature = "test-support")]
             if !env.fork_restore_pause.released(attempt.source, ()).await {
@@ -1457,6 +1467,7 @@ async fn open_session_inner(
         actor_owner,
         focus_originals,
         startup: Startup {
+            creation,
             notices,
             first_turn,
             ready: ready_tx,
@@ -1495,7 +1506,7 @@ async fn open_session_inner(
     #[cfg(not(any(test, feature = "test-support")))]
     drop(task);
     let ready = if is_fork {
-        tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        tokio::time::timeout(Duration::from_secs(60), ready_rx)
             .await
             .map_err(|_| {
                 ServiceError::unavailable("the fork was registered but its actor is still starting")
@@ -1529,12 +1540,12 @@ async fn open_session_inner(
     // A removed or closing session is not opened again; a turn that
     // announces its refusal says so while the actor still runs.
     let reopen = if removed || env.is_closing() {
-        if reopen.as_ref().is_some_and(|turn| turn.announce_failure)
+        if let Some(turn) = reopen.as_ref().filter(|turn| turn.announce_failure)
             && let Err(e) = &first_turn
         {
             let _ = live
                 .call(|reply| Command::Notice {
-                    notice: Box::new(initial_prompt_failed(e)),
+                    notice: Box::new(initial_prompt_failed(e, &turn.preflight_input)),
                     reply: Some(reply),
                 })
                 .await;
@@ -1550,6 +1561,10 @@ async fn open_session_inner(
     } else {
         first_turn
     };
+    #[cfg(test)]
+    if removed {
+        env.starting_gate.pause(live.id).await;
+    }
     if removed || env.is_closing() {
         // Shutdown (or a forced worktree removal) began while this session
         // was opening: do not leave an orphan behind it.
@@ -1584,6 +1599,10 @@ async fn open_session_inner(
         } else {
             let _ = close.await;
         }
+    }
+    // What this open was in the way of asks again now, whoever still waits for the open.
+    if let Some(hooks) = env.hooks() {
+        hooks.claim_released(live.id);
     }
     Ok(Opened {
         live,
@@ -1959,6 +1978,7 @@ mod origin_tests {
                         origin,
                         session,
                         is_new: true,
+                        creation: None,
                         existing_acp: None,
                         acp_launch: None,
                         acp_deadline: None,

@@ -18,9 +18,10 @@ use crate::{Cursor, Page, Paged, Result, Store, StoreError, WriteCmd};
 mod recovery;
 pub use recovery::RestartFence;
 pub use recovery::{
-    SettlementCommit, commit_broker_settlement, commit_settlement, process_recovery_page,
-    process_recovery_write, recover_generations, recover_generations_after_restart,
+    SettlementCommit, StuckRun, commit_broker_settlement, commit_settlement, process_recovery_page,
+    process_recovery_write, recover_generations, recover_generations_after_restart, stuck_run,
 };
+pub use recovery::{open_turn_processes, owner_process};
 
 const PAGE_SIZE: u32 = 256;
 const OPERATION_BUDGET: Duration = Duration::from_secs(30);

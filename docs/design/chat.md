@@ -364,7 +364,8 @@ Highlight and cost:
 neutral surface (never tinted), the `NeedsYou` glyph, the tool and what it wants
 ("Bash wants permission to run a command"), the input in a `CodeBlock`, an
 optional one-line message field, then one button per offered option in the
-daemon's order. `Allow once` is the one `Primary`; `Always allow` is
+daemon's order; an option with a label of more than 40 bytes goes last and
+wraps. `Allow once` is the one `Primary`; `Always allow` is
 `Secondary`; denials are `GhostDestructive`. The message goes to the agent with
 a denial. While a request is pending the composer is disabled and says why
 (a proposed plan excepted: see the plan card).
@@ -529,6 +530,9 @@ and actions at the right.
   turn (the header menu's **Resume** brings it back without sending anything). A
   stopped session that cannot resume, a failed or starting one, or one
   awaiting approval, disables the input and states the reason in its place.
+- A failed session whose conversation is known has **Resume** in its **Session
+  failed** notice, beside the reason. It opens the agent again and sends
+  nothing. It is not a Retry: the failed turn does not run again.
 - A message is held in the box (read-only) from Send until the daemon answers.
   An acceptance empties the box; a refusal leaves the text for another try and
   shows the daemon's reason as the page's failure `Notice`. Nothing typed is
@@ -636,7 +640,7 @@ session menu
 [Puzzle]  Edit plugins    the plugins & skills panel
 ─────────
 [Pause]   Park            off unless the session is live
-  or [Play] Resume        in Park's place while the session is stopped
+  or [Play] Resume        in Park's place while the session is stopped or failed
 ─────────
 [Square]  Stop            destructive; off unless live or parked
 [Network] Stop tree       destructive; only for a session with delegates

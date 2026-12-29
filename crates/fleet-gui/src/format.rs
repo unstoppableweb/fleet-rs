@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use fleet_core::Timestamp;
+pub use fleet_core::approval::int;
 use fleet_core::background::{BackgroundKind, BackgroundTask};
 
 use crate::clock::until_next_step;
@@ -14,20 +15,6 @@ const SECOND_MS: u64 = 1_000;
 const MINUTE_MS: u64 = 60 * SECOND_MS;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
-
-/// `1234567` -> `"1,234,567"`.
-#[must_use]
-pub fn int(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
 
 /// `1 background task`, `3 background tasks`.
 #[must_use]

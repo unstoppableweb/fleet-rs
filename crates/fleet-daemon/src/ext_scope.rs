@@ -640,6 +640,7 @@ impl Drop for CallerGone {
 
 #[derive(Debug)]
 struct Running {
+    backoff: Arc<queue::Backoff>,
     last: Instant,
     attempt: Arc<Attempt>,
     worker: Worker,
@@ -691,6 +692,9 @@ impl Dispatch {
                 cause,
                 may_have_run: false,
             });
+            if cause != End::Stopped {
+                running.backoff.failed(&running.attempt);
+            }
             *slot = None;
         }
     }
@@ -812,6 +816,10 @@ impl Dispatch {
         if let Some(reason) = attempt.failure.get() {
             return Err(reason.clone());
         }
+        let backoff = &job.kernel.queue().backoff;
+        if backoff.blocked(&attempt) {
+            return Err(WorkerError::Busy);
+        }
         let approval = &call.scope.approval;
         if let Some(old) = slot
             .take_if(|old| old.attempt.id != approval.id || old.attempt.digest != approval.digest)
@@ -839,9 +847,18 @@ impl Dispatch {
                     if !matches!(reason, WorkerError::Busy | WorkerError::Denied { .. }) {
                         let _ = attempt.failure.set(reason.clone());
                     }
+                    let failed = match reason {
+                        WorkerError::Start | WorkerError::Refused(_) => true,
+                        WorkerError::Ended { cause, .. } => *cause != End::Stopped,
+                        _ => false,
+                    };
+                    if failed && !job.kernel.deps.shutdown.is_cancelled() {
+                        backoff.failed(&attempt);
+                    }
                 })?;
             self.watch_end(&worker);
             slot.insert(Running {
+                backoff: Arc::clone(backoff),
                 last: Instant::now(),
                 attempt,
                 worker,
@@ -853,6 +870,12 @@ impl Dispatch {
         } else {
             self.exchange(running, caller, key, &request).await
         };
+        if result
+            .as_ref()
+            .is_ok_and(|reply| reply["error"] != "protocol")
+        {
+            backoff.clear(&running.attempt);
+        }
         running.last = Instant::now();
         Self::remove_ended(&mut slot);
         result
