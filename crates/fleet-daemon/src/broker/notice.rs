@@ -1064,7 +1064,9 @@ impl Inner {
                     return Delivery::Held;
                 }
             } else {
-                st.drop_reports(parent, entries);
+                if self.delivery.get().is_none() {
+                    st.drop_reports(parent, entries);
+                }
                 return Delivery::Held;
             }
             wake_attempt
@@ -1314,11 +1316,9 @@ impl Inner {
             }
             ReportSteerOutcome::HeldForProviderEnd
             | ReportSteerOutcome::Resolved(steer::Resolution::Released) => {
-                let mut st = self.state.lock();
-                if let Some(batch) = st.notices_in(parent, life) {
+                // After a reopen the store decides. It had this release before the reopen read it.
+                if let Some(batch) = self.state.lock().notices_in(parent, life) {
                     batch.restore(entries);
-                } else {
-                    st.drop_reports(parent, entries);
                 }
                 if result == ReportSteerOutcome::HeldForProviderEnd {
                     Delivery::Later
@@ -2299,7 +2299,7 @@ impl Claim {
                 if remove {
                     st.notices.remove(&self.session);
                 }
-                if stale {
+                if stale && inner.delivery.get().is_none() {
                     st.drop_reports(self.session, entries.iter().cloned());
                 }
                 if inner.delivery.get().is_some()
@@ -2479,6 +2479,7 @@ impl TurnClaim for Claim {
                     Err(ServiceError::conflict("report input was not accepted").not_sent())
                 }
                 cutover::InputCommit::Refused(reason) => {
+                    tracing::warn!(session = %parent, %reason, reports = self.entries.len(), "the store refused a turn; its reports wait again");
                     #[cfg(test)]
                     self.inner
                         .gates
