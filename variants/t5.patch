@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index c2a42d3..83f3a9c 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -8099,7 +8099,6 @@ impl Actor {
+         if self.norm.turn().is_none() {
+             return false;
+         }
+-        self.note_prompt_work();
+         self.norm.note_other_output();
+         let turns = &mut *self.shared.turns.lock();
+         let before_cap = Self::count_permissions(turns, 1, &mut self.out);

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index c2a42d3..9ba2249 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -8662,7 +8662,7 @@ impl Actor {
+             } else {
+                 HarnessEvent::InputSettled {
+                     echo,
+-                    item: taken.then_some(echo),
++                    item: result.is_ok().then_some(echo),
+                 }
+             };
+             if self.sink.send(receipt).await.is_err() {
