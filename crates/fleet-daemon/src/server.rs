@@ -1369,47 +1369,54 @@ impl WinStartOwner {
         self.res.as_deref_mut().and_then(|r| r.listener.as_mut())
     }
     async fn close_listener(&mut self) -> Result<FilesGuard> {
-        let res = self.res.take().ok_or_else(Self::missing)?;
-        let slot = Arc::new(parking_lot::Mutex::new(Some(res)));
-        let worker_slot = Arc::clone(&slot);
-        let e = |err: std::io::Error| ServerError::io("close pipe", Path::new("run"), err);
-        let spawn_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let task = move || {
-                let mut res = worker_slot.lock().take()?;
-                if let Some(mut l) = res.listener.take() {
+        self.close_listener_with(CLOSE_HANDOFF_LIMIT, win_pipe::CLOSE_WAIT_LIMIT, || {})
+            .await
+    }
+    async fn close_listener_with(
+        &mut self,
+        handoff: Duration,
+        wait: Duration,
+        after_take: impl FnOnce() + Send + 'static,
+    ) -> Result<FilesGuard> {
+        if let Some(mut l) = self.res_mut()?.listener.take() {
+            l.close_handles();
+            let slot = Arc::new(parking_lot::Mutex::new(Some(l)));
+            let worker_slot = Arc::clone(&slot);
+            let spawn_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let task = move || {
+                    let Some(mut l) = worker_slot.lock().take() else {
+                        return;
+                    };
+                    after_take();
                     l.close_blocking(true);
+                };
+                #[cfg(test)]
+                let task = win_tests::maybe_retain_and_panic(task);
+                tokio::task::spawn_blocking(task)
+            }));
+            match spawn_res {
+                Ok(mut jh) => match tokio::time::timeout(handoff, &mut jh).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        let _ = slot.lock().take();
+                    }
+                    Err(_) => {
+                        if slot.lock().take().is_none()
+                            && tokio::time::timeout(wait, jh).await.is_err()
+                        {
+                            tracing::warn!("named pipe close poll timed out");
+                        }
+                    }
+                },
+                Err(_) => {
+                    let _ = slot.lock().take();
                 }
-                res.files.take()
-            };
-            #[cfg(test)]
-            let task = win_tests::maybe_retain_and_panic(task);
-            tokio::task::spawn_blocking(task)
-        }));
-        let finish_inline = || {
-            slot.lock().take().and_then(|mut res| {
-                if let Some(mut l) = res.listener.take() {
-                    l.close_blocking(false);
-                }
-                res.files.take()
-            })
-        };
-        let Ok(mut jh) = spawn_res else {
-            return finish_inline().ok_or_else(Self::missing);
-        };
-        match tokio::time::timeout(CLOSE_HANDOFF_LIMIT, &mut jh).await {
-            Ok(Ok(files)) => files.ok_or_else(Self::missing),
-            Ok(Err(err)) => finish_inline().ok_or_else(|| e(std::io::Error::other(err))),
-            Err(_) => {
-                if let Some(files) = finish_inline() {
-                    return Ok(files);
-                }
-                tokio::time::timeout(win_pipe::CLOSE_WAIT_LIMIT, jh)
-                    .await
-                    .map_err(|err| e(std::io::Error::other(err)))?
-                    .map_err(|err| e(std::io::Error::other(err)))?
-                    .ok_or_else(Self::missing)
             }
         }
+        self.res
+            .take()
+            .and_then(|mut res| res.files.take())
+            .ok_or_else(Self::missing)
     }
     fn missing() -> ServerError {
         let e = std::io::Error::other("missing");
@@ -3154,5 +3161,40 @@ mod win_tests {
         assert!(ret5.lock().is_some() && !win_pipe::probe_pipe_is_live(&pipe5).unwrap());
         drop(ret5.lock().take());
         drop(got_files);
+        // 6. close_listener keeps FilesGuard/InstanceLock with caller if poll worker times out.
+        let d6 = crate::test_tempdir::tempdir().unwrap();
+        let pa6 = crate::config::Paths::new(d6.path());
+        let lock6 = InstanceLock::acquire(&pa6).await.unwrap();
+        let pipe6 = win_pipe::generate_pipe_path();
+        let lis6 = win_pipe::WinPipeListener::bind(pipe6.clone()).unwrap();
+        let files6 = FilesGuard {
+            socket: pipe6.clone(),
+            discovery: pa6.discovery.clone(),
+            mcp_token: pa6.mcp_token.clone(),
+            discovery_id: None,
+            lock: lock6,
+        };
+        let mut own6 = WinStartOwner::for_run(lis6, files6);
+        let ((taken_tx, taken_rx), (rel_tx, rel_rx)) = (
+            std::sync::mpsc::sync_channel(1),
+            std::sync::mpsc::sync_channel(1),
+        );
+        let got6 = own6
+            .close_listener_with(
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+                move || {
+                    let _ = taken_tx.send(());
+                    let _ = rel_rx.recv_timeout(wait);
+                },
+            )
+            .await
+            .unwrap();
+        assert!(taken_rx.recv_timeout(wait).is_ok());
+        assert!(!win_pipe::probe_pipe_is_live(&pipe6).unwrap());
+        assert!(InstanceLock::acquire(&pa6).await.is_err());
+        let _ = rel_tx.send(());
+        drop(got6);
+        assert!(InstanceLock::acquire(&pa6).await.is_ok());
     }
 }

@@ -768,10 +768,10 @@ fn probe_pipe_is_live_until(path: &Path, deadline: Option<Instant>) -> io::Resul
                 let wait_ms = match deadline {
                     Some(dl) => {
                         let rem = dl.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
+                        if rem < Duration::from_millis(1) {
                             return Err(busy());
                         }
-                        u32::try_from(rem.as_millis()).unwrap_or(20).clamp(1, 20)
+                        u32::try_from(rem.as_millis()).unwrap_or(20).min(20)
                     }
                     None => 20,
                 };
@@ -1602,10 +1602,11 @@ mod tests {
         let sd3 = OwnerOnlySd::for_user_ace("A;;GA").unwrap();
         let _srv3 = mk_pipe(&pipe3, &sd3).unwrap();
         let _cli3 = ClientOptions::new().open(&pipe3).unwrap();
-        let tb = Instant::now();
-        let busy_err =
-            probe_pipe_is_live_until(&pipe3, Some(tb + Duration::from_millis(30))).unwrap_err();
-        assert_eq!(busy_err.kind(), K::WouldBlock);
-        assert!(tb.elapsed() < CLOSE_WAIT_LIMIT);
+        for off in [Duration::ZERO, Duration::from_micros(500)] {
+            let tb = Instant::now();
+            let busy_err = probe_pipe_is_live_until(&pipe3, Some(tb + off)).unwrap_err();
+            assert_eq!(busy_err.kind(), K::WouldBlock);
+            assert!(tb.elapsed() < Duration::from_millis(50));
+        }
     }
 }
