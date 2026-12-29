@@ -35,7 +35,7 @@ pub use ops::AttachmentSweepSummary;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 use std::io::Write as _;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -49,7 +49,7 @@ use fleet_core::attachment::{
     Attachment, AttachmentRequest, MAX_FILE_BYTES, MAX_MESSAGE_BYTES, MAX_NAME_BYTES,
     MAX_PER_MESSAGE, SNIFF_BYTES, Size, classify, disk_name,
 };
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 use fleet_core::attachment::{MAX_STAGED_BYTES, MAX_STAGED_PER_SESSION};
 use fleet_core::event::{ContentBlock, TurnInput};
 use fleet_core::file_lock::FileLock;
@@ -115,7 +115,7 @@ pub struct Attachments {
     home: PathBuf,
     creates: std::sync::Arc<KeyedLocks>,
     /// One upload at a time for each session, or two of them pass the limit together.
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     uploads: Arc<KeyedLocks>,
     pub(crate) sweep_requested: Arc<tokio::sync::Notify>,
     #[cfg(feature = "test-support")]
@@ -292,7 +292,7 @@ impl Attachments {
             root: paths.attachments.clone(),
             home: paths.home.clone(),
             creates: std::sync::Arc::default(),
-            #[cfg(any(unix, test))]
+            #[cfg(any(unix, windows, test))]
             uploads: Arc::default(),
             sweep_requested: Arc::default(),
             #[cfg(feature = "test-support")]
@@ -526,12 +526,6 @@ impl Attachments {
         hide_diagnostics: bool,
         receiver: Option<ReferenceReceiver>,
     ) -> ServiceResult<Resolved> {
-        #[cfg(windows)]
-        if !input.attachments.is_empty() {
-            return Err(ServiceError::unsupported(
-                "attachment delivery is unavailable on this platform",
-            ));
-        }
         refuse_forged(&input)?;
         if input.attachments.is_empty() {
             self.reference_blocks(&input, receiver, false).await?;
@@ -542,7 +536,7 @@ impl Attachments {
         }
         #[cfg(windows)]
         reject_unc_requests(&input.attachments)?;
-        if !cfg!(unix) {
+        if !cfg!(any(unix, windows)) {
             return Err(ServiceError::unsupported(
                 "attachment delivery is unavailable on this platform",
             ));
@@ -931,7 +925,7 @@ impl Attachments {
     /// [`fleet_core::attachment::MAX_STAGED_PER_SESSION`] unsent uploads,
     /// `Internal` when the folder cannot be written.
     #[cfg_attr(
-        not(unix),
+        not(any(unix, windows)),
         expect(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
@@ -944,18 +938,18 @@ impl Attachments {
         name: String,
         data: Vec<u8>,
     ) -> ServiceResult<StagedAttachment> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (session, name, data);
             Err(ServiceError::unsupported(
                 "attachment staging is unavailable on this platform",
             ))
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         self.stage_local(session, name, data).await
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     async fn stage_local(
         &self,
         session: SessionId,
@@ -1037,7 +1031,7 @@ impl Attachments {
         if matches!(&send, Some(files) if files.is_empty()) {
             return Ok(None);
         }
-        if !cfg!(unix) && send.is_some() {
+        if !cfg!(any(unix, windows)) && send.is_some() {
             return Err(ServiceError::unsupported(
                 "attachment delivery is unavailable on this platform",
             ));
@@ -1780,6 +1774,10 @@ mod tests {
         assert_eq!(missing.message, "staged upload gone: note");
         let (session_hits, path_hits) = store.access_counts();
         assert!(session_hits > 0 && path_hits > 0);
+        store
+            .stage(session, "up.txt".into(), b"s".to_vec())
+            .await
+            .unwrap();
     }
 
     #[cfg(unix)]
@@ -2159,15 +2157,14 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn windows_stage_request_returns_unsupported() {
+    async fn windows_stage_request_succeeds() {
         let (base, session) = (tempfile::tempdir().unwrap(), SessionId::new());
         let store = Attachments::new(&Paths::new(base.path()));
-        let err = store
+        let up = store
             .stage(session, "up.txt".into(), b"s".to_vec())
             .await
-            .unwrap_err();
-        assert_eq!(err.code, fleet_protocol::ErrorCode::Unsupported);
-        assert!(!store.session_dir(session).exists());
+            .unwrap();
+        assert_eq!(fs::read(&up.path).unwrap(), b"s");
     }
 
     #[tokio::test]
@@ -2268,16 +2265,8 @@ mod tests {
                 drop(Directory::session(base.path(), session).unwrap());
             }
             assert_eq!(
-                store
-                    .stage(session, "up.txt".into(), b"s".to_vec())
-                    .await
-                    .unwrap_err()
-                    .code,
-                fleet_protocol::ErrorCode::Unsupported
-            );
-            assert_eq!(
                 store.resolve(session, input()).await.unwrap_err().code,
-                fleet_protocol::ErrorCode::Unsupported
+                fleet_protocol::ErrorCode::InvalidRequest
             );
             assert_eq!(
                 store
@@ -2285,7 +2274,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .code,
-                fleet_protocol::ErrorCode::Unsupported
+                fleet_protocol::ErrorCode::InvalidRequest
             );
             assert_eq!(
                 store
@@ -2293,8 +2282,28 @@ mod tests {
                     .await
                     .unwrap_err()
                     .code,
-                fleet_protocol::ErrorCode::Unsupported
+                fleet_protocol::ErrorCode::InvalidRequest
             );
+            for raw in [r"\\.\NUL", r"C:\work\CON"] {
+                let d = AttachmentRequest::new(raw);
+                let ti = TurnInput::text("u").with_attachments(vec![d.clone()]);
+                assert_eq!(
+                    store
+                        .resolve_with_privacy(session, ti, true, None)
+                        .await
+                        .unwrap_err()
+                        .code,
+                    fleet_protocol::ErrorCode::InvalidRequest
+                );
+                assert_eq!(
+                    store
+                        .staged_uploads(session, Some(vec![d]))
+                        .await
+                        .unwrap_err()
+                        .code,
+                    fleet_protocol::ErrorCode::InvalidRequest
+                );
+            }
             assert_eq!(store.access_counts(), (0, 0));
             if attempt == 0 {
                 assert!(!store.session_dir(session).exists());
@@ -2318,7 +2327,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .code,
-                fleet_protocol::ErrorCode::Unsupported
+                fleet_protocol::ErrorCode::InvalidRequest
             );
         }
         assert!(
@@ -2345,6 +2354,10 @@ mod tests {
         );
         let (session_hits, path_hits) = store.access_counts();
         assert!(session_hits > 0 && path_hits > 0);
+        store
+            .stage(session, "up.txt".into(), b"s".to_vec())
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
