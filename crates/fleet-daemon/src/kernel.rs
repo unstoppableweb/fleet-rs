@@ -3542,7 +3542,6 @@ impl Kernel {
     async fn stop_for_force(
         &self,
         id: WorktreeId,
-        end_mail: bool,
         admission: Option<(&crate::reach::Reach, &Caller)>,
     ) -> ServiceResult<ClearWorktreeDraining> {
         self.sessions.check_worktree(id, admission).await?;
@@ -3550,9 +3549,6 @@ impl Kernel {
         let worktrees = Arc::clone(&self.worktrees);
         let draining = ClearWorktreeDraining { worktrees, id };
         let compared = self.sessions.check_worktree(id, admission).await?;
-        if end_mail {
-            self.broker.settle_worktree_mail(id, true).await?;
-        }
         self.sessions.stop_in_worktree(id, compared).await?;
         Ok(draining)
     }
@@ -3589,7 +3585,7 @@ impl Kernel {
             if !matches!(&row.state, WorktreeState::Ready) {
                 return Err(ServiceError::conflict("worktree is not ready"));
             }
-            let _draining = Box::pin(self.stop_for_force(id, false, admission)).await?;
+            let _draining = Box::pin(self.stop_for_force(id, admission)).await?;
             return self
                 .worktrees
                 .recycle_keyed(key, id, recyclable, force)
@@ -3632,7 +3628,7 @@ impl Kernel {
             if !matches!(&row.state, WorktreeState::Ready) && !failed_reuse {
                 return Err(ServiceError::conflict("worktree is not ready"));
             }
-            let _draining = self.stop_for_force(id, false, admission).await?;
+            let _draining = self.stop_for_force(id, admission).await?;
             let entry = self.worktrees.reuse(ctx, origin, req).await?;
             self.sessions.acp_binding_released();
             return Ok(entry);
@@ -3669,7 +3665,7 @@ impl Kernel {
         }
         let mut draining = None;
         if force {
-            draining = Some(Box::pin(self.stop_for_force(id, true, admission)).await?);
+            draining = Some(Box::pin(self.stop_for_force(id, admission)).await?);
         }
         let warning = self.worktrees.remove(id, force).await?;
         drop(draining);
@@ -3706,7 +3702,7 @@ impl Kernel {
             self.sessions.acp_binding_released();
             return Ok(());
         }
-        let _draining = Box::pin(self.stop_for_force(id, false, admission)).await?;
+        let _draining = Box::pin(self.stop_for_force(id, admission)).await?;
         self.worktrees.detach(id, true).await?;
         self.sessions.acp_binding_released();
         Ok(())

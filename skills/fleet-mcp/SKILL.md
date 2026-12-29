@@ -617,7 +617,7 @@ Destructive (confirm with the user first):
   waiting peer messages and uncommitted work.
   With `force`, a session of that worktree with a higher permission mode than yours refuses the
   call, also a parked, stopped or closed one. Nothing changes, unless the answer says that the worktree
-  stays and gives a number of stopped sessions: then waiting peer messages are gone, too. The same holds for
+  stays and gives a number of stopped sessions: then background jobs there have ended, too. Messages for the others still wait. The same holds for
   `fleet_worktree_recycle` and `fleet_worktree_reuse`. The answer names the session: ask the person.
   Your own delegates do not count. When a session is starting there, try again.
   Without `force`, a file that Git ignores directly in the main folder refuses. Ignored files in

@@ -5650,8 +5650,9 @@ updates instead:
   a removal, a recycle and a detach get `unavailable` without a time to try
   again: `not_found` would clear the record of a cut turn before a message
   fails. Draining also fences new broker
-  mail. Without force, held mail refuses removal. With force, the kernel
-  discards held mail and releases its queue charge before stopping sessions.
+  mail. Without force, held mail refuses removal. With force, it waits until the
+  row is gone, so a refused or failed removal leaves it. The stop of a live
+  session ends its own mail, as each stop does.
   When a removal, a reuse or a detach has taken the row of a worktree out of the
   index, Fleet ends the mail that still waits for its sessions and tells each
   sender (`end_mail`). Three cases are not covered: a removal whose row could not
@@ -5715,15 +5716,18 @@ updates instead:
   live in the project.
   A forced removal, recycle, reuse or detach that an agent asks for first compares
   the agent with each session of the worktree, in any state, found by its worktree ID
-  or by its stored checkout (`check_worktree`): with the mode that a live harness runs,
+  or by its stored checkout (`check_worktree`). An early record has neither. Then its
+  folder counts, in a worktree of fleet that is not newer than the session. Compared is
+  the mode that a live harness runs,
   else with the mode of the row. The agent's own delegates are free, as with
   `fleet_delegate_stop`. The compare runs before the drain and again after it, when no
-  session can come in. A refusal there changes nothing. A lease without a row
-  is a session that starts: the agent is told to try again. Before
-  each round of closes the live sessions are compared once more, because no lock
-  holds their mode. If that refuses, the worktree stays, but waiting peer messages
-  have ended, and the answer counts the sessions that Fleet closed before. The person and fleetd are not compared. Without force no session
-  is stopped, and no compare runs.
+  session can come in. Each compare reads the rights of the agent one time. A refusal
+  there changes nothing. A lease without a row
+  is a session that starts: the agent is told to try again. No lock holds the mode of a
+  live session, so all are compared once more before each round of closes, and each one
+  in its actor directly before it closes. If that refuses, the worktree stays. The jobs in
+  it have ended by then, and the answer counts the sessions that closed. The person and
+  fleetd are not compared. Without force no session is stopped, and no compare runs.
   `CreateWorktree` with the name of an existing branch that has no checkout
   reattaches it (`worktree add <path> <branch>`).
 - **Worktree reuse** (`worktree.reuse`; why: syspolicyd scans every newly

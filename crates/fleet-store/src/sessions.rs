@@ -186,10 +186,13 @@ pub fn list(conn: &Connection, filter: &SessionFilter, page: &Page) -> Result<Pa
 }
 
 /// Every session of `worktree`, in any state and also hidden: bound to it, or started by
-/// directory in its checkout (`$.checkout`, only on rows without a worktree).
+/// directory in it. A row from before 2026-11-12 has no `$.checkout`: its folder and age decide.
 pub fn in_worktree(conn: &Connection, worktree: WorktreeId) -> Result<Vec<SessionId>> {
-    let sql = "SELECT id FROM sessions WHERE worktree_id = ?1 UNION ALL SELECT id FROM sessions \
-        WHERE worktree_id IS NULL AND json_extract(data, '$.checkout') = ?2";
+    let sql = "SELECT id FROM sessions WHERE worktree_id = ?1 UNION ALL \
+        SELECT s.id FROM sessions s, worktrees w WHERE s.worktree_id IS NULL AND w.id = ?1 \
+        AND (json_extract(s.data, '$.checkout') = ?2 OR json_extract(s.data, '$.checkout') IS NULL \
+        AND w.origin = 'owned' AND w.created_at <= s.created_at \
+        AND instr(json_extract(s.data, '$.cwd') || '/', json_extract(w.data, '$.path') || '/') = 1)";
     let params = vec![blob(worktree.as_bytes()), worktree.to_string().into()];
     query_rows(conn, sql, params, |row| {
         Ok(SessionId::from_uuid(row.get(0)?))

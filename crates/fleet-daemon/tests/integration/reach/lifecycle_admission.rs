@@ -1694,15 +1694,26 @@ async fn a_refused_forced_removal_changes_nothing() {
     for (case, ways) in [
         ("owned", &owned[..]),
         ("by directory", &owned[..]),
+        ("by directory, early", &owned[..1]),
         ("attached", &attached[..]),
     ] {
         let tree = trees.tree(case == "attached").await;
         let lower = trees.member(tree.id, PermissionMode::Ask).await;
-        let higher = if case == "by directory" {
+        let higher = if case.starts_with("by directory") {
             let mut req = fixture.rig.request(PermissionMode::FullAccess);
             req.cwd = Some(tree.path.clone());
-            let made = sessions.create(&RequestCtx::internal(), req).await;
-            made.unwrap()
+            let ctx = RequestCtx::internal();
+            let mut row = sessions.create(&ctx, req).await.unwrap();
+            if case.ends_with("early") {
+                // As Fleet stored it before it recorded the checkout. A reopen does not add it.
+                sessions.park(row.id).await.unwrap();
+                (row.state, row.checkout) = (SessionState::Parked, None);
+                let write = fleet_store::WriteCmd::UpsertSession(row.clone());
+                fixture.rig.kernel.deps.store.write(write).await.unwrap();
+                let opened = sessions.resume(&ctx, row.id, StopScope::Session);
+                opened.await.unwrap();
+            }
+            row
         } else {
             trees.member(tree.id, PermissionMode::FullAccess).await
         };
@@ -1764,6 +1775,45 @@ async fn a_forced_removal_compares_again_before_it_stops_a_session() {
     assert_tree_refusal(&fixture, refused, higher.id).await;
     let parked = &SessionState::Parked;
     trees.assert_unchanged(&tree, &higher, parked).await;
+
+    // In the close itself: one session closes, one does not, and a message waits.
+    let (kernel, probe) = (&fixture.rig.kernel, &fixture.probe);
+    let id = trees.tree(false).await.id;
+    let raised = trees.member(id, PermissionMode::Ask).await.id;
+    let parked = trees.member(id, PermissionMode::Ask).await.id;
+    trees.member(id, PermissionMode::Ask).await;
+    sessions.park(parked).await.unwrap();
+    let mail = serde_json::json!({"to": parked, "message": "note", "wake": false});
+    let ctx = fleet_harness::tools::ToolCallCtx::default();
+    let host = kernel.broker.tool_host(owner.id);
+    let sent = host.call(ctx, "fleet_send_message", mail).await;
+    assert!(!sent.is_error, "{}", sent.text);
+    let mut req = fixture.rig.request(PermissionMode::Ask);
+    (req.harness.kind, req.harness.agent) = (HarnessKind::Acp, Some("synthetic".into()));
+    (req.cwd, req.worktree) = (None, Some(id));
+    let stays = sessions.create(&RequestCtx::internal(), req).await;
+    probe.reject_close.store(true, SeqCst);
+    probe.gate_acp.store(true, SeqCst);
+    probe.close_gate.release.notify_one();
+    let (reached, go) = sessions.close_pauses().tree_stop.arm(raised);
+    send(&mut agent.io, trees.forced("remove_worktree", id)).await;
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    let report = HarnessEvent::PermissionMode(PermissionMode::AcceptEdits);
+    probe.sink(raised).send(report).await.unwrap();
+    fixture.mode(raised, PermissionMode::AcceptEdits).await;
+    go.send(()).unwrap();
+    let mut refused = result(&mut agent.io).await.unwrap_err();
+    let start = "The worktree stays, 1 sessions stopped. ";
+    refused.message = refused.message.strip_prefix(start).unwrap().to_owned();
+    assert_refusal(refused, raised, "ask", "accept_edits");
+    probe.gate_acp.store(false, SeqCst);
+    for id in [raised, stays.unwrap().id] {
+        sessions.stop(id).await.unwrap();
+    }
+    let plain = RequestBody::RemoveWorktree { id, force: false };
+    let waits = kernel.handle(&RequestCtx::internal(), plain).await;
+    let waits = waits.unwrap_err().message;
+    assert!(waits.contains("has a message waiting"), "{waits}");
     fixture.finish().await;
 }
 
