@@ -399,6 +399,47 @@ async fn open_acp_lifecycle_kernel(
     claude_fails: &Arc<AtomicBool>,
     resume: AcpFixtureResume,
 ) -> Arc<Kernel> {
+    let (drivers, supervisor) = acp_lifecycle_drivers(cwd, log, claude_fails, resume);
+    fleet_daemon::test_support::open(
+        Paths::new(home),
+        DaemonConfig::default(),
+        drivers,
+        supervisor,
+    )
+    .await
+    .unwrap()
+}
+
+/// Starts the daemon again as `fleetd` does, with what its sweep found.
+async fn reopen_acp_after_sweep(rig: &mut Rig, sweep: &fleet_proc::SweepReport) {
+    let paths = Paths::new(rig.home.path());
+    let instance = fleet_daemon::server::InstanceLock::acquire(&paths)
+        .await
+        .unwrap();
+    let (drivers, supervisor) =
+        acp_lifecycle_drivers(rig.cwd.path(), &rig.log, &rig.claude_fails, Resume);
+    rig.kernel = Kernel::open_after_sweep(
+        paths,
+        DaemonConfig {
+            vault_keys: fleet_daemon::secrets::sealed::VaultKeys::Ephemeral,
+            ..DaemonConfig::default()
+        },
+        drivers,
+        supervisor,
+        fleet_daemon::endpoints::RoutingConfig::default(),
+        sweep,
+        &instance,
+    )
+    .await
+    .unwrap();
+}
+
+fn acp_lifecycle_drivers(
+    cwd: &Path,
+    log: &Arc<Log>,
+    claude_fails: &Arc<AtomicBool>,
+    resume: AcpFixtureResume,
+) -> (DriverRegistry, Supervisor) {
     use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig, KnownAgentCaps};
 
     let script = r#"
@@ -542,14 +583,7 @@ async fn open_acp_lifecycle_kernel(
             fail_open: Arc::clone(claude_fails),
         }))
         .with(Arc::new(AcpDriver::new(config)));
-    fleet_daemon::test_support::open(
-        Paths::new(home),
-        DaemonConfig::default(),
-        drivers,
-        supervisor,
-    )
-    .await
-    .unwrap()
+    (drivers, supervisor)
 }
 
 async fn select_case(mode: AcpFixtureResume, case: &str, order: &str, error: &str) {
@@ -2234,6 +2268,148 @@ async fn acp_session_reopens_after_sign_in_without_a_restart() {
         let gone = "The agent does not list this conversation, so Fleet did not open it. Start a new session to go on.";
         assert_eq!(error, ServiceError::internal(gone).into());
     }
+    rig.kernel.shutdown().await;
+}
+
+/// Writes the attempt that a daemon leaves when it crashes after its begin.
+async fn begin_acp_attempt(
+    store: &fleet_store::Store,
+    id: SessionId,
+    kind: fleet_store::acp_lifecycle::OperationKind,
+) -> fleet_core::OperationId {
+    use fleet_store::acp_lifecycle::{OperationChange, OperationKind, binding};
+
+    let binding = store.read(move |conn| binding(conn, id)).await;
+    let binding = binding.unwrap().unwrap();
+    let attempt = fleet_core::OperationId::new();
+    let change = OperationChange::Begin {
+        session: id,
+        generation: Some(binding.generation),
+        attempt,
+        kind,
+        reply_deadline: (kind == OperationKind::Close).then_some(fleet_core::Timestamp(i64::MAX)),
+    };
+    let key = binding.key;
+    let write = fleet_store::WriteCmd::ChangeAcpOperation { key, change };
+    store.write(write).await.unwrap();
+    attempt
+}
+
+/// Ends the daemon, then leaves `kind` open as a crash does.
+async fn crash_in_acp_attempt(
+    rig: &Rig,
+    id: SessionId,
+    kind: fleet_store::acp_lifecycle::OperationKind,
+) -> fleet_core::OperationId {
+    rig.kernel.shutdown().await;
+    let db = Paths::new(rig.home.path()).db;
+    let store = fleet_store::Store::open(db, fleet_store::StoreConfig::default()).unwrap();
+    let attempt = begin_acp_attempt(&store, id, kind).await;
+    store.close().await.unwrap();
+    attempt
+}
+
+/// A sweep that cannot prove the processes of the earlier run gone.
+fn unproven_sweep() -> fleet_proc::SweepReport {
+    fleet_proc::SweepReport {
+        registry_problem: Some("fixture: a process may still run".into()),
+        ..fleet_proc::SweepReport::default()
+    }
+}
+
+/// Fleet crashed while it reopened a session, or while it waited for the
+/// answer to a Stop. The end of every process of that run is the proof. It is
+/// known at the start (before the sweep of attempts), or later (after it).
+#[tokio::test]
+async fn a_crash_in_an_acp_reopen_or_stop_does_not_shut_the_conversation() {
+    use fleet_store::acp_lifecycle::OperationKind::{Close, Restore};
+
+    for (kind, gone_at_start) in [
+        (Restore, true),
+        (Restore, false),
+        (Close, true),
+        (Close, false),
+    ] {
+        let case = format!("{kind:?}, all gone at the start: {gone_at_start}");
+        let mut rig = acp_lifecycle_rig(Resume).await;
+        let id = parked_acp_fixture(&rig).await;
+        crash_in_acp_attempt(&rig, id, kind).await;
+        if gone_at_start {
+            reopen_acp_after_sweep(&mut rig, &fleet_proc::SweepReport::default()).await;
+        } else {
+            reopen_acp_after_sweep(&mut rig, &unproven_sweep()).await;
+            rig.kernel.sessions.sweep_abandoned_acp_for_test().await;
+            let early = rig.turn(id, "too early").await;
+            assert!(early.is_err(), "{case}: opened without proof");
+            let gone = fleet_proc::SweepReport::default();
+            rig.kernel.reconcile_leftover_owners(&gone).await.unwrap();
+        }
+        if kind == Close {
+            let error = rig.turn(id, "before the Stop").await.unwrap_err();
+            assert!(
+                error.message.contains("Stop this session"),
+                "{case}: {error}"
+            );
+            let stopped = rig.kernel.sessions.stop(id).await;
+            assert!(stopped.is_ok(), "{case}: {stopped:?}");
+        }
+        let sent = rig.turn(id, "hello again").await;
+        assert!(sent.is_ok(), "{case}: {sent:?}");
+        let closes = std::fs::read_to_string(rig.cwd.path().join("close-requests"));
+        assert_eq!(
+            closes.unwrap_or_default().lines().count(),
+            usize::from(kind == Close),
+            "{case}: only the Stop asks the agent to close"
+        );
+        rig.kernel.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn the_end_of_an_earlier_run_settles_only_what_that_run_left() {
+    use fleet_store::acp_lifecycle::{OperationKind, OperationState, operation_by_attempt};
+
+    let mut rig = acp_lifecycle_rig(Resume).await;
+    let forked = parked_acp_fixture(&rig).await;
+    let current = parked_acp_fixture(&rig).await;
+    let fork = crash_in_acp_attempt(&rig, forked, OperationKind::Fork).await;
+    reopen_acp_after_sweep(&mut rig, &unproven_sweep()).await;
+    let store = &rig.kernel.deps.store;
+    let restore = begin_acp_attempt(store, current, OperationKind::Restore).await;
+    let gone = fleet_proc::SweepReport::default();
+    rig.kernel.reconcile_leftover_owners(&gone).await.unwrap();
+    for (what, attempt) in [("a fork", fork), ("an attempt of this run", restore)] {
+        let kept = store.read(move |conn| operation_by_attempt(conn, attempt));
+        let kept = kept.await.unwrap();
+        assert!(
+            kept.is_some_and(|(_, record)| !matches!(
+                record.operation.state,
+                OperationState::Failed { settled: true, .. }
+            )),
+            "{what} was settled without its own proof"
+        );
+    }
+    rig.kernel.shutdown().await;
+}
+
+/// A detach asks nothing of the agent: also a failed one with no proof does
+/// not shut the conversation.
+#[tokio::test]
+async fn a_failed_acp_detach_does_not_shut_the_conversation() {
+    use fleet_store::acp_lifecycle::{OperationKind, OperationState, operation_by_attempt};
+
+    let rig = acp_lifecycle_rig(Resume).await;
+    let id = parked_acp_fixture(&rig).await;
+    let store = &rig.kernel.deps.store;
+    let attempt = begin_acp_attempt(store, id, OperationKind::Detach).await;
+    rig.kernel.sessions.sweep_abandoned_acp_for_test().await;
+    let left = store.read(move |conn| operation_by_attempt(conn, attempt));
+    let (_, left) = left.await.unwrap().unwrap();
+    assert!(matches!(
+        left.operation.state,
+        OperationState::Failed { settled: false, .. }
+    ));
+    rig.turn(id, "hello again").await.unwrap();
     rig.kernel.shutdown().await;
 }
 
