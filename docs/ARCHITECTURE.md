@@ -10704,15 +10704,18 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     Set the guard at turn end before broker processing. Release it at turn start,
     wait expiry or session close. Show only live tasks.
     Expiry fails the wait once with `background_wait_timeout`. The session continues.
-    The failed result keeps the answer of the delegate's last turn, if that turn
-    completed with one. It can be a turn that the agent started itself. The actor
+    Each failed end of a run keeps the answer of the last turn that ended, if that
+    turn completed with one (`settlement_record`): after the hour, and also after a
+    dead session, a turn that did not start or a report that was lost. A stopped run
+    keeps none. It can be a turn that the agent started itself. The actor
     chooses the answer and gives it to the broker at each turn end (`Run::answer`),
     or, if the session closes at that time, after the close (`Actor::tell_own_end`),
     so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
     over, which item is the last complete answer (`WAIT_OVER`) and that it may be
     not final; and how to read it. The first line always says "may be not final":
     most often something is still open at the hour (see below). But the hour can also
-    run out during the last own turn, or after a turn that failed.
+    run out after a turn that failed. After another failed end the note says that a
+    later turn can be without an answer.
     `fleet_delegate_output` gives it as `note`. Without such an answer, and after a
     restart of Fleet, the result has only the reason.
     *The close after an own turn.* A turn that the agent starts itself has no slot
@@ -10735,13 +10738,20 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
 
     The row of the session reads idle before the hook gives the answer of a next turn.
     So the look first asks the actor (`actor_step`) and waits for its word.
-    If the store refuses the end because a next own turn runs, it says so
-    (`SettlementCommit::OwnTurn`). The run waits again at once, and its hour starts at
-    this refusal. The end is not repeated: only the look after that turn closes the run,
-    with the answer of that turn. If that turn fails, is interrupted or gives no answer,
-    the run stays open for the rest of the hour. An end that the store refuses for
-    another reason, a failed end and a stop are repeated.
-    At the close, the session is released from its wait for a next turn, so it can park.
+    If the hour runs out during an own turn that then completes with an answer, the
+    look goes first. If the run is still open after it and got no new hour, the wait fails.
+    If a next own turn started after the end began, the store refuses the end, also when
+    that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
+    order of the version 7 IDs, which holds inside one process. An old mark with an ID
+    from the future does not count: the clock was set back while Fleet was off.
+    The run waits again at once, and its hour starts at this refusal. The end is not
+    repeated: only the look after that turn closes the run, with the answer of that turn.
+    If that turn fails, is interrupted or gives no answer, the run stays open for the rest
+    of the hour. An end that the store refuses for another reason, a failed end and a stop
+    are repeated.
+    When a run has ended, in each way, its session no longer stays for a turn after the
+    last job, so it can park. While a wait is open the session keeps this hold, also
+    when a release of an earlier end arrives late.
     The look at stuck runs and this close never end one run two times. A run that only
     waits is not stuck, and both act under the state lock, only if no end has begun.
     A turn that the agent starts after the close belongs to no run. Its text is only
