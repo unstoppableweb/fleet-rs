@@ -6168,6 +6168,26 @@ async fn forced_worktree_removal_releases_peer_mail_capacity() {
     rig.kernel.shutdown().await;
 }
 
+/// The caller counts with the lowest mode, and the parked recipient has a higher one.
+#[tokio::test]
+async fn a_refused_forced_removal_keeps_waiting_mail() {
+    let (rig, sender, recipient) = removal_mail_rig().await;
+    assert!(!send_removal_mail(&rig, sender, recipient).await.is_error);
+    let (ctx, id) = (RequestCtx::internal(), rig.worktree);
+    let body = RequestBody::RemoveWorktree { id, force: true };
+    let caller = crate::ctx::Caller::Unverified {
+        conflicting_session_evidence: true,
+    };
+    let kernel = &rig.kernel;
+    let removal = kernel.handle_with_create_id(&ctx, body, None, Some(&caller), None);
+    let refused = removal.await.unwrap_err();
+    assert_eq!(refused.code, fleet_protocol::ErrorCode::Unauthorized);
+    rig.person_writes(recipient, "go on").await;
+    let texts = rig.user_texts(recipient).await;
+    assert!(texts.last().unwrap().contains("held note"));
+    rig.kernel.shutdown().await;
+}
+
 /// A message waits when the worktree of its recipient goes away: its sender is told one time.
 #[cfg(feature = "test-support")]
 async fn the_worktree_goes(way: &str) {
@@ -9063,7 +9083,7 @@ async fn stop_tree_with_rowless_launch(
         let worktree = rig.worktree;
         let plain = tokio::spawn(async move {
             if force {
-                sessions.stop_in_worktree(worktree).await.map(|_| ())
+                sessions.stop_in_worktree(worktree, None).await.map(|_| ())
             } else {
                 sessions.stop(root).await
             }
@@ -14005,7 +14025,7 @@ async fn cutover_tree_stop_ends_a_start_that_began_while_its_root_closed() {
             seen.await.unwrap();
             let go = force.then_some(go);
             if force {
-                tokio::spawn(async move { other.stop_in_worktree(worktree).await });
+                tokio::spawn(async move { other.stop_in_worktree(worktree, None).await });
             }
             closing.await.unwrap();
             drop(go);

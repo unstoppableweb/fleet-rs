@@ -1147,6 +1147,10 @@ fleet wt detach app/app-hotfix           # stop tracking; files stay put
   If a person replaced the checkout by a link, `--force` can name programs of the folder that the link shows.
   If a session has a peer message waiting, open it and start a turn to receive the message.
   `--force` discards waiting peer messages and can discard uncommitted work. Confirm with the user first.
+  An agent cannot force `wt rm`, `wt recycle`, `wt new --reuse` or `wt detach` when a session of that
+  worktree has a higher permission mode than its own, also a parked, stopped or closed one. The answer
+  names the session, and nothing changes. Ask the person. Your own delegates do not count. When the
+  answer says that a session is starting there, try again. The person is not compared.
   After a daemon stop, a create that Git finished becomes `Ready`, and a removal ends if its checkout
   is missing. Every other case is `failed` with the path in its reason. After a crash, first make
   sure that no Git still works in that folder, and look into it. Move files that you want to
@@ -1304,7 +1308,8 @@ fleet wt recycle app/fix-x --undo                            # take the mark bac
   is refused (`conflict`) without it. `--force` stops its sessions and permits discarding its
   changes. A `failed` worktree is taken only if its own reuse failed and nothing is left in it, also
   no ignored file. Look into the folder before you use `--force`: it deletes the files. Never use it on
-  a worktree that another person or agent used, without their word. A named reuse never falls back to a new worktree. Give the project
+  a worktree that another person or agent used, without their word. `--force` needs a named worktree,
+  also from the person, and also through MCP: the answer names the folder that it would have taken. A named reuse never falls back to a new worktree. Give the project
   before `--reuse`, since `--reuse` takes an optional worktree after it. `--slug` and `--no-wait`
   cannot be combined with `--reuse`.
 - On Unix, every process whose working directory or executable is inside the checkout is stopped

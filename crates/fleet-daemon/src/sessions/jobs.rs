@@ -320,6 +320,13 @@ impl Pool {
         }
     }
 
+    /// The jobs of the sessions in `worktree`. Each one holds a lease, also without exit proof.
+    pub(super) fn count_in(&self, worktree: WorktreeId) -> usize {
+        let owners = self.owners.lock();
+        let here = owners.values().filter(|s| s.worktree == Some(worktree));
+        here.map(|seat| seat.jobs.len()).sum()
+    }
+
     pub(super) async fn stop_in_worktree(&self, worktree: WorktreeId) {
         let mut senders = Vec::new();
         for seat in self.owners.lock().values() {

@@ -1390,7 +1390,7 @@ async fn review3_forced_removal_during_reopen_does_not_erase_acceptance() {
         .await
         .unwrap()
         .unwrap();
-    let removal = kernel.sessions.stop_in_worktree(entry.worktree.id);
+    let removal = kernel.sessions.stop_in_worktree(entry.worktree.id, None);
     tokio::pin!(removal);
     assert!(futures::poll!(&mut removal).is_pending());
     dispatch.send(()).unwrap();

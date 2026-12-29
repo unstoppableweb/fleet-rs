@@ -100,6 +100,7 @@ mod settings;
 mod source_use;
 mod tabs;
 mod tree;
+use tree::Compared;
 mod turn_signal;
 mod usage;
 
@@ -2728,14 +2729,14 @@ impl SessionManager {
     /// Covers every stage: sessions still queued for admission are cancelled,
     /// sessions whose harness is opening are stopped as soon as the open
     /// returns, live ones are closed. Returns how many live sessions were
-    /// closed.
+    /// closed. A caller in `by` is compared again directly before each close.
     ///
     /// # Errors
     ///
     /// `Unavailable` if sessions still hold the checkout after the budget
     /// (150 s, a little more than the open timeout).
-    pub async fn stop_in_worktree(&self, worktree: WorktreeId) -> ServiceResult<usize> {
-        self.env.stop_in_worktree(worktree).await
+    pub async fn stop_in_worktree(&self, id: WorktreeId, by: Compared) -> ServiceResult<usize> {
+        self.env.stop_in_worktree(id, by).await
     }
 
     pub(crate) async fn clear_removed_worktree_usage(

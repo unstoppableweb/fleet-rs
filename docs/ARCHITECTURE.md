@@ -5713,6 +5713,17 @@ updates instead:
   returns — waits for the leases to clear, and only then removes; if it fails
   the draining mark is cleared. `RemoveProject` is refused while sessions are
   live in the project.
+  A forced removal, recycle, reuse or detach that an agent asks for first compares
+  the agent with each session of the worktree, in any state and also when it was
+  started by directory (`check_worktree`): with the mode that a live harness runs,
+  else with the mode of the row. The agent's own delegates are free, as with
+  `fleet_delegate_stop`. The compare runs before the drain, so a refusal changes
+  nothing, and again after it, when no session can come in. A lease without a row
+  is a session that starts: the agent is told to try again. Directly before each
+  close a live session is compared once more, because no lock holds its mode. If
+  that refuses, the worktree stays, and the answer counts the sessions that are
+  stopped by then. The person and fleetd are not compared. Without force no session
+  is stopped, and no compare runs.
   `CreateWorktree` with the name of an existing branch that has no checkout
   reattaches it (`worktree add <path> <branch>`).
 - **Worktree reuse** (`worktree.reuse`; why: syspolicyd scans every newly
@@ -5734,7 +5745,8 @@ updates instead:
      Concurrent reusers never get the same row. Without `force` the checkout
      must be recycled and unchanged since (`git status`): a named worktree that
      was never recycled is refused, so its processes and ignored files are not
-     destroyed on nobody's say-so. One edited after recycling, or with an ignored
+     destroyed on nobody's say-so. `force` needs a named worktree, also from the
+     person: the refusal names the folder that it would have taken. One edited after recycling, or with an ignored
      file directly in it, is refused (the automatic pick skips it and takes the next).
   3. Ownership proof: the path is canonical, `.git` leads to this row's admin
      dir in the project mirror, and that admin dir leads back. Then a

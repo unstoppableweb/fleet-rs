@@ -19,14 +19,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use fleet_core::SessionId;
+use fleet_core::{SessionId, WorktreeId};
 use fleet_harness::CloseMode;
 use fleet_store::sessions::{self, TreeNode};
 use futures::stream::{self, StreamExt as _};
 
 use super::actor::{CallError, ClosePolicy, Command};
-use super::env::Env;
 use super::ops::check_target;
+use super::{SessionManager, env::Env};
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
 use crate::reach::{CallerAuthority, Reach};
@@ -37,6 +37,9 @@ pub(super) const MAX_TREE: usize = 8192;
 pub(super) const TREE_CONCURRENCY: usize = 16;
 /// Re-walks of the tree for sessions that appeared during a stop.
 const MAX_ROUNDS: usize = 4;
+
+/// A caller that is compared, and its own delegates, which are free. `None`: nothing to compare.
+pub(super) type Compared = Option<(CallerAuthority, HashSet<SessionId>)>;
 
 pub(super) struct TreeStop {
     pub(super) started: tokio::time::Instant,
@@ -249,5 +252,42 @@ impl Env {
             }
             Err(CallError::Rejected(e) | CallError::Busy(e)) => Err(e),
         }
+    }
+}
+
+impl SessionManager {
+    /// Compares the caller with each session of `worktree`, in any state: the folder has their
+    /// work. The caller's own delegates are free, as with `fleet_delegate_stop`.
+    pub(crate) async fn check_worktree(
+        &self,
+        worktree: WorktreeId,
+        admission: Option<(&Reach, &Caller)>,
+    ) -> ServiceResult<Compared> {
+        let (env, Some((reach, caller))) = (&self.env, admission) else {
+            return Ok(None);
+        };
+        let auth = reach.authority(caller).await;
+        let read = move |conn: &_| sessions::in_worktree(conn, worktree);
+        let mut ids = env.store().read(read).await?;
+        // A new session has a lease before it has a row that can be compared.
+        let open = |id: &&SessionId| env.index.get(**id).is_some();
+        let known = ids.iter().filter(open).count() + env.jobs.count_in(worktree);
+        if env.worktrees.lease_count(worktree) as usize > known {
+            let text = "a session is starting in this worktree; try again";
+            return Err(ServiceError::conflict(text));
+        }
+        let mut own = HashSet::new();
+        if let Some(me) = caller.session().filter(|id| auth.tree.contains(id)) {
+            // Without this list each session is compared.
+            let below = env.subtree(*me).await.unwrap_or_default();
+            own.extend(below.iter().map(|node| node.id));
+        }
+        ids.retain(|id| !own.contains(id));
+        env.check_targets(admission, &ids).await?;
+        #[cfg(feature = "test-support")]
+        if let Some(me) = caller.session() {
+            env.close_pauses.tree_stop.pause(*me).await;
+        }
+        Ok(Some((auth, own)))
     }
 }

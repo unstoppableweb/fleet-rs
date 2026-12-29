@@ -847,6 +847,7 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
     assert!(rig.pool.blocking_job(owner).is_none());
     assert_eq!(rig.pool.slots.available_permits(), 63);
     assert_eq!(rig.pool.supervisor.live_count(), 1);
+    let here = WorktreeId::new();
     {
         let mut replacement = rig.pool.owners.lock();
         let seat = replacement.get_mut(&owner).unwrap();
@@ -865,7 +866,10 @@ async fn unresolved_wait_stops_blocking_park_but_keeps_capacity() {
                 failed: false,
             },
         );
+        seat.worktree = Some(here);
     }
+    // Also the one without exit proof: its lease stays, too.
+    assert_eq!(rig.pool.count_in(here), 2);
     tokio::time::resume();
     tokio::fs::write(gate, []).await.unwrap();
     let all = rig.pool.slots.acquire_many(64);

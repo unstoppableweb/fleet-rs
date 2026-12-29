@@ -420,6 +420,30 @@ async fn an_open_git_operation_stays_until_its_owner_ends_it() -> TestResult {
 
 /// A program saves files when Fleet stops it: the reset does not start. After
 /// that, a retry without force keeps all work and stops no process.
+/// Also for the person: the answer names the folder that it would have taken.
+#[tokio::test]
+async fn a_forced_reuse_without_a_name_is_refused() -> TestResult {
+    let env = Env::new(false, false).await?;
+    let project = env.project().await?.id;
+    let wt = env.worktree(project).await?;
+    env.kernel.worktrees.recycle(wt.id, true, false).await?;
+    std::fs::write(wt.path.join("README"), "mine")?;
+    let mut ctx = Env::ctx();
+    ctx.caller = fleet_daemon::ctx::Caller::Person;
+    let params = serde_json::json!({"project": project, "create_if_none": true, "force": true});
+    let forced = serde_json::json!({"method": "reuse_worktree", "params": params});
+    let forced = serde_json::from_value(forced)?;
+    let refused = env.kernel.handle(&ctx, forced).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    let path = wt.path.to_string_lossy();
+    assert!(refused.message.contains(&*path), "{refused}");
+    assert_eq!(std::fs::read_to_string(wt.path.join("README"))?, "mine");
+    // Not claimed any more, and still recycled.
+    let undone = env.kernel.worktrees.recycle(wt.id, false, false).await?;
+    assert_eq!(undone.worktree.recyclable_since, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn reuse_and_its_retry_keep_new_work() -> TestResult {
     let env = Env::new(false, false).await?;
