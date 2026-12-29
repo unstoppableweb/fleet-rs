@@ -1,0 +1,191 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 6fe5c03f3..e96b26395 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -776,8 +776,7 @@ impl SessionHooks for Hooks {
+             }
+             inner.resume_held(session);
+             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+-                // A run that is queued and had no turn does not take the answer of another one.
+-                run.answer = answer.filter(|_| run.turn.is_some());
++                run.answer = answer;
+                 inner.own_turn_ended(session, answer);
+                 run.notify_wake_undo();
+                 let proof = run.owned_wait?;
+@@ -794,15 +793,8 @@ impl SessionHooks for Hooks {
+                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
+                     return None;
+                 }
+-                let armed = wait.over && wait.phase == state::ExpiryPhase::Armed;
+-                if armed || wait.phase == state::ExpiryPhase::Deferred {
+-                    // The look decides first. As an armed wait it outlives a park and a reopen.
+-                    wait.over = answer.is_some();
+-                    wait.phase = if wait.over {
+-                        state::ExpiryPhase::Armed
+-                    } else {
+-                        state::ExpiryPhase::Deferred
+-                    };
++                if answer.is_some() && wait.phase == state::ExpiryPhase::Deferred {
++                    return None; // The look decides first.
+                 }
+                 wait.notify_expiry()
+             });
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index e64cfd700..66815d66a 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -86,8 +86,6 @@ pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn
+ const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
+ const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
+ const NOT_FINAL: &str = "It may be not final.\nRead it with fleet_delegate_output.";
+-/// The two lines about the answer have this room in a [`MAX_RESULT_EXCERPT`].
+-const ANSWER_LINES: usize = 192;
+ const LAST_ANSWER: &str = "The delegate's last complete answer is";
+ const LATER_TURN: &str = "The run failed after it: a later turn can be without an answer.\nRead it with fleet_delegate_output.";
+ const CAPACITY_COUNT: &str = "5 retries; 6 tries";
+@@ -408,9 +406,7 @@ impl Inner {
+         let State { runs, away, .. } = &mut *st;
+         let run = runs.get_mut(&ev.session)?;
+         let completed = matches!(ev.outcome, TurnOutcome::Completed);
+-        // A turn in the slot of a run belongs to it, also when the run had no turn yet.
+-        let ours = run.turn.is_some() || ev.owned.is_some_and(|end| run.matches_owner(end.key));
+-        run.answer = (ev.final_message).filter(|_| completed && ours);
++        run.answer = ev.final_message.filter(|_| completed);
+         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
+         if ev.background
+             && !ev.closing
+@@ -1148,7 +1144,6 @@ impl Inner {
+             epoch,
+             timer: timer.abort_handle(),
+             phase: ExpiryPhase::Armed,
+-            over: false,
+             proof: run.owned_wait,
+         });
+     }
+@@ -1385,16 +1380,11 @@ impl Inner {
+         let quiet = tokio::time::sleep(OWN_TURN_QUIET);
+         let inner = Arc::clone(self);
+         tokio::spawn(async move {
+-            let mut over = inner.deps.shutdown.run_until_cancelled(quiet).await;
++            let over = inner.deps.shutdown.run_until_cancelled(quiet).await;
+             #[cfg(test)]
+             let now = Some(tokio::time::Instant::now());
+             #[cfg(test)]
+             inner.gates.own_turn_asks.pause_with(child, now).await;
+-            // A session that opens or closes is looked at when that is over.
+-            while over.is_some() && inner.sessions.activity(child) == Activity::Settling {
+-                let next = tokio::time::sleep(REPORT_READ_RETRY_MAX);
+-                over = inner.deps.shutdown.run_until_cancelled(next).await;
+-            }
+             if let Some(item) = answer.filter(|_| over.is_some()) {
+                 let text = inner.excerpt_of(child, item).await;
+                 // The row reads idle before the hook of a next turn. The actor answers after it.
+@@ -1413,7 +1403,9 @@ impl Inner {
+                     && saved.status == DelegationStatus::Completed
+                 {
+                     (saved.item, saved.excerpt) = (Some(item), text);
+-                    let timer = (run.background_wait).take_if(|w| w.phase == ExpiryPhase::Armed);
++                    let timer = run.background_wait.take_if(|wait| {
++                        matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred)
++                    });
+                     if !own {
+                         inner.reconcile_parent_wait_locked(&mut st, child);
+                     } else if timer.is_some() {
+@@ -1426,13 +1418,12 @@ impl Inner {
+                 }
+                 // The hour ran out in that turn, and the run is still open: now the hour counts.
+                 if row.is_none_or(|row| !row.state.is_busy())
+-                    && let Some(run) = st.runs.get(&child)
++                    && let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling)
+                     && run.answer == Some(item)
+-                    && let Some(wait) = run.background_wait.as_ref().filter(|wait| wait.over)
++                    && let Some(wait) = &mut run.background_wait
++                    && let Some((proof, epoch)) = wait.notify_expiry()
+                 {
+-                    let (generation, epoch) = (run.rec.generation, wait.epoch);
+-                    drop(st);
+-                    inner.background_expired(child, generation, epoch);
++                    inner.spawn_due(child, epoch, Some(proof));
+                 }
+             }
+             #[cfg(test)]
+@@ -2662,8 +2653,7 @@ impl Inner {
+             && outcome.reason.as_deref() == Some("resume_failed")
+         {
+             let mut failed = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
+-            let ids = run.unresolved_delivery.iter().copied();
+-            failed.excerpt = steer::unresolved_detail(ids, ANSWER_LINES);
++            failed.excerpt = steer::unresolved_detail(run.unresolved_delivery.iter().copied());
+             failed
+         } else if outcome.status == DelegationStatus::Completed && !run.failed_reports.is_empty() {
+             Outcome::new(DelegationStatus::Failed, Some("storage_error".into()))
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index c1755ba08..de2afc4f7 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -494,8 +494,6 @@ pub(crate) struct BackgroundWait {
+     pub(crate) epoch: u64,
+     pub(crate) timer: tokio::task::AbortHandle,
+     pub(super) phase: ExpiryPhase,
+-    /// Its hour ran out in a turn of the agent, and the look after that turn decides first.
+-    pub(super) over: bool,
+     pub(super) proof: Option<crate::sessions::OwnedEnd>,
+ }
+ 
+diff --git a/crates/fleet-store/src/broker_delivery/steer.rs b/crates/fleet-store/src/broker_delivery/steer.rs
+index 571ebf2ab..1df1b384d 100644
+--- a/crates/fleet-store/src/broker_delivery/steer.rs
++++ b/crates/fleet-store/src/broker_delivery/steer.rs
+@@ -318,14 +318,13 @@ fn reserve(conn: &Connection, id: Identity, batch: &[GenerationId]) -> Result<()
+ }
+ 
+ /// Formats the exact report keys for a failed wait. The inspection view keeps
+-/// every key even when the settlement excerpt reaches its size limit. `kept` bytes stay free.
+-pub fn unresolved_detail(ids: impl IntoIterator<Item = (SessionId, u32)>, kept: usize) -> String {
++/// every key even when the settlement excerpt reaches its size limit.
++pub fn unresolved_detail(ids: impl IntoIterator<Item = (SessionId, u32)>) -> String {
+     const INSPECTION: &str = "See fleet_delegates status:delivery for the full list.";
+-    let limit = fleet_core::model::MAX_RESULT_EXCERPT - kept;
+     let mut detail = "Delivery unresolved; not retried. Exact IDs: ".to_owned();
+     for (child, generation) in ids {
+         let id = format!("{child} run {generation}; ");
+-        if detail.len() + id.len() + INSPECTION.len() > limit {
++        if detail.len() + id.len() + INSPECTION.len() > fleet_core::model::MAX_RESULT_EXCERPT {
+             break;
+         }
+         detail.push_str(&id);
+@@ -357,7 +356,7 @@ pub(super) fn unresolved_for_run(
+             |row| Ok((SessionId::from_uuid(row.get(0)?), row.get(1)?)),
+         )?
+         .collect::<rusqlite::Result<Vec<_>>>()?;
+-    Ok((!ids.is_empty()).then(|| unresolved_detail(ids, 0)))
++    Ok((!ids.is_empty()).then(|| unresolved_detail(ids)))
+ }
+ 
+ fn require_phase(conn: &Connection, id: Identity, expected: &str) -> Result<()> {
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index f124f2df5..e21f3a45e 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -10740,10 +10740,6 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     So the look first asks the actor (`actor_step`) and waits for its word.
+     If the hour runs out during an own turn that then completes with an answer, the
+     look goes first. If the run is still open after it and got no new hour, the wait fails.
+-    The wait keeps that its hour is over (`BackgroundWait::over`), also when the session
+-    parks or opens again before the look. The look waits until a reopen or a close is over.
+-    A run takes an answer only when it had a turn, or when the turn that ends used its
+-    slot: a turn that ends while the next run is still queued belongs to no run.
+     If a next own turn started after the end began, the store refuses the end, also when
+     that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
+     order of the version 7 IDs, which holds inside one process. An old mark with an ID
+@@ -10753,8 +10749,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     If that turn fails, is interrupted or gives no answer, the run stays open for the rest
+     of the hour. An end that the store refuses for another reason, a failed end and a stop
+     are repeated.
+-    When a run has ended and no follow-up continues it, its session no longer stays for a
+-    turn after the last job, so it can park. While a wait is open the session keeps this hold, also
++    When a run has ended, in each way, its session no longer stays for a turn after the
++    last job, so it can park. While a wait is open the session keeps this hold, also
+     when a release of an earlier end arrives late.
+     The look at stuck runs and this close never end one run two times. A run that only
+     waits is not stuck, and both act under the state lock, only if no end has begun.

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index e64cfd7..d09f603 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -409,7 +409,7 @@ impl Inner {
+         let run = runs.get_mut(&ev.session)?;
+         let completed = matches!(ev.outcome, TurnOutcome::Completed);
+         // A turn in the slot of a run belongs to it, also when the run had no turn yet.
+-        let ours = run.turn.is_some() || ev.owned.is_some_and(|end| run.matches_owner(end.key));
++        let ours = run.rec.generation > 0;
+         run.answer = (ev.final_message).filter(|_| completed && ours);
+         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
+         if ev.background

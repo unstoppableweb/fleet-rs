@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1513,7 +1513,7 @@
+             if let Some(wait) = &run.background_wait
+                 && let Some(proof) = wait.proof
+                 && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
+-                && !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying)
++                && (wait.over || !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying))
+             {
+                 run.background_wait = None;
+             }

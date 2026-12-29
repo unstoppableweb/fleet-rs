@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1430,7 +1430,7 @@
+                 {
+                     let (generation, epoch) = (run.rec.generation, wait.epoch);
+                     drop(st);
+-                    inner.background_expired(child, generation, epoch);
++                    tracing::trace!(%child, generation, epoch, "forgotten");
+                 }
+             }
+             #[cfg(test)]

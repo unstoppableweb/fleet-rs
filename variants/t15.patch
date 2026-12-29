@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1389,7 +1389,7 @@
+             #[cfg(test)]
+             inner.gates.own_turn_asks.pause_with(child, now).await;
+             // A session that opens or closes is looked at when that is over.
+-            while over.is_some() && inner.sessions.activity(child) == Activity::Settling {
++            while over.is_some() && inner.closing() {
+                 let next = tokio::time::sleep(REPORT_READ_RETRY_MAX);
+                 over = inner.deps.shutdown.run_until_cancelled(next).await;
+             }

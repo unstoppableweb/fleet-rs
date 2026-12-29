@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -89,7 +89,7 @@
+ /// The two lines about the answer have this room in a [`MAX_RESULT_EXCERPT`].
+ const ANSWER_LINES: usize = 192;
+ const LAST_ANSWER: &str = "The delegate's last complete answer is";
+-const LATER_TURN: &str = "The run failed after it: a later turn can be without an answer.\nRead it with fleet_delegate_output.";
++const LATER_TURN: &str = "The run failed after it: a later turn can be without an answer.";
+ const CAPACITY_COUNT: &str = "5 retries; 6 tries";
+ pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
+ 
