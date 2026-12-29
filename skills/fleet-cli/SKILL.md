@@ -1883,7 +1883,7 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   (`shell`, `agent`, `workflow`, or `other`). The marker adds one object with `kind: "other"`,
   `description: "background-cmd"`, an empty `id` and `started_at: 0`.
   Legacy `fleet bg` jobs do not add this marker.
-  `stale legacy owner` (`stale_legacy_owner: true` in JSON) means the daemon could not prove that this session's old execution ended. The fence keeps any delegate slot charged. Only a person can release it by running `fleet session stop <ses>` on that session; an agent's stop cannot release it.
+  `stale legacy owner` (`stale_legacy_owner: true` in JSON) means the daemon could not prove that this session's old execution ended. The fence keeps any delegate slot charged. Only a person can release it by running `fleet session stop <ses>` on that session; an agent's stop cannot release it. While Fleet sees the program of that execution run, the stop ends the session but returns an error with the program and its process number: when the program has ended, stop the session again.
 - An ACP Stop without a confirmed native close returns an error and keeps the
   session record. Follow the error's retry instructions; a process exiting
   does not by itself confirm the native close.

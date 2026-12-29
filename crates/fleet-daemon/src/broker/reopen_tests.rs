@@ -3020,7 +3020,7 @@ async fn mail_moves_without_wake(skip_event: bool, restart: bool) {
 #[tokio::test]
 async fn cutover_restart_clears_only_the_provider_turn_with_cessation_proof() {
     use fleet_core::event::{EventKind, Provenance};
-    use fleet_store::broker_delivery::{DispatchTransport, TransportProcess, owner_snapshot};
+    use fleet_store::broker_delivery::{DispatchTransport, owner_snapshot};
 
     tokio::time::timeout(WAIT, async {
         let rig = Rig::new().await;
@@ -3031,7 +3031,7 @@ async fn cutover_restart_clears_only_the_provider_turn_with_cessation_proof() {
         let ended_turn = TurnId::new();
         let missing_turn = TurnId::new();
         let surviving_turn = TurnId::new();
-        let process = TransportProcess { pid: 51, start_time: 12 };
+        let process = this_process();
         for (session, turn) in [(ended, ended_turn), (missing, missing_turn), (surviving, surviving_turn)] {
             rig.probe
                 .sink(session)
@@ -3398,6 +3398,13 @@ async fn cutover_charged_send_timeout_holds_the_slot_until_confirmed_end() {
     })
     .await
     .unwrap();
+}
+
+/// A process that runs for the whole test.
+fn this_process() -> fleet_store::broker_delivery::TransportProcess {
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    fleet_store::broker_delivery::TransportProcess { pid, start_time }
 }
 
 async fn time_out_person_send(
@@ -3784,7 +3791,8 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
             dispatched = sends.recv() => panic!("put a prompt into an unresolved native route: {dispatched:?}"),
         };
         assert_eq!(rejected.code, ErrorCode::Conflict);
-        assert_eq!(rejected.message, "receiver_busy");
+        assert!(rejected.message.contains("whether the last message in this session was delivered"));
+        assert!(rejected.message.contains("or send your message again"));
         assert_eq!(snapshot().await.unwrap(), Some(unresolved));
         assert_eq!(rig.kernel.broker.tree_stats(root).active, 0);
         assert!(matches!(rig.kernel.handle(&ctx, RequestBody::StopSession { id: child, scope: StopScope::Session }).await.unwrap(), ResponseBody::Ok));
@@ -3823,6 +3831,273 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
         assert!(!unsent.message.contains("stop this session"));
         rig.kernel.shutdown().await;
     })).await.unwrap();
+}
+
+/// A program that an earlier Fleet started, in a process group of its own.
+#[cfg(unix)]
+struct OldProgram(std::process::Child);
+
+#[cfg(unix)]
+impl OldProgram {
+    fn start() -> Self {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut program = Command::new("sleep");
+        Self(program.arg("600").process_group(0).spawn().unwrap())
+    }
+
+    fn identity(&self) -> fleet_store::broker_delivery::TransportProcess {
+        let pid = self.0.id();
+        let start_time = fleet_proc::process_start_time(pid).unwrap();
+        fleet_store::broker_delivery::TransportProcess { pid, start_time }
+    }
+
+    fn end(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OldProgram {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Makes the record say that `process` ran the open turn of `session`.
+#[cfg(unix)]
+async fn record_process(
+    rig: &Rig,
+    session: SessionId,
+    process: fleet_store::broker_delivery::TransportProcess,
+) {
+    let owner = retry_owner(rig, session).await;
+    let evidence = json!({
+        "turn": owner.turn, "attempt": owner.dispatch_attempt,
+        "transport": fleet_store::broker_delivery::DispatchTransport::Process(process),
+    });
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let changed = db.execute(
+        "UPDATE broker_delivery_owner_operations SET outcome = ?1 WHERE sequence = (
+             SELECT MAX(sequence) FROM broker_delivery_owner_operations
+             WHERE session_id = ?2 AND kind = 'dispatch'
+               AND (outcome = 'submitting' OR substr(outcome, 1, 1) = '{'))",
+        rusqlite::params![evidence.to_string(), session.as_uuid()],
+    );
+    assert_eq!(changed.unwrap(), 1);
+}
+
+/// A parked delegate. Its last turn, a message of the person, has no end, and
+/// the record says that `process` ran it.
+#[cfg(unix)]
+async fn lost_person_turn(
+    rig: &Rig,
+    process: fleet_store::broker_delivery::TransportProcess,
+) -> (
+    SessionId,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    let (_, child, mut sends) = live_followup_fixture(rig).await;
+    let turn = time_out_person_send(rig, child, &mut sends).await;
+    let lost = HarnessEvent::UnconfirmedExit { error: None };
+    rig.probe.sink(child).send(lost).await.unwrap();
+    rig.wait_state(child, &SessionState::Parked).await;
+    wait_for("the parked actor to unregister", || async {
+        (!rig.kernel.sessions.is_live(child)).then_some(())
+    })
+    .await;
+    assert_eq!(retry_owner(rig, child).await.turn.unwrap().turn, turn);
+    record_process(rig, child, process).await;
+    (child, sends)
+}
+
+#[cfg(unix)]
+async fn ask_as_person(rig: &Rig, body: RequestBody) -> crate::ServiceResult<ResponseBody> {
+    let ctx = RequestCtx {
+        caller: crate::ctx::Caller::Person,
+        ..RequestCtx::internal()
+    };
+    Box::pin(rig.kernel.handle(&ctx, body)).await
+}
+
+#[cfg(unix)]
+fn message_to(session: SessionId) -> RequestBody {
+    RequestBody::SendTurn {
+        session,
+        input: TurnInput::text("hello again"),
+        options: fleet_protocol::request::SendOptions::default(),
+        if_busy: fleet_protocol::request::SendTurnIfBusy::Queue,
+        source_label: None,
+    }
+}
+
+/// Sends a message, and checks that the agent gets it once.
+#[cfg(unix)]
+async fn opens_with_one_dispatch(
+    rig: &Rig,
+    session: SessionId,
+    sends: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
+) {
+    let (result, sent) = tokio::join!(ask_as_person(rig, message_to(session)), async {
+        let sent = tokio::time::timeout(WAIT, sends.recv()).await;
+        let sent = sent.expect("the message opens the session").unwrap();
+        sent.reply.send(Ok(())).unwrap();
+        sent.turn
+    });
+    assert!(matches!(result.unwrap(), ResponseBody::TurnStarted { turn } if turn == sent));
+    rig.turn_ended(session, sent).await;
+    assert!(sends.try_recv().is_err(), "the message was sent twice");
+}
+
+#[cfg(unix)]
+fn stop_of(session: SessionId) -> RequestBody {
+    RequestBody::StopSession {
+        id: session,
+        scope: StopScope::Session,
+    }
+}
+
+/// While the program is seen running, a Stop does not free the conversation,
+/// and the text names the program. After its end one Stop does.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_old_program_holds_back_a_stop_until_it_ends() {
+    let rig = Rig::new().await;
+    let mut program = OldProgram::start();
+    let (child, mut sends) = lost_person_turn(&rig, program.identity()).await;
+    let before = retry_owner(&rig, child).await;
+    let row = rig.kernel.sessions.get(child).await.unwrap();
+    let named = format!(
+        "({}, process {})",
+        fleet_core::handoff::harness_name(&row.harness),
+        program.0.id()
+    );
+    let refused = ask_as_person(&rig, stop_of(child)).await.unwrap_err();
+    assert_eq!(refused.code, fleet_protocol::error::ErrorCode::Conflict);
+    assert!(
+        refused.message.starts_with("The session is stopped."),
+        "{refused}"
+    );
+    assert!(refused.message.contains(&named), "{refused}");
+    assert_eq!(rig.state(child).await, SessionState::Stopped);
+    assert_eq!(retry_owner(&rig, child).await, before);
+    let message = ask_as_person(&rig, message_to(child)).await.unwrap_err();
+    assert!(message.message.contains("stop this session"), "{message}");
+    assert!(
+        message.message.contains("send your message again"),
+        "{message}"
+    );
+    assert!(sends.try_recv().is_err(), "a turn began beside the program");
+    program.end();
+    ask_as_person(&rig, stop_of(child)).await.unwrap();
+    opens_with_one_dispatch(&rig, child, &mut sends).await;
+    rig.kernel.shutdown().await;
+}
+
+/// The program runs, but it is not the one that ran the turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_process_number_alone_does_not_hold_back_a_stop() {
+    let rig = Rig::new().await;
+    let program = OldProgram::start();
+    let mut earlier = program.identity();
+    earlier.start_time -= 1;
+    let (child, mut sends) = lost_person_turn(&rig, earlier).await;
+    ask_as_person(&rig, stop_of(child)).await.unwrap();
+    opens_with_one_dispatch(&rig, child, &mut sends).await;
+    rig.kernel.shutdown().await;
+}
+
+/// The sessions of Codex share a process, which can run for hours.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shared_codex_process_does_not_hold_back_a_stop() {
+    let rig = Rig::new().await;
+    let program = OldProgram::start();
+    let (child, _sends) = lost_person_turn(&rig, program.identity()).await;
+    let mut row = rig.kernel.sessions.get(child).await.unwrap();
+    row.harness = HarnessRef::new(HarnessKind::Codex);
+    let write = fleet_store::WriteCmd::UpsertSession(row);
+    rig.kernel.deps.store.write(write).await.unwrap();
+    ask_as_person(&rig, stop_of(child)).await.unwrap();
+    assert!(!retry_owner(&rig, child).await.has_execution_fence());
+    rig.kernel.shutdown().await;
+}
+
+/// The log says what a start waited for. A start with no open turn asks nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_names_the_open_turns_it_waited_for() {
+    let dir = TempDir::new().unwrap();
+    let output = dir.path().join("log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::fs::File::create(&output).unwrap())
+        .with_ansi(false)
+        .finish();
+    tempfile::keep_log_lines();
+    let capture = tracing::subscriber::set_default(subscriber);
+    assert_eq!(super::gone_processes(Vec::new()).await.len(), 0);
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "");
+    let (running, mut ended) = (OldProgram::start(), OldProgram::start());
+    let open = vec![running.identity(), ended.identity()];
+    let gone = ended.identity();
+    ended.end();
+    assert_eq!(super::gone_processes(open).await, [gone]);
+    drop(capture);
+    let line = std::fs::read_to_string(&output).unwrap();
+    assert!(line.contains("turns=2 ended=1 waited="), "{line}");
+}
+
+/// The process of a delegate ended before the last Fleet did, so no list names
+/// it. The start asks the system, and the parent hears of the end. A process
+/// that still runs keeps the run open.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_ends_the_run_of_a_delegate_whose_process_no_list_names() {
+    use fleet_store::broker_delivery::{GenerationId, GenerationState, generation};
+
+    for ended in [true, false] {
+        let mut rig = Rig::new().await;
+        let (root, child, mut attempts) = live_followup_fixture(&rig).await;
+        let follow_up = json!({"delegate": child, "message": "cut by the restart"});
+        rig.tool(root, "fleet_delegate_message", follow_up).await;
+        let cut = attempts.recv().await.unwrap();
+        let mut program = OldProgram::start();
+        record_process(&rig, child, program.identity()).await;
+        if ended {
+            program.end();
+        }
+        let copy = TempDir::new().unwrap();
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        let target = Paths::new(copy.path()).db;
+        db.execute("VACUUM INTO ?1", [target.to_str().unwrap()])
+            .unwrap();
+        // The first daemon can stop now, and no later turn waits for this test.
+        drop(cut);
+        *rig.probe.dispatch.lock() = None;
+        rig.home = copy.path().to_path_buf();
+        next_daemon(&mut rig, None).await;
+        let key = GenerationId {
+            parent: root,
+            child,
+            generation: 2,
+        };
+        let store = &rig.kernel.deps.store;
+        let run = store.read(move |conn| generation(conn, key)).await;
+        let run = run.unwrap().unwrap();
+        if ended {
+            assert_eq!(run.state, GenerationState::Settled);
+            assert_eq!(run.record.reason.as_deref(), Some("daemon_restarted"));
+            let told = run.report || run.accepted_by.is_some();
+            assert!(told, "the parent hears of it");
+        } else {
+            assert_eq!(run.state, GenerationState::Active);
+        }
+        rig.kernel.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -8433,8 +8708,7 @@ async fn assert_swept_child_recovery(later_sweep: bool) {
     use fleet_protocol::request::RequestBody;
     use fleet_protocol::response::ResponseBody;
     use fleet_store::broker_delivery::{
-        DispatchTransport, GenerationId, GenerationState, TransportProcess, generation,
-        owner_snapshot,
+        DispatchTransport, GenerationId, GenerationState, generation, owner_snapshot,
     };
 
     tokio::time::timeout(WAIT, Box::pin(async {
@@ -8466,10 +8740,7 @@ async fn assert_swept_child_recovery(later_sweep: bool) {
             .unwrap();
         assert_eq!(owner.turn.unwrap().turn, send.turn);
         assert!(owner.slot_held);
-        let process = TransportProcess {
-            pid: 111,
-            start_time: 222,
-        };
+        let process = this_process();
 
         for own_child_survives in [true, false] {
             if later_sweep && !own_child_survives {
@@ -8490,12 +8761,18 @@ async fn assert_swept_child_recovery(later_sweep: bool) {
                     "turn": owner.turn, "attempt": 1,
                     "transport": DispatchTransport::Process(process),
                 });
+                // The Stop below needs a process that Fleet cannot check.
+                let evidence = if own_child_survives && !later_sweep {
+                    "submitting".to_owned()
+                } else {
+                    evidence.to_string()
+                };
                 assert_eq!(
                     copy.execute(
                         "UPDATE broker_delivery_owner_operations SET outcome = ?1
                      WHERE reservation_id = ?2 AND kind = 'dispatch' AND outcome = 'submitting'",
                         rusqlite::params![
-                            evidence.to_string(),
+                            evidence,
                             owner.key.reservation.unwrap().as_uuid()
                         ],
                     )
@@ -21641,7 +21918,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
     use HarnessKind::{Codex, Fake};
     use fleet_store::broker_delivery::{
         DispatchAttempt, DispatchTransport, EndDisposition, EndEvidence, EndOwner, GenerationId,
-        GenerationState, TransportProcess, generation, owner_snapshot, steer, unread,
+        GenerationState, generation, owner_snapshot, steer, unread,
     };
     use fleet_store::{Store, StoreConfig, WriteCmd};
     use uuid::Uuid;
@@ -21877,10 +22154,7 @@ async fn steer_exit(batches: usize, restart: Option<RecoveryProof>, cause: &str)
                 let instance;
                 let recovered = if matches!(proof, RecoveryProof::MismatchedSweep) {
                     assert_eq!(owner.dispatch_attempt, Some(1));
-                    let process = TransportProcess {
-                        pid: 51,
-                        start_time: 12,
-                    };
+                    let process = this_process();
                     let evidence = json!({"turn": owner.turn, "attempt": 1,
                         "transport": DispatchTransport::Process(process)});
                     {

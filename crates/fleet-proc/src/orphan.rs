@@ -605,6 +605,42 @@ impl OrphanRegistry {
     }
 }
 
+/// What the system says about one recorded process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessLook {
+    /// Proven gone, with its whole process group.
+    Gone,
+    /// This one runs: the recorded process, or a member of its group.
+    Runs(u32),
+    /// Not provable either way.
+    Unknown,
+}
+
+/// The check of [`OrphanRegistry::sweep`] for a child that no list names any
+/// more. Reads only. Blocking: on Linux it can read the process table twice.
+#[must_use]
+pub fn look_at_process(pid: u32, start_time: StartTime) -> ProcessLook {
+    if sys::is_own_group(pid) {
+        return ProcessLook::Unknown;
+    }
+    let record = OrphanRecord {
+        pid,
+        pgid: pid,
+        start_time: Some(start_time),
+        label: String::new(),
+        program: String::new(),
+        spawned_at: 0,
+        job_owned: cfg!(windows),
+    };
+    match discover(&record, &Os) {
+        Discovery::Stale => ProcessLook::Gone,
+        Discovery::Survivor(running) => running
+            .first()
+            .map_or(ProcessLook::Unknown, |&(pid, _)| ProcessLook::Runs(pid)),
+        Discovery::Unknown(_) => ProcessLook::Unknown,
+    }
+}
+
 /// What [`OrphanRegistry::sweep`] learned about one record.
 #[derive(Debug, PartialEq, Eq)]
 enum Discovery {
