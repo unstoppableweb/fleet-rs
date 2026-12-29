@@ -2282,7 +2282,7 @@ enum Seeding {
     Missing(String),
 }
 
-const REFUSAL_IS_FINAL: bool = cfg!(windows);
+const REFUSAL_IS_FINAL: bool = fleet_git::WINDOWS_SEED_REFUSAL_IS_FINAL;
 
 /// The outcome of trying to build a mirror from a seed.
 #[derive(Debug)]
@@ -4961,7 +4961,7 @@ mod tests {
         assert!(ret.message.contains(rec), "{ret}");
         assert_eq!(k.projects.get(pid).await.unwrap().local_repo, Some(sb));
         // Project + plugin file:// refusals (percent-encoded guidance, reserved, overlong).
-        let guide = r"write the folder as a plain path (C:\My Repos\x)";
+        let guide = r"percent encoding (folder: C:\My Repos\x); rename the folder";
         let over = "a".repeat(fleet_git::MAX_WIN_GIT_PATH_UNITS);
         let over_u = format!("file:///C:/{over}");
         let cases = [

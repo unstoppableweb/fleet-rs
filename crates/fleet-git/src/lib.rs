@@ -256,7 +256,47 @@ pub(crate) mod win_path {
         Ok(PathBuf::from(OsString::from_wide(plain)))
     }
 
+    const UNSUPPORTED_WIN_FILE_URL: &str = "unsupported Windows file:// URL; use a local drive path or an unencoded file:///C:/... URL";
+
+    fn open_dir_id(path: &Path) -> io::Result<fleet_core::win_fs::StableFileId> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(fleet_core::win_fs::FILE_READ_ATTRIBUTES)
+            .share_mode(fleet_core::win_fs::SHARE_ALL)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(path)?;
+        fleet_core::win_fs::file_identity(&file)?.stable_id()
+    }
+
+    pub(crate) fn verified_plain_dir_path_with(
+        path: &Path,
+        mut id_of: impl FnMut(&Path) -> io::Result<fleet_core::win_fs::StableFileId>,
+    ) -> Result<PathBuf, crate::GitError> {
+        let plain = validate_path(path, false)?;
+        if path == plain {
+            return Ok(plain);
+        }
+        let expected = match id_of(path) {
+            Ok(id) => id,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(plain),
+            Err(e) => return Err(crate::GitError::io("verify git path", e)),
+        };
+        let bad = |why: &str| crate::GitError::InvalidInput(format!("{why}: {}", path.display()));
+        let actual = id_of(&plain).map_err(|_| bad("plain Windows path cannot be verified"))?;
+        if expected != actual {
+            return Err(bad("plain Windows path resolves to a different folder"));
+        }
+        Ok(plain)
+    }
+
+    pub(crate) fn verified_plain_dir_path(path: &Path) -> Result<PathBuf, crate::GitError> {
+        verified_plain_dir_path_with(path, open_dir_id)
+    }
+
     fn decode_win_file_pct(rest: &str) -> Option<String> {
+        if rest.contains(['?', '#']) {
+            return None;
+        }
         let rest = rest
             .get(..10)
             .filter(|p| p.eq_ignore_ascii_case("localhost/"))
@@ -285,16 +325,18 @@ pub(crate) mod win_path {
         {
             if rest.contains('%') {
                 let msg = decode_win_file_pct(rest).map_or_else(
-                    || format!("unsupported Windows file:// URL: {source}"),
-                    |p| format!("file:// URL contains percent encoding; write the folder as a plain path ({p})"),
+                    || UNSUPPORTED_WIN_FILE_URL.to_owned(),
+                    |p| {
+                        format!(
+                            "file:// URL contains percent encoding (folder: {p}); rename the folder to avoid percent-encoded characters, or pass the plain path when not using git URL options"
+                        )
+                    },
                 );
                 return Err(crate::GitError::InvalidInput(msg));
             }
             let path =
                 fleet_core::file_uri::parse_unencoded_local_file_url(source).ok_or_else(|| {
-                    crate::GitError::InvalidInput(format!(
-                        "unsupported Windows file:// URL: {source}"
-                    ))
+                    crate::GitError::InvalidInput(UNSUPPORTED_WIN_FILE_URL.to_owned())
                 })?;
             validate_path(&path, true)?;
             return Ok(OsString::from(source));
@@ -313,6 +355,10 @@ pub(crate) mod win_path {
         validate_path(Path::new(source), true).map(PathBuf::into_os_string)
     }
 }
+
+/// Whether seed refusal and non-missing metadata or Git probe errors stop a
+/// clone without URL fallback. Enabled on Windows.
+pub const WINDOWS_SEED_REFUSAL_IS_FINAL: bool = cfg!(windows);
 
 /// Maximum plain Windows path length (UTF-16 code units) passed to Git CLI
 /// arguments (`worktree add` and `clone`).
@@ -748,9 +794,19 @@ mod win_path_tests {
             .unwrap_err()
             .to_string();
         assert!(
-            pct.contains(r"write the folder as a plain path (C:\My Repos\x)"),
+            pct.contains(r"(folder: C:\My Repos\x)")
+                && pct.contains("when not using git URL options"),
             "{pct}"
         );
+        for sensitive in [
+            "file://user:secret@host/repo",
+            "file:///C:/repo?token=secret",
+            "file:///C:/My%20Repos/x?token=secret",
+            "file:///C:/My%20Repos/x#secret",
+        ] {
+            let err = git_clone_source_arg(sensitive).unwrap_err().to_string();
+            assert!(!err.contains("secret") && !err.contains("token"), "{err}");
+        }
         let over_url = format!("file:///C:/{}", "a".repeat(MAX_WIN_GIT_PATH_UNITS));
         for bad_src in [
             r"\\?\UNC\server\share\src",
@@ -885,6 +941,48 @@ mod win_path_tests {
             ));
         }
         assert_eq!(r.stats().spawned_total, spawned_before);
+    }
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+mod win_runner_path_tests {
+    use std::io;
+    use std::path::Path;
+
+    use crate::{GitCall, GitError, GitRunner, RunnerConfig, win_path};
+
+    #[tokio::test]
+    async fn runner_refuses_dotted_verbatim_cwd_and_verifies_stripped_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let normal = root.join("repo");
+        let dotted = root.join("repo.");
+        std::fs::create_dir(&normal).unwrap();
+        std::fs::create_dir(&dotted).unwrap();
+
+        let runner = GitRunner::new(RunnerConfig::default());
+        let before = runner.stats().spawned_total;
+        let res = runner.run(GitCall::new(["--version"]).cwd(&dotted)).await;
+        let _ = std::fs::remove_dir(&dotted);
+        assert!(matches!(res, Err(GitError::InvalidInput(_))), "{res:?}");
+        assert_eq!(runner.stats().spawned_total, before);
+
+        let v = Path::new(r"\\?\C:\work\repo");
+        let mismatch = win_path::verified_plain_dir_path_with(v, |p| {
+            Ok(if p == v { (1, 10) } else { (1, 20) })
+        });
+        assert!(matches!(mismatch, Err(GitError::InvalidInput(_))));
+        let missing_plain = win_path::verified_plain_dir_path_with(v, |p| {
+            if p == v {
+                Ok((1, 10))
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            }
+        });
+        assert!(matches!(missing_plain, Err(GitError::InvalidInput(_))));
+        let same = win_path::verified_plain_dir_path_with(v, |_| Ok((1, 10)));
+        assert_eq!(same.unwrap(), Path::new(r"C:\work\repo"));
     }
 }
 
