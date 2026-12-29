@@ -1,0 +1,25 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 7e2fc0d..84fdd58 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1212,7 +1212,6 @@ impl Inner {
+                         return;
+                     }
+                     waiting.proof = proof;
+-                    waiting.phase = ExpiryPhase::Checking;
+                 }
+             } else {
+                 run.settling = true;
+@@ -1279,6 +1278,12 @@ impl Inner {
+                 .await;
+             #[cfg(all(test, feature = "test-support"))]
+             self.gates.background_observed.pause_bounded(child).await;
++            if let Some(run) = self.state.lock().runs.get_mut(&child)
++                && let Some(wait) = &mut run.background_wait
++                && matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred)
++            {
++                wait.phase = ExpiryPhase::Checking;
++            }
+             let phase = 'observe: {
+                 match observation {
+                     Ok((Some(current), parked))
