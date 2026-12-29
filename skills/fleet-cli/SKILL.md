@@ -62,7 +62,11 @@ project   a repository fleet knows (it keeps its own bare mirror)
 - Session states: `starting`, `idle`, `running`, `awaiting-approval`, `parked`,
   `stopped`, `failed`. `parked` = agent process released, resumable by the next send.
   `stopped` = agent ended; `fleet session send` or `fleet session resume` brings it back
-  (see "Lifecycle").
+  (see "Lifecycle"). `failed` = ended with an error. Only a person's
+  `fleet session resume <ses>` brings it back, when its old program is gone. It sends
+  nothing: an approved plan that had not started is offered again. A message, a scheduled
+  send and an agent's resume do not open it. A person's `--tree` opens the failed session
+  that it names, but no failed session below it.
   During session start or resume, Fleet can retry a Claude or Codex spawn once
   if the program file is missing.
   If the file is still missing after the retry, Codex returns an internal
@@ -1694,7 +1698,12 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   across a daemon restart while the old process still exists. If the session
   was the last one on that app-server, the park waits for it to stop; if fleet
   cannot confirm the stop, the park fails and the session becomes `failed`.
-- `stop` ends the agent (`--tree` also stops every descendant). Stopping only the
+- `stop` ends the agent (`--tree` also stops every descendant). An agent cannot stop or
+  interrupt a session with a higher permission mode than its own. A stop also looks at parked
+  and stopped sessions, an interrupt at live ones only. With `--tree`, one such session refuses
+  the whole command and nothing changes. When `stop --tree` cannot stop all, the error gives
+  the number and at most 20 session IDs. If it says that more can still run, stop the tree again.
+  Stopping only the
   parent ends pending retries for its delegates. Other delegate work continues.
   A stopped session is resumed by the next `send` (if it can resume).
   `Stopping` means the command is waiting for the result. A second Stop

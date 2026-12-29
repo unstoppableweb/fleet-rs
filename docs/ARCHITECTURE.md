@@ -470,8 +470,9 @@ daemon restart without a persisted counter or deleted-child records.
     is logged, never stopped for this cause; daemon shutdown stops every
     process, drained ones included. When the closing session held the last
     lease, the drained process stops at once and that session awaits the stop
-    result, so an unconfirmed stop fails it (persisted, never resumable) as
-    before. Each quarantine is also written to `run/codex-quarantine.json`
+    result, so an unconfirmed stop fails it as before. A Codex session that
+    ends with an error and without a proof is quarantined in the same way,
+    also when its connection is closed. Each quarantine is also written to `run/codex-quarantine.json`
     with the old app-server's pid and start time (reading them sends no
     signal). After a restart, an open of that thread waits while that exact
     process still exists: the restart's orphan sweep signals nothing (an old
@@ -732,10 +733,18 @@ daemon restart without a persisted counter or deleted-child records.
     `resume` capability and a native id), **whatever stopped it, including the
     user's own Stop** and rows written by older builds, which carry no stop
     reason. A session that does not qualify is refused with `Unsupported` and
-    the reason; a `Failed` or closed (hidden) session, or one whose working
+    the reason; a closed (hidden) session, or one whose working
     directory is gone, with `Conflict`; a live session is left as it is. If
     the harness fails to start, the row stays `parked` (it still resumes on
-    its next message) and the error says so. `scope: tree` also reopens the
+    its next message) and the error says so. A `Failed` session opens only
+    when the person resumes this session itself, with either scope: no message,
+    agent, schedule or recovery opens it, and `scope: tree` opens no failed
+    session below the named one. It opens its own stored conversation, never a
+    fresh one. An approved plan that had not started becomes its `claim`: it is
+    offered again, and no open runs it. No child process with the session in its
+    label may be left, and an open turn must have ended. The row is stored as
+    `failed` until the harness is open, and a failed start keeps it so:
+    `parked` would open it to agents. `scope: tree` also reopens the
     stopped descendants, but only as `parked`: starting a process per
     delegate of a large tree at once is what admission exists to prevent, and
     a parked delegate resumes on its first message anyway; those that cannot
@@ -2710,7 +2719,7 @@ approval.
     open checks the row under its claim (`Env::open_parked`) and does not
     start a stopped session (`resume_refused`). A stopped or failed session
     that keeps the record is refused at once, with no wait for an open that
-    cannot come (`resume_refused`; a failed session cannot be resumed). It never infers the outcome
+    cannot come (`resume_refused`; only a person resumes a failed session). It never infers the outcome
     from the plan's state now. The outcomes are kept in
     memory only for that wait (a timer drops them after five minutes), so a
     lost one makes an answer pending, never wrong.
@@ -3715,7 +3724,9 @@ that harness is gone or at its usage limit and costs no model call.
     - `resume_interrupted`, for every target it expands to, before any;
     - `schedule_send`;
     - `update_session_settings`, with any new mode also within the floor;
-    - `update_session_endpoint` and the session plugin methods.
+    - `update_session_endpoint` and the session plugin methods;
+    - `stop_session` and `interrupt`. With tree scope, for each session of the
+      tree (an interrupt: each live one), before any.
 
     `create_session` (its mode after defaults), `resume_session` and
     `fork_session` are capped at the floor. `respond_approval` needs a
@@ -10681,7 +10692,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   end of its old run, then for a live session, so the first wait holds none.
   Every reopen and stop of a session has a place in its line (`ReopenLine`):
   a stop ends all reopens before it, and a later reopen waits until the stop is over.
-  A session-scoped stop first checks the caller, as for a live session. It takes
+  Each stop that an agent session asks for first compares the agent with the session:
+  with the mode that a live harness runs, else with the mode that the row shows. A
+  tree stop compares each session of the tree before the first one changes, a tree
+  interrupt each live one, so a refusal changes nothing. When a tree stop cannot
+  stop each session, the answer gives their number and at most 20 IDs. When it did
+  not see the end of the tree, the answer is an error that says so. A stop takes
   each message that waits behind the run or in the queue of the tree, or that is on
   its way to the harness (the store has it as `held`), so nothing starts a run with
   it later, and writes a notice to the sender's transcript. A tree stop does the

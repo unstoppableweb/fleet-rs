@@ -11,7 +11,7 @@ use fleet_store::WriteCmd;
 use super::super::actor::{CallError, CloseCmd, ClosePolicy, Command, Emitter, ParkGuard};
 use super::super::env::{Claim, Env};
 use super::super::index::{Generation, Slot};
-use super::{MAX_ATTEMPTS, NOTICE_WAIT, RETRY_PAUSE, check_live_admission, kind_of};
+use super::{MAX_ATTEMPTS, NOTICE_WAIT, RETRY_PAUSE, check_target, kind_of};
 use crate::ctx::Caller;
 use crate::error::{ServiceError, ServiceResult};
 use crate::reach::Reach;
@@ -49,7 +49,8 @@ impl Env {
                     if let Some((reach, caller)) = admission
                         && admitted.as_ref() != Some(&live.generation)
                     {
-                        check_live_admission(reach, caller, &live).await?;
+                        let auth = reach.authority(caller).await;
+                        check_target(self, &auth, id, Some(&live)).await?;
                         admitted = Some(live.generation.clone());
                     }
                     if mode == CloseMode::Stop {
@@ -156,7 +157,7 @@ impl Env {
                             && let Some((reach, caller)) = admission
                         {
                             let auth = reach.authority(caller).await;
-                            reach.check_reach(&auth, id).await?;
+                            check_target(self, &auth, id, None).await?;
                         }
                         stop = stop.or_else(|| self.cancel_queued_open(id));
                     }
@@ -166,6 +167,14 @@ impl Env {
                 }
                 None => {
                     if let Ok(claim) = self.claim(id) {
+                        // The claim keeps the row. A stop that ended a reopen was compared before.
+                        if mode == CloseMode::Stop
+                            && stop.is_none()
+                            && let Some((reach, caller)) = admission
+                        {
+                            let auth = reach.authority(caller).await;
+                            check_target(self, &auth, id, None).await?;
+                        }
                         let usage = if mode == CloseMode::Stop {
                             stop.get_or_insert_with(|| self.line_up(id, true));
                             self.usage_mark(id)
