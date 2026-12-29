@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1781,7 +1781,7 @@
+         let (was, looks, told) = &mut run.silence;
+         let same = seen.is_some() && *was == seen;
+         (*was, *looks) = (seen, if same { looks.saturating_add(1) } else { 0 });
+-        let tells = *looks == SILENT_LOOKS && *told != run.rec.generation;
++        let tells = *looks == SILENT_LOOKS - 1 && *told != run.rec.generation;
+         tells.then(|| {
+             *told = run.rec.generation;
+             (run.rec.parent, silent_line(&run.rec))

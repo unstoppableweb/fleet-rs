@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1739,7 +1739,7 @@
+         let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
+         for child in runs {
+             if let Some((parent, line)) = self.look_for_silence(child) {
+-                self.told(parent, line, false);
++                tracing::trace!(%parent, line);
+             }
+             if let Some(seen) = self.look(child) {
+                 let inner = Arc::clone(self);

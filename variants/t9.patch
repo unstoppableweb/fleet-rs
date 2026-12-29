@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1774,7 +1774,7 @@
+         let reason = match row.as_ref().map(|row| &row.state) {
+             Some(SessionState::AwaitingApproval { .. }) => true,
+             Some(SessionState::Running { .. }) => own || st.kids_of(child) > 0,
+-            _ => own || others || run.retry_wait.is_some() || run.rec.waiting_on.is_some(),
++            _ => own || others || run.retry_wait.is_some(),
+         };
+         let seen = (!reason).then(|| (run.rec.generation, row.map(|row| row.last_active_at)));
+         let run = st.runs.get_mut(&child)?;
