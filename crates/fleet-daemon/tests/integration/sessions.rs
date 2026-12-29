@@ -4156,7 +4156,7 @@ struct Probe {
     close_gate: Option<Gate>,
     accepted_close_gate: Option<Arc<Gate>>,
     driver_shutdown: Option<Arc<tokio::sync::Semaphore>>,
-    stall_driver_shutdown: bool,
+    stall_stop_once: std::sync::atomic::AtomicBool,
     close_error: Option<String>,
     /// The next close is refused, and the agent stays.
     close_refused: std::sync::atomic::AtomicBool,
@@ -4393,7 +4393,7 @@ impl HarnessDriver for ProbeDriver {
         if let Some(started) = &self.probe.driver_shutdown {
             started.add_permits(1);
         }
-        if self.probe.stall_driver_shutdown {
+        if self.probe.stall_stop_once.swap(false, Ordering::Relaxed) {
             std::future::pending::<()>().await;
         }
     }
@@ -19081,7 +19081,7 @@ mod leases {
             let stopping = Arc::new(tokio::sync::Semaphore::new(0));
             let probe = Arc::new(Probe {
                 driver_shutdown: Some(Arc::clone(&stopping)),
-                stall_driver_shutdown: true,
+                stall_stop_once: true.into(),
                 ..Probe::default()
             });
             let (_home, rig) =
@@ -19107,18 +19107,19 @@ mod leases {
             })
             .await
             .unwrap();
-            let stopped = async {
-                let driver = tokio::time::timeout(Duration::from_secs(10), stopping.acquire());
-                let early = driver.await.is_ok();
-                tokio::time::pause();
-                tokio::time::advance(Duration::from_secs(21)).await;
-                tokio::time::resume();
-                tokio::task::yield_now().await;
-                release.send(()).unwrap();
-                early
-            };
-            let ((), early) = tokio::join!(rig.kernel.shutdown(), stopped);
-            assert!(early, "the driver stop waited for the job");
+            let mut shutdown = Box::pin(sessions.shutdown());
+            let driver = tokio::time::timeout(Duration::from_secs(10), stopping.acquire());
+            tokio::select! {
+                () = &mut shutdown => panic!("shutdown ended before the driver stop"),
+                result = driver => result.expect("the driver stop waited for the job").unwrap().forget(),
+            }
+            tokio::time::pause();
+            let at_proof = tokio::time::timeout(Duration::from_secs(21), &mut shutdown);
+            assert!(at_proof.await.is_err(), "job wait ended before proof");
+            tokio::time::resume();
+            release.send(()).unwrap();
+            shutdown.await;
+            rig.kernel.shutdown().await;
             let db =
                 rusqlite::Connection::open(Paths::new(rig.tmp.path().join("fleet")).db).unwrap();
             let bytes = fleet_store::kv::get(&db, &key).unwrap().unwrap();
