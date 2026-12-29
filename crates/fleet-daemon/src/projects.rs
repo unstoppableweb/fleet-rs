@@ -3084,15 +3084,10 @@ fn is_local_windows_drive(drive: u8) -> bool {
 }
 
 fn require_local_path_syntax(path: &Path, what: &str) -> ServiceResult<()> {
-    require_absolute(path, what)?;
     #[cfg(windows)]
-    if windows_local_drive_letter(path).is_none() {
-        return Err(ServiceError::invalid(format!(
-            "{what} {}: must be a local drive path",
-            fleet_git::error::redact(&path.display().to_string())
-        )));
-    }
-    Ok(())
+    fleet_core::check_local_path(path, true, true)
+        .map_err(|e| ServiceError::invalid(e.to_string()))?;
+    require_absolute(path, what)
 }
 
 #[cfg(windows)]

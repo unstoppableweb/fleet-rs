@@ -417,6 +417,9 @@ impl Inner {
 
     /// Validates one path of an attach request, without touching any state.
     async fn check_path(&self, batch: &Batch, path: &Path) -> ServiceResult<Checked> {
+        #[cfg(windows)]
+        fleet_core::check_local_path(path, true, true)
+            .map_err(|e| ServiceError::invalid(e.to_string()))?;
         crate::projects::require_absolute(path, "worktree path")?;
         #[cfg(windows)]
         let canonical = resolve_windows_checkout(&self.deps.git, path)

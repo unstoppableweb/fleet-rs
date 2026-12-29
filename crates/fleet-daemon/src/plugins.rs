@@ -905,7 +905,10 @@ impl PluginService {
                 Ok((canonical, None))
             }
             PluginSource::Git { url, rev, subdir } => {
-                if url.trim().is_empty() || url.starts_with('-') {
+                if url.trim().is_empty()
+                    || url.starts_with('-')
+                    || (cfg!(windows) && url.chars().any(char::is_control))
+                {
                     return Err(ServiceError::invalid("invalid git URL"));
                 }
                 if let Some(rev) = rev
@@ -3010,6 +3013,7 @@ fn fingerprint<'a>(
 /// folder the person names must itself be a real folder. The folders above
 /// it are the person's own (macOS `/tmp` and `/var` are symlinks).
 async fn local_source(path: &Path) -> Result<(), String> {
+    fleet_core::check_local_path(path, cfg!(windows), true).map_err(|e| e.to_string())?;
     match tokio::fs::symlink_metadata(path).await {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(meta) if meta.file_type().is_symlink() => Err(format!(
@@ -4743,7 +4747,17 @@ mod tests {
             Paths::new(tmp.path().join("f")),
             crate::DaemonConfig::default(),
         );
-        let drv = crate::DriverRegistry::new();
+        std::fs::create_dir_all(&p.home).unwrap();
+        let pid = ProjectId::new();
+        let pj = format!(
+            r#"{{"id":"{pid}","slug":"d","name":"d","source":{{"kind":"remote","url":"https://e.invalid/r.git"}},"mirror_path":"C:\\m","default_branch":"main","state":{{"state":"ready"}},"created_at":0}}"#
+        );
+        let st = fleet_store::Store::open(&p.db, fleet_store::StoreConfig::default()).unwrap();
+        let pr: fleet_core::model::Project = serde_json::from_str(&pj).unwrap();
+        st.write(WriteCmd::UpsertProject(pr)).await.unwrap();
+        drop(st);
+        let drv =
+            crate::DriverRegistry::new().with(Arc::new(fleet_harness::fake::FakeDriver::default()));
         let k = crate::test_support::open(p, cfg, drv, sup).await.unwrap();
         let (url, rev, subdir) = ("file://token@host/share/repo".into(), None, None);
         let src = PluginSource::Git { url, rev, subdir };
@@ -4751,6 +4765,57 @@ mod tests {
         let bad = "token|plain path|local drive path";
         assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
         assert!(bad.split('|').all(|b| !err.message.contains(b)), "{err}");
+        let (inv, ctx) = (
+            fleet_protocol::ErrorCode::InvalidRequest,
+            crate::ctx::RequestCtx::internal(),
+        );
+        let (url, rev, subdir) = ("https://e.invalid/r\u{0007}.git".into(), None, None);
+        let src = PluginSource::Git { url, rev, subdir };
+        let e = k.deps.plugins.add(src).await.unwrap_err();
+        assert!(e.code == inv && !e.message.contains("e.invalid"), "{e}");
+        for raw in [r"\\192.0.2.1\s\r", "https://user:pass@h/r", r"C:\w\repo."] {
+            let pb = PathBuf::from(raw);
+            assert!(local_source(&pb).await.is_err());
+            let ps = PluginSource::Path {
+                path: pb.clone(),
+                root: None,
+            };
+            let args = serde_json::json!({"harness":{"kind":"fake"}, "cwd": raw});
+            let req = serde_json::from_value(args).unwrap();
+            let e_att = k.worktrees.attach(&ctx, pid, pb.clone(), None).await;
+            let e_upd = k.projects.update(pid, Some(pb.clone())).await;
+            for e in [
+                k.deps.plugins.add(ps).await.unwrap_err(),
+                k.sessions.create(&ctx, req).await.unwrap_err(),
+                e_att.unwrap_err(),
+                e_upd.unwrap_err(),
+                k.imports.detect(None, vec![pb]).await.unwrap_err(),
+            ] {
+                assert!(e.code == inv && !e.message.contains(raw), "{raw} -> {e}");
+            }
+        }
         k.deps.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn daemon_local_path_doors_and_inventory() {
+        const PATH_DOORS: &str = concat!(
+            "add_project update_project attach_worktree attach_worktrees create_session ",
+            "create_session_with_turn create_session_with_turn_and_subscribe send_turn steer ",
+            "schedule_send add_plugin add_marketplace preview_marketplace detect_imports ",
+            "scan_import apply_import background_command"
+        );
+        let ms = fleet_protocol::RequestBody::METHODS;
+        assert_eq!((ms.len(), PATH_DOORS.split_whitespace().count()), (152, 17));
+        assert!(PATH_DOORS.split_whitespace().all(|m| ms.contains(&m)));
+        #[cfg(not(windows))]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = tmp.path().join("a@b:1.");
+            std::fs::create_dir(&d).unwrap();
+            assert!(local_source(&d).await.is_ok());
+            assert!(crate::projects::require_absolute(&d, "repo").is_ok());
+            assert!(fleet_core::check_local_path(&d, true, true).is_ok());
+        }
     }
 }

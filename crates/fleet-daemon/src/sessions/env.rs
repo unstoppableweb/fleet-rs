@@ -1001,6 +1001,13 @@ impl Env {
                 ServiceError::invalid(format!("cwd {}: {error}", cwd.display()))
             }
         };
+        fleet_core::check_local_path(cwd, cfg!(windows), true).map_err(|e| {
+            if handoff {
+                super::ops::handoff_cwd_refusal(e.kind())
+            } else {
+                ServiceError::invalid(e.to_string())
+            }
+        })?;
         let canonical = tokio::fs::canonicalize(cwd).await.map_err(check_error)?;
         let metadata = tokio::fs::metadata(&canonical).await.map_err(check_error)?;
         if !metadata.is_dir() {

@@ -138,6 +138,9 @@ impl ImportService {
         #[cfg(windows)]
         source.map(Self::refuse_canopy).transpose()?;
         for root in &extra_roots {
+            #[cfg(windows)]
+            fleet_core::check_local_path(root, true, true)
+                .map_err(|e| ServiceError::invalid(e.to_string()))?;
             require_absolute(root, "import root")?;
         }
         self.detect_with(source, DetectEnv::from_process(extra_roots))
@@ -385,6 +388,9 @@ impl ImportService {
         root: &Path,
         reuse: bool,
     ) -> ServiceResult<(Arc<SourceScan>, PathBuf, bool)> {
+        #[cfg(windows)]
+        fleet_core::check_local_path(root, true, true)
+            .map_err(|e| ServiceError::invalid(e.to_string()))?;
         require_absolute(root, "import root")?;
         if !fleet_import::is_valid_local_root(root) {
             return Err(ServiceError::invalid(
