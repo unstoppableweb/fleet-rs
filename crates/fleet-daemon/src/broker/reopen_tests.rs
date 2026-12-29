@@ -4830,6 +4830,14 @@ struct GatedHarness {
 
 #[async_trait]
 impl HarnessSession for GatedHarness {
+    fn history_fork_point(&self, turn: TurnId) -> Option<String> {
+        self.handle.history_fork_point(turn)
+    }
+
+    async fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), HarnessError> {
+        self.handle.set_permission_mode(mode).await
+    }
+
     fn start_was_refused(&self, turn: TurnId) -> bool {
         self.refused_start
             .as_ref()
@@ -21973,6 +21981,12 @@ async fn cutover_parent_completion_keeps_its_answer_with_an_unresolved_steer() {
 /// A root whose one turn has settled, so that it can be forked.
 async fn fork_source(rig: &Rig) -> SessionId {
     let root = rig.root().await;
+    fork_history(rig, root).await;
+    root
+}
+
+/// Gives `root` a history that a fork can copy.
+async fn fork_history(rig: &Rig, root: SessionId) {
     // `turn_ended` sees the row before the actor releases its dispatch hold.
     let (settled, release_settled) = rig.kernel.sessions.turn_idle_pause().arm(root);
     let seed = rig.send(root, "seed conversation").await;
@@ -21990,7 +22004,6 @@ async fn fork_source(rig: &Rig) -> SessionId {
         (!history_pending).then_some(())
     })
     .await;
-    root
 }
 
 #[tokio::test]
@@ -34103,6 +34116,191 @@ async fn call_tool(rig: &Rig, from: SessionId, name: &str, args: Value) -> (bool
     let call = host.call(ToolCallCtx::default(), name, args);
     let out = tokio::time::timeout(WAIT, call).await.unwrap();
     (out.is_error, serde_json::from_str(&out.text).unwrap())
+}
+
+/// One step with a short limit. The log has its name also when an outer limit ends the row.
+#[cfg(feature = "test-support")]
+async fn short_step<T>(step: &str, event: impl Future<Output = T>) -> T {
+    eprintln!("step: {step}");
+    let result = tokio::time::timeout(Duration::from_secs(20), event).await;
+    result.unwrap_or_else(|_| panic!("{step}: longer than 20 seconds"))
+}
+
+/// Input that comes while a session starts waits. It gets one turn when the session is ready, in the
+/// mode that the session then has. If the start is refused, there is no turn, and the sender hears it.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn input_waits_until_a_new_session_is_ready() {
+    for case in [
+        "a fork",
+        "a fork, an agent writes",
+        "a fork, the person writes",
+        "a fork, a stop at the decision",
+        "a new tab",
+        "a refused first turn",
+        "a removed checkout",
+    ] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(input_to_a_new_session(case))).await;
+    }
+}
+
+#[cfg(feature = "test-support")]
+async fn input_to_a_new_session(case: &str) {
+    use PermissionMode::{Ask, FullAccess};
+    use fleet_core::Change::Keep;
+    use fleet_protocol::{SessionFilter, SessionStateKind::Starting};
+    const WORDS: &str = "hello new tab";
+    let (rig, mut attempts) = Box::pin(retry_rig(1)).await;
+    // Each input that an agent gets. One first turn is refused.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Some(attempt) = attempts.recv().await {
+            let text = format!("{:?}", attempt.input.content);
+            let no = || HarnessError::Unavailable("no".into());
+            let no = || HarnessError::StartupEffortRefused(Box::new(no()));
+            let refused = text.contains("refuse me").then(no);
+            log.lock().push((attempt.session, text));
+            let _ = attempt.reply.send(refused.map_or(Ok(()), Err));
+        }
+    });
+    let sessions = &rig.kernel.sessions;
+    let agent = "fake:chunks=1,dispatch_gate=1";
+    let request = json!({"harness": {"kind": "fake", "agent": agent}, "worktree": rig.worktree});
+    let mut request: CreateSession = serde_json::from_value(request).unwrap();
+    if case == "a refused first turn" {
+        request.initial_prompt = Some(TurnInput::text("refuse me"));
+    }
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let root = || rig.root_with_mode(HarnessKind::Fake, agent, Some(FullAccess));
+    let roots = Box::pin(async { (root().await, root().await) });
+    let (source, peer) = short_step("two sessions", roots).await;
+    let fork = case.starts_with("a fork");
+    let stop = case == "a fork, a stop at the decision";
+    let refused = stop || ["a refused first turn", "a removed checkout"].contains(&case);
+    if fork {
+        let history = Box::pin(fork_history(&rig, source));
+        short_step("the history of the source", history).await;
+    }
+    let mut held = sessions.fork_held_pause().arm(source);
+    let (starting, open) = sessions.starting_gate().arm_any();
+    let create = async {
+        if fork {
+            let made = sessions.fork(&ctx, source).await;
+            // At once: the other side waits for the reads of the source.
+            assert_eq!(made.is_err(), refused, "{case}: {made:?}");
+            made
+        } else {
+            sessions.create(&ctx, request).await
+        }
+    };
+    let queue = async |tab: SessionId| {
+        let args = json!({"to": tab, "message": WORDS});
+        let sent = rig.tool(peer, "fleet_send_message", args);
+        let sent = short_step("the message of the agent", Box::pin(sent)).await;
+        assert_eq!(sent["delivery"], "queued", "{case}");
+    };
+    let write = async {
+        if !fork {
+            short_step("the start", starting).await.unwrap();
+            let filter = SessionFilter {
+                states: vec![Starting],
+                ..SessionFilter::default()
+            };
+            let page = sessions.list(filter, PageRequest::first(9)).await.unwrap();
+            let tab = page.items[0].id;
+            queue(tab).await;
+            if case == "a removed checkout" {
+                let (ready, go) = sessions.starting_gate().arm(tab);
+                assert_ne!(sessions.cancel_worktree_holds(rig.worktree), 0);
+                open.send(()).unwrap();
+                short_step("the actor", ready).await.unwrap();
+                let (closing, close) = sessions.starting_gate().arm(tab);
+                go.send(()).unwrap();
+                short_step("the close", closing).await.unwrap();
+                // The actor answers, so its start is complete. The close is not on its way yet.
+                rig.actor_idle(tab).await;
+                let taken = rig.inner().state.lock().mail_claims.contains_key(&tab);
+                assert!(!taken, "a message goes to a folder that goes away");
+                assert_eq!(mail_queue(&rig, tab), [WORDS]);
+                close.send(()).unwrap();
+                return tab;
+            }
+            open.send(()).unwrap();
+            return tab;
+        }
+        open.send(()).unwrap();
+        // The source is read before the copy, before the fork has a row, and before it is ready.
+        for read in ["the first read", "the second read"] {
+            short_step(read, held.0).await.unwrap();
+            let next = sessions.fork_held_pause().arm(source);
+            held.1.send(()).unwrap();
+            held = next;
+        }
+        short_step("the last read", held.0).await.unwrap();
+        let page = sessions.list(SessionFilter::default(), PageRequest::first(9));
+        let rows = page.await.unwrap().items;
+        let tab = rows.iter().find(|row| ![source, peer].contains(&row.id));
+        let tab = tab.unwrap();
+        assert_eq!(tab.state, SessionState::Starting, "{case}");
+        // This agent has no plan mode.
+        let (id, store) = (tab.id, &rig.kernel.deps.store);
+        let stored = store.read(move |conn| fleet_store::sessions::get(conn, id));
+        assert_eq!(stored.await.unwrap().unwrap().permission_mode, Ask);
+        if stop {
+            queue(tab.id).await;
+            let send = Box::pin(sessions.send_turn(&ctx, tab.id, TurnInput::text(WORDS)));
+            let ready = async { held.1.send(()).unwrap() };
+            // In one step: the text is in line, the stop is marked, and the comparison can end.
+            let stopped = Box::pin(sessions.stop(tab.id));
+            let all = async { tokio::join!(biased; send, stopped, ready) };
+            let (sent, stopped, ()) = short_step("the stop of the fork", all).await;
+            stopped.unwrap();
+            assert!(sent.is_err(), "no turn for the text: {sent:?}");
+            return tab.id;
+        }
+        let lower = sessions.update_settings(source, Keep, Keep, Some(Ask), None);
+        short_step("a lower mode", Box::pin(lower)).await.unwrap();
+        match case {
+            "a fork" => queue_peer_mail(&rig, tab.id, WORDS),
+            "a fork, an agent writes" => queue(tab.id).await,
+            _ => {
+                let send = sessions.send_turn(&ctx, tab.id, TurnInput::text(WORDS));
+                let ready = async { held.1.send(()).unwrap() };
+                let sent = async { tokio::join!(biased; Box::pin(send), ready).0 };
+                short_step("the text of the person", sent).await.unwrap();
+                return tab.id;
+            }
+        }
+        held.1.send(()).unwrap();
+        tab.id
+    };
+    let (made, tab) = tokio::join!(Box::pin(create), Box::pin(write));
+    assert_eq!(made.is_err(), refused, "{case}: {made:?}");
+    if fork {
+        let mode = sessions.get(tab).await.unwrap().permission_mode;
+        assert_eq!((mode, sessions.autonomy(tab, mode).ceiling), (Ask, Ask));
+    }
+    let inputs = || {
+        let seen = seen.lock();
+        let to_tab = seen.iter().filter(|(id, _)| *id == tab);
+        to_tab.filter(|(_, text)| text.contains(WORDS)).count()
+    };
+    if !refused {
+        wait_for(case, async || (inputs() == 1).then_some(())).await;
+        texts_with(&rig, tab, WORDS).await;
+        rig.wait_state(tab, &SessionState::Idle).await;
+    }
+    // A timer or a second wake would start another turn now.
+    advance_retry_time(Duration::from_secs(5)).await;
+    short_step("the events of the broker", drain_broker_events(rig.inner())).await;
+    let told = all_mail_notices(&rig, peer).await.len();
+    let expected = (usize::from(!refused), usize::from(refused));
+    assert_eq!((inputs(), told), expected, "{case}");
+    assert_eq!(mail_queue(&rig, tab).len(), 0, "{case}");
+    short_step("the stop", Box::pin(rig.kernel.shutdown())).await;
 }
 
 /// A recipient that ends before a message is in its queue: the message is not sent. The end of

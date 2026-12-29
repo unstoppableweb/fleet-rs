@@ -1444,12 +1444,27 @@ impl Env {
                 None
             };
             let first_turn_id = first_turn.as_ref().map(|first| first.turn);
+            let source = match choice_source {
+                ChoiceSource::Stored { source, .. } if ctx.caller.is_person() => Some(source),
+                _ => None,
+            };
+            let modes = caps.permission_modes.iter().copied();
+            let modes = modes.filter(|mode| mode.within(permission_mode));
+            let strictest = modes.min_by_key(|mode| mode.rank());
             let params = OpenParams {
                 env: Arc::clone(self),
                 driver,
                 origin: open_origin,
                 session,
                 is_new: true,
+                creation: Some(super::actor::Creation {
+                    source,
+                    history: attempt.is_some(),
+                    strictest: strictest.unwrap_or(PermissionMode::Plan),
+                    // The maker of a hosted chat sends its first turn.
+                    wake: first_turn_id.is_none()
+                        && !matches!(ctx.caller, crate::ctx::Caller::Remote(_)),
+                }),
                 existing_acp: None,
                 acp_launch,
                 acp_deadline: wait.response_deadline(),
@@ -1497,31 +1512,9 @@ impl Env {
                     "the worktree was removed while the session was starting",
                 ));
             }
-            // The source was lowered after the last check: a registered fork follows it.
-            if let ChoiceSource::Stored { source, .. } = choice_source
-                && ctx.caller.is_person()
-                && let Err(mut error) = self.check_fork_mode(source, permission_mode).await
-            {
-                let lower = async || {
-                    let mode = self.source_mode(source).await?;
-                    let mode = std::cmp::min_by_key(mode, permission_mode, |mode| mode.rank());
-                    let patch = super::tabs::RowPatch {
-                        permission_mode: Some(mode),
-                        lower_only: true,
-                        ..super::tabs::RowPatch::default()
-                    };
-                    Box::pin(self.edit_row(id, &patch)).await
-                };
-                if lower().await.is_err() || attempt.is_none() {
-                    // An agent can refuse a mode. After the stop, only the row is written.
-                    if let Err(why) = Box::pin(self.stop(id)).await.and(lower().await) {
-                        error.message = format!(
-                            "{}; session {id} could not be stopped and lowered: {}",
-                            error.message, why.message
-                        );
-                    }
-                    return Err(error);
-                }
+            // A fork has no first turn: this is the refusal by its actor.
+            if matches!(choice_source, ChoiceSource::Stored { .. }) {
+                opened.first_turn.clone()?;
             }
             // A tab a person (or a client) created: they are at it now.
             if ctx.queue.is_none()

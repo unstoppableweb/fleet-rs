@@ -1796,6 +1796,7 @@ impl Env {
             origin,
             session,
             is_new: false,
+            creation: None,
             existing_acp,
             acp_launch: None,
             acp_deadline: wait.response_deadline(),

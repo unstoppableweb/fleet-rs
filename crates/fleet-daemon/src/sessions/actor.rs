@@ -113,6 +113,7 @@ use fleet_harness::{
 use fleet_protocol::event::EventBody;
 use fleet_store::broker_delivery::{self, Acceptance, GenerationId, InputTarget, steer};
 use fleet_store::{HistoryMarkerOwner, HistoryWriteFailure, TurnRecord, WriteCmd};
+use futures::FutureExt as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -906,6 +907,7 @@ pub(super) struct FirstTurn {
 
 /// Hand-off from the opener to the new actor.
 pub(super) struct Startup {
+    pub(super) creation: Option<Creation>,
     /// Notices to emit before anything else.
     pub(super) notices: Vec<Notice>,
     pub(super) first_turn: Option<FirstTurn>,
@@ -929,6 +931,19 @@ pub(super) fn initial_prompt_error(error: &ServiceError) -> String {
     // An idle chat can still get a late entry. A parked one cannot: its agent has ended.
     let next = "If it is not there, park the session and look again: send it again only if the chat shows neither this nor any work of the agent. If Fleet refuses the park, read why.";
     format!("{} {next} Reason: {why}", crate::broker::UNCONFIRMED)
+}
+
+/// What a new session decides while it is `Starting`: its actor reads no command, so input waits.
+#[derive(Clone, Copy)]
+pub(super) struct Creation {
+    /// The source of a fork that a person asked for.
+    pub(super) source: Option<SessionId>,
+    /// A fork with the history follows its source. One without it is refused.
+    pub(super) history: bool,
+    /// The strictest mode that the agent offers: for a fork that has not decided its mode.
+    pub(super) strictest: PermissionMode,
+    /// No first turn comes, so no end of a turn asks the queue.
+    pub(super) wake: bool,
 }
 
 /// The notice of a create's initial prompt that did not start.
@@ -2216,6 +2231,24 @@ impl Actor {
                 }
             }
         }
+        if let Some(creation) = startup.creation {
+            let (env, id) = (Arc::clone(&self.env), self.id);
+            let stopped = ServiceError::conflict("the fork was stopped while it started");
+            let refused = tokio::select! {
+                biased;
+                refused = Box::pin(self.follow_source(creation)) => refused,
+                () = env.stop_waits(id) => Some((stopped.clone(), creation.strictest)),
+            };
+            // Also a stop that came after the last look.
+            let stop = env.stop_waits(id).now_or_never().and(creation.source);
+            let refused = stop.map(|_| (stopped, creation.strictest)).or(refused);
+            if let Some((error, mode)) = refused {
+                return Box::pin(self.refuse_fork(error, mode, startup.ready)).await;
+            }
+            if self.finished {
+                return;
+            }
+        }
         self.transition(SessionState::Idle, None, true).await;
         if startup.history_checkpoint
             && !self.history_failed
@@ -2352,6 +2385,54 @@ impl Actor {
             None => Ok(()),
         };
         let _ = startup.ready.send(first);
+        if startup.creation.is_some_and(|creation| creation.wake)
+            && !self.removal_requested()
+            && let Some(hooks) = self.env.hooks()
+        {
+            hooks.may_start_again(self.id);
+        }
+    }
+
+    /// Lowers a fork whose source is lower now. `Some` = the fork is refused, and its mode.
+    async fn follow_source(&mut self, new: Creation) -> Option<(ServiceError, PermissionMode)> {
+        let source = new.source?;
+        let own = self.live.row.lock().permission_mode;
+        let error = self.env.check_fork_mode(source, own).await.err()?;
+        let read = self.env.source_mode(source).await;
+        let mode = *read.as_ref().unwrap_or(&new.strictest);
+        let mode = std::cmp::min_by_key(mode, own, |mode| mode.rank());
+        let patch = RowPatch {
+            permission_mode: Some(mode),
+            ..RowPatch::default()
+        };
+        let follows = self.edit(&patch, None).await.is_ok() && new.history && read.is_ok();
+        (!follows).then_some((error, mode))
+    }
+
+    /// Ends the agent, also when the caller went away. The row gets `mode`, and none to go back to.
+    async fn refuse_fork(
+        &mut self,
+        mut error: ServiceError,
+        mode: PermissionMode,
+        ready: oneshot::Sender<Result<(), FirstTurnFailed>>,
+    ) {
+        self.live.row.lock().set_permission_mode(mode);
+        self.live.row.lock().mode_before_plan = None;
+        let (id, (reply, ended)) = (self.id, oneshot::channel());
+        self.close(CloseMode::Stop, ClosePolicy::Stop, reply, None, None)
+            .await;
+        if self.closing.is_none() && !self.finished {
+            self.failed = Some("the agent could not be stopped".into());
+            self.on_exited(None, false).await;
+        }
+        // The answer to the close comes after this actor ended.
+        tokio::spawn(async move {
+            if let Ok(Err(why)) = ended.await {
+                let why = why.into_service(id).message;
+                error.message = format!("{}; session {id} did not stop: {why}", error.message);
+            }
+            let _ = ready.send(Err(FirstTurnFailed::Error(error)));
+        });
     }
 
     /// Final bookkeeping. Order matters: leave the index, then give the permit
@@ -3138,7 +3219,6 @@ impl Actor {
         patch: &RowPatch,
         mode_edit: Option<super::index::ModeEditPending>,
     ) -> Result<Session, CallError> {
-        let patch = &*patch.for_row(&self.live.row.lock());
         {
             let row = self.live.row.lock();
             patch.check_settings(&row, self.live.background_truncated.load(Ordering::Acquire))?;
