@@ -1,0 +1,124 @@
+diff --git a/crates/fleet-harness-acp/src/session/teardown_tests.rs b/crates/fleet-harness-acp/src/session/teardown_tests.rs
+index 77a8ed6c7..aa8eff0e3 100644
+--- a/crates/fleet-harness-acp/src/session/teardown_tests.rs
++++ b/crates/fleet-harness-acp/src/session/teardown_tests.rs
+@@ -4292,8 +4292,7 @@ enum LateEnd {
+     Stall,
+     /// The person presses Stop after the stall began.
+     StopInStall,
+-    /// The Stop comes with the log line of the router: after the stall is found, before
+-    /// it has an effect. The agent refuses the Stop.
++    /// The Stop was accepted before the stall, and the agent refuses it.
+     StopBeforeStall,
+     Crash,
+ }
+@@ -4333,22 +4332,15 @@ async fn a_late_reader_gets_the_one_end_after_what_was_queued() {
+                 let notice =
+                     notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
+                 assert!(shared.sink.try_send(HarnessEvent::Event(notice)));
++                if stop_first {
++                    session.close(CloseMode::Stop).await.unwrap();
++                }
+                 if late == LateEnd::Crash {
+                     conn.prompts.exited();
+                     conn.lose_in_memory(Lost::Crashed("synthetic loss".into()));
+                 } else {
+                     let token = shared.route_token.load(Ordering::Acquire);
+-                    let stop = Arc::clone(&session);
+-                    let log = tracing_subscriber::fmt().with_writer(move || {
+-                        if stop_first {
+-                            let _ = futures::FutureExt::now_or_never(stop.close(CloseMode::Stop));
+-                        }
+-                        std::io::sink()
+-                    });
+-                    tempfile::keep_log_lines();
+-                    tracing::subscriber::with_default(log.finish(), || {
+-                        conn.router.overflowed_updates("synthetic-session", token);
+-                    });
++                    conn.router.overflowed_updates("synthetic-session", token);
+                 }
+                 if late == LateEnd::StopInStall {
+                     session.close(CloseMode::Stop).await.unwrap();
+@@ -4362,7 +4354,7 @@ async fn a_late_reader_gets_the_one_end_after_what_was_queued() {
+                     }
+                     Ok(Some(HarnessEvent::UnconfirmedExit { error: Some(error) })) => {
+                         assert_ne!(late, LateEnd::Crash);
+-                        assert!(error.contains("stalled"), "{late:?}: {error}");
++                        assert!(stop_first || error.contains("stalled"), "{late:?}: {error}");
+                         assert_eq!(error.contains("; retry Stop"), stop_first, "{error}");
+                     }
+                     other => panic!("{late:?}: {other:?}"),
+diff --git a/crates/fleet-harness/src/sink.rs b/crates/fleet-harness/src/sink.rs
+index e54fa4660..e3e20b8e4 100644
+--- a/crates/fleet-harness/src/sink.rs
++++ b/crates/fleet-harness/src/sink.rs
+@@ -917,8 +917,7 @@ impl EventStream {
+                     return self
+                         .next_delta(true)
+                         .map(delta_event)
+-                        .or_else(|| self.next_approval_display(true))
+-                        .or_else(|| self.take_end());
++                        .or_else(|| self.last());
+                 }
+             }
+             if let Some(d) = self.next_delta(false) {
+@@ -951,8 +950,7 @@ impl EventStream {
+         limit
+     }
+ 
+-    /// Receives one immediately available event without waiting. A tool display
+-    /// stays in its mailbox: behind an exit in the same batch it would be lost.
++    /// Receives one immediately available event without waiting.
+     #[must_use]
+     pub fn try_recv(&mut self) -> Option<HarnessEvent> {
+         // As in `recv`: the end counts only when nothing is left before it.
+@@ -960,11 +958,13 @@ impl EventStream {
+         self.try_recv_durable()
+             .ok()
+             .or_else(|| self.next_delta(false).map(delta_event))
+-            .or_else(|| if open { None } else { self.take_end() })
++            .or_else(|| if open { None } else { self.last() })
+     }
+ 
+-    fn take_end(&self) -> Option<HarnessEvent> {
+-        self.shared.stream.lock().end.take().map(|event| *event)
++    /// What comes after the last queued event and delta of an ended stream.
++    fn last(&self) -> Option<HarnessEvent> {
++        self.next_approval_display(true)
++            .or_else(|| self.shared.stream.lock().end.take().map(|event| *event))
+     }
+ 
+     fn try_recv_durable(&mut self) -> Result<HarnessEvent, mpsc::error::TryRecvError> {
+@@ -1270,7 +1270,7 @@ mod tests {
+     }
+ 
+     /// The end takes no slot, comes behind all that was sent, and is the only one,
+-    /// for each way to read. Only `recv` gives a waiting tool display too.
++    /// for each way to read.
+     #[tokio::test]
+     async fn the_end_of_a_full_stream_comes_last_and_once() {
+         let exited = |error: Option<&str>| HarnessEvent::Exited {
+@@ -1300,15 +1300,14 @@ mod tests {
+                     stream.drain_into(&mut seen, 10);
+                 }
+             }
+-            if way == "recv" {
+-                let display = seen.remove(2);
+-                assert!(matches!(display, HarnessEvent::ToolApprovalDisplay(_)));
+-            }
+-            let sent = [upsert(item), text(item, "a")].map(HarnessEvent::Event);
+-            assert_eq!(seen.pop(), Some(exited(None)), "{way}");
+-            assert_eq!(seen, sent, "{way}");
+-            let left = stream.take_tool_approval_displays().count();
+-            assert_eq!(left, usize::from(way != "recv"), "{way}");
++            assert_eq!(seen.len(), 4, "{way}: {seen:?}");
++            assert_eq!(seen[0], HarnessEvent::Event(upsert(item)), "{way}");
++            assert_eq!(seen[1], HarnessEvent::Event(text(item, "a")), "{way}");
++            assert!(
++                matches!(seen[2], HarnessEvent::ToolApprovalDisplay(_)),
++                "{way}: {seen:?}"
++            );
++            assert_eq!(seen[3], exited(None), "{way}");
+             assert_eq!(stream.recv().await, None, "{way}");
+         }
+     }

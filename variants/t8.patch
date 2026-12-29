@@ -1,0 +1,22 @@
+diff --git a/crates/fleet-harness-acp/src/session/teardown_tests.rs b/crates/fleet-harness-acp/src/session/teardown_tests.rs
+--- a/crates/fleet-harness-acp/src/session/teardown_tests.rs
++++ b/crates/fleet-harness-acp/src/session/teardown_tests.rs
+@@ -4333,6 +4333,9 @@
+                 let notice =
+                     notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
+                 assert!(shared.sink.try_send(HarnessEvent::Event(notice)));
++                if stop_first {
++                    session.close(CloseMode::Stop).await.unwrap();
++                }
+                 if late == LateEnd::Crash {
+                     conn.prompts.exited();
+                     conn.lose_in_memory(Lost::Crashed("synthetic loss".into()));
+@@ -4340,7 +4343,7 @@
+                     let token = shared.route_token.load(Ordering::Acquire);
+                     let stop = Arc::clone(&session);
+                     let log = tracing_subscriber::fmt().with_writer(move || {
+-                        if stop_first {
++                        if false && stop_first {
+                             let _ = futures::FutureExt::now_or_never(stop.close(CloseMode::Stop));
+                         }
+                         std::io::sink()

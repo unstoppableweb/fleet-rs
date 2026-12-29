@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-harness/src/sink.rs b/crates/fleet-harness/src/sink.rs
+--- a/crates/fleet-harness/src/sink.rs
++++ b/crates/fleet-harness/src/sink.rs
+@@ -955,12 +955,9 @@
+     /// stays in its mailbox: behind an exit in the same batch it would be lost.
+     #[must_use]
+     pub fn try_recv(&mut self) -> Option<HarnessEvent> {
+-        // As in `recv`: the end counts only when nothing is left before it.
+-        let open = self.shared.stream.lock().open;
+         self.try_recv_durable()
+             .ok()
+             .or_else(|| self.next_delta(false).map(delta_event))
+-            .or_else(|| if open { None } else { self.take_end() })
+     }
+ 
+     fn take_end(&self) -> Option<HarnessEvent> {

@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness-acp/src/session/teardown_tests.rs b/crates/fleet-harness-acp/src/session/teardown_tests.rs
+--- a/crates/fleet-harness-acp/src/session/teardown_tests.rs
++++ b/crates/fleet-harness-acp/src/session/teardown_tests.rs
+@@ -4340,7 +4340,7 @@
+                     let token = shared.route_token.load(Ordering::Acquire);
+                     let stop = Arc::clone(&session);
+                     let log = tracing_subscriber::fmt().with_writer(move || {
+-                        if stop_first {
++                        if false && stop_first {
+                             let _ = futures::FutureExt::now_or_never(stop.close(CloseMode::Stop));
+                         }
+                         std::io::sink()

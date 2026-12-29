@@ -1,0 +1,18 @@
+diff --git a/crates/fleet-harness/src/sink.rs b/crates/fleet-harness/src/sink.rs
+--- a/crates/fleet-harness/src/sink.rs
++++ b/crates/fleet-harness/src/sink.rs
+@@ -960,7 +960,13 @@
+         self.try_recv_durable()
+             .ok()
+             .or_else(|| self.next_delta(false).map(delta_event))
+-            .or_else(|| if open { None } else { self.take_end() })
++            .or_else(|| {
++                if open {
++                    None
++                } else {
++                    self.next_approval_display(true).or_else(|| self.take_end())
++                }
++            })
+     }
+ 
+     fn take_end(&self) -> Option<HarnessEvent> {
