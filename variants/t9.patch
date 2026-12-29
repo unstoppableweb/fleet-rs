@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 329dd30..730160a 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1474,7 +1474,7 @@ impl Inner {
+         }
+         wait.phase = ExpiryPhase::Deferred;
+         let waits = matches!(phase, Some(OwnerPhase::Waiting | OwnerPhase::Reserved));
+-        run.background_wait.take_if(|_| !waits);
++        tracing::trace!(waits, "kept");
+         None
+     }
+ 

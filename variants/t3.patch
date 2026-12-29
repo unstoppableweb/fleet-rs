@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index a3dc0e9..ec86c5d 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -667,7 +667,7 @@ impl Run {
+         let end = self.owned_wait?;
+         // Without an hour a delegate is open, or the end is on its way and can still be refused.
+         let Some(wait) = self.background_wait.as_ref() else {
+-            return Some(WaitView::Open(end.key));
++            return (!self.settling).then_some(WaitView::Open(end.key));
+         };
+         let mut proof = wait.proof?;
+         if wait.phase == ExpiryPhase::Armed

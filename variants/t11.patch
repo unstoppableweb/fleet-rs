@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 329dd30..ca893bd 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1481,7 +1481,7 @@ impl Inner {
+     /// A close, a reopen or a claim is over: the hour that met it is checked, the look goes first.
+     pub(super) fn recheck_hour(self: &Arc<Self>, child: SessionId) {
+         let mut st = self.state.lock();
+-        if let Some(run) = (st.runs.get_mut(&child)).filter(|run| run.pending_end.is_none())
++        if let Some(run) = st.runs.get_mut(&child)
+             && let Some(wait) = &mut run.background_wait
+             && wait.notify_expiry().is_some()
+         {

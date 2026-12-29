@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 329dd30..57bd0a1 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1467,7 +1467,7 @@ impl Inner {
+             .as_mut()
+             .filter(|wait| wait.epoch == epoch)?;
+         // A reopen gives the same wait a new owner.
+-        let next = run.owned_wait.filter(|end| end.evidence == proof.evidence);
++        let next = wait.proof.filter(|next| run.owned_wait == Some(*next));
+         if wait.phase == ExpiryPhase::CheckingAgain && next.is_some() {
+             (wait.phase, wait.proof) = (ExpiryPhase::Checking, next);
+             return next;

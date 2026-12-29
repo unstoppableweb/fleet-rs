@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 329dd30..c6dae71 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3691,7 +3691,6 @@ impl Inner {
+         };
+         self.repin(parent);
+         self.resume_held(parent);
+-        self.recheck_hour(parent);
+         if wake {
+             self.arm_notice(parent);
+         }
