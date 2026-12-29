@@ -580,7 +580,7 @@ Create and change things:
   `confirm: true`.
 - `fleet_import_apply` - import named items from Canopy.
 
-The daemon checks the caller authority for an interrupt, stop, or park request of one live session.
+The daemon checks the caller authority for each interrupt and stop request, and for a park request of a live session.
 A caller that the daemon authenticates as a session is checked, whether or not the daemon knows its harness.
 No interrupt or close is sent to the actor that failed admission.
 A refused stop may already have cancelled a queued reopen.
@@ -590,6 +590,9 @@ Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
+  A session with a higher permission mode than yours is refused, also a parked one. With
+  `scope: tree`, one such session refuses the whole call (also for an interrupt) and nothing
+  changes. For your own delegates use `fleet_delegate_stop`.
   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
   not return the result yet. A second Stop joins the active stop. Check the
   session before you resume it. A timeout alone does not confirm acceptance.

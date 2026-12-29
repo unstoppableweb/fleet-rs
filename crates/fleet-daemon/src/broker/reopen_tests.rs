@@ -7892,10 +7892,9 @@ async fn assert_tree_stop_reason(refuse: bool) {
     let expected = if refuse {
         let error = result.unwrap_err();
         assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
-        assert_eq!(
-            error.message,
-            "a descendant could not be stopped: close not accepted"
-        );
+        let left = format!("1 of the tree did not stop ({child})");
+        let text = format!("{left}, the others are stopped: close not accepted");
+        assert_eq!(error.message, text);
         assert!(matches!(
             rig.state(child).await,
             SessionState::Running { .. }
@@ -9084,7 +9083,8 @@ async fn stop_tree_with_rowless_launch(
     if let Some(plain) = plain {
         plain.await.unwrap().unwrap();
     }
-    assert_eq!(token.is_cancelled(), !force);
+    // A forced close can fail, so it ends no start while it runs. Now the root is closed.
+    assert!(token.is_cancelled());
     if !during_join {
         complete_launch.await;
     }
@@ -9159,8 +9159,7 @@ async fn assert_live_rowless_launch_receipt(end: RowlessLaunchEnd) {
             assert!(launch.await.unwrap().is_error);
             finished.await.unwrap();
         };
-        let force = matches!(end, RowlessLaunchEnd::JoinForce);
-        let failed = matches!(end, RowlessLaunchEnd::Failure) || force;
+        let failed = matches!(end, RowlessLaunchEnd::Failure);
         if matches!(end, RowlessLaunchEnd::Failure) {
             let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
             db.execute_batch(
@@ -13911,6 +13910,76 @@ async fn stop_with_a_launched_message(stop: QueuedStop) {
     })
     .await
     .unwrap();
+}
+
+/// The start has no row yet, and is in a worktree of its own. It goes on before the tree is read
+/// again, or after the stop. `force`: the stop joins the forced close of the root's worktree.
+#[tokio::test]
+async fn cutover_tree_stop_ends_a_start_that_began_while_its_root_closed() {
+    for case @ (before, force) in [(false, true), (true, false), (false, false)] {
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let rig = Rig::with_policy(quiet(), None, false).await;
+            let kind = [HarnessKind::Fake, HarnessKind::Acp][usize::from(force)];
+            let root = rig.root_with_harness(kind, "fake:chunks=1").await;
+            enable_cutover(&rig).await;
+            let inner = rig.inner();
+            let sessions = Arc::clone(&rig.kernel.sessions);
+            let (other, worktree) = (Arc::clone(&sessions), rig.worktree);
+            let pauses = rig.kernel.sessions.close_pauses();
+            let (granted, launch) = inner.gates.launch_granted.arm(root);
+            let (closing, close) = pauses.close_accepted.arm(root);
+            let (closed, read) = pauses.tree_stop.arm(root);
+            let (seen, go) = pauses.observed.arm(root);
+            let stop = async move { sessions.stop_scoped(root, StopScope::Tree).await };
+            let stop = tokio::spawn(stop);
+            seen.await.unwrap();
+            let go = force.then_some(go);
+            if force {
+                tokio::spawn(async move { other.stop_in_worktree(worktree).await });
+            }
+            closing.await.unwrap();
+            drop(go);
+            let host = rig.kernel.broker.tool_host(root);
+            let args = json!({"prompt": "late", "agent": LONG, "worktree": "new"});
+            let ctx = ToolCallCtx::default();
+            let call = tokio::spawn(async move { host.call(ctx, "fleet_delegate", args).await });
+            let child = granted.await.unwrap();
+            let (rowless, start) = pauses.tree_stop.arm(child);
+            launch.send(()).unwrap();
+            rowless.await.unwrap();
+            close.send(()).unwrap();
+            closed.await.unwrap();
+            let start = async {
+                start.send(()).unwrap();
+                assert!(call.await.unwrap().is_error);
+                wait_for("the start to end", || async {
+                    let state = inner.state.lock();
+                    let tree = state.trees.get(&root);
+                    tree.is_none_or(|tree| !tree.spawning.contains_key(&child))
+                        .then_some(())
+                })
+                .await;
+            };
+            let stop = async {
+                read.send(()).unwrap();
+                stop.await.unwrap().unwrap();
+            };
+            if before {
+                start.await;
+                stop.await;
+            } else {
+                stop.await;
+                start.await;
+            }
+            let row = rig.kernel.sessions.get_optional(child).await.unwrap();
+            assert!(row.is_none_or(|row| !row.state.is_live()), "{case:?}");
+            let read = settled_record(&rig, root, child).await;
+            assert_eq!(read.status, DelegationStatus::Stopped, "{case:?}");
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
 }
 
 /// The reopen that carries the message waits for a live session.

@@ -10665,7 +10665,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   end of its old run, then for a live session, so the first wait holds none.
   Every reopen and stop of a session has a place in its line (`ReopenLine`):
   a stop ends all reopens before it, and a later reopen waits until the stop is over.
-  A session-scoped stop first checks the caller, as for a live session. It takes
+  Every stop that a caller asks for first compares the caller with the session:
+  with the mode that a live harness runs, else with the mode of the row. A tree
+  stop and a tree interrupt compare each session of the tree before the first one
+  changes, so a refusal changes nothing. The person, fleetd and
+  `fleet_delegate_stop` are not compared. A stop takes
   each message that waits behind the run or in the queue of the tree, or that is on
   its way to the harness (the store has it as `held`), so nothing starts a run with
   it later, and writes a notice to the sender's transcript. A tree stop does the

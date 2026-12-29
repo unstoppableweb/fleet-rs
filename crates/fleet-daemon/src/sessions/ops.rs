@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::attachments::{InitialCopies, Resolved};
 use crate::broker::MailClaimHandle;
 use crate::ctx::{Caller, HoldPolicy, OpenOrigin};
-use crate::reach::{Reach, SendGuard};
+use crate::reach::{CallerAuthority, Reach, SendGuard};
 use fleet_core::acp_lifecycle::NativeKey;
 use fleet_core::event::{ApprovalRequest, ContentBlock, ItemBody};
 use fleet_core::event::{Decision, EventKind, Notice, Provenance, TurnInput};
@@ -426,14 +426,24 @@ impl TurnPlan {
     }
 }
 
-async fn check_live_admission(reach: &Reach, caller: &Caller, live: &Live) -> ServiceResult<()> {
-    let auth = reach.authority(caller).await;
+/// Compares a caller with the session that it stops or interrupts: with the mode that the
+/// live harness runs, else with the mode of the row, which a reopen would run.
+pub(super) async fn check_target(
+    env: &Env,
+    auth: &CallerAuthority,
+    id: SessionId,
+    live: Option<&Live>,
+) -> ServiceResult<()> {
+    let Some(live) = live else {
+        let row = env.load(id).await?;
+        return Reach::check_target_mode(auth, id, row.permission_mode);
+    };
     let ceiling = {
         let settings = live.settings.lock();
         let turn = *live.turn_mode.lock();
         super::settings::Autonomy::of(settings.mode, settings.mode, turn).ceiling
     };
-    Reach::check_target_mode(&auth, live.id, ceiling)
+    Reach::check_target_mode(auth, live.id, ceiling)
 }
 
 impl Env {
@@ -1913,7 +1923,8 @@ impl Env {
         match self.index.get(id) {
             Some(Slot::Live(live)) => {
                 if let Some((reach, caller)) = admission {
-                    check_live_admission(reach, caller, &live).await?;
+                    let auth = reach.authority(caller).await;
+                    check_target(self, &auth, id, Some(&live)).await?;
                 }
                 live.call(make).await.map_err(|e| e.into_service(id))
             }
@@ -2629,7 +2640,12 @@ impl Env {
         self: &Arc<Self>,
         id: SessionId,
         stopping: Arc<tree::TreeStop>,
+        auth: Option<&CallerAuthority>,
     ) -> ServiceResult<()> {
+        if let Some(auth) = auth {
+            let live = self.index.live(id);
+            check_target(self, auth, id, live.as_deref()).await?;
+        }
         self.close_session(
             id,
             CloseMode::Stop,
