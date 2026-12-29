@@ -319,7 +319,7 @@ impl ClientError {
             Self::Io { source, .. } => {
                 #[cfg(windows)]
                 {
-                    if source.raw_os_error() == Some(32) {
+                    if matches!(source.raw_os_error(), Some(32 | 233)) {
                         return true;
                     }
                     if source.kind() == io::ErrorKind::ConnectionAborted {

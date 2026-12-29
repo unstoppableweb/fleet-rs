@@ -1,10 +1,14 @@
 //! Process ownership for integration tests, including panic and timeout paths.
 #![allow(dead_code, reason = "test binaries use different parts of this module")]
 
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use fleet_client::{Client, ConnectOptions};
+use rustix::process::{WaitOptions, test_kill_process, waitpid};
 
 /// A child that is killed and synchronously reaped even if the runtime unwinds.
 pub(crate) struct ChildGuard(pub(crate) Child);
@@ -105,11 +109,12 @@ impl Drop for ChildGuard {
 /// Daemons started indirectly by CLI/MCP/client calls have their own process
 /// group and their Child is owned by the client's reaper. Keep their home alive
 /// until they are gone, including a startup that never wrote discovery.
-pub(crate) struct HomeGuard(pub(crate) PathBuf);
+/// The second field is the temporary directory; it stays if the daemon stays.
+pub(crate) struct HomeGuard(pub(crate) PathBuf, Arc<dyn Send + Sync>);
 
 impl HomeGuard {
-    pub(crate) fn new(home: &Path) -> Self {
-        Self(home.to_owned())
+    pub(crate) fn new(home: &Path, dir: Arc<dyn Send + Sync>) -> Self {
+        Self(home.to_owned(), dir)
     }
 }
 
@@ -140,41 +145,56 @@ pub(crate) fn pids_for_home(home: &Path) -> Vec<rustix::process::Pid> {
         .collect()
 }
 
+/// Asks the daemon of `home` to stop and waits for its end. Sends no signal and
+/// starts no daemon. The error names the daemon and the folder that stay.
+#[tokio::main(flavor = "current_thread")]
+pub(crate) async fn stop_daemon(home: &Path, limit: Duration) -> Result<(), String> {
+    let pids = pids_for_home(home);
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut asked: Result<(), Box<dyn std::error::Error>> = Err("not sent".into());
+    // Usually the client's reaper owns this wait; if it does not, reap here.
+    // ECHILD also covers a daemon reparented by the CLI.
+    while !pids.iter().all(|&pid| {
+        let _ = waitpid(Some(pid), WaitOptions::NOHANG);
+        test_kill_process(pid).is_err()
+    }) {
+        if tokio::time::Instant::now() >= deadline {
+            // Nothing left here: a zombie, or a later process with that number.
+            return pids_for_home(home).first().map_or(Ok(()), |pid| {
+                let home = home.display();
+                Err(format!(
+                    "{pid:?} stays ({asked:?}); try: fleet --home {home} daemon stop"
+                ))
+            });
+        }
+        if asked.is_err() {
+            let ask = tokio::time::timeout_at(deadline, Box::pin(ask_to_stop(home)));
+            asked = ask.await.map_err(Into::into).flatten();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+/// Only the socket and token in `home`: another home's daemon fails the token proof.
+async fn ask_to_stop(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = fleet_client::Paths::new(home);
+    let (token, options) = (std::fs::read(&paths.token)?, ConnectOptions::default());
+    let stream = tokio::net::UnixStream::connect(&paths.socket).await?;
+    let client = Client::handshake_over(stream, token.trim_ascii(), &options).await?;
+    client.shutdown().await.map_err(Into::into)
+}
+
 impl Drop for HomeGuard {
     fn drop(&mut self) {
-        use rustix::process::{Signal, WaitOptions, kill_process, test_kill_process, waitpid};
-        let pids = pids_for_home(&self.0);
-        // A normal teardown lets fleetd reap its agents; a stuck daemon
-        // still gets SIGKILL. No CLI subprocess can wedge this Drop.
-        for &pid in &pids {
-            let _ = kill_process(pid, Signal::TERM);
-        }
-        let kill_at = Instant::now() + Duration::from_secs(5);
-        let deadline = kill_at + Duration::from_secs(25);
-        for pid in pids {
-            let mut killed = false;
-            loop {
-                // Usually the client's reaper owns this wait; if it does not,
-                // reap here. ECHILD also covers a daemon reparented by the CLI.
-                let _ = waitpid(Some(pid), WaitOptions::NOHANG);
-                if test_kill_process(pid).is_err() {
-                    break;
-                }
-                if !killed && Instant::now() >= kill_at {
-                    // The original process can have exited and its PID been
-                    // reused during the grace period. Never kill its successor.
-                    if !pids_for_home(&self.0).contains(&pid) {
-                        break;
-                    }
-                    let _ = kill_process(pid, Signal::KILL);
-                    killed = true;
-                }
-                if Instant::now() >= deadline {
-                    eprintln!("test daemon {pid} for {} did not exit", self.0.display());
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+        // A thread of its own: `Drop` can run inside the runtime of the test.
+        let stop = || stop_daemon(&self.0, Duration::from_secs(30));
+        let stopped = std::thread::scope(|s| s.spawn(stop).join());
+        if !matches!(stopped, Ok(Ok(()))) {
+            // Keep the folder: without it nobody can ask the daemon later.
+            std::mem::forget(self.1.clone());
+            // Not `eprintln!`: the harness hides that when the test passes.
+            let _ = writeln!(io::stderr(), "{}: {stopped:?}", self.0.display());
         }
     }
 }

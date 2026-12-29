@@ -906,13 +906,15 @@ impl SweepCtx<'_> {
                 Ok(_) => {}
                 Err(e) => return fail(e),
             }
-            if verify_private_handle(&h, false, true).is_ok() {
-                return true;
+            match verify_private_handle(&h, false, true) {
+                Ok(()) => return true,
+                Err(e) if !crate::win_fs::is_policy_mismatch(&e) => return fail(e),
+                Err(_) => {}
             }
-            let reason = if verify_ow_locked_security(&h, w::FILE_GENERIC_READ).is_ok() {
-                "ow_locked"
-            } else {
-                "dacl_mismatch"
+            let reason = match verify_ow_locked_security(&h, w::FILE_GENERIC_READ) {
+                Ok(()) => "ow_locked",
+                Err(e) if crate::win_fs::is_policy_mismatch(&e) => "dacl_mismatch",
+                Err(e) => return fail(e),
             };
             self.note_kept(*op_dir, name.to_str(), reason, &fmt_sid(id));
             return true;
@@ -2484,24 +2486,27 @@ mod tests {
         assert!(t3.contains("match_scan_failed") && t3.contains("kind="));
         try_recover_empty_dacl_verified(&d3.fd, OsStr::new("bad.txt"), false, bad_id).unwrap();
         fs::remove_file(d3.path.join("bad.txt")).unwrap();
+        let _ = sd(&o3, (id3.0 ^ 1, id3.1));
+        assert_eq!(env3.sweep().kept_leftovers, 0);
         let _ = sd(&o3, id3);
-        assert_eq!(tally(env3.sweep(), &d3), (0, 0, 2, 1, 0));
+        assert_eq!(tally(env3.sweep(), &d3), (0, 0, 1, 1, 0));
         let (p4, t4) = (OsStr::new("pre.txt"), create_file(&d3, "pre.txt", b"pre"));
         for skip in [0usize, 1] {
             arm_flush_dir_failure_with(skip, 1);
-            let r4 = d3.claim_in::<()>(p4, &t4, o3.clone(), |_| panic!());
+            let r4 = d3.claim_in_dispose::<()>(p4, &t4, o3.clone(), |_| panic!());
             clear_flush_dir_failure();
             assert!(r4.unwrap_err().kind() == io::ErrorKind::Unsupported && ops_count(&d3) == 0);
             assert_eq!(read_f(&d3, "pre.txt"), b"pre");
         }
-        let (rt5, _) = env5.root_ops();
+        let (rt5, o5) = env5.root_ops();
         plant_move(&rt5, CL, b"left", false);
         arm_dir_enum_failure(1);
         let (s5, t5) = sw(&env5);
         clear_dir_enum_failure();
         assert_eq!((s5.refused_subtrees, s5.kept_leftovers), (1, 1));
         assert!(t5.contains("unverified_leftover") && t5.contains("kind="));
-        assert_ne!(nt_file_index(&d3.fd).unwrap(), 0);
+        let v5 = w::file_identity(&o5.fd).unwrap().stable_id().unwrap().0;
+        assert!(t5.contains(&fmt_nt(v5, nt_file_index(&o5.fd).unwrap())));
         let (d6, _, o6) = env6.sess3();
         let (op, h) = (OpDir::SessionOps, (OpDir::Staged, "x.txt".into()));
         for i in 1u128..=255 {
@@ -2512,5 +2517,33 @@ mod tests {
             OpRecordFile::write_restore(&o6, (1, i), h.clone(), s, g, h.clone(), f).unwrap();
         }
         assert_eq!(tally(env6.sweep(), &d6), (0, 0, 258, 0, 0));
+        // Restore collision with failed rec_b.remove() dir flush stops with_free_name.
+        let (d7, stg7, _) = env.sess3();
+        let _ = mk_file(&d7, "dup.txt", b"old");
+        let t7 = create_file(&stg7, "dup.txt", b"new");
+        let mut tries = 0usize;
+        let r7 = with_rst(&stg7, &d7, "dup.txt", &t7, |c| {
+            arm_flush_dir_failure_with(3, 1);
+            let res = super::super::with_free_name("dup.txt", |n| {
+                tries += 1;
+                c.move_to(&d7, n.as_ref())
+            });
+            clear_flush_dir_failure();
+            assert_eq!((tries, ops_count(&d7)), (1, 2));
+            res.map(|_| ())
+        });
+        assert!(
+            r7.unwrap_err().kind() == io::ErrorKind::Other && !d7.path.join("dup-2.txt").exists()
+        );
+        assert_eq!(read_f(&stg7, "dup.txt"), b"new");
+        // Non-policy PermissionDenied verify_private_handle error keeps dispose record.
+        let env8 = Env::new().await;
+        let (d8, _, o8) = env8.sess3();
+        let _ = sd(&o8, mk_file(&d8, "vp.txt", b"vp"));
+        crate::win_fs::arm_verify_private_failure(1);
+        let (s8, t8) = sw(&env8);
+        assert_eq!(tally(s8, &d8), (0, 0, 0, 1, 1));
+        assert!(t8.contains("probe_failed") && t8.contains("PermissionDenied"));
+        assert_eq!(tally(env8.sweep(), &d8), (0, 0, 1, 0, 0));
     }
 }

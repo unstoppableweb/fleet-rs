@@ -70,6 +70,12 @@ impl Env {
             .await?;
         self.recover_fork_reservations(previous_children_gone == Some(true))
             .await?;
+        self.note_earlier_acp().await?;
+        if previous_children_gone == Some(true)
+            && let Err(error) = self.settle_earlier_acp().await
+        {
+            tracing::warn!(%error, "ACP attempts of the earlier run are not settled yet");
+        }
         self.recover_compaction_markers().await?;
         self.counters
             .total

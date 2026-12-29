@@ -2447,8 +2447,8 @@ impl Actor {
     /// Best-effort server-side cleanup for a thread whose route is gone, so
     /// nothing keeps running (or waiting for an answer) for a session that
     /// no longer listens: cancel approvals and tool calls, interrupt the
-    /// turn, unsubscribe. Nothing here waits for a response (the inbox that
-    /// would receive frames is gone, and so is the caller's patience).
+    /// turn, unsubscribe. The last answer, or `TEARDOWN_STEP`, is waited for:
+    /// a stop of the process drops what is not written yet.
     async fn abandon_thread(&mut self) {
         warn!(thread = %self.thread_id, "thread route dropped for a stalled consumer; interrupting and unsubscribing");
         self.shared.lock().closed = true;
@@ -2464,12 +2464,14 @@ impl Actor {
                 },
             );
         }
-        self.conn.send_nowait(
-            client::THREAD_UNSUBSCRIBE,
-            &ThreadIdParams {
-                thread_id: self.thread_id.clone(),
-            },
-        );
+        let params = ThreadIdParams {
+            thread_id: self.thread_id.clone(),
+        };
+        let step = self.cfg.request_timeout.min(TEARDOWN_STEP);
+        let _: Result<Value, _> = self
+            .conn
+            .request(client::THREAD_UNSUBSCRIBE, &params, step)
+            .await;
     }
 
     async fn finish_events(
@@ -2517,6 +2519,15 @@ impl Actor {
                         None => err.to_string(),
                     });
                 }
+            }
+            // Refuse the thread until its process is gone, also on `Err`. Siblings keep their turns.
+            if let Some(cause) = &error
+                && !confirmed
+                && let Ok(held) = lease
+                    .quarantine(&self.thread_id, cause, QUARANTINE_LOCK_WAIT)
+                    .await
+            {
+                tokio::spawn(held.settle_on_stop());
             }
             if error.is_none()
                 && let Some(cause) = lease.retirement_cause()

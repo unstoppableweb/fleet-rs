@@ -8,7 +8,7 @@ use fleet_proc::EnvPolicy;
 use fleet_protocol::ErrorCode;
 use fleet_protocol::response::BackgroundJob;
 
-use super::{Action, BackgroundCommand, JobAccess, LIFETIME, SessionManager};
+use super::{Action, BackgroundCommand, Inspection, JobAccess, LIFETIME, SessionManager};
 use crate::ctx::{Caller, RequestCtx};
 use crate::worktrees::ledger::KeyGuard;
 use crate::{DaemonConfig, Kernel, ServiceError, ServiceResult};
@@ -40,12 +40,17 @@ impl Kernel {
                 )?;
                 Action::Start(argv, Some(Box::new(launch)))
             }
-            BackgroundCommand::Get(id) => Action::Get(id),
-            BackgroundCommand::Stop(id) => Action::Stop(id),
+            BackgroundCommand::Get(id) => Action::Inspect(Inspection::Get(id)),
+            BackgroundCommand::Stop(id) => Action::Inspect(Inspection::Stop(id)),
         };
-        self.sessions
+        match self
+            .sessions
             .request_job(&self.reach, ctx, session, true, action)
-            .await
+            .await?
+        {
+            fleet_protocol::ResponseBody::BackgroundJob(job) => Ok(job),
+            _ => unreachable!("agent commands return one job"),
+        }
     }
 }
 

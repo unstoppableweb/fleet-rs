@@ -182,6 +182,8 @@ pub struct Generation {
     pub accepted_by: Option<Uuid>,
     /// The starting slot grant, not an indication that a slot is still held.
     pub reservation: Option<ReservationId>,
+    /// A steer with this report ended without an echo. Only the unread reads tell it.
+    pub repeat: bool,
 }
 
 /// Durable state of the one-time import.
@@ -633,6 +635,7 @@ fn read_generation(row: &rusqlite::Row<'_>) -> Result<Generation> {
         report: row.get(2)?,
         accepted_by: row.get(3)?,
         reservation: row.get::<_, Option<Uuid>>(5)?.map(ReservationId::from_uuid),
+        repeat: row.as_ref().column_count() > 6 && row.get(6)?,
     })
 }
 
@@ -715,11 +718,11 @@ pub fn unread_generation(conn: &Connection, id: GenerationId) -> Result<Option<G
         return Ok(None);
     }
     let mut statement = conn.prepare_cached(
-        "SELECT state, data, report, accepted_by, unknown_reason, reservation_id FROM broker_delivery_generations
+        "SELECT state, data, report, accepted_by, unknown_reason, reservation_id, EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS r WHERE (r.parent_id, r.child_id, r.generation) = (broker_delivery_generations.parent_id, broker_delivery_generations.child_id, broker_delivery_generations.generation)) FROM broker_delivery_generations
          WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3
            AND report = 1 AND accepted_by IS NULL
            AND NOT EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS fence
-               WHERE fence.parent_id = ?1 AND fence.child_id = ?2 AND fence.generation = ?3)
+               WHERE fence.parent_id = ?1 AND fence.child_id = ?2 AND fence.generation = ?3 AND (SELECT phase FROM broker_delivery_steers WHERE operation = fence.operation) <> 'released')
            AND EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND hidden = 0)",
     )?;
     let mut rows = statement.query(params![
@@ -728,6 +731,28 @@ pub fn unread_generation(conn: &Connection, id: GenerationId) -> Result<Option<G
         id.generation
     ])?;
     rows.next()?.map(read_generation).transpose()
+}
+
+/// Why a turn is refused that names a report which is not unread.
+pub const NOT_UNREAD: &str = "report is not unread for this parent";
+
+/// Those of `ids` that a turn or an echo has accepted. No report becomes unread again after that.
+pub fn accepted(conn: &Connection, ids: &[GenerationId]) -> Result<Vec<GenerationId>> {
+    let mut taken = conn.prepare_cached(
+        "SELECT 1 FROM broker_delivery_generations
+         WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3 AND accepted_by IS NOT NULL",
+    )?;
+    let mut accepted = Vec::new();
+    for id in ids {
+        if taken.exists(params![
+            id.parent.as_bytes(),
+            id.child.as_bytes(),
+            id.generation
+        ])? {
+            accepted.push(*id);
+        }
+    }
+    Ok(accepted)
 }
 
 /// Pages visible idle or running parents with potentially runnable reports.
@@ -771,12 +796,12 @@ fn page(
     let after_generation = after.map_or(-1, |id| i64::from(id.generation));
     let sql = match (unread, parent.is_some()) {
         (true, _) => {
-            "SELECT state, data, report, accepted_by, unknown_reason, reservation_id FROM broker_delivery_generations
+            "SELECT state, data, report, accepted_by, unknown_reason, reservation_id, EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS r WHERE (r.parent_id, r.child_id, r.generation) = (broker_delivery_generations.parent_id, broker_delivery_generations.child_id, broker_delivery_generations.generation)) FROM broker_delivery_generations
          WHERE report = 1 AND accepted_by IS NULL AND parent_id = ?1
          AND NOT EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS fence
              WHERE fence.parent_id = broker_delivery_generations.parent_id
                AND fence.child_id = broker_delivery_generations.child_id
-               AND fence.generation = broker_delivery_generations.generation)
+               AND fence.generation = broker_delivery_generations.generation AND (SELECT phase FROM broker_delivery_steers WHERE operation = fence.operation) <> 'released')
          AND EXISTS(SELECT 1 FROM sessions WHERE id = ?1 AND hidden = 0)
          AND (parent_id, child_id, generation) > (?2, ?3, ?4)
          ORDER BY parent_id, child_id, generation LIMIT ?5"
@@ -1509,7 +1534,7 @@ fn accept(
          WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3
            AND report = 1 AND accepted_by IS NULL
            AND NOT EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS fence
-               WHERE fence.parent_id = ?1 AND fence.child_id = ?2 AND fence.generation = ?3
+               WHERE fence.parent_id = ?1 AND fence.child_id = ?2 AND fence.generation = ?3 AND (SELECT phase FROM broker_delivery_steers WHERE operation = fence.operation) <> 'released'
                  AND NOT (?5 AND fence.operation = ?4))",
     )?;
     for id in &acceptance.reports {
@@ -1522,7 +1547,7 @@ fn accept(
                 echo
             ])? != 1
         {
-            return Err(refused("report is not unread for this parent"));
+            return Err(refused(NOT_UNREAD));
         }
         legacy::project_acceptance(&writer, *id)?;
     }

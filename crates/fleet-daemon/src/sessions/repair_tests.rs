@@ -72,6 +72,7 @@ async fn managed_reap_failure_blocks_auth_switch_and_close_retry() {
                     ..source.clone()
                 },
                 is_new: true,
+                creation: None,
                 existing_acp: None,
                 acp_launch: None,
                 acp_deadline: None,

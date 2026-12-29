@@ -270,8 +270,10 @@ async fn seeds_that_cannot_stand_in_for_the_url_are_refused_before_anything_is_w
             "other-clone",
         ],
     )?;
+    let address = "https://example.invalid/o/r.git?token=made-up-key";
+    git(&other, &["remote", "set-url", "origin", address])?;
     let why = refused(&w, &other, &w.url).await?;
-    assert!(why.contains("its origin is"), "{why}");
+    assert_eq!(why, "its origin is another repository");
 
     // No branches at all.
     let empty = w.root.join("empty");
@@ -312,7 +314,7 @@ async fn a_clone_with_another_origin_is_accepted_when_it_holds_the_remote_head()
     )?;
     // The upstream's `HEAD` commit is `third`, which the seed has not got.
     let why = refused(&w, &w.seed, &w.url).await?;
-    assert!(why.contains("example.invalid/fork"), "{why}");
+    assert!(why.contains("another repository"), "{why}");
     // Once the seed has the commit the URL's HEAD is at, it qualifies.
     git(&w.seed, &["fetch", "-q", &w.url, "main"])?;
     let runner = test_runner();

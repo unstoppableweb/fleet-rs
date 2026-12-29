@@ -26,6 +26,7 @@ use crate::test_tempdir as tempfile;
 use daemon_guard::HomeGuard;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_client::{
@@ -53,17 +54,17 @@ fn fleetd_bin() -> PathBuf {
     })
 }
 
-/// A throwaway data root with a daemon that is killed when the test ends.
+/// A throwaway data root with a daemon that is stopped when the test ends.
 struct Env {
     _daemon: HomeGuard,
-    _dir: TempDir,
+    _dir: Arc<TempDir>,
     paths: Paths,
     spawn: SpawnOptions,
 }
 
 impl Env {
     fn new() -> Self {
-        let dir = tempfile::Builder::new().prefix("fc").tempdir().unwrap();
+        let dir = Arc::new(tempfile::Builder::new().prefix("fc").tempdir().unwrap());
         let paths = Paths::new(dir.path().join("home"));
         std::fs::create_dir(&paths.home).unwrap();
         std::fs::write(
@@ -73,7 +74,7 @@ impl Env {
         .unwrap();
         let spawn = SpawnOptions::with_bin(fleetd_bin()).timeout(WAIT);
         Self {
-            _daemon: HomeGuard::new(&paths.home),
+            _daemon: HomeGuard::new(&paths.home, dir.clone()),
             _dir: dir,
             paths,
             spawn,
@@ -988,27 +989,48 @@ async fn questions_reach_new_clients_whole_and_old_clients_in_the_older_shape() 
 #[tokio::test]
 async fn a_panicking_client_test_reaps_its_daemon_even_without_discovery() {
     use futures::FutureExt as _;
-    for stopped in [false, true] {
-        let env = Env::new();
-        let home = env.paths.home.clone();
-        let client = env.client().await;
-        let pid = client.daemon().pid;
-        if stopped {
-            let native = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-            rustix::process::kill_process(native, rustix::process::Signal::STOP).unwrap();
-        }
-        // A startup/crash can leave no discovery file; cleanup still owns the home.
-        std::fs::remove_file(&env.paths.discovery).unwrap();
-        let result = std::panic::AssertUnwindSafe(async move {
-            let _env = env;
-            let _client = client;
-            panic!("simulated mid-test assertion failure");
-        })
-        .catch_unwind()
-        .await;
-        assert!(result.is_err());
-        assert!(!alive(pid), "test daemon survived panic");
-        assert_eq!(daemon_guard::pids_for_home(&home), Vec::new());
+    let env = Env::new();
+    let home = env.paths.home.clone();
+    let client = env.client().await;
+    let pid = client.daemon().pid;
+    // A startup/crash can leave no discovery file; cleanup still owns the home.
+    std::fs::remove_file(&env.paths.discovery).unwrap();
+    let result = std::panic::AssertUnwindSafe(async move {
+        let _env = env;
+        let _client = client;
+        panic!("simulated mid-test assertion failure");
+    })
+    .catch_unwind()
+    .await;
+    assert!(result.is_err());
+    assert!(!alive(pid), "test daemon survived panic");
+    assert_eq!(daemon_guard::pids_for_home(&home), Vec::new());
+}
+
+#[tokio::test]
+async fn the_guard_names_a_stuck_daemon_and_sends_it_no_signal() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let env = Env::new();
+    let pid = env.client().await.daemon().pid;
+    let native = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    kill_process(native, Signal::STOP).unwrap();
+    let home = env.paths.home.clone();
+    let stop = move || daemon_guard::stop_daemon(&home, Duration::from_secs(1));
+    let left = std::thread::spawn(stop).join().unwrap();
+    // A stopped process keeps a SIGTERM pending; a SIGKILL ends it.
+    #[cfg(target_os = "linux")]
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let survived = alive(pid);
+    // Before the first assertion, so that the normal cleanup works again.
+    kill_process(native, Signal::CONT).unwrap();
+    let left = left.unwrap_err();
+    assert!(left.contains(env.paths.home.to_str().unwrap()), "{left}");
+    assert!(survived, "the guard killed the daemon");
+    #[cfg(target_os = "linux")]
+    {
+        let pending = status.lines().find_map(|l| l.strip_prefix("ShdPnd:"));
+        let pending = u64::from_str_radix(pending.unwrap().trim(), 16).unwrap();
+        assert_eq!(pending & (1 << 14), 0, "the guard sent SIGTERM");
     }
 }
 

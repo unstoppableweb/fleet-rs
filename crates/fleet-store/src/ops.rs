@@ -1069,6 +1069,7 @@ pub(crate) enum Op {
         data: String,
         updated_at: i64,
         required: bool,
+        affected: Option<std::sync::Arc<parking_lot::Mutex<Vec<SessionId>>>>,
     },
     DeletePluginSelection {
         scope: &'static str,
@@ -1820,6 +1821,7 @@ impl WriteCmd {
                 data: serde_json::to_string(&record)?,
                 updated_at: now.as_millis(),
                 required,
+                affected: None,
             },
             Self::DeletePluginSelection(scope) => Op::DeletePluginSelection {
                 scope: scope.tag(),
@@ -3201,9 +3203,12 @@ impl Op {
                 }
                 rows
             }
-            Self::UpdatePluginSelection { scope, data, updated_at, required } => {
+            Self::UpdatePluginSelection { scope, data, updated_at, required, affected } => {
                 if let SelectionScope::Project(project) = scope {
-                    crate::plugins::revoke_pending(conn, *project, data)?;
+                    let sessions = crate::plugins::revoke_pending(conn, *project, data)?;
+                    if let Some(affected) = affected {
+                        *affected.lock() = sessions;
+                    }
                 }
                 let rows = conn.prepare_cached(
                     "UPDATE plugin_selections SET data = ?3, updated_at = ?4 \

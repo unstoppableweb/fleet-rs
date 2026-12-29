@@ -29,7 +29,8 @@ const NOT_SENT: &str = "This message was not sent. Send it again if you still wa
 /// How long each text waits behind one that hangs in its start.
 const BEHIND_LIMIT: Duration = Duration::from_mins(3);
 const HANGS: &str = "The message before this one still hangs, so this one was not sent.";
-const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the chat first.";
+pub(crate) const UNCONFIRMED: &str =
+    "Fleet does not know yet if this was sent. Look at the chat first.";
 
 pub(crate) enum PersonSendResponse {
     Started(TurnId),
@@ -133,11 +134,7 @@ impl PersonSend {
             if let files @ 1.. = self.input.attachments.len() {
                 line = format!("{line}(with {files} file(s); add them again)\n");
             }
-            for block in &self.input.content {
-                if let ContentBlock::Text { text } = block {
-                    line = line + "\n" + text;
-                }
-            }
+            line = line + "\n" + &whole_text(&self.input);
             inner.unsent.lock().insert(key, Some(line));
         } else if let Some(inner) = self.inner.upgrade() {
             inner.unsent.lock().remove(&key);
@@ -625,7 +622,7 @@ impl Broker {
             return Ok(None);
         }
         options.validate().map_err(ServiceError::invalid)?;
-        let attempt = {
+        let (attempt, _works) = {
             let mut state = inner.state.lock();
             let Some(record) = waiting(&state, child) else {
                 return Ok(None);
@@ -641,13 +638,14 @@ impl Broker {
             let Some(run) = state.runs.get_mut(&child) else {
                 return Ok(None);
             };
-            let reservation = run.reserve_slot(issuer).id();
+            let (slot, works) = run.reserve_slot(issuer);
+            let reservation = slot.id();
             let attempt = ResumeAttempt {
                 key: (&run.rec).into(),
                 reservation,
             };
             state.trees.entry(root).or_default().running += 1;
-            attempt
+            (attempt, works)
         };
         Arc::clone(inner)
             .send_person(
@@ -660,6 +658,15 @@ impl Broker {
             .await
             .map(Some)
     }
+}
+
+/// The whole text of a message, for a notice.
+pub(crate) fn whole_text(input: &TurnInput) -> String {
+    let blocks = input.content.iter().filter_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    blocks.collect::<Vec<_>>().join("\n")
 }
 
 fn mismatch() -> ServiceError {

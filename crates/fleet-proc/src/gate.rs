@@ -143,13 +143,20 @@ impl Gate {
     /// and terminate its Job Object so no descendants survive.
     #[cfg(windows)]
     pub(crate) fn sweep_and_close(&self) -> Option<Arc<crate::win_job::JobHandle>> {
+        self.sweep_and_close_with(|job| job.terminate(1))
+    }
+    #[cfg(windows)]
+    fn sweep_and_close_with(
+        &self,
+        term: impl FnOnce(&crate::win_job::JobHandle) -> std::io::Result<()>,
+    ) -> Option<Arc<crate::win_job::JobHandle>> {
         let state = self.state.lock().take()?;
-        if let Some(job) = &state.job
-            && let Err(error) = job.terminate(1)
-        {
+        let job = state.job?;
+        if let Err(error) = term(&job) {
             tracing::debug!(pid = state.pid, %error, "job sweep at the leader's exit failed");
+            return None;
         }
-        state.job
+        Some(job)
     }
 
     /// Run an operation under the gate lock while the leader is unreaped.
@@ -361,5 +368,19 @@ mod tests {
             );
             assert!(!again);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sweep_and_close_retains_job_only_when_terminate_succeeds() {
+        let j1 = std::sync::Arc::new(crate::win_job::JobHandle::create().unwrap());
+        let g1 = Gate::with_job(10, std::sync::Arc::clone(&j1));
+        let kept = g1.sweep_and_close();
+        assert!(kept.is_some() && !g1.is_open() && std::sync::Arc::strong_count(&j1) == 2);
+        drop(kept);
+        let j2 = std::sync::Arc::new(crate::win_job::JobHandle::create().unwrap());
+        let g2 = Gate::with_job(11, std::sync::Arc::clone(&j2));
+        let got = g2.sweep_and_close_with(|_| Err(std::io::Error::other("fail")));
+        assert!(got.is_none() && !g2.is_open() && std::sync::Arc::strong_count(&j2) == 1);
     }
 }
