@@ -36,7 +36,12 @@ pub fn list(conn: &Connection) -> Result<Vec<PluginEntry>> {
     )
 }
 
-pub(crate) fn revoke_pending(conn: &Connection, project: ProjectId, next: &str) -> Result<()> {
+pub(crate) fn revoke_pending(
+    conn: &Connection,
+    project: ProjectId,
+    next: &str,
+) -> Result<Vec<SessionId>> {
+    let mut affected = Vec::new();
     let mut removed = conn.prepare_cached(
         "SELECT item.value->>'id', item.value->>'mode', item.value->>'digest', item.value->>'grants'
          FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
@@ -45,16 +50,22 @@ pub(crate) fn revoke_pending(conn: &Connection, project: ProjectId, next: &str) 
          FROM json_each(?2,'$.selection.extensions')")?;
     let mut ids = removed.query(rusqlite::params![project.as_bytes(), next])?;
     while let Some(row) = ids.next()? {
-        conn.prepare_cached(
+        let mut update = conn.prepare_cached(
             "UPDATE plugin_selections AS pending SET data=json_set(json_remove(pending.data, copy.fullkey),
                 '$.generation', (pending.data->>'generation')+1)
              FROM (SELECT p.scope_id, item.fullkey FROM plugin_selections p, json_each(p.data,'$.selection.extensions') item
                    WHERE p.scope='session' AND instr(p.data,'pending_from')
                    AND item.value->>'pending_from'=?1 AND item.value->>'id'=?2) copy
-             WHERE pending.scope='session' AND pending.scope_id=copy.scope_id")?
-            .execute(rusqlite::params![project.to_string(), row.get::<_, String>(0)?])?;
+             WHERE pending.scope='session' AND pending.scope_id=copy.scope_id RETURNING scope_id")?;
+        let id: String = row.get(0)?;
+        let mut changed = update.query(rusqlite::params![project.to_string(), id])?;
+        while let Some(session) = changed.next()? {
+            affected.push(SessionId::from_uuid(Uuid::from_bytes(session.get(0)?)));
+        }
     }
-    Ok(())
+    affected.sort_unstable();
+    affected.dedup();
+    Ok(affected)
 }
 
 type Counts = std::collections::HashMap<(ProjectId, String), (usize, usize)>;
@@ -145,8 +156,8 @@ fn check_limit(found: usize, limit: usize, unit: &str) -> Result<()> {
     if found > limit {
         return Err(StoreError::Exhausted(format!(
             "Approval list limit: {limit} {unit}. Found at least {found} {unit}. \
-             `fleet project plugins <project> --disable-extension <id>` removes the project approval, \
-             not existing session copies. `fleet plugin rm <name>` removes the plugin and its approvals everywhere."
+             `fleet project plugins <project> --disable-extension <id>` removes the project approval and \
+             pending copies, not ready copies. `fleet plugin rm <name>` removes the plugin and its approvals everywhere."
         )));
     }
     Ok(())

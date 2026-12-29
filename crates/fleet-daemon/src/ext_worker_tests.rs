@@ -70,8 +70,13 @@ pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
     workers.supervisor.spawned_total()
 }
 
-pub(crate) fn released(worker: &Worker) -> impl Future<Output = ()> + use<> {
-    worker.released.clone().cancelled_owned()
+pub(crate) fn released(worker: &Worker) -> impl Future<Output = End> + use<> {
+    let released = worker.released.clone();
+    let shared = Arc::clone(&worker.shared);
+    async move {
+        released.cancelled().await;
+        shared.state.lock().ended.unwrap()
+    }
 }
 
 pub(crate) fn clock_running(worker: &Worker) -> impl Fn() -> bool + use<> {

@@ -43,8 +43,14 @@ const UNTRUSTED_WRITE_MASK: u32 = wfs::WRITE_DAC
     | wfs::FILE_DELETE_CHILD
     | wfs::FILE_WRITE_ATTRIBUTES;
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct PolicyMismatch(&'static str);
+pub(crate) fn is_policy_mismatch(err: &io::Error) -> bool {
+    matches!(err.get_ref(), Some(e) if e.is::<PolicyMismatch>())
+}
 fn denied(msg: &'static str) -> io::Error {
-    io::Error::new(ErrorKind::PermissionDenied, msg)
+    io::Error::new(ErrorKind::PermissionDenied, PolicyMismatch(msg))
 }
 
 fn os_err(code: u32) -> io::Error {
@@ -491,7 +497,7 @@ pub fn verify_private_handle(file: &File, is_dir: bool, strict: bool) -> io::Res
             n == 1
         })
     {
-        return Err(io::Error::other("injected verify_private_handle error"));
+        return Err(io::Error::from(ErrorKind::PermissionDenied));
     }
     let id = file_identity(file)?;
     if id.is_reparse_point() || id.is_dir() != is_dir {

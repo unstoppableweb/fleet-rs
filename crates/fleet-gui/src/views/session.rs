@@ -25,7 +25,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use fleet_core::approval::{ApprovalText, approval_text, proposed_plan};
+use fleet_core::approval::{ApprovalText, approval_text};
 use fleet_core::background::BackgroundKind;
 use fleet_core::event::{
     ApprovalOption, ApprovalRequest, ApprovalSubject, Decision, DecisionEffect, ItemBody,
@@ -417,7 +417,7 @@ impl SessionView {
             let request = slot
                 .approvals()
                 .iter()
-                .find(|r| proposed_plan(r).is_some())?;
+                .find(|r| fleet_core::approval::proposed_plan(r).is_some())?;
             let option = request.options.iter().find(|o| o.id == option)?.clone();
             Some((slot.id(), request.id, option))
         });
@@ -2035,9 +2035,19 @@ impl SessionView {
             ));
         }
         if let SessionState::Failed { reason } = &snap.state {
-            out.push(Self::column(
-                Notice::new(NoticeIntent::Destructive, "Session failed").body(reason.clone()),
-            ));
+            let mut notice =
+                Notice::new(NoticeIntent::Destructive, "Session failed").body(reason.clone());
+            let (id, model) = (snap.id, &self.state.read(cx).model);
+            if model.session(id).is_some_and(|row| row.has_native) {
+                notice = notice.trailing(
+                    Button::new("resume-failed", "Resume")
+                        .size(ButtonSize::Compact)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.act(Action::Resume(id), cx);
+                        })),
+                );
+            }
+            out.push(Self::column(notice));
         }
         match &snap.phase {
             Phase::Failed(error) => out.push(Self::column(

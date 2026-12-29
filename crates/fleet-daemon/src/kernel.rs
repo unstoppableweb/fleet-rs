@@ -248,7 +248,10 @@ async fn recover_broker_delivery(
     cutover::recover_launch_grants(store).await?;
     cutover::recover_steers(store).await?;
     let now = Timestamp::now();
-    let failed = if let Some(gone) = restart_children_gone {
+    let failed = if let Some(mut gone) = restart_children_gone {
+        // No list names a process that ended before the last Fleet did.
+        let open = store.read(cutover::open_turn_processes).await?;
+        gone.extend(crate::broker::gone_processes(open).await);
         cutover::recover_generations_after_restart(store, import, now, gone).await?
     } else {
         cutover::recover_generations(store, import, now).await?

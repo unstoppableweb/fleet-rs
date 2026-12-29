@@ -403,12 +403,13 @@ pub(crate) struct Run {
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
     /// The answer of the last turn that ended, also of one that the agent started itself.
     pub(super) answer: crate::sessions::Answer,
+    /// The answer of an own turn that needs a look, and whether that look is on its way.
+    pub(super) owed: Option<(fleet_core::ItemId, bool)>,
     pub(super) installing: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
     pub(super) read_reports: HashSet<Key>,
-    pub(super) delivery_teardown: Option<TurnStamp>,
     /// A follow-up received while a turn was in flight: starts the next
     /// generation when the current one settles.
     pub(crate) queued_followup: Option<Followup>,
@@ -494,6 +495,8 @@ pub(crate) struct BackgroundWait {
     pub(crate) epoch: u64,
     pub(crate) timer: tokio::task::AbortHandle,
     pub(super) phase: ExpiryPhase,
+    /// The hour ran out, and the wait is still there.
+    pub(super) over: bool,
     pub(super) proof: Option<crate::sessions::OwnedEnd>,
 }
 
@@ -510,18 +513,6 @@ pub(super) enum WaitView {
     Installing(InputOwner),
     Open(InputOwner),
     Applying,
-}
-
-impl BackgroundWait {
-    pub(super) fn notify_expiry(&mut self) -> Option<(crate::sessions::OwnedEnd, u64)> {
-        let previous = self.phase;
-        self.phase = match previous {
-            ExpiryPhase::Deferred => ExpiryPhase::Checking,
-            ExpiryPhase::Checking => ExpiryPhase::CheckingAgain,
-            _ => previous,
-        };
-        (previous == ExpiryPhase::Deferred).then_some((self.proof?, self.epoch))
-    }
 }
 
 impl Drop for BackgroundWait {
@@ -570,12 +561,12 @@ impl Run {
             submitting: None,
             wait_completion: None,
             answer: None,
+            owed: None,
             installing: None,
             owned_wait: None,
             failed_reports: HashSet::new(),
             unresolved_delivery: BTreeSet::new(),
             read_reports: HashSet::new(),
-            delivery_teardown: None,
             queued_followup: None,
             refused_claims: 0,
             wake_queued: false,
@@ -659,7 +650,10 @@ impl Run {
             return Some(WaitView::Installing(end.key));
         }
         let end = self.owned_wait?;
-        let wait = self.background_wait.as_ref()?;
+        // An end that is on its way can still be refused.
+        let Some(wait) = self.background_wait.as_ref() else {
+            return self.settling.then_some(WaitView::Open(end.key));
+        };
         let mut proof = wait.proof?;
         if wait.phase == ExpiryPhase::Armed
             && end.key.life == Some(end.key.revision)
@@ -798,7 +792,6 @@ impl Run {
         self.turn_life = Uuid::now_v7();
         self.pending_expiry = None;
         self.installing = None;
-        self.delivery_teardown = None;
         self.turn = None;
         self.submitting = None;
         self.pending_retry = None;
@@ -947,7 +940,7 @@ pub(crate) enum Hold {
 pub(crate) struct Life(u64);
 
 /// A report's identity: the child and the run it reports on.
-type Key = (SessionId, u32);
+pub(super) type Key = (SessionId, u32);
 
 /// A batch steered into a running turn, not yet echoed.
 #[derive(Debug)]
@@ -1265,6 +1258,10 @@ impl Notices {
     pub(crate) fn delivered(&mut self, delivered: &[NoticeEntry]) {
         self.read_revision += 1;
         self.unwatch(delivered);
+        // A read during the send can have queued them again.
+        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
+        self.entries.retain(|e| !gone.contains(&e.key()));
+        self.keys.retain(|k| !gone.contains(k));
         if let Some(seen) = &mut self.loaded_away {
             seen.extend(delivered.iter().map(NoticeEntry::key));
         }
@@ -1369,13 +1366,19 @@ impl Notices {
         self.entries = back;
     }
 
+    /// [`Notices::restore`], but what the store has `accepted` leaves the queue for good.
+    pub(super) fn put_back(&mut self, mut entries: Vec<NoticeEntry>, accepted: &HashSet<Key>) {
+        let gone: Vec<_> = (entries.extract_if(.., |e| accepted.contains(&e.key()))).collect();
+        if !gone.is_empty() {
+            self.delivered(&gone);
+        }
+        self.restore(entries);
+    }
+
     /// Drops the entries for `delivered` (a delivery from an earlier life
     /// went out after all: the reopen loaded the same reports again).
     pub(crate) fn forget(&mut self, delivered: &[NoticeEntry]) {
         self.delivered(delivered);
-        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
-        self.entries.retain(|e| !gone.contains(&e.key()));
-        self.keys.retain(|k| !gone.contains(k));
     }
 
     fn unwatch(&mut self, delivered: &[NoticeEntry]) {

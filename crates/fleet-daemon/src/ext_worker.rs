@@ -1,5 +1,5 @@
 //! Starts and supervises extension workers (ARCHITECTURE, "Standalone extension
-//! worker"). There is no client entry point yet.
+//! worker"). The daemon dispatches approved probe calls from the local socket.
 //!
 //! One exchange runs at a time, and its reply must have the id of its request. An
 //! uncertain order always ends the worker.
@@ -598,6 +598,11 @@ impl Drop for Worker {
 impl Worker {
     pub(crate) fn stop_after_refusal(&self) {
         self.shared.end(End::Stopped);
+    }
+
+    /// Records a normal stop before dispatch releases the worker.
+    pub(crate) fn plan_stop(&self) -> End {
+        *self.shared.state.lock().ended.get_or_insert(End::Stopped)
     }
 
     pub(crate) fn end_cause(&self) -> Option<End> {

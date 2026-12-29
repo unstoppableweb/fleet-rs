@@ -1112,11 +1112,11 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fleet.db");
     let parent = SessionId::new();
-    let child = SessionId::new();
-    drop(fixture(&path, 21, &[parent, child]));
+    let children = [(); 4].map(|()| SessionId::new());
+    drop(fixture(&path, 21, &[&[parent][..], &children].concat()));
+    let mut children = children.into_iter();
     let store = open(&path);
     cutover::activate_store(&store).await.unwrap();
-    let id = cutover_report(&store, parent, child).await;
     let claim = running_dispatch_fixture(&store, parent).await;
     for (method, right, wrong) in [
         (
@@ -1136,10 +1136,12 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
         ),
         (
             steer::Method::NativeWait,
-            steer::Verdict::NativeWaitNotSubmitted,
             steer::Verdict::CodexEndedWithoutEcho,
+            steer::Verdict::CodexTransportNotReached,
         ),
     ] {
+        let id = cutover_report(&store, parent, children.next().unwrap()).await;
+        let read = || store.read_blocking(|conn| unread_generation(conn, id));
         let identity = steer_identity(claim, method);
         write(
             &store,
@@ -1163,12 +1165,9 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
                 Err(StoreError::Refused(_))
             ));
         }
-        assert_eq!(
-            store
-                .read_blocking(|conn| unread(conn, parent, None, 10))
-                .unwrap(),
-            []
-        );
+        assert_eq!(read().unwrap(), None);
+        let taken = store.read_blocking(|conn| accepted(conn, &[id]));
+        assert_eq!(taken.unwrap(), []);
         write(
             &store,
             Write::Steer(steer::Write::Resolve {
@@ -1178,13 +1177,14 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
         )
         .await
         .unwrap();
-        assert_eq!(
-            store
-                .read_blocking(|conn| unread(conn, parent, None, 10))
-                .unwrap()
-                .len(),
-            1
-        );
+        // The report may have arrived: the store knows it, and takes no second steer for it.
+        let repeat = right == steer::Verdict::CodexEndedWithoutEcho;
+        assert_eq!(read().unwrap().unwrap().repeat, repeat);
+        if repeat {
+            let (identity, reports) = (steer_identity(claim, method), vec![id]);
+            let again = Write::Steer(steer::Write::Reserve { identity, reports });
+            assert!(write(&store, again).await.is_err());
+        }
     }
     close(store).await;
 }

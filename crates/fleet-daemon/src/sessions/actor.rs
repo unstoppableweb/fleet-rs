@@ -130,6 +130,7 @@ use super::usage::UsageWatch;
 
 const DELIVERY_UNKNOWN: &str =
     "The previous turn's delivery is unknown. It will not be sent again automatically.";
+const HELD_UNKNOWN: &str = "This message may have arrived. Fleet does not send it again.";
 const INSTALL_STALE: &str = "This session still uses the previous Codex install. Park the session, then send a message or resume it to use the current install.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
@@ -162,7 +163,6 @@ const CALL_MARGIN: Duration = Duration::from_secs(3);
 /// dropped and reported as a timeout.
 const CALL_TIMEOUT: Duration = HANDLE_CALL_BUDGET.saturating_add(CALL_MARGIN);
 const STEER_WRITE_BUDGET: Duration = Duration::from_secs(5);
-const STEER_ECHO_BUDGET: Duration = Duration::from_secs(15);
 pub(crate) const REPORT_STEER_BUDGET: Duration = Duration::from_secs(45);
 const MODEL_CHECK_UNRECORDED: &str =
     "the last model check has no recorded outcome: choose a model or effort";
@@ -438,6 +438,8 @@ pub(super) struct ReportSteerCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportSteerOutcome {
     HeldForProviderEnd,
+    /// The store did not reserve the steer.
+    Refused,
     ReleasedWithoutEcho,
     Resolved(steer::Resolution),
 }
@@ -445,7 +447,6 @@ pub(crate) enum ReportSteerOutcome {
 struct PendingReportSteer {
     identity: steer::Identity,
     acceptance: Acceptance,
-    deadline: Option<Instant>,
     reply: Reply<ReportSteerOutcome>,
 }
 
@@ -508,6 +509,7 @@ pub(super) enum Command {
     Compact(Box<CompactCmd>),
     Steer(Box<SteerCmd>),
     ReportSteer(Box<ReportSteerCmd>),
+    #[cfg(test)]
     EndReportWait(Box<EndReportWaitCmd>),
     ReleaseWaitInstall(Reply<()>),
     ExpireWait(Box<ExpireWait>),
@@ -562,6 +564,7 @@ pub(super) enum Command {
 const _: () = assert!(std::mem::size_of::<Command>() <= 32);
 
 /// [`Command::EndReportWait`].
+#[cfg(test)]
 pub(super) struct EndReportWaitCmd {
     pub(super) turn: TurnId,
     pub(super) claim: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -1497,7 +1500,7 @@ pub(super) struct Actor {
     pending_turn: Option<(TurnId, Provenance)>,
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
-    held_sent: std::collections::HashMap<TurnId, (SessionId, String)>,
+    held_text: std::collections::HashMap<TurnId, held_input::HeldText>,
     accepted_start: Option<(TurnId, bool)>,
     /// Why the agent never got the saved input of the present start.
     refused_input: Option<ServiceError>,
@@ -1820,7 +1823,7 @@ impl Actor {
             pending_turn: None,
             held_input: None,
             held_start: None,
-            held_sent: std::collections::HashMap::new(),
+            held_text: std::collections::HashMap::new(),
             accepted_start: None,
             refused_input: None,
             prior_last_turn: None,
@@ -1985,9 +1988,6 @@ impl Actor {
                         grace.at = Instant::now() + Duration::from_secs(1);
                     }
                 }
-                () = sleep_until_opt(self.report_steer.as_ref().and_then(|steer| steer.deadline)) => {
-                    Box::pin(self.finish_report_steer(false)).await;
-                }
                 () = sleep_until_opt(self.model_report_retry.as_ref().map(|retry| retry.at)) => {
                     if let Some(retry) = self.model_report_retry.take()
                         && self.stream.current_model_revision(retry.revision)
@@ -2019,7 +2019,9 @@ impl Actor {
                 failed = names_done(&mut self.names_in_flight) => self.on_names_written(failed),
                 () = sleep_until_opt(exit_deadline) => {
                     tracing::warn!(session = %self.id, "harness did not report exit after close");
-                    Box::pin(self.finish_exit(Some("harness did not confirm exit after close".into()), false, true)).await;
+                    let gone = Box::pin(self.program_is_gone()).await;
+                    let error = (!gone).then(|| "harness did not confirm exit after close".into());
+                    Box::pin(self.finish_exit(error, gone, !gone)).await;
                 }
             }
         }
@@ -2029,6 +2031,16 @@ impl Actor {
         #[cfg(test)]
         self.env.after_actor_mailbox_close.pause(self.id).await;
         Box::pin(self.finish_teardown()).await;
+    }
+
+    /// The report of an end can be lost. The end of the program is proof too.
+    async fn program_is_gone(&self) -> bool {
+        let pid = self.live.handle.os_pid();
+        let Some(program) = pid.and_then(|pid| self.live.bound_harness_process(pid)) else {
+            return false;
+        };
+        crate::broker::look_at_process(program.pid, program.start_time).await
+            == fleet_proc::ProcessLook::Gone
     }
 
     async fn finish_teardown(&mut self) {
@@ -2615,6 +2627,7 @@ impl Actor {
                 Command::Close(c) => {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
+                #[cfg(test)]
                 Command::EndReportWait(c) => {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
@@ -2737,6 +2750,7 @@ impl Actor {
                 let _ = c.reply.send(result);
             }
             Command::ReportSteer(c) => Box::pin(self.submit_report_steer(*c)).await,
+            #[cfg(test)]
             Command::EndReportWait(c) => {
                 let EndReportWaitCmd { turn, claim, reply } = *c;
                 if self.has_turn(turn) && claim() {
@@ -2921,7 +2935,10 @@ impl Actor {
                 }
             }
             Command::ReleaseWaitInstall(reply) => {
+                // An open wait holds the session for a newer turn: this release is late.
+                let life = self.live.writer_life;
                 if self.turn.is_none()
+                    && !(self.env.hooks()).is_some_and(|hook| hook.holds_followup(self.id, life))
                     && std::mem::take(&mut self.background_followup)
                     && self.background_grace.is_none()
                 {
@@ -5288,7 +5305,7 @@ impl Actor {
                 broker_delivery::DispatchVerdict::Unknown
             };
             if held_unknown {
-                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                self.held_input_notice(turn, "delivery_unknown", HELD_UNKNOWN)
                     .await;
                 self.flush_items().await;
                 self.held_start.take();
@@ -6476,37 +6493,27 @@ impl Actor {
                     self.live.handle.steer_report(request.turn, steer, sent),
                 )
                 .await;
-                let verdict = match result {
-                    Ok(Err(_)) => not_submitted,
-                    Err(_) if request.method == steer::Method::NativeWait => {
-                        steer::Verdict::Unresolved
-                    }
-                    _ => {
-                        self.report_steer = Some(Box::new(PendingReportSteer {
-                            identity,
-                            acceptance: Acceptance {
-                                parent: self.id,
-                                target: InputTarget {
-                                    turn: request.turn,
-                                    steer: Some(identity.steer),
-                                },
-                                input: request.input,
-                                reports: request.reports,
+                if !matches!(result, Ok(Err(_))) {
+                    self.report_steer = Some(Box::new(PendingReportSteer {
+                        identity,
+                        acceptance: Acceptance {
+                            parent: self.id,
+                            target: InputTarget {
+                                turn: request.turn,
+                                steer: Some(identity.steer),
                             },
-                            deadline: (request.method == steer::Method::NativeWait)
-                                .then(|| Instant::now() + STEER_ECHO_BUDGET),
-                            reply,
-                        }));
-                        return;
-                    }
-                };
+                            input: request.input,
+                            reports: request.reports,
+                        },
+                        reply,
+                    }));
+                    return;
+                }
                 self.forget_echo(echo);
-                verdict
+                not_submitted
             }
             Ok(Err(error)) if !matches!(error, fleet_store::StoreError::Closed) => {
-                let _ = reply.send(Ok(ReportSteerOutcome::Resolved(
-                    steer::Resolution::Released,
-                )));
+                let _ = reply.send(Ok(ReportSteerOutcome::Refused));
                 return;
             }
             _ => not_submitted,
@@ -6523,7 +6530,6 @@ impl Actor {
         if !self.has_turn(turn)
             || pending.identity.turn() != turn
             || pending.identity.steer != steer.as_uuid()
-            || pending.deadline.is_some_and(|end| Instant::now() >= end)
         {
             return;
         }
@@ -6534,7 +6540,6 @@ impl Actor {
             identity,
             acceptance,
             reply,
-            ..
         } = *pending;
         let reports = acceptance.reports.clone();
         let write = self.env.deps.store.write(steer_write(steer::Write::Echo {
@@ -6554,15 +6559,16 @@ impl Actor {
         let _ = reply.send(Ok(ReportSteerOutcome::Resolved(result)));
     }
 
-    async fn finish_report_steer(&mut self, completed: bool) {
+    /// `ended`: the provider ended the turn, well or not. Its reports can go one more time then.
+    /// Else the session closes, or the turn can still run: they stay unresolved.
+    async fn finish_report_steer(&mut self, ended: bool) {
         if let Some(pending) = self.report_steer.take() {
-            let retry = completed && pending.identity.method == steer::Method::CodexTransport;
-            let verdict = if retry {
+            let verdict = if ended {
                 steer::Verdict::CodexEndedWithoutEcho
             } else {
                 steer::Verdict::Unresolved
             };
-            if retry {
+            if ended {
                 let store = self.env.deps.store.clone();
                 let shutdown = self.env.deps.shutdown.clone();
                 let identity = pending.identity;
@@ -10397,11 +10403,11 @@ impl Actor {
     async fn settle_held_start(&mut self, turn: TurnId) {
         match self.live.handle.start_verdict(turn) {
             StartVerdict::Taken => {
-                self.held_sent.remove(&turn);
+                self.held_text.remove(&turn);
             }
             StartVerdict::Refused => self.finish_held_input(false, Some(turn)).await,
             StartVerdict::Unknown => {
-                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                self.held_input_notice(turn, "delivery_unknown", HELD_UNKNOWN)
                     .await;
                 self.finish_held_input(false, None).await;
             }
@@ -10477,15 +10483,15 @@ impl Actor {
             });
             return;
         }
-        if self
-            .report_steer
-            .as_ref()
-            .is_some_and(|pending| pending.identity.turn() == turn)
+        // A local end is no proof: the proof of the real end, or the exit, comes later.
+        if source != TurnEndSource::AdapterLocal
+            && self
+                .report_steer
+                .as_ref()
+                .is_some_and(|pending| pending.identity.turn() == turn)
         {
-            let completed = source == TurnEndSource::Provider
-                && outcome == TurnOutcome::Completed
-                && self.closing.is_none();
-            Box::pin(self.finish_report_steer(completed)).await;
+            let ended = source == TurnEndSource::Provider && self.closing.is_none();
+            Box::pin(self.finish_report_steer(ended)).await;
         }
         // The model the stopped turn ran on, before the turn closes (the
         // row's model may have changed since the turn started).
@@ -10900,7 +10906,7 @@ impl Actor {
         let final_message = self.final_message.take();
         if provider_end {
             let completed = matches!(outcome, TurnOutcome::Completed);
-            let answer = (final_message.filter(|_| completed)).map(|item| (item, background));
+            let answer = final_message.filter(|_| completed);
             self.own_end = Some(answer);
             self.tell_own_end(self.closing.is_none());
         }
@@ -12001,7 +12007,8 @@ impl Actor {
             Box::pin(self.write_provider_fence(turn, true)).await;
         }
         if self.report_steer.is_some() {
-            Box::pin(self.finish_report_steer(false)).await;
+            let ended = confirmed && self.closing.is_none();
+            Box::pin(self.finish_report_steer(ended)).await;
         }
         let _history = self.env.source_uses.invalidate(self.id).await;
         for item in self.stream.take_tool_approval_displays() {
@@ -12018,17 +12025,26 @@ impl Actor {
         // close is pending and deliberately does not drain actor commands.
         self.drain_route_notices(true).await;
         self.flush_account_transition().await;
-        let teardown_only = teardown_unconfirmed
-            && self.failed.is_none()
-            && self.closing.as_ref().is_some_and(|closing| {
-                closing.mode == CloseMode::Park && closing.policy != ClosePolicy::Handoff
-            });
+        let parking = self.closing.as_ref().is_some_and(|closing| {
+            closing.mode == CloseMode::Park && closing.policy != ClosePolicy::Handoff
+        });
+        let teardown_only = teardown_unconfirmed && self.failed.is_none() && parking;
         // Codex's shared process can retain a thread after an adapter error;
         // neither that nor a failed close is safe for a cold endpoint edit.
         // An archive failure with a retired process is a clean adapter exit:
         // keep the native id and park/stop resumably through the normal path.
-        let codex = self.live.row.lock().harness.kind == HarnessKind::Codex;
-        if (self.closing.is_some() || codex)
+        let kind = self.live.row.lock().harness.kind;
+        let codex = kind == HarnessKind::Codex;
+        // A park asks an ACP agent for no close, so an error that the adapter reports
+        // with the end is about the agent or the store: the park did not fail. An
+        // unconfirmed native close still fails; its words send the person to Stop.
+        let parked = parking
+            && kind == HarnessKind::Acp
+            && self.compaction_exit_received
+            && !error.as_ref().is_some_and(|e| e.contains("; retry Stop"));
+        if parked && let Some(error) = &error {
+            tracing::warn!(session = %self.id, %error, "the agent ended with an error during a park");
+        } else if (self.closing.is_some() || codex)
             && let Some(error) = &error
         {
             // A handoff park stores and publishes fixed words; the adapter's
@@ -12564,22 +12580,27 @@ impl Actor {
             cmd = WriteCmd::Batch(vec![cmd, WriteCmd::SettleCleanHistory(self.id, turn)]);
         }
         let mut selection_guard = None;
-        let mut copies_read = false;
+        let mut settled_selection = None;
+        let mut read_error = None;
         if idle && self.pending_copies {
             let service = &self.env.deps.plugins;
             selection_guard = Some(service.selection_lock().lock_owned().await);
             let selection = match self.env.store().flush().await {
-                Ok(()) => service.session_selection(self.id).await.ok(),
-                Err(_) => None,
+                Ok(()) => service.session_selection(self.id).await,
+                Err(error) => Err(ServiceError::from(error)),
             };
-            copies_read = selection.is_some();
-            if let Some(mut record) = selection.flatten() {
+            if let Ok(Some(mut record)) = selection {
                 let desired = &self.live.plugins.desired;
                 desired.fetch_max(record.generation, Ordering::AcqRel);
+                let mut changed = false;
                 for copy in &mut record.selection.extensions {
                     if let Some(project) = copy.stamp.pending_from.take() {
                         copy.stamp.inherited_from = Some(project);
+                        changed = true;
                     }
+                }
+                if changed {
+                    settled_selection = Some(record.clone());
                 }
                 #[cfg(all(feature = "ext-host", any(target_os = "linux", target_os = "macos")))]
                 self.live.scopes.retain(&record.selection);
@@ -12589,6 +12610,8 @@ impl Actor {
                     required: true,
                 };
                 cmd = WriteCmd::Batch(vec![cmd, settle]);
+            } else {
+                read_error = selection.err();
             }
         }
         let mut holds = Some((history, dispatch, compact));
@@ -12625,14 +12648,19 @@ impl Actor {
         } else {
             write.await
         };
-        drop(selection_guard);
         let acknowledged = result.is_ok();
+        if acknowledged && let Some(record) = settled_selection {
+            self.env.bus().publish(EventBody::SessionPlugins(
+                self.env.plugins_info_of(&snapshot, record),
+            ));
+        }
+        drop(selection_guard);
         if idle && self.pending_copies {
-            self.pending_copies = !(copies_read && acknowledged);
+            self.pending_copies = read_error.is_some() || !acknowledged;
             if self.pending_copies {
                 tracing::warn!(
                     session = %self.id,
-                    copies_read,
+                    error = read_error.as_ref().map(|error| error.message.as_str()),
                     "session approval copies stay pending until the next Idle"
                 );
             }
@@ -12832,6 +12860,9 @@ impl Actor {
                 ..
             }
         ) {
+            if let Some(turn) = item.turn.filter(|_| self.prompt_marks.is_prompt(&item)) {
+                self.held_input_in_chat(turn);
+            }
             item.source = self.source_of_echo(item.id);
             self.unsourced.retain(|id| *id != item.id);
             if item.source.is_none() {

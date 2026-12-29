@@ -180,9 +180,9 @@ errors                 -> {"ok":false,"error":{"code":"invalid_request","message
 latest finished run), `offset` (byte position; use `next_offset`), `limit` (4 to 65536 bytes).
 If `answer.truncated` is true, call again with `offset` = `next_offset`. Each generation keeps
 its own result. A failed or stopped run includes `reason` and any partial answer.
-After `background_wait_timeout`, `answer` is the last complete answer of the delegate, if its last
-turn gave one. `note` says so. It adds "may be not final" when a job was still open: then look at
-the transcript of the delegate before you use the answer or start the work again.
+After a failed run, `answer` is the last complete answer of the delegate, if the last turn that
+ended gave one. `note` says so, and that it may be not final or that a later turn can be without an
+answer: look at the transcript of the delegate before you use the answer or start the work again.
 After `Fleet lost the start or the end of its last turn`, `answer` is the last complete answer that
 Fleet knows. The last turn can have done more: look at the transcript of the delegate before you
 start the work again. Fleet does not start it again.
@@ -199,13 +199,17 @@ Outcomes are `report_unread`, `report_accepted`, `delivery_unknown`, `requires_n
 `delivery_unresolved`, or `storage_error`. Unread includes held reports. Accepted means the
 report is stored on a turn, not necessarily read by the agent. Use the row's `child` and
 `generation` with `fleet_delegate_output` to read that result.
-A storage error means no settlement report committed for that generation. An unresolved
-delivery is not retried. Inspection does not accept a report or change its wake.
+A storage error means no settlement report committed for that generation. Fleet can add a report to a running turn. If that turn ends and
+Fleet has no proof that the agent read the report, it stays unread and comes one more time, in a
+later turn, after the line `This result may have reached you before`. An accepted report does not
+come again. `delivery_unresolved` stays after a Stop, a restart or an exit without proof,
+and is not retried.
+Inspection does not accept a report or change its wake.
 A final completed turn keeps `completed` and its answer. If Fleet could not confirm
 a child report, the notice and `unconfirmed_children` in the output name the child,
 unless the delegate read that result with `fleet_delegate_output`. They name at most
 eight children; `fleet_delegates` with `status: delivery` lists all. A failed reopen, a wait that ends without a
-completed turn, or a session that Fleet ends during a report wait gives `failed (resume_failed)`.
+completed turn, or a restart while a child report was not confirmed gives `failed (resume_failed)`.
 Its transcript can hold an answer: look there before you start the work again.
 
 Rows in the other views carry `status`
@@ -229,8 +233,13 @@ the delegation record that the CLI's `--json` and the app see says
 stays `running` in the same generation after a completed turn. No finished notice
 is sent until a follow-up turn ends without background work or active delegates.
 An empty task set alone does not settle it: the follow-up may be about to start.
+A follow-up that the agent starts itself closes the run five seconds after its end, if it gave an
+answer, no other turn started and nothing else is open. After the close, such a turn is in the
+transcript of the delegate only: you get no notice of it.
 The deadline for the background wait is one hour. Stop can end the wait sooner.
 An owned follow-up cancels the timer. A native turn can delay expiry.
+The hour starts again when the agent completes a turn of its own with an answer and a job is still
+listed or a question is open. So a delegate that does this at least once an hour runs with no limit: stop it if you do not need it.
 The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send
 without steering returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.
@@ -323,10 +332,13 @@ recipient: it is dropped from the recipient's next turn instead of delivered.
 
 When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure, a
 closed tab, or a forced removal, a reuse or a detach of its worktree, your transcript gets one notice with its first words.
-`held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
-it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet loses
-mail that was held before the shutdown began, and a stored turn that the agent refuses can lose it
-too. No notice is no proof of a delivery.
+`held_turn_not_sent`: the recipient did not get it. Send it again only when the notice says that you can:
+a session that ended or was closed, or whose worktree is gone, takes no message.
+`delivery_unknown`: the recipient may have it, so do not repeat it blindly. A normal stop of Fleet ends all mail that waits: you get one notice
+for each of the two answers, with a line for each message, and no turn starts for it. After a restart,
+look at your transcript. Not every loss has a notice: a crash of Fleet has none, a stop has one second
+for all its notices, and a stored turn that the agent refuses can lose mail too. No notice is no proof
+of a delivery.
 
 **Lost messages.** You also read such a notice as one line. Lines that come close together make one
 turn if you are idle. There is no such turn after a turn that already began with a line, in plan

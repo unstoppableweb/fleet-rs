@@ -7,14 +7,10 @@ mod attach;
 // Uses Unix file-mode and symlink test helpers.
 #[cfg(unix)]
 mod attachments;
-// Not enabled on this platform yet.
-#[cfg(unix)]
 mod branch_follow;
 // Uses Unix process and socket test helpers.
 #[cfg(unix)]
 mod broker;
-// Not enabled on this platform yet.
-#[cfg(unix)]
 mod canopy;
 // Shares helpers from the Unix-only plugins module.
 #[cfg(unix)]
@@ -93,11 +89,7 @@ mod shutdown_resume;
 #[cfg(unix)]
 #[path = "../../../fleet/tests/fixtures/steer_agent.rs"]
 mod steer_agent;
-// Not enabled on this platform yet.
-#[cfg(unix)]
 mod tabs_transcripts;
-// Not enabled on this platform yet.
-#[cfg(unix)]
 mod turn_outcomes;
 #[path = "../common/wait.rs"]
 mod wait;

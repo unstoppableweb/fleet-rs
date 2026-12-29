@@ -772,10 +772,9 @@ impl Inner {
                         path.display()
                     )
                 }
-                ProjectSource::Remote { url } => format!(
-                    "{} is already being added; wait for that to finish",
-                    fleet_git::attach::normalize_url(url)
-                ),
+                ProjectSource::Remote { .. } => {
+                    "this repository is already being added; wait for that to finish".to_owned()
+                }
             }));
         }
         Ok(Claim {
@@ -931,7 +930,6 @@ impl Inner {
     async fn try_seed(&self, url: &str, seed: &Path, mirror_path: &Path) -> SeedTry {
         let git = &self.deps.git;
         Self::try_seed_with(
-            url,
             seed,
             |p| async move { stored_git_path_on(git, &p).await },
             |s| async move {
@@ -943,7 +941,6 @@ impl Inner {
     }
 
     async fn try_seed_with<PFut, SFut, RFut>(
-        url: &str,
         seed: &Path,
         resolve_path: impl FnOnce(PathBuf) -> PFut,
         seed_fn: impl FnOnce(PathBuf) -> SFut,
@@ -991,9 +988,8 @@ impl Inner {
         // A partly made mirror must not be in the way of the clone.
         cleanup().await;
         SeedTry::Fallback(format!(
-            "The local clone at {} could not be used ({why}); cloning from {} instead.",
-            seed.display(),
-            fleet_git::attach::normalize_url(url)
+            "The local clone at {} could not be used ({why}); cloning from the network instead.",
+            seed.display()
         ))
     }
 
@@ -1745,12 +1741,12 @@ impl Inner {
         };
         if !same {
             return Err(ServiceError::invalid(format!(
-                "{} is not a checkout of project {} ({})",
+                "{} is not a checkout of project {}{}",
                 git_path.display(),
                 project.slug,
                 match &project.source {
-                    ProjectSource::Local { path } => path.display().to_string(),
-                    ProjectSource::Remote { url } => url.clone(),
+                    ProjectSource::Local { path } => format!(" ({})", path.display()),
+                    ProjectSource::Remote { .. } => String::new(),
                 }
             )));
         }
@@ -2736,10 +2732,20 @@ fn seed_refusal_err(path: &Path, e: &std::io::Error) -> ServiceError {
     }
 }
 
+#[cfg(windows)]
+fn windows_refusal_with_path(pre: &str, path: &Path, msg: &str) -> ServiceError {
+    let s = path.display().to_string();
+    ServiceError::invalid(if msg.contains(&s) {
+        msg.to_owned()
+    } else {
+        format!("{pre}{s}: {msg}")
+    })
+}
+
 pub(crate) fn checkout_io_error(path: &Path, e: &std::io::Error) -> ServiceError {
     #[cfg(windows)]
     if let Some(msg) = fleet_import::windows_checkout_refusal(e) {
-        return ServiceError::invalid(msg);
+        return windows_refusal_with_path("", path, msg);
     }
     ServiceError::invalid(format!("{}: {e}", path.display()))
 }
@@ -3082,7 +3088,8 @@ fn require_local_path_syntax(path: &Path, what: &str) -> ServiceResult<()> {
     #[cfg(windows)]
     if windows_local_drive_letter(path).is_none() {
         return Err(ServiceError::invalid(format!(
-            "{what} must be a local drive path"
+            "{what} {}: must be a local drive path",
+            fleet_git::error::redact(&path.display().to_string())
         )));
     }
     Ok(())
@@ -3233,6 +3240,9 @@ where
     match source {
         ProjectSource::Local { path } => {
             require_local_path_syntax(&path, "source path")?;
+            #[cfg(windows)]
+            fleet_git::check_win_path_components(&path)
+                .map_err(|e| ServiceError::invalid(e.to_string()))?;
             let canon = canon_fn(path.clone()).await.map_err(|e| {
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
@@ -3240,7 +3250,7 @@ where
             let git_path = git_path_for_on(git, &canon).await.map_err(|e| {
                 #[cfg(windows)]
                 if let Some(msg) = fleet_import::windows_checkout_refusal(&e) {
-                    return ServiceError::invalid(msg);
+                    return windows_refusal_with_path("source path ", &path, msg);
                 }
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
@@ -3276,7 +3286,13 @@ where
                 return Err(ServiceError::invalid("invalid repository URL"));
             }
             Inner::validate_source_url_on_with(git, &url, dirs, &canon_fn).await?;
-            let default_name = url
+            // The name and the slug show everywhere: they come from the path only.
+            let named = if url.contains("://") {
+                url.split(['?', '#']).next().unwrap_or(&url)
+            } else {
+                &url
+            };
+            let default_name = fleet_git::error::redact(named)
                 .trim_end_matches('/')
                 .rsplit(['/', ':'])
                 .next()
@@ -3608,6 +3624,24 @@ mod tests {
             "ssh:///git@host/repo.git",
         ] {
             assert!(validate_source_syntax(url).is_err(), "accepted {url}");
+        }
+    }
+
+    // Windows refuses such an address at the add.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_default_name_holds_no_key() {
+        let git = GitRunner::new(fleet_git::RunnerConfig::default());
+        let home = Path::new("/nonexistent");
+        for (url, name) in [
+            ("https://h/o/r.git?t=made/up-key", "r"),
+            ("https://h/o/r.git#made-up-key", "r"),
+            ("https://made-up-key@h", "***@h"),
+            ("host:o/c#", "c#"),
+        ] {
+            let source = ProjectSource::Remote { url: url.into() };
+            let made = prepare_on(&git, source, [home, home]).await;
+            assert_eq!(made.unwrap().default_name, name);
         }
     }
 
@@ -4063,7 +4097,6 @@ mod tests {
         let (u, m) = (r(&plain).await, r(&no).await);
         assert!(matches!(u, Ok(Seeding::Use(_))) && matches!(m, Ok(Seeding::Missing(_))));
         let f = Inner::try_seed_with(
-            "https://e.invalid/r.git",
             &bad,
             |d| async move { stored_git_path(&d).await },
             |_| async { panic!() },
@@ -4300,7 +4333,6 @@ mod tests {
         {
             let (h1, h2) = (Arc::clone(called), Arc::clone(called));
             let seed_res = Inner::try_seed_with(
-                "https://example.invalid/r.git",
                 seed_path,
                 resolve.clone(),
                 move |_| async move {
@@ -4632,15 +4664,12 @@ mod tests {
         ] {
             let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let res = prepare_checked(
-                &test_git(),
-                ProjectSource::Local {
-                    path: local_path.clone(),
-                },
-                dirs,
-                resolver(&entered, &called),
-            )
-            .await;
+            let loc = ProjectSource::Local {
+                path: local_path.clone(),
+            };
+            let pre = prepare_checked(&test_git(), loc, dirs, resolver(&entered, &called)).await;
+            assert!(pre.is_err() && entered.load(std::sync::atomic::Ordering::Acquire) == 0);
+            let res = resolver(&entered, &called)(local_path.clone()).await;
             assert!(
                 res.is_err()
                     && entered.load(std::sync::atomic::Ordering::Acquire) > 0
@@ -4921,17 +4950,17 @@ mod tests {
         let dirs = [k.deps.paths.home.as_path(), k.deps.paths.run_dir.as_path()];
         let ms = Inner::resolve_seed_against(&remote, Some(&long_miss), dirs).await;
         assert!(matches!(ms, Ok(Seeding::Missing(_))));
-        let (u, sib_s) = ("https://e.invalid/r.git", sib.display().to_string());
+        let sib_s = sib.display().to_string();
         let ok = |d| async move { Ok(d) };
         let (no, nop) = (|_| async { panic!() }, || async {});
-        let te = |e: Error| Inner::try_seed_with(u, &sib, |_| async { Err(e) }, no, nop);
+        let te = |e: Error| Inner::try_seed_with(&sib, |_| async { Err(e) }, no, nop);
         let na_m = fleet_import::WINDOWS_GIT_NO_ANSWER_ERROR;
         let is_ref = |r, s: &str| matches!(r, SeedTry::Refused(e) if e.message.contains(s));
         assert!(is_ref(te(Error::from(K::PermissionDenied)).await, &sib_s));
         assert!(is_ref(te(Error::new(K::TimedOut, na_m)).await, "try again"));
         let nf = te(Error::from(K::NotFound)).await;
         assert!(matches!(nf, SeedTry::Fallback(_)));
-        let tg = |g| Inner::try_seed_with(u, &sib, ok, |_| async { Err(SeedError::Git(g)) }, nop);
+        let tg = |g| Inner::try_seed_with(&sib, ok, |_| async { Err(SeedError::Git(g)) }, nop);
         let to_e = GitError::Timeout {
             argv: "g".into(),
             timeout: Duration::from_secs(1),
@@ -4960,8 +4989,60 @@ mod tests {
         assert!(ret.message.contains("dot or space") && ret.message.contains(&sb_s));
         assert!(ret.message.contains(rec), "{ret}");
         assert_eq!(k.projects.get(pid).await.unwrap().local_repo, Some(sb));
+        // Local pre-check before canon_fn, refusal path UX, and retry/resume settlement.
+        let lsrc = ProjectSource::Local {
+            path: PathBuf::from(r"C:\w\repo."),
+        };
+        let lm = prepare_checked(&k.deps.git, lsrc, dirs, |_| async { panic!() })
+            .await
+            .unwrap_err()
+            .message;
+        assert!(lm.contains("dot or space") && lm.contains(r"C:\w\repo."));
+        assert!(
+            require_local_path_syntax(Path::new(r"\\srv\sh\r"), "s")
+                .unwrap_err()
+                .message
+                .contains(r"\\srv\sh\r")
+        );
+        let cio = checkout_io_error(Path::new(r"C:\w\r"), &Error::new(K::TimedOut, na_m));
+        assert!(cio.message.contains(r"C:\w\r") && cio.message.contains("try again"));
+        let (rsrc, git) = (tmp.path().join("rsrc"), &k.deps.git);
+        std::fs::create_dir(&rsrc).unwrap();
+        let ci = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x";
+        for args in ci.split('|') {
+            let call = fleet_git::GitCall::new(args.split(' ')).cwd(&rsrc);
+            git.run(call).await.unwrap();
+        }
+        let raw = std::fs::canonicalize(&rsrc).unwrap();
+        let ps = fleet_core::win_fs::strip_verbatim(&raw.to_string_lossy());
+        let mut rrow = k.projects.get(pid).await.unwrap();
+        let sb_exp = rrow.local_repo.clone();
+        rrow.source = ProjectSource::Remote {
+            url: format!("file:///{}", ps.replace('\\', "/")),
+        };
+        for res in [false, true] {
+            let (step, note, reason) = (PrepareStep::Queued, None, "old".into());
+            rrow.state = if res {
+                ProjectState::Preparing { step, note }
+            } else {
+                ProjectState::Failed { reason }
+            };
+            let cmd = WriteCmd::UpsertProject(rrow.clone());
+            store.write(cmd).await.unwrap();
+            if res {
+                resume_preparing(Arc::clone(inner)).await;
+            } else {
+                k.projects.retry(pid).await.unwrap();
+            }
+            while inner.preparing.lock().contains_key(&pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let got = k.projects.get(pid).await.unwrap();
+            let ok = matches!(&got.state, ProjectState::Failed { reason } if reason.contains(&sb_s) && reason.contains(rec));
+            assert!(ok && got.local_repo == sb_exp && !mp.exists());
+        }
         // Project + plugin file:// refusals (percent-encoded guidance, reserved, overlong).
-        let guide = r"percent encoding (folder: C:\My Repos\x); rename the folder";
+        let guide = "without percent encoding";
         let over = "a".repeat(fleet_git::MAX_WIN_GIT_PATH_UNITS);
         let over_u = format!("file:///C:/{over}");
         let cases = [
@@ -4979,6 +5060,8 @@ mod tests {
             };
             let ge = k.deps.plugins.add(ps).await.unwrap_err();
             assert!(pe.message.contains(want) && ge.message.contains(want));
+            let no_bad = |m: &str| !m.contains("plain path") && !m.contains("local drive path");
+            assert!(no_bad(&pe.message) && no_bad(&ge.message));
         }
         let listed = k.projects.list(PageRequest::default()).await.unwrap();
         assert_eq!(listed.items.len(), 1);
@@ -5042,13 +5125,13 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn unix_try_seed_keeps_url_fallback_on_permission_and_invalid_input() {
-        let (p, u) = (Path::new("/tmp/seed"), "https://example.invalid/repo.git");
+        let p = Path::new("/tmp/seed");
         let pd = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let (ok, nop) = (|d| async move { Ok(d) }, || async {});
         let no = |_| async { panic!() };
-        let perm = Inner::try_seed_with(u, p, |_| async { Err(pd()) }, no, nop).await;
+        let perm = Inner::try_seed_with(p, |_| async { Err(pd()) }, no, nop).await;
         assert!(matches!(perm, SeedTry::Fallback(_)));
-        let tg = |g| Inner::try_seed_with(u, p, ok, |_| async { Err(SeedError::Git(g)) }, nop);
+        let tg = |g| Inner::try_seed_with(p, ok, |_| async { Err(SeedError::Git(g)) }, nop);
         let to = GitError::Timeout {
             argv: "g".into(),
             timeout: Duration::from_secs(1),
