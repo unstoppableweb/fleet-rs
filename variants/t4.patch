@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index 43e064114..8950016eb 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -6992,7 +6992,7 @@ impl Actor {
+                 shared.release_permission_scope();
+                 shared.acp_exit.lock().take();
+                 let event = shared.conn.prompts.exit_event(false, Some(reason.into()));
+-                sink.end(Some(event));
++                let _ = event;
+             }
+         } else {
+             self.finish(flow, &mut rx).await;

@@ -1,0 +1,928 @@
+diff --git a/crates/fleet-daemon/src/sessions/lost_end_tests.rs b/crates/fleet-daemon/src/sessions/lost_end_tests.rs
+new file mode 100644
+index 000000000..3cf2bfe99
+--- /dev/null
++++ b/crates/fleet-daemon/src/sessions/lost_end_tests.rs
+@@ -0,0 +1,339 @@
++//! What is left of an ACP session whose end the daemon did not read in time.
++//! The reader is held by the event gate and the store by a second connection,
++//! both by hand: no case depends on the speed of the machine.
++
++use crate::test_tempdir as tempfile;
++
++use std::num::NonZeroU32;
++use std::path::Path;
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use fleet_core::SessionId;
++use fleet_core::event::TurnInput;
++use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode, SessionState};
++use fleet_harness_acp::{AcpAgentConfig, AcpDriver, AcpDriverConfig, KnownAgentCaps};
++use fleet_proc::{OrphanRegistry, Supervisor, SupervisorConfig};
++use fleet_protocol::request::{CreateSession, StopScope};
++use fleet_store::acp_lifecycle::{OperationState, list_operations};
++use tempfile::TempDir;
++
++use crate::ctx::{Caller, RequestCtx};
++use crate::server::InstanceLock;
++use crate::{DaemonConfig, DriverRegistry, Kernel, Paths};
++
++const WAIT: Duration = Duration::from_secs(30);
++
++/// `flood` waits for `go`, then sends as many tool calls as the file says.
++const AGENT: &str = r#"
++    while IFS= read -r line; do
++        id=$(printf "%s\n" "$line" | /usr/bin/sed -En "s/.*\"id\":[ ]*([0-9]+|\"[^\"]+\").*/\1/p")
++        reply() { printf "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}\n" "$id" "$1"; }
++        case "$line" in
++            *\"initialize\"*) reply "{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"resume\":{},\"close\":{}}}}" ;;
++            *\"session/new\"*) reply "{\"sessionId\":\"late\"}" ;;
++            *\"session/resume\"*|*\"session/close\"*) reply "{}" ;;
++            *\"session/prompt\"*flood*)
++                while [ ! -f "$1/go" ]; do /bin/sleep 0.01; done
++                /usr/bin/awk -v n="$(cat "$1/go")" "BEGIN { for (i = 0; i < n; i++) printf \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"method\\\":\\\"session/update\\\",\\\"params\\\":{\\\"sessionId\\\":\\\"late\\\",\\\"update\\\":{\\\"sessionUpdate\\\":\\\"tool_call\\\",\\\"toolCallId\\\":\\\"f%d\\\",\\\"title\\\":\\\"flood\\\",\\\"kind\\\":\\\"other\\\",\\\"status\\\":\\\"completed\\\"}}}\\n\", i }"
++                [ ! -f "$1/crash" ] || exit 1 ;;
++            *\"session/prompt\"*) : > "$1/answered"; reply "{\"stopReason\":\"end_turn\"}" ;;
++        esac
++    done
++"#;
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++#[expect(dead_code, reason = "this table has only the stall")]
++enum Lost {
++    /// The reader stalls; the store takes the detach record.
++    Stall,
++    /// The reader stalls; the store gives no answer until the adapter gave up.
++    StallAndStoreHeld,
++    /// The agent process ends while the line is full.
++    AgentExit,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Then {
++    /// Only the reader comes back.
++    #[expect(dead_code, reason = "this table has no such row")]
++    Reads,
++    /// The person presses Stop while the reader still hangs.
++    Stop,
++    /// The person restarts Fleet while the reader still hangs.
++    Restart,
++}
++
++struct Daemon {
++    kernel: Arc<Kernel>,
++    supervisor: Supervisor,
++    orphans: OrphanRegistry,
++    lock: InstanceLock,
++}
++
++/// As fleetd starts: the lock, the sweep of the recorded processes, then the
++/// kernel with that report.
++async fn open(dir: &TempDir, stall: Duration) -> Daemon {
++    let paths = Paths::new(dir.path().join("home"));
++    paths.create_private_dirs().unwrap();
++    let lock = InstanceLock::acquire(&paths).await.unwrap();
++    let orphans = OrphanRegistry::in_run_dir(&paths.run_dir).unwrap();
++    let report = orphans.sweep();
++    eprintln!(
++        "sweep: gone {:?}, may be alive {}",
++        report.gone,
++        report.may_be_alive()
++    );
++    let supervisor = Supervisor::with_config(SupervisorConfig {
++        orphans: Some(orphans.clone()),
++        ..SupervisorConfig::default()
++    });
++    let mut known = KnownAgentCaps::default();
++    known.resume = true;
++    // One session on each process, as in a release.
++    let agent = AcpAgentConfig::new("late", "/bin/sh")
++        .args(["-c", AGENT, "late", dir.path().to_str().unwrap()])
++        .permission_modes(vec![PermissionMode::Ask])
++        .max_sessions_per_process(1)
++        .known(known);
++    let mut config = AcpDriverConfig::new().agent(agent).stall_timeout(stall);
++    config.supervisor = Some(supervisor.clone());
++    let kernel = Kernel::open_after_sweep(
++        paths,
++        DaemonConfig {
++            vault_keys: crate::secrets::sealed::VaultKeys::Ephemeral,
++            ..DaemonConfig::default()
++        },
++        DriverRegistry::new().with(Arc::new(AcpDriver::new(config))),
++        supervisor.clone(),
++        crate::endpoints::RoutingConfig::default(),
++        &report,
++        &lock,
++    )
++    .await
++    .expect("kernel");
++    Daemon {
++        kernel,
++        supervisor,
++        orphans,
++        lock,
++    }
++}
++
++/// The number of the message that opens the conversation, 0 for none. The
++/// person presses Stop after each refused message.
++async fn opens_at(kernel: &Kernel, ctx: &RequestCtx, id: SessionId, dir: &Path) -> usize {
++    for message in 1..=3 {
++        let sent = kernel
++            .sessions
++            .send_turn(ctx, id, TurnInput::text("hello"))
++            .await;
++        eprintln!(
++            "message {message}: {:?}",
++            sent.as_ref().map_err(|e| (&e.message, e.unsent_cause))
++        );
++        if sent.is_ok() {
++            wait_for("the answer", async || dir.join("answered").exists()).await;
++            return message;
++        }
++        let stopped = kernel
++            .broker
++            .stop_session_request(ctx, id, StopScope::Session, None)
++            .await;
++        eprintln!("stop {message}: {:?}", stopped.map_err(|e| e.message));
++        wait_for("the end of the actor", async || {
++            !kernel.sessions.is_live(id)
++        })
++        .await;
++    }
++    0
++}
++
++async fn wait_for(what: &str, mut check: impl AsyncFnMut() -> bool) {
++    let start = Instant::now();
++    while !check().await {
++        assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
++        tokio::time::sleep(Duration::from_millis(10)).await;
++    }
++}
++
++fn stored(db: &Path, id: SessionId) -> String {
++    rusqlite::Connection::open(db)
++        .unwrap()
++        .query_row(
++            "SELECT state FROM sessions WHERE id = ?1",
++            [&id.as_bytes()[..]],
++            |row| row.get(0),
++        )
++        .unwrap()
++}
++
++/// `(state in the store after "then", state that the next message finds,
++/// the number of the message that opens the conversation)`.
++async fn left(lost: Lost, then: Then) -> (String, String, usize) {
++    let dir = TempDir::new().unwrap();
++    // The crash must not become a stall: there the reader is only slow.
++    let stall = Duration::from_millis(if lost == Lost::AgentExit { 10_000 } else { 300 });
++    let Daemon {
++        kernel,
++        supervisor,
++        orphans,
++        lock,
++    } = open(&dir, stall).await;
++    let db = kernel.deps.paths.db.clone();
++    let mut ctx = RequestCtx::internal();
++    ctx.caller = Caller::Person;
++    let id = kernel
++        .sessions
++        .create(
++            &ctx,
++            CreateSession {
++                labels: fleet_core::session_labels::SessionLabels::default(),
++                select: None,
++                harness: HarnessRef {
++                    kind: HarnessKind::Acp,
++                    agent: Some("late".into()),
++                },
++                worktree: None,
++                cwd: Some(dir.path().to_owned()),
++                model: None,
++                reasoning_effort: None,
++                permission_mode: Some(PermissionMode::Ask),
++                endpoint: None,
++                title: None,
++                no_endpoint: true,
++                plugins: None,
++                disabled_skills: Vec::new(),
++                initial_prompt: None,
++                speed: None,
++                mcp_servers: None,
++            },
++        )
++        .await
++        .expect("create")
++        .id;
++    wait_for("idle", async || {
++        matches!(kernel.sessions.get(id).await, Ok(row) if row.state == SessionState::Idle)
++    })
++    .await;
++
++    let (held, release) = kernel.sessions.local_end_batch_gate().arm(id);
++    let send = tokio::spawn({
++        let (kernel, ctx) = (Arc::clone(&kernel), ctx.clone());
++        async move {
++            kernel
++                .sessions
++                .send_turn(&ctx, id, TurnInput::text("flood"))
++                .await
++        }
++    });
++    tokio::time::timeout(WAIT, held).await.unwrap().unwrap();
++    let writer = rusqlite::Connection::open(&db).unwrap();
++    if lost == Lost::StallAndStoreHeld {
++        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
++    }
++    let count = if lost == Lost::AgentExit {
++        std::fs::write(dir.path().join("crash"), []).unwrap();
++        1100
++    } else {
++        1600
++    };
++    std::fs::write(dir.path().join("go.new"), count.to_string()).unwrap();
++    std::fs::rename(dir.path().join("go.new"), dir.path().join("go")).unwrap();
++    if lost == Lost::AgentExit {
++        // The process is gone at once: the journal tells when the adapter is.
++        wait_for("the end of the adapter", async || {
++            let page = kernel
++                .deps
++                .store
++                .read(|conn| list_operations(conn, None, NonZeroU32::MIN))
++                .await
++                .unwrap();
++            page.iter()
++                .any(|(_, record)| matches!(record.operation.state, OperationState::Failed { .. }))
++        })
++        .await;
++    } else {
++        // The adapter gives the process back as its last step.
++        wait_for("the end of the adapter", async || {
++            supervisor.live_count() == 0
++        })
++        .await;
++    }
++    if lost == Lost::StallAndStoreHeld {
++        writer.execute_batch("COMMIT").unwrap();
++    }
++    drop(writer);
++
++    let mut after = None;
++    let (kernel, _next) = match then {
++        Then::Reads => {
++            release.send(()).unwrap();
++            let _ = send.await.unwrap();
++            // The hang has no event of its own: this is the time that it gets.
++            let start = Instant::now();
++            while !matches!(stored(&db, id).as_str(), "parked" | "failed" | "stopped")
++                && start.elapsed() < Duration::from_secs(15)
++            {
++                tokio::time::sleep(Duration::from_millis(10)).await;
++            }
++            (kernel, None)
++        }
++        Then::Stop | Then::Restart => {
++            let close = tokio::spawn({
++                let (kernel, ctx) = (Arc::clone(&kernel), ctx.clone());
++                async move {
++                    if then == Then::Stop {
++                        let stopped = kernel
++                            .broker
++                            .stop_session_request(&ctx, id, StopScope::Session, None)
++                            .await;
++                        eprintln!("stop in the hang: {:?}", stopped.map_err(|e| e.message));
++                    } else {
++                        kernel.shutdown().await;
++                    }
++                }
++            });
++            // The request has no event of its own: the time to reach the reader.
++            tokio::time::sleep(Duration::from_secs(1)).await;
++            release.send(()).unwrap();
++            let _ = send.await.unwrap();
++            close.await.unwrap();
++            if then == Then::Stop {
++                wait_for("the end of the actor", async || {
++                    !kernel.sessions.is_live(id)
++                })
++                .await;
++                (kernel, None)
++            } else {
++                assert!(orphans.flush().await, "the process list is written");
++                drop(lock);
++                after = Some(stored(&db, id));
++                let next = open(&dir, stall).await;
++                (Arc::clone(&next.kernel), Some(next))
++            }
++        }
++    };
++    let found = stored(&db, id);
++    let opened = opens_at(&kernel, &ctx, id, dir.path()).await;
++    kernel.shutdown().await;
++    (after.unwrap_or_else(|| found.clone()), found, opened)
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn what_a_lost_end_leaves() {
++    use Then::{Restart, Stop};
++    let mut wrong = Vec::new();
++    for (lost, then, expected) in [
++        (Lost::Stall, Stop, ("running", "running", 2)),
++        (Lost::Stall, Restart, ("running", "parked", 2)),
++    ] {
++        let (after, found, opened) = Box::pin(left(lost, then)).await;
++        let seen = (after.as_str(), found.as_str(), opened);
++        eprintln!("{lost:?} {then:?}: {seen:?}, expected {expected:?}");
++        if seen != expected {
++            wrong.push((lost, then));
++        }
++    }
++    assert_eq!(wrong.len(), 0, "{wrong:?}");
++}
+diff --git a/crates/fleet-daemon/src/sessions/mod.rs b/crates/fleet-daemon/src/sessions/mod.rs
+index c333ef912..63304b5c9 100644
+--- a/crates/fleet-daemon/src/sessions/mod.rs
++++ b/crates/fleet-daemon/src/sessions/mod.rs
+@@ -75,6 +75,9 @@ pub(crate) const EXPIRED_WAIT_REFUSAL: &str = "the wait expired; start a new del
+ #[cfg(test)]
+ mod implement_restart_tests;
+ mod index;
++#[cfg(test)]
++#[cfg(unix)]
++mod lost_end_tests;
+ pub(crate) use index::Generation as ActorLife;
+ mod interrupted;
+ mod jobs;
+diff --git a/crates/fleet-harness-acp/src/pool.rs b/crates/fleet-harness-acp/src/pool.rs
+index 5976d0caa..71265aa58 100644
+--- a/crates/fleet-harness-acp/src/pool.rs
++++ b/crates/fleet-harness-acp/src/pool.rs
+@@ -64,7 +64,7 @@ pub(crate) struct PoolKey {
+     command: PathBuf,
+     args: Vec<String>,
+     env_sig: [u8; 32],
+-    pub(crate) dedicated: bool,
++    dedicated: bool,
+     pub(crate) routed: bool,
+     /// The plugin folder the sessions send, for an agent that reads plugins
+     /// from a workspace folder (`agy`): its processes serve one folder only.
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index 43e064114..c028283be 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -6985,14 +6985,10 @@ impl Actor {
+                 .await
+                 .is_err()
+             {
+-                let reason = "ACP connection closed during session teardown";
+-                shared.fail_claim(reason.into());
++                shared.fail_claim("ACP connection closed during session teardown".into());
+                 shared.take_turn();
+                 shared.release();
+                 shared.release_permission_scope();
+-                shared.acp_exit.lock().take();
+-                let event = shared.conn.prompts.exit_event(false, Some(reason.into()));
+-                sink.end(Some(event));
+             }
+         } else {
+             self.finish(flow, &mut rx).await;
+@@ -9128,12 +9124,6 @@ impl Actor {
+             .router
+             .stall_timeout()
+             .min(Duration::from_secs(10));
+-        // After a loss `run` ends this at `close_timeout`: the last part is for the journal.
+-        let local_limit = if connection_lost {
+-            local_limit.min(self.tuning.close_timeout * 4 / 5)
+-        } else {
+-            local_limit
+-        };
+         let reply_limit = self.tuning.close_timeout.min(Duration::from_secs(5));
+         let end = started + STORE_TIMEOUT + local_limit + reply_limit;
+         let mut attempt = None;
+@@ -9381,11 +9371,8 @@ impl Actor {
+         if parked {
+             self.shared.release_wire();
+         }
+-        let mut event = self.shared.conn.prompts.exit_event(close_confirmed, error);
+-        // A stalled session ends below, when its process is gone.
+-        emit &= !stalled;
+         if emit {
+-            let event = event.clone();
++            let event = self.shared.conn.prompts.exit_event(close_confirmed, error);
+             emit = if timed_out && matches!(event, HarnessEvent::Exited { .. }) {
+                 let conn = &self.shared.conn;
+                 let mut sent = false;
+@@ -9404,9 +9391,6 @@ impl Actor {
+                     Ok(Ok(()))
+                 )
+             };
+-            if emit {
+-                self.sink.end(None);
+-            }
+         }
+         if let Some((committed, key, attempt)) = committed {
+             let ack_by = if timed_out {
+@@ -9423,8 +9407,6 @@ impl Actor {
+                 if confirmed {
+                     journal.journal.forget_outcome(attempt);
+                 } else {
+-                    // A late reader then writes its row without this closed attempt.
+-                    self.shared.acp_exit.lock().take();
+                     let failure = AcpFailure {
+                         reason: "ACP exit publication was not confirmed".into(),
+                         settled: settled || close_confirmed,
+@@ -9440,20 +9422,6 @@ impl Actor {
+         if !release_before_drain {
+             self.shared.release();
+         }
+-        // No reply proves the end of a stalled turn; the exit of its own process does.
+-        if stalled && self.shared.conn.key.dedicated {
+-            let until = Instant::now() + STORE_TIMEOUT + reply_limit;
+-            let exited = self.shared.conn.prompts.wait_for_exit();
+-            let until = self.shared.conn.control_deadline(until);
+-            if tokio::time::timeout_at(until, exited).await.is_ok() {
+-                // No error: a close that waits for this end did not fail.
+-                event = HarnessEvent::Exited { error: None };
+-            }
+-        }
+-        // For a late reader, if the line had no room until now.
+-        if !silent {
+-            self.sink.end(Some(event));
+-        }
+         for waiter in waiters {
+             let _ = waiter.send(());
+         }
+diff --git a/crates/fleet-harness-acp/src/session/teardown_tests.rs b/crates/fleet-harness-acp/src/session/teardown_tests.rs
+index c8429498f..1b9d523e0 100644
+--- a/crates/fleet-harness-acp/src/session/teardown_tests.rs
++++ b/crates/fleet-harness-acp/src/session/teardown_tests.rs
+@@ -2325,10 +2325,14 @@ async fn watchdog_delivers_reap_after_sink_pressure() {
+             assert_eq!(session.shared.sink.queued(), 0, "expired send held a slot");
+         }
+         let exit = tokio::time::timeout(STALL, events.recv()).await;
+-        assert!(
+-            matches!(exit, Ok(Some(HarnessEvent::Exited { error: None }))),
+-            "confirmed watchdog exit lost under pressure"
+-        );
++        if hold < STORE_TIMEOUT {
++            assert!(
++                matches!(exit, Ok(Some(HarnessEvent::Exited { error: None }))),
++                "confirmed watchdog exit lost under pressure"
++            );
++        } else {
++            assert!(exit.is_err(), "watchdog send outlived the commit window");
++        }
+     }
+ }
+ 
+@@ -2354,14 +2358,9 @@ async fn watchdog_rechecks_exit_deadline_after_reserving_space() {
+         assert!(Instant::now() > deadline);
+         assert!(matches!(events.try_recv(), Some(HarnessEvent::Event(_))));
+         assert_eq!(sink.queued(), 1, "exit sender must own the freed slot");
+-        tokio::time::sleep(STALL / 2).await;
+-        assert_eq!(sink.queued(), 0, "watchdog published exit after cutoff");
+         assert!(
+-            matches!(
+-                tokio::time::timeout(STALL, events.recv()).await,
+-                Ok(Some(HarnessEvent::Exited { .. }))
+-            ),
+-            "the end needs no slot"
++            tokio::time::timeout(STALL, events.recv()).await.is_err(),
++            "watchdog published exit after cutoff"
+         );
+         assert_eq!(sink.queued(), 0);
+     }
+@@ -2385,76 +2384,13 @@ async fn watchdog_observes_pool_shutdown_after_reap() {
+     assert!(Instant::now() > cutoff);
+     assert!(matches!(events.try_recv(), Some(HarnessEvent::Event(_))));
+     assert_eq!(sink.queued(), 1, "exit sender must own the freed slot");
+-    tokio::time::sleep(STALL / 2).await;
+-    assert_eq!(
+-        sink.queued(),
+-        0,
+-        "watchdog published exit after pool shutdown cutoff"
+-    );
+     assert!(
+-        matches!(
+-            tokio::time::timeout(STALL, events.recv()).await,
+-            Ok(Some(HarnessEvent::Exited { .. }))
+-        ),
+-        "the end needs no slot"
++        tokio::time::timeout(STALL, events.recv()).await.is_err(),
++        "watchdog published exit after pool shutdown cutoff"
+     );
+     assert_eq!(sink.queued(), 0);
+ }
+ 
+-/// Rulings of the watchdog way: past its commit window or the shutdown cutoff, an
+-/// exit never goes out with its journal attempt. The late reader still gets the end.
+-#[tokio::test(start_paused = true)]
+-async fn a_late_watchdog_exit_comes_without_its_journal_attempt() {
+-    for (reaped, shutdown) in [(true, false), (true, true), (false, false)] {
+-        let journal = BoundJournal {
+-            journal: Arc::new(RestoreJournal {
+-                detach: true,
+-                ..Default::default()
+-            }),
+-            key: NativeKey {
+-                namespace: Namespace {
+-                    agent: ANTIGRAVITY_ID.into(),
+-                    store: NativeStore::Primary,
+-                },
+-                native_id: "synthetic-session".into(),
+-            },
+-            session: SessionId::new(),
+-            generation: None,
+-        };
+-        let (pool, session, mut events, _peer) = watchdog_setup(STALL, false, Some(journal)).await;
+-        let conn = &session.shared.conn;
+-        let notice = notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
+-        assert!(session.shared.sink.try_send(HarnessEvent::Event(notice)));
+-        if reaped {
+-            conn.prompts.exited();
+-        }
+-        if shutdown {
+-            // The attempt is there, and its commit window is still open at the cutoff.
+-            tokio::time::sleep(STALL / 2).await;
+-            assert!(session.shared.acp_exit.lock().is_some());
+-            pool.begin_shutdown(Instant::now() + STALL);
+-            tokio::time::sleep(STALL * 2).await;
+-        } else {
+-            tokio::time::sleep(STALL * 60).await;
+-        }
+-        assert!(matches!(events.recv().await, Some(HarnessEvent::Event(_))));
+-        let exit = tokio::time::timeout(STALL, events.recv()).await;
+-        if reaped {
+-            assert!(matches!(
+-                exit,
+-                Ok(Some(HarnessEvent::Exited { error: None }))
+-            ));
+-        } else {
+-            assert!(matches!(
+-                exit,
+-                Ok(Some(HarnessEvent::UnconfirmedExit { .. }))
+-            ));
+-            assert!(conn.prompts.pending("synthetic-session"), "the fence stays");
+-        }
+-        assert!(session.take_acp_exit().is_none(), "{reaped} {shutdown}");
+-    }
+-}
+-
+ #[tokio::test(start_paused = true)]
+ async fn watchdog_ack_uses_the_remaining_commit_window() {
+     let journal = BoundJournal {
+@@ -3733,8 +3669,6 @@ struct RestoreJournal {
+     pending: Mutex<Option<OperationId>>,
+     completed: AtomicBool,
+     unsent: AtomicUsize,
+-    /// The store gives no answer.
+-    hang: bool,
+     fork_begin: Option<(tokio::sync::Semaphore, tokio::sync::Semaphore)>,
+ }
+ 
+@@ -3762,9 +3696,6 @@ impl AcpJournal for RestoreJournal {
+         work: AcpWork,
+     ) -> Result<(), HarnessError> {
+         assert!(self.pending.lock().replace(attempt).is_none());
+-        if self.hang {
+-            std::future::pending::<()>().await;
+-        }
+         if let Some((entered, ack)) = &self.fork_begin {
+             assert!(matches!(work, AcpWork::Fork));
+             entered.add_permits(1);
+@@ -4351,162 +4282,6 @@ async fn native_close_has_its_own_budget_after_draining() {
+         .unwrap();
+ }
+ 
+-#[derive(Clone, Copy, Debug, PartialEq)]
+-enum LateEnd {
+-    Stall,
+-    /// The line has room all the time.
+-    StallInTime,
+-    /// Nothing proves that the process of the stalled session ended.
+-    StallNotReaped,
+-    StallThenStop,
+-    Crash,
+-}
+-
+-/// The reader comes long after each limit of the teardown: it gets what was
+-/// queued, then the one end.
+-#[tokio::test(start_paused = true)]
+-async fn a_late_reader_gets_the_one_end_after_what_was_queued() {
+-    for late in [
+-        LateEnd::Stall,
+-        LateEnd::StallInTime,
+-        LateEnd::StallNotReaped,
+-        LateEnd::StallThenStop,
+-        LateEnd::Crash,
+-    ] {
+-        let (client, _agent) = Channel::duplex();
+-        let connected = Client.v1().connect_with(client, async move |cx| {
+-            let mut conn = Connection::in_memory(STALL);
+-            Arc::get_mut(&mut conn).unwrap().key.dedicated = true;
+-            let (session, mut events) = attach(cx, Arc::clone(&conn), false);
+-            let shared = &session.shared;
+-            let notice = notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
+-            let full = late != LateEnd::StallInTime;
+-            if full {
+-                assert!(shared.sink.try_send(HarnessEvent::Event(notice)));
+-            }
+-            if late == LateEnd::Crash {
+-                conn.prompts.exited();
+-                conn.lose_in_memory(Lost::Crashed("synthetic loss".into()));
+-            } else {
+-                let token = shared.route_token.load(Ordering::Acquire);
+-                conn.router.overflowed_updates("synthetic-session", token);
+-            }
+-            if late == LateEnd::StallThenStop {
+-                session.close(CloseMode::Stop).await.unwrap();
+-            }
+-            tokio::time::sleep(STALL * 3).await;
+-            if late != LateEnd::StallNotReaped {
+-                conn.prompts.exited();
+-            }
+-            tokio::time::sleep(STALL * 60).await;
+-            if full {
+-                assert!(matches!(events.recv().await, Some(HarnessEvent::Event(_))));
+-            }
+-            let end = tokio::time::timeout(STALL, events.recv()).await;
+-            let proven = match &end {
+-                Ok(Some(HarnessEvent::Exited { error })) => {
+-                    assert_eq!(error.is_some(), late == LateEnd::Crash, "{late:?}");
+-                    true
+-                }
+-                Ok(Some(HarnessEvent::UnconfirmedExit { error: Some(_) })) => false,
+-                other => panic!("{late:?}: {other:?}"),
+-            };
+-            assert_eq!(proven, late != LateEnd::StallNotReaped, "{late:?}");
+-            assert_eq!(
+-                tokio::time::timeout(STALL, events.recv()).await,
+-                Ok(None),
+-                "{late:?}"
+-            );
+-            Ok(())
+-        });
+-        tokio::time::timeout(STALL * 90, connected)
+-            .await
+-            .unwrap()
+-            .unwrap();
+-    }
+-}
+-
+-/// An end that found room in time is the only one.
+-#[tokio::test(start_paused = true)]
+-async fn nothing_comes_after_an_end_in_time() {
+-    let (client, _agent) = Channel::duplex();
+-    let connected = Client.v1().connect_with(client, async move |cx| {
+-        let (session, mut events) = attach(cx, Connection::in_memory(STALL), false);
+-        session.close(CloseMode::Stop).await.unwrap();
+-        let end = tokio::time::timeout(STALL, events.recv()).await;
+-        assert!(
+-            matches!(
+-                &end,
+-                Ok(Some(HarnessEvent::UnconfirmedExit { error: None }))
+-            ),
+-            "{end:?}"
+-        );
+-        assert_eq!(tokio::time::timeout(STALL, events.recv()).await, Ok(None));
+-        Ok(())
+-    });
+-    tokio::time::timeout(STALL * 4, connected)
+-        .await
+-        .unwrap()
+-        .unwrap();
+-}
+-
+-/// The connection is lost and the store gives no answer, so the teardown is
+-/// cut: the reader still gets the end.
+-#[tokio::test(start_paused = true)]
+-async fn a_cut_teardown_still_gives_the_end() {
+-    let (client, _agent) = Channel::duplex();
+-    let connected = Client.v1().connect_with(client, async move |cx| {
+-        let conn = Connection::in_memory(STALL);
+-        let (launch, mut events) =
+-            launch_in_mode(cx, Arc::clone(&conn), false, PermissionMode::Ask);
+-        let journal = BoundJournal {
+-            journal: Arc::new(RestoreJournal {
+-                detach: true,
+-                hang: true,
+-                ..Default::default()
+-            }),
+-            key: NativeKey {
+-                namespace: Namespace {
+-                    agent: "mock".into(),
+-                    store: NativeStore::Primary,
+-                },
+-                native_id: "synthetic-session".into(),
+-            },
+-            session: SessionId::new(),
+-            generation: None,
+-        };
+-        let (inbox, rx) = mpsc::channel(SESSION_INBOX);
+-        let _session = launch
+-            .attach_owned(
+-                &acp::SessionId::new("synthetic-session"),
+-                Slot::in_memory(Arc::clone(&conn)),
+-                &inbox,
+-                rx,
+-                false,
+-                Attachment {
+-                    journal: Some(journal),
+-                    ..Attachment::default()
+-                },
+-            )
+-            .unwrap();
+-        conn.lose_in_memory(Lost::Crashed("synthetic loss".into()));
+-        let end = tokio::time::timeout(STALL * 4, events.recv()).await;
+-        assert!(
+-            matches!(
+-                &end,
+-                Ok(Some(HarnessEvent::UnconfirmedExit { error: Some(_) }))
+-            ),
+-            "{end:?}"
+-        );
+-        assert_eq!(tokio::time::timeout(STALL, events.recv()).await, Ok(None));
+-        Ok(())
+-    });
+-    tokio::time::timeout(STALL * 8, connected)
+-        .await
+-        .unwrap()
+-        .unwrap();
+-}
+-
+ #[tokio::test(start_paused = true)]
+ async fn native_close_timeout_does_not_wait_for_a_full_sink() {
+     let (client, mut agent) = Channel::duplex();
+diff --git a/crates/fleet-harness-acp/tests/driver.rs b/crates/fleet-harness-acp/tests/driver.rs
+index bdf1df620..431f82790 100644
+--- a/crates/fleet-harness-acp/tests/driver.rs
++++ b/crates/fleet-harness-acp/tests/driver.rs
+@@ -5654,9 +5654,7 @@ async fn a_stuck_consumer_is_dropped_and_cannot_block_other_sessions() {
+     wait_for_log(&log, &format!("cancel {stuck_id}")).await;
+     wait_for_log(&log, &format!("close {stuck_id}")).await;
+ 
+-    // The consumer reads again, but far too late for the 300 ms of the teardown:
+-    // the session still ends with a clear failure.
+-    tokio::time::sleep(Duration::from_secs(2)).await;
++    // Once the consumer reads again, the session ends with a clear failure.
+     let (events, error) = wait_for_exit(&mut stuck_stream).await;
+     let error = error.expect("a dropped session exits with an error");
+     assert!(error.contains("stalled"), "{error}");
+@@ -5667,10 +5665,8 @@ async fn a_stuck_consumer_is_dropped_and_cannot_block_other_sessions() {
+             _ => None,
+         })
+         .collect();
+-    // The turn end may have had no room in time: the daemon then ends the turn.
+-    assert!(ended.len() <= 1, "{events:?}");
+-    let failed = |end: &TurnOutcome| matches!(end, TurnOutcome::Failed { .. });
+-    assert!(ended.iter().all(failed), "{ended:?}");
++    assert_eq!(ended.len(), 1, "exactly one TurnEnded: {events:?}");
++    assert!(matches!(ended[0], TurnOutcome::Failed { .. }), "{ended:?}");
+     // Healthy session still fine.
+     let events = run_turn(&healthy, &mut healthy_stream, "pong").await;
+     assert_eq!(*outcome(&events), TurnOutcome::Completed);
+diff --git a/crates/fleet-harness/src/sink.rs b/crates/fleet-harness/src/sink.rs
+index ccced1146..1e275411f 100644
+--- a/crates/fleet-harness/src/sink.rs
++++ b/crates/fleet-harness/src/sink.rs
+@@ -342,8 +342,6 @@ struct Shared {
+ #[derive(Debug)]
+ struct StreamState {
+     open: bool,
+-    /// The last event of an ended stream (see [`EventSink::end`]).
+-    end: Option<Box<HarnessEvent>>,
+     transcript_gap_after: Option<NonZeroU64>,
+ }
+ 
+@@ -417,7 +415,6 @@ pub fn channel_with_delta_cap(capacity: usize, delta_cap: usize) -> (EventSink,
+         turn_enqueue: OnceLock::new(),
+         stream: Mutex::new(StreamState {
+             open: true,
+-            end: None,
+             transcript_gap_after: None,
+         }),
+     });
+@@ -677,18 +674,6 @@ impl EventSink {
+         self.shared.notify.notify_one();
+     }
+ 
+-    /// Ends the stream behind the events already queued: the reader gets
+-    /// `last`, then `None`, also while a handle still keeps a sink. It takes
+-    /// no slot, so it never waits. A stream has one end: later calls do nothing.
+-    pub fn end(&self, last: Option<HarnessEvent>) {
+-        let mut stream = self.shared.stream.lock();
+-        if std::mem::replace(&mut stream.open, false) {
+-            stream.end = last.map(Box::new);
+-        }
+-        drop(stream);
+-        self.shared.notify.notify_one();
+-    }
+-
+     /// Waits until the daemon no longer receives events, even if no send is pending.
+     pub async fn closed(&self) {
+         self.tx.closed().await;
+@@ -908,17 +893,14 @@ impl EventStream {
+     /// been returned.
+     pub async fn recv(&mut self) -> Option<HarnessEvent> {
+         loop {
+-            // Read before the queue: all that was sent before the end is then in it.
+-            let open = self.shared.stream.lock().open;
+             match self.try_recv_durable() {
+                 Ok(event) => return Some(event),
+-                Err(mpsc::error::TryRecvError::Empty) if open => {}
+-                Err(_) => {
++                Err(mpsc::error::TryRecvError::Empty) => {}
++                Err(mpsc::error::TryRecvError::Disconnected) => {
+                     return self
+                         .next_delta(true)
+                         .map(delta_event)
+-                        .or_else(|| self.next_approval_display(true))
+-                        .or_else(|| self.shared.stream.lock().end.take().map(|event| *event));
++                        .or_else(|| self.next_approval_display(true));
+                 }
+             }
+             if let Some(d) = self.next_delta(false) {
+@@ -929,11 +911,10 @@ impl EventStream {
+             }
+             tokio::select! {
+                 biased;
+-                event = Self::recv_durable(&mut self.rx, &mut self.received, &self.shared) => {
+-                    if let Some(event) = event {
+-                        return Some(event);
+-                    }
+-                }
++                event = Self::recv_durable(&mut self.rx, &mut self.received, &self.shared) => match event {
++                    Some(event) => return Some(event),
++                    None => return self.next_delta(true).map(delta_event).or_else(|| self.next_approval_display(true)),
++                },
+                 () = self.shared.notify.notified() => {}
+             }
+         }
+@@ -1261,27 +1242,6 @@ mod tests {
+         assert_eq!(out[2], HarnessEvent::Event(text(b, "2")));
+     }
+ 
+-    /// The end takes no slot, comes behind all that was sent, and is the only one.
+-    #[tokio::test]
+-    async fn the_end_of_a_full_stream_comes_last_and_once() {
+-        let exited = |error: Option<&str>| HarnessEvent::Exited {
+-            error: error.map(Into::into),
+-        };
+-        let (sink, mut stream) = channel(1);
+-        let item = ItemId::new();
+-        sink.emit(upsert(item)).await.unwrap();
+-        sink.emit(text(item, "a")).await.unwrap();
+-        sink.end(Some(exited(None)));
+-        sink.end(Some(exited(Some("again"))));
+-        assert_eq!(stream.recv().await, Some(HarnessEvent::Event(upsert(item))));
+-        assert_eq!(
+-            stream.recv().await,
+-            Some(HarnessEvent::Event(text(item, "a")))
+-        );
+-        assert_eq!(stream.recv().await, Some(exited(None)));
+-        assert_eq!(stream.recv().await, None);
+-    }
+-
+     /// A commit under `while_open` and the stream's close never overlap: the
+     /// close waits for a running commit, and no commit runs after it (an
+     /// automatic permission allow is never written once the daemon stopped
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 281b5cae6..eb8c5cbae 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -8437,20 +8437,7 @@ and any wait for `Exited` sink space. Urgent reports stay queued until the
+ sink accepts them, including when teardown interrupts a blocked drain.
+ On stop, detach the route and wait for native `session/close` up to its
+ own timeout before publishing `Exited`. If the drain deadline has already
+-passed, enqueue `Exited` only if the sink has room. An exit that found no room
+-is not lost: after everything is released, `EventSink::end` keeps it beside the
+-full queue. It takes no slot and nothing waits. A late reader gets all queued
+-events, then this exit, then the end of the stream. The first end counts, a
+-later one does nothing. An exit that the daemon did not confirm within 5 s (or
+-by the watchdog commit cutoff) gives its journal attempt back, so a late reader
+-writes the final row without it. A stalled session always ends in this way. Its
+-prompt has no reply, and without proof of its end the turn owner refuses the
+-next message (`receiver_busy`). When the process serves only this session, the
+-actor first releases it and waits at most 10 s for its exit: then the event is
+-`Exited`, else `UnconfirmedExit`. This `Exited` has no error, because an error
+-would make a close that waits for it fail; the turn end has the reason. After a lost connection the drain gets at most
+-4/5 of the close timeout; the rest is for the journal record, because an open
+-record refuses the next resume. While an earlier mode edit is
++passed, enqueue `Exited` only if the sink has room. While an earlier mode edit is
+ unconfirmed, the mode cache is only what was asked for: an edit that would be
+ "nothing to send" against it is sent again, so a retried downgrade is
+ confirmed by the agent or fails, never reported applied from the cache. A
+@@ -8467,8 +8454,7 @@ taken before the close is used. One deadline (the stall timeout) bounds the
+ whole drain, the work per message included (a full sink on a prompt reply or the
+ open's events); when the deadline passes, or the sink closes under an event,
+ what is left is settled (requests cancelled) and logged, and nothing more is
+-queued, so no step blocks on that sink; only the end of the stream still comes
+-(`EventSink::end`). Each mode edit
++emitted, so no step blocks on that sink. Each mode edit
+ has an id and a generation: only its own completion settles it, and a
+ completion that is not of the newest edit, or that comes while closing, is
+ dropped with an error and changes nothing else. A compaction turn denies every
