@@ -643,7 +643,11 @@ async fn connect_prompt_peer(conn: Arc<Connection>) -> (Arc<Connection>, PromptP
 }
 
 async fn prompt_fixture() -> (Arc<AcpSession>, EventStream, PromptPeer) {
-    let (conn, peer) = connect_prompt_peer(Connection::in_memory(STALL)).await;
+    prompt_fixture_on(Connection::in_memory(STALL)).await
+}
+
+async fn prompt_fixture_on(conn: Arc<Connection>) -> (Arc<AcpSession>, EventStream, PromptPeer) {
+    let (conn, peer) = connect_prompt_peer(conn).await;
     let up = conn.wait_ready().await.unwrap();
     let (session, events) = attach(up.cx.clone(), Arc::clone(&conn), false);
     session.shared.ready.store(true, Ordering::Release);
@@ -758,6 +762,73 @@ async fn cancelled_prompt_error_is_uncertain_before_and_after_the_local_end() {
                 Some(HarnessEvent::Event(EventKind::TurnEnded { turn: ended, outcome: TurnOutcome::Interrupted, .. })) if ended == turn
             ));
         }
+    }
+}
+
+/// The daemon sends an input again only when it was not taken.
+#[tokio::test(start_paused = true)]
+async fn an_error_answer_is_a_refusal_only_before_any_work() {
+    let update = |update: Value| {
+        Some(json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"synthetic-session","update":update}}))
+    };
+    let usage = json!({"sessionUpdate":"usage_update","used":1,"size":2});
+    let text = json!({"type":"text","text":"on it"});
+    let text = json!({"sessionUpdate":"agent_message_chunk","content":text});
+    let tool = json!({"sessionUpdate":"tool_call","toolCallId":"call","title":"run"});
+    let ask = json!({"jsonrpc":"2.0","id":91,"method":"session/request_permission",
+        "params":{"sessionId":"synthetic-session","toolCall":{"toolCallId":"call","title":"run"},
+            "options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}});
+    let form = json!({"jsonrpc":"2.0","id":92,"method":"elicitation/create",
+        "params":{"sessionId":"synthetic-session","mode":"form","message":"Question",
+            "requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}});
+    let next = async |events: &mut EventStream| {
+        let event = tokio::time::timeout(STALL, events.recv()).await;
+        event.unwrap().unwrap()
+    };
+    for (work, code, taken) in [
+        (None, -32603, false),
+        (None, -32000, false),
+        (update(usage), -32603, false),
+        (update(text.clone()), -32603, true),
+        (update(text), -32000, true),
+        (update(tool), -32603, true),
+        (Some(ask), -32603, true),
+        (Some(form), -32603, true),
+    ] {
+        let case = format!("{work:?} {code}");
+        let mut agent = AcpAgentConfig::new("synthetic-agent", "unused");
+        agent.elicitation_form = true;
+        let conn = Connection::in_memory_with_config(STALL, agent);
+        let (session, mut events, mut peer) = prompt_fixture_on(conn).await;
+        let echo = ItemId::new();
+        let mut input = TurnInput::text("mail");
+        input.meta.set_echo(echo);
+        session.start_turn(TurnId::new(), input).await.unwrap();
+        let prompt = peer.recv().await["id"].clone();
+        if let Some(work) = work {
+            let asks = work["id"].is_number();
+            peer.send(work).await;
+            if asks {
+                // A form has its own worker: the session shows it before the error comes.
+                let shown = |event: HarnessEvent| {
+                    matches!(
+                        event,
+                        HarnessEvent::Event(EventKind::ApprovalRequested { .. })
+                    )
+                };
+                while !shown(next(&mut events).await) {}
+            }
+        }
+        let error = json!({"code":code,"message":"failed"});
+        peer.send(json!({"jsonrpc":"2.0","id":prompt,"error":error}))
+            .await;
+        let settled = loop {
+            if let HarnessEvent::InputSettled { echo, item } = next(&mut events).await {
+                break (echo, item);
+            }
+        };
+        assert_eq!(settled, (echo, taken.then_some(echo)), "{case}");
     }
 }
 

@@ -524,6 +524,11 @@ fn acp_lifecycle_drivers(
                     printf '%s\n' "$line" >> "$2/prompt-requests"
                     : > "$2/prompt-was-sent"
                     while [ -f "$2/block-prompt" ] && [ ! -f "$2/release-prompt" ]; do /bin/sleep 0.01; done
+                    case "$line" in *'work then fail'*)
+                        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"synthetic-acp-%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"on it"}}}}\n' "$$"
+                        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"failed"}}\n' "$id"
+                        continue ;;
+                    esac
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
             esac
         done
@@ -4289,13 +4294,8 @@ async fn a_failed_send_record_dispatches_nothing() {
     assert_eq!(carried, b"1", "sent once");
 }
 
-/// A held mail whose sender lost the right to reach the session is refused
-/// at the dispatch; with a handoff context in front, the transcript still
-/// shows only what was sent, never the refused mail.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_held_mail_never_reaches_the_transcript() {
-    let rig = rig().await;
-    // Peers share a project: a repository with one worktree.
+/// Peers share a project: a repository with one worktree.
+async fn peer_worktree(rig: &Rig) -> fleet_core::WorktreeId {
     let source = rig.cwd.path().canonicalize().unwrap().join("src");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("README"), "hello\n").unwrap();
@@ -4333,14 +4333,89 @@ async fn a_refused_held_mail_never_reaches_the_transcript() {
         )
         .await
         .unwrap();
-    let worktree = rig
-        .kernel
+    rig.kernel
         .worktrees
         .create(&ctx, project.id, None, None, None)
         .await
         .unwrap()
         .worktree
-        .id;
+        .id
+}
+
+/// A message that an ACP agent worked on goes one time, also when its prompt
+/// ends with an error and a second message comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acp_mail_with_an_error_after_work_goes_one_time() {
+    let rig = acp_lifecycle_rig(Resume).await;
+    let ctx = RequestCtx::internal();
+    let worktree = Box::pin(peer_worktree(&rig)).await;
+    let create = async |harness: HarnessRef| {
+        let mut req = create_req(rig.cwd.path());
+        (req.harness, req.cwd, req.worktree) = (harness, None, Some(worktree));
+        req.permission_mode = Some(PermissionMode::Ask);
+        Box::pin(rig.kernel.sessions.create(&ctx, req))
+            .await
+            .unwrap()
+            .id
+    };
+    let sender = create(FAKE).await;
+    let peer = create(acp_fixture_harness()).await;
+    let file = |name: &str| rig.cwd.path().join(name);
+    let prompts = async |count: usize| {
+        let start = Instant::now();
+        loop {
+            let log = std::fs::read_to_string(file("prompt-requests")).unwrap_or_default();
+            if log.lines().count() >= count {
+                return log.lines().map(str::to_owned).collect::<Vec<_>>();
+            }
+            assert!(start.elapsed() < WAIT, "{count} prompts: {log}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let send = async |message: &str, delivery: &str| {
+        let args = serde_json::json!({"to": peer, "message": message, "next_turn": true});
+        let host = rig.kernel.broker.tool_host(sender);
+        let call = fleet_harness::ToolCallCtx::default();
+        let out = host.call(call, "fleet_send_message", args).await;
+        assert!(out.text.contains(delivery), "{}", out.text);
+    };
+    std::fs::write(file("block-prompt"), []).unwrap();
+    send("hold one", "started_turn").await;
+    prompts(1).await;
+    send("work then fail", "queued").await;
+    std::fs::write(file("release-prompt"), []).unwrap();
+    prompts(2).await;
+    let failed = |row: &Session| {
+        let end = row.last_turn.as_ref();
+        !row.state.is_busy()
+            && end.is_some_and(|end| {
+                matches!(end.outcome, fleet_core::event::TurnOutcome::Failed { .. })
+            })
+    };
+    rig.wait(peer, "the error ends the turn", failed).await;
+    std::fs::remove_file(file("release-prompt")).unwrap();
+    send("hold two", "started_turn").await;
+    prompts(3).await;
+    send("second message", "queued").await;
+    std::fs::write(file("release-prompt"), []).unwrap();
+    let sent = prompts(4).await;
+    for (prompt, text) in
+        sent.iter()
+            .zip(["hold one", "work then fail", "hold two", "second message"])
+    {
+        assert!(prompt.contains(text), "{sent:?}");
+    }
+    rig.kernel.shutdown().await;
+}
+
+/// A held mail whose sender lost the right to reach the session is refused
+/// at the dispatch; with a handoff context in front, the transcript still
+/// shows only what was sent, never the refused mail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_held_mail_never_reaches_the_transcript() {
+    let rig = rig().await;
+    let ctx = RequestCtx::internal();
+    let worktree = Box::pin(peer_worktree(&rig)).await;
     let in_worktree = || {
         let mut req = create_req(rig.cwd.path());
         req.cwd = None;
