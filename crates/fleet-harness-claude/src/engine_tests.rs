@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use fleet_core::background::{BackgroundKind, BackgroundTask};
 use fleet_core::commands::{CommandKind, CommandReport, CommandSyntax, MAX_COMMANDS};
 use fleet_core::event::{
-    ApprovalSubject, Decision, DecisionEffect, EventKind, ItemBody, Provenance, Role, Severity,
-    ToolKind, ToolStatus, TurnInput, TurnOutcome,
+    ApprovalSubject, ContentBlock, Decision, DecisionEffect, EventKind, ItemBody, Provenance, Role,
+    Severity, ToolKind, ToolStatus, TurnInput, TurnOutcome,
 };
 use fleet_core::model::{NativeRef, PermissionMode, UsageLimitKind};
 use fleet_core::session_credential::SessionCredential;
@@ -3851,46 +3851,44 @@ fn count(tags: &[String], start: &str) -> usize {
     tags.iter().filter(|t| t.starts_with(start)).count()
 }
 
-/// The stored words on what became of a message: code and text.
-fn words(events: &[HarnessEvent]) -> Vec<(&str, &str)> {
-    kinds(events)
-        .into_iter()
-        .filter_map(|kind| match kind {
-            EventKind::ItemUpserted { item } => match &item.body {
-                ItemBody::Notice(n) => Some((n.code.as_str(), n.message.as_str())),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
+/// The stored words on what became of a message.
+fn words(events: &[HarnessEvent]) -> Vec<&str> {
+    let kinds = kinds(events).into_iter();
+    let bodies = kinds.filter_map(|kind| match kind {
+        EventKind::ItemUpserted { item } => Some(&item.body),
+        _ => None,
+    });
+    let words = bodies.filter_map(|body| match body {
+        ItemBody::Notice(notice) => Some(notice.message.as_str()),
+        _ => None,
+    });
+    words.collect()
 }
 
-const DROPPED: &str = "Not delivered, cancelled before the agent took it: ";
-const UNKNOWN: &str = "Not known whether the agent took it before it ended: ";
+fn unknown(events: &[HarnessEvent]) -> Vec<&str> {
+    let said = "Not known whether the agent took it before it ended: ";
+    let words = words(events).into_iter();
+    words.filter_map(|text| text.strip_prefix(said)).collect()
+}
 
 /// Way 1: the message waits in the running turn, behind an older steer that
-/// fleet no longer lists (the next prompt cleared its list). Each word names
-/// its message, safe for one line and without a part of a credential.
+/// fleet no longer lists (the next prompt cleared its list).
 #[tokio::test]
 async fn a_close_drops_what_waits_in_a_running_turn() {
     let mut r = rig(RigOptions::default());
     let _ = r.start("count to 100").await;
-    let secret = SessionCredential::new(SessionId::new(), [7; 32]).to_env_value();
-    let long = format!("{} {secret}", "x".repeat(70));
-    let mut held = vec![send_echoed(&mut r, "then\n\u{1b}stop", false).await];
+    let mut held = vec![send_echoed(&mut r, "older", false).await];
     r.cli.send(RESULT_OK).await;
     let _ = r.events.until_turn_end().await;
     held.push(send_echoed(&mut r, "next prompt", true).await);
-    held.push(send_echoed(&mut r, &long, false).await);
+    held.push(send_echoed(&mut r, "newer", false).await);
     r.session.close(CloseMode::Stop).await.unwrap();
     let (started, _) = started_after_close(&mut r, held).await;
     assert_eq!(started.len(), 0, "{started:?}");
     let evs = until_exit(&mut r).await;
-    let said = ["then stop", "next prompt", &"x".repeat(70)].map(|w| format!("{DROPPED}{w}"));
-    assert_eq!(
-        words(&evs),
-        said.each_ref().map(|w| ("steer_dropped", w.as_str()))
-    );
+    let said = "Not delivered, cancelled before the agent took it: ";
+    let said = ["older", "next prompt", "newer"].map(|w| format!("{said}{w}"));
+    assert_eq!(words(&evs), said);
 }
 
 /// Way 2: the turn has just ended and the message waits. Each order of the
@@ -3956,13 +3954,20 @@ async fn a_close_with_no_waiting_message_says_nothing() {
 
 /// What the sender hears when claude does not cancel the message: nothing
 /// when its last `result` lists it as taken, else "not known". An old claude
-/// ignores the flag and runs it; fleet shows no such turn.
+/// ignores the flag and runs it; fleet shows no such turn. A prompt queued
+/// behind it is not known, too; one that claude began has its turn's end.
 #[tokio::test]
 async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
-    for case in ["taken", "silent", "old", "died"] {
+    for case in ["taken", "silent", "old", "died", "queued", "started"] {
         let mut r = rig(RigOptions::default());
         let _ = r.start("run the build").await;
         let uuid = send_echoed(&mut r, "and the tests", false).await;
+        if matches!(case, "queued" | "started") {
+            r.cli.send(RESULT_OK).await;
+            let _ = r.events.until_turn_end().await;
+            let prompt = send_echoed(&mut r, "next prompt", true).await;
+            r.cli.send(&lifecycle(&prompt, case)).await;
+        }
         if case != "died" {
             r.session.close(CloseMode::Stop).await.unwrap();
             r.cli.stdin_closed().await;
@@ -3977,12 +3982,13 @@ async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
             r.cli.send("{").await;
         }
         let evs = until_exit(&mut r).await;
-        let said = format!("{UNKNOWN}and the tests");
-        let expected = match case {
-            "taken" => Vec::new(),
-            _ => vec![("delivery_unknown", said.as_str())],
+        let expected: &[&str] = match case {
+            "taken" => &[],
+            "queued" => &["and the tests", "next prompt"],
+            _ => &["and the tests"],
         };
-        assert_eq!(words(&evs), expected, "{case}");
+        assert_eq!(unknown(&evs), expected, "{case}");
+        assert_eq!(words(&evs).len(), expected.len(), "{case}");
         // Nothing else of the closing claude shows.
         let t = tags(&evs);
         assert_eq!(count(&t, "turn_started"), 1, "{case}: {t:?}");
@@ -3990,12 +3996,39 @@ async fn a_message_not_cancelled_by_a_close_is_taken_or_not_known() {
     }
 }
 
+/// No header of fleet, no empty block, and no part of a credential.
+#[tokio::test]
+async fn the_words_name_the_text_of_the_sender() {
+    let secret = SessionCredential::new(SessionId::new(), [7; 32]).to_env_value();
+    let (head, tail) = secret.split_at(30);
+    let blocks = |texts: [&str; 3]| {
+        TurnInput::blocks(texts.map(|t| ContentBlock::Text { text: t.into() }).into())
+    };
+    let mut mail = blocks(["[a report]", "[from x]\nhello", ""]);
+    mail.meta.prepend_authorship([None, Some(9)].into_iter());
+    let split = blocks(["", &format!("a\u{1b}\nb {head}"), tail]);
+    let long = "x".repeat(70);
+    let cut = blocks([&format!("{long} {secret}"), "", ""]);
+    let mut r = rig(RigOptions::default());
+    let _ = r.start("go").await;
+    for input in [mail, split, cut, blocks([head, tail, ""])] {
+        r.session.steer(input).await.unwrap();
+    }
+    let expected = ["hello", "a b", &long, "(no text to show)"];
+    assert_eq!(unknown(&until_exit(&mut r).await), expected);
+}
+
 /// An interrupt also cancels an older steer that fleet no longer lists; one it
-/// still lists gets the same words. With no steer the CLI keeps its queue: its
-/// own notice that a background task ended may wait there.
+/// still lists gets the same words. With no steer, or one it finished but never
+/// lists, the CLI keeps its queue: its own task notice may wait there.
 #[tokio::test]
 async fn an_interrupt_drops_a_steer_from_before_the_running_turn() {
-    for (older, newer) in [(true, false), (true, true), (false, false)] {
+    for (older, newer, state) in [
+        (true, false, "queued"),
+        (true, true, "queued"),
+        (true, false, "completed"),
+        (false, false, ""),
+    ] {
         let mut r = rig(RigOptions::default());
         let _ = send_echoed(&mut r, "count to 10", true).await;
         let mut held = Vec::new();
@@ -4004,18 +4037,20 @@ async fn an_interrupt_drops_a_steer_from_before_the_running_turn() {
         }
         r.cli.send(RESULT_OK).await;
         let _ = r.events.until_turn_end().await;
+        for uuid in &held {
+            r.send_handled(&lifecycle(uuid, state)).await;
+        }
         let _ = send_echoed(&mut r, "next prompt", true).await;
         if newer {
             held.push(send_echoed(&mut r, "newer", false).await);
         }
         r.session.interrupt().await.unwrap();
         let asked = r.cli.recv().await["request"]["cancel_queued"] == true;
-        assert_eq!(asked, older || newer, "older {older}, newer {newer}");
-        for uuid in &held {
+        assert_eq!(asked, state == "queued", "{older}, {newer}, {state}");
+        for uuid in held.iter().filter(|_| asked) {
             r.cli.send(&lifecycle(uuid, "cancelled")).await;
         }
-        r.cli.send(RESULT_OK).await;
-        let evs = r.events.until_turn_end().await;
+        let evs = until_exit(&mut r).await;
         assert_eq!(words(&evs).len(), held.len(), "{:?}", words(&evs));
     }
 }

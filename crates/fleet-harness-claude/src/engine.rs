@@ -569,6 +569,18 @@ struct Steer {
     item: Item,
 }
 
+/// An input the CLI has not yet proven it took.
+struct Unproven {
+    uuid: String,
+    echo: ItemId,
+    /// It went under a uuid of its own; a prompt goes under its echo.
+    steer: bool,
+    /// Its sender's first words.
+    words: CompactString,
+    /// The last `command_lifecycle` state the CLI reported for it.
+    state: String,
+}
+
 /// What handler tasks need.
 struct TaskCtx {
     out: mpsc::Sender<Out>,
@@ -631,11 +643,11 @@ struct Actor<R> {
     /// idle, or when a turn of ours starts.
     steers: Vec<Steer>,
     /// Inputs the daemon gave an echo id that the CLI has not yet proven it
-    /// took: its uuid, its echo id and its first words. The only proof is
+    /// took: the uuid each went under, and the echo id. The only proof is
     /// its listing in a `result`'s `user_message_uuids` (the agent consumed
     /// it); it may come in a later turn, so this outlives the turn. Bounded,
     /// oldest dropped first.
-    unproven: Vec<(String, ItemId, CompactString)>,
+    unproven: Vec<Unproven>,
     /// The adapter ended an interrupted turn on its own, so the CLI's tail for
     /// it (partial frames, a late `result`) is still to come. Lasts until the
     /// CLI says it is idle or starts its next turn (`init`); everything until
@@ -1253,7 +1265,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // The id the daemon chose for this input's user item (its echo); the
         // prompt went under it as its uuid.
         if let Some(echo) = input.meta.echo() {
-            self.await_proof(echo.as_uuid().to_string(), echo, &input.content);
+            self.await_proof(echo.as_uuid().to_string(), echo, &input);
         }
         let echo = input.echo_id();
         self.emit(EventKind::ItemUpserted {
@@ -1372,7 +1384,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             return;
         }
         let id = input.echo_id();
-        self.await_proof(uuid.clone(), id, &input.content);
+        self.await_proof(uuid.clone(), id, &input);
         let item = Item {
             id,
             turn: Some(turn),
@@ -1425,7 +1437,8 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         // Messages still queued in the CLI would start a turn of their own
         // after the abort: the person who interrupts wants it to stop. With
         // none, do not ask: the flag also drops the CLI's own task notices.
-        let cancel_queued = !self.open_steers().is_empty();
+        let mut open = self.unproven.iter();
+        let cancel_queued = open.any(|input| input.steer && input.state != "completed");
         self.send_ctl(
             OutRequest::Interrupt { cancel_queued },
             PendingKind::Interrupt,
@@ -1498,8 +1511,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             }
         };
         let class = normalize::classify(&frame);
-        // The turn of a closing CLI is over for fleet: only what became of a
-        // message still counts.
+        // Of a closing CLI, only what became of a message still counts.
         if self.closing.is_some() && !matches!(class, Class::Result | Class::Lifecycle) {
             return;
         }
@@ -1768,26 +1780,35 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
     }
 
     /// Waits for the CLI's proof that it took the input sent under `uuid`.
-    fn await_proof(&mut self, uuid: String, echo: ItemId, content: &[ContentBlock]) {
+    fn await_proof(&mut self, uuid: String, echo: ItemId, input: &TurnInput) {
         if self.unproven.len() == MAX_UNPROVEN {
             self.unproven.remove(0);
         }
-        let words = match content.first() {
-            Some(ContentBlock::Text { text }) => {
-                clean_label_with_limit(&text[..cut_end(text, 80)], 80)
-            }
-            _ => "(an attachment)".into(),
-        };
-        self.unproven.push((uuid, echo, words));
+        // Not what fleet put in front, nor the start of a credential at the cut.
+        let mut blocks = input.content.iter().enumerate();
+        let text = blocks.find_map(|(at, block)| match block {
+            ContentBlock::Text { text } => text
+                .get(input.meta.authored_start(at)?..)
+                .filter(|text| !text.trim().is_empty()),
+            _ => None,
+        });
+        let text = text.map(|text| &text[..cut_end(text, text.len().min(80))]);
+        let text = text.filter(|text| !text.is_empty());
+        self.unproven.push(Unproven {
+            steer: uuid != echo.as_uuid().to_string(),
+            uuid,
+            echo,
+            words: clean_label_with_limit(text.unwrap_or("(no text to show)"), 80),
+            state: String::new(),
+        });
     }
 
     /// The CLI reported what became of the input sent under `uuid`: taken (a
     /// `result` listing it) or cancelled before delivery. Nothing else
     /// (queueing, lifecycle receipts, the order of events) settles one.
-    /// Returns its first words when it was still open.
     async fn proven(&mut self, uuid: &str, taken: bool) -> Option<CompactString> {
-        let at = self.unproven.iter().position(|(u, ..)| u == uuid)?;
-        let (_, echo, words) = self.unproven.remove(at);
+        let at = self.unproven.iter().position(|input| input.uuid == uuid)?;
+        let Unproven { echo, words, .. } = self.unproven.remove(at);
         self.send_event(HarnessEvent::InputSettled {
             echo,
             item: taken.then_some(echo),
@@ -1796,18 +1817,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         Some(words)
     }
 
-    /// The first words of each steer the CLI has not proven it took. A steer
-    /// goes under a uuid of its own, a prompt under its echo.
-    fn open_steers(&self) -> Vec<CompactString> {
-        self.unproven
-            .iter()
-            .filter(|(uuid, echo, _)| *uuid != echo.as_uuid().to_string())
-            .map(|(.., words)| words.clone())
-            .collect()
-    }
-
-    /// Says what became of a message, as an item: a plain notice below an
-    /// error is only live, and the sender may look later.
+    /// Says what became of a message, as an item: a live notice is not stored.
     async fn note_message(&mut self, code: &str, message: String) {
         self.emit(EventKind::ItemUpserted {
             item: Item {
@@ -1838,6 +1848,10 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
         let Ok(frame) = serde_json::from_str::<LifecycleMsg>(text) else {
             return;
         };
+        let mut open = self.unproven.iter_mut();
+        if let Some(input) = open.find(|input| input.uuid == frame.command_uuid) {
+            input.state.clone_from(&frame.state);
+        }
         // `started` and `completed` do not prove the agent consumed the input
         // (the CLI reports them also for a prompt its fold path dropped); only
         // a `result` listing the uuid does. `cancelled` settles it as not
@@ -2791,9 +2805,13 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
             }
         }
 
-        for words in self.open_steers() {
-            let said = format!("Not known whether the agent took it before it ended: {words}");
-            self.note_message("delivery_unknown", said).await;
+        // A prompt the CLI began has the end of its turn to show for it.
+        for input in std::mem::take(&mut self.unproven) {
+            if input.steer || input.state == "queued" {
+                let said = "Not known whether the agent took it before it ended:";
+                let said = format!("{said} {}", input.words);
+                self.note_message("delivery_unknown", said).await;
+            }
         }
 
         // stdin: ask the writer to stop; abort it if it is stuck on a pipe
