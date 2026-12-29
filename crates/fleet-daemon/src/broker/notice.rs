@@ -52,7 +52,7 @@ use super::settle::{
     CUT, DAEMON_RESTARTED_AGAIN, DAEMON_RESTARTED_ENDED, DAEMON_RESTARTED_WAITING, Outcome,
 };
 use super::state::{
-    Away, Continuation, GrantedJob, Guard, Job, Life, Mail, NoticeEntry, Notices, State, TurnStamp,
+    Away, Continuation, GrantedJob, Guard, Job, Life, Mail, NoticeEntry, Notices, State,
 };
 use super::{Inner, ResumeAttempt};
 use crate::ctx::{OpenOrigin, RequestCtx};
@@ -74,7 +74,6 @@ const RESUME_RETRY_MAX: Duration = Duration::from_secs(5);
 /// Failed resumes after which the delegation fails.
 pub(super) const MAX_RESUME_RETRIES: u32 = 8;
 const RECEIVER_READ_BUDGET: Duration = Duration::from_secs(5);
-const REPORT_WAIT_RECOVERY_GRACE: Duration = Duration::from_secs(25);
 
 /// Heads the completion notices that ride in front of a turn somebody else
 /// started (see [`Inner::prepare_turn`]), like `mail_text`'s header does for
@@ -905,7 +904,8 @@ impl Inner {
         // At a usage limit the turn fails, and what it carries is used up. It stays news.
         let limit = fleet_core::model::InterruptionCause::UsageLimit;
         let stop = row.interrupted.as_ref().map(|stop| stop.cause);
-        if stop == Some(limit) && !self.waits_for_notices(parent) {
+        let limited = row.state == SessionState::Idle && self.sessions.limited(parent);
+        if limited || stop == Some(limit) && !self.waits_for_notices(parent) {
             return Delivery::Held;
         }
         let parked = row.state == SessionState::Parked;
@@ -1017,6 +1017,12 @@ impl Inner {
             let mut entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.wakes(may_wake) => {
                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
+                    if steer.is_some() {
+                        // A second steer could end without an echo, too: a repeat waits for a turn.
+                        let (repeats, fresh) = entries.into_iter().partition(|e| e.retried);
+                        n.restore(repeats);
+                        entries = fresh;
+                    }
                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
                     if self.delivery.get().is_some() && steer.is_some() && entries.len() > limit {
                         n.restore(entries.split_off(limit));
@@ -1292,14 +1298,15 @@ impl Inner {
             _ if !started.swap(true, Ordering::AcqRel) => {
                 ReportSteerOutcome::Resolved(steer::Resolution::Released)
             }
-            Err(_) if method == steer::Method::CodexTransport => {
-                tracing::warn!(%parent, %turn, "Codex report steer not confirmed yet");
+            Err(_) => {
+                tracing::warn!(%parent, %turn, ?method, reports = ?report_ids(parent, &entries), "report steer not confirmed yet");
                 submission
                     .await
                     .unwrap_or(ReportSteerOutcome::Resolved(steer::Resolution::Unresolved))
             }
-            _ => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
+            Ok(Err(_)) => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
         };
+        tracing::info!(%parent, %turn, ?method, ?result, reports = ?report_ids(parent, &entries), "report steer settled");
         #[cfg(test)]
         self.gates.steer_answered.pause(parent).await;
         match result {
@@ -1327,7 +1334,12 @@ impl Inner {
                 if let Some(batch) = st.notices_in(parent, life) {
                     batch.retry_unconfirmed(entries);
                 } else {
-                    st.drop_reports(parent, entries);
+                    // The session ended meanwhile: the mark stays for its next open.
+                    let marked = |entry: NoticeEntry| NoticeEntry {
+                        retried: true,
+                        ..entry
+                    };
+                    st.drop_reports(parent, entries.into_iter().map(marked));
                 }
                 Delivery::Later
             }
@@ -1340,11 +1352,9 @@ impl Inner {
                 if let Some(stamp) = owner
                     && let Some(run) = st.runs.get_mut(&parent)
                 {
-                    let ids = entries.iter().map(NoticeEntry::key);
-                    if method == steer::Method::NativeWait {
-                        self.record_unresolved_steer(run, stamp, ids);
-                    } else if run.rec.generation == stamp.generation {
+                    if run.rec.generation == stamp.generation {
                         // Fleet can repeat this turn, so nothing ends the run here.
+                        let ids = entries.iter().map(NoticeEntry::key);
                         run.unresolved_delivery.extend(ids);
                     }
                     run.read_reports.extend(read.into_iter().flatten());
@@ -1353,57 +1363,6 @@ impl Inner {
                 Delivery::Fenced
             }
         }
-    }
-
-    pub(super) fn record_unresolved_steer(
-        self: &Arc<Self>,
-        run: &mut super::state::Run,
-        stamp: TurnStamp,
-        ids: impl IntoIterator<Item = (SessionId, u32)>,
-    ) {
-        if run.rec.generation != stamp.generation || run.turn_life != stamp.life || run.settling {
-            return;
-        }
-        run.unresolved_delivery.extend(ids);
-        if run.observed_turn() == Some(stamp) && run.delivery_teardown != Some(stamp) {
-            run.delivery_teardown = Some(stamp);
-            self.arm_delivery_teardown(run.rec.child, stamp);
-        }
-    }
-
-    fn arm_delivery_teardown(self: &Arc<Self>, parent: SessionId, stamp: TurnStamp) {
-        let inner = Arc::downgrade(self);
-        let shutdown = self.deps.shutdown.clone();
-        let deadline = tokio::time::Instant::now() + REPORT_WAIT_RECOVERY_GRACE;
-        tokio::spawn(async move {
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                () = tokio::time::sleep_until(deadline) => {}
-            }
-            let Some(inner) = inner.upgrade() else { return };
-            let claim_inner = Arc::clone(&inner);
-            let claim = Arc::new(move || {
-                claim_inner
-                    .state
-                    .lock()
-                    .runs
-                    .get(&parent)
-                    .is_some_and(|run| {
-                        !claim_inner.closing()
-                            && !run.settling
-                            && run.observed_turn() == Some(stamp)
-                            && run.delivery_teardown == Some(stamp)
-                    })
-            });
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                result = inner.sessions.end_report_wait(parent, stamp.turn, claim) => {
-                    if let Err(error) = result {
-                        tracing::debug!(%parent, %error, "report wait teardown did not confirm exit");
-                    }
-                }
-            }
-        });
     }
 
     /// Steers `entries` (rendered as `text`) into `parent`'s running turn.
