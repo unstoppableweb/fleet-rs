@@ -346,12 +346,14 @@ mode, with an open plan or question, at a usage limit, or when your session is p
 Then the line comes with the next turn from the person or with the next report. A stop or a restart
 of Fleet can lose it.
 
-**Lost follow-ups.** The same line comes when Fleet drops your `fleet_delegate_message` while it waits behind
-the run or for a slot: "Follow-up to <delegate> (<first words>) was not sent." It can come with the report of the
-run, or before it. Fleet sends nothing again by itself. Messages that waited together make one line with the first words of the first one. A delegate that
-was stopped or that failed takes no message: look at its state in `fleet_delegates` before you send it again.
-No line does not mean that the follow-up arrived. There is none when its start was refused or the run ended during
-that start, after a restart of Fleet, and when you stopped the delegate yourself (read `unsent_followups` in that answer).
+**Lost follow-ups.** The same line comes when Fleet drops your `fleet_delegate_message` that it still holds,
+behind the run or for a slot: "Follow-up to <delegate> (<first words>) was not sent." It can come with the report of
+the run, or before it. Fleet sends nothing again by itself. If more of your messages waited together, you get one line
+with the first words of the first one. You never read the words of another agent. The words are missing if your message is long and starts with a session ID. A delegate that was stopped or that
+failed takes no message: look at its state in `fleet_delegates` before you send it again.
+No line does not mean that the follow-up arrived. There is none when Fleet did not hold the text any more (it had its
+slot or was in its start), after a restart of Fleet, and when you stopped the delegate yourself (read
+`unsent_followups` in that answer).
 
 **If you are a delegate with an open run, you do not hear of a lost message.** Only your transcript has
 the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.

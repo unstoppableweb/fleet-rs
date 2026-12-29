@@ -802,10 +802,9 @@ impl Inner {
                 inner.persist.upsert(run.rec.clone());
                 st.release_slot(child);
                 st.mail_tries.entry(child).and_modify(|n| *n = 0);
-                let lost = retry_turn.then(|| st.take_followup(child)).flatten();
-                if let Some(lost @ (_, _, Some(authority))) = &lost {
+                if retry_turn && let Some((_, _, Some(authority))) = st.take_followup(child) {
                     inner.report_unsent(&st, child, &authority.followups);
-                    inner.tell_lost(&st, child, lost);
+                    inner.tell_lost(&st, child, &authority.senders);
                 }
                 if retry_turn && let Some(ended) = st.ends.get(&child) {
                     let outcome =
@@ -2804,18 +2803,17 @@ impl Inner {
         let mut followup = st.take_followup(child);
         if !can_follow || matches!(durability, SettlementState::Quarantined) {
             // Not at a shutdown: the next start tells the sender.
-            let lost = followup.take().filter(|_| !self.closing());
-            if let Some(lost @ (_, _, Some(authority))) = &lost {
+            if let Some((_, _, Some(authority))) = followup.take().filter(|_| !self.closing()) {
                 self.report_unsent(st, child, &authority.followups);
-                self.tell_lost(st, child, lost);
+                self.tell_lost(st, child, &authority.senders);
             }
         }
         let continues = followup.is_some();
         if !continues {
             // A follow-up in line, or with a slot and not sent yet, ends with its run.
-            if let Some(lost @ (_, _, Some(authority))) = &st.take_queued_message(child) {
-                self.fail_unsent(child, &authority.followups);
-                self.tell_lost(st, child, lost);
+            if let Some(job) = st.take_queued_message(child) {
+                self.fail_unsent(child, job.followups());
+                self.tell_lost(st, child, job.senders());
             }
             if let Some(run) = st.runs.get(&child)
                 && let Some((_, sender)) = &run.retry_sender

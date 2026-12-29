@@ -80,8 +80,8 @@ pub(crate) struct QueuedAuthority {
     pub(crate) processes: HarnessProcesses,
     /// Every session whose text is in the queued item: one, until messages
     /// from several senders are merged. Each one's current row floor counts
-    /// at delivery (see [`Reach::queued_sender_floor`]).
-    pub(crate) senders: Vec<SessionId>,
+    /// at delivery (see [`Reach::queued_sender_floor`]). With the first words of its own follow-up.
+    pub(crate) senders: Vec<(SessionId, String)>,
     pub(crate) followups: Vec<uuid::Uuid>,
 }
 
@@ -90,7 +90,7 @@ impl QueuedAuthority {
     /// authority: any one of them refused refuses the whole item.
     pub(crate) fn merge(&mut self, other: Self) {
         for sender in other.senders {
-            if !self.senders.contains(&sender) {
+            if !self.senders.iter().any(|(id, _)| *id == sender.0) {
                 self.senders.push(sender);
             }
         }
@@ -257,7 +257,7 @@ impl Reach {
         // Every sender whose text the item holds: the one it was queued
         // under and any merged in after it. A sender that is gone is `plan`.
         let mut floor = auth.floor;
-        for sender in std::iter::once(sender).chain(auth.senders.iter().copied()) {
+        for sender in std::iter::once(sender).chain(auth.senders.iter().map(|s| s.0)) {
             let Ok(row) = self.sessions.get(sender).await else {
                 return PermissionMode::Plan;
             };

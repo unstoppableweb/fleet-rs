@@ -1,7 +1,7 @@
 //! Controlling delegates and messaging peers: `fleet_delegate_message`,
 //! `fleet_delegate_stop`, `fleet_send_message`.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -30,7 +30,7 @@ use super::error::ToolError;
 use super::notice::mail_input;
 use super::settle::Outcome;
 use super::spawn::launch_ctx;
-use super::state::{Caps, Followup, Job, Mail, ResumeJob, Run, State};
+use super::state::{Caps, Job, Mail, ResumeJob, Run, State};
 use crate::error::{ServiceError, ServiceResult, UnsentCause};
 
 #[cfg(test)]
@@ -236,7 +236,7 @@ impl Inner {
             Some(crate::reach::QueuedAuthority {
                 floor,
                 processes: processes.clone(),
-                senders: vec![caller],
+                senders: vec![(caller, text[..cut_end(&text, 80)].to_owned())],
                 followups: Vec::new(),
             })
         } else {
@@ -611,26 +611,34 @@ impl Inner {
         st: &mut State,
         child: SessionId,
     ) -> bool {
-        if let Some(lost @ (_, _, Some(authority))) = &st.take_followup(child) {
+        if let Some((_, _, Some(authority))) = st.take_followup(child) {
             self.report_unsent(st, child, &authority.followups);
-            self.tell_lost(st, child, lost);
+            self.tell_lost(st, child, &authority.senders);
         }
         let queued = st.take_queued_message(child);
-        if let Some(lost @ (_, _, Some(authority))) = &queued {
-            self.report_unsent(st, child, &authority.followups);
-            self.tell_lost(st, child, lost);
+        if let Some(job) = &queued {
+            self.report_unsent(st, child, job.followups());
+            self.tell_lost(st, child, job.senders());
         }
         queued.is_some()
     }
 
-    /// Its agent reads that `child` did not get the text of a sender. No harness has the text. A
-    /// parent that stops `child` itself has it in the answer of that call.
-    pub(super) fn tell_lost(self: &Arc<Self>, st: &State, child: SessionId, lost: &Followup) {
-        if st.intents.get(&child).is_none_or(|stop| !stop.silent) {
-            let (sender, words) = (lost.0, &lost.1[..cut_end(&lost.1, 80)]);
-            let line = format!("Follow-up to {child} ({words}) was not sent.");
-            let inner = Arc::clone(self);
-            tokio::spawn(async move { inner.told(sender, line, true) });
+    /// The agent of each sender reads that `child` did not get its text. No harness has the text.
+    /// An agent whose stop runs has it in the answer of that call.
+    pub(super) fn tell_lost(
+        self: &Arc<Self>,
+        st: &State,
+        child: SessionId,
+        senders: &[(SessionId, String)],
+    ) {
+        let stops = (st.stop_answers.get(&child)).filter(|(answer, _)| answer.strong_count() > 0);
+        for (sender, words) in senders {
+            if stops.is_none_or(|(_, callers)| !callers.contains(sender)) {
+                let (inner, sender) = (Arc::clone(self), *sender);
+                let (open, close) = [(" (", ")"), ("", "")][usize::from(words.is_empty())];
+                let line = format!("Follow-up to {child}{open}{words}{close} was not sent.");
+                tokio::spawn(async move { inner.told(sender, line, true) });
+            }
         }
     }
 
@@ -640,7 +648,7 @@ impl Inner {
         if followups.is_empty() {
             return;
         }
-        if let Some(answer) = st.stop_answers.get(&child).and_then(Weak::upgrade) {
+        if let Some(answer) = (st.stop_answers.get(&child)).and_then(|a| a.0.upgrade()) {
             answer.lock().extend(followups);
         }
         tokio::spawn(fail_held(self.deps.store.clone(), followups.to_vec()));
@@ -680,7 +688,7 @@ impl Inner {
             return;
         }
         // Before the write: a stop that reads the store after it finds none.
-        let answer = (self.state.lock().stop_answers.get(&child)).and_then(Weak::upgrade);
+        let answer = (self.state.lock().stop_answers.get(&child)).and_then(|a| a.0.upgrade());
         if let Some(answer) = answer {
             answer.lock().extend(&held);
         }
@@ -1006,10 +1014,11 @@ impl Inner {
         let (was_queued, starting) = {
             let st = &mut *self.state.lock();
             st.stop_answers
-                .retain(|_, answer| answer.strong_count() > 0);
-            let answer = st.stop_answers.entry(child).or_default();
+                .retain(|_, (answer, _)| answer.strong_count() > 0);
+            let (answer, callers) = st.stop_answers.entry(child).or_default();
             unsent = answer.upgrade().unwrap_or_default();
             *answer = Arc::downgrade(&unsent);
+            callers.push(me.id);
             let queued = st
                 .runs
                 .get(&child)
@@ -1017,6 +1026,7 @@ impl Inner {
             let job = queued.then(|| st.take_queued(rec.root, child)).flatten();
             if let Some(job) = &job {
                 self.report_unsent(st, child, job.followups());
+                self.tell_lost(st, child, job.senders());
             }
             let taken = job.is_some();
             let waiting = st.runs.get(&child).is_some_and(|r| r.live_ticket.is_some());
@@ -1210,7 +1220,7 @@ impl Inner {
         let authority = crate::reach::QueuedAuthority {
             floor: mine,
             processes: processes.clone(),
-            senders: vec![caller],
+            senders: vec![(caller, String::new())],
             followups: Vec::new(),
         };
         let guard = self.peer_guard(caller, processes, to);

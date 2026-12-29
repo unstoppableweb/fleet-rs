@@ -298,7 +298,7 @@ impl Inner {
                 .floor
                 .unwrap_or(PermissionMode::Plan),
             processes,
-            senders: vec![parent.id],
+            senders: vec![(parent.id, String::new())],
             followups: Vec::new(),
         };
         self.ensure_tree(parent.root).await?;

@@ -219,6 +219,7 @@ pub(crate) struct ResumeJob {
 }
 
 pub(super) type RetrySender = (SessionId, QueuedAuthority);
+type StopAnswer = Weak<Mutex<Vec<Uuid>>>;
 
 #[derive(Clone)]
 pub(crate) struct CapacitySettings {
@@ -291,6 +292,14 @@ impl Job {
             Self::Person(_) | Self::Wake { .. } => None,
         };
         authority.map_or(&[], |authority| &authority.followups)
+    }
+
+    /// The senders of a follow-up, each with its own words.
+    pub(super) fn senders(&self) -> &[(SessionId, String)] {
+        match self {
+            Self::Resume(j) => j.authority.as_ref().map_or(&[], |auth| &auth.senders),
+            _ => &[],
+        }
     }
 
     /// Bytes of prompt or message text the job holds while it waits.
@@ -1542,8 +1551,8 @@ pub(crate) struct State {
     pub(crate) lives: u64,
     dropped_report_revision: u64,
     pub(crate) intents: HashMap<SessionId, StopIntent>,
-    /// The messages that a running `fleet_delegate_stop` took, for its answer.
-    pub(super) stop_answers: HashMap<SessionId, Weak<Mutex<Vec<Uuid>>>>,
+    /// The messages that a running `fleet_delegate_stop` took, for its answer, and its callers.
+    pub(super) stop_answers: HashMap<SessionId, (StopAnswer, Vec<SessionId>)>,
     /// Bytes of text held in queues (see the module docs). Only the methods
     /// below change it.
     pub(crate) queued_bytes: usize,
@@ -2317,7 +2326,7 @@ impl State {
     }
 
     /// Takes the message for `child` that waits in the queue of its tree, if any.
-    pub(super) fn take_queued_message(&mut self, child: SessionId) -> Option<Followup> {
+    pub(super) fn take_queued_message(&mut self, child: SessionId) -> Option<Job> {
         let root = self.runs.get(&child)?.rec.root;
         let queue = &mut self.trees.get_mut(&root)?.queue;
         let at = queue.iter().position(|job| {
@@ -2329,10 +2338,7 @@ impl State {
         if !queue.iter().any(|job| job.owner() == child) {
             self.set_waiting(child, None);
         }
-        match job {
-            Job::Resume(job) => Some((job.from, job.text, job.authority)),
-            _ => None,
-        }
+        Some(job)
     }
 
     // ---- follow-ups held behind a run ------------------------------------------
