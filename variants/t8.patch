@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 8acd508fa..e0e14bdb1 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -996,7 +996,7 @@ impl Inner {
+         let left = |note: &StopIntent| note.calls.as_ref().map(Arc::strong_count) == Some(1);
+         // The end of the session still reads the note.
+         let ends =
+-            st.ends.contains_key(&child) || self.sessions.activity(child) == Activity::Settling;
++            st.ends.contains_key(&child);
+         if ends || !st.intents.get(&child).is_some_and(left) {
+             return;
+         }

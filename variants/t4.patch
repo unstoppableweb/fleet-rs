@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 8acd508fa..63b08a570 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -993,7 +993,7 @@ impl Inner {
+     /// on, and asks for what the note held back.
+     pub(super) fn stop_over(self: &Arc<Self>, child: SessionId) {
+         let mut st = self.state.lock();
+-        let left = |note: &StopIntent| note.calls.as_ref().map(Arc::strong_count) == Some(1);
++        let left = |note: &StopIntent| note.calls.as_ref().map(Arc::strong_count) >= Some(1);
+         // The end of the session still reads the note.
+         let ends =
+             st.ends.contains_key(&child) || self.sessions.activity(child) == Activity::Settling;

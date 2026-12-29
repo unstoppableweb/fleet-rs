@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 8acd508fa..dc39319b2 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -89,7 +89,7 @@ impl<'a> StopCall<'a> {
+         let calls = calls.unwrap_or_default();
+         st.note_intent(child, "stopped_by_parent", silent);
+         if let Some(note) = st.intents.get_mut(&child) {
+-            note.calls = Some(Arc::clone(&calls));
++            note.calls = None;
+         }
+         Self(inner, child, calls)
+     }

@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 8acd508fa..4853aa6ff 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -1000,7 +1000,6 @@ impl Inner {
+         if ends || !st.intents.get(&child).is_some_and(left) {
+             return;
+         }
+-        st.intents.remove(&child);
+         self.reconcile_parent_wait_locked(&mut st, child);
+         drop(st);
+         self.resume_held(child);
