@@ -194,9 +194,9 @@ pub enum HarnessEvent {
     /// (`TurnInput::meta`), sent only on the harness protocol's own proof:
     /// it took exactly that input (`item`: its own user item for it), or
     /// said it did not (`None`: refused, cancelled before delivery, or an
-    /// error answer). Order, queueing or timing are never proof. Only a
-    /// proven, taken input enters fleet's send record, the user side a
-    /// harness handoff replays.
+    /// error answer before any work on it). Order, queueing or timing are
+    /// never proof. Only a proven, taken input enters fleet's send record,
+    /// the user side a harness handoff replays.
     InputSettled {
         /// The echo id the daemon gave the input.
         echo: fleet_core::ItemId,

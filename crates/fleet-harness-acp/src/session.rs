@@ -8619,6 +8619,8 @@ impl Actor {
     ) -> Flow {
         // Only the response to this sequence can settle this input.
         let lost = prompt_transport_lost(&result);
+        // An error after the agent worked on the prompt is no refusal.
+        let mut taken = result.is_ok();
         if sequence == first_sequence {
             let auth = matches!(&result, Err(err) if err.code == ErrorCode::AUTH_REQUIRED);
             let mut turns = self.shared.turns.lock();
@@ -8634,6 +8636,7 @@ impl Actor {
                 };
                 let id = active.id;
                 turns.record_start(id, verdict);
+                taken |= turns.start_verdict == Some((id, StartVerdict::Taken));
             }
         }
         if let Some(at) = self.awaiting_response.iter().position(|waiting| {
@@ -8662,7 +8665,7 @@ impl Actor {
             } else {
                 HarnessEvent::InputSettled {
                     echo,
-                    item: result.is_ok().then_some(echo),
+                    item: taken.then_some(echo),
                 }
             };
             if self.sink.send(receipt).await.is_err() {

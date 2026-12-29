@@ -3218,8 +3218,9 @@ that harness is gone or at its usage limit and costs no model call.
   written only on the harness protocol's proof that it took exactly that
   input (`HarnessEvent::InputSettled`: Codex's echo of the
   `clientUserMessageId` fleet sent, Claude's `result` listing the input's
-  uuid, ACP's response to that prompt unless cancelled), naming the
-  harness's own user item for it; without proof (refused, cancelled,
+  uuid, ACP's response to that prompt unless cancelled, or an ACP error after
+  the agent worked on it), naming the harness's own user item for it;
+  without proof (refused, cancelled,
   failed, suppressed, or none within 30 minutes) nothing is recorded. A row holds
   each block's origin
   (`TurnInput::origins`, set inside the daemon on every send path and never
@@ -11070,7 +11071,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     an adapter refuses before it submits. ACP keeps the mail
     prefix claimed after local enqueue, including mail riding another turn.
     The matching provider receipt consumes the prefix on acceptance or releases
-    it in queue order on refusal. A refusal holds the queue through automatic
+    it in queue order on refusal. An error answer is a refusal only when the agent
+    showed no work on that prompt before it (text, a tool, a plan, a permission
+    request or a question). After work the message counts as delivered, as on
+    Claude and Codex. A refusal holds the queue through automatic
     idle wakes until new mail arrives or a person starts a turn. Transport loss,
     exit without a receipt, and a cancelled prompt (including an error in
     reply to cancellation) retire the uncertain prefix. Unsent tail mail stays
