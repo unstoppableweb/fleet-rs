@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -3623,7 +3623,7 @@
+             // can obscure a local refusal or cause a deferred restart.
+             let prepared = if capacity_retry {
+                 super::PreparedTurn::unchanged(input)
+-            } else if held_first {
++            } else if held_first && !scheduled {
+                 self.env
+                     .prepare_restart_turn(self.id, input, self.live.autonomy().ceiling)
+             } else {

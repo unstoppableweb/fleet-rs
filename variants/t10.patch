@@ -1,0 +1,19 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1292,13 +1292,13 @@
+             _ if !started.swap(true, Ordering::AcqRel) => {
+                 ReportSteerOutcome::Resolved(steer::Resolution::Released)
+             }
+-            Err(_) => {
++            Err(_) if method == steer::Method::CodexTransport => {
+                 tracing::warn!(%parent, %turn, ?method, reports = ?report_ids(parent, &entries), "report steer not confirmed yet");
+                 submission
+                     .await
+                     .unwrap_or(ReportSteerOutcome::Resolved(steer::Resolution::Unresolved))
+             }
+-            Ok(Err(_)) => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
++            _ => ReportSteerOutcome::Resolved(steer::Resolution::Unresolved),
+         };
+         tracing::info!(%parent, %turn, ?method, ?result, reports = ?report_ids(parent, &entries), "report steer settled");
+         #[cfg(test)]

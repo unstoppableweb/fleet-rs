@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 6884958..20c0877 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -3613,7 +3613,7 @@ fn durable_entry(generation: &Generation) -> Option<NoticeEntry> {
+         .iter()
+         .find(|item| item.generation == record.generation)?;
+     let mut entry = recovered_entry(record, result);
+-    entry.retried = generation.repeat;
++    entry.retried = false;
+     Some(entry)
+ }
+ 

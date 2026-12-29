@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/steer.rs b/crates/fleet-store/src/broker_delivery/steer.rs
+index 388af88..ed3dc28 100644
+--- a/crates/fleet-store/src/broker_delivery/steer.rs
++++ b/crates/fleet-store/src/broker_delivery/steer.rs
+@@ -394,7 +394,7 @@ fn resolve(conn: &Connection, id: Identity, verdict: Verdict) -> Result<()> {
+     }
+     require_phase(conn, id, expected)?;
+     // Reports that may have arrived keep their rows: no steer takes them a second time.
+-    let keep = next == "unresolved" || verdict == Verdict::CodexEndedWithoutEcho;
++    let keep = next == "unresolved";
+     transition(conn, id.operation, next, keep)
+ }
+ 

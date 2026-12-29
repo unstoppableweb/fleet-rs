@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-store/src/broker_delivery/steer.rs b/crates/fleet-store/src/broker_delivery/steer.rs
+--- a/crates/fleet-store/src/broker_delivery/steer.rs
++++ b/crates/fleet-store/src/broker_delivery/steer.rs
+@@ -385,7 +385,9 @@
+         Verdict::CodexTransportNotReached if id.method == Method::CodexTransport => {
+             ("submitted", "released")
+         }
+-        Verdict::CodexEndedWithoutEcho => ("submitted", "released"),
++        Verdict::CodexEndedWithoutEcho if id.method == Method::CodexTransport => {
++            ("submitted", "released")
++        }
+         Verdict::Unresolved => ("submitted", "unresolved"),
+         _ => return Err(refused("steer verdict does not match adapter")),
+     };

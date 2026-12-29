@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery.rs b/crates/fleet-store/src/broker_delivery.rs
+index c57ac0a..b17b5b7 100644
+--- a/crates/fleet-store/src/broker_delivery.rs
++++ b/crates/fleet-store/src/broker_delivery.rs
+@@ -1512,7 +1512,7 @@ fn accept(
+          WHERE parent_id = ?1 AND child_id = ?2 AND generation = ?3
+            AND report = 1 AND accepted_by IS NULL
+            AND NOT EXISTS (SELECT 1 FROM broker_delivery_steer_reports AS fence
+-               WHERE fence.parent_id = ?1 AND fence.child_id = ?2 AND fence.generation = ?3 AND (SELECT phase FROM broker_delivery_steers WHERE operation = fence.operation) <> 'released'
++               WHERE fence.parent_id = ?1 AND fence.child_id = ?2 AND fence.generation = ?3
+                  AND NOT (?5 AND fence.operation = ?4))",
+     )?;
+     for id in &acceptance.reports {

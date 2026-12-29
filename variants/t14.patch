@@ -1,0 +1,20 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 59d1362..52246d4 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -2425,7 +2425,6 @@ impl TurnClaim for Claim {
+             let mail = self.mail_attempt.clone();
+             let notice = self.sender_releases && !inner.waits_for_notices(parent);
+             let lost = self.lost;
+-            let own = self.sender_releases;
+             let verdict = cutover::commit_owned_input_with_fence(
+                 &self.inner.deps.store,
+                 operation,
+@@ -2440,7 +2439,6 @@ impl TurnClaim for Claim {
+                     let may_wake = |row: Session| inner.state.lock().line_may_wake(&row);
+                     !cancel.is_cancelled()
+                         && !inner.closing()
+-                        && (!own || !inner.sessions.limited(parent))
+                         && (!notice || inner.sessions.live_row(parent).is_none_or(free))
+                         && (!lost || inner.sessions.live_row(parent).is_some_and(may_wake))
+                         && match &mail {
