@@ -6171,6 +6171,26 @@ async fn forced_worktree_removal_releases_peer_mail_capacity() {
     rig.kernel.shutdown().await;
 }
 
+/// The caller counts with the lowest mode, and the parked recipient has a higher one.
+#[tokio::test]
+async fn a_refused_forced_removal_keeps_waiting_mail() {
+    let (rig, sender, recipient) = removal_mail_rig().await;
+    assert!(!send_removal_mail(&rig, sender, recipient).await.is_error);
+    let (ctx, id) = (RequestCtx::internal(), rig.worktree);
+    let body = RequestBody::RemoveWorktree { id, force: true };
+    let caller = crate::ctx::Caller::Unverified {
+        conflicting_session_evidence: true,
+    };
+    let kernel = &rig.kernel;
+    let removal = kernel.handle_with_create_id(&ctx, body, None, Some(&caller), None);
+    let refused = removal.await.unwrap_err();
+    assert_eq!(refused.code, fleet_protocol::ErrorCode::Unauthorized);
+    rig.person_writes(recipient, "go on").await;
+    let texts = rig.user_texts(recipient).await;
+    assert!(texts.last().unwrap().contains("held note"));
+    rig.kernel.shutdown().await;
+}
+
 /// A message waits when the worktree of its recipient goes away: its sender is told one time.
 #[cfg(feature = "test-support")]
 async fn the_worktree_goes(way: &str) {
@@ -9066,7 +9086,7 @@ async fn stop_tree_with_rowless_launch(
         let worktree = rig.worktree;
         let plain = tokio::spawn(async move {
             if force {
-                sessions.stop_in_worktree(worktree).await.map(|_| ())
+                sessions.stop_in_worktree(worktree, None).await.map(|_| ())
             } else {
                 sessions.stop(root).await
             }
@@ -14008,7 +14028,7 @@ async fn cutover_tree_stop_ends_a_start_that_began_while_its_root_closed() {
             seen.await.unwrap();
             let go = force.then_some(go);
             if force {
-                tokio::spawn(async move { other.stop_in_worktree(worktree).await });
+                tokio::spawn(async move { other.stop_in_worktree(worktree, None).await });
             }
             closing.await.unwrap();
             drop(go);
@@ -31858,6 +31878,68 @@ async fn a_refused_stop_starts_a_follow_up_that_the_person_held_back() {
     })
     .await;
     assert_eq!(rig.user_texts(child).await.len(), 2);
+    rig.kernel.shutdown().await;
+}
+
+/// A tree stop ends the last delegate of an idle one in silence, and the harness of the idle one
+/// refuses its close. Its agent has a newer answer, so the store refuses the end with the older
+/// one. The look, a next turn without an answer or a park comes before Fleet uses that refusal, or
+/// after it. The run always ends: with the newer answer, or when its hour is over.
+#[tokio::test]
+async fn the_silent_end_of_the_last_delegate_does_not_bring_an_older_answer() {
+    for case in ["the look", "no answer", "a park"] {
+        for refused_first in [true, false] {
+            eprintln!("case: {case}, the refusal comes first: {refused_first}");
+            mail_step(case, Box::pin(silent_last_end(case, refused_first))).await;
+        }
+    }
+}
+
+async fn silent_last_end(case: &str, refused_first: bool) {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    let child = rig.idle_waiting_delegate(root).await;
+    let gates = &rig.inner().gates;
+    let mut quiet = own_turn(&rig, child, "own answer").await;
+    let (refused, verdict) = gates.settlement_receipt_ready.arm(child);
+    *refusal.lock() = Some(child);
+    let stop = Box::pin(rig.kernel.sessions.stop_scoped(root, StopScope::Tree));
+    let error = stop.await.unwrap_err().message;
+    assert!(error.contains("close not accepted"), "{error}");
+    mail_step("the refusal", refused).await.unwrap();
+    let mut verdict = Some(verdict);
+    if refused_first {
+        drop(verdict.take());
+        waits_again(&rig, child).await;
+    }
+    match case {
+        "the look" if refused_first => {}
+        "the look" => {
+            // This look meets the end on its way. The refusal brings the next one.
+            assert!(quiet_time_ends_run(&rig, child, quiet).await);
+            let (over, look) = gates.own_turn_asks.arm(child);
+            quiet = (tokio::time::Instant::now(), over, look);
+        }
+        "no answer" => {
+            let cut = fleet_core::event::TurnOutcome::Interrupted;
+            quiet = end_own_turn(&rig, child, "half", cut).await;
+        }
+        _ => rig.kernel.sessions.park(child).await.unwrap(),
+    }
+    if !refused_first {
+        drop(verdict);
+        waits_again(&rig, child).await;
+    }
+    if case == "the look" {
+        assert!(quiet_time_ends_run(&rig, child, quiet).await);
+        let results = settled_record(&rig, root, child).await.results;
+        assert_eq!((results.len(), &*results[0].excerpt), (1, "own answer"));
+    } else {
+        expire_background(&rig, child);
+        check_timeout(&rig, root, child).await;
+    }
     rig.kernel.shutdown().await;
 }
 

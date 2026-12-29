@@ -248,9 +248,17 @@ impl Inner {
         const MAX_SKIPPED: usize = 8;
         let mut skip = HashSet::new();
         loop {
-            let Some((claim, row)) =
-                self.claim_reuse(req.worktree, Some(req.project), req.force, false, &skip)?
-            else {
+            let found =
+                self.claim_reuse(req.worktree, Some(req.project), req.force, false, &skip)?;
+            if req.force && req.worktree.is_none() {
+                let path = found.map(|(_, row)| row.path.display().to_string());
+                let path = path.as_deref().unwrap_or("no folder");
+                return Err(ServiceError::invalid(format!(
+                    "a forced reuse needs a named worktree. Without a name it takes the one that \
+                     was recycled last: {path}. Nothing changed"
+                )));
+            }
+            let Some((claim, row)) = found else {
                 return Ok(None);
             };
             if req.force {

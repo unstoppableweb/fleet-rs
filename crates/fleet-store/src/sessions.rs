@@ -185,6 +185,17 @@ pub fn list(conn: &Connection, filter: &SessionFilter, page: &Page) -> Result<Pa
     }
 }
 
+/// Every session of `worktree`, in any state and also hidden: bound to it, or started by
+/// directory in its checkout (`$.checkout`, only on rows without a worktree).
+pub fn in_worktree(conn: &Connection, worktree: WorktreeId) -> Result<Vec<SessionId>> {
+    let sql = "SELECT id FROM sessions WHERE worktree_id = ?1 UNION ALL SELECT id FROM sessions \
+        WHERE worktree_id IS NULL AND json_extract(data, '$.checkout') = ?2";
+    let params = vec![blob(worktree.as_bytes()), worktree.to_string().into()];
+    query_rows(conn, sql, params, |row| {
+        Ok(SessionId::from_uuid(row.get(0)?))
+    })
+}
+
 /// A session found below a root by [`descendants`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeNode {
