@@ -7291,7 +7291,7 @@ async fn only_an_echo_with_the_sent_client_id_settles_an_input() {
     server.send(echo("u0", "go", Some(turn.to_string()))).await;
     let mut items = std::collections::HashMap::new();
     let mut settled = Vec::new();
-    while settled.len() < 3 || !["u0", "u1", "u2"].iter().all(|n| items.contains_key(*n)) {
+    while settled.len() < 4 || !["u0", "u1", "u2"].iter().all(|n| items.contains_key(*n)) {
         match next_any(&mut o.events).await {
             HarnessEvent::InputSettled { echo, item } => settled.push((echo, item)),
             HarnessEvent::Event(EventKind::ItemUpserted { item }) => {
@@ -7302,6 +7302,9 @@ async fn only_an_echo_with_the_sent_client_id_settles_an_input() {
             _ => {}
         }
     }
+    // The answer to the refused one and the echoes come on two ways.
+    let at = settled.iter().position(|s| *s == (refused, None));
+    settled.remove(at.unwrap());
     let item = |native: &str| items.get(native).copied();
     assert_eq!(
         settled,
@@ -7312,7 +7315,7 @@ async fn only_an_echo_with_the_sent_client_id_settles_an_input() {
         ]
     );
     assert!(settled.iter().all(|(_, item)| item.is_some()));
-    // Nothing more: the suppressed and the refused steer stay unproven.
+    // Nothing more: the suppressed steer stays unproven.
     server
         .send(turn_notice("turn/completed", "th-1", "completed"))
         .await;
@@ -7321,6 +7324,41 @@ async fn only_an_echo_with_the_sent_client_id_settles_an_input() {
             !matches!(event, HarnessEvent::InputSettled { .. }),
             "{event:?}"
         );
+    }
+}
+
+/// Codex refuses a steer because its turn has just ended, or it does not answer.
+#[tokio::test(start_paused = true)]
+async fn a_steer_that_fails_after_it_went_out_is_reported() {
+    use fleet_core::ItemId;
+    use fleet_harness::HarnessEvent::{InputDeliveryUnknown, InputSettled};
+    for refused in [true, false] {
+        let mut rig = rig(CodexConfig {
+            request_timeout: Duration::from_secs(1),
+            ..test_config()
+        });
+        let mut server = None;
+        let mut o = rig.open(&mut server, spec(), "th-1").await;
+        let server = server.as_mut().unwrap();
+        let _ = start_turn(&o, server, "go").await;
+        let (echo, mut input) = (ItemId::new(), TurnInput::text("steer"));
+        input.meta.set_echo(echo);
+        o.session.steer(input).await.unwrap();
+        let request = server.expect("turn/steer").await;
+        let mut lost = InputDeliveryUnknown {
+            echo,
+            cancelled: false,
+        };
+        if refused {
+            let end = turn_notice("turn/completed", "th-1", "completed");
+            server.send(end).await;
+            until_turn_end(&mut o.events).await;
+            let error = json!({"code": -32600, "message": "no active turn to steer"});
+            let answer = json!({"id": request["id"], "error": error});
+            server.send(answer).await;
+            lost = InputSettled { echo, item: None };
+        }
+        while next_any(&mut o.events).await != lost {}
     }
 }
 

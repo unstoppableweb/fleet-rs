@@ -1928,13 +1928,20 @@ daemon restart without a persisted counter or deleted-child records.
     turn running starts that next turn at once, and `cancelled` (after an
     interrupt, which sends `cancel_queued` only while a steer is unproven and
     not reported `completed`: it also drops the CLI's own task notices) drops
-    it with a stored notice that has its sender's first words. A close sends the interrupt with `cancel_queued` when
+    it. A close sends the interrupt with `cancel_queued` when
     a turn runs or an input is unproven, and a Stop always does, so no waiting
     message starts a turn after a Stop (a CLI without
     `interrupt_cancel_queued_v1` ignores it). While it closes, the adapter
-    still reads `cancelled` and a `result`'s list; an unproven steer, and a
-    prompt last reported `queued`, get the notice `delivery_unknown` at the
-    exit. At most 8 wait at once.
+    still reads `cancelled` and a `result`'s list; a prompt last reported
+    `queued` gets the notice `delivery_unknown` at the exit. At most 8 wait at once.
+  - *A lost steer.* The session actor keeps each steer of every harness, at most
+    64, until the harness proves it (`InputSettled`). It tells a loss one time, in
+    one place (`lose_steers`): `steer_dropped` after a refusal or a cancel, and
+    `delivery_unknown` ("may have arrived") after `InputDeliveryUnknown`, at the
+    exit, and for the oldest one over the limit. A sender that reads "not sent"
+    gets no notice. The text is as for a held message: whole for a person if the
+    chat does not show it, else the first words. A session that sent the steer gets
+    its own notice. Fleet never sends a steer again.
 - **Delegation** — parent/child link + run record, keyed by the child's
   session id (allocated when the delegation is accepted, so a queued one has
   an id before its session exists): `{child, parent, root, depth, generation,

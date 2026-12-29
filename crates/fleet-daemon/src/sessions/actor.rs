@@ -1499,6 +1499,7 @@ pub(super) struct Actor {
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
     held_text: std::collections::HashMap<TurnId, held_input::HeldText>,
+    open_steers: Vec<held_input::OpenSteer>,
     accepted_start: Option<(TurnId, bool)>,
     /// Why the agent never got the saved input of the present start.
     refused_input: Option<ServiceError>,
@@ -1822,6 +1823,7 @@ impl Actor {
             held_input: None,
             held_start: None,
             held_text: std::collections::HashMap::new(),
+            open_steers: Vec::new(),
             accepted_start: None,
             refused_input: None,
             prior_last_turn: None,
@@ -6743,6 +6745,7 @@ impl Actor {
             let mut input = input.clone();
             let echo = ItemId::new();
             input.meta.set_echo(echo);
+            self.open_steer(echo, provenance, &input).await;
             if let Some(turn) = self
                 .turn
                 .as_ref()
@@ -6792,6 +6795,7 @@ impl Actor {
             if steered.is_err() && !unknown {
                 self.forget_echo(echo);
             }
+            self.answer_steer(echo, steered.is_ok()).await;
             let ended = turn.filter(|turn| !self.has_turn(*turn));
             // Nothing went out, so the history of the turn stays complete.
             let unsent = acp && refused || matches!(steered, Err(HarnessError::NotDispatched(_)));
@@ -8574,6 +8578,11 @@ impl Actor {
                     MailVerdict::Refused
                 };
                 self.on_acp_mail_receipt(echo, verdict);
+                if item.is_none() {
+                    self.lose_steers(false, Some(echo)).await;
+                }
+                self.open_steers
+                    .retain(|s| item.is_none() || s.echo != echo);
                 let late_echo = Box::pin(self.on_input_settled(echo, item)).await;
                 if let Some(id) = item {
                     let unsourced = self.unsourced.iter().position(|i| *i == id);
@@ -8589,6 +8598,7 @@ impl Actor {
                 }
             }
             HarnessEvent::InputDeliveryUnknown { echo, cancelled } => {
+                self.lose_steers(true, Some(echo)).await;
                 if cancelled {
                     self.on_acp_mail_receipt(echo, MailVerdict::Cancelled);
                     Box::pin(self.on_input_settled(echo, None)).await;
@@ -12065,6 +12075,8 @@ impl Actor {
         if let Some((turn, true)) = self.accepted_start.take() {
             Box::pin(self.settle_held_start(turn)).await;
         }
+        // No word on them can come any more.
+        self.lose_steers(true, None).await;
         // Whatever the harness said last must reach the store before the
         // session leaves the live set.
         self.flush_items().await;
@@ -12845,9 +12857,7 @@ impl Actor {
                 ..
             }
         ) {
-            if let Some(turn) = item.turn.filter(|_| self.prompt_marks.is_prompt(&item)) {
-                self.held_input_in_chat(turn);
-            }
+            self.message_in_chat(&item);
             item.source = self.source_of_echo(item.id);
             self.unsourced.retain(|id| *id != item.id);
             if item.source.is_none() {
