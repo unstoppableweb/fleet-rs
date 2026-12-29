@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-store/src/broker_delivery/ownership/end.rs b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+index d24df797d..06262618d 100644
+--- a/crates/fleet-store/src/broker_delivery/ownership/end.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+@@ -290,7 +290,7 @@ pub(in crate::broker_delivery) fn apply(
+             .prepare_cached(
+                 "SELECT operation_id BETWEEN ?1 AND ?3 FROM broker_delivery_owner_operations
+                  WHERE session_id = ?2 AND session_incarnation = ?4 AND kind = 'provider_fence'
+-                 ORDER BY sequence DESC LIMIT 1",
++                 ORDER BY sequence LIMIT 1",
+             )?
+             .query_row(
+                 params![

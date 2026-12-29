@@ -1,0 +1,60 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 4b389dedd..bf2aefab9 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -712,8 +712,6 @@ impl Inner {
+         });
+         run.retry_wait.clone_from(&retry_wait);
+         if outcome.status == DelegationStatus::Completed {
+-            // A later turn of the agent refuses the end with this answer, as after a look.
+-            outcome.since = Some(Uuid::now_v7());
+             run.retries = 0;
+             run.capacity_progress = None;
+         }
+@@ -1153,6 +1151,7 @@ impl Inner {
+                 outcome.status != DelegationStatus::Completed
+                     || run.observed_turn() != Some(*stamp)
+                     || stamp.generation != run.rec.generation
++                    || run.answer.is_some_and(|item| outcome.item != Some(item))
+             })
+         {
+             return;
+diff --git a/crates/fleet-store/src/broker_delivery/ownership/end.rs b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+index d24df797d..acb4b3094 100644
+--- a/crates/fleet-store/src/broker_delivery/ownership/end.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+@@ -281,28 +281,21 @@ pub(in crate::broker_delivery) fn apply(
+         && wait_expiry(conn, end.session, current)?.is_some_and(|expiry| expiry.released_only);
+     // The IDs of one process grow: a turn of the agent since this end began refuses it, also when
+     // that turn is over. An ID above a new one is of a process before the clock was set back.
+-    // The newest mark of the session is enough: the marks of a session stand in their order.
++    // The plus sign keeps the search on the few newest IDs.
+     if previous_wait.is_some()
+         && current.phase == OwnerPhase::Waiting
+         && matches!(&end.disposition, EndDisposition::Settle { record, .. }
+             if record.status == DelegationStatus::Completed)
+         && conn
+             .prepare_cached(
+-                "SELECT operation_id BETWEEN ?1 AND ?3 FROM broker_delivery_owner_operations
+-                 WHERE session_id = ?2 AND session_incarnation = ?4 AND kind = 'provider_fence'
+-                 ORDER BY sequence DESC LIMIT 1",
++                "SELECT EXISTS (SELECT 1 FROM broker_delivery_owner_operations
++                 WHERE operation_id BETWEEN ?1 AND ?3
++                   AND +session_id = ?2 AND kind = 'provider_fence')",
+             )?
+             .query_row(
+-                params![
+-                    end.operation,
+-                    end.session.as_uuid(),
+-                    Uuid::now_v7(),
+-                    owner.incarnation
+-                ],
++                params![end.operation, end.session.as_uuid(), Uuid::now_v7()],
+                 |row| row.get(0),
+-            )
+-            .optional()?
+-            .unwrap_or(false)
++            )?
+     {
+         return Err(refused("provider_turn_busy"));
+     }
