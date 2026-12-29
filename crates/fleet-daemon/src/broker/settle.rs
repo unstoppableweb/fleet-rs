@@ -2455,6 +2455,9 @@ impl Inner {
                     {
                         entry.timing = ReportTiming::Queued(finished);
                     }
+                    if entry.retried {
+                        entry.hold = Hold::ForPerson;
+                    }
                     Some(entry)
                 });
                 break (st, entry);
@@ -3669,7 +3672,9 @@ fn durable_entry(generation: &Generation) -> Option<NoticeEntry> {
         .results
         .iter()
         .find(|item| item.generation == record.generation)?;
-    Some(recovered_entry(record, result))
+    let mut entry = recovered_entry(record, result);
+    entry.retried = generation.repeat;
+    Some(entry)
 }
 
 fn recovered_entry(rec: &Delegation, result: &DelegationResult) -> NoticeEntry {

@@ -199,13 +199,17 @@ Outcomes are `report_unread`, `report_accepted`, `delivery_unknown`, `requires_n
 `delivery_unresolved`, or `storage_error`. Unread includes held reports. Accepted means the
 report is stored on a turn, not necessarily read by the agent. Use the row's `child` and
 `generation` with `fleet_delegate_output` to read that result.
-A storage error means no settlement report committed for that generation. An unresolved
-delivery is not retried. Inspection does not accept a report or change its wake.
+A storage error means no settlement report committed for that generation. Fleet can add a report to a running turn. If that turn ends and
+Fleet has no proof that the agent read the report, it stays unread and comes one more time, in a
+later turn, after the line `This result may have reached you before`. An accepted report does not
+come again. `delivery_unresolved` stays after a Stop, a restart or an exit without proof,
+and is not retried.
+Inspection does not accept a report or change its wake.
 A final completed turn keeps `completed` and its answer. If Fleet could not confirm
 a child report, the notice and `unconfirmed_children` in the output name the child,
 unless the delegate read that result with `fleet_delegate_output`. They name at most
 eight children; `fleet_delegates` with `status: delivery` lists all. A failed reopen, a wait that ends without a
-completed turn, or a session that Fleet ends during a report wait gives `failed (resume_failed)`.
+completed turn, or a restart while a child report was not confirmed gives `failed (resume_failed)`.
 Its transcript can hold an answer: look there before you start the work again.
 
 Rows in the other views carry `status`
