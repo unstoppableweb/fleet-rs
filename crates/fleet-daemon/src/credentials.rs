@@ -299,6 +299,8 @@ const fn missing_start_liveness(exists: Option<bool>) -> Liveness {
 #[derive(Debug)]
 struct ProcessFloor {
     mode: PermissionMode,
+    /// Started this history. After a prune, a new binding starts another one.
+    first_binding: u64,
     last_binding: u64,
 }
 
@@ -532,6 +534,7 @@ impl Credentials {
             .entry(identity)
             .or_insert(ProcessFloor {
                 mode: floor,
+                first_binding: generation,
                 last_binding: generation,
             });
         sticky.last_binding = generation;
@@ -574,20 +577,26 @@ impl Credentials {
 
     /// Probes without the lock, then checks the binding generation again.
     /// Only a confirmed exit can remove a previously recorded generation.
+    /// A session that joins the same running process says nothing new about it.
     fn probed_process(
         &self,
         identity: ProcessIdentity,
     ) -> (parking_lot::MutexGuard<'_, Inner>, Liveness) {
         let binding = self.inner.lock().last_binding(identity);
-        let status = (self.probe)(identity);
+        let os = (self.probe)(identity);
         let mut inner = self.inner.lock();
-        match inner.last_binding(identity) {
-            None if binding.is_some() => return (inner, Liveness::Gone),
-            Some(current) if Some(current) != binding => return (inner, Liveness::Unknown),
-            _ => {}
-        }
+        let now = inner.process_floors.get(&identity);
+        let (status, reason) = match now.map(|floor| (floor.first_binding, floor.last_binding)) {
+            None if binding.is_some() => (Liveness::Gone, "gone"),
+            Some((first, _)) if os == Liveness::Current && Some(first) <= binding => (os, ""),
+            Some((first, _)) if Some(first) > binding => (Liveness::Unknown, "reused"),
+            Some((_, last)) if Some(last) != binding => (Liveness::Unknown, "changed"),
+            _ => (os, "no answer"),
+        };
         if status == Liveness::Gone {
             inner.prune(identity);
+        } else if status == Liveness::Unknown && now.is_some() {
+            tracing::warn!(target: "fleet::audit", reason, "could not check a process");
         }
         (inner, status)
     }
@@ -1183,6 +1192,32 @@ mod tests {
         );
         assert_eq!(result.0, Liveness::Unknown);
         assert_eq!(registry.recorded_floor(identity), Some(PermissionMode::Ask));
+    }
+
+    #[test]
+    fn only_a_restarted_history_makes_a_running_process_unknown() {
+        use Liveness::{Current, Gone};
+        use PermissionMode::{Ask, FullAccess, Plan};
+
+        let identity = current_process();
+        let registry = Credentials::new();
+        let bind = |mode| registry.register_process(identity, SessionId::new(), mode);
+        let floor = || registry.process_authority(identity).map(|(_, floor)| floor);
+        let parent = bind(FullAccess);
+        for joins in [FullAccess, Ask] {
+            let seen = during_probe(Current, floor, || drop(bind(joins)));
+            assert_eq!(seen, Some(joins));
+        }
+        drop(parent);
+
+        // The process ends and its ID is bound again: the Ask floor is lost.
+        let reuse = || {
+            super::DURING_LIVENESS.sync_scope(Box::new(|| Gone), || registry.sweep_exited());
+            drop(bind(FullAccess));
+        };
+        for os in [Current, Gone] {
+            assert_eq!(during_probe(os, floor, reuse), Some(Plan));
+        }
     }
 
     #[test]

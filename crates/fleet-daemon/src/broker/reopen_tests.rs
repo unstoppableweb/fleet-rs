@@ -18797,6 +18797,35 @@ async fn a_refused_delegate_open_reports_its_reason() {
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_refusal_says_that_the_process_could_not_be_checked() {
+    use crate::credentials::{DURING_LIVENESS, Liveness};
+    let (rig, parent) = delegate_open_fixture(Some(PermissionMode::FullAccess)).await;
+    let inner = rig.inner();
+    for (sender, unresolved, os) in [
+        (parent, false, Liveness::Unknown),
+        (parent, true, Liveness::Current),
+        (SessionId::new(), false, Liveness::Current),
+    ] {
+        let authority = crate::reach::QueuedAuthority {
+            floor: PermissionMode::FullAccess,
+            processes: own_process(unresolved),
+            senders: vec![sender],
+            followups: Vec::new(),
+        };
+        let start = inner.spawn_reach(sender, PermissionMode::FullAccess, &authority);
+        let mail = inner.queued_guard(sender, parent, authority.clone());
+        let refusals = DURING_LIVENESS.scope(Box::new(move || os), async {
+            let start = start.await.unwrap_err().message;
+            [start, mail().await.unwrap_err().message]
+        });
+        for text in refusals.await {
+            assert!(text.contains("or its process"), "{text}");
+        }
+    }
+    rig.kernel.shutdown().await;
+}
+
 async fn delegate_open_fixture(mode: Option<PermissionMode>) -> (Rig, SessionId) {
     let rig = Rig::with(Limits {
         max_live_sessions: 2,
@@ -29587,6 +29616,16 @@ async fn reclaim_respects_capacity_and_shutdown() {
     Box::pin(check_reclaim("closing")).await;
 }
 
+/// This test process, as a captured harness process.
+fn own_process(unresolved: bool) -> crate::reach::HarnessProcesses {
+    let pid = std::process::id();
+    let start_time = fleet_proc::process_start_time(pid).unwrap();
+    crate::reach::HarnessProcesses {
+        identities: vec![crate::ctx::ProcessIdentity { pid, start_time }],
+        unresolved,
+    }
+}
+
 async fn check_reclaim(case: &str) {
     let (rig, root, mut attempts) = Box::pin(mail_timer_rig()).await;
     let sessions = &rig.kernel.sessions;
@@ -29635,7 +29674,14 @@ async fn check_reclaim(case: &str) {
     if case == "shutdown" {
         rig.kernel.shutdown().await;
     } else if case == "manual" {
+        use crate::credentials::{DURING_LIVENESS, Liveness};
         sessions.stop(child).await.unwrap();
+        drain_broker_events(inner).await;
+        // No notice for a process that gives no answer.
+        let grant = (PermissionMode::FullAccess, own_process(false));
+        let notice = inner.queue_reclaim(child, root, grant);
+        let unknown = Box::new(|| Liveness::Unknown);
+        DURING_LIVENESS.scope(unknown, notice).await;
     } else {
         if case == "close" {
             *refusal.lock() = Some(child);

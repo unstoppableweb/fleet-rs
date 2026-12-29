@@ -248,18 +248,19 @@ impl Reach {
 
     /// Queued work keeps its recorded cap, lowered by the sender's current
     /// autonomy and current captured processes. A proven exit contributes no
-    /// authority; an unresolved or unknown identity fails closed.
+    /// authority; an unresolved or unknown identity fails closed (`None`,
+    /// held to `plan`).
     pub(crate) async fn queued_sender_floor(
         &self,
         sender: SessionId,
         auth: &QueuedAuthority,
-    ) -> PermissionMode {
+    ) -> Option<PermissionMode> {
         // Every sender whose text the item holds: the one it was queued
         // under and any merged in after it. A sender that is gone is `plan`.
         let mut floor = auth.floor;
         for sender in std::iter::once(sender).chain(auth.senders.iter().copied()) {
             let Ok(row) = self.sessions.get(sender).await else {
-                return PermissionMode::Plan;
+                return None;
             };
             floor = lower(
                 floor,
@@ -267,16 +268,16 @@ impl Reach {
             );
         }
         if auth.processes.unresolved {
-            return PermissionMode::Plan;
+            return None;
         }
         for &identity in &auth.processes.identities {
             match self.credentials.queued_process_floor(identity) {
                 (Liveness::Current, Some(sticky)) => floor = lower(floor, sticky),
                 (Liveness::Gone, _) => {}
-                (Liveness::Current | Liveness::Unknown, _) => return PermissionMode::Plan,
+                (Liveness::Current | Liveness::Unknown, _) => return None,
             }
         }
-        floor
+        Some(floor)
     }
 
     /// Cheap extra filter under the broker lock. This can only refuse more;
