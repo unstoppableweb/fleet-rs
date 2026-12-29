@@ -437,6 +437,8 @@ pub(super) struct ReportSteerCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportSteerOutcome {
     HeldForProviderEnd,
+    /// The store did not reserve the steer.
+    Refused,
     ReleasedWithoutEcho,
     Resolved(steer::Resolution),
 }
@@ -6510,9 +6512,7 @@ impl Actor {
                 not_submitted
             }
             Ok(Err(error)) if !matches!(error, fleet_store::StoreError::Closed) => {
-                let _ = reply.send(Ok(ReportSteerOutcome::Resolved(
-                    steer::Resolution::Released,
-                )));
+                let _ = reply.send(Ok(ReportSteerOutcome::Refused));
                 return;
             }
             _ => not_submitted,

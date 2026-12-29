@@ -169,6 +169,10 @@ pub(crate) static BEFORE_ORDINARY_SEND: std::sync::LazyLock<crate::test_gate::Ga
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
 #[cfg(test)]
+pub(crate) static BEFORE_RESEND: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
+#[cfg(test)]
 pub(crate) static BEFORE_RESTORE_APPLY: std::sync::LazyLock<crate::test_gate::Gate> =
     std::sync::LazyLock::new(crate::test_gate::Gate::default);
 
