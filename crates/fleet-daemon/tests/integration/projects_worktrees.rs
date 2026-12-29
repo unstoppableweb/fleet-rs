@@ -5311,6 +5311,7 @@ async fn a_seed_that_is_another_repository_falls_back_to_the_url_with_a_note() -
             .any(|n| n.contains("could not be used") && n.contains("its origin is")),
         "{states:?}"
     );
+    assert!(!notes.iter().any(|n| n.contains("/remote")), "{states:?}");
     let ready = env.kernel.projects.get(project.id).await?;
     // Cloned from the URL after all: the remote's branches are there, and the
     // wrong clone is not this project's local repository.
