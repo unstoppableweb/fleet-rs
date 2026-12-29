@@ -792,7 +792,9 @@ impl Run {
         self.turn_life = Uuid::now_v7();
         self.pending_expiry = None;
         self.installing = None;
-        self.turn = None;
+        // The store can still refuse the end of a wait. The run then waits again for this turn.
+        self.turn
+            .take_if(|_| !keep_wait || self.settlement_retry.is_none());
         self.submitting = None;
         self.pending_retry = None;
         if keep_wait {
