@@ -19078,10 +19078,19 @@ mod leases {
 
         #[tokio::test]
         async fn a_job_without_exit_proof_does_not_hold_the_driver_stop() {
+            job_shutdown_deadline(true).await;
+        }
+
+        #[tokio::test]
+        async fn a_fast_driver_leaves_twenty_seconds_for_job_exit_proof() {
+            job_shutdown_deadline(false).await;
+        }
+
+        async fn job_shutdown_deadline(stall_driver: bool) {
             let stopping = Arc::new(tokio::sync::Semaphore::new(0));
             let probe = Arc::new(Probe {
                 driver_shutdown: Some(Arc::clone(&stopping)),
-                stall_stop_once: true.into(),
+                stall_stop_once: stall_driver.into(),
                 ..Probe::default()
             });
             let (_home, rig) =
@@ -19107,6 +19116,7 @@ mod leases {
             })
             .await
             .unwrap();
+            let started = tokio::time::Instant::now();
             let mut shutdown = Box::pin(sessions.shutdown());
             let driver = tokio::time::timeout(Duration::from_secs(10), stopping.acquire());
             tokio::select! {
@@ -19114,6 +19124,20 @@ mod leases {
                 result = driver => result.expect("the driver stop waited for the job").unwrap().forget(),
             }
             tokio::time::pause();
+            if !stall_driver {
+                let before = started + Duration::from_secs(19);
+                let after = started + Duration::from_secs(21);
+                assert!(
+                    tokio::time::timeout_at(before, &mut shutdown)
+                        .await
+                        .is_err()
+                );
+                assert!(tokio::time::timeout_at(after, &mut shutdown).await.is_ok());
+                tokio::time::resume();
+                release.send(()).unwrap();
+                rig.kernel.shutdown().await;
+                return;
+            }
             let at_proof = tokio::time::timeout(Duration::from_secs(21), &mut shutdown);
             assert!(at_proof.await.is_err(), "job wait ended before proof");
             tokio::time::resume();
