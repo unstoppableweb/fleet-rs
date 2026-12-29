@@ -24,7 +24,7 @@ use std::os::windows::process::{CommandExt as _, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
 use parking_lot::Mutex;
@@ -851,22 +851,28 @@ type ParkedWait = (Option<OwnedHandle>, Arc<ExitSignal>, Arc<OwnedHandle>);
 // Retains unconfirmed wait state for the process lifetime (capped at
 // `MAX_PARKED_WAITS`; excess is leaked via `mem::forget`) to prevent callback UAF.
 static PARKED_WAITS: Mutex<Vec<ParkedWait>> = Mutex::new(Vec::new());
+static LEAKED_WAITS: AtomicUsize = AtomicUsize::new(0);
 
-fn park_wait_with<T>(store: &Mutex<Vec<T>>, item: T, cap: usize, error: Option<&io::Error>) {
-    let mut g = store.lock();
-    let leaked = g.len() >= cap;
-    if leaked {
-        std::mem::forget(item);
+fn park_wait_with<T>(st: &Mutex<Vec<T>>, lk: &AtomicUsize, v: T, n: usize, e: Option<&io::Error>) {
+    let mut guard = st.lock();
+    let leaked = if guard.len() >= n {
+        std::mem::forget(v);
+        lk.fetch_add(1, Ordering::Relaxed) + 1
     } else {
-        g.push(item);
-    }
-    let parked = g.len();
-    drop(g);
-    if leaked {
-        tracing::error!(?error, parked, cap, "parked wait cap reached; leaking");
+        guard.push(v);
+        0
+    };
+    let parked = guard.len();
+    drop(guard);
+    if leaked > 0 {
+        tracing::error!(error = ?e, parked, leaked, cap = n, "parked wait cap reached; leaking");
     } else {
-        tracing::warn!(?error, parked, cap, "parking wait state");
+        tracing::warn!(error = ?e, parked, cap = n, "parking wait state");
     }
+}
+
+fn park_global(item: ParkedWait, err: Option<&io::Error>) {
+    park_wait_with(&PARKED_WAITS, &LEAKED_WAITS, item, MAX_PARKED_WAITS, err);
 }
 
 fn is_signaled(ev: HANDLE) -> bool {
@@ -892,8 +898,7 @@ impl PendingWait {
         };
         if !is_signaled(ev.as_raw_handle().cast()) {
             let e = io::Error::other("wait completion event not signaled");
-            let item = (Some(ev), sig, proc);
-            park_wait_with(&PARKED_WAITS, item, MAX_PARKED_WAITS, Some(&e));
+            park_global((Some(ev), sig, proc), Some(&e));
         }
     }
 }
@@ -901,7 +906,7 @@ impl PendingWait {
 impl Drop for PendingWait {
     fn drop(&mut self) {
         if let Some((ev, sig, proc)) = self.0.take() {
-            park_wait_with(&PARKED_WAITS, (Some(ev), sig, proc), MAX_PARKED_WAITS, None);
+            park_global((Some(ev), sig, proc), None);
         }
     }
 }
@@ -948,7 +953,7 @@ impl ProcessWait {
         let ev = match manual_event() {
             Ok(ev) => ev,
             Err(e) => {
-                park_wait_with(&PARKED_WAITS, (None, sig, proc), MAX_PARKED_WAITS, Some(&e));
+                park_global((None, sig, proc), Some(&e));
                 return None;
             }
         };
@@ -2021,13 +2026,8 @@ mod tests {
             Err(io::Error::from_raw_os_error(io_p))
         });
         assert!(pend.is_some() && pw.wait_handle.0.is_null());
-        assert!(
-            (
-                drop((pw, pend)),
-                calls.get() == 1 && Arc::strong_count(&sig) >= 2
-            )
-                .1
-        );
+        drop((pw, pend));
+        assert!(calls.get() == 1 && Arc::strong_count(&sig) >= 2);
         let (s_un, s_ok) = (Arc::new(ExitSignal::new()), Arc::new(ExitSignal::new()));
         let (mut pw_un, mut pw_ok) = (mk_pw(&s_un), mk_pw(&s_ok));
         let p_un = pw_un.unregister_with(|_, _| Ok(()));
@@ -2037,13 +2037,15 @@ mod tests {
         let s_ns = Arc::new(ExitSignal::new());
         mk_p(mk(), &s_ns).free_after_signal();
         assert!(Arc::strong_count(&s_ns) >= 2);
-        let (store, err, s_pk) = (
-            Mutex::new(Vec::new()),
-            io::Error::other("e"),
-            Arc::new(ExitSignal::new()),
+        let (store, leaks) = (Mutex::new(Vec::new()), AtomicUsize::new(0));
+        let (err, s_pk) = (io::Error::other("e"), Arc::new(ExitSignal::new()));
+        (0..4).for_each(|_| park_wait_with(&store, &leaks, Arc::clone(&s_pk), 2, Some(&err)));
+        let got_pk = (
+            store.lock().len(),
+            leaks.load(Ordering::Relaxed),
+            Arc::strong_count(&s_pk),
         );
-        (0..3).for_each(|_| park_wait_with(&store, Arc::clone(&s_pk), 2, Some(&err)));
-        assert_eq!((store.lock().len(), Arc::strong_count(&s_pk)), (2, 4));
+        assert_eq!(got_pk, (2, 2, 5));
         let ((tx_d, rx_d), (d_tx, d_rx), s_dr) =
             (mpsc::channel(), one(), Arc::new(ExitSignal::new()));
         tx_d.send(req(mk_p(mk(), &s_dr), Some(d_tx))).unwrap();
@@ -2059,6 +2061,15 @@ mod tests {
             PendingWait::free_after_signal,
         );
         assert!(f_rx.blocking_recv().is_err() && Arc::strong_count(&s_fl) >= 2);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let t5 = std::time::Duration::from_secs(5);
+        let tm = |r| {
+            rt.block_on(async { tokio::time::timeout(t5, r).await })
+                .unwrap()
+        };
         let (wake, (tx, rx)) = (Arc::new(mk()), mpsc::channel());
         let (w_raw, w_t) = (wake.as_raw_handle().cast(), Arc::clone(&wake));
         let h = std::thread::spawn(move || {
@@ -2077,7 +2088,7 @@ mod tests {
         set(w_raw);
         set(hb);
         let got = (
-            db_rx.blocking_recv().is_ok(),
+            tm(db_rx).is_ok(),
             Arc::strong_count(&sb),
             Arc::strong_count(&sa),
         );
@@ -2102,10 +2113,10 @@ mod tests {
             .unwrap();
         set(ws_raw);
         set(hc);
-        let _ = e_rx.recv();
+        let _ = e_rx.recv_timeout(t5);
         let before = dc_rx.try_recv();
         let _ = r_tx.send(());
-        let after = dc_rx.blocking_recv();
+        let after = tm(dc_rx);
         drop(tx_s);
         hs.join().unwrap();
         assert!(before == Err(Empty) && after.is_ok() && dr.load(Ordering::Acquire));
