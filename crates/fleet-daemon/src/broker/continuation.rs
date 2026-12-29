@@ -452,7 +452,6 @@ impl Inner {
         #[cfg(all(test, feature = "test-support"))]
         self.gates.wake_restored.pause_bounded(session).await;
         let mut state = self.state.lock();
-        let mut check = None;
         let mut settlement = None;
         if let Some(run) = state.runs.get_mut(&session)
             && run.matches_owner(owner)
@@ -492,7 +491,6 @@ impl Inner {
             {
                 wait.proof = Some(*end);
                 let (old_grant, new_grant) = ((previous, wait.epoch), (*end, wait.epoch));
-                check = wait.notify_expiry();
                 if let Some(grant) = state.idle_wait_grants.get_mut(&session)
                     && *grant == old_grant
                 {
@@ -504,9 +502,7 @@ impl Inner {
             self.begin_durable_settlement_with(&mut state, session, *outcome, Some(proof));
         }
         drop(state);
-        if let Some((proof, epoch)) = check {
-            self.spawn_due(session, epoch, Some(proof));
-        }
+        self.recheck_hour(session);
         Ok(())
     }
 

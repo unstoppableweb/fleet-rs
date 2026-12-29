@@ -332,6 +332,7 @@ pub(crate) struct Gates {
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
     pub(crate) own_turn_asks: crate::test_gate::Gate<Option<tokio::time::Instant>>,
+    pub(crate) own_turn_acts: crate::test_gate::Gate,
     pub(crate) own_turn_checked: crate::test_gate::Gate,
     pub(crate) wake_probing: crate::test_gate::Gate,
     pub(crate) wake_reading: crate::test_gate::Gate,
@@ -776,7 +777,7 @@ impl SessionHooks for Hooks {
                 inner.spawn_mail(session, true);
             }
             inner.resume_held(session);
-            let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+            let _ = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 // A run that is queued and had no turn does not take the answer of another one.
                 run.answer = answer.filter(|_| run.turn.is_some());
                 inner.own_turn_ended(session, answer);
@@ -788,28 +789,26 @@ impl SessionHooks for Hooks {
                     inner.reconcile_retry(session);
                 }
                 let wait = run.background_wait.as_mut()?;
+                if wait.phase != state::ExpiryPhase::Armed {
+                    wait.over = run.answer.is_some();
+                }
                 let same_life = life == Some((proof.key.incarnation, proof.key.life?));
                 if same_life && open {
                     wait.proof = Some(proof);
                 }
-                if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
-                    return None;
-                }
                 let armed = wait.over && wait.phase == state::ExpiryPhase::Armed;
                 if armed || wait.phase == state::ExpiryPhase::Deferred {
                     // The look decides first. As an armed wait it outlives a park and a reopen.
-                    wait.over = answer.is_some();
+                    wait.over = run.answer.is_some();
                     wait.phase = if wait.over {
                         state::ExpiryPhase::Armed
                     } else {
                         state::ExpiryPhase::Deferred
                     };
                 }
-                wait.notify_expiry()
+                Some(())
             });
-            if let Some((proof, epoch)) = check {
-                inner.spawn_due(session, epoch, Some(proof));
-            }
+            inner.recheck_hour(session);
         }
     }
 
@@ -1058,6 +1057,14 @@ impl SessionHooks for Hooks {
         if let Some(inner) = self.0.upgrade() {
             inner.recheck_hour(session);
         }
+    }
+
+    fn check_begins_again(&self, session: SessionId) -> bool {
+        self.0.upgrade().is_some_and(|inner| {
+            let state = inner.state.lock();
+            let wait = (state.runs.get(&session)).and_then(|run| run.background_wait.as_ref());
+            wait.is_some_and(|wait| wait.phase == state::ExpiryPhase::CheckingAgain)
+        })
     }
 
     fn session_resumed(&self, session: SessionId, reopen: Reopen) -> BoxFuture<'_, ()> {

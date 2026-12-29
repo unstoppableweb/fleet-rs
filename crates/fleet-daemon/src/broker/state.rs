@@ -659,9 +659,9 @@ impl Run {
             return Some(WaitView::Installing(end.key));
         }
         let end = self.owned_wait?;
-        // Without an hour a delegate is open, or the end is on its way and can still be refused.
+        // An end that is on its way can still be refused.
         let Some(wait) = self.background_wait.as_ref() else {
-            return Some(WaitView::Open(end.key));
+            return self.settling.then_some(WaitView::Open(end.key));
         };
         let mut proof = wait.proof?;
         if wait.phase == ExpiryPhase::Armed

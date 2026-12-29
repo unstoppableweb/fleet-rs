@@ -10744,14 +10744,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     parks or opens again before the look. The look waits until a reopen or a close is over.
     The hour can also run out while the session closes or opens, or while a turn starts.
     Then the check of the hour cannot end the wait, and it leaves the wait as `Deferred`.
-    The end of the turn, of the close (`actor_unregistered`), of the reopen (`reopen_ended`)
-    or the undo of the start checks it again. So does the end of a claim (`claim_released`):
-    an edit of a parked session, for example its title, takes its slot for a moment. An open
-    can also fail before the session has its new life. Then the store still has the mark of
-    the reopen when the claim ends, so the undo of that mark reads the note, too
-    (`retry_reopened`). If the last own turn gave an answer, the look goes first again
-    (`recheck_hour`). It is the same wait if it has the same wait ID, also when a reopen gave
-    it a new owner. The end of a cut turn goes first.
+    The end of the turn, of the close (`actor_unregistered`) or the undo of the start asks
+    again. So does the end of an open, when the actor is ready, and the end of a claim
+    (`claim_released`): an edit of a parked session, for example its title, takes its slot
+    for a moment. An open can also fail before the session has its new life. Then the store
+    still has the mark of the reopen when the claim ends, so the undo of that mark asks, too
+    (`retry_reopened`). There is one question (`recheck_hour`): if the hour was over before
+    the last own turn ended with an answer, the look goes first, else the check. An event that
+    meets a running check makes it begin again with this question. The session asks for that
+    before it ends the wait (`check_begins_again`), and a look that acts inside an open begins
+    again, too. It is the same wait if it has the same turn and wait ID, also when a reopen
+    gave it a new owner. The end of a cut turn goes first.
     A run takes an answer only when it had a turn, or when the turn that ends used its
     slot: a turn that ends while the next run is still queued belongs to no run.
     If a next own turn started after the end began, the store refuses the end, also when
@@ -10765,8 +10768,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     are repeated.
     When a run has ended and no follow-up continues it, its session no longer stays for a
     turn after the last job, so it can park. While a wait is open the session keeps this hold, also
-    when a release of an earlier end arrives late. A wait without an hour counts too: only a
-    delegate is open, or the end is on its way and the store can still refuse it.
+    when a release of an earlier end arrives late, and while the end is on its way and the
+    store can still refuse it. A wait for a delegate only, or for a retry, has no hold.
     The look at stuck runs and this close never end one run two times. A run that only
     waits is not stuck, and both act under the state lock, only if no end has begun.
     A turn that the agent starts after the close belongs to no run. Its text is only

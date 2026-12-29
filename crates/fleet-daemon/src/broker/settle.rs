@@ -5,6 +5,7 @@
 //! advances) the run under the state lock, and a second attempt finds nothing
 //! to settle. Callers that must read the answer first (a turn end) mark the
 //! run `settling` so that no other path settles it in between.
+//! Before a change of the hour of a wait, its check or the look, run a model of all their orders.
 
 use std::collections::HashSet;
 use std::ops::Bound::{Excluded, Unbounded};
@@ -1228,8 +1229,7 @@ impl Inner {
     }
 
     async fn expire_owned_wait(self: &Arc<Self>, child: SessionId, epoch: u64, proof: OwnedEnd) {
-        let mut proof = proof;
-        let mut operation = Uuid::now_v7();
+        let operation = Uuid::now_v7();
         let mut refusal = None;
         let store = &self.deps.store;
         let mut delay = REPORT_READ_RETRY_MIN;
@@ -1355,14 +1355,10 @@ impl Inner {
                 delay = (delay * 2).min(REPORT_READ_RETRY_MAX);
                 continue 'check;
             };
-            let Some(next) = self.retire_expiry_probe(child, epoch, proof, phase) else {
-                return;
-            };
-            if next != proof {
-                operation = Uuid::now_v7();
-                proof = next;
+            if self.retire_expiry_probe(child, epoch, phase) == Some(true) {
+                self.recheck_hour(child);
             }
-            refusal = None;
+            return;
         };
         let mut state = self.state.lock();
         if let Some(run) = state.runs.get_mut(&child).filter(|run| {
@@ -1398,9 +1394,13 @@ impl Inner {
                 let text = inner.excerpt_of(child, item).await;
                 // The row reads idle before the hook of a next turn. The actor answers after it.
                 let asked = inner.sessions.actor_step(child).await;
+                #[cfg(test)]
+                inner.gates.own_turn_acts.pause(child).await;
                 let mut st = inner.state.lock();
                 let row = inner.sessions.live_row(child);
                 let (own, _) = Self::open_work(&st, child, row.as_ref());
+                let met = st.away.contains_key(&child)
+                    || inner.sessions.activity(child) == Activity::Settling;
                 if asked.is_ok()
                     && inner.waking_mail(&st, child).is_none()
                     && row
@@ -1432,6 +1432,10 @@ impl Inner {
                     let (generation, epoch) = (run.rec.generation, wait.epoch);
                     drop(st);
                     inner.background_expired(child, generation, epoch);
+                    if met {
+                        // An open or a close met this look: that check begins again.
+                        inner.recheck_hour(child);
+                    }
                 }
             }
             #[cfg(test)]
@@ -1439,34 +1443,28 @@ impl Inner {
         });
     }
 
-    /// The check cannot end the wait now. While the store has the wait, the hour stays: the end of
-    /// the turn, the start, the close, the reopen or the claim that is in the way checks it again.
+    /// The check cannot end the wait now. While the store has the wait, the hour stays, and the end
+    /// of what is in the way asks again. True: an event met this check, so it begins again.
     fn retire_expiry_probe(
         &self,
         child: SessionId,
         epoch: u64,
-        proof: OwnedEnd,
         phase: Option<OwnerPhase>,
-    ) -> Option<OwnedEnd> {
+    ) -> Option<bool> {
         let mut state = self.state.lock();
         let run = state.runs.get_mut(&child)?;
         let wait = run
             .background_wait
             .as_mut()
             .filter(|wait| wait.epoch == epoch)?;
-        // A reopen gives the same wait a new owner.
-        let next = run.owned_wait.filter(|end| end.evidence == proof.evidence);
-        if wait.phase == ExpiryPhase::CheckingAgain && next.is_some() {
-            (wait.phase, wait.proof) = (ExpiryPhase::Checking, next);
-            return next;
-        }
+        let again = wait.phase == ExpiryPhase::CheckingAgain;
         wait.phase = ExpiryPhase::Deferred;
         let waits = matches!(phase, Some(OwnerPhase::Waiting | OwnerPhase::Reserved));
         run.background_wait.take_if(|_| !waits);
-        None
+        Some(again)
     }
 
-    /// A close, a reopen or a claim is over: the hour that met it is checked, the look goes first.
+    /// The one question for an hour that met an event: the look goes first, else the check.
     pub(super) fn recheck_hour(self: &Arc<Self>, child: SessionId) {
         let mut st = self.state.lock();
         if let Some(run) = (st.runs.get_mut(&child)).filter(|run| run.pending_end.is_none())
@@ -3642,7 +3640,6 @@ impl Inner {
         };
         self.repin(parent);
         self.resume_held(parent);
-        self.recheck_hour(parent);
         if wake {
             self.arm_notice(parent);
         }
