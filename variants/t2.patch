@@ -1,0 +1,33 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 585eb6c11..2d3681785 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -30832,7 +30832,28 @@ async fn hour_over_in_a_turn(case: &str) {
+     } else {
+         Completed
+     };
++    let (stored, project) = inner.persist.receipt.before_projection.arm(child);
+     let quiet = end_own_turn(&rig, child, "own answer", outcome).await;
++    if case == "failed" {
++        mail_step("the end is stored", stored).await.unwrap();
++        wait_for("expired run removal", || async {
++            (!inner.state.lock().runs.contains_key(&child)).then_some(())
++        })
++        .await;
++        let lock = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
++        lock.busy_timeout(WAIT).unwrap();
++        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
++        project.send(()).unwrap();
++        tokio::time::sleep(Duration::from_millis(200)).await;
++        quiet_time_ends_run(&rig, child, quiet).await;
++        tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_millis(500)).await;
++            lock.execute_batch("ROLLBACK").unwrap();
++        });
++        check_timeout(&rig, root, child).await;
++        return rig.kernel.shutdown().await;
++    }
++    drop(project);
+     if case == "message" {
+         // It has the slot of the run when the look comes, and then its turn is refused.
+         let (claimed, send) = inner.gates.person_wake_claimed.arm(child);
