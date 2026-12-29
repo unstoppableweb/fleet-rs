@@ -86,9 +86,53 @@ pub fn check_full(url: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The refusal of a new address with a key. It never holds a part of the address.
+pub const HOLDS_KEY: &str = "the address of a repository must not hold a password, a token, a \
+    query or a fragment; sign in with Git or `gh auth login`, then give the plain address \
+    (https://host/owner/repo)";
+
+/// Refuses a new address that holds a key: what [`shown`] hides, but a plain
+/// user name goes on. Not for a stored address: a project that exists goes on.
+pub fn check_no_key(url: &str) -> Result<(), &'static str> {
+    check_full(url)?;
+    let url = url.trim();
+    let key = if let Some((scheme, rest)) = url.split_once("://") {
+        // curl takes more slashes before the host.
+        let rest = rest.trim_start_matches('/');
+        let (user, rest) = match authority(rest).rsplit_once('@') {
+            Some((user, _)) => (user, &rest[user.len() + 1..]),
+            None => ("", rest),
+        };
+        let bare = format!("{scheme}://{rest}");
+        !scheme.eq_ignore_ascii_case("file") && (is_key(user) || shown(&bare) != bare)
+    } else {
+        // `user:key@host/r`, a URL without its scheme. One letter is a drive.
+        // `https:/host/r?key` lacks a slash; `host:/r?x` is a path on an SSH host.
+        url.split_once(':').is_some_and(|(host, path)| {
+            let mut parts = path.trim_start_matches('/').split('/');
+            let key = parts.next().is_some_and(|first| first.contains('@'));
+            let web = matches!(host.to_ascii_lowercase().as_str(), "http" | "https");
+            (web && path.contains(['?', '#']))
+                || (host.len() > 1 && !host.contains(['@', '/', '\\']) && key)
+        })
+    };
+    if key { Err(HOLDS_KEY) } else { Ok(()) }
+}
+
+/// Starts of tokens, from "About authentication to GitHub" and "Token overview" of GitLab.
+/// shortcut: a fixed list; add a start when a host brings a new one.
+const TOKEN_STARTS: &str = "ghp_ gho_ ghu_ ghs_ ghr_ github_pat_ glpat- gldt- glcbt-";
+
+/// Whether the user part of an address is more than a name.
+fn is_key(user: &str) -> bool {
+    user.len() >= 40
+        || user.replace("%40", "").contains([':', '%'])
+        || TOKEN_STARTS.split(' ').any(|start| user.starts_with(start))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{check_full, shown};
+    use super::{HOLDS_KEY, check_full, check_no_key, shown};
 
     #[test]
     fn a_shown_address_has_no_key_and_a_clean_one_is_unchanged() {
@@ -109,5 +153,27 @@ mod tests {
             assert!(check_full(url).is_ok());
         }
         assert!(check_full("/a/***/r").is_ok());
+    }
+
+    #[test]
+    fn a_new_address_holds_no_key() {
+        let refused = "https://u:made-up-key@h/r https://made-up-key:@h/r git://u:made-up-key@h/r \
+            https://u%3Amade-up-key@h/r https://u:made/up-key@h/r https://made/up-key@h/r \
+            https:///u:made-up-key@h/r https://ghp_made-up-key@h/r https://glpat-made-up-key@h/r \
+            https://kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk@h/r https://h/r?made-up-key \
+            https://h/r#made-up-key ssh://u:made-up-key@h/r user:made-up-key@h/r https:/u:p@h/r";
+        for url in refused.split(' ') {
+            assert_eq!(check_no_key(url), Err(HOLDS_KEY), "{url}");
+        }
+        for url in ["https:/h/r?made-up-key", " HTTP:/h/r#made-up-key"] {
+            assert_eq!(check_no_key(url), Err(HOLDS_KEY), "{url}");
+        }
+        let accepted = "https://h/o/r.git https://name@h:8443/o/r.git https://x-token-auth@h/o/r \
+            https://me%40work.test@h/o/r http://h/r git://h/r ssh://git@h:22/o/r git@h:o/r.git \
+            git@h:~me/r@2 host:o/c# file:///a/b@c/r#1? /a/u:p@c/r?# C:\\a@b\\r.git \
+            git@h:/o/r?x#y h:/o/r?x#y C:/o/r?x#y /o/https:/r?x#y https:/h/r";
+        for url in accepted.split(' ') {
+            assert_eq!(check_no_key(url), Ok(()), "{url}");
+        }
     }
 }

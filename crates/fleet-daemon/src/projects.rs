@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use compact_str::CompactString;
+use fleet_core::address::{check_full, check_no_key};
 use fleet_core::model::{
     LocalWork, LocalWorkKind, PrepareStep, Project, ProjectSource, ProjectState, WorktreeReuse,
     WorktreeState,
@@ -576,6 +577,10 @@ impl Inner {
                 ))
             })
         };
+        // Only here: a retry and a restart prepare a stored address again.
+        if let ProjectSource::Remote { url } = &source {
+            check_no_key(url).map_err(ServiceError::invalid)?;
+        }
         let mut prepared = prepare_on(&self.deps.git, source, self.fleet_dirs()).await?;
         // After the idempotency replay above, which must still answer.
         #[cfg(windows)]
@@ -866,17 +871,12 @@ impl Inner {
         let canon = match canon_fn(path.to_path_buf()).await {
             Ok(canon) => canon,
             Err(e) if e.kind() == NotFound => {
-                return Ok(Seeding::Missing(format!(
-                    "The local clone at {} does not exist; cloning from the network instead.",
-                    path.display()
-                )));
+                // Logged and stored, and what was typed can be an address: no path here.
+                return Ok(Seeding::Missing(
+                    "The local clone does not exist; cloning from the network instead.".into(),
+                ));
             }
-            Err(e) => {
-                return Err(ServiceError::invalid(format!(
-                    "seed path {}: {e}",
-                    path.display()
-                )));
-            }
+            Err(e) => return Err(ServiceError::invalid(format!("seed path: {e}"))),
         };
         Self::refuse_fleet_dirs(&canon, dirs).await?;
         fleet_git::git_path_arg(&canon).map_err(|e| ServiceError::invalid(e.to_string()))?;
@@ -2188,21 +2188,10 @@ fn validate_source_syntax_for(url: &str, windows: bool) -> ServiceResult<()> {
                 "source URL must name a host immediately after ://",
             ));
         }
-        let ssh = ["ssh", "git+ssh", "ssh+git"]
-            .iter()
-            .any(|s| prefix.eq_ignore_ascii_case(s));
-        let credentials = authority
-            .rsplit_once('@')
-            .is_some_and(|(user, _)| !ssh || user.is_empty() || user.contains([':', '%']));
-        // Authentication belongs in git's credential helper / SSH agent, not
-        // durable project rows or events. SSH usernames alone are public.
-        if credentials || url.contains(['?', '#']) {
-            return Err(ServiceError::invalid(
-                "repository URLs must not contain credentials, query parameters or fragments; use a git credential helper or SSH agent",
-            ));
-        }
     }
-    Ok(())
+    // Authentication belongs in git's credential helper / SSH agent, not
+    // durable project rows or events. A user name alone is public.
+    check_no_key(url).map_err(ServiceError::invalid)
 }
 
 // ---- source validation ------------------------------------------------------
@@ -2441,7 +2430,7 @@ fn remote_source_path(url: &str) -> ServiceResult<Option<(PathBuf, bool)>> {
 }
 
 fn remote_source_path_for(url: &str, windows: bool) -> ServiceResult<Option<(PathBuf, bool)>> {
-    fleet_core::address::check_full(url).map_err(ServiceError::invalid)?;
+    check_full(url).map_err(ServiceError::invalid)?;
     if windows {
         validate_source_syntax_for(url, true)?;
         if let Some((scheme, _)) = url.split_once("://")
@@ -3298,14 +3287,14 @@ where
 }
 
 /// Refuses a relative path: it would be resolved against the daemon's working
-/// directory, not the caller's. Clients resolve paths before sending.
+/// directory, not the caller's. Clients resolve paths before sending. The text
+/// does not repeat the path: it can be an address without its scheme.
 pub(crate) fn require_absolute(path: &Path, what: &str) -> ServiceResult<()> {
     if path.is_absolute() {
         Ok(())
     } else {
         Err(ServiceError::invalid(format!(
-            "{what} {} is relative; send an absolute path (the daemon's working directory is not yours)",
-            path.display()
+            "the {what} is relative; send an absolute path (the daemon's working directory is not yours)"
         )))
     }
 }
@@ -3636,7 +3625,7 @@ mod tests {
     fn source_url_syntax_refuses_credentials_without_echoing_them() {
         for url in [
             "https://name:placeholder@host/repo.git",
-            "https://placeholder@host/repo.git",
+            "https://ghp_placeholder@host/repo.git",
             "ssh://git:placeholder@host/repo.git",
             "https://host/repo.git?access_token=placeholder",
             "https:///name:placeholder@host/repo.git",

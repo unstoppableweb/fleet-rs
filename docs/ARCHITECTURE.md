@@ -5445,7 +5445,11 @@ updates instead:
   those URI checks; use the direct git URL instead.
   Non-file URLs require a host immediately after `://`; extra leading slashes
   are refused so curl cannot interpret a hidden authority differently.
-  SSH usernames alone are allowed; authentication uses credential helpers / SSH agents.
+  A plain user name alone is allowed; authentication uses credential helpers / SSH agents.
+  `fleet_core::address::check_no_key` is the one check for a new address, on each system: an
+  add, an import, a source switch, a plugin and a marketplace. A stored address is not checked
+  again, so a project or a plugin that exists goes on. Where a name and a token look the same,
+  40 characters or a known token start make it a token.
   Every answer and event of the daemon shows an address without its password, query and
   fragment (`fleet_core::address`, `ResponseBody::hide_keys`, `EventBody::hide_keys`):
   `***` stands for the hidden part. The store and the mirror's `remote.origin.url` keep the

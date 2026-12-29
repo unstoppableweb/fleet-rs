@@ -1037,8 +1037,9 @@ fleet project rm app                              # refused while only Fleet has
   as `local_repo` for scanning/attaching. All owned worktrees immediately use the URL
   for `git push` and `gh`; attached checkouts keep their own git configuration.
   Repeating the URL validates the source before returning. SSH aliases (`host:repo.git`) and `git@host:repo.git`
-  work. Credentials, query parameters and fragments are refused in URLs; use git's
-  credential helper or an SSH agent (SSH usernames are allowed).
+  work. Here, in `project add` and in `plugin add`, Fleet refuses a URL with a password, a
+  token, a query or a fragment; use git's credential helper or an SSH agent (a plain user
+  name is allowed). Write an `@` in the path of a URL as `%40`.
   Remote-helper `transport::address` wrappers are refused; use the direct URL.
   Non-file URLs must name the host immediately after `://` (no extra slashes).
 - Text, `--json` and `watch` show the address of a project or plugin with `***` in place of

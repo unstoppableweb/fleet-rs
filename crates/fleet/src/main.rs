@@ -242,7 +242,12 @@ fn report(error: &anyhow::Error, as_json: bool, delivery: bool) -> (u8, Option<S
 /// The text line of an error. Its words can come from the daemon or a
 /// request (a label, a model id): never raw to a terminal.
 fn plain(error: &anyhow::Error) -> String {
-    safe_lines(&format!("fleet: {error:#}"))
+    let mut text = format!("fleet: {error:#}");
+    // Only a shell keeps what was typed.
+    if text.contains(fleet_core::address::HOLDS_KEY) {
+        text.push_str(". If you typed a key, replace it: your shell history can hold it");
+    }
+    safe_lines(&text)
 }
 
 #[cfg(test)]
@@ -251,6 +256,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::refusal;
+
+    #[test]
+    fn a_refused_address_names_the_shell_history() {
+        let refused = ProtoError::new(ErrorCode::InvalidRequest, fleet_core::address::HOLDS_KEY);
+        let error = anyhow::Error::new(fleet_client::ClientError::Daemon(refused));
+        assert!(super::plain(&error).ends_with("your shell history can hold it"));
+    }
 
     #[test]
     fn broken_pipe_in_client_error_reports_the_reason() {
