@@ -10742,8 +10742,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     look goes first. If the run is still open after it and got no new hour, the wait fails.
     The wait keeps that its hour is over (`BackgroundWait::over`), also when the session
     parks or opens again before the look. The look waits until a reopen or a close is over.
-    A run takes an answer only when it had a turn: a turn that ends while the next run
-    is still queued belongs to no run.
+    A run takes an answer only when it had a turn, or when the turn that ends used its
+    slot: a turn that ends while the next run is still queued belongs to no run.
     If a next own turn started after the end began, the store refuses the end, also when
     that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
     order of the version 7 IDs, which holds inside one process. An old mark with an ID

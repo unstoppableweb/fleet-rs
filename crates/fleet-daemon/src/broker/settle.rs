@@ -408,7 +408,9 @@ impl Inner {
         let State { runs, away, .. } = &mut *st;
         let run = runs.get_mut(&ev.session)?;
         let completed = matches!(ev.outcome, TurnOutcome::Completed);
-        run.answer = (ev.final_message).filter(|_| completed && run.turn.is_some());
+        // A turn in the slot of a run belongs to it, also when the run had no turn yet.
+        let ours = run.turn.is_some() || ev.owned.is_some_and(|end| run.matches_owner(end.key));
+        run.answer = (ev.final_message).filter(|_| completed && ours);
         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
         if ev.background
             && !ev.closing
