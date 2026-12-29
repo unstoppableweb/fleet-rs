@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-28 19:29:37
++++ b/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-28 19:29:37
+@@ -40,7 +40,7 @@
+         let mut gone = processes;
+         gone.retain(|process| {
+             began.elapsed() < Duration::from_secs(5)
+-                && fleet_proc::look_at_process(process.pid, process.start_time) == ProcessLook::Gone
++                && fleet_proc::look_at_process(process.pid, process.start_time) != ProcessLook::Unknown
+         });
+         gone
+     });

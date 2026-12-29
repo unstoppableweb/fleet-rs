@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/kernel.rs	2026-12-28 19:24:21
++++ b/crates/fleet-daemon/src/kernel.rs	2026-12-28 19:24:21
+@@ -251,7 +251,8 @@
+     let failed = if let Some(mut gone) = restart_children_gone {
+         // No list names a process that ended before the last Fleet did.
+         let open = store.read(cutover::open_turn_processes).await?;
+-        gone.extend(crate::broker::gone_processes(open).await);
++        let _ = crate::broker::gone_processes(open).await;
++        gone.extend([]);
+         cutover::recover_generations_after_restart(store, import, now, gone).await?
+     } else {
+         cutover::recover_generations(store, import, now).await?

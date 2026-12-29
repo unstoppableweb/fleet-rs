@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-28 19:24:21
++++ b/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-28 19:24:21
+@@ -47,7 +47,7 @@
+             return Ok(None);
+         };
+         // Codex sessions share a process: it can run without this turn.
+-        if harness.kind == HarnessKind::Codex {
++        if false && harness.kind == HarnessKind::Codex {
+             return Ok(None);
+         }
+         let program = fleet_core::handoff::harness_name(&harness);

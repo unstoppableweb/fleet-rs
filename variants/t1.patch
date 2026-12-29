@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-28 19:24:21
++++ b/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-28 19:24:21
+@@ -409,9 +409,6 @@
+             )
+             .await?;
+         let Some(owner) = stale else { return Ok(()) };
+-        if let Some(held) = self.inner.held_by_program(session, owner).await? {
+-            return Err(held);
+-        }
+         self.tasks
+             .spawn(Arc::clone(&self.inner).release_recovery_owner(session, owner, ctx.conn))
+             .await
