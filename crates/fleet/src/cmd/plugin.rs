@@ -510,6 +510,9 @@ fn plugin_source(args: &PluginSourceArgs) -> Result<PluginSource> {
         bail!("--rev and --subdir only apply to git sources; `{text}` is a directory");
     }
     // The daemon resolves relative paths against its own directory.
+    #[cfg(windows)]
+    fleet_core::win_fs::check_plain_path_components(Path::new(text))
+        .with_context(|| format!("resolve {text}"))?;
     let path = std::path::absolute(Path::new(text)).with_context(|| format!("resolve {text}"))?;
     Ok(PluginSource::Path { path, root: None })
 }
@@ -939,5 +942,18 @@ mod tests {
         let json = serde_json::to_value(&failed).unwrap();
         assert_eq!(json["status"], "failed");
         assert!(json.get("plugin").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_plugin_source_refuses_dotted_dir_and_keeps_git_urls() {
+        let mk = |s: &str| PluginSourceArgs {
+            source: s.into(),
+            rev: None,
+            subdir: None,
+        };
+        assert!(plugin_source(&mk(r"C:\plugins\p.")).is_err());
+        let g = plugin_source(&mk("https://host./p.git")).unwrap();
+        assert!(matches!(g, PluginSource::Git { .. }));
     }
 }

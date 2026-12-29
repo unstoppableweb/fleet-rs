@@ -6435,7 +6435,7 @@ async fn only_matching_normal_end_releases_fifo() {
     hold_end(&probe, session, second, TurnOutcome::Completed).await;
     assert_eq!(
         hold_notice(&mut events, third).await.message,
-        "The next turn did not start. Fleet did not send the message."
+        "The next turn did not start. Fleet did not send the message.\n\nthird"
     );
     assert_eq!(probe.starts.load(Ordering::Relaxed), 3);
 }
@@ -6482,10 +6482,10 @@ async fn held_acp_timeout_with_unconfirmed_enqueue_stays_unknown() {
     let second = hold_turn(&rig, session, TurnInput::text("second")).await;
     probe.proven_start_timeout.store(true, Ordering::Relaxed);
     hold_end(&probe, session, predecessor, TurnOutcome::Completed).await;
-    for turn in [first, second] {
+    for (turn, text) in [(first, "first"), (second, "second")] {
         assert_eq!(
             hold_notice(&mut events, turn).await.message,
-            "The next turn did not start. Fleet did not send the message."
+            format!("The next turn did not start. Fleet did not send the message.\n\n{text}")
         );
     }
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
@@ -6503,7 +6503,7 @@ async fn held_acp_timeout_with_unconfirmed_enqueue_stays_unknown() {
     );
     assert_eq!(
         hold_notice(&mut events, second).await.message,
-        "The next turn did not start. Fleet did not send the message."
+        "The next turn did not start. Fleet did not send the message.\n\nsecond"
     );
     let notices = wait_for("refusal for waiting input", || async {
         let notices = held_refusals(&rig, session).await;
@@ -6548,6 +6548,74 @@ async fn held_acp_unknown_delivery_is_in_the_transcript() {
     assert_eq!(notices, [(Some(held), "delivery_unknown")]);
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
     assert_eq!(*probe.last_start.lock().unwrap(), Some(held));
+}
+
+/// The chat has the whole text of a person one time: in the notice, or in the message itself when
+/// the harness showed it before the start failed.
+#[tokio::test]
+async fn a_lost_held_message_is_whole_in_the_chat_once() {
+    let text = format!("first line\n{}end", "words ".repeat(20));
+    for case in ["canceled", "refused", "unknown", "shown"] {
+        let (rig, probe, session, active) = hold_rig().await;
+        let turn = hold_turn(&rig, session, TurnInput::text(&text)).await;
+        let start = Arc::new(Gate::new());
+        match case {
+            "canceled" => rig.kernel.sessions.interrupt(session).await.unwrap(),
+            "refused" => probe.definite_start_refusal.store(true, Ordering::Release),
+            _ => probe.ambiguous_start.store(true, Ordering::Relaxed),
+        }
+        if case == "shown" {
+            *probe.dispatch_entry.lock().unwrap() = Some(Arc::clone(&start));
+        }
+        if case != "canceled" {
+            hold_end(&probe, session, active, TurnOutcome::Completed).await;
+        }
+        if case == "shown" {
+            start.wait().await;
+            let echo = probe.start_echo.lock().unwrap().unwrap();
+            let item = serde_json::json!({"id": echo, "turn": turn, "body": {"type": "message",
+                "role": "user", "content": [{"type": "text", "text": text}]}});
+            let item = serde_json::from_value(item).unwrap();
+            let message = EventKind::ItemUpserted { item };
+            probe.sink(session).emit(message).await.unwrap();
+            wait_for("the message in the chat", || async {
+                let items = rig.items(session).await;
+                items.iter().any(|item| item.id == echo).then_some(())
+            })
+            .await;
+            start.release.add_permits(1);
+        }
+        let notice = wait_for("the notice", || async {
+            let mut items = rig.items(session).await.into_iter();
+            items.find_map(|item| match item.body {
+                ItemBody::Notice(notice) if item.turn == Some(turn) => Some(notice),
+                _ => None,
+            })
+        })
+        .await;
+        let end = match case {
+            "shown" => format!(
+                "may have arrived. Fleet does not send it again. It begins: {}",
+                &text[..80]
+            ),
+            "unknown" => format!("may have arrived. Fleet does not send it again.\n\n{text}"),
+            "refused" => format!("did not send the message.\n\n{text}"),
+            _ => format!("before the next turn started.\n\n{text}"),
+        };
+        assert!(notice.message.ends_with(&end), "{case}: {notice:?}");
+    }
+}
+
+/// So the notice of a held message has no file to name: the sender keeps text and file.
+#[tokio::test]
+async fn a_message_with_a_file_is_refused_and_not_held() {
+    let (rig, _probe, session, _) = hold_rig().await;
+    let file = fleet_core::attachment::AttachmentRequest::new(rig.cwd.path().join("note.txt"));
+    let input = TurnInput::text("go").with_attachments(vec![file]);
+    let mut sender = hold_person();
+    sender.meta.next_turn = true;
+    let sent = rig.kernel.handle(&sender, hold_request(session, input));
+    assert!(sent.await.unwrap_err().not_sent);
 }
 
 #[tokio::test]
@@ -6716,9 +6784,24 @@ async fn held_acp_prompt_refusal() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn held_acp_error_after_output_is_taken() {
-    Box::pin(held_mode_edit(HeldModeChange::Prompt("worked", None))).await;
-    Box::pin(held_mode_edit(HeldModeChange::Prompt("question", None))).await;
+async fn held_acp_error_after_output_is_unknown() {
+    for text in ["worked", "question", "late", "too big", "stopped"] {
+        let change = HeldModeChange::Prompt(text, Some("delivery_unknown"));
+        Box::pin(held_mode_edit(change)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_hears_once_what_became_of_its_held_acp_message() {
+    for (text, code) in [
+        ("worked", "delivery_unknown"),
+        ("late", "delivery_unknown"),
+        ("too big", "delivery_unknown"),
+        ("refuse", "held_turn_not_sent"),
+    ] {
+        Box::pin(held_mode_edit(HeldModeChange::AgentPrompt(text, code))).await;
+    }
 }
 
 #[cfg(unix)]
@@ -6739,6 +6822,7 @@ async fn held_acp_cancelled_prompt_is_taken() {
 #[cfg(unix)]
 enum HeldModeChange {
     Prompt(&'static str, Option<&'static str>),
+    AgentPrompt(&'static str, &'static str),
     Queued,
     Applied,
     Provider,
@@ -6772,6 +6856,7 @@ async fn held_mode_edit(change: HeldModeChange) {
         }
         while IFS= read -r line; do
             id=$(printf '%s\n' "$line" | /usr/bin/sed -En 's/.*"id":[ ]*([0-9]+|"[^"]+").*/\1/p')
+            case "$line" in *'"session/prompt"'*) printf '%s\n' "$line" >> "$1/prompts" ;; esac
             case "$line" in
                 *'"initialize"'*) respond "$id" '{"protocolVersion":1}' ;;
                 *'"session/new"'*) respond "$id" '{"sessionId":"fixture","configOptions":['"$model"'],"modes":{"currentModeId":"'"$mode"'","availableModes":[{"id":"'"$mode"'","name":"Initial"},{"id":"plan","name":"Plan"}]}}' ;;
@@ -6793,6 +6878,7 @@ async fn held_mode_edit(change: HeldModeChange) {
                         printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":'"$update"'}}'
                     fi ;;
                 *'"session/prompt"'*'"first"'*)
+                    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call","toolCallId":"of-first","title":"run"}}}'
                     : > "$1/first"
                     (
                         tries=0
@@ -6801,13 +6887,16 @@ async fn held_mode_edit(change: HeldModeChange) {
                         respond "$id" '{"stopReason":"end_turn"}'
                     ) & ;;
                 *'"session/prompt"'*'"abort"'*) auth= ;;
-                *'"session/prompt"'*'"auth"'*) auth=$id ;;
+                *'"session/prompt"'*'"auth"'*) auth=$id code=-32000 ;;
+                *'"session/prompt"'*'"stopped"'*) auth=$id code=-32603 ;;
                 *'"session/cancel"'*)
                     wait_file "$1/release"
                     [ -n "$auth" ] || exit 1
-                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"auth required"}}\n' "$auth" ;;
-                *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*|*'"session/prompt"'*'"question"'*)
+                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":%s,"message":"no"}}\n' "$auth" "$code" ;;
+                *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*|*'"session/prompt"'*'"question"'*|*'"session/prompt"'*'"late"'*|*'"session/prompt"'*'"too big"'*)
                     case "$line" in
+                        *'"too big"'*) printf '{"jsonrpc":"2.0","id":70,"method":"elicitation/create","params":{"sessionId":"fixture","mode":"form","message":"%04097d","requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}}\n' 0; IFS= read -r reply ;;
+                        *'"late"'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call_update","toolCallId":"of-first","status":"completed"}}}' ;;
                         *'"question"'*)
                             printf '%s\n' '{"jsonrpc":"2.0","id":42,"method":"elicitation/create","params":{"sessionId":"fixture","mode":"form","message":"Question","requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}}'
                             wait_file "$1/release" ;;
@@ -6889,11 +6978,14 @@ async fn held_mode_edit(change: HeldModeChange) {
     let drivers = DriverRegistry::new().with(Arc::new(AcpDriver::new(
         AcpDriverConfig::new().agent(config),
     )));
+    let drivers = drivers.with(Arc::new(FakeDriver::default()));
     let rig = rig_with(limits(8, 8), drivers).await;
     let mut create = hold_create(&rig, "antigravity");
     create.model = Some("fast".into());
     create.permission_mode = Some(if withdrawal {
         PermissionMode::FullAccess
+    } else if matches!(change, HeldModeChange::AgentPrompt(..)) {
+        PermissionMode::Plan // The most that its sender can reach.
     } else {
         PermissionMode::AcceptEdits
     });
@@ -6923,16 +7015,39 @@ async fn held_mode_edit(change: HeldModeChange) {
         files.path().join("first").exists().then_some(())
     })
     .await;
-    if let HeldModeChange::Prompt(text, expected) = change {
+    let prompt = match change {
+        HeldModeChange::Prompt(text, expected) => Some((text, expected, None)),
+        HeldModeChange::AgentPrompt(text, code) => {
+            // Not a second ACP session: the script gives each the same session ID.
+            let create = rig.req(None, None);
+            let from = rig.kernel.sessions.create(&hold_person(), create).await;
+            Some((text, Some(code), Some(from.unwrap().id)))
+        }
+        _ => None,
+    };
+    if let Some((text, expected, from)) = prompt {
         let mut events = rig.subscribe();
-        let head = hold_turn(&rig, session, TurnInput::text(text)).await;
+        let mut sender = hold_person();
+        if from.is_some() {
+            sender.meta.next_turn = true;
+            sender.caller = Caller::Session(fleet_daemon::ctx::SessionCaller {
+                session: from,
+                harness: None,
+                evidence: fleet_daemon::ctx::Evidence::Credential,
+            });
+        }
+        let request = hold_request(session, TurnInput::text(text));
+        let held = hold_send(&rig, sender, request, from.is_none()).await;
+        let Ok(ResponseBody::TurnHeld { turn: head, .. }) = held else {
+            panic!("{held:?}")
+        };
         let tail = hold_turn(&rig, session, TurnInput::text("tail")).await;
         std::fs::write(files.path().join("finish"), []).unwrap();
         if text == "question" {
             collect_until(&mut events, |label| label == "upsert:awaitingapproval").await;
             std::fs::write(files.path().join("release"), []).unwrap();
         }
-        if matches!(text, "abort" | "auth") {
+        if matches!(text, "abort" | "auth" | "stopped") {
             held_dispatch_event(&mut events, head).await;
             rig.kernel.sessions.interrupt(session).await.unwrap();
             hold_notice(&mut events, tail).await;
@@ -6947,8 +7062,25 @@ async fn held_mode_edit(change: HeldModeChange) {
             verdicts.push((Some(head), code.to_owned()));
         }
         verdicts.push((Some(tail), "held_turn_not_sent".to_owned()));
-        assert_eq!(held_verdicts(&mut events, tail).await, verdicts);
+        let mut told = held_verdicts(&mut events, tail).await;
+        // A notice without a turn is the one in the chat of the sender.
+        told.retain(|(turn, _)| from.is_none() || turn.is_some());
+        assert_eq!(told, verdicts);
+        if let Some(from) = from {
+            let told = wait_for("the notice of the sender", || async {
+                let mut told = rig.items(from).await;
+                told.retain(|item| {
+                    matches!(&item.body, ItemBody::Notice(notice)
+                    if Some(notice.code.as_str()) == expected)
+                });
+                (!told.is_empty()).then_some(told.len())
+            })
+            .await;
+            assert_eq!(told, 1);
+        }
         rig.kernel.shutdown().await;
+        let sent = std::fs::read_to_string(files.path().join("prompts")).unwrap();
+        assert_eq!(sent.matches(&format!("\"{text}\"")).count(), 1, "{sent}");
         return;
     }
     if custom_agent {
@@ -7124,10 +7256,10 @@ async fn held_bytes_pool_is_reserved_once() {
     .unwrap_err();
     assert_eq!(error, oracle);
     rig.kernel.sessions.interrupt(winner).await.unwrap();
-    assert_eq!(
-        hold_notice(&mut events, turn).await.message,
-        "Fleet canceled the message before the next turn started."
-    );
+    let said = hold_notice(&mut events, turn).await.message;
+    assert!(said.starts_with(
+        "The message was not sent. Fleet canceled it before the next turn started.\n\nx"
+    ));
     hold_turn(&rig, loser, exact).await;
     rig.kernel.sessions.interrupt(loser).await.unwrap();
     for _ in 0..64 {
@@ -7179,9 +7311,9 @@ async fn only_accepted_controls_cancel() {
         assert_eq!(
             hold_notice(&mut events, turn).await.message,
             if accept {
-                "Fleet canceled the message before the next turn started."
+                "The message was not sent. Fleet canceled it before the next turn started.\n\ngo"
             } else {
-                "The next turn did not start. Fleet did not send the message."
+                "The next turn did not start. Fleet did not send the message.\n\ngo"
             }
         );
         assert_eq!(probe.starts.load(Ordering::Relaxed), 1);
@@ -7209,10 +7341,12 @@ async fn accepted_shutdown_interrupt_cancels_waiting_input() {
         panic!("expected a held send");
     };
     rig.kernel.shutdown().await;
-    for canceled in [turn, next] {
+    for (canceled, text) in [(turn, "go"), (next, "explicit")] {
         assert_eq!(
             hold_notice(&mut events, canceled).await.message,
-            "Fleet canceled the message before the next turn started."
+            format!(
+                "The message was not sent. Fleet canceled it before the next turn started.\n\n{text}"
+            )
         );
     }
     assert_eq!(probe.closes.load(Ordering::Relaxed), 0);
@@ -7253,7 +7387,7 @@ async fn disconnect_never_replays_a_held_message() {
     rig.kernel.shutdown().await;
     assert_eq!(
         hold_notice(&mut events, waiting).await.message,
-        "Fleet canceled the message before the next turn started."
+        "The message was not sent. Fleet canceled it before the next turn started.\n\ntail"
     );
     assert_eq!(probe.starts.load(Ordering::Relaxed), 2);
     assert!(!rig.items(session).await.iter().any(|item| {
@@ -18866,8 +19000,26 @@ mod leases {
             let parked = rig.remove(false).await.unwrap_err();
             assert!(parked.message.contains("in use"));
             assert!(nested.is_dir());
-            rig.kernel.sessions.stop(session).await.unwrap();
-            rig.wait_leases(0).await;
+            assert_eq!(rig.leases(), 1);
+            let sessions = &rig.kernel.sessions;
+            let (queued, release) = sessions.close_pauses().job_inspection.arm(session);
+            let person = RequestCtx::internal();
+            let list = rig.kernel.handle(&person, list_jobs(session));
+            let stop = async {
+                queued.await.unwrap();
+                sessions.stop(session).await.unwrap();
+            };
+            let resume = async {
+                rig.wait_leases(0).await;
+                release.send(()).unwrap();
+            };
+            let (listed, (), ()) =
+                tokio::time::timeout(WAIT, async { tokio::join!(list, stop, resume) })
+                    .await
+                    .unwrap();
+            let error = listed.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
+            assert!(error.message.contains("Try again"));
             rig.remove(false).await.unwrap();
             rig.kernel.shutdown().await;
         }
@@ -18910,21 +19062,152 @@ mod leases {
         }
 
         #[tokio::test]
+        async fn bg_linked_directory_forced_removal() {
+            let (_home, rig) = bg_rig(fleet_proc::ReaperKind::Auto).await;
+            let link = rig.tmp.path().join("link");
+            std::os::unix::fs::symlink(&rig.path, &link).unwrap();
+            let session = directory_job(&rig, &link).await;
+            rig.kernel.sessions.park(session).await.unwrap();
+            assert_eq!(rig.leases(), 1);
+            let removed = tokio::time::timeout(WAIT, rig.remove(true)).await;
+            removed.unwrap().unwrap();
+            assert!(!rig.worktree_exists());
+            rig.kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bg_attached_directory_requires_complete_index() {
+            for failed in [false, true] {
+                let (_home, mut rig) = bg_rig(fleet_proc::ReaperKind::Auto).await;
+                let ctx = RequestCtx::internal();
+                let cwd = rig.tmp.path().join("src");
+                let kernel = &rig.kernel;
+                let attach = (kernel.worktrees).attach(&ctx, rig.project, cwd.clone(), None);
+                attach.await.unwrap();
+                kernel.shutdown().await;
+                rig.kernel = Box::pin(Kernel::open_with_deferred_worktrees(
+                    (*kernel.deps.paths).clone(),
+                    (*kernel.deps.config).clone(),
+                    fake(FakeConfig::default()),
+                    Supervisor::new(),
+                    Arc::default(),
+                ))
+                .await
+                .unwrap();
+                let session = resume_directory(&rig, &cwd).await;
+                let kernel = &rig.kernel;
+                let start = || kernel.handle(&ctx, pwd_job(session));
+                let empty = async || {
+                    assert_eq!(
+                        kernel.handle(&ctx, list_jobs(session)).await.unwrap(),
+                        ResponseBody::BackgroundJobs(vec![])
+                    );
+                };
+                if failed {
+                    let db = rusqlite::Connection::open(&kernel.deps.paths.db).unwrap();
+                    db.execute_batch(
+                        "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'other', '', '{}', 0)",
+                    ).unwrap();
+                } else {
+                    tokio::time::pause();
+                    let before = tokio::time::Instant::now();
+                    let error = tokio::time::timeout(Duration::from_secs(6), start())
+                        .await
+                        .unwrap()
+                        .unwrap_err();
+                    assert_eq!(error.code, ErrorCode::Unavailable);
+                    assert!(before.elapsed() >= Duration::from_secs(5));
+                    tokio::time::resume();
+                    empty().await;
+                }
+                kernel.worktrees.start();
+                let error = start().await.unwrap_err();
+                let codes = [ErrorCode::InvalidRequest, ErrorCode::Unavailable];
+                assert_eq!(error.code, codes[usize::from(failed)]);
+                assert_eq!(error.message.contains("Restart Fleet"), failed);
+                empty().await;
+                let (waiting, go_on) = kernel.sessions.close_pauses().job_index.arm(session);
+                let close = async {
+                    waiting.await.unwrap();
+                    kernel.deps.shutdown.cancel();
+                    go_on.send(()).unwrap();
+                };
+                let (result, ()) = tokio::join!(start(), close);
+                assert!(result.unwrap_err().message.contains("shutting down"));
+                kernel.shutdown().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn bg_authority_change_during_index_wait() {
+            use fleet_core::Change::Keep;
+            let (_home, rig, session) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let (kernel, sessions) = (&rig.kernel, &rig.kernel.sessions);
+            let (_binding, agent) = agent_of(kernel, session);
+            for own in [false, true] {
+                let (waiting, go_on) = sessions.close_pauses().job_index.arm(session);
+                let change = async {
+                    waiting.await.unwrap();
+                    if own {
+                        let ask = Some(PermissionMode::Ask);
+                        let lower = sessions.update_settings(session, Keep, Keep, ask, None);
+                        lower.await.unwrap();
+                    } else {
+                        sessions.lower_an_authority_floor();
+                    }
+                    go_on.send(()).unwrap();
+                };
+                let (result, ()) = tokio::join!(kernel.handle(&agent, pwd_job(session)), change);
+                let code = result.err().map(|error| error.code);
+                assert_eq!(code, own.then_some(ErrorCode::Unauthorized));
+            }
+            kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bg_agent_mode_report_during_index_wait() {
+            let probe = Arc::new(Probe::default());
+            let drivers = probe_registry(&probe, true);
+            let (_home, rig) = bg_rig_with(fleet_proc::ReaperKind::Auto, drivers).await;
+            let session = resume_directory(&rig, rig.tmp.path()).await;
+            let (sessions, person) = (&rig.kernel.sessions, RequestCtx::internal());
+            let (waiting, go_on) = sessions.close_pauses().job_index.arm(session);
+            let report = async {
+                waiting.await.unwrap();
+                let ask = HarnessEvent::PermissionMode(PermissionMode::Ask);
+                probe.sink(session).send(ask).await.unwrap();
+                while sessions.get(session).await.unwrap().permission_mode != PermissionMode::Ask {
+                    tokio::task::yield_now().await;
+                }
+                go_on.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(rig.kernel.handle(&person, pwd_job(session)), report);
+            assert!(result.unwrap_err().message.contains("Job access changed"));
+            rig.kernel.shutdown().await;
+        }
+
+        fn pwd_job(session: SessionId) -> RequestBody {
+            RequestBody::BackgroundJob {
+                session,
+                action: Start {
+                    argv: vec!["pwd".to_owned()],
+                },
+            }
+        }
+
+        #[tokio::test]
         async fn bg_unassigned_directory() {
             let (_home, rig) = bg_rig(fleet_proc::ReaperKind::Auto).await;
             let cwd = rig.path.with_file_name("unassigned");
             std::fs::create_dir(&cwd).unwrap();
             let session = resume_directory(&rig, &cwd).await;
-            let request = RequestBody::BackgroundJob {
-                session,
-                action: Start {
-                    argv: vec!["pwd".to_owned()],
-                },
-            };
+            let request = pwd_job(session);
             let ctx = RequestCtx::internal();
             let error = rig.kernel.handle(&ctx, request).await.unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidRequest);
-            assert!(error.message.contains("worktree"));
+            assert!(error.message.contains(&cwd.display().to_string()));
+            assert!(error.message.contains("outside"));
+            assert!(error.message.contains("in a worktree"));
             rig.kernel.shutdown().await;
         }
 
@@ -19078,10 +19361,19 @@ mod leases {
 
         #[tokio::test]
         async fn a_job_without_exit_proof_does_not_hold_the_driver_stop() {
+            job_shutdown_deadline(true).await;
+        }
+
+        #[tokio::test]
+        async fn a_fast_driver_leaves_twenty_seconds_for_job_exit_proof() {
+            job_shutdown_deadline(false).await;
+        }
+
+        async fn job_shutdown_deadline(stall_driver: bool) {
             let stopping = Arc::new(tokio::sync::Semaphore::new(0));
             let probe = Arc::new(Probe {
                 driver_shutdown: Some(Arc::clone(&stopping)),
-                stall_stop_once: true.into(),
+                stall_stop_once: stall_driver.into(),
                 ..Probe::default()
             });
             let (_home, rig) =
@@ -19107,6 +19399,7 @@ mod leases {
             })
             .await
             .unwrap();
+            let started = tokio::time::Instant::now();
             let mut shutdown = Box::pin(sessions.shutdown());
             let driver = tokio::time::timeout(Duration::from_secs(10), stopping.acquire());
             tokio::select! {
@@ -19114,6 +19407,20 @@ mod leases {
                 result = driver => result.expect("the driver stop waited for the job").unwrap().forget(),
             }
             tokio::time::pause();
+            if !stall_driver {
+                let before = started + Duration::from_secs(19);
+                let after = started + Duration::from_secs(21);
+                assert!(
+                    tokio::time::timeout_at(before, &mut shutdown)
+                        .await
+                        .is_err()
+                );
+                assert!(tokio::time::timeout_at(after, &mut shutdown).await.is_ok());
+                tokio::time::resume();
+                release.send(()).unwrap();
+                rig.kernel.shutdown().await;
+                return;
+            }
             let at_proof = tokio::time::timeout(Duration::from_secs(21), &mut shutdown);
             assert!(at_proof.await.is_err(), "job wait ended before proof");
             tokio::time::resume();

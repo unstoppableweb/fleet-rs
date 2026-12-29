@@ -44,7 +44,9 @@ pub(crate) async fn run(ctx: &Ctx, command: RemoteCommand) -> Result<ExitCode> {
                 if let Some(error) = daemon {
                     body["code"] = serde_json::to_value(error.code)?;
                 }
-                json(&body)?;
+                if json(&body).is_err() {
+                    note(&terminal_safe(&message));
+                }
             } else {
                 note(&message);
             }

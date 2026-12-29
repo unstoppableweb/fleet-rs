@@ -77,7 +77,7 @@ pub(crate) fn earlier_turn_message(turn: EarlierTurn) -> String {
         }
         EarlierTurn::Settling => return RETRY.into(),
     };
-    format!("{unknown} To continue, stop this session, then resume it or send your message again.")
+    format!("{unknown} To continue, stop this session, then resume it.")
 }
 
 #[cfg(feature = "test-support")]

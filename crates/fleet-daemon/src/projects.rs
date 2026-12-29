@@ -2732,10 +2732,20 @@ fn seed_refusal_err(path: &Path, e: &std::io::Error) -> ServiceError {
     }
 }
 
+#[cfg(windows)]
+fn windows_refusal_with_path(pre: &str, path: &Path, msg: &str) -> ServiceError {
+    let s = path.display().to_string();
+    ServiceError::invalid(if msg.contains(&s) {
+        msg.to_owned()
+    } else {
+        format!("{pre}{s}: {msg}")
+    })
+}
+
 pub(crate) fn checkout_io_error(path: &Path, e: &std::io::Error) -> ServiceError {
     #[cfg(windows)]
     if let Some(msg) = fleet_import::windows_checkout_refusal(e) {
-        return ServiceError::invalid(msg);
+        return windows_refusal_with_path("", path, msg);
     }
     ServiceError::invalid(format!("{}: {e}", path.display()))
 }
@@ -3078,7 +3088,8 @@ fn require_local_path_syntax(path: &Path, what: &str) -> ServiceResult<()> {
     #[cfg(windows)]
     if windows_local_drive_letter(path).is_none() {
         return Err(ServiceError::invalid(format!(
-            "{what} must be a local drive path"
+            "{what} {}: must be a local drive path",
+            fleet_git::error::redact(&path.display().to_string())
         )));
     }
     Ok(())
@@ -3229,6 +3240,9 @@ where
     match source {
         ProjectSource::Local { path } => {
             require_local_path_syntax(&path, "source path")?;
+            #[cfg(windows)]
+            fleet_git::check_win_path_components(&path)
+                .map_err(|e| ServiceError::invalid(e.to_string()))?;
             let canon = canon_fn(path.clone()).await.map_err(|e| {
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
@@ -3236,7 +3250,7 @@ where
             let git_path = git_path_for_on(git, &canon).await.map_err(|e| {
                 #[cfg(windows)]
                 if let Some(msg) = fleet_import::windows_checkout_refusal(&e) {
-                    return ServiceError::invalid(msg);
+                    return windows_refusal_with_path("source path ", &path, msg);
                 }
                 ServiceError::invalid(format!("source path {}: {e}", path.display()))
             })?;
@@ -4650,15 +4664,12 @@ mod tests {
         ] {
             let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let res = prepare_checked(
-                &test_git(),
-                ProjectSource::Local {
-                    path: local_path.clone(),
-                },
-                dirs,
-                resolver(&entered, &called),
-            )
-            .await;
+            let loc = ProjectSource::Local {
+                path: local_path.clone(),
+            };
+            let pre = prepare_checked(&test_git(), loc, dirs, resolver(&entered, &called)).await;
+            assert!(pre.is_err() && entered.load(std::sync::atomic::Ordering::Acquire) == 0);
+            let res = resolver(&entered, &called)(local_path.clone()).await;
             assert!(
                 res.is_err()
                     && entered.load(std::sync::atomic::Ordering::Acquire) > 0
@@ -4978,8 +4989,60 @@ mod tests {
         assert!(ret.message.contains("dot or space") && ret.message.contains(&sb_s));
         assert!(ret.message.contains(rec), "{ret}");
         assert_eq!(k.projects.get(pid).await.unwrap().local_repo, Some(sb));
+        // Local pre-check before canon_fn, refusal path UX, and retry/resume settlement.
+        let lsrc = ProjectSource::Local {
+            path: PathBuf::from(r"C:\w\repo."),
+        };
+        let lm = prepare_checked(&k.deps.git, lsrc, dirs, |_| async { panic!() })
+            .await
+            .unwrap_err()
+            .message;
+        assert!(lm.contains("dot or space") && lm.contains(r"C:\w\repo."));
+        assert!(
+            require_local_path_syntax(Path::new(r"\\srv\sh\r"), "s")
+                .unwrap_err()
+                .message
+                .contains(r"\\srv\sh\r")
+        );
+        let cio = checkout_io_error(Path::new(r"C:\w\r"), &Error::new(K::TimedOut, na_m));
+        assert!(cio.message.contains(r"C:\w\r") && cio.message.contains("try again"));
+        let (rsrc, git) = (tmp.path().join("rsrc"), &k.deps.git);
+        std::fs::create_dir(&rsrc).unwrap();
+        let ci = "init -b main|-c user.name=a -c user.email=a@b commit --allow-empty -m x";
+        for args in ci.split('|') {
+            let call = fleet_git::GitCall::new(args.split(' ')).cwd(&rsrc);
+            git.run(call).await.unwrap();
+        }
+        let raw = std::fs::canonicalize(&rsrc).unwrap();
+        let ps = fleet_core::win_fs::strip_verbatim(&raw.to_string_lossy());
+        let mut rrow = k.projects.get(pid).await.unwrap();
+        let sb_exp = rrow.local_repo.clone();
+        rrow.source = ProjectSource::Remote {
+            url: format!("file:///{}", ps.replace('\\', "/")),
+        };
+        for res in [false, true] {
+            let (step, note, reason) = (PrepareStep::Queued, None, "old".into());
+            rrow.state = if res {
+                ProjectState::Preparing { step, note }
+            } else {
+                ProjectState::Failed { reason }
+            };
+            let cmd = WriteCmd::UpsertProject(rrow.clone());
+            store.write(cmd).await.unwrap();
+            if res {
+                resume_preparing(Arc::clone(inner)).await;
+            } else {
+                k.projects.retry(pid).await.unwrap();
+            }
+            while inner.preparing.lock().contains_key(&pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let got = k.projects.get(pid).await.unwrap();
+            let ok = matches!(&got.state, ProjectState::Failed { reason } if reason.contains(&sb_s) && reason.contains(rec));
+            assert!(ok && got.local_repo == sb_exp && !mp.exists());
+        }
         // Project + plugin file:// refusals (percent-encoded guidance, reserved, overlong).
-        let guide = r"percent encoding (folder: C:\My Repos\x); rename the folder";
+        let guide = "without percent encoding";
         let over = "a".repeat(fleet_git::MAX_WIN_GIT_PATH_UNITS);
         let over_u = format!("file:///C:/{over}");
         let cases = [
@@ -4997,6 +5060,8 @@ mod tests {
             };
             let ge = k.deps.plugins.add(ps).await.unwrap_err();
             assert!(pe.message.contains(want) && ge.message.contains(want));
+            let no_bad = |m: &str| !m.contains("plain path") && !m.contains("local drive path");
+            assert!(no_bad(&pe.message) && no_bad(&ge.message));
         }
         let listed = k.projects.list(PageRequest::default()).await.unwrap();
         assert_eq!(listed.items.len(), 1);

@@ -1600,6 +1600,10 @@ async fn open_session_inner(
             let _ = close.await;
         }
     }
+    // What this open was in the way of asks again now, whoever still waits for the open.
+    if let Some(hooks) = env.hooks() {
+        hooks.claim_released(live.id);
+    }
     Ok(Opened {
         live,
         first_turn,

@@ -117,7 +117,7 @@ For example, the person can use `fleet session plugins <ses> --disable-extension
 `fleet plugin approvals` reads all pages without marking rows seen. It shows the
 time, caller class and source. Text shows session IDs beside titles. JSON puts
 the known requesting session ID in `approval.session`. The notice reports a change but
-does not prove who made it. A project change does not revoke session copies.
+does not prove who made it. A project change does not revoke ready session copies.
 `fleet project plugins <project> --disable-extension ID` reports copies with the
 plugin on and off (`copies` in JSON). The list includes both. Text quotes titles.
 One snapshot supplies all pages. `--json` returns an object, not an array.
@@ -130,7 +130,8 @@ Text counts stale approvals separately. A Fleet update or a change to the
 extension can require another review. JSON lists only current approvals.
 With `extensions.approval_snapshot`, a list over 16,384 rows, 16 MiB total or
 64 KiB per row returns no rows. The error gives the limit and the amount found.
-The project command above removes only the project approval, not session copies.
+The project command above removes the project approval and pending session copies.
+The list marks a copy `pending` until the session first commits Idle. JSON uses `approval.pending_from`.
 `fleet plugin rm <name>` removes the plugin and its approvals everywhere.
 If both lists are busy, wait and retry. If a list has closed, load it again.
 `--no-plugins`, `--none`, `--only` and ordinary toggles keep consent. Only an
@@ -142,7 +143,7 @@ An approval with an unknown field or mode is inactive. Only a person can use
 `fleet project rm` while the project has any extension approval, even an inactive
 or stale one.
 
-- A project default only affects **new** sessions; existing sessions are untouched.
+- A project default applies to **new** sessions. A change can remove pending approval copies during opening.
 - Fleet stores a session change at once. A running turn continues with its current configuration.
   Claude managed MCP changes stay pending until restart or park. This includes catalog removal, credential clearing, or a per-session disable.
   The CLI and GUI use a general pending label

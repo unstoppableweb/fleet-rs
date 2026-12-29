@@ -3507,3 +3507,63 @@ async fn windows_shutdown_and_wait_rejects_generic_stream_without_sending_shutdo
         srv.await.unwrap();
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_methods_reject_invalid_path_components_before_absolute() {
+    use fleet_core::{ProjectId, model::ProjectSource as Src};
+    use fleet_protocol::{AttachOutcome, AttachResult};
+    use std::{io::ErrorKind as K, path::PathBuf};
+    fn chk<T>(r: crate::Result<T>) {
+        let ok = matches!(r, Err(ClientError::Io { source, .. })
+            if source.kind() == K::InvalidInput
+                && ["token", "secret", "host"].iter().all(|s| !source.to_string().contains(s)));
+        assert!(ok);
+    }
+    let clean = |m: &str| ["token", "secret", "host"].iter().all(|s| !m.contains(s));
+    let ((cl, mut fake), pid, ap) = (pair().await, ProjectId::new(), crate::AddProject::new);
+    let url = "https://e.invalid/r.git".into();
+    let rem = Src::Remote { url };
+    for bad in [
+        r"C:\w\repo.",
+        r"C:\w\repo ",
+        r"C:\w\CON",
+        "file://token@host/share/repo?secret=1",
+    ] {
+        let p = PathBuf::from(bad);
+        chk(cl.add_project(ap(Src::Local { path: p.clone() })).await);
+        chk(cl.add_project(ap(rem.clone()).seeded_from(p.clone())).await);
+        chk(cl.update_project(pid, Some(p.clone()), None).await);
+        chk(cl.attach_worktree(pid, p.clone(), None).await);
+        let r = cl.attach_worktrees(pid, [p.clone()]).await.unwrap();
+        let AttachOutcome::Failed(pe) = &r[0].outcome else {
+            panic!("{r:?}")
+        };
+        assert!(r.len() == 1 && r[0].path == p && pe.code == ErrorCode::InvalidRequest);
+        assert!(clean(&pe.message));
+    }
+    let (g1, bad, g2) = (abs_work("wt1"), PathBuf::from(r"C:\w\CON"), abs_work("wt2"));
+    let (c2, ps) = (cl.clone(), vec![g1.clone(), bad.clone(), g2.clone()]);
+    let call = tokio::spawn(async move { c2.attach_worktrees(pid, ps).await });
+    let req = fake.request().await;
+    let RequestBody::AttachWorktrees { paths: got, .. } = req.body else {
+        panic!()
+    };
+    assert_eq!(got, [g1.clone(), g2.clone()]);
+    let rs: Vec<_> = got
+        .into_iter()
+        .map(|path| AttachResult {
+            outcome: AttachOutcome::Attached(attached_entry(&path)),
+            path,
+        })
+        .collect();
+    fake.respond(req.id, ResponseBody::WorktreesAttached(rs))
+        .await;
+    let out = call.await.unwrap().unwrap();
+    let ps: Vec<_> = out.iter().map(|r| &r.path).collect();
+    assert_eq!(ps, [&g1, &bad, &g2]);
+    assert!(out[0].outcome.entry().is_some() && out[2].outcome.entry().is_some());
+    assert!(
+        matches!(&out[1].outcome, AttachOutcome::Failed(e) if e.code == ErrorCode::InvalidRequest)
+    );
+}

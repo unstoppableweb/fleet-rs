@@ -256,7 +256,8 @@ pub(crate) mod win_path {
         Ok(PathBuf::from(OsString::from_wide(plain)))
     }
 
-    const UNSUPPORTED_WIN_FILE_URL: &str = "unsupported Windows file:// URL; use a local drive path or an unencoded file:///C:/... URL";
+    const UNSUPPORTED_WIN_FILE_URL: &str = "unsupported Windows file:// URL; write an unencoded local drive URL such as file:///C:/path/to/repo";
+    const PCT_ENCODED_WIN_FILE_URL: &str = "Windows file:// URL contains percent encoding; write the URL without percent encoding (for example file:///C:/My Repos/repo), or rename the folder if its name contains % or #";
 
     fn open_dir_id(path: &Path) -> io::Result<fleet_core::win_fs::StableFileId> {
         use std::os::windows::fs::OpenOptionsExt as _;
@@ -293,49 +294,26 @@ pub(crate) mod win_path {
         verified_plain_dir_path_with(path, open_dir_id)
     }
 
-    fn decode_win_file_pct(rest: &str) -> Option<String> {
-        if rest.contains(['?', '#']) {
-            return None;
-        }
-        let rest = rest
-            .get(..10)
-            .filter(|p| p.eq_ignore_ascii_case("localhost/"))
-            .map_or(rest, |_| &rest[9..]);
-        let b = rest.strip_prefix('/')?.as_bytes();
-        if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'/' {
-            return None;
-        }
-        let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
-        while i < b.len() {
-            if b[i] == b'%' {
-                let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
-                i += 3;
-            } else {
-                out.push(if b[i] == b'/' { b'\\' } else { b[i] });
-                i += 1;
-            }
-        }
-        String::from_utf8(out).ok()
-    }
-
     pub(crate) fn git_clone_source_arg(source: &str) -> Result<OsString, crate::GitError> {
         if let Some((scheme, rest)) = source.split_once("://")
             && scheme.eq_ignore_ascii_case("file")
         {
             if rest.contains('%') {
-                let msg = decode_win_file_pct(rest).map_or_else(
-                    || UNSUPPORTED_WIN_FILE_URL.to_owned(),
-                    |p| {
-                        format!(
-                            "file:// URL contains percent encoding (folder: {p}); rename the folder to avoid percent-encoded characters, or pass the plain path when not using git URL options"
-                        )
-                    },
-                );
-                return Err(crate::GitError::InvalidInput(msg));
+                return Err(crate::GitError::InvalidInput(
+                    PCT_ENCODED_WIN_FILE_URL.to_owned(),
+                ));
             }
-            let path =
-                fleet_core::file_uri::parse_unencoded_local_file_url(source).ok_or_else(|| {
+            let a = rest
+                .get(..10)
+                .filter(|p| p.eq_ignore_ascii_case("localhost/"))
+                .map_or(rest, |_| &rest[9..]);
+            let b = a.as_bytes();
+            let ok =
+                b.len() >= 4 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2..4] == *b":/";
+            let path = ok
+                .then(|| fleet_core::file_uri::parse_unencoded_local_file_url(source))
+                .flatten()
+                .ok_or_else(|| {
                     crate::GitError::InvalidInput(UNSUPPORTED_WIN_FILE_URL.to_owned())
                 })?;
             validate_path(&path, true)?;
@@ -793,19 +771,19 @@ mod win_path_tests {
         let pct = git_clone_source_arg("file:///C:/My%20Repos/x")
             .unwrap_err()
             .to_string();
-        assert!(
-            pct.contains(r"(folder: C:\My Repos\x)")
-                && pct.contains("when not using git URL options"),
-            "{pct}"
-        );
+        assert!(pct.contains("without percent encoding"), "{pct}");
         for sensitive in [
+            "file://token@host/share/repo",
             "file://user:secret@host/repo",
             "file:///C:/repo?token=secret",
+            "file:///C:/My%20Repos/x%3Ftoken=secret",
+            "file:///C:/My%20Repos/x%0a%1b",
             "file:///C:/My%20Repos/x?token=secret",
             "file:///C:/My%20Repos/x#secret",
         ] {
             let err = git_clone_source_arg(sensitive).unwrap_err().to_string();
-            assert!(!err.contains("secret") && !err.contains("token"), "{err}");
+            let bad = "token|secret|\n|\x1b|plain path|local drive path";
+            assert!(bad.split('|').all(|b| !err.contains(b)), "{err}");
         }
         let over_url = format!("file:///C:/{}", "a".repeat(MAX_WIN_GIT_PATH_UNITS));
         for bad_src in [
