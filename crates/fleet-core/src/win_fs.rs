@@ -4323,7 +4323,7 @@ pub(crate) mod tests {
         ensure_handle_on_local_disk(&f).unwrap();
     }
 
-    fn create_raw_junction(junction: &Path, sub: &str, print: &str) -> io::Result<()> {
+    pub(crate) fn create_raw_junction(junction: &Path, sub: &str, print: &str) -> io::Result<()> {
         std::fs::create_dir(junction)?;
         let sw: Vec<u16> = OsStr::new(sub).encode_wide().collect();
         let pw: Vec<u16> = OsStr::new(print).encode_wide().collect();

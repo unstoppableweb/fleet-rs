@@ -276,6 +276,9 @@ pub(super) struct Outcome {
     /// The parent already knows (it stopped the delegate itself, or the
     /// launch failure was reported to its own tool call): no notice.
     pub(super) silent: bool,
+    /// The ID of its end, from before the look asked the session. The store refuses the end if a
+    /// turn of the agent began or ended after it.
+    since: Option<Uuid>,
 }
 
 impl Outcome {
@@ -287,6 +290,7 @@ impl Outcome {
             item: None,
             excerpt: String::new(),
             silent: false,
+            since: None,
         }
     }
 
@@ -720,6 +724,8 @@ impl Inner {
         });
         run.retry_wait.clone_from(&retry_wait);
         if outcome.status == DelegationStatus::Completed {
+            // A later turn of the agent refuses the end with this answer, as after a look.
+            outcome.since = Some(Uuid::now_v7());
             run.retries = 0;
             run.capacity_progress = None;
         }
@@ -1011,7 +1017,7 @@ impl Inner {
             timing: ReportTiming::Recovered(Timestamp(i64::MAX)), // never an overdue report
             busy_steer_at: None,
             hold: [news, Hold::ForPerson][usize::from(st.away.contains_key(&to))],
-            told: Some(text),
+            told: Some((text, lost)),
         };
         let now = tokio::time::Instant::now().into_std();
         st.notices_of(to, now).add(entry, now);
@@ -1123,7 +1129,7 @@ impl Inner {
             || st
                 .notices
                 .get(&parent)
-                .is_some_and(|batch| !batch.is_idle() || batch.delivering || batch.loading())
+                .is_some_and(|batch| batch.holds_run() || batch.delivering || batch.loading())
             || st.kids_of(parent) != 0
             || st.runs.get(&parent).is_some_and(person);
         (own, others)
@@ -1470,6 +1476,7 @@ impl Inner {
             }
             if over.is_some() {
                 let text = inner.excerpt_of(child, item).await;
+                let since = Some(Uuid::now_v7());
                 // The row reads idle before the hook of a next turn. The actor answers after it.
                 let asked = inner.sessions.actor_step(child).await;
                 #[cfg(test)]
@@ -1492,7 +1499,7 @@ impl Inner {
                     && let Some((_, saved)) = &mut run.wait_completion
                     && saved.status == DelegationStatus::Completed
                 {
-                    (saved.item, saved.excerpt) = (Some(item), text);
+                    (saved.item, saved.excerpt, saved.since) = (Some(item), text, since);
                     let timer = (run.background_wait)
                         .take_if(|w| matches!(w.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred));
                     again = run.background_wait.is_some();
@@ -1593,6 +1600,8 @@ impl Inner {
         let scope = if delivery {
             EndScope::Delivery(st.runs.get_mut(&ev.session).map(|run| {
                 run.notify_wake_undo();
+                // The cut turn came after the answer that is owed a look.
+                run.owed = None;
                 let stamp = Uuid::now_v7();
                 run.pending_end = Some(stamp);
                 (GenerationId::from(&run.rec), stamp)
@@ -2019,7 +2028,7 @@ impl Inner {
         outcome: Outcome,
         proof: Option<SettlementProof>,
     ) {
-        let exhausted = outcome.capacity_exhausted;
+        let (exhausted, since) = (outcome.capacity_exhausted, outcome.since);
         let Some(record) = self.settlement_record(st, child, outcome) else {
             return;
         };
@@ -2051,7 +2060,7 @@ impl Inner {
         run.settlement_retry = proof
             .and_then(SettlementProof::waiting)
             .map(|_| Arc::default());
-        let ticket = self.persist.settle_tracked(record.clone(), proof);
+        let ticket = self.persist.settle_tracked(record.clone(), proof, since);
         let signal = run.settlement_retry.clone();
         let inner = Arc::clone(self);
         // The store repeats an end until it has a verdict, but only an end with a proof.
@@ -2209,11 +2218,15 @@ impl Inner {
             inner.gates.settlement_receipt_ready.pause(child).await;
             if verdict == SettlementCommit::OwnTurn {
                 let mut state = inner.state.lock();
-                // Nothing looks at a session that has ended: its end goes on as before.
-                let ended = state.ends.contains_key(&child);
-                if let Some(run) = state.runs.get_mut(&child).filter(|run| same_run(run))
-                    && !ended
-                {
+                let ended = state.ends.get(&child).cloned();
+                if let Some(run) = state.runs.get_mut(&child).filter(|run| same_run(run)) {
+                    // Nothing looks at a session that has ended: its run ends as the session did.
+                    if let Some(end) = ended {
+                        run.settlement_pending = false;
+                        let outcome = Outcome::new(end.status, Some(end.reason)).silent(end.silent);
+                        inner.begin_durable_settlement(&mut state, child, outcome);
+                        return;
+                    }
                     // The run waits again. Only the look after that turn closes it.
                     run.retire_wait_settlement();
                     let outcome = Outcome::new(DelegationStatus::Completed, None);
@@ -2235,8 +2248,14 @@ impl Inner {
                 if failures.is_power_of_two() {
                     tracing::warn!(?generation, failures, "retrying refused wait settlement");
                 }
-                let next =
-                    inner.retry_wait_settlement(&record, original, signal, same_run, &mut backoff);
+                let next = inner.retry_wait_settlement(
+                    &record,
+                    operation,
+                    original,
+                    signal,
+                    same_run,
+                    &mut backoff,
+                );
                 let retry = tokio::select! {
                     biased;
                     () = inner.deps.shutdown.cancelled() => None,
@@ -2319,6 +2338,7 @@ impl Inner {
     async fn retry_wait_settlement(
         self: &Arc<Self>,
         record: &Delegation,
+        operation: Uuid,
         original: OwnedEnd,
         retry: &tokio::sync::Notify,
         same_run: impl Fn(&super::state::Run) -> bool,
@@ -2391,7 +2411,9 @@ impl Inner {
                         }
                         end.key = owner.key;
                         let proof = Some(SettlementProof::Turn(end));
-                        return Some(self.persist.settle_tracked(record.clone(), proof));
+                        // The same ID: the store still sees a turn since the first try.
+                        let id = Some(operation);
+                        return Some(self.persist.settle_tracked(record.clone(), proof, id));
                     }
                     OwnerPhase::Reserved if notified || !run.matches_owner(owner.key) => continue,
                     OwnerPhase::Reserved => WakeReservation {

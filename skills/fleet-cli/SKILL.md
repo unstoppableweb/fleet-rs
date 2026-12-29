@@ -1424,6 +1424,8 @@ Within that total, non-person callers together may hold 32 messages and 512 KiB.
 An interrupted or failed predecessor, stop or shutdown cancels the hold.
 Fleet sends a held message when its turn can start. If the turn cannot start,
 Fleet posts a notice in this session and in the session that sent the message.
+For a person's message the notice has the whole text, or its first words if the
+chat already shows the message. Fleet does not send it again.
 Do not use `--next-turn` with a Claude session: if it still has a late steer at the end
 of a turn, the held text can be lost or get the answer of the steer. Use the message tool.
 Empty text cannot be held. If a sender loses permission, Fleet skips only

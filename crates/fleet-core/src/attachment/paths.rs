@@ -1302,6 +1302,13 @@ impl<'a> SourceLocation<'a> {
         &self.real
     }
 
+    /// The resolved path when the entry existed and was opened cleanly.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn existing_path(self) -> Option<PathBuf> {
+        (self.deferred_error.is_none() && self.handle.is_some()).then_some(self.real)
+    }
+
     #[cfg(not(windows))]
     fn into_admitted(self, check_single_link: bool) -> io::Result<AdmittedSource> {
         if let Some((_, error)) = self.missing {
@@ -3396,6 +3403,25 @@ struct PreparedGuard {
     entry_path: PathBuf,
 }
 
+/// Compares paths, normalizing Windows `\\?\X:` and `X:` drive prefixes.
+#[must_use]
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(not(windows))]
+    return a == b;
+    #[cfg(windows)]
+    {
+        use std::path::{Component::Prefix, Prefix as P};
+        let k = |c| match c {
+            Prefix(x) => match x.kind() {
+                P::Disk(d) | P::VerbatimDisk(d) => Err(d.to_ascii_uppercase()),
+                _ => Ok(c),
+            },
+            _ => Ok(c),
+        };
+        a.components().map(k).eq(b.components().map(k))
+    }
+}
+
 impl PartialEq for PreparedAttachment {
     fn eq(&self, other: &Self) -> bool {
         #[cfg(windows)]
@@ -3406,7 +3432,7 @@ impl PartialEq for PreparedAttachment {
             return false;
         }
         self.session == other.session
-            && self.path == other.path
+            && same_path(&self.path, &other.path)
             && Arc::ptr_eq(&self.file, &other.file)
     }
 }
@@ -3509,7 +3535,7 @@ impl PreparedAttachment {
     /// Whether this delivery names exactly this copy and its owning session.
     #[must_use]
     pub fn matches(&self, session: crate::SessionId, path: &Path) -> bool {
-        self.session == session && self.path == path
+        self.session == session && same_path(&self.path, path)
     }
 
     /// Checks the named entry against the pinned descriptor without reading file bytes.
@@ -9094,5 +9120,26 @@ mod tests {
         assert!(ran_on_worker.load(Ordering::Acquire));
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_path_normalizes_windows_drive_prefixes() {
+        use crate::win_fs::{self as wf, tests::create_raw_junction as mkj};
+        let p = Path::new;
+        assert!(same_path(p(r"\\?\C:\a\b"), p(r"c:\a\b")));
+        assert!(!same_path(p(r"\\?\C:\a\b"), p(r"C:\a\c")));
+        assert!(!same_path(p(r"\\?\UNC\s\sh\a"), p(r"C:\s\sh\a")));
+        let tmp = tempfile::tempdir().unwrap();
+        let ju = tmp.path().join("ju");
+        mkj(&ju, r"\??\UNC\192.0.2.1\s", r"\\192.0.2.1\s").unwrap();
+        let run = |x: &Path| {
+            wf::reset_native_open_count();
+            let err = open_source_for_location_checked(x, &|| Ok(())).err();
+            (err.unwrap().kind(), wf::native_open_count())
+        };
+        let ((k0, n0), (k1, n1)) = (run(&ju), run(&ju.join("a.txt")));
+        let pd = io::ErrorKind::PermissionDenied;
+        assert!(k0 == pd && k1 == pd && n0 > 0 && n1 - n0 == 0);
     }
 }

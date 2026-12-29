@@ -908,12 +908,12 @@ impl SweepCtx<'_> {
             }
             match verify_private_handle(&h, false, true) {
                 Ok(()) => return true,
-                Err(e) if e.kind() != io::ErrorKind::PermissionDenied => return fail(e),
+                Err(e) if !crate::win_fs::is_policy_mismatch(&e) => return fail(e),
                 Err(_) => {}
             }
             let reason = match verify_ow_locked_security(&h, w::FILE_GENERIC_READ) {
                 Ok(()) => "ow_locked",
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => "dacl_mismatch",
+                Err(e) if crate::win_fs::is_policy_mismatch(&e) => "dacl_mismatch",
                 Err(e) => return fail(e),
             };
             self.note_kept(*op_dir, name.to_str(), reason, &fmt_sid(id));
@@ -2498,17 +2498,15 @@ mod tests {
             assert!(r4.unwrap_err().kind() == io::ErrorKind::Unsupported && ops_count(&d3) == 0);
             assert_eq!(read_f(&d3, "pre.txt"), b"pre");
         }
-        let (rt5, _) = env5.root_ops();
+        let (rt5, o5) = env5.root_ops();
         plant_move(&rt5, CL, b"left", false);
         arm_dir_enum_failure(1);
         let (s5, t5) = sw(&env5);
         clear_dir_enum_failure();
         assert_eq!((s5.refused_subtrees, s5.kept_leftovers), (1, 1));
         assert!(t5.contains("unverified_leftover") && t5.contains("kind="));
-        assert_eq!(
-            u128::from(nt_file_index(&d3.fd).unwrap().cast_unsigned()),
-            w::file_identity(&d3.fd).unwrap().stable_id().unwrap().1
-        );
+        let v5 = w::file_identity(&o5.fd).unwrap().stable_id().unwrap().0;
+        assert!(t5.contains(&fmt_nt(v5, nt_file_index(&o5.fd).unwrap())));
         let (d6, _, o6) = env6.sess3();
         let (op, h) = (OpDir::SessionOps, (OpDir::Staged, "x.txt".into()));
         for i in 1u128..=255 {
@@ -2538,14 +2536,14 @@ mod tests {
             r7.unwrap_err().kind() == io::ErrorKind::Other && !d7.path.join("dup-2.txt").exists()
         );
         assert_eq!(read_f(&stg7, "dup.txt"), b"new");
-        // Non-PermissionDenied verify_private_handle error keeps dispose record.
+        // Non-policy PermissionDenied verify_private_handle error keeps dispose record.
         let env8 = Env::new().await;
         let (d8, _, o8) = env8.sess3();
         let _ = sd(&o8, mk_file(&d8, "vp.txt", b"vp"));
         crate::win_fs::arm_verify_private_failure(1);
         let (s8, t8) = sw(&env8);
         assert_eq!(tally(s8, &d8), (0, 0, 0, 1, 1));
-        assert!(t8.contains("probe_failed") && t8.contains("Other"));
+        assert!(t8.contains("probe_failed") && t8.contains("PermissionDenied"));
         assert_eq!(tally(env8.sweep(), &d8), (0, 0, 1, 0, 0));
     }
 }

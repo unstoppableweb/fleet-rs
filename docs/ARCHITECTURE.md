@@ -1837,7 +1837,10 @@ daemon restart without a persisted counter or deleted-child records.
     before enqueueing. Overflow refuses the send without changing the queue.
     Charges drop on dispatch, refusal or actor loss. After a matching normal turn end, Fleet checks the
     receiver and settings again before it sends the oldest held message.
-    If the send cannot start, Fleet posts a notice in this session. The session that sent
+    If the send cannot start, Fleet posts a notice in this session. The chat has the whole
+    text of a person one time: in the notice, or in the message itself if the harness already
+    showed it, and then the notice has the first words. The agent of the session does not
+    get this text. The session that sent
     the message gets it too, one time, with its first words, in its transcript, and its agent
     reads it (see "Fleet's own lines"): best effort; it may not arrive at a shutdown or a crash.
     If pending delegate reports
@@ -10760,8 +10763,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     because a next one can start at once and nothing tells Fleet before. Then the
     answer of that turn closes the run, if no later turn ended and nothing is open.
     Else the hour goes on. A stop also goes first. The run keeps the answer that needs a
-    look (`Run::owed`), and one look runs for it. Only a look that decides takes it away: it
-    closes the run, or it starts the hour again for a job or a question of the agent. If
+    look (`Run::owed`), and one look runs for it. A look that decides takes it away: it
+    closes the run, or it starts the hour again for a job or a question of the agent. A next
+    turn that is cut takes it away, too: its answer is not the last word any more. If
     something else is open, the next event that can end it asks again. One function has the
     list (`Inner::open_work`). This look asks for all of it. The normal end of a turn asks
     for a listed job and for the work of others, but not for an open question. This is
@@ -10799,15 +10803,20 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     goes first.
     A run takes an answer only when it had a turn, or when the turn that ends used its
     slot: a turn that ends while the next run is still queued belongs to no run.
-    If a next own turn started after the end began, the store refuses the end, also when
-    that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
-    order of the version 7 IDs, which holds inside one process. An old mark with an ID
+    If a next own turn started or ended after the end got its ID, the store refuses the end, also
+    when that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
+    order of the version 7 IDs, which holds inside one process. The look makes the ID before it
+    asks the actor (`Outcome::since`), and an end that is repeated keeps it. The
+    answer of the first turn has its ID from the start of the wait. So no turn can
+    come between the answer and the end without a refusal. One gap stays: a turn that is over
+    before Fleet has used the end of the first turn. An old mark with an ID
     from the future does not count: the clock was set back while Fleet was off.
     The run waits again at once, and its hour starts at this refusal. The end is not
     repeated: only the look after that turn closes the run, with the answer of that turn.
     If that turn fails, is interrupted or gives no answer, the run stays open for the rest
-    of the hour. An end that the store refuses for another reason, a failed end and a stop
-    are repeated.
+    of the hour. If the session has ended, nothing looks at it: the run ends as the session did.
+    An end that the store refuses for another reason, a failed end and a stop are repeated. A
+    reopen meanwhile keeps the turn of the run, so a refusal after it still gets its look.
     When a run has ended and no follow-up continues it, its session no longer stays for a
     turn after the last job, so it can park. While a wait is open the session keeps this hold, also
     when a release of an earlier end arrives late, and while the end is on its way and the
@@ -11209,13 +11218,17 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       compaction is a turn that ran, and lets it. In one tab, lines start at
       most one turn more than all others together. With more than 32 waiting
       reports and lines, a line can wait for a later turn, or start one turn
-      more, also in the next run of a delegate.
+      more.
     - The store writer looks at the live row again before it accepts a turn that
       only lines about lost messages start. If the tab changed, the turn is
       refused, and the lines stay.
     - *Delegates.* A delegate with an open run does not hear of a lost message:
       only its transcript has the notice. A turn for it would replace the answer
-      that the parent waits for.
+      that the parent waits for. A line that waits already when a run begins does
+      not keep the run open and starts no turn in it (`Notices::holds_run`), also
+      after a reopen. It goes with the next turn that starts for another reason.
+      If no such turn comes, or a stop or a restart comes first, the agent never
+      reads it: only its transcript has the notice.
     - `delegate_not_started` is the answer to a call, so it starts a turn as a
       report does, also in plan mode and in an open run. A parked delegate with
       an open run is opened for it.
@@ -12711,8 +12724,8 @@ it was read. Run it again.” A successful snapshot needs no such warning.
 Marking a row seen changes only the new count. Disable removes that approval
 and reports remaining session approvals for the same project and extension
 when applied to a project. Both actions check the selection generation under
-the selection lock. Project take-back also removes unpublished copies in
-the same transaction. The count includes copies published before that
+the selection lock. Project take-back also removes pending copies in
+the same transaction. The count includes copies ready before that
 transaction. Removals do not create notices.
 
 New sessions, forks and delegated children copy only valid project approvals
