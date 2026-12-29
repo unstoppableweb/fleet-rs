@@ -393,7 +393,7 @@ impl Inner {
                     row["notice_overdue"] = json!(NOTICE_OVERDUE);
                 }
                 if let Some(line) = silent.get(&d.child) {
-                    row["no_event"] = json!(line);
+                    row["no_sign_of_work"] = json!(line);
                 }
                 row
             })

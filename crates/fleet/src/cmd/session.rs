@@ -1673,7 +1673,7 @@ async fn delegates(ctx: &Ctx, client: &Client, parent: SessionId) -> Result<()> 
     }
     table.print("no delegates (an agent starts them with the fleet_delegate tool)")?;
     for row in &delegations {
-        for diagnostic in row.notice_overdue.iter().chain(&row.no_event) {
+        for diagnostic in row.notice_overdue.iter().chain(&row.no_sign_of_work) {
             line(&format!("{} {diagnostic}", row.delegation.child))?;
         }
     }
@@ -1869,7 +1869,7 @@ fn print_tree(nodes: &[TreeNode], prefix: &str) -> std::io::Result<()> {
                 .map_or_else(String::new, |r| format!(" ({r})")),
         ))?;
         let next = format!("{prefix}{}", if last { "   " } else { "│  " });
-        for diagnostic in (node.row.notice_overdue.iter()).chain(&node.row.no_event) {
+        for diagnostic in (node.row.notice_overdue.iter()).chain(&node.row.no_sign_of_work) {
             line(&format!("{next}{diagnostic}"))?;
         }
         for task in render::background_lines(&node.background) {

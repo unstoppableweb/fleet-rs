@@ -2172,8 +2172,9 @@ This view does not accept reports or change their wakes. A separate
 the delegate on that row is still owed a completion notice from one of its own
 children. The receiving delegate can read the child's result with
 `fleet_delegate_output`. The diagnostic does not change the run or queue place.
-A line `has shown no event for 4 hours` (optional `no_event` in `--json`) names a delegate for
-which Fleet sees no reason. It can still work. The line goes away with the next event.
+A line `has shown no sign of work for 4 hours` (optional `no_sign_of_work` in `--json`) names a
+delegate for which Fleet sees no reason. A sign is a turn that starts or ends, an approval, or
+output in a turn. It can still work. The line goes away with the next sign.
 A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a

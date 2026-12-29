@@ -426,7 +426,7 @@ pub(crate) struct Run {
     pub(super) works: Guard,
     /// What the last looks saw while nothing worked on the run, and how many saw the same.
     pub(super) stuck: (Option<Seen>, u8),
-    /// The generation and the last event while Fleet knows no reason for a silence, how many looks
+    /// The generation and the last sign of work while Fleet knows no reason for a silence, how many looks
     /// saw the same, and the generation that the parent was told of.
     pub(super) silence: (Option<(u32, Option<Timestamp>)>, u8, u32),
     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
@@ -870,8 +870,7 @@ pub(crate) struct NoticeEntry {
     pub(crate) busy_steer_at: Option<Instant>,
     /// Whether it may be a notice turn of its own (see [`Hold`]).
     pub(crate) hold: Hold,
-    /// A line of Fleet's own, not a report: the store does not have it. True: it is about a lost
-    /// message.
+    /// A line of Fleet's own, not a report: the store does not have it. True: it is only advice.
     pub(super) told: Option<(String, bool)>,
 }
 
@@ -927,7 +926,7 @@ pub(crate) enum Hold {
     /// restart): it waits for the person's next turn, or rides along with
     /// news.
     ForPerson,
-    /// A line about a lost message: news if the tab may take it (see [`State::line_may_wake`]).
+    /// A line of advice: news if the tab may take it (see [`State::line_may_wake`]).
     Lost,
     /// A restart cut it: news if recovery gave up on it, else as [`Hold::ForPerson`].
     UntilRecovered,

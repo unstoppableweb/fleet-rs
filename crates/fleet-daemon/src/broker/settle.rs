@@ -85,7 +85,8 @@ const RETRY_TEXT: &str = "The provider refused your last turn. Continue where yo
 /// Fleet looks at all runs this often, and ends a stuck one after this many equal looks.
 const LOOK_EVERY: Duration = Duration::from_mins(5);
 const STUCK_LOOKS: u8 = 3;
-/// After this many looks with no event, 4 hours, the parent of a run is told.
+/// After this many looks with no sign of work, 4 hours, the parent of a run is told. A turn that
+/// starts or ends, an approval and output in a turn are signs (`last_active_at`).
 const SILENT_LOOKS: u8 = 48;
 pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
 const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
@@ -179,12 +180,12 @@ pub(super) async fn consume(inner: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<
     }
 }
 
-/// The line about a run with no event. It is true in a turn, in a wait and for a parked session.
+/// The line about a silent run. It is true in a turn, in a wait and for a parked session.
 fn silent_line(rec: &Delegation) -> String {
     let (child, title) = (rec.child, &rec.description);
     format!(
-        "Delegate {child} ({title}) has shown no event for 4 hours. Fleet does not see what it \
-         waits for: a long command, a timer or a person can be the reason. Look at its \
+        "Delegate {child} ({title}) has shown no sign of work for 4 hours. Fleet does not see \
+         what it waits for: a long command, a timer or a person can be the reason. Look at its \
          transcript, then wait, write to it or stop it."
     )
 }
@@ -996,10 +997,11 @@ impl Inner {
         }
     }
 
-    /// Adds a line to the reports for `to`. Those about `lost` messages start one turn at most.
+    /// Adds a line to the reports for `to`. `lost`: it is only advice, about a lost message or a
+    /// silent run. Such lines start one turn at most, and none in an open run.
     pub(super) fn told(self: &Arc<Self>, to: SessionId, text: String, lost: bool) {
         let mut st = self.state.lock();
-        // In a run, a turn for a lost message would take the place of the delegate's answer.
+        // In a run, a turn for advice would take the place of the delegate's answer, or fail it.
         let skip = st.away.get(&to) == Some(&Away::Stopped) || (lost && st.runs.contains_key(&to));
         if skip || self.delivery.get().is_none() {
             return;
@@ -1119,11 +1121,15 @@ impl Inner {
         });
     }
 
+    fn own_work(row: Option<&Session>) -> bool {
+        row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0)
+    }
+
     /// The one list of open work: of the agent itself (a job, a question) and of others. Only the
     /// look after an own turn asks for both, and for `waking_mail`. A normal end and
     /// `reconcile_parent_wait_locked` give no `row`. A held follow-up starts the next run.
     fn open_work(st: &State, parent: SessionId, row: Option<&Session>) -> (bool, bool) {
-        let own = row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0);
+        let own = Self::own_work(row);
         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, parent);
         let others = st.fresh_scans.contains_key(&parent)
             || st
@@ -1790,7 +1796,7 @@ impl Inner {
         let runs: Vec<_> = self.state.lock().runs.keys().copied().collect();
         for child in runs {
             if let Some((parent, line)) = self.look_for_silence(child) {
-                self.told(parent, line, false);
+                self.told(parent, line, true);
             }
             if let Some(seen) = self.look(child) {
                 let inner = Arc::clone(self);
@@ -1819,13 +1825,15 @@ impl Inner {
     fn look_for_silence(&self, child: SessionId) -> Option<(SessionId, String)> {
         let mut st = self.state.lock();
         let row = self.sessions.live_row(child);
-        let (own, others) = Self::open_work(&st, child, row.as_ref());
+        let own = Self::own_work(row.as_ref());
         let run = st.runs.get(&child)?;
-        // A report behind a turn is no reason for the turn.
+        let waits = run.retry_wait.is_some() || run.rec.waiting_on.is_some();
+        // A report behind a turn is no reason for the turn. A run that did not start has none.
         let reason = match row.as_ref().map(|row| &row.state) {
+            _ if own || run.rec.status == DelegationStatus::Queued => true,
             Some(SessionState::AwaitingApproval { .. }) => true,
-            Some(SessionState::Running { .. }) => own || st.kids_of(child) > 0,
-            _ => own || others || run.retry_wait.is_some() || run.rec.waiting_on.is_some(),
+            Some(SessionState::Running { .. }) => st.kids_of(child) > 0,
+            _ => waits || Self::open_work(&st, child, None).1,
         };
         let seen = (!reason).then(|| (run.rec.generation, row.map(|row| row.last_active_at)));
         let run = st.runs.get_mut(&child)?;
@@ -1839,14 +1847,14 @@ impl Inner {
         })
     }
 
-    /// The lines of the runs in `rows` that still show no event.
+    /// The lines of the runs in `rows` that still show no sign of work.
     pub(super) fn silent_lines(&self, rows: &[Delegation]) -> HashMap<SessionId, String> {
         let st = self.state.lock();
         let runs = rows.iter().filter_map(|row| st.runs.get(&row.child));
         let last = |id| self.sessions.live_row(id).map(|row| row.last_active_at);
         let silent = runs.filter(|run| {
-            let now = Some((run.rec.generation, last(run.rec.child)));
-            run.silence.1 >= SILENT_LOOKS && run.silence.0 == now
+            run.silence.1 >= SILENT_LOOKS
+                && run.silence.0 == Some((run.rec.generation, last(run.rec.child)))
         });
         let line = |run: &super::state::Run| (run.rec.child, silent_line(&run.rec));
         silent.map(line).collect()
