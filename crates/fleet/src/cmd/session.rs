@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use fleet_client::{Client, SubscriptionItem, TurnSubmission};
 use fleet_core::attachment::AttachmentRequest;
-use fleet_core::background::BackgroundTask;
+use fleet_core::background::{BackgroundKind, BackgroundTask};
 use fleet_core::commands::{CommandKind, SessionCommands};
 use fleet_core::event::{
     ApprovalRequest, ApprovalSubject, Decision, DecisionEffect, EventKind, TurnInput,
@@ -20,7 +20,7 @@ use fleet_core::model::{
 use fleet_core::order::Place;
 use fleet_core::question::{self, Answer, Question, Reply, Unanswered};
 use fleet_core::session_credential::display_text;
-use fleet_core::{Change, ProjectId, RequestId, SessionId, WorktreeId};
+use fleet_core::{Change, ProjectId, RequestId, SessionId, Timestamp, WorktreeId};
 use fleet_protocol::request::RequestBody;
 use fleet_protocol::response::{DispatchRepairOutcome, DispatchRepairResult};
 use fleet_protocol::{
@@ -37,6 +37,7 @@ use crate::{follow, render, resolve};
 /// How long the approval lookup waits for journal replay to go quiet.
 const REPLAY_QUIET: Duration = Duration::from_millis(300);
 const TITLE_CHARS: usize = 60;
+const BACKGROUND_COMMAND: &str = "background-cmd";
 
 pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> {
     let client = ctx.client().await?;
@@ -126,6 +127,13 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                     #[serde(skip_serializing_if = "Option::is_none")]
                     dispatch_repair: Option<&'a DispatchRepairResult>,
                 }
+                if detail.background_command {
+                    // Keep the task shape for clients that deserialize the array.
+                    detail.session.background.push(
+                        BackgroundTask::new("", BackgroundKind::Other, BACKGROUND_COMMAND)
+                            .started(Timestamp(0)),
+                    );
+                }
                 json(&Shown {
                     session: &detail.session,
                     usage: usage.as_ref(),
@@ -136,7 +144,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                     dispatch_repair: detail.dispatch_repair.as_ref(),
                 })?;
             } else {
-                show(&detail.session)?;
+                show(&detail.session, detail.background_command)?;
                 if detail.stale_legacy_owner {
                     line("stale legacy owner: only a person can release it with session stop")?;
                 }
@@ -1901,7 +1909,7 @@ fn pending_line(pending: &fleet_core::handoff::PendingHandoff) -> String {
     .into_owned()
 }
 
-fn show(s: &Session) -> std::io::Result<()> {
+fn show(s: &Session, background_command: bool) -> std::io::Result<()> {
     let mut rows = Vec::from([
         ("id", s.id.to_string()),
         ("title", s.title.to_string()),
@@ -1970,6 +1978,14 @@ fn show(s: &Session) -> std::io::Result<()> {
                 .map_or_else(|| "no token yet".to_owned(), |t| format!("token {t}"));
             line(&format!("{:<width$}  {text}  ({token})", ""))?;
         }
+    }
+    if background_command {
+        let key = if s.background.is_empty() {
+            "background"
+        } else {
+            ""
+        };
+        line(&format!("{key:<width$}  {BACKGROUND_COMMAND}"))?;
     }
     Ok(())
 }

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use fleet_core::capabilities::SelectOptionInfo;
 use fleet_core::event::TurnInput;
-use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
+use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode, WorktreeState};
 use fleet_core::plugins::PluginSelection;
 use fleet_core::{SessionId, Timestamp, WorktreeId};
 use fleet_git::{GitRunner, RunnerConfig};
@@ -2536,8 +2536,22 @@ impl Kernel {
                 .await
                 .map(S::SessionUsage),
             R::GetSession { id } => self.sessions.get(id).await.map(S::Session),
-            R::GetSessionDetail { id } => self.sessions.detail(id).await.map(|detail| {
-                S::SessionDetail(Box::new(SessionDetail {
+            R::GetSessionDetail { id } => {
+                let detail = self.sessions.detail(id).await?;
+                let background_command = ctx.client.kind == fleet_protocol::ClientKind::Cli
+                    && match ctx.caller {
+                        Caller::Person => self.sessions.has_park_blocking_command(id),
+                        Caller::Session(_) => {
+                            let epoch = self.deps.credentials.authority_generation();
+                            let auth = self.reach.authority(&ctx.caller).await;
+                            auth.floor == Some(PermissionMode::FullAccess)
+                                && self.reach.verified_sender(&ctx.caller, &auth)
+                                && self.sessions.has_park_blocking_command(id)
+                                && self.reach.authority_settled(epoch)
+                        }
+                        _ => false,
+                    };
+                Ok(S::SessionDetail(Box::new(SessionDetail {
                     session: detail.session,
                     pending_approvals: detail.pending_approvals,
                     capabilities: detail.capabilities,
@@ -2551,8 +2565,9 @@ impl Kernel {
                     last_turn_hosted_message_id: detail.last_turn_hosted_message_id,
                     running_turn_user_item: detail.running_turn_user_item,
                     running_turn_hosted_message_id: detail.running_turn_hosted_message_id,
-                }))
-            }),
+                    background_command,
+                })))
+            }
             R::ListHarnesses => Ok(S::Harnesses(self.harnesses().await)),
             R::CreateSession(req)
             | R::CreateSessionWithTurn(req)

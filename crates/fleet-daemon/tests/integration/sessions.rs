@@ -19744,6 +19744,109 @@ mod leases {
             Box::pin(exercise(Race::Retention)).await;
         }
 
+        #[tokio::test]
+        async fn session_show_background_command() {
+            let (_home, rig, owner) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let kernel = &rig.kernel;
+            let (binding, agent) = agent_of(kernel, owner);
+            let mut person = hold_person();
+            person.client.kind = fleet_protocol::ClientKind::Cli;
+            let detail = async |ctx: &RequestCtx| {
+                let result = kernel.handle(ctx, RequestBody::GetSessionDetail { id: owner });
+                let ResponseBody::SessionDetail(detail) = result.await.unwrap() else {
+                    panic!("expected session detail");
+                };
+                serde_json::to_value(detail).unwrap()
+            };
+            let gate = rig.path.join("done");
+            let start = |file, timeout| BackgroundCommand::Start {
+                argv: [
+                    "/bin/sh",
+                    "-c",
+                    "while [ ! -f \"$1\" ]; do sleep 0.05; done",
+                    "sh",
+                    file,
+                ]
+                .map(String::from)
+                .into(),
+                cwd: rig.path.clone(),
+                path: None,
+                timeout,
+            };
+            let run = |command| kernel.run_background_command(&agent, command);
+            for end in [
+                JobStatus::Stopped,
+                JobStatus::TimedOut,
+                JobStatus::Exited(0),
+            ] {
+                let timeout = (end == JobStatus::TimedOut).then(|| Duration::from_secs(2));
+                let job = run(start("done", timeout)).await.unwrap();
+                let shown = detail(&person).await;
+                match end {
+                    JobStatus::Stopped => {
+                        run(BackgroundCommand::Stop(job.id.clone())).await.unwrap();
+                    }
+                    JobStatus::Exited(0) => std::fs::write(&gate, "").unwrap(),
+                    _ => {}
+                }
+                tokio::time::timeout(WAIT, async {
+                    loop {
+                        let result = run(BackgroundCommand::Get(job.id.clone())).await.unwrap();
+                        if result.status != JobStatus::Running {
+                            assert_eq!(result.status, end);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(shown["background_command"], true);
+                assert!(shown["session"].get("background").is_none());
+                assert!(detail(&person).await.get("background_command").is_none());
+            }
+
+            let mut req = rig.create_in_worktree(None);
+            req.permission_mode = Some(PermissionMode::FullAccess);
+            let other = kernel.sessions.create(&person, req);
+            let other = other.await.unwrap().id;
+            run(start("still-running", None)).await.unwrap();
+            drop(binding);
+            let (_binding, mut other_agent) = agent_of(kernel, other);
+            other_agent.client.kind = fleet_protocol::ClientKind::Cli;
+            let across_sessions = detail(&other_agent).await;
+            let root = match &other_agent.caller {
+                Caller::Session(agent) => agent.harness.unwrap(),
+                _ => unreachable!(),
+            };
+            kernel
+                .deps
+                .credentials
+                .lower_floor(root, PermissionMode::Ask);
+            let mut denied = Vec::new();
+            for caller in [
+                Caller::Remote(fleet_daemon::ctx::RemoteCaller { controller: None }),
+                other_agent.caller,
+                Caller::Unverified {
+                    conflicting_session_evidence: false,
+                },
+            ] {
+                let mut ctx = person.clone();
+                ctx.caller = caller;
+                denied.push(detail(&ctx).await);
+            }
+            let mut mcp = person.clone();
+            mcp.client.kind = fleet_protocol::ClientKind::McpStdio;
+            denied.push(detail(&mcp).await);
+            let still_running = detail(&person).await;
+            kernel.shutdown().await;
+            assert_eq!(across_sessions["background_command"], true);
+            assert_eq!(still_running["background_command"], true);
+            for row in denied {
+                assert!(row.get("background_command").is_none(), "{row}");
+            }
+        }
+
         async fn retention(
             rig: &WtRig,
             agent: &RequestCtx,

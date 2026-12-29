@@ -90,7 +90,7 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet session tree` shows delegates separately. The GUI includes working delegates
   in its waiting state; CLI `+bg` and MCP `background` report only the agent's own tasks. `fleet session show <ses>` lists the tasks (kind, how long, a
   scrubbed one-line description, and the token a forced handoff names with `--stop`) and
-  `--json` carries them as `background` (each with `token`). Background
+  `--json` carries them as `background` (each with `token`). See also the `background-cmd` marker below. Harness background
   work keeps a session from being parked; if the agent exits with tasks still listed
   the list is cleared and the transcript gets a `background_work_ended` notice. Only
   Claude Code reports background work today; Codex and ACP sessions never show `+bg`.
@@ -1875,6 +1875,11 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   without restarting the agent. `fleet session list --hidden` includes closed ones.
 - `fleet session show <ses>` prints state, how the last turn ended (`last turn`), model,
   effort, speed, mode, auth (endpoint id or `native sign-in`), cwd, worktree and parent, and a `background` block (one line per task, ending with its `(token …)`) while the agent has background work.
+  The local person and verified local agents with full access also see `background-cmd`
+  when a command blocks automatic park. The JSON `background` array holds harness tasks
+  (`shell`, `agent`, `workflow`, or `other`). The marker adds one object with `kind: "other"`,
+  `description: "background-cmd"`, an empty `id` and `started_at: 0`.
+  Legacy `fleet bg` jobs do not add this marker.
   `stale legacy owner` (`stale_legacy_owner: true` in JSON) means the daemon could not prove that this session's old execution ended. The fence keeps any delegate slot charged. Only a person can release it by running `fleet session stop <ses>` on that session; an agent's stop cannot release it.
 - An ACP Stop without a confirmed native close returns an error and keeps the
   session record. Follow the error's retry instructions; a process exiting
