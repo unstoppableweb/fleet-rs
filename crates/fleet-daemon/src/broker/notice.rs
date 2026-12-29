@@ -1057,6 +1057,7 @@ impl Inner {
             // pause of a send that found the actor gone) can still deliver a
             // report the reopen also loaded. Claiming the batch in the
             // session's own turn preparation would close it by construction.
+            // The next refused turn takes that report out ([`Notices::put_back`]).
             let wake_attempt = reservation
                 .as_ref()
                 .and_then(|(id, _)| ResumeAttempt::new(st.runs.get(&parent)?, *id));

@@ -485,6 +485,7 @@ impl Env {
         let mut turn = plan.turn.unwrap_or_default();
         let mut attempts = 0;
         let mut restart_park = None;
+        let mut again = false;
         let place = self.line_up(id, false);
         let notice_until = Instant::now() + NOTICE_WAIT;
         while attempts < MAX_ATTEMPTS {
@@ -493,8 +494,12 @@ impl Env {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let slot = self.slot(id, notice_until).await;
-            if self.is_closing() || (plan.scheduled && request.caller.is_cancelled()) {
+            if self.is_closing() || ((plan.scheduled || again) && request.caller.is_cancelled()) {
                 return Err(self.send_cancelled());
+            }
+            if again {
+                // The session can have a new life since the refusal.
+                place.may_open()?;
             }
             match slot {
                 Some(Slot::Live(live)) => {
@@ -616,6 +621,9 @@ impl Env {
                                 && plan.delivery.is_none()
                                 && plan.mail.is_none() =>
                         {
+                            again = true;
+                            #[cfg(test)]
+                            super::BEFORE_RESEND.pause(id).await;
                             continue;
                         }
                         Err(CallError::Rejected(e)) => return Err(e),

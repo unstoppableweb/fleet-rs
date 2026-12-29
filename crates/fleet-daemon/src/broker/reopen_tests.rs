@@ -34918,6 +34918,52 @@ async fn a_refused_message_goes_once_without_the_old_report() {
     }
 }
 
+/// A refused message goes again only when no stop came after it and its sender still waits.
+#[tokio::test]
+async fn a_refused_message_does_not_pass_a_stop_or_outlive_its_sender() {
+    for case in ["stop", "stop and reopen", "sender gone"] {
+        eprintln!("{case}");
+        let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+        enable_cutover(&rig).await;
+        let (dispatch, mut sends) = tokio::sync::mpsc::unbounded_channel();
+        *rig.probe.dispatch.lock() = Some(dispatch);
+        let tab = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
+        let old = story_report(&rig, tab).await;
+        story_message(&rig, tab, fleet_core::event::Provenance::Human);
+        let first = retry_dispatch(&mut sends).await;
+        first.reply.send(Ok(())).unwrap();
+        rig.turn_ended(tab, first.turn).await;
+        rig.actor_idle(tab).await;
+        rig.report(tab, old.child);
+        rig.inner().interest_changed(&rig.inner().state.lock(), tab);
+        let (refused, go) = crate::sessions::BEFORE_RESEND.arm(tab);
+        let (ctx, input) = (RequestCtx::internal(), TurnInput::text("the old one"));
+        let sessions = &rig.kernel.sessions;
+        let message = Box::pin(sessions.send_turn(&ctx, tab, input));
+        let steps = async {
+            mail_step("the refusal", refused).await.unwrap();
+            if case == "sender gone" {
+                ctx.cancel.cancel();
+            } else {
+                mail_step("the stop", sessions.stop(tab)).await.unwrap();
+            }
+            if case == "stop and reopen" {
+                mail_step("the reopen", rig.resume(tab)).await;
+            }
+            go.send(()).unwrap();
+        };
+        let work = Box::pin(async { tokio::join!(mail_step("the answer", message), steps) });
+        let (answer, ()) = tokio::select! {
+            Some(_) = sends.recv() => panic!("{case}: the old message went to the program"),
+            done = work => done,
+        };
+        assert!(answer.unwrap_err().not_sent, "{case}");
+        let stopped = rig.state(tab).await == SessionState::Stopped;
+        assert_eq!(stopped, case == "stop", "{case}");
+        mail_step("the shutdown", rig.kernel.shutdown()).await;
+    }
+}
+
 /// Only what the store calls accepted leaves the queue. Without an answer all stay.
 #[tokio::test]
 async fn a_refused_message_keeps_each_report_that_is_not_accepted() {
