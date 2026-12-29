@@ -610,6 +610,14 @@ impl Env {
                     match sent {
                         Ok(StartTurnOutcome::Started(turn)) => return Ok((turn, false, life())),
                         Ok(StartTurnOutcome::Held(turn)) => return Ok((turn, true, life())),
+                        // Not sent: it goes again at once, without the old reports.
+                        Err(CallError::Rejected(e))
+                            if e.unsent_cause == Some(UnsentCause::ReportsLeft)
+                                && plan.delivery.is_none()
+                                && plan.mail.is_none() =>
+                        {
+                            continue;
+                        }
                         Err(CallError::Rejected(e)) => return Err(e),
                         Err(CallError::Busy(e)) | Ok(StartTurnOutcome::RetryAfterUnsentEnd(e))
                             if plan.scheduled && options.is_none_or(|o| !o.steer) =>
