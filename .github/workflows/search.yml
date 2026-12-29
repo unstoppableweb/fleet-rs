@@ -1,0 +1,31 @@
+name: search
+on:
+  push:
+    branches: [check-state-search-2]
+permissions:
+  contents: read
+env:
+  PYTHONDONTWRITEBYTECODE: 1
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 -I ./orders.py s123 | sed 's/^/ORD /'
+      - run: tr '\n' '\0' < first | xargs -0 -P 2 -I{} python3 -I ./circles.py new 5 "{}" | sed 's/^/CIR /'
+  part:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        k: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env:
+          K: ${{ matrix.k }}
+        run: |
+          awk -v k=$K 'NR%10==k' parts | tr '\n' '\0' | xargs -0 -P 2 -I{} python3 -I ./deep.py new 6 "{}" | sed 's/^/R6 /'
+          awk -v k=$K 'int((NR-1)/5)%10==k' jobs | tr '\n' '\0' | xargs -0 -n5 -P 2 python3 -I ./part.py | sed 's/^/R78 /'
