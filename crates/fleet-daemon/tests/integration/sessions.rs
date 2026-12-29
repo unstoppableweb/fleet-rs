@@ -6717,7 +6717,7 @@ async fn held_acp_prompt_refusal() {
 #[cfg(unix)]
 #[tokio::test]
 async fn held_acp_error_after_output_is_unknown() {
-    for text in ["worked", "question", "late"] {
+    for text in ["worked", "question", "late", "too big", "stopped"] {
         let change = HeldModeChange::Prompt(text, Some("delivery_unknown"));
         Box::pin(held_mode_edit(change)).await;
     }
@@ -6729,6 +6729,7 @@ async fn an_agent_hears_once_what_became_of_its_held_acp_message() {
     for (text, code) in [
         ("worked", "delivery_unknown"),
         ("late", "delivery_unknown"),
+        ("too big", "delivery_unknown"),
         ("refuse", "held_turn_not_sent"),
     ] {
         Box::pin(held_mode_edit(HeldModeChange::AgentPrompt(text, code))).await;
@@ -6818,13 +6819,15 @@ async fn held_mode_edit(change: HeldModeChange) {
                         respond "$id" '{"stopReason":"end_turn"}'
                     ) & ;;
                 *'"session/prompt"'*'"abort"'*) auth= ;;
-                *'"session/prompt"'*'"auth"'*) auth=$id ;;
+                *'"session/prompt"'*'"auth"'*) auth=$id code=-32000 ;;
+                *'"session/prompt"'*'"stopped"'*) auth=$id code=-32603 ;;
                 *'"session/cancel"'*)
                     wait_file "$1/release"
                     [ -n "$auth" ] || exit 1
-                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"auth required"}}\n' "$auth" ;;
-                *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*|*'"session/prompt"'*'"question"'*|*'"session/prompt"'*'"late"'*)
+                    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":%s,"message":"no"}}\n' "$auth" "$code" ;;
+                *'"session/prompt"'*'"refuse"'*|*'"session/prompt"'*'"worked"'*|*'"session/prompt"'*'"question"'*|*'"session/prompt"'*'"late"'*|*'"session/prompt"'*'"too big"'*)
                     case "$line" in
+                        *'"too big"'*) printf '{"jsonrpc":"2.0","id":70,"method":"elicitation/create","params":{"sessionId":"fixture","mode":"form","message":"%04097d","requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}}\n' 0; IFS= read -r reply ;;
                         *'"late"'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call_update","toolCallId":"of-first","status":"completed"}}}' ;;
                         *'"question"'*)
                             printf '%s\n' '{"jsonrpc":"2.0","id":42,"method":"elicitation/create","params":{"sessionId":"fixture","mode":"form","message":"Question","requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}}'
@@ -6976,7 +6979,7 @@ async fn held_mode_edit(change: HeldModeChange) {
             collect_until(&mut events, |label| label == "upsert:awaitingapproval").await;
             std::fs::write(files.path().join("release"), []).unwrap();
         }
-        if matches!(text, "abort" | "auth") {
+        if matches!(text, "abort" | "auth" | "stopped") {
             held_dispatch_event(&mut events, head).await;
             rig.kernel.sessions.interrupt(session).await.unwrap();
             hold_notice(&mut events, tail).await;

@@ -611,6 +611,7 @@ fn acp_lifecycle_drivers(
                         [ ! -f "$2/crash" ] || exit 1; /bin/sleep 0.01
                     done
                     output=
+                    case "$line" in *'older turn'*|*'ask then fail'*) printf '{"jsonrpc":"2.0","id":70,"method":"elicitation/create","params":{"sessionId":"synthetic-acp-%s","mode":"form","message":"%04097d","requestedSchema":{"type":"object","properties":{"text":{"type":"string"}}}}}\n' "$$" 0; IFS= read -r reply ;; esac
                     case "$line" in
                         *'older turn'*) output='{"sessionUpdate":"tool_call","toolCallId":"older","title":"run"}' ;;
                         *'text then fail'*) output='{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"on it"}}' ;;
@@ -658,6 +659,7 @@ fn acp_lifecycle_drivers(
         .known(known);
     agent.steer_input_gate = Arc::clone(&log.steer_input_gate);
     agent.require_model = matches!(resume, Guarded);
+    agent.elicitation_form = true;
     agent.select_deadline = matches!(resume, Expire).then(tokio::time::Instant::now);
     if matches!(resume, AfterReply) {
         let update = log.select_update.clone();
@@ -4475,6 +4477,7 @@ async fn acp_mail_goes_again_only_after_an_error_without_output() {
     for (message, sends) in [
         ("text then fail", 1),
         ("late then fail", 1),
+        ("ask then fail", 1),
         ("only fail", 2),
     ] {
         Box::pin(acp_mail_with_an_error(message, sends)).await;

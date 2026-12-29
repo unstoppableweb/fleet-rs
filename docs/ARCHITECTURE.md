@@ -1846,11 +1846,14 @@ daemon restart without a persisted counter or deleted-child records.
     refused or unconfirmed cancels the tail. The actor asks the adapter for
     one verdict per held start: taken, refused or unknown. Claude commits on
     enqueue, Codex uses native start evidence and ACP uses the answer to the
-    first prompt, not to a steer. A good answer, or an error after a cancel,
-    means taken. An error with no output since the prompt means refused. Output
-    is text, a thought, a tool, a plan, a permission request or a question. No
-    ACP v1 output names its prompt, so it can be of an older one: an error or an
-    exit after output means `delivery_unknown`. With Claude and Codex an error
+    first prompt, not to a steer. Only a good answer means taken. An error with
+    no output since the prompt means refused. Output is text, a thought, a tool,
+    a plan or a request of the agent (a permission or a question). A request
+    counts when its frame arrives (`Claims::admit`), also when Fleet refuses it.
+    No ACP v1 output names its prompt, so it can be of an older one: an error or
+    an exit after output means `delivery_unknown`. So does an error, other than
+    a missing sign-in, in a turn that was interrupted, because it can have come
+    before the interrupt. With Claude and Codex an error
     after work fails the turn but does not undo delivery. Missing proof at end
     or exit means `delivery_unknown`.
   - *Missed delegate reports.* A reopening call loads a bounded page of
