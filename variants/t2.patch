@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/worktrees/reuse.rs b/crates/fleet-daemon/src/worktrees/reuse.rs
+index ec481b9..ab5d087 100644
+--- a/crates/fleet-daemon/src/worktrees/reuse.rs
++++ b/crates/fleet-daemon/src/worktrees/reuse.rs
+@@ -619,7 +619,6 @@ impl Inner {
+             self.publish_group_removals(change);
+         }
+         drop(order);
+-        self.end_mail(old.id).await;
+         self.reset_reuse(&project, row, &intent, &mut op).await
+     }
+ 

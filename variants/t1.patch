@@ -1,0 +1,82 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 596ac764f..bce628173 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1106,8 +1106,7 @@ impl std::fmt::Debug for Broker {
+ }
+ 
+ impl Broker {
+-    /// Checks held mail after the worktree has begun draining. With `force`, and when the row is
+-    /// gone, it ends the mail and tells each sender.
++    /// Checks or discards held mail after the worktree has begun draining.
+     pub(crate) async fn settle_worktree_mail(
+         &self,
+         worktree: WorktreeId,
+@@ -1137,7 +1136,7 @@ impl Broker {
+         for (id, title) in recipients {
+             if force {
+                 for mail in state.mail.get(&id).into_iter().flatten() {
+-                    tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail: its worktree goes away");
++                    tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail for forced worktree removal");
+                 }
+                 self.inner.close_mail(&mut state, id, true);
+             } else if state.mail.contains_key(&id) {
+diff --git a/crates/fleet-daemon/src/worktrees/attach.rs b/crates/fleet-daemon/src/worktrees/attach.rs
+index 41faf7ab3..eab244e16 100644
+--- a/crates/fleet-daemon/src/worktrees/attach.rs
++++ b/crates/fleet-daemon/src/worktrees/attach.rs
+@@ -705,7 +705,6 @@ impl Inner {
+             self.publish_group_removals(change);
+         }
+         drop(order);
+-        self.end_mail(id).await;
+         if let Some(common) = common {
+             self.release_repo_watcher(&common).await;
+         }
+diff --git a/crates/fleet-daemon/src/worktrees/lifecycle.rs b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+index 9f0581214..4fd3064ba 100644
+--- a/crates/fleet-daemon/src/worktrees/lifecycle.rs
++++ b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+@@ -1208,7 +1208,6 @@ impl Inner {
+             self.publish_group_removals(change);
+         }
+         drop(order);
+-        self.end_mail(row.id).await;
+         if empty {
+             // No worktrees left: stop watching so the mirror can be deleted
+             // (a live watcher would recreate its `worktrees/` directory).
+diff --git a/crates/fleet-daemon/src/worktrees/mod.rs b/crates/fleet-daemon/src/worktrees/mod.rs
+index 98833be54..56dd686cb 100644
+--- a/crates/fleet-daemon/src/worktrees/mod.rs
++++ b/crates/fleet-daemon/src/worktrees/mod.rs
+@@ -1300,18 +1300,6 @@ impl Inner {
+         error
+     }
+ 
+-    /// The row of `id` has left the index, so no session can open there again: what waits for its
+-    /// sessions ends, and each sender is told. No message comes after it (`check_mail_target`).
+-    /// Call it without the order lock and the index lock: it reads the store, and a send holds
+-    /// the queue when it looks at the index.
+-    async fn end_mail(&self, id: WorktreeId) {
+-        if let Some(broker) = self.broker.get().and_then(Weak::upgrade)
+-            && let Err(error) = broker.settle_worktree_mail(id, true).await
+-        {
+-            tracing::warn!(worktree = %id, %error, "could not end the messages of a worktree that is gone");
+-        }
+-    }
+-
+     async fn worktree_row(&self, id: WorktreeId) -> ServiceResult<Option<Worktree>> {
+         if let Some(entry) = self.state.read().get(id) {
+             return Ok(Some(entry.row.clone()));
+diff --git a/crates/fleet-daemon/src/worktrees/reuse.rs b/crates/fleet-daemon/src/worktrees/reuse.rs
+index ec481b99c..ab5d087c6 100644
+--- a/crates/fleet-daemon/src/worktrees/reuse.rs
++++ b/crates/fleet-daemon/src/worktrees/reuse.rs
+@@ -619,7 +619,6 @@ impl Inner {
+             self.publish_group_removals(change);
+         }
+         drop(order);
+-        self.end_mail(old.id).await;
+         self.reset_reuse(&project, row, &intent, &mut op).await
+     }
+ 

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index de2afc4..4f0d815 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2590,7 +2590,7 @@ impl State {
+         self.mail_waits.remove(&to);
+         let taken: Vec<Mail> = self.mail.remove(&to).map(Vec::from).unwrap_or_default();
+         let bytes: usize = taken.iter().map(|m| m.text.len()).sum();
+-        self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
++        let _ = bytes;
+         let taken = taken.into_iter().enumerate();
+         taken.map(|(at, mail)| (mail, at < claimed)).collect()
+     }

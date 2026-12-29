@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/worktrees/attach.rs b/crates/fleet-daemon/src/worktrees/attach.rs
+index 41faf7a..eab244e 100644
+--- a/crates/fleet-daemon/src/worktrees/attach.rs
++++ b/crates/fleet-daemon/src/worktrees/attach.rs
+@@ -705,7 +705,6 @@ impl Inner {
+             self.publish_group_removals(change);
+         }
+         drop(order);
+-        self.end_mail(id).await;
+         if let Some(common) = common {
+             self.release_repo_watcher(&common).await;
+         }

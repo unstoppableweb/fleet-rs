@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index 3af0716..6a5ff92 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -1345,7 +1345,6 @@ impl Inner {
+             return Err(ToolError::shutting_down());
+         }
+         self.check_caller_live(from)?;
+-        self.worktrees.check_mail_target(target)?;
+         st.push_mail(
+             target.id,
+             Mail {
