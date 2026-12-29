@@ -358,6 +358,8 @@ async fn attach(
     // beside the others, it does not stop them.
     let mut wanted = Vec::with_capacity(paths.len());
     for path in &paths {
+        #[cfg(windows)]
+        super::check_cli_path(path)?;
         wanted.push(
             std::path::absolute(path).with_context(|| format!("resolve {}", path.display()))?,
         );

@@ -517,8 +517,7 @@ fn plugin_source(args: &PluginSourceArgs) -> Result<PluginSource> {
     }
     // The daemon resolves relative paths against its own directory.
     #[cfg(windows)]
-    fleet_core::win_fs::check_plain_path_components(Path::new(text))
-        .with_context(|| format!("resolve {text}"))?;
+    super::check_cli_path(Path::new(text))?;
     let path = std::path::absolute(Path::new(text)).with_context(|| format!("resolve {text}"))?;
     Ok(PluginSource::Path { path, root: None })
 }
@@ -959,6 +958,10 @@ mod tests {
             subdir: None,
         };
         assert!(plugin_source(&mk(r"C:\plugins\p.")).is_err());
+        for bad in [r"\\server\share", r"C:\w\repo."] {
+            let e = plugin_source(&mk(bad)).unwrap_err().to_string();
+            assert!(["server", "repo"].iter().all(|s| !e.contains(s)), "{e}");
+        }
         let g = plugin_source(&mk("https://host./p.git")).unwrap();
         assert!(matches!(g, PluginSource::Git { .. }));
     }

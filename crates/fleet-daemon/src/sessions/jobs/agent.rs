@@ -128,6 +128,9 @@ impl Launch {
                 "background command timeout must be positive and at most 4 hours",
             ));
         }
+        #[cfg(windows)]
+        fleet_core::check_local_path(&cwd, true, true)
+            .map_err(|e| ServiceError::invalid(e.to_string()))?;
         if !cwd.is_absolute() {
             return Err(ServiceError::invalid(
                 "background commands require an absolute working directory",
@@ -177,5 +180,22 @@ impl Launch {
             agent: true,
             ..Self::legacy(cwd)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn background_command_cwd_checks_windows_and_keeps_non_windows() {
+        let (cfg, lim) = (DaemonConfig::default(), Duration::from_secs(60));
+        #[cfg(windows)]
+        for raw in [r"\\server\share", "https://tok@h/r", r"C:\w\repo."] {
+            let e = Launch::agent(raw.into(), &cfg, None, lim).err().unwrap();
+            let (m, b) = (&e.message, ["tok", "server", "repo"]);
+            assert!(e.code == ErrorCode::InvalidRequest && b.iter().all(|s| !m.contains(s)));
+        }
+        #[cfg(not(windows))]
+        assert!(Launch::agent("/tmp/a@b:1.".into(), &cfg, None, lim).is_ok());
     }
 }

@@ -362,7 +362,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             let input = TurnInput::text(prompt_text(text)?).with_attachments(
                 attach
                     .into_iter()
-                    .map(|path| std::path::absolute(&path).map(AttachmentRequest::new))
+                    .map(|path| super::cli_abs(&path).map(AttachmentRequest::new))
                     .collect::<std::io::Result<Vec<_>>>()
                     .context("resolve --attach paths")?,
             );
@@ -444,7 +444,7 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
             let input = TurnInput::text(prompt_text(text)?).with_attachments(
                 attach
                     .into_iter()
-                    .map(|path| std::path::absolute(&path).map(AttachmentRequest::new))
+                    .map(|path| super::cli_abs(&path).map(AttachmentRequest::new))
                     .collect::<std::io::Result<Vec<_>>>()
                     .context("resolve --attach paths")?,
             );
@@ -1064,7 +1064,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
     let cwd = args
         .cwd
         .as_deref()
-        .map(std::path::absolute)
+        .map(super::cli_abs)
         .transpose()
         .context("resolve --cwd")?;
     let prompt = args.prompt.map(TurnInput::text);

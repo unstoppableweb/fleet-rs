@@ -85,6 +85,9 @@ pub(crate) fn opt_text(value: Option<String>) -> Option<String> {
 /// An absolute filesystem path (a relative one would resolve against the MCP
 /// server's own cwd, which the caller cannot see).
 pub(crate) fn absolute_path(name: &str, value: &str) -> Result<PathBuf, ToolError> {
+    #[cfg(windows)]
+    fleet_core::check_local_path(std::path::Path::new(value), true, false)
+        .map_err(|e| ToolError::invalid(format!("`{name}` must be an absolute path: {e}")))?;
     let path = PathBuf::from(value.trim());
     if path.is_absolute() {
         Ok(path)
@@ -241,5 +244,22 @@ mod tests {
         assert_eq!(non_empty("text", "hi".into()).unwrap(), "hi");
         assert_eq!(opt_text(Some(" ".into())), None);
         assert_eq!(opt_text(Some("x".into())), Some("x".into()));
+    }
+
+    #[test]
+    fn absolute_path_checks_windows_pre_trim_and_keeps_non_windows() {
+        #[cfg(windows)]
+        for raw in [r"C:\work\repo ", r"\\server\share", "https://tok@h/r"] {
+            let (e, b) = (
+                absolute_path("path", raw).unwrap_err(),
+                ["tok", "server", "repo"],
+            );
+            assert!(b.iter().all(|s| !e.message().contains(s)));
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            absolute_path("path", "/tmp/a@b:1.").unwrap(),
+            PathBuf::from("/tmp/a@b:1.")
+        );
     }
 }

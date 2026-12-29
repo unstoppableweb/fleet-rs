@@ -801,6 +801,7 @@ fn publish_token_if_active_with_hooks(
     }
 
     reject_invalid_token_leaf(path)?;
+    super::check_cli_path(path)?;
     let abs = std::path::absolute(path).with_context(|| format!("resolve {}", path.display()))?;
     let dir = abs
         .parent()

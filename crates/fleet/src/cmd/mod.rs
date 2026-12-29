@@ -51,6 +51,17 @@ use anyhow::Result;
 use crate::cli::{Cli, Command, ServeCommand};
 use crate::ctx::Ctx;
 
+#[cfg(windows)]
+pub(crate) fn check_cli_path(path: &std::path::Path) -> std::io::Result<()> {
+    fleet_core::check_local_path(path, false, false)
+}
+
+pub(crate) fn cli_abs(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(windows)]
+    check_cli_path(path)?;
+    std::path::absolute(path)
+}
+
 pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
     let ctx = Ctx::new(&cli);
     match cli.command {
@@ -115,5 +126,23 @@ pub(crate) async fn run(cli: Cli) -> Result<ExitCode> {
             ServeCommand::Mcp(args) => mcp::run(&ctx, args).await,
         },
         Command::Bench(args) => bench::run(&ctx, args).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    #[test]
+    fn cli_path_checks_windows_and_keeps_non_windows() {
+        #[cfg(windows)]
+        for raw in [r"\\s\sh", "https://tok@h/r", r"C:\w\r.", r"C:\w\r "] {
+            let e = super::cli_abs(Path::new(raw)).unwrap_err().to_string();
+            assert!(["tok", r"\s\", r"\r"].iter().all(|s| !e.contains(s)), "{e}");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            super::cli_abs("/tmp/a@b:1.".as_ref()).unwrap(),
+            Path::new("/tmp/a@b:1.")
+        );
     }
 }

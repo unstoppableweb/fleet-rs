@@ -2471,7 +2471,11 @@ fn parse_local_file_url(url: &str) -> ServiceResult<PathBuf> {
 fn parse_local_file_url_for(url: &str, windows: bool) -> ServiceResult<PathBuf> {
     #[cfg(windows)]
     if windows {
-        fleet_git::git_clone_source_arg(url).map_err(|e| ServiceError::invalid(e.to_string()))?;
+        fleet_git::git_clone_source_arg(url).map_err(|e| {
+            let s = e.to_string();
+            let s = s.strip_prefix("invalid argument: ").unwrap_or(&s);
+            ServiceError::invalid(s.split_once(": ").map_or(s, |(h, _)| h))
+        })?;
     }
     if windows {
         let local = url
@@ -3276,6 +3280,15 @@ where
             })
         }
         ProjectSource::Remote { url } => {
+            #[cfg(windows)]
+            if url
+                .trim_start()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+                && url.ends_with(char::is_whitespace)
+            {
+                return Err(ServiceError::invalid("invalid repository URL"));
+            }
             let url = url.trim().to_owned();
             if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
                 return Err(ServiceError::invalid("invalid repository URL"));
@@ -3933,6 +3946,10 @@ mod tests {
                 "{bad_url}"
             );
         }
+        let url = format!("file:///{repo_slash} ");
+        assert!(prepare(ProjectSource::Remote { url }, dirs).await.is_err());
+        let ue = parse_local_file_url_for("file:///C:/sec:tok/r", true).unwrap_err();
+        assert!(!ue.message.contains("sec") && !ue.message.starts_with("invalid arg"));
 
         for bad_syntax in ["C:repo.git", r"C:\repo.git", "C:/repo.git"] {
             assert!(

@@ -241,6 +241,8 @@ pub(crate) async fn run(ctx: &Ctx, command: ProjectCommand) -> Result<ExitCode> 
             let id = resolve::project(&client, &project).await?;
             // Resolved here, against this shell's directory: the daemon refuses
             // relative paths (and `canonicalize` also checks the path exists).
+            #[cfg(windows)]
+            super::check_cli_path(&path)?;
             let path = std::fs::canonicalize(&path)
                 .with_context(|| format!("resolve {}", path.display()))?;
             let updated = client
@@ -366,8 +368,7 @@ fn project_source(arg: &str) -> Result<ProjectSource> {
             || arg.starts_with(r"\\")
             || arg.starts_with("//");
         if loc || !(arg.contains("://") || arg.contains('@') && arg.contains(':')) {
-            fleet_core::win_fs::check_plain_path_components(path)
-                .with_context(|| format!("resolve {arg}"))?;
+            super::check_cli_path(path)?;
         }
     }
     if path.exists() {
@@ -420,6 +421,11 @@ mod tests {
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         assert!(project_source(&format!("{}.", repo.display())).is_err());
+        for bad in [r"\\server\share", "C://foo", r"C:\w\CON"] {
+            let e = project_source(bad).unwrap_err().to_string();
+            let ok = ["server", "foo", "CON"].iter().all(|s| !e.contains(s));
+            assert!(ok, "{e}");
+        }
         for u in ["https://host./r.git", "git@host.:org/r.git"] {
             let r = project_source(u).unwrap();
             assert!(matches!(r, ProjectSource::Remote { .. }));

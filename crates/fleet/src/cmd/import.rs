@@ -160,6 +160,7 @@ fn extract_drive_letter(path: &Path) -> std::io::Result<u8> {
 
 #[cfg(windows)]
 fn local_drive_abs(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    super::check_cli_path(path)?;
     let drive = extract_drive_letter(path)?;
     fleet_core::win_fs::ensure_local_drive_letter(drive)?;
     let abs = std::path::absolute(path)?;

@@ -3528,10 +3528,22 @@ async fn windows_methods_reject_invalid_path_components_before_absolute() {
         r"C:\w\repo.",
         r"C:\w\repo ",
         r"C:\w\CON",
+        r"\\server\share",
         "C://foo",
         "file://token@host/share/repo?secret=1",
     ] {
         let p = PathBuf::from(bad);
+        let j = serde_json::json!({"harness":{"kind":"claude"},"cwd":bad});
+        let cs: fleet_protocol::CreateSession = serde_json::from_value(j).unwrap();
+        let imp = fleet_core::import::ImportSourceKind::Canopy;
+        let opt = fleet_core::import::ImportOptions::default();
+        chk(cl.create_session(cs.clone()).await);
+        chk(cl.create_session_with_turn(cs.clone()).await);
+        let sub = cl.create_session_with_turn_and_subscribe(cs).await;
+        chk(sub.map(|_| ()));
+        chk(cl.detect_imports(None, vec![p.clone()]).await);
+        chk(cl.scan_import(imp, p.clone()).await);
+        chk(cl.apply_import(imp, p.clone(), vec![], opt).await);
         chk(cl.add_project(ap(Src::Local { path: p.clone() })).await);
         chk(cl.add_project(ap(rem.clone()).seeded_from(p.clone())).await);
         chk(cl.update_project(pid, Some(p.clone()), None).await);
