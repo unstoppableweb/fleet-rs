@@ -1,0 +1,30 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index bbabf0872..11b255126 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -924,8 +924,7 @@ impl Inner {
+                 ("delivery_unknown", "The agent may have it."),
+             ][usize::from(may_have)];
+             let words = &mail.text[..cut_end(&mail.text, 80)];
+-            let unknown = format!("It did not confirm it. {}", crate::scheduled::NEXT_STEP[1]);
+-            let why = [why, &unknown][usize::from(may_have)];
++            let why = [why, "No answer came. Look at its chat first."][usize::from(may_have)];
+             let message = format!("Message to {to} ({words}): {end} {why}");
+             if self.closing() {
+                 // The chat of the sender closes now. `Broker::shutdown` writes the line after that.
+diff --git a/crates/fleet-daemon/src/scheduled.rs b/crates/fleet-daemon/src/scheduled.rs
+index 5e07ca7dc..c38782fa0 100644
+--- a/crates/fleet-daemon/src/scheduled.rs
++++ b/crates/fleet-daemon/src/scheduled.rs
+@@ -109,10 +109,7 @@ pub(crate) const CAPACITY_RETRY_CODE: &str = "capacity_retry";
+ pub(crate) const QUEUED_NOT_SENT: &str = "queued_send_not_sent";
+ 
+ /// What the sender of a lost message can do; the second when the agent may have it.
+-pub(crate) const NEXT_STEP: [&str; 2] = [
+-    "You can send it again.",
+-    "Look into its chat before you send it again.",
+-];
++pub(crate) const NEXT_STEP: [&str; 2] = ["You can send it again.", "Look at its chat first."];
+ const SCHEDULED_NEXT_STEP: &str = "Look at the scheduled send before you send it again.";
+ 
+ pub(crate) fn retain_retry_notice(notice: &Notice) -> bool {
