@@ -139,8 +139,7 @@ impl GitError {
 /// Hides what can hold a key in every `scheme://...` address in `text`: the
 /// user info, the query and the fragment. An address ends at white space;
 /// closing punctuation after it stays.
-/// shortcut: a key in the path, after white space or in an address without
-/// `://` stays; hide the whole address when a host that does this is in use.
+/// shortcut: only these parts are hidden; hide the whole address when a host needs it.
 #[must_use]
 pub fn redact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

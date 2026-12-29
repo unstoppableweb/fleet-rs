@@ -3273,7 +3273,6 @@ where
             }
             Inner::validate_source_url_on_with(git, &url, dirs, &canon_fn).await?;
             // The name and the slug show everywhere: they come from the path only.
-            // shortcut: a key as the last part of the path cannot be known.
             let named = if url.contains("://") {
                 url.split(['?', '#']).next().unwrap_or(&url)
             } else {
