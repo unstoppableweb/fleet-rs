@@ -17195,18 +17195,32 @@ mod leases {
         let retry = remote.deliver_slack("one", "thread", "msg", "hi", || true);
         assert_eq!(retry.await.unwrap()["outcome"], "already_applied");
         tab(false).await.unwrap();
-        let reopened = Box::pin(reopen_slack(&kernel, slack_drivers())).await;
-        wait_for("Slack checkout", || async {
-            reopened
-                .worktrees
-                .observe_checkout(rig.worktree, || {})
-                .await
-                .then_some(())
-        })
-        .await;
+        kernel.shutdown().await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        let reopened = Box::pin(Kernel::open_with_deferred_worktrees(
+            (*kernel.deps.paths).clone(),
+            (*kernel.deps.config).clone(),
+            slack_drivers(),
+            Supervisor::new(),
+            waiting.clone(),
+        ))
+        .await
+        .unwrap();
         let remote = reopened.remote_control();
-        let status = remote.read_slack(None, "thread", "msg", || true);
-        assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
+        let read = || remote.read_slack(None, "thread", "msg", || true);
+        let mut status = Box::pin(read());
+        tokio::time::timeout(WAIT, async {
+            tokio::select! {
+                result = &mut status => panic!("status before the worktree index was ready: {:?}", result.err()),
+                () = waiting.notified() => (),
+            }
+        })
+        .await
+        .unwrap();
+        reopened.worktrees.start();
+        let (reply, _) = tokio::time::timeout(WAIT, status).await.unwrap().unwrap();
+        assert_eq!(reply.to_json()["state"], "completed");
+        assert_eq!(read().await.unwrap().0.to_json()["state"], "completed");
         let status = remote.read_slack(None, "other", "next", || true);
         assert_eq!(status.await.unwrap().0.to_json()["state"], "completed");
         reopened.shutdown().await;

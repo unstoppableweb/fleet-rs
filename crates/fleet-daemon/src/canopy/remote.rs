@@ -764,6 +764,7 @@ impl RemoteService {
             return Err(DENY);
         }
         let trees = sessions.worktrees();
+        trees.wait_ready().await.map_err(|_| DENY)?;
         let get = async || sessions.get_optional(id).await.map_err(|_| DENY);
         let Some(row) = get().await? else {
             return Ok((missing(), Arc::new(enabled)));
