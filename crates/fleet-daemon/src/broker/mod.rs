@@ -972,13 +972,11 @@ impl SessionHooks for Hooks {
         if let Some(inner) = self.0.upgrade() {
             let mut st = inner.state.lock();
             if let Some(run) = st.runs.get_mut(&session)
-                && let Some(stamp) = run.observed_turn().filter(|stamp| stamp.turn == turn)
+                && !run.settling
+                && run.observed_turn().is_some_and(|stamp| stamp.turn == turn)
             {
-                inner.record_unresolved_steer(
-                    run,
-                    stamp,
-                    reports.iter().map(|id| (id.child, id.generation)),
-                );
+                let ids = reports.iter().map(|id| (id.child, id.generation));
+                run.unresolved_delivery.extend(ids);
             }
         }
     }
