@@ -1570,8 +1570,9 @@ impl PluginService {
                     old.stamp.pending_from.is_some() || old.stamp.inherited_from.is_some()
                 });
             stamp(approval, old, activated || replaces_copy);
-            if replaces_copy {
+            if let Some(old) = old.filter(|_| replaces_copy) {
                 approval.stamp.pending_from = None;
+                approval.stamp.seen = old.stamp.inherited_from.is_some() && old.stamp.seen;
             }
         }
         Ok(next)
@@ -3358,7 +3359,16 @@ mod tests {
             let parent = sessions.create(&ctx, req.clone()).await.unwrap().id;
             let ready = service.selection_for_open(parent).await.unwrap().unwrap();
             assert!(ready.selection.active_extension(&entry).is_some());
+            let key = ApprovalKey {
+                scope: ApprovalScope::Session(parent),
+                id: entry.name.clone(),
+                generation: ready.generation,
+            };
             assert_eq!(announcements(events, parent), [ready]);
+            service
+                .edit_approval(key, ApprovalAction::Seen)
+                .await
+                .unwrap();
             let target = Target::for_kind(HarnessKind::Fake);
             let enable = || service.change_session_selection(parent, target, grant.clone());
             let (direct, changed) = attributed(&ctx, None, "session", enable()).await.unwrap();
@@ -3366,6 +3376,7 @@ mod tests {
             assert!(changed);
             assert_eq!(approval.stamp.origin.as_deref(), Some("session"));
             assert_eq!(approval.stamp.inherited_from, None);
+            assert!(approval.stamp.seen);
             assert!(!enable().await.unwrap().1);
             let (settled, release) = sessions.turn_idle_pause().arm(parent);
             let input = fleet_core::event::TurnInput::text("start");
