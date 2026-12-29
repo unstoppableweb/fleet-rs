@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/worktrees/lifecycle.rs b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+index 9f0581214..4fd3064ba 100644
+--- a/crates/fleet-daemon/src/worktrees/lifecycle.rs
++++ b/crates/fleet-daemon/src/worktrees/lifecycle.rs
+@@ -1208,7 +1208,6 @@ impl Inner {
+             self.publish_group_removals(change);
+         }
+         drop(order);
+-        self.end_mail(row.id).await;
+         if empty {
+             // No worktrees left: stop watching so the mirror can be deleted
+             // (a live watcher would recreate its `worktrees/` directory).

@@ -1,0 +1,56 @@
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index 1f671134f..220bab106 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -6192,23 +6192,8 @@ async fn the_worktree_goes(way: &str) {
+         row.state = fleet_core::model::WorktreeState::Removing { op };
+         let write = fleet_store::WriteCmd::UpsertWorktree(row);
+         rig.kernel.deps.store.write(write).await.unwrap();
+-        Box::pin(rig.kernel.shutdown()).await;
+-        let probe = Arc::clone(&rig.probe);
+-        let open = Kernel::open_with_deferred_worktrees(
+-            Paths::new(&rig.home),
+-            DaemonConfig {
+-                limits: rig.limits.into(),
+-                fetch_interval: Duration::from_hours(24),
+-                ..DaemonConfig::default()
+-            },
+-            DriverRegistry::new().with(probe),
+-            Supervisor::new(),
+-            Arc::default(),
+-        );
+-        rig.kernel = Box::pin(open).await.unwrap();
+-        // The recovery begins with `start`, so it always finds the lock taken.
++        Box::pin(rig.restart()).await;
+         let (order, waits) = rig.kernel.worktrees.hold_order(project).await;
+-        rig.kernel.worktrees.start();
+         wait_for("the recovery", async || waits().then_some(())).await;
+         guarded_mail(&rig, to, sender, "held note");
+         drop(order);
+diff --git a/crates/fleet-daemon/src/worktrees/mod.rs b/crates/fleet-daemon/src/worktrees/mod.rs
+index 46f29649a..83ffe077b 100644
+--- a/crates/fleet-daemon/src/worktrees/mod.rs
++++ b/crates/fleet-daemon/src/worktrees/mod.rs
+@@ -848,6 +848,22 @@ impl WorktreeService {
+         &self,
+         project: ProjectId,
+     ) -> (impl Send + use<>, impl Fn() -> bool + use<>) {
++        // TRIAL, never commit: let the recovery end first when it can.
++        let ended = async {
++            use fleet_core::model::WorktreeState::{Creating, Removing};
++            loop {
++                let ready = *self.inner.ready.borrow();
++                let open = (self.inner.state.read().iter())
++                    .any(|e| matches!(e.row.state, Creating { .. } | Removing { .. }));
++                if ready && !open {
++                    return;
++                }
++                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
++            }
++        };
++        let limit = std::time::Duration::from_secs(10);
++        let ended = tokio::time::timeout(limit, ended).await.is_ok();
++        eprintln!("TRIAL: the recovery ended before the lock: {ended}");
+         let guard = self.inner.order_lock(project).await;
+         let waits = guard.contended();
+         (guard, waits)
