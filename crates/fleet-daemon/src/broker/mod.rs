@@ -803,6 +803,8 @@ impl SessionHooks for Hooks {
     fn may_start_again(&self, session: SessionId) {
         if let Some(inner) = self.0.upgrade() {
             inner.resume_held(session);
+            // A look can have met the close that failed.
+            inner.ask_hour(&mut inner.state.lock(), session);
             inner.after_idle(session);
         }
     }

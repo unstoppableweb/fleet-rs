@@ -10757,8 +10757,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     check. An event that meets a running check makes it begin again with this question. The
     session asks for that before it ends the wait (`check_begins_again`). A look that acts
     inside an open or a close, or while a start has the slot, starts no check: the end of that
-    asks. It is the same wait if it has the same turn and wait ID, also when a reopen
-    gave it a new owner. The end of a cut turn goes first.
+    asks, also the end of a close that fails (`may_start_again`). It is the same wait if it has
+    the same turn and wait ID, also when a reopen gave it a new owner. The end of a cut turn
+    goes first.
     A run takes an answer only when it had a turn, or when the turn that ends used its
     slot: a turn that ends while the next run is still queued belongs to no run.
     If a next own turn started after the end began, the store refuses the end, also when

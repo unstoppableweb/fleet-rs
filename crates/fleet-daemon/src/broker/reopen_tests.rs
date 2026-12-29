@@ -30873,8 +30873,8 @@ async fn a_look_that_meets_a_start_comes_again() {
 #[tokio::test]
 async fn the_look_goes_before_an_hour_that_ran_out_in_a_turn() {
     for case in [
-        "met", "inside", "slot", "claimed", "done", "a job", "a helper", "failed", "parked",
-        "opened",
+        "no close", "met", "inside", "slot", "claimed", "done", "a job", "a helper", "failed",
+        "parked", "opened",
     ] {
         eprintln!("case: {case}");
         mail_step(case, Box::pin(hour_over_in_a_turn(case))).await;
@@ -30888,7 +30888,14 @@ async fn hour_over_in_a_turn(case: &str) {
     use super::state::ExpiryPhase;
 
     let (rig, root, child) = job_over(2).await;
-    let inner = rig.inner();
+    let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+    if case == "no close" {
+        // With this probe a harness that opens from now on can refuse its close.
+        rig.probe.close_refusal.get_or_init(Arc::default);
+        let_park(&rig, child).await;
+        sessions.park(child).await.unwrap();
+        rig.resume(child).await;
+    }
     native_start(&rig, child).await;
     let (checked, _) = inner.gates.background_checked.arm(child);
     expire_background(&rig, child);
@@ -30916,8 +30923,30 @@ async fn hour_over_in_a_turn(case: &str) {
         assert_one_result(&rig, root, child, "own answer").await;
         return rig.kernel.shutdown().await;
     }
+    if case == "no close" {
+        // The look meets a close that the harness then refuses. Nothing else comes after it.
+        let (acts, act) = inner.gates.own_turn_acts.arm(child);
+        let (closing, close) = rig.probe.close_without_exit.arm(child);
+        *rig.probe.close_refusal.get().unwrap().lock() = Some(child);
+        let park = async {
+            mail_step("the look", acts).await.unwrap();
+            sessions.park(child).await
+        };
+        let start = async {
+            mail_step("the close", closing).await.unwrap();
+            act.send(()).unwrap();
+        };
+        let look = async {
+            assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+            close.send(()).unwrap();
+        };
+        assert!(tokio::join!(park, start, look).0.is_err());
+        advance_retry_time(super::settle::OWN_TURN_QUIET).await;
+        assert_one_result(&rig, root, child, "own answer").await;
+        return rig.kernel.shutdown().await;
+    }
     if !["done", "a job", "a helper", "failed"].contains(&case) {
-        rig.kernel.sessions.park(child).await.unwrap();
+        sessions.park(child).await.unwrap();
     }
     if case == "inside" {
         // The look acts inside a reopen. It starts no check: the end of that open asks again.
@@ -30961,8 +30990,7 @@ async fn hour_over_in_a_turn(case: &str) {
             mail_step("the check meets it", checked).await.unwrap();
             release.send(()).unwrap();
         };
-        let (title, sessions) = (Some("new".into()), &rig.kernel.sessions);
-        let edit = sessions.update_with_pin(child, title, None, None, None, None);
+        let edit = sessions.update_with_pin(child, Some("new".into()), None, None, None, None);
         tokio::join!(edit, check).0.unwrap();
         check_timeout(&rig, root, child).await;
         return rig.kernel.shutdown().await;
