@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/broker_delivery/ownership/end.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+@@ -283,7 +283,7 @@
+     // that turn is over. An ID above a new one is of a process before the clock was set back.
+     // The plus sign keeps the search on the few newest IDs.
+     if previous_wait.is_some()
+-        && current.phase == OwnerPhase::Waiting
++        && current.phase == OwnerPhase::Idle
+         && matches!(&end.disposition, EndDisposition::Settle { record, .. }
+             if record.status == DelegationStatus::Completed)
+         && conn

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -797,7 +797,7 @@
+                 let armed = wait.over && wait.phase == state::ExpiryPhase::Armed;
+                 if armed || wait.phase == state::ExpiryPhase::Deferred {
+                     // The look decides first. As an armed wait it outlives a park and a reopen.
+-                    wait.over = answer.is_some();
++                    wait.over = answer.is_some() && inner.closing();
+                     wait.phase = if wait.over {
+                         state::ExpiryPhase::Armed
+                     } else {

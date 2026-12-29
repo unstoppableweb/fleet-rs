@@ -1,0 +1,11 @@
+--- a/crates/fleet-store/src/broker_delivery/ownership/end.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+@@ -289,7 +289,7 @@
+         && conn
+             .prepare_cached(
+                 "SELECT EXISTS (SELECT 1 FROM broker_delivery_owner_operations
+-                 WHERE operation_id BETWEEN ?1 AND ?3
++                 WHERE operation_id > ?1 AND ?3 IS NOT NULL
+                    AND +session_id = ?2 AND kind = 'provider_fence')",
+             )?
+             .query_row(

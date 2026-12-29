@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -777,7 +777,7 @@
+             inner.resume_held(session);
+             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+                 // A run that is queued and had no turn does not take the answer of another one.
+-                run.answer = answer.filter(|_| run.turn.is_some());
++                run.answer = answer.filter(|_| run.rec.generation > 0);
+                 inner.own_turn_ended(session, answer);
+                 run.notify_wake_undo();
+                 let proof = run.owned_wait?;
