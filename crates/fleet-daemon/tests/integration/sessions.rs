@@ -16892,10 +16892,33 @@ mod leases {
         drop(stmt);
         drop(db);
 
-        // Restart fleetd and read again.
-        web.rig.kernel = reopen_slack(&web.rig.kernel, steering_drivers()).await;
+        web.rig.kernel.shutdown().await;
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        web.rig.kernel = Box::pin(Kernel::open_with_deferred_worktrees(
+            (*web.rig.kernel.deps.paths).clone(),
+            (*web.rig.kernel.deps.config).clone(),
+            steering_drivers(),
+            Supervisor::new(),
+            waiting.clone(),
+        ))
+        .await
+        .unwrap();
         web.source = Web::connect(&web.rig.kernel).await;
         check_reads(&web.rig.kernel, chat, prompt_id).await;
+        let mut retry = Box::pin(web.send());
+        tokio::time::timeout(WAIT, async {
+            tokio::select! {
+                result = &mut retry => panic!("reply before the worktree index was ready: {result:?}"),
+                () = waiting.notified() => (),
+            }
+        })
+        .await
+        .unwrap();
+        web.rig.kernel.worktrees.start();
+        assert_eq!(
+            tokio::time::timeout(WAIT, retry).await.unwrap(),
+            Ok(Replay(turn))
+        );
         assert_eq!(web.send().await, Ok(Replay(turn)));
 
         // A fork keeps normal Fleet item IDs without the original chat's hosted alias.
