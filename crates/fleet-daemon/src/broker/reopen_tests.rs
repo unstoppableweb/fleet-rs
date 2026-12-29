@@ -29381,7 +29381,7 @@ async fn check_timeout(rig: &Rig, root: SessionId, child: SessionId) {
         (!rig.inner().state.lock().runs.contains_key(&child)).then_some(())
     })
     .await;
-    let result = record(rig, root, child).await;
+    let result = settled_record(rig, root, child).await;
     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
     assert_eq!(result.results.len(), 1);
 }
