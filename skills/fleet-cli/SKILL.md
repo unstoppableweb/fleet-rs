@@ -131,6 +131,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
   `fleet bg <ses> -- <program> [args...]` in a live `full_access` session.
   Under Fleet's worktree root or in an attached checkout, use a session
   bound to that worktree. Other directories need no checkout.
+  A start waits up to five seconds for Fleet to load the worktrees, and it starts no job if they
+  still load (try again later) or if the load failed (restart Fleet, then try again).
   Only the local person or that session's verified full-access agent can do this. The agent
   must be a top-level session without input from outside this computer.
   No sandbox or implicit shell: session cwd, null stdin, only `PATH=/usr/bin:/bin`.

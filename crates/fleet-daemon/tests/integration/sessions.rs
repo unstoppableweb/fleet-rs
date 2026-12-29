@@ -19069,10 +19069,8 @@ mod leases {
             let session = directory_job(&rig, &link).await;
             rig.kernel.sessions.park(session).await.unwrap();
             assert_eq!(rig.leases(), 1);
-            tokio::time::timeout(WAIT, rig.remove(true))
-                .await
-                .unwrap()
-                .unwrap();
+            let removed = tokio::time::timeout(WAIT, rig.remove(true)).await;
+            removed.unwrap().unwrap();
             assert!(!rig.worktree_exists());
             rig.kernel.shutdown().await;
         }
@@ -19084,11 +19082,8 @@ mod leases {
                 let ctx = RequestCtx::internal();
                 let cwd = rig.tmp.path().join("src");
                 let kernel = &rig.kernel;
-                kernel
-                    .worktrees
-                    .attach(&ctx, rig.project, cwd.clone(), None)
-                    .await
-                    .unwrap();
+                let attach = (kernel.worktrees).attach(&ctx, rig.project, cwd.clone(), None);
+                attach.await.unwrap();
                 kernel.shutdown().await;
                 rig.kernel = Box::pin(Kernel::open_with_deferred_worktrees(
                     (*kernel.deps.paths).clone(),
@@ -19127,15 +19122,68 @@ mod leases {
                 }
                 kernel.worktrees.start();
                 let error = start().await.unwrap_err();
-                if failed {
-                    assert_eq!(error.code, ErrorCode::Unavailable);
-                    assert!(error.message.contains("Restart Fleet"));
-                } else {
-                    assert_eq!(error.code, ErrorCode::InvalidRequest);
-                }
+                let codes = [ErrorCode::InvalidRequest, ErrorCode::Unavailable];
+                assert_eq!(error.code, codes[usize::from(failed)]);
+                assert_eq!(error.message.contains("Restart Fleet"), failed);
                 empty().await;
+                let (waiting, go_on) = kernel.sessions.close_pauses().job_index.arm(session);
+                let close = async {
+                    waiting.await.unwrap();
+                    kernel.deps.shutdown.cancel();
+                    go_on.send(()).unwrap();
+                };
+                let (result, ()) = tokio::join!(start(), close);
+                assert!(result.unwrap_err().message.contains("shutting down"));
                 kernel.shutdown().await;
             }
+        }
+
+        #[tokio::test]
+        async fn bg_authority_change_during_index_wait() {
+            use fleet_core::Change::Keep;
+            let (_home, rig, session) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let (kernel, sessions) = (&rig.kernel, &rig.kernel.sessions);
+            let (_binding, agent) = agent_of(kernel, session);
+            for own in [false, true] {
+                let (waiting, go_on) = sessions.close_pauses().job_index.arm(session);
+                let change = async {
+                    waiting.await.unwrap();
+                    if own {
+                        let ask = Some(PermissionMode::Ask);
+                        let lower = sessions.update_settings(session, Keep, Keep, ask, None);
+                        lower.await.unwrap();
+                    } else {
+                        sessions.lower_an_authority_floor();
+                    }
+                    go_on.send(()).unwrap();
+                };
+                let (result, ()) = tokio::join!(kernel.handle(&agent, pwd_job(session)), change);
+                let code = result.err().map(|error| error.code);
+                assert_eq!(code, own.then_some(ErrorCode::Unauthorized));
+            }
+            kernel.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn bg_agent_mode_report_during_index_wait() {
+            let probe = Arc::new(Probe::default());
+            let drivers = probe_registry(&probe, true);
+            let (_home, rig) = bg_rig_with(fleet_proc::ReaperKind::Auto, drivers).await;
+            let session = resume_directory(&rig, rig.tmp.path()).await;
+            let (sessions, person) = (&rig.kernel.sessions, RequestCtx::internal());
+            let (waiting, go_on) = sessions.close_pauses().job_index.arm(session);
+            let report = async {
+                waiting.await.unwrap();
+                let ask = HarnessEvent::PermissionMode(PermissionMode::Ask);
+                probe.sink(session).send(ask).await.unwrap();
+                while sessions.get(session).await.unwrap().permission_mode != PermissionMode::Ask {
+                    tokio::task::yield_now().await;
+                }
+                go_on.send(()).unwrap();
+            };
+            let (result, ()) = tokio::join!(rig.kernel.handle(&person, pwd_job(session)), report);
+            assert!(result.unwrap_err().message.contains("Job access changed"));
+            rig.kernel.shutdown().await;
         }
 
         fn pwd_job(session: SessionId) -> RequestBody {

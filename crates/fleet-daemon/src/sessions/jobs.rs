@@ -504,7 +504,8 @@ impl SessionManager {
         action: Action,
     ) -> ServiceResult<ResponseBody> {
         let caller = &ctx.caller;
-        let (access, seen, live) = self.job_access(reach, ctx, session, agent, &action).await?;
+        let (mut access, mut seen, live) =
+            self.job_access(reach, ctx, session, agent, &action).await?;
         let pool = &self.env.jobs;
         let (reply, result) = oneshot::channel();
         let mut receipt = None;
@@ -555,15 +556,27 @@ impl SessionManager {
                     launch.removals = Some(self.env.deps.endpoints.gateway_env_names_for(harness));
                     *launch
                 } else {
+                    #[cfg(feature = "test-support")]
+                    self.env.close_pauses.job_index.pause(session).await;
                     let index = self.env.worktrees.wait_for_reference_index();
-                    timeout(Duration::from_secs(5), index)
-                        .await
+                    let index = timeout(Duration::from_secs(5), index).await;
+                    self.env.check_open()?;
+                    index
                         .map_err(|_| ServiceError::unavailable(
                             "Fleet still loads the worktrees. No job started. Try again later.",
                         ))?
                         .map_err(|_| ServiceError::unavailable(
                             "Fleet could not load the worktrees. No job started. Restart Fleet and try again.",
                         ))?;
+                    // Permissions can change during the wait, so check them again.
+                    let check = || authorize(reach, caller, session, agent);
+                    seen = reach.settled_check(check).await?;
+                    if live.autonomy().floor != PermissionMode::FullAccess {
+                        return Err(access_changed());
+                    }
+                    if let JobAccess::Session { epoch, .. } = &mut access {
+                        *epoch = seen;
+                    }
                     let shown = cwd;
                     let cwd = tokio::fs::canonicalize(&shown)
                         .await
