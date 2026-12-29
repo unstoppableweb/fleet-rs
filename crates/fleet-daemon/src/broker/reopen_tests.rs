@@ -5891,6 +5891,84 @@ async fn forced_worktree_removal_releases_peer_mail_capacity() {
     rig.kernel.shutdown().await;
 }
 
+/// A message waits when the worktree of its recipient goes away: its sender is told one time.
+#[cfg(feature = "test-support")]
+async fn the_worktree_goes(way: &str) {
+    let mut rig = Box::pin(Rig::new()).await;
+    Box::pin(enable_cutover(&rig)).await;
+    let (ctx, first, sender) = (RequestCtx::internal(), rig.worktree, rig.root().await);
+    let worktrees = Arc::clone(&rig.kernel.worktrees);
+    let project = worktrees.get(first).await.unwrap().project_id;
+    let entry = if way.ends_with("detach") {
+        let source = rig.home.parent().unwrap().join("src");
+        Box::pin(worktrees.attach(&ctx, project, source, None)).await
+    } else {
+        Box::pin(worktrees.create(&ctx, project, None, None, None)).await
+    };
+    let mut row = entry.unwrap().worktree;
+    let (id, force) = (row.id, way.starts_with("forced"));
+    rig.worktree = id;
+    let to = rig.root().await;
+    rig.worktree = first;
+    if !force {
+        rig.kernel.sessions.park(to).await.unwrap();
+    }
+    if way == "recovery" {
+        // Fleet ended when the folder had moved and the row was not deleted yet.
+        std::fs::rename(&row.path, rig.home.join("moved")).unwrap();
+        let op = fleet_core::OperationId::new();
+        row.state = fleet_core::model::WorktreeState::Removing { op };
+        let write = fleet_store::WriteCmd::UpsertWorktree(row);
+        rig.kernel.deps.store.write(write).await.unwrap();
+        Box::pin(rig.restart()).await;
+        let (order, waits) = rig.kernel.worktrees.hold_order(project).await;
+        wait_for("the recovery", async || waits().then_some(())).await;
+        guarded_mail(&rig, to, sender, "held note");
+        drop(order);
+    } else if way == "reuse" {
+        Box::pin(worktrees.recycle(id, true, false)).await.unwrap();
+        assert!(!send_removal_mail(&rig, sender, to).await.is_error);
+        // A second message has looked at the recipient before the reuse, and comes after it.
+        let (looked, go) = rig.inner().gates.peer_conflict_read.arm(to);
+        let reuse = json!({"method": "reuse_worktree", "params": {"project": project}});
+        let reuse = async {
+            mail_step("the look", looked).await.unwrap();
+            let reuse = serde_json::from_value(reuse).unwrap();
+            Box::pin(rig.kernel.handle(&ctx, reuse)).await.unwrap();
+            drop(go);
+        };
+        let (late, ()) = tokio::join!(send_removal_mail(&rig, sender, to), reuse);
+        assert!(late.text.contains("not_found"), "{}", late.text);
+    } else {
+        guarded_mail(&rig, to, sender, "held note");
+        let gone = match way {
+            "forced rm" => RequestBody::RemoveWorktree { id, force },
+            _ => RequestBody::DetachWorktree { id, force },
+        };
+        Box::pin(rig.kernel.handle(&ctx, gone)).await.unwrap();
+    }
+    wait_for(way, async || mail_queue(&rig, to).is_empty().then_some(())).await;
+    assert_eq!(rig.inner().state.lock().queued_bytes, 0, "{way}");
+    let told = Box::pin(all_mail_notices(&rig, sender)).await;
+    assert_eq!(told.len(), 1, "{way}: {told:?}");
+    assert_eq!(told[0].0, "held_turn_not_sent", "{way}");
+    Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// The rows are made by hand from the callers of `end_mail`. Each one runs, also after a red one.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_worktree_that_goes_away_tells_a_sender_once() {
+    let mut red = Vec::new();
+    for way in ["reuse", "detach", "recovery", "forced detach", "forced rm"] {
+        let row = std::panic::AssertUnwindSafe(Box::pin(the_worktree_goes(way)));
+        if futures::FutureExt::catch_unwind(row).await.is_err() {
+            red.push(way);
+        }
+    }
+    assert_eq!(red, Vec::<&str>::new());
+}
+
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn draining_worktree_refuses_peer_mail_arriving_during_removal() {
