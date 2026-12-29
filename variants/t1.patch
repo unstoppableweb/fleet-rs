@@ -1,0 +1,180 @@
+diff --git a/crates/fleet-harness-acp/src/connection/wire/claims.rs b/crates/fleet-harness-acp/src/connection/wire/claims.rs
+index 6826733b2..6a56d56f5 100644
+--- a/crates/fleet-harness-acp/src/connection/wire/claims.rs
++++ b/crates/fleet-harness-acp/src/connection/wire/claims.rs
+@@ -330,8 +330,6 @@ struct RouteAdmission {
+     token: u64,
+     state: RouteState,
+     attached: bool,
+-    /// The agent sent a request since the last prompt, whatever Fleet answers to it.
+-    asked: bool,
+     load_replay: LoadReplay,
+ }
+ 
+@@ -720,7 +718,6 @@ impl Claims {
+                 token,
+                 state: RouteState::Open,
+                 attached: true,
+-                asked: false,
+                 load_replay: LoadReplay::Pending {
+                     discard: discard_load_replay || self.pooled_slots.is_some(),
+                 },
+@@ -776,15 +773,9 @@ impl Claims {
+         if route.state == RouteState::Interrupted {
+             route.state = RouteState::Open;
+         }
+-        route.asked &= original.is_some();
+         Ok(())
+     }
+ 
+-    pub(crate) fn asked(&self, session: &str) -> bool {
+-        let live = self.live.lock();
+-        live.routes.get(session).is_some_and(|route| route.asked)
+-    }
+-
+     #[cfg(test)]
+     pub(crate) fn open_route(&self, session: &str, token: u64) {
+         if let Some(route) = self
+@@ -942,9 +933,6 @@ impl Claims {
+         if live.sealed || live.lost || live.by_wire.contains_key(id) {
+             return Ok(Admission::Ignored);
+         }
+-        if let Some(route) = session.and_then(|session| live.routes.get_mut(session)) {
+-            route.asked = true;
+-        }
+         let registered_route = session.and_then(|session| live.routes.get(session).copied());
+         // Keep unclassified requests unattributed; see ARCHITECTURE.md's Ingress accounting table.
+         let (route, scope) = match (registered_route, scope) {
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index ebdaa130c..6e71b946e 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -882,8 +882,13 @@ struct TurnState {
+ }
+ 
+ impl TurnState {
+-    fn record_start(&mut self, turn: TurnId, verdict: StartVerdict) {
+-        self.start_verdict.get_or_insert((turn, verdict));
++    /// Only the answer proves `Taken`, and it wins. Else the first record stays: output
++    /// is `Unknown`, because no ACP output names its prompt (it can be an older one's).
++    fn record_start(&mut self, turn: TurnId, verdict: StartVerdict) -> StartVerdict {
++        if verdict == StartVerdict::Taken {
++            self.start_verdict = None;
++        }
++        self.start_verdict.get_or_insert((turn, verdict)).1
+     }
+ 
+     fn register_mode_edit(&mut self) -> u64 {
+@@ -7341,6 +7346,18 @@ impl Actor {
+         }
+     }
+ 
++    fn note_prompt_work(&mut self) {
++        if !self.noted_prompt_work
++            && let Some(turn) = self.norm.turn()
++        {
++            let mut turns = self.shared.turns.lock();
++            if turns.active.as_ref().map(|active| active.id) == Some(turn) {
++                turns.record_start(turn, StartVerdict::Unknown);
++                self.noted_prompt_work = true;
++            }
++        }
++    }
++
+     fn on_update(&mut self, raw: &serde_json::Value, progress: &mut bool) {
+         if let Ok(mut update) = SessionUpdate::deserialize(raw) {
+             // The text of a routed agent can hold data of its endpoint.
+@@ -7361,7 +7378,7 @@ impl Actor {
+                 | SessionUpdate::ToolCall(_)
+                 | SessionUpdate::ToolCallUpdate(_)
+                 | SessionUpdate::Plan(_) => {
+-                    self.noted_prompt_work = true;
++                    self.note_prompt_work();
+                     *progress = true;
+                 }
+                 SessionUpdate::AvailableCommandsUpdate(u) => {
+@@ -7997,6 +8014,7 @@ impl Actor {
+             self.account_refusal(refusal);
+         }
+         if refused.without_details > 0 {
++            self.note_prompt_work();
+             self.norm.note_other_output();
+             Self::count_permissions(
+                 &mut self.shared.turns.lock(),
+@@ -8089,6 +8107,7 @@ impl Actor {
+         if self.norm.turn().is_none() {
+             return false;
+         }
++        self.note_prompt_work();
+         self.norm.note_other_output();
+         let turns = &mut *self.shared.turns.lock();
+         let before_cap = Self::count_permissions(turns, 1, &mut self.out);
+@@ -8525,7 +8544,7 @@ impl Actor {
+             return self.then_flush().await;
+         }
+         {
+-            let turns = self.shared.turns.lock();
++            let mut turns = self.shared.turns.lock();
+             let Some(active) = turns
+                 .active
+                 .as_ref()
+@@ -8545,6 +8564,7 @@ impl Actor {
+                 charge,
+                 prompt,
+             ) {
++                turns.record_start(turn, StartVerdict::Unknown);
+                 self.norm.flush_text(&mut self.out);
+                 self.out.push(EventKind::ApprovalRequested { request });
+             } else {
+@@ -8607,23 +8627,19 @@ impl Actor {
+         let mut unknown = lost;
+         if sequence == first_sequence {
+             let auth = matches!(&result, Err(err) if err.code == ErrorCode::AUTH_REQUIRED);
+-            // No ACP output names its prompt: before an error it proves nothing.
+-            let claims = &self.shared.conn.permission_claims;
+-            let asked = claims.asked(&self.shared.acp_id.0);
+             let mut turns = self.shared.turns.lock();
+             if let Some(active) = &turns.active
+                 && active.first_sequence == first_sequence
+             {
+-                let verdict = if result.is_ok() {
+-                    StartVerdict::Taken
+-                } else if lost || asked || self.noted_prompt_work || (active.cancelled && !auth) {
++                let verdict = if lost {
+                     StartVerdict::Unknown
++                } else if result.is_ok() || (active.cancelled && !auth) {
++                    StartVerdict::Taken
+                 } else {
+                     StartVerdict::Refused
+                 };
+                 let id = active.id;
+-                turns.record_start(id, verdict);
+-                unknown |= verdict == StartVerdict::Unknown;
++                unknown |= turns.record_start(id, verdict) == StartVerdict::Unknown;
+             }
+         }
+         if let Some(at) = self.awaiting_response.iter().position(|waiting| {
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index 7a509b2e0..ab52f3176 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -1846,14 +1846,11 @@ daemon restart without a persisted counter or deleted-child records.
+     refused or unconfirmed cancels the tail. The actor asks the adapter for
+     one verdict per held start: taken, refused or unknown. Claude commits on
+     enqueue, Codex uses native start evidence and ACP uses the answer to the
+-    first prompt, not to a steer. Only a good answer means taken. An error with
+-    no output since the prompt means refused. Output is text, a thought, a tool,
+-    a plan or a request of the agent (a permission or a question). A request
+-    counts when its frame arrives (`Claims::admit`), also when Fleet refuses it.
+-    No ACP v1 output names its prompt, so it can be of an older one: an error or
+-    an exit after output means `delivery_unknown`. So does an error, other than
+-    a missing sign-in, in a turn that was interrupted, because it can have come
+-    before the interrupt. With Claude and Codex an error
++    first prompt, not to a steer. A good answer, or an error after a cancel,
++    means taken. An error with no output since the prompt means refused. Output
++    is text, a thought, a tool, a plan, a permission request or a question. No
++    ACP v1 output names its prompt, so it can be of an older one: an error or an
++    exit after output means `delivery_unknown`. With Claude and Codex an error
+     after work fails the turn but does not undo delivery. Missing proof at end
+     or exit means `delivery_unknown`.
+   - *Missed delegate reports.* A reopening call loads a bounded page of

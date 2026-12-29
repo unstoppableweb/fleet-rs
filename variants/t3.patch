@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness-acp/src/connection/wire/claims.rs b/crates/fleet-harness-acp/src/connection/wire/claims.rs
+index 6826733..f4d3c2d 100644
+--- a/crates/fleet-harness-acp/src/connection/wire/claims.rs
++++ b/crates/fleet-harness-acp/src/connection/wire/claims.rs
+@@ -776,7 +776,6 @@ impl Claims {
+         if route.state == RouteState::Interrupted {
+             route.state = RouteState::Open;
+         }
+-        route.asked &= original.is_some();
+         Ok(())
+     }
+ 

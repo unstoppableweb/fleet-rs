@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index ebdaa13..6853851 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -8614,7 +8614,7 @@ impl Actor {
+             if let Some(active) = &turns.active
+                 && active.first_sequence == first_sequence
+             {
+-                let verdict = if result.is_ok() {
++                let verdict = if result.is_ok() || (active.cancelled && !auth) {
+                     StartVerdict::Taken
+                 } else if lost || asked || self.noted_prompt_work || (active.cancelled && !auth) {
+                     StartVerdict::Unknown

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index ebdaa13..970b221 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -8647,7 +8647,7 @@ impl Actor {
+                 }
+                 Err(_) => false,
+             };
+-            let receipt = if unknown || cancelled {
++            let receipt = if lost || cancelled {
+                 HarnessEvent::InputDeliveryUnknown { echo, cancelled }
+             } else {
+                 HarnessEvent::InputSettled {

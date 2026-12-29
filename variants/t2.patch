@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness-acp/src/connection/wire/claims.rs b/crates/fleet-harness-acp/src/connection/wire/claims.rs
+index 6826733..d58af54 100644
+--- a/crates/fleet-harness-acp/src/connection/wire/claims.rs
++++ b/crates/fleet-harness-acp/src/connection/wire/claims.rs
+@@ -943,7 +943,6 @@ impl Claims {
+             return Ok(Admission::Ignored);
+         }
+         if let Some(route) = session.and_then(|session| live.routes.get_mut(session)) {
+-            route.asked = true;
+         }
+         let registered_route = session.and_then(|session| live.routes.get(session).copied());
+         // Keep unclassified requests unattributed; see ARCHITECTURE.md's Ingress accounting table.
