@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 7e2fc0d..8f7345e 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1169,7 +1169,6 @@ impl Inner {
+         {
+             wait.over = true;
+             // The hour does not wait for a look that is on its way.
+-            run.owed.take_if(|(_, looking)| *looking);
+             self.ask_hour(&mut st, child);
+         }
+     }

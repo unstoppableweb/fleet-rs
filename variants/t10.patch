@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 7e2fc0d..9bb2cd3 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1451,7 +1451,7 @@ impl Inner {
+                 {
+                     (saved.item, saved.excerpt) = (Some(item), text);
+                     let timer = (run.background_wait)
+-                        .take_if(|w| matches!(w.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred));
++                        .take_if(|w| matches!(w.phase, ExpiryPhase::Armed));
+                     again = run.background_wait.is_some();
+                     if !own {
+                         inner.reconcile_parent_wait_locked(&mut st, child);

@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 7e2fc0d..a55ce5d 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1388,7 +1388,7 @@ impl Inner {
+                 wait.phase = ExpiryPhase::Deferred;
+                 // While the store has the wait, the end of what is in the way asks again.
+                 let waits = matches!(phase, Some(OwnerPhase::Waiting | OwnerPhase::Reserved));
+-                run.background_wait.take_if(|_| !waits);
++                let _ = waits;
+                 if met {
+                     self.ask_hour(&mut state, child);
+                 }

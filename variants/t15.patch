@@ -1,0 +1,17 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 972d4df..9fa26a8 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1041,11 +1041,7 @@ impl SessionHooks for Hooks {
+         }
+     }
+ 
+-    fn claim_released(&self, session: SessionId) {
+-        if let Some(inner) = self.0.upgrade() {
+-            inner.ask_hour(&mut inner.state.lock(), session);
+-        }
+-    }
++    fn claim_released(&self, _session: SessionId) {}
+ 
+     fn check_begins_again(&self, session: SessionId) -> bool {
+         self.0.upgrade().is_some_and(|inner| {

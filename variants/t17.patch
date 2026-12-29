@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 972d4df..f417f3c 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -1037,7 +1037,6 @@ impl SessionHooks for Hooks {
+     fn actor_unregistered(&self, session: SessionId, life: (i64, i64)) {
+         if let Some(inner) = self.0.upgrade() {
+             inner.release_idle_grant(session, life);
+-            inner.ask_hour(&mut inner.state.lock(), session);
+         }
+     }
+ 

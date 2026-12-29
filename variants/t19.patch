@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/continuation.rs b/crates/fleet-daemon/src/broker/continuation.rs
+index 829278a..c5e82ef 100644
+--- a/crates/fleet-daemon/src/broker/continuation.rs
++++ b/crates/fleet-daemon/src/broker/continuation.rs
+@@ -96,7 +96,6 @@ fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>)
+         return;
+     };
+     let mut state = inner.state.lock();
+-    inner.ask_hour(&mut state, session);
+     let Some(run) = state.runs.get_mut(&session) else {
+         return;
+     };
