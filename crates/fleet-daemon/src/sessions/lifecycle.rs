@@ -128,7 +128,7 @@ impl Env {
                 .map(|live| async move {
                     let compared = compared.as_ref().filter(|(_, own)| !own.contains(&live.id));
                     #[cfg(feature = "test-support")]
-                    self.close_pauses.tree_stop.pause(live.id).await;
+                    self.close_pauses.forced_close.pause(live.id).await;
                     let closed = live
                         .call(|reply| {
                             Command::Close(Box::new(CloseCmd {

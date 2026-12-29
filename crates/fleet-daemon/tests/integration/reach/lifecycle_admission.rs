@@ -1785,7 +1785,9 @@ async fn a_forced_removal_compares_again_before_it_stops_a_session() {
     sessions.park(parked).await.unwrap();
     let mail = serde_json::json!({"to": parked, "message": "note", "wake": false});
     let ctx = fleet_harness::tools::ToolCallCtx::default();
-    let host = kernel.broker.tool_host(owner.id);
+    // A sender needs a project, and `owner` has none.
+    let sender = trees.member(tree.id, PermissionMode::Ask).await.id;
+    let host = kernel.broker.tool_host(sender);
     let sent = host.call(ctx, "fleet_send_message", mail).await;
     assert!(!sent.is_error, "{}", sent.text);
     let mut req = fixture.rig.request(PermissionMode::Ask);
@@ -1795,7 +1797,7 @@ async fn a_forced_removal_compares_again_before_it_stops_a_session() {
     probe.reject_close.store(true, SeqCst);
     probe.gate_acp.store(true, SeqCst);
     probe.close_gate.release.notify_one();
-    let (reached, go) = sessions.close_pauses().tree_stop.arm(raised);
+    let (reached, go) = sessions.close_pauses().forced_close.arm(raised);
     send(&mut agent.io, trees.forced("remove_worktree", id)).await;
     tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
     let report = HarnessEvent::PermissionMode(PermissionMode::AcceptEdits);
