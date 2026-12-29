@@ -764,6 +764,14 @@ impl WorktreeService {
         Some((entry.row.project_id, path, attached, expected))
     }
 
+    pub(crate) fn index_incomplete_for(&self, id: WorktreeId) -> bool {
+        !self
+            .inner
+            .index_complete
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.inner.state.read().get(id).is_none()
+    }
+
     pub(crate) async fn verify_checkout(&self, id: WorktreeId) -> Option<CheckoutIdentity> {
         self.verify_with(id, || {}).await
     }
