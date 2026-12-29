@@ -1,0 +1,11 @@
+--- a/tests/support/daemon.rs
++++ b/tests/support/daemon.rs
+@@ -167,7 +167,7 @@
+                 ))
+             });
+         }
+-        if asked.is_err() {
++        if asked.is_err() && limit.is_zero() {
+             let ask = tokio::time::timeout_at(deadline, Box::pin(ask_to_stop(home)));
+             asked = ask.await.map_err(Into::into).flatten();
+         }

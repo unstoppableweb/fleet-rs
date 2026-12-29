@@ -1,0 +1,12 @@
+--- a/tests/support/daemon.rs
++++ b/tests/support/daemon.rs
+@@ -150,6 +150,9 @@
+ #[tokio::main(flavor = "current_thread")]
+ pub(crate) async fn stop_daemon(home: &Path, limit: Duration) -> Result<(), String> {
+     let pids = pids_for_home(home);
++    for &pid in &pids {
++        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
++    }
+     let deadline = tokio::time::Instant::now() + limit;
+     let mut asked: Result<(), Box<dyn std::error::Error>> = Err("not sent".into());
+     // Usually the client's reaper owns this wait; if it does not, reap here.
