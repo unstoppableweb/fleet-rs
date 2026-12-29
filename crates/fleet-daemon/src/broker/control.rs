@@ -1073,7 +1073,11 @@ impl Inner {
             if let Err(e) = self.sessions.stop_scoped(child, stop_scope).await {
                 #[cfg(test)]
                 self.gates.stop_refused.pause(child).await;
-                self.state.lock().intents.remove(&child);
+                let mut st = self.state.lock();
+                st.intents.remove(&child);
+                // Its last delegate can have ended while the intent held this back.
+                self.reconcile_parent_wait_locked(&mut st, child);
+                drop(st);
                 // With the intent, the line refused the person who held it back.
                 self.resume_held(child);
                 return Err(e.into());

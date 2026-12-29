@@ -7912,7 +7912,8 @@ async fn assert_tree_stop_reason(refuse: bool) {
     let expected = if refuse {
         let error = result.unwrap_err();
         assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
-        let left = format!("1 of the tree did not stop ({child})");
+        let title = rig.kernel.sessions.get(child).await.unwrap().title;
+        let left = format!("1 of the tree did not stop (see \"{title}\" {child})");
         let text = format!("{left}, the others are stopped: close not accepted");
         assert_eq!(error.message, text);
         assert!(matches!(
@@ -31356,6 +31357,43 @@ async fn a_refused_stop_starts_a_follow_up_that_the_person_held_back() {
     })
     .await;
     assert_eq!(rig.user_texts(child).await.len(), 2);
+    rig.kernel.shutdown().await;
+}
+
+/// The harness refuses the close of an idle delegate that waits for its own one. That one still
+/// stops. The end is stored before the refusal arrives, and then the first run ends, too.
+#[tokio::test]
+async fn a_refused_tree_stop_ends_the_delegates_below_and_the_wait_for_them() {
+    let rig = Rig::with(quiet()).await;
+    enable_cutover(&rig).await;
+    let refusal = rig.probe.close_refusal.get_or_init(Arc::default);
+    let root = rig.root().await;
+    // With nothing below the session, the error stays as it is.
+    *refusal.lock() = Some(root);
+    let alone = Box::pin(rig.kernel.sessions.stop_scoped(root, StopScope::Tree));
+    assert_eq!(alone.await.unwrap_err().message, "close not accepted");
+    let child = rig.idle_waiting_delegate(root).await;
+    let page = rig.kernel.broker.list(child, PageRequest::default()).await;
+    let below = page.unwrap().items[0].child;
+    *refusal.lock() = Some(child);
+    let (asked, go) = rig.inner().gates.stop_refused.arm(child);
+    let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+    let args = json!({"delegate": child, "scope": "tree"});
+    let stop = host.call(ctx, "fleet_delegate_stop", args);
+    let meanwhile = async {
+        mail_step("the refused stop", asked).await.unwrap();
+        assert_eq!(rig.state(below).await, SessionState::Stopped);
+        let ended = || rig.inner().state.lock().kids_of(child) == 0;
+        wait_for("the end below", async || ended().then_some(())).await;
+        go.send(()).unwrap();
+    };
+    let (stopped, ()) = tokio::join!(stop, meanwhile);
+    let left = format!("{child}), the others are stopped: close not accepted");
+    let text = stopped.text;
+    assert!(text.contains(&left), "{text}");
+    assert_eq!(rig.state(child).await, SessionState::Idle);
+    let end = settled_record(&rig, root, child).await;
+    assert_eq!(end.status, DelegationStatus::Completed);
     rig.kernel.shutdown().await;
 }
 

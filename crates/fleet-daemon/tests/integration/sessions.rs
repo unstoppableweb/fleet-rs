@@ -8638,8 +8638,16 @@ async fn model_choice_lifecycle_close_gates_on_a_pending_confirmation() {
         assert!(!reply.is_error, "{}", reply.text);
     }
     assert_eq!(broker.tree_stats(id).queued, 1);
+    assert_eq!(probe.closes.load(Ordering::Relaxed), closes);
+    // The delegates stop. The session itself still waits for its confirmation.
     assert!(sessions.stop_scoped(id, StopScope::Tree).await.is_err());
-    assert_eq!(broker.tree_stats(id).queued, 1);
+    wait_for("the delegates to end", || async {
+        let stats = broker.tree_stats(id);
+        ((stats.queued, stats.active) == (0, 0)).then_some(())
+    })
+    .await;
+    assert_eq!(rig.state(id).await, SessionState::Idle);
+    let closes = probe.closes.load(Ordering::Relaxed);
     let starts = probe.starts.load(Ordering::Relaxed);
     assert!(
         rig.send(id, "Continue after the saved choice.")

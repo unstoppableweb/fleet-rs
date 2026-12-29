@@ -749,7 +749,7 @@ daemon restart without a persisted counter or deleted-child records.
     stopped descendants, but only as `parked`: starting a process per
     delegate of a large tree at once is what admission exists to prevent, and
     a parked delegate resumes on its first message anyway; those that cannot
-    be reopened are listed in the answer (`refused`), not failed.
+    be reopened, and each failed one, are listed in the answer (`refused`), not failed.
   - *Fork* (`fork_session`, `fleet session fork`, `fleet_session_fork`, the
     GUI's **Fork** in the session's `…` menu) makes a **new top-level session
     in the same worktree** (or cwd) from a settled one, with the source's
@@ -10692,8 +10692,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   Each stop that an agent session asks for first compares the agent with the session:
   with the mode that a live harness runs, else with the mode that the row shows. A
   tree stop compares each session of the tree before the first one changes, a tree
-  interrupt each live one, so a refusal changes nothing. When a tree stop cannot
-  stop each session, the answer gives their number and at most 20 IDs. When it did
+  interrupt each live one, so a refusal changes nothing. When the named session does
+  not close for another reason, the sessions below it are stopped all the same. When a
+  tree stop cannot stop each session, the answer gives their number, the title of the
+  first one and at most 20 IDs. When it did
   not see the end of the tree, the answer is an error that says so. A stop takes
   each message that waits behind the run or in the queue of the tree, or that is on
   its way to the harness (the store has it as `held`), so nothing starts a run with

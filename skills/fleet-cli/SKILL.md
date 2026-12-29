@@ -1705,7 +1705,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   interrupt a session with a higher permission mode than its own. A stop also looks at parked
   and stopped sessions, an interrupt at live ones only. With `--tree`, one such session refuses
   the whole command and nothing changes. When `stop --tree` cannot stop all, the error gives
-  the number and at most 20 session IDs. If it says that more can still run, stop the tree again.
+  the number, the title of the first one and at most 20 session IDs. If it says that more can
+  still run, stop the tree again. The descendants are stopped also when the named session is not: then stop the tree again.
   Stopping only the
   parent ends pending retries for its delegates. Other delegate work continues.
   A stopped session is resumed by the next `send` (if it can resume).
@@ -1724,7 +1725,8 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   also clears any interruption record without sending a continuation. What its delegates reported
   meanwhile waits for your next `send`. `--tree` also reopens its stopped descendants, as
   `parked` (each starts on its first message; any that cannot resume are listed on
-  stderr). It is refused, with the reason, when the harness cannot resume or no
+  stderr, also each failed one, which only the person can resume, one by one). It is refused, with
+  the reason, when the harness cannot resume or no
   conversation id was recorded; a live session is left alone. Use it after a
   daemon restart or crash left sessions stopped, and to undo a `stop`. A delegate you
   resume can then be messaged again by its parent.
