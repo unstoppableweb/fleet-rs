@@ -161,7 +161,6 @@ const CALL_MARGIN: Duration = Duration::from_secs(3);
 /// dropped and reported as a timeout.
 const CALL_TIMEOUT: Duration = HANDLE_CALL_BUDGET.saturating_add(CALL_MARGIN);
 const STEER_WRITE_BUDGET: Duration = Duration::from_secs(5);
-const STEER_ECHO_BUDGET: Duration = Duration::from_secs(15);
 pub(crate) const REPORT_STEER_BUDGET: Duration = Duration::from_secs(45);
 const MODEL_CHECK_UNRECORDED: &str =
     "the last model check has no recorded outcome: choose a model or effort";
@@ -444,7 +443,6 @@ pub(crate) enum ReportSteerOutcome {
 struct PendingReportSteer {
     identity: steer::Identity,
     acceptance: Acceptance,
-    deadline: Option<Instant>,
     reply: Reply<ReportSteerOutcome>,
 }
 
@@ -507,6 +505,7 @@ pub(super) enum Command {
     Compact(Box<CompactCmd>),
     Steer(Box<SteerCmd>),
     ReportSteer(Box<ReportSteerCmd>),
+    #[cfg(test)]
     EndReportWait(Box<EndReportWaitCmd>),
     ReleaseWaitInstall(Reply<()>),
     ExpireWait(Box<ExpireWait>),
@@ -561,6 +560,7 @@ pub(super) enum Command {
 const _: () = assert!(std::mem::size_of::<Command>() <= 32);
 
 /// [`Command::EndReportWait`].
+#[cfg(test)]
 pub(super) struct EndReportWaitCmd {
     pub(super) turn: TurnId,
     pub(super) claim: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -1970,9 +1970,6 @@ impl Actor {
                         grace.at = Instant::now() + Duration::from_secs(1);
                     }
                 }
-                () = sleep_until_opt(self.report_steer.as_ref().and_then(|steer| steer.deadline)) => {
-                    Box::pin(self.finish_report_steer(false)).await;
-                }
                 () = sleep_until_opt(self.model_report_retry.as_ref().map(|retry| retry.at)) => {
                     if let Some(retry) = self.model_report_retry.take()
                         && self.stream.current_model_revision(retry.revision)
@@ -2534,6 +2531,7 @@ impl Actor {
                 Command::Close(c) => {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
+                #[cfg(test)]
                 Command::EndReportWait(c) => {
                     let _ = c.reply.send(Err(CallError::Gone));
                 }
@@ -2656,6 +2654,7 @@ impl Actor {
                 let _ = c.reply.send(result);
             }
             Command::ReportSteer(c) => Box::pin(self.submit_report_steer(*c)).await,
+            #[cfg(test)]
             Command::EndReportWait(c) => {
                 let EndReportWaitCmd { turn, claim, reply } = *c;
                 if self.has_turn(turn) && claim() {
@@ -6396,32 +6395,24 @@ impl Actor {
                     self.live.handle.steer_report(request.turn, steer, sent),
                 )
                 .await;
-                let verdict = match result {
-                    Ok(Err(_)) => not_submitted,
-                    Err(_) if request.method == steer::Method::NativeWait => {
-                        steer::Verdict::Unresolved
-                    }
-                    _ => {
-                        self.report_steer = Some(Box::new(PendingReportSteer {
-                            identity,
-                            acceptance: Acceptance {
-                                parent: self.id,
-                                target: InputTarget {
-                                    turn: request.turn,
-                                    steer: Some(identity.steer),
-                                },
-                                input: request.input,
-                                reports: request.reports,
+                if !matches!(result, Ok(Err(_))) {
+                    self.report_steer = Some(Box::new(PendingReportSteer {
+                        identity,
+                        acceptance: Acceptance {
+                            parent: self.id,
+                            target: InputTarget {
+                                turn: request.turn,
+                                steer: Some(identity.steer),
                             },
-                            deadline: (request.method == steer::Method::NativeWait)
-                                .then(|| Instant::now() + STEER_ECHO_BUDGET),
-                            reply,
-                        }));
-                        return;
-                    }
-                };
+                            input: request.input,
+                            reports: request.reports,
+                        },
+                        reply,
+                    }));
+                    return;
+                }
                 self.forget_echo(echo);
-                verdict
+                not_submitted
             }
             Ok(Err(error)) if !matches!(error, fleet_store::StoreError::Closed) => {
                 let _ = reply.send(Ok(ReportSteerOutcome::Resolved(
@@ -6443,7 +6434,6 @@ impl Actor {
         if !self.has_turn(turn)
             || pending.identity.turn() != turn
             || pending.identity.steer != steer.as_uuid()
-            || pending.deadline.is_some_and(|end| Instant::now() >= end)
         {
             return;
         }
@@ -6454,7 +6444,6 @@ impl Actor {
             identity,
             acceptance,
             reply,
-            ..
         } = *pending;
         let reports = acceptance.reports.clone();
         let write = self.env.deps.store.write(steer_write(steer::Write::Echo {
@@ -6474,15 +6463,16 @@ impl Actor {
         let _ = reply.send(Ok(ReportSteerOutcome::Resolved(result)));
     }
 
-    async fn finish_report_steer(&mut self, completed: bool) {
+    /// `ended`: the provider ended the turn, well or not. Its reports can go one more time then.
+    /// Else the session closes, or the turn can still run: they stay unresolved.
+    async fn finish_report_steer(&mut self, ended: bool) {
         if let Some(pending) = self.report_steer.take() {
-            let retry = completed && pending.identity.method == steer::Method::CodexTransport;
-            let verdict = if retry {
+            let verdict = if ended {
                 steer::Verdict::CodexEndedWithoutEcho
             } else {
                 steer::Verdict::Unresolved
             };
-            if retry {
+            if ended {
                 let store = self.env.deps.store.clone();
                 let shutdown = self.env.deps.shutdown.clone();
                 let identity = pending.identity;
@@ -10397,15 +10387,15 @@ impl Actor {
             });
             return;
         }
-        if self
-            .report_steer
-            .as_ref()
-            .is_some_and(|pending| pending.identity.turn() == turn)
+        // A local end is no proof: the proof of the real end, or the exit, comes later.
+        if source != TurnEndSource::AdapterLocal
+            && self
+                .report_steer
+                .as_ref()
+                .is_some_and(|pending| pending.identity.turn() == turn)
         {
-            let completed = source == TurnEndSource::Provider
-                && outcome == TurnOutcome::Completed
-                && self.closing.is_none();
-            Box::pin(self.finish_report_steer(completed)).await;
+            let ended = source == TurnEndSource::Provider && self.closing.is_none();
+            Box::pin(self.finish_report_steer(ended)).await;
         }
         // The model the stopped turn ran on, before the turn closes (the
         // row's model may have changed since the turn started).
@@ -11921,7 +11911,8 @@ impl Actor {
             Box::pin(self.write_provider_fence(turn, true)).await;
         }
         if self.report_steer.is_some() {
-            Box::pin(self.finish_report_steer(false)).await;
+            let ended = confirmed && self.closing.is_none();
+            Box::pin(self.finish_report_steer(ended)).await;
         }
         let _history = self.env.source_uses.invalidate(self.id).await;
         for item in self.stream.take_tool_approval_displays() {

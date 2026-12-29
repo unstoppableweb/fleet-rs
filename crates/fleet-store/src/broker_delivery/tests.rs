@@ -1136,8 +1136,8 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
         ),
         (
             steer::Method::NativeWait,
-            steer::Verdict::NativeWaitNotSubmitted,
             steer::Verdict::CodexEndedWithoutEcho,
+            steer::Verdict::CodexTransportNotReached,
         ),
     ] {
         let identity = steer_identity(claim, method);
