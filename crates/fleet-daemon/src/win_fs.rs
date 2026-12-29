@@ -483,6 +483,16 @@ fn verify_private_secinfo(
 /// # Errors
 /// Returns `PermissionDenied` or an OS error if any identity, owner, or DACL check fails.
 pub fn verify_private_handle(file: &File, is_dir: bool, strict: bool) -> io::Result<()> {
+    #[cfg(test)]
+    if !is_dir
+        && FAIL_VERIFY_PRIVATE.with(|c| {
+            let n = c.get();
+            c.set(n.saturating_sub(1));
+            n == 1
+        })
+    {
+        return Err(io::Error::other("injected verify_private_handle error"));
+    }
     let id = file_identity(file)?;
     if id.is_reparse_point() || id.is_dir() != is_dir {
         return Err(denied("unexpected reparse point or file type"));
@@ -583,6 +593,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static BEFORE_PUBLISH_STAGED: std::cell::RefCell<Option<PostRenameBackHook>> =
         const { std::cell::RefCell::new(None) };
+    static FAIL_VERIFY_PRIVATE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn arm_verify_private_failure(skip: usize) {
+    FAIL_VERIFY_PRIVATE.with(|c| c.set(skip + 1));
 }
 
 #[cfg(test)]
