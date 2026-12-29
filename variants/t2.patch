@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -280,7 +280,7 @@
+                 let env = Arc::clone(&self.env);
+                 tokio::spawn(async move { env.post_notice(from, notice).await });
+             }
+-            Some(HeldText::Person(text)) => message = format!("{message}\n\n{text}"),
++            Some(HeldText::Person(_)) => {}
+             Some(HeldText::InChat(words)) => message = format!("{message} It begins: {words}"),
+             None => {}
+         }

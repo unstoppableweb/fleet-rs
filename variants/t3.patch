@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -12846,7 +12846,7 @@
+             }
+         ) {
+             if let Some(turn) = item.turn.filter(|_| self.prompt_marks.is_prompt(&item)) {
+-                self.held_input_in_chat(turn);
++                let _ = turn;
+             }
+             item.source = self.source_of_echo(item.id);
+             self.unsourced.retain(|id| *id != item.id);

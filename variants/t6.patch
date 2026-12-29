@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -5300,7 +5300,7 @@
+                 broker_delivery::DispatchVerdict::Unknown
+             };
+             if held_unknown {
+-                self.held_input_notice(turn, "delivery_unknown", HELD_UNKNOWN)
++                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                     .await;
+                 self.flush_items().await;
+                 self.held_start.take();

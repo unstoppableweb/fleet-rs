@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor/held_input.rs
++++ b/crates/fleet-daemon/src/sessions/actor/held_input.rs
+@@ -144,7 +144,7 @@
+         let text = crate::broker::whole_text(&input);
+         let text = match sender.provenance {
+             Provenance::Agent { from } if from != self.id => {
+-                HeldText::Agent(from, first_words(&text))
++                HeldText::Agent(from, text)
+             }
+             _ => HeldText::Person(text),
+         };

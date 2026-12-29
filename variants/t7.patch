@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/ctx.rs
++++ b/crates/fleet-daemon/src/ctx.rs
+@@ -122,7 +122,6 @@
+         let eligible = self.allows_hold()
+             && self.meta.deadline_ms.is_none()
+             && !options.steer
+-            && input.attachments.is_empty()
+             && input
+                 .content
+                 .iter()
