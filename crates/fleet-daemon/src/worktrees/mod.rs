@@ -1300,6 +1300,18 @@ impl Inner {
         error
     }
 
+    /// The row of `id` has left the index, so no session can open there again: what waits for its
+    /// sessions ends, and each sender is told. No message comes after it (`check_mail_target`).
+    /// Call it without the order lock and the index lock: it reads the store, and a send holds
+    /// the queue when it looks at the index.
+    async fn end_mail(&self, id: WorktreeId) {
+        if let Some(broker) = self.broker.get().and_then(Weak::upgrade)
+            && let Err(error) = broker.settle_worktree_mail(id, true).await
+        {
+            tracing::warn!(worktree = %id, %error, "could not end the messages of a worktree that is gone");
+        }
+    }
+
     async fn worktree_row(&self, id: WorktreeId) -> ServiceResult<Option<Worktree>> {
         if let Some(entry) = self.state.read().get(id) {
             return Ok(Some(entry.row.clone()));

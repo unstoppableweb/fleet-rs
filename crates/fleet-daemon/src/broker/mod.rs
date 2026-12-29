@@ -1106,7 +1106,8 @@ impl std::fmt::Debug for Broker {
 }
 
 impl Broker {
-    /// Checks or discards held mail after the worktree has begun draining.
+    /// Checks held mail after the worktree has begun draining. With `force`, and when the row is
+    /// gone, it ends the mail and tells each sender.
     pub(crate) async fn settle_worktree_mail(
         &self,
         worktree: WorktreeId,
@@ -1136,7 +1137,7 @@ impl Broker {
         for (id, title) in recipients {
             if force {
                 for mail in state.mail.get(&id).into_iter().flatten() {
-                    tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail for forced worktree removal");
+                    tracing::warn!(target: "fleet::audit", sender = %mail.from, target_session = %id, %worktree, "dropped queued mail: its worktree goes away");
                 }
                 self.inner.close_mail(&mut state, id, true);
             } else if state.mail.contains_key(&id) {

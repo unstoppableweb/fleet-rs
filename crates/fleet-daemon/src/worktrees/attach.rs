@@ -705,6 +705,7 @@ impl Inner {
             self.publish_group_removals(change);
         }
         drop(order);
+        self.end_mail(id).await;
         if let Some(common) = common {
             self.release_repo_watcher(&common).await;
         }
