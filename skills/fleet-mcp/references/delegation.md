@@ -352,8 +352,9 @@ the run, or before it. Fleet sends nothing again by itself. If more of your mess
 with the first words of the first one. You never read the words of another agent. The words are missing if your message is long and starts with a session ID. A delegate that was stopped or that
 failed takes no message: look at its state in `fleet_delegates` before you send it again.
 No line does not mean that the follow-up arrived. There is none when Fleet did not hold the text any more (it had its
-slot or was in its start), after a restart of Fleet, and when you stopped the delegate yourself (read
-`unsent_followups` in that answer).
+slot or was in its start), after a restart of Fleet, and while your own `fleet_delegate_stop` of the delegate runs.
+A successful stop answer names the follow-up (`unsent_followups`). After a stop that failed, look in your transcript
+for a follow-up that was dropped.
 
 **If you are a delegate with an open run, you do not hear of a lost message.** Only your transcript has
 the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.

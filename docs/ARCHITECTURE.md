@@ -11201,8 +11201,10 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
       first follow-up (`QueuedAuthority::senders`), never those of another agent. A
       long text that starts with a session ID gives no words, because the cut must
       not leave a part of a credential (`cut_end`): the line then has no brackets. An
-      agent whose `fleet_delegate_stop` runs has no line: `unsent_followups` in the
-      answer names the follow-up. There is also no line at a tree stop of the
+      agent whose `fleet_delegate_stop` runs has no line. A successful stop answer
+      names the follow-up (`unsent_followups`). After a stop that failed, only the
+      notice in the transcript names a follow-up that was dropped.
+      There is also no line at a tree stop of the
       delegate for a text in the queue, or after a restart. Fleet sends nothing
       again by itself.
     - A line about a lost message starts a turn in an idle tab only if Fleet
