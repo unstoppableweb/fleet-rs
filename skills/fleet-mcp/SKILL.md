@@ -580,7 +580,7 @@ Create and change things:
   `confirm: true`.
 - `fleet_import_apply` - import named items from Canopy.
 
-The daemon checks the caller authority for an interrupt, stop, or park request of one live session.
+The daemon checks the caller authority for each interrupt and stop request, and for a park request of a live session.
 A caller that the daemon authenticates as a session is checked, whether or not the daemon knows its harness.
 No interrupt or close is sent to the actor that failed admission.
 A refused stop may already have cancelled a queued reopen.
@@ -590,6 +590,11 @@ Destructive (confirm with the user first):
 
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
+  A session with a higher permission mode than yours is refused, also a parked one. With
+  `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
+  the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.
+  When a tree stop cannot stop all, the error gives the number and at most 20 session IDs. If it
+  says that more can still run, stop the tree again.
   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
   not return the result yet. A second Stop joins the active stop. Check the
   session before you resume it. A timeout alone does not confirm acceptance.
@@ -627,7 +632,9 @@ Destructive (confirm with the user first):
   A file or folder that Git cannot read and a changed `skip-worktree` or `assume-unchanged` file refuse, too.
   An open merge, rebase, `am`, cherry-pick, revert or bisect refuses them, too. The message names the
   command that ends it. End only your own operation, never one of somebody else.
-  Local submodule data requires `force: true`, even after deinitialization.
+  Local submodule data requires `force: true`, even after deinitialization. Any file in the folder of a
+  submodule counts, also when it was never filled: `git status` does not show it. The message names the
+  folder. Move its files out, and push or save its commits.
 - `fleet_worktree_group_remove` - delete a group. A non-empty group is refused unless
   `ungroup: true` first takes its worktrees out.
 - `fleet_worktree_reuse` - take a recycled checkout for a new task (same path and slug, new id
@@ -679,7 +686,8 @@ with tasks listed, they are cleared and the transcript gets a `background_work_e
 For delegates, a completed turn with background work keeps the same generation
 running and delays the finished notice until a follow-up turn ends with no work left.
 The deadline for the wait is one hour. Stop can end the wait sooner. An owned follow-up
-cancels the timer. A native turn can delay expiry. The periodic idle scan protects up to
+cancels the timer. A native turn can delay expiry. The hour starts again when the agent completes
+a turn of its own with an answer and a job is still listed or a question is open. The periodic idle scan protects up to
 eight timed waits across the daemon.
 Capacity eviction and explicit Park can still close the session. Only the wait fails with `background_wait_timeout`.
 If the same tasks stay listed for five minutes from expiry, Fleet stops the session
@@ -821,8 +829,8 @@ dismissal drops the approval: plan mode comes back, and nothing is implemented. 
 `keep_planning` or dismissal that read the plan before an approval was recorded gets
 `Conflict` ("already implementing: the plan was approved meanwhile"). An Implement into a
 stopped or failed session is not waited for: it reports `Timeout` ("pending", cause
-`resume_refused`), and the approval stays for a later resume (a failed session cannot be
-resumed). A message sent meanwhile waits for the
+`resume_refused`), and the approval stays for a later resume (only a person can resume a
+failed session). A message sent meanwhile waits for the
 implementation turn (the approved plan goes first). While it cannot
 restart (live delegates, background work), implementing is refused with `Conflict` and the
 plan stays offered. Sending the session any other message
@@ -988,11 +996,7 @@ Use `fleet_session_set` separately for model, effort, speed or permission change
 
 Discovery checks `~/.canopy` and `~/.unstoppable-code`, each with `-rc`, `-dev`
 and `-internal` variants, plus `$CANOPY_DATA_DIR` and explicit roots.
-On Windows, discovery checks both `HOME` and `USERPROFILE` alongside
-`%APPDATA%` and `%LOCALAPPDATA%` (deduplicating by directory identity).
-`fleet_import_scan` (with `root`) and `fleet_import_apply` require an absolute
-local drive path: UNC, device, and non-local drive paths are refused with
-`InvalidRequest`, and symlinked or junctioned roots fail as not a directory.
+Import from Canopy is not available on Windows yet.
 
 1. `fleet_import_scan {}` lists Canopy data directories found on this machine (`root`,
    `label`, counts). Choose one with the user.
@@ -1081,6 +1085,13 @@ To retry the same queued send after a timeout or disconnect, specify a key on
 the first call and reuse it for the same input. Use distinct keys for distinct
 sends, even with the same text. Disconnecting does not cancel a queued send;
 stopping the session does.
+If a queued send cannot go (the run ended first, a stop, its start is refused before the
+agent gets it, 3 minutes behind a message that hangs in its start, or a restart of Fleet),
+Fleet does not send it later: a notice in the chat of the delegate has the whole text and
+the reason. A chat that hangs while Fleet stops can miss its notice.
+If a text never reached the agent, the send fails with the reason. You can send
+it again. When the same key answers that Fleet does not know the result, use a
+new key. The chat can show a failed turn for the text.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,
@@ -1228,10 +1239,15 @@ use `next_turn: true` (not for Claude), `fleet_session_wait`, `fleet_session_ste
 may have been applied: check state first). If the daemon cannot be reached the message
 says to check `fleetd` and `FLEET_HOME`.
 
-Mutating tools accept `idempotency_key` (a short unique string, 1 to 128 bytes). Reuse the
-same key to retry after a timeout or lost connection: the daemon replays the first outcome
-instead of repeating the action (`fleet_project_add` twice with one key returns the same
-project). A different key means a new action, so do not generate fresh keys on retries.
+After a timeout or a lost connection, look at the state first: Fleet may have done the action
+or may still do it. `idempotency_key` (a short unique string, 1 to 128 bytes) makes a repeat
+safe for `fleet_project_add`, `fleet_worktree_create`, `fleet_worktree_reuse`,
+`fleet_worktree_recycle`, `fleet_session_create`, and `fleet_session_send` when it starts or
+queues a turn. Reuse the key of the first call: the daemon replays the first outcome instead of
+repeating the action (`fleet_project_add` twice with one key returns the same project). A
+different key means a new action, so do not generate fresh keys on retries. With the other tools
+that take a key, a repeat acts again: a second steer adds its text again, and a second interrupt
+can cut a newer turn.
 Ordinary `fleet_session_send` calls do not replay refusals by key. Check the
 current harness and pending switch before sending again.
 

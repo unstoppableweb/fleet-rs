@@ -26,6 +26,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
@@ -209,14 +210,35 @@ fn open_agents_job(pid: u32, st: StartTime) -> Result<OwnedHandle, u32> {
 pub fn agents_job_exists(pid: u32, start_time: StartTime) -> bool {
     open_agents_job(pid, start_time).is_ok()
 }
-/// Checks whether `target` (or current process if `None`) belongs to any same-user live daemon
-/// agents Job Object.
-///
-/// A daemon running under another executable name that the current user cannot open is skipped.
+fn snap_ok(saw: bool, err: u32) -> Result<(), &'static str> {
+    match (saw, err == wf::ERROR_NO_MORE_FILES) {
+        (false, _) => Err("empty process snapshot"),
+        (true, true) => Ok(()),
+        (true, false) => Err("process snapshot failed"),
+    }
+}
+fn missing_job(pid: u32, ok: bool, is_fd: bool, no_img: bool) -> Option<AgentsJobCheck> {
+    let reason = if is_fd {
+        "older or other-session fleetd"
+    } else {
+        "unreadable process image"
+    };
+    let fleetd_pid = Some(pid);
+    (is_fd || (no_img && ok)).then_some(AgentsJobCheck::Unclear { fleetd_pid, reason })
+}
+/// Checks whether `target` (or current process) belongs to a live same-user daemon agents Job
+/// Object. Pass only your own PID in `exclude_pid` (check your own job by handle).
 #[must_use]
 pub fn check_process_in_any_agents_job(
     target: Option<BorrowedHandle<'_>>,
     exclude_pid: Option<u32>,
+) -> AgentsJobCheck {
+    scan_agents_jobs(target, exclude_pid, false)
+}
+fn scan_agents_jobs(
+    target: Option<BorrowedHandle<'_>>,
+    exclude_pid: Option<u32>,
+    no_tok: bool,
 ) -> AgentsJobCheck {
     let unc = |fleetd_pid, reason| AgentsJobCheck::Unclear { fleetd_pid, reason };
     let run = || -> Result<AgentsJobCheck, &'static str> {
@@ -261,16 +283,30 @@ pub fn check_process_in_any_agents_job(
                     !(GetExitCodeProcess(h, &raw mut c) != 0 && c != 259)
                 }
             };
-            let mut fd_unc = |r| (fd && alive()).then(|| unc(Some(pid), r));
-            match hl::same_sid(&own, bh) {
-                Some(false) => return None,
-                None => return fd_unc("unreadable fleetd token"),
-                Some(true) => {}
+            let same = (!no_tok).then(|| hl::same_sid(&own, bh)).flatten();
+            if same == Some(false) {
+                return None;
             }
             let Ok(st) = process_creation_time(bh) else {
-                return fd_unc("unreadable fleetd start time");
+                return alive().then(|| unc(Some(pid), "unreadable process start time"));
             };
-            match open_agents_job(pid, st) {
+            let mut job = open_agents_job(pid, st);
+            if matches!(job, Err(wf::ERROR_FILE_NOT_FOUND)) {
+                let p = hl::query_process_image_path(bh);
+                let n = p.as_deref().and_then(Path::file_name);
+                let is_fd = n.is_some_and(|x| x.eq_ignore_ascii_case("fleetd.exe"));
+                if is_fd && alive() {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    job = open_agents_job(pid, st);
+                }
+                if matches!(job, Err(wf::ERROR_FILE_NOT_FOUND)) {
+                    let ok = fd || same == Some(true);
+                    return alive()
+                        .then(|| missing_job(pid, ok, is_fd, p.is_none()))
+                        .flatten();
+                }
+            }
+            match job {
                 Ok(jh) => {
                     let mut in_j = 0i32;
                     // SAFETY: `tgt` and `jh` are valid handles; `jh` drops right after query.
@@ -284,20 +320,13 @@ pub fn check_process_in_any_agents_job(
                         (true, false) => None,
                     }
                 }
-                Err(wf::ERROR_FILE_NOT_FOUND) => match hl::query_process_image_path(bh) {
-                    Some(p) => (p
-                        .file_name()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("fleetd.exe"))
-                        && alive())
-                    .then(|| unc(Some(pid), "older or other-session fleetd")),
-                    None => fd_unc("unreadable fleetd image"),
-                },
                 Err(_) => Some(unc(Some(pid), "unreadable fleetd job")),
             }
         };
-        let mut first = None;
+        let (mut first, mut saw_any) = (None, false);
         let eq = |(&c, &b): (&u16, &u8)| u8::try_from(c).is_ok_and(|x| x.eq_ignore_ascii_case(&b));
         while ok != 0 {
+            saw_any = true;
             let (pid, exe) = (ent.th32ProcessID, &ent.szExeFile);
             let fd = exe[10] == 0 && exe[..10].iter().zip(b"fleetd.exe").all(eq);
             if pid != 0 && Some(pid) != exclude_pid {
@@ -312,9 +341,8 @@ pub fn check_process_in_any_agents_job(
             ok = unsafe { wth::Process32NextW(snap.as_raw_handle().cast(), &raw mut ent) };
         }
         // SAFETY: Reads thread-local error set by `Process32FirstW`/`Process32NextW`.
-        (unsafe { wf::GetLastError() } == wf::ERROR_NO_MORE_FILES)
-            .then_some(first.unwrap_or(AgentsJobCheck::Clear))
-            .ok_or("process snapshot failed")
+        snap_ok(saw_any, unsafe { wf::GetLastError() })?;
+        Ok(first.unwrap_or(AgentsJobCheck::Clear))
     };
     run().unwrap_or_else(|r| unc(None, r))
 }
@@ -820,15 +848,11 @@ impl ProcessWait {
     }
 }
 
-fn retain_on_unregister_error<S, P>(err: Option<io::Error>, signal: &Arc<S>, process: &Arc<P>) {
-    if let Some(error) = err {
-        tracing::warn!(%error, "UnregisterWaitEx failed; retaining wait state");
-        std::mem::forget((Arc::clone(signal), Arc::clone(process)));
-    }
-}
+struct FailedWait<W = ProcessWait>(W, Instant, Duration);
+static PARKED_WAITS: Mutex<Vec<ProcessWait>> = Mutex::new(Vec::new());
 
-impl Drop for ProcessWait {
-    fn drop(&mut self) {
+impl ProcessWait {
+    fn try_unregister(&mut self) -> io::Result<()> {
         if !self.wait_handle.0.is_null() {
             // SAFETY: `wait_handle` came from `RegisterWaitForSingleObject` and
             // is unregistered once here. Passing `INVALID_HANDLE_VALUE` blocks
@@ -836,18 +860,76 @@ impl Drop for ProcessWait {
             // callback only sets an atomic and notifies waiters, so it cannot
             // deadlock.
             let ok = unsafe { UnregisterWaitEx(self.wait_handle.0, INVALID_HANDLE_VALUE) };
-            let err = (ok == 0).then(io::Error::last_os_error);
-            if err.is_none() {
-                self.wait_handle.0 = ptr::null_mut();
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
             }
-            retain_on_unregister_error(err, &self.signal, &self.process);
+            self.wait_handle.0 = ptr::null_mut();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ProcessWait {
+    fn drop(&mut self) {
+        if let Err(error) = self.try_unregister() {
+            let h = WaitHandle(std::mem::replace(&mut self.wait_handle.0, ptr::null_mut()));
+            PARKED_WAITS.lock().push(Self {
+                wait_handle: h,
+                signal: Arc::clone(&self.signal),
+                process: Arc::clone(&self.process),
+            });
+            tracing::warn!(%error, "UnregisterWaitEx failed; parking wait state");
         }
     }
 }
 
-struct WaitCleanupReq {
-    wait: ProcessWait,
+struct WaitCleanupReq<W = ProcessWait> {
+    wait: W,
     done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+fn run_wait_cleanup<W>(
+    rx: &mpsc::Receiver<WaitCleanupReq<W>>,
+    mut unreg: impl FnMut(&mut W) -> io::Result<()>,
+    (base, max, cap): (Duration, Duration, usize),
+) -> Vec<W> {
+    let (mut q, mut parked) = (Vec::<FailedWait<W>>::new(), Vec::new());
+    loop {
+        let r = match q.iter().map(|f| f.1).min() {
+            Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        };
+        let disc = matches!(r, Err(mpsc::RecvTimeoutError::Disconnected));
+        if let Ok(WaitCleanupReq { mut wait, done }) = r {
+            match unreg(&mut wait) {
+                Ok(()) => drop(wait),
+                Err(e) => {
+                    tracing::warn!(error = %e, "UnregisterWaitEx failed; queueing retry");
+                    if q.len() < cap {
+                        q.push(FailedWait(wait, Instant::now() + base, base));
+                    } else {
+                        parked.push(wait);
+                    }
+                }
+            }
+            let _ = done.map(|d| d.send(()));
+        }
+        let now = Instant::now();
+        q.retain_mut(|f| {
+            (!disc && now < f.1)
+                || unreg(&mut f.0)
+                    .inspect_err(|e| {
+                        tracing::warn!(error = %e, "UnregisterWaitEx retry failed");
+                        f.2 = (f.2 * 2).min(max);
+                        f.1 = now + f.2;
+                    })
+                    .is_err()
+        });
+        if disc {
+            parked.extend(q.into_iter().map(|f| f.0));
+            return parked;
+        }
+    }
 }
 
 /// Dedicated OS thread for `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` so
@@ -865,9 +947,10 @@ fn wait_cleanup_sender() -> Option<mpsc::Sender<WaitCleanupReq>> {
         std::thread::Builder::new()
             .name("fleet-proc-wait-cleanup".into())
             .spawn(move || {
-                for req in rx {
-                    drop(req.wait);
-                    let _ = req.done.map(|d| d.send(()));
+                let lim = (Duration::from_millis(50), Duration::from_secs(5), 256);
+                let p = run_wait_cleanup(&rx, ProcessWait::try_unregister, lim);
+                if !p.is_empty() {
+                    PARKED_WAITS.lock().extend(p);
                 }
             })
             .map(|_| tx)
@@ -1295,19 +1378,45 @@ fn ends_with_ascii_ignore_case(units: &[u16], suffix: &[u8]) -> bool {
         .all(|(&u, &b)| u8::try_from(u).is_ok_and(|c| c.eq_ignore_ascii_case(&b)))
 }
 
+fn reject_bad_windows_path(p: &Path, reject_vol: bool) -> io::Result<()> {
+    let b = p.as_os_str().as_encoded_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    let has_share = |r: &[u8]| {
+        let mut it = r.split(|&c| sep(c));
+        it.next().is_some_and(|s| !s.is_empty()) && it.next().is_some_and(|s| !s.is_empty())
+    };
+    let tail = (b.len() >= 4
+        && sep(b[0])
+        && ((sep(b[1]) && matches!(b[2], b'?' | b'.')) || &b[1..3] == b"??")
+        && sep(b[3]))
+    .then(|| &b[4..]);
+    let bad = if let Some(t) = tail {
+        (reject_vol
+            && t.get(..7)
+                .is_some_and(|h| h.eq_ignore_ascii_case(b"volume{")))
+            || (t.get(..3).is_some_and(|h| h.eq_ignore_ascii_case(b"unc"))
+                && t.get(3).is_none_or(|&c| sep(c))
+                && !has_share(t.get(4..).unwrap_or(b"")))
+    } else {
+        b.len() >= 2 && sep(b[0]) && sep(b[1]) && !has_share(&b[2..])
+    };
+    (!bad)
+        .then_some(())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported Windows path"))
+}
+
 fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> io::Result<PathBuf> {
+    anchor_path(path, cwd, true)
+}
+
+fn anchor_path(path: &Path, cwd: Option<&Path>, reject_vol: bool) -> io::Result<PathBuf> {
     use std::path::{Component::Prefix, Prefix as P};
+    reject_bad_windows_path(path, reject_vol)?;
     let Some(dir) = cwd else {
         return Ok(path.to_path_buf());
     };
     let inv = |m| io::Error::new(io::ErrorKind::InvalidInput, m);
-    if let Some(Prefix(x)) = dir.components().next()
-        && let P::Verbatim(s) | P::DeviceNS(s) = x.kind()
-        && let Some(b) = s.as_encoded_bytes().get(..7)
-        && b.eq_ignore_ascii_case(b"volume{")
-    {
-        return Err(inv("volume GUID working directory is not supported"));
-    }
+    reject_bad_windows_path(dir, true)?;
     let mut wide = path.as_os_str().encode_wide();
     let sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
     let [u0, u1, u2, u3] = [wide.next(), wide.next(), wide.next(), wide.next()];
@@ -1323,7 +1432,7 @@ fn anchor_to_cwd(path: &Path, cwd: Option<&Path>) -> io::Result<PathBuf> {
                 P::Disk(d) | P::VerbatimDisk(d) => {
                     Some(OsString::from(format!("{}:", char::from(d))))
                 }
-                P::UNC(s, sh) | P::VerbatimUNC(s, sh) => {
+                P::UNC(s, sh) | P::VerbatimUNC(s, sh) if !s.is_empty() && !sh.is_empty() => {
                     let mut r = OsString::from(r"\\");
                     for x in [s, OsStr::new(r"\"), sh] {
                         r.push(x);
@@ -1380,6 +1489,10 @@ fn resolve_program(
         return Err(batch_script_error());
     }
 
+    if let Some(dir) = cwd {
+        reject_bad_windows_path(dir, true)?;
+    }
+
     let has_path_component = units
         .iter()
         .any(|&u| u == u16::from(b'\\') || u == u16::from(b'/') || u == u16::from(b':'));
@@ -1397,7 +1510,9 @@ fn resolve_program(
         ));
     }
 
-    let Some(path_val) = child_path else {
+    let Some(path_val) =
+        child_path.filter(|p| std::env::split_paths(p).any(|d| !d.as_os_str().is_empty()))
+    else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "bare program cannot be resolved without PATH",
@@ -1408,7 +1523,10 @@ fn resolve_program(
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let candidate = anchor_to_cwd(&dir, cwd)?.join(program);
+        let Ok(base) = anchor_path(&dir, cwd, false) else {
+            continue;
+        };
+        let candidate = base.join(program);
         if let Some(found) = find_native_executable_at(&candidate, false) {
             return finalize_resolved_program(&found);
         }
@@ -1777,10 +1895,64 @@ mod tests {
     }
 
     #[test]
-    fn wait_cleanup_retains_state_on_error_and_recovers_sender() {
+    fn wait_cleanup_retries_failed_waits_and_recovers_sender() {
+        struct SlowDrop(Arc<AtomicBool>);
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(30));
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        fn req<W>(wait: W, done: Option<tokio::sync::oneshot::Sender<()>>) -> WaitCleanupReq<W> {
+            WaitCleanupReq { wait, done }
+        }
+        let (ms, lim) = (
+            Duration::from_millis,
+            (Duration::from_millis(5), Duration::from_millis(20), 4),
+        );
+        let ((tx, rx), (dtx, drx)) = (mpsc::channel(), tokio::sync::oneshot::channel());
         let (sig, tag) = (Arc::new(ExitSignal::new()), Arc::new(1u8));
-        retain_on_unregister_error(Some(io::Error::other("x")), &sig, &tag);
-        assert_eq!((Arc::strong_count(&sig), Arc::strong_count(&tag)), (2, 2));
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = Arc::clone(&n);
+        let h = std::thread::spawn(move || {
+            run_wait_cleanup(
+                &rx,
+                move |_: &mut (Arc<ExitSignal>, Arc<u8>)| {
+                    (n2.fetch_add(1, Ordering::SeqCst) > 0)
+                        .then_some(())
+                        .ok_or_else(|| io::Error::other("x"))
+                },
+                lim,
+            )
+        });
+        tx.send(req((Arc::clone(&sig), Arc::clone(&tag)), Some(dtx)))
+            .unwrap();
+        drx.blocking_recv().unwrap();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&sig) > 1 && Instant::now() < dl {
+            std::thread::sleep(ms(5));
+        }
+        drop(tx);
+        assert_eq!((Arc::strong_count(&sig), Arc::strong_count(&tag)), (1, 1));
+        assert!(n.load(Ordering::SeqCst) >= 2 && h.join().unwrap().is_empty());
+        let (tx2, rx2) = mpsc::channel();
+        for i in 0..3u8 {
+            tx2.send(req(i, None)).unwrap();
+        }
+        drop(tx2);
+        assert_eq!(
+            run_wait_cleanup(&rx2, |_| Err(io::Error::other("s")), (ms(5), ms(5), 1)).len(),
+            3
+        );
+        let dropped = Arc::new(AtomicBool::new(false));
+        let ((tx3, rx3), (d3tx, d3rx)) = (mpsc::channel(), tokio::sync::oneshot::channel());
+        let h3 = std::thread::spawn(move || run_wait_cleanup(&rx3, |_| Ok(()), lim));
+        tx3.send(req(SlowDrop(Arc::clone(&dropped)), Some(d3tx)))
+            .unwrap();
+        d3rx.blocking_recv().unwrap();
+        assert!(dropped.load(Ordering::Acquire));
+        drop(tx3);
+        assert!(h3.join().unwrap().is_empty());
         let slot: Mutex<Option<u32>> = Mutex::new(None);
         let fail = || Err(io::Error::other("x"));
         assert_eq!(get_or_spawn_cleanup(&slot, fail), None);
@@ -1870,8 +2042,119 @@ mod tests {
                 PathBuf::from(want)
             );
         }
-        let v = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\w");
-        let err = resolve_program(re, Some(v), None).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        for raw in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\w",
+            r"\??\Volume{01234567-89ab-cdef-0123-456789abcdef}\w",
+            r"/??/volume{01234567-89ab-cdef-0123-456789abcdef}/w",
+            r"\\server",
+            r"\\server\",
+            r"\\?\UNC\server",
+            r"\\?\UNC\server\",
+            r"\\.\UNC\server",
+        ] {
+            let bc = Path::new(raw);
+            for r in [
+                resolve_program(re, Some(bc), None),
+                resolve_program(OsStr::new("app"), Some(bc), None),
+                anchor_to_cwd(bc, None),
+            ] {
+                assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput, "{raw}");
+            }
+        }
+        let app = OsStr::new("app");
+        for ep in [None, Some(OsStr::new("")), Some(OsStr::new(";;"))] {
+            assert!(nf(resolve_program(app, Some(&ad), ep)));
+        }
+        let mixed = std::env::join_paths([Path::new(r"\\server\"), ad.as_path()]).unwrap();
+        assert_eq!(resolve_program(app, Some(&ad), Some(&mixed)).unwrap(), ae);
+        let bad_only = std::env::join_paths([r"\\server\", r"\\?\UNC\server"]).unwrap();
+        assert!(nf(resolve_program(app, Some(&ad), Some(&bad_only))));
+        let out = Command::new("mountvol")
+            .args([root.as_os_str(), OsStr::new("/L")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        let vs = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success() && vs.trim().starts_with(r"\\?\Volume{"));
+        let bd = tempfile::tempdir().unwrap();
+        let vdir = Path::new(vs.trim()).join(ad.strip_prefix(root).unwrap());
+        std::fs::write(bd.path().join("app.exe"), b"y").unwrap();
+        let vp = std::env::join_paths([vdir.as_path(), bd.path()]).unwrap();
+        assert_eq!(
+            resolve_program(app, Some(&ad), Some(&vp)).unwrap(),
+            vdir.join("app.exe")
+        );
+    }
+
+    #[test]
+    fn agents_job_scan_helper() {
+        if std::env::var_os("FLEET_WIN_JOB_WAIT").is_some() {
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+        }
+    }
+    fn spawn_scan_waiter(bin: &Path) -> std::process::Child {
+        let mut c = Command::new(bin);
+        c.args(["--exact", "win_job::tests::agents_job_scan_helper"]);
+        c.env("FLEET_WIN_JOB_WAIT", "1");
+        c.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c.creation_flags(CREATE_NO_WINDOW).spawn().unwrap()
+    }
+
+    #[test]
+    fn agents_job_scan_checks_named_job_when_token_unreadable() {
+        let mut ch = spawn_scan_waiter(&std::env::current_exe().unwrap());
+        let (pid, st) = (ch.id(), process_creation_time(ch.as_handle()).unwrap());
+        let job = JobHandle::create_named(&format!(r"Local\fleet-agents-v1-{pid}-{st}")).unwrap();
+        job.assign_process(ch.as_handle()).unwrap();
+        let got = scan_agents_jobs(Some(ch.as_handle()), None, true);
+        let _ = (ch.kill(), ch.wait());
+        drop(job);
+        assert_eq!(got, AgentsJobCheck::InJob);
+    }
+
+    #[test]
+    fn agents_job_scan_marks_fleetd_without_visible_job_unclear() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fleetd.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &fake).unwrap();
+        let mut ch = spawn_scan_waiter(&fake);
+        let want = AgentsJobCheck::Unclear {
+            fleetd_pid: Some(ch.id()),
+            reason: "older or other-session fleetd",
+        };
+        let (g1, g2) = (
+            scan_agents_jobs(None, None, false),
+            scan_agents_jobs(None, None, true),
+        );
+        let _ = (ch.kill(), ch.wait());
+        assert_eq!((g1, g2), (want, want));
+    }
+
+    #[test]
+    fn agents_job_scan_treats_empty_snapshot_and_unreadable_image_as_unclear() {
+        let e = wf::ERROR_NO_MORE_FILES;
+        assert_eq!(snap_ok(false, e), Err("empty process snapshot"));
+        assert_eq!(snap_ok(true, e), Ok(()));
+        let u = |reason| {
+            Some(AgentsJobCheck::Unclear {
+                fleetd_pid: Some(7),
+                reason,
+            })
+        };
+        assert_eq!(
+            missing_job(7, true, false, true),
+            u("unreadable process image")
+        );
+        assert_eq!(missing_job(7, false, false, true), None);
+        assert_eq!(
+            missing_job(7, true, true, false),
+            u("older or other-session fleetd")
+        );
+        assert_eq!(
+            missing_job(7, false, true, false),
+            u("older or other-session fleetd")
+        );
     }
 }

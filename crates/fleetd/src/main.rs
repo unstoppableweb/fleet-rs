@@ -1,6 +1,7 @@
 //! The fleet daemon.
 //!
-//! Startup order matters and is deliberate:
+//! Startup order matters and is deliberate (on Windows, `fleetd` creates its
+//! named agents Job Object before step 1):
 //!
 //! 1. raise `RLIMIT_NOFILE`, create the data root (mode 0700, with every
 //!    directory under it), set up logging, read `config.toml`;

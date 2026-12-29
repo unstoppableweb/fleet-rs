@@ -122,20 +122,27 @@ impl crate::Kernel {
             if !admitted(&inner) || !active(&mut || {}) {
                 return Err(Unauthorized);
             }
-            let mut chats = inner.slack.threads.values().flat_map(HashMap::values);
-            if chats.any(|chat| *chat == id) {
-                return Err(Missing);
-            }
             let account = &inner.auth.as_ref().ok_or(Unauthorized)?.account;
             let (identity, _) = inner.identity.as_ref().ok_or(Unauthorized)?;
             (account.clone(), identity.install_id.clone())
         };
+        let (tree, project) = (request.worktree, request.project);
+        let index = self.worktrees.clone();
+        index.wait_ready().await.map_err(|_| Unconfirmed)?;
+        if index.index_incomplete_for(tree) {
+            return Err(Unconfirmed);
+        }
+        {
+            let inner = remote.inner.lock();
+            let mut chats = inner.slack.threads.values().flat_map(HashMap::values);
+            if chats.any(|chat| *chat == id) {
+                return Err(Missing);
+            }
+        }
         let authorize: crate::reach::CommitCheck = Arc::new(move |action| {
             let inner = remote.inner.lock();
             admitted(&inner) && active(action)
         });
-        let (tree, project) = (request.worktree, request.project);
-        let index = self.worktrees.clone();
         let verified = index.verify_checkout(tree).await.ok_or(Missing)?;
         let check = authorize.clone();
         let closed = self.sessions.tab_closed(id);
@@ -763,6 +770,7 @@ impl RemoteService {
             return Err(DENY);
         }
         let trees = sessions.worktrees();
+        trees.wait_ready().await.map_err(|_| DENY)?;
         let get = async || sessions.get_optional(id).await.map_err(|_| DENY);
         let Some(row) = get().await? else {
             return Ok((missing(), Arc::new(enabled)));
@@ -1030,7 +1038,7 @@ impl RemoteService {
         let threads = accounts.get(&pending.account);
         let thread = format!("{worktree}:{thread}");
         let mut created = false;
-        let id = if let Some(id) = replay {
+        let id = if let Some((id, _)) = replay {
             if dead.contains(&id) || threads.and_then(|map| map.get(&thread)) != Some(&id) {
                 return Err(REFUSED);
             }
@@ -1141,14 +1149,17 @@ impl RemoteService {
                 let _ = wait.await;
             }
         }
-        let sent = if is_replay {
+        let sent = if let Some((_, turn)) = replay {
             if guard().await.is_ok() && current(&mut || {}) {
-                return Ok(SlackStart::Replay(id));
+                Ok((turn, SlackStart::Replay(id)))
+            } else {
+                Err(ServiceError::unavailable(REFUSED).not_sent())
             }
-            Err(ServiceError::unavailable(REFUSED).not_sent())
         } else {
             let send = sessions.send_checked(&ctx, id, input, guard, current, binding);
-            Box::pin(send).await
+            Box::pin(send)
+                .await
+                .map(|turn| (turn, SlackStart::Applied(id)))
         };
         if let Err(error) = sent {
             if created && (error.not_sent || !allowed()) {
@@ -1177,12 +1188,21 @@ impl RemoteService {
                 REFUSED
             });
         }
-        let turn = sent.map_err(|_| REFUSED)?;
+        let (turn, start) = sent.map_err(|_| REFUSED)?;
         let _commit = self.commit.lock().await;
         let links = {
             let mut inner = self.inner.lock();
+            if is_replay
+                && inner.slack.turns.iter().any(|(owner, chat, _, message)| {
+                    owner == &pending.account && *chat == id && message == &pending.message
+                })
+            {
+                return Ok(start);
+            }
             let links = Arc::make_mut(&mut inner.slack.turns);
-            links.retain(|(_, chat, ..)| !dead.contains(chat));
+            if !is_replay {
+                links.retain(|(_, chat, ..)| !dead.contains(chat));
+            }
             links.push_front((pending.account.clone(), id, turn, pending.message.clone()));
             links.truncate(256);
             inner.slack.turns.clone()
@@ -1190,7 +1210,7 @@ impl RemoteService {
         if self.save("slack-turns", links.as_ref()).await.is_err() {
             tracing::warn!("Could not save Slack turns");
         }
-        Ok(SlackStart::Applied(id))
+        Ok(start)
     }
 
     async fn set_remote_messaging(

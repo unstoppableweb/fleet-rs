@@ -7908,6 +7908,30 @@ async fn only_a_persons_scheduled_send_reopens_a_stopped_session() {
         creator_session,
         PermissionMode::Ask,
     );
+    let person = caller_ctx(Caller::Person);
+    let broken = session(&kernel, cwd.path()).await;
+    let due = Timestamp(T0.0 + 60_000);
+    let to_failed = request_schedule(&kernel, &person, broken, "to a failed one", due).await;
+    kernel.sessions.stop(broken).await.unwrap();
+    let mut row = kernel.sessions.get(broken).await.unwrap();
+    let reason = "boom".into();
+    row.state = fleet_core::model::SessionState::Failed { reason };
+    row.interrupted = Some(Box::new(Interruption {
+        at: T0,
+        cause: InterruptionCause::Crash,
+        mid_turn: true,
+        cancelled_approvals: 0,
+        continued: false,
+        resume_error: None,
+        limit: None,
+    }));
+    let state = row.state.clone();
+    kernel
+        .deps
+        .store
+        .write(WriteCmd::UpsertSession(row))
+        .await
+        .unwrap();
     kernel.sessions.stop(target).await.unwrap();
     kernel.sessions.stop(control).await.unwrap();
     let agents = request_schedule(
@@ -7935,6 +7959,24 @@ async fn only_a_persons_scheduled_send_reopens_a_stopped_session() {
         fleet_core::model::SessionState::Stopped,
         "an agent's scheduled send wakes no stopped session"
     );
+    let agent = session_ctx(creator_session, creator);
+    let session_only = fleet_protocol::StopScope::Session;
+    for scope in [session_only, fleet_protocol::StopScope::Tree] {
+        let resume = RequestBody::ResumeSession { id: broken, scope };
+        let refused = kernel.handle(&agent, resume).await.unwrap_err();
+        assert!(refused.message.contains("only a person"), "{refused:?}");
+    }
+    // Nor does the recovery of interrupted sessions, automatic or asked for.
+    for automatic in [true, false] {
+        let (sessions, broker) = (&kernel.sessions, &kernel.broker);
+        let ids = vec![broken];
+        let out = sessions.resume_interrupted(&person, broker, ids, false, true, automatic);
+        let out = out.await.unwrap();
+        assert_eq!((out.resumed.len(), out.failed.len()), (0, 1));
+    }
+    let not_sent = final_record(&kernel, to_failed.id).await;
+    assert_eq!(not_sent.state, ScheduledState::Failed, "{not_sent:?}");
+    assert_eq!(kernel.sessions.get(broken).await.unwrap().state, state);
     let sent = final_record(&kernel, persons.id).await;
     assert_eq!(sent.state, ScheduledState::Sent, "{sent:?}");
     kernel.shutdown().await;

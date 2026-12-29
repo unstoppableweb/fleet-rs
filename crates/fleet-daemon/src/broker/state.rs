@@ -269,6 +269,7 @@ pub(crate) enum Job {
 pub(crate) struct GrantedJob {
     pub(crate) job: Job,
     pub(crate) reservation: SlotReservationProof,
+    pub(super) works: Guard,
 }
 
 impl Job {
@@ -402,15 +403,18 @@ pub(crate) struct Run {
     pub(super) wait_completion: Option<(TurnStamp, super::settle::Outcome)>,
     /// The answer of the last turn that ended, also of one that the agent started itself.
     pub(super) answer: crate::sessions::Answer,
+    /// The answer of an own turn that needs a look, and whether that look is on its way.
+    pub(super) owed: Option<(fleet_core::ItemId, bool)>,
     pub(super) installing: Option<crate::sessions::OwnedEnd>,
     pub(super) owned_wait: Option<crate::sessions::OwnedEnd>,
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
     pub(super) read_reports: HashSet<Key>,
-    pub(super) delivery_teardown: Option<TurnStamp>,
     /// A follow-up received while a turn was in flight: starts the next
     /// generation when the current one settles.
     pub(crate) queued_followup: Option<Followup>,
+    /// Claims for a follow-up that the store refused since the last turn.
+    pub(super) refused_claims: u32,
     /// A `Job::Wake` for this delegate is queued.
     pub(crate) wake_queued: bool,
     /// While its turn waits in the daemon's queue for a live session: the
@@ -419,8 +423,25 @@ pub(crate) struct Run {
     /// One bounded wait for a harness background-task follow-up.
     pub(crate) background_wait: Option<BackgroundWait>,
     pub(crate) background_epoch: u64,
+    pub(super) works: Guard,
+    /// What the last looks saw while nothing worked on the run, and how many saw the same.
+    pub(super) stuck: (Option<Seen>, u8),
     /// Diagnostic timing for dropped reports; the store still decides if they are unread.
     pub(crate) dropped_reports: HashMap<Key, DroppedReport>,
+}
+
+/// Each task that starts or ends a turn of a run holds one (`Inner::stuck`).
+pub(super) type Guard = std::sync::Arc<()>;
+
+/// What a look sees of a stuck run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Seen {
+    pub(super) generation: u32,
+    pub(super) slot: Option<ReservationId>,
+    pub(super) settling: bool,
+    pub(super) pending_end: bool,
+    /// The last event of its live session.
+    pub(super) active: Option<Timestamp>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -466,11 +487,16 @@ impl ResumeAttempt {
     }
 }
 
+/// Why a queued text of the person does not go.
+pub(super) const RUN_OVER: &str = "the run of the delegate ended or stops";
+
 /// Dropping a wait cancels its sleeping task; queued expiries also check the epoch.
 pub(crate) struct BackgroundWait {
     pub(crate) epoch: u64,
     pub(crate) timer: tokio::task::AbortHandle,
     pub(super) phase: ExpiryPhase,
+    /// The hour ran out, and the wait is still there.
+    pub(super) over: bool,
     pub(super) proof: Option<crate::sessions::OwnedEnd>,
 }
 
@@ -487,18 +513,6 @@ pub(super) enum WaitView {
     Installing(InputOwner),
     Open(InputOwner),
     Applying,
-}
-
-impl BackgroundWait {
-    pub(super) fn notify_expiry(&mut self) -> Option<(crate::sessions::OwnedEnd, u64)> {
-        let previous = self.phase;
-        self.phase = match previous {
-            ExpiryPhase::Deferred => ExpiryPhase::Checking,
-            ExpiryPhase::Checking => ExpiryPhase::CheckingAgain,
-            _ => previous,
-        };
-        (previous == ExpiryPhase::Deferred).then_some((self.proof?, self.epoch))
-    }
 }
 
 impl Drop for BackgroundWait {
@@ -547,17 +561,20 @@ impl Run {
             submitting: None,
             wait_completion: None,
             answer: None,
+            owed: None,
             installing: None,
             owned_wait: None,
             failed_reports: HashSet::new(),
             unresolved_delivery: BTreeSet::new(),
             read_reports: HashSet::new(),
-            delivery_teardown: None,
             queued_followup: None,
+            refused_claims: 0,
             wake_queued: false,
             live_ticket: None,
             background_wait: None,
             background_epoch: 0,
+            works: Guard::default(),
+            stuck: (None, 0),
             dropped_reports: HashMap::new(),
         }
     }
@@ -633,7 +650,10 @@ impl Run {
             return Some(WaitView::Installing(end.key));
         }
         let end = self.owned_wait?;
-        let wait = self.background_wait.as_ref()?;
+        // An end that is on its way can still be refused.
+        let Some(wait) = self.background_wait.as_ref() else {
+            return self.settling.then_some(WaitView::Open(end.key));
+        };
         let mut proof = wait.proof?;
         if wait.phase == ExpiryPhase::Armed
             && end.key.life == Some(end.key.revision)
@@ -760,6 +780,7 @@ impl Run {
                 .filter(|stamp| stamp.turn == turn)
                 .unwrap_or_else(|| self.stamp(turn)),
         );
+        self.refused_claims = 0;
         self.wait_completion = None;
         self.installing = None;
         self.pending_retry = None;
@@ -771,7 +792,6 @@ impl Run {
         self.turn_life = Uuid::now_v7();
         self.pending_expiry = None;
         self.installing = None;
-        self.delivery_teardown = None;
         self.turn = None;
         self.submitting = None;
         self.pending_retry = None;
@@ -787,9 +807,11 @@ impl Run {
         }
     }
 
-    pub(super) fn reserve_slot(&mut self, issuer: &ReservationIssuer) -> &SlotReservation {
+    /// The one way to a slot. The task that uses it holds the guard until it is done.
+    pub(super) fn reserve_slot(&mut self, issuer: &ReservationIssuer) -> (&SlotReservation, Guard) {
         debug_assert!(self.reservation.is_none());
-        self.reservation.insert(issuer.grant(&self.rec))
+        let slot = self.reservation.insert(issuer.grant(&self.rec));
+        (slot, self.works.clone())
     }
 
     /// Adds `text` to the follow-up held for the end of the current run.
@@ -807,6 +829,16 @@ impl Run {
             self.queued_followup = Some((from, text.to_owned(), authority));
             text.len()
         }
+    }
+
+    /// The same for a text that was on its way already: it goes before what came later.
+    fn hold_first(&mut self, from: SessionId, text: &str, auth: Option<QueuedAuthority>) -> usize {
+        let later = self.queued_followup.take();
+        let grew = self.hold(from, text, auth);
+        later.map_or(grew, |(from, text, auth)| {
+            self.hold(from, &text, auth);
+            grew + 2
+        })
     }
 }
 
@@ -908,7 +940,7 @@ pub(crate) enum Hold {
 pub(crate) struct Life(u64);
 
 /// A report's identity: the child and the run it reports on.
-type Key = (SessionId, u32);
+pub(super) type Key = (SessionId, u32);
 
 /// A batch steered into a running turn, not yet echoed.
 #[derive(Debug)]
@@ -1226,6 +1258,10 @@ impl Notices {
     pub(crate) fn delivered(&mut self, delivered: &[NoticeEntry]) {
         self.read_revision += 1;
         self.unwatch(delivered);
+        // A read during the send can have queued them again.
+        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
+        self.entries.retain(|e| !gone.contains(&e.key()));
+        self.keys.retain(|k| !gone.contains(k));
         if let Some(seen) = &mut self.loaded_away {
             seen.extend(delivered.iter().map(NoticeEntry::key));
         }
@@ -1330,13 +1366,19 @@ impl Notices {
         self.entries = back;
     }
 
+    /// [`Notices::restore`], but what the store has `accepted` leaves the queue for good.
+    pub(super) fn put_back(&mut self, mut entries: Vec<NoticeEntry>, accepted: &HashSet<Key>) {
+        let gone: Vec<_> = (entries.extract_if(.., |e| accepted.contains(&e.key()))).collect();
+        if !gone.is_empty() {
+            self.delivered(&gone);
+        }
+        self.restore(entries);
+    }
+
     /// Drops the entries for `delivered` (a delivery from an earlier life
     /// went out after all: the reopen loaded the same reports again).
     pub(crate) fn forget(&mut self, delivered: &[NoticeEntry]) {
         self.delivered(delivered);
-        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
-        self.entries.retain(|e| !gone.contains(&e.key()));
-        self.keys.retain(|k| !gone.contains(k));
     }
 
     fn unwatch(&mut self, delivered: &[NoticeEntry]) {
@@ -2075,7 +2117,7 @@ impl State {
                 })
             {
                 if let Job::Person(send) = job {
-                    send.refused("reservation_stale");
+                    send.refused(RUN_OVER);
                 }
                 continue;
             }
@@ -2085,7 +2127,8 @@ impl State {
                     run.wake_queued = false;
                 }
                 Some(run) if run.reservation.is_none() && !run.settlement_pending => {
-                    let reservation = run.reserve_slot(issuer).proof();
+                    let (slot, works) = run.reserve_slot(issuer);
+                    let reservation = slot.proof();
                     match &job {
                         Job::Wake { .. } => run.wake_queued = false,
                         Job::Spawn(j) => {
@@ -2103,20 +2146,25 @@ impl State {
                         Job::Resume(j) if j.authority.is_some() => {
                             run.retry_sender = j.authority.clone().map(|auth| (j.from, auth));
                         }
-                        Job::Resume(_) | Job::Person(_) => {}
+                        Job::Person(send) => send.starts(), // A stop counts it until its `end`.
+                        Job::Resume(_) => {}
                     }
                     tree.running += 1;
-                    launched.push(GrantedJob { job, reservation });
+                    launched.push(GrantedJob {
+                        job,
+                        reservation,
+                        works,
+                    });
                 }
                 Some(run) => match job {
                     Job::Wake { .. } => run.wake_queued = false,
                     Job::Resume(j) => {
                         // Bounded: each queued follow-up was capped when it
                         // was accepted, and the daemon budget covers the sum.
-                        self.queued_bytes += run.hold(j.from, &j.text, j.authority);
+                        self.queued_bytes += run.hold_first(j.from, &j.text, j.authority);
                     }
                     Job::Spawn(_) => {}
-                    Job::Person(send) => send.refused("reservation_stale"),
+                    Job::Person(send) => send.refused(RUN_OVER),
                 },
                 None => {}
             }
@@ -2168,7 +2216,12 @@ impl State {
         }
     }
 
-    pub(super) fn cancel_waiting_person_sends(&mut self, child: SessionId) {
+    pub(super) fn cancel_waiting_person_sends(
+        &mut self,
+        child: SessionId,
+        reason: &str,
+        ends: impl Fn(&super::person_send::PersonSend) -> bool,
+    ) {
         let Some(root) = self.runs.get(&child).map(|run| run.rec.root) else {
             return;
         };
@@ -2178,9 +2231,9 @@ impl State {
         let mut keep = VecDeque::with_capacity(tree.queue.len());
         for job in tree.queue.drain(..) {
             match job {
-                Job::Person(send) if send.generation.child == child => {
+                Job::Person(send) if send.generation.child == child && ends(&send) => {
                     self.queued_bytes = self.queued_bytes.saturating_sub(send.bytes);
-                    send.refused("send_cancelled: the delegate stopped before dispatch");
+                    send.refused(reason);
                 }
                 other => keep.push_back(other),
             }
@@ -2217,7 +2270,9 @@ impl State {
     /// Removes and returns the queued job of `owner`, if any.
     pub(crate) fn take_queued(&mut self, root: SessionId, owner: SessionId) -> Option<Job> {
         let tree = self.trees.get_mut(&root)?;
-        let at = tree.queue.iter().position(|j| j.owner() == owner)?;
+        // A text of the person ends with the run, and says so.
+        let run = |j: &Job| j.owner() == owner && !matches!(j, Job::Person(_));
+        let at = tree.queue.iter().position(run)?;
         let job = tree.queue.remove(at)?;
         self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
         Some(job)
@@ -2252,7 +2307,7 @@ impl State {
             }
             self.queued_bytes = self.queued_bytes.saturating_sub(job.bytes());
             match job {
-                Job::Person(send) => send.refused("send_cancelled: the session tree stopped"),
+                Job::Person(send) => send.refused("a stop of the session tree was requested"),
                 Job::Wake { .. } => {}
                 other => doomed.push(other),
             }
@@ -2309,7 +2364,7 @@ impl State {
     }
 
     /// Holds a follow-up that was already accepted (so no cap applies: it
-    /// must not be lost).
+    /// must not be lost), before what came later.
     pub(crate) fn hold_accepted(
         &mut self,
         child: SessionId,
@@ -2318,7 +2373,7 @@ impl State {
         authority: Option<QueuedAuthority>,
     ) {
         if let Some(run) = self.runs.get_mut(&child) {
-            self.queued_bytes += run.hold(from, text, authority);
+            self.queued_bytes += run.hold_first(from, text, authority);
         }
     }
 
@@ -2890,11 +2945,14 @@ mod tests {
         // way round): the second finds the slot taken.
         st.push_job(root, resume(d, "first"), false);
         st.push_job(root, resume(d, "second"), false);
+        // One that came later is held already.
+        st.hold_followup(d, root, "third", Caps::UNBOUNDED, None)
+            .unwrap();
         assert_eq!(st.pump(root, 8, &reservation_issuer()).len(), 1);
         let (_, held, _) = st
             .take_followup(d)
             .expect("the second became a held follow-up");
-        assert_eq!(held, "second");
+        assert_eq!(held, "second\n\nthird");
         assert_eq!(st.queued_bytes, 0);
     }
 

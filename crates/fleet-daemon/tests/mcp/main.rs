@@ -3,6 +3,8 @@
 //! binary links the whole daemon, so one per area keeps CI's disk use down).
 //! The `live_oauth` tests are `#[ignore]`d and opt-in (`FLEET_LIVE_TESTS=1`).
 
+#![cfg_attr(not(unix), allow(dead_code, reason = "unix-only tests"))]
+
 #[path = "../common/wait.rs"]
 mod wait;
 
@@ -68,12 +70,11 @@ mod auth;
 #[cfg(unix)]
 mod claude_managed;
 mod live_oauth;
+#[cfg(unix)]
 mod migrations;
 // Uses Unix permission and symlink test helpers.
 #[cfg(unix)]
 mod oauth_injection;
-// Not enabled on this platform yet.
-#[cfg(unix)]
 mod selection;
 // Uses Unix permission test helpers.
 #[cfg(unix)]

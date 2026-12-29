@@ -95,6 +95,7 @@ impl HeadlessApp {
                     earlier_registry_problem: None,
                     agent_build_error: None,
                     store_copy: None,
+                    in_job: false,
                     rss_bytes: Some(63 * 1024 * 1024),
                     counters: DaemonCounters::default(),
                     mcp_http: None,

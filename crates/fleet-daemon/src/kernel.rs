@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use fleet_core::capabilities::SelectOptionInfo;
 use fleet_core::event::TurnInput;
-use fleet_core::model::{HarnessKind, HarnessRef, WorktreeState};
+use fleet_core::model::{HarnessKind, HarnessRef, PermissionMode, WorktreeState};
 use fleet_core::plugins::PluginSelection;
 use fleet_core::{SessionId, Timestamp, WorktreeId};
 use fleet_git::{GitRunner, RunnerConfig};
@@ -248,7 +248,10 @@ async fn recover_broker_delivery(
     cutover::recover_launch_grants(store).await?;
     cutover::recover_steers(store).await?;
     let now = Timestamp::now();
-    let failed = if let Some(gone) = restart_children_gone {
+    let failed = if let Some(mut gone) = restart_children_gone {
+        // No list names a process that ended before the last Fleet did.
+        let open = store.read(cutover::open_turn_processes).await?;
+        gone.extend(crate::broker::gone_processes(open).await);
         cutover::recover_generations_after_restart(store, import, now, gone).await?
     } else {
         cutover::recover_generations(store, import, now).await?
@@ -301,6 +304,7 @@ pub struct Kernel {
     projects_seen: parking_lot::Mutex<Option<i64>>,
     started: Instant,
     info: DaemonInfo,
+    in_job: bool,
 }
 
 /// A one-shot test gate for the direct steer authorization race.
@@ -334,13 +338,10 @@ fn start_sweeps(attachments: &Attachments, store: &Store, shutdown: Cancellation
     let attachments = attachments.clone();
     let store = store.clone();
     let sweep = async move || {
-        let snapshot = attachments.sweep_snapshot().await;
-        let folders: Vec<_> = snapshot.iter().map(|(id, _)| *id).collect();
         // Which of the sessions with a folder are gone, or their worktree
-        // is: one keyed lookup per folder. A folder made after this listing
-        // (a new session's) is not judged.
-        let gone = store
-            .read(move |conn| {
+        // is: one keyed lookup per folder.
+        let gone = |folders: Vec<SessionId>| {
+            let read = store.read(move |conn| {
                 let mut stmt = conn.prepare_cached(
                     "SELECT 1 FROM sessions s WHERE s.id = ?1 \
                      AND (s.worktree_id IS NULL \
@@ -353,18 +354,16 @@ fn start_sweeps(attachments: &Attachments, store: &Store, shutdown: Cancellation
                     }
                 }
                 Ok(gone)
-            })
-            .await;
-        let gone = match gone {
-            Ok(gone) => gone,
-            Err(e) => {
-                tracing::warn!(error = %e, "attachment sweep skipped: sessions unreadable");
-                return;
+            });
+            async move {
+                let warn = "attachment sweep skipped: sessions unreadable";
+                (read
+                    .await
+                    .inspect_err(|e| tracing::warn!(error = %e, "{warn}")))
+                .ok()
             }
         };
-        let removed = attachments
-            .sweep(snapshot, move |id| !gone.contains(&id))
-            .await;
+        let removed = attachments.sweep(gone).await;
         if removed > 0 {
             tracing::info!(removed, "removed attachments of sessions that are gone");
         }
@@ -1781,6 +1780,10 @@ impl Kernel {
             recovered: CancellationToken::new(),
             projects_seen: parking_lot::Mutex::new(None),
             started: Instant::now(),
+            #[cfg(windows)]
+            in_job: crate::server::win_pipe::current_process_in_job(),
+            #[cfg(not(windows))]
+            in_job: false,
             info: DaemonInfo {
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -2098,6 +2101,7 @@ impl Kernel {
                 _ => None,
             },
             store_copy: Some(Box::new(self.deps.store.copier().status())),
+            in_job: self.in_job,
         })
     }
 
@@ -2535,8 +2539,22 @@ impl Kernel {
                 .await
                 .map(S::SessionUsage),
             R::GetSession { id } => self.sessions.get(id).await.map(S::Session),
-            R::GetSessionDetail { id } => self.sessions.detail(id).await.map(|detail| {
-                S::SessionDetail(Box::new(SessionDetail {
+            R::GetSessionDetail { id } => {
+                let detail = self.sessions.detail(id).await?;
+                let background_command = ctx.client.kind == fleet_protocol::ClientKind::Cli
+                    && match ctx.caller {
+                        Caller::Person => self.sessions.has_park_blocking_command(id),
+                        Caller::Session(_) => {
+                            let epoch = self.deps.credentials.authority_generation();
+                            let auth = self.reach.authority(&ctx.caller).await;
+                            auth.floor == Some(PermissionMode::FullAccess)
+                                && self.reach.verified_sender(&ctx.caller, &auth)
+                                && self.sessions.has_park_blocking_command(id)
+                                && self.reach.authority_settled(epoch)
+                        }
+                        _ => false,
+                    };
+                Ok(S::SessionDetail(Box::new(SessionDetail {
                     session: detail.session,
                     pending_approvals: detail.pending_approvals,
                     capabilities: detail.capabilities,
@@ -2550,8 +2568,9 @@ impl Kernel {
                     last_turn_hosted_message_id: detail.last_turn_hosted_message_id,
                     running_turn_user_item: detail.running_turn_user_item,
                     running_turn_hosted_message_id: detail.running_turn_hosted_message_id,
-                }))
-            }),
+                    background_command,
+                })))
+            }
             R::ListHarnesses => Ok(S::Harnesses(self.harnesses().await)),
             R::CreateSession(req)
             | R::CreateSessionWithTurn(req)
@@ -2766,11 +2785,11 @@ impl Kernel {
                     .await
                     .map(|()| S::Ok)
             }
-            R::BackgroundJob { session, action } => self
-                .sessions
-                .background_job(&self.reach, ctx, session, action)
-                .await
-                .map(S::BackgroundJob),
+            R::BackgroundJob { session, action } => {
+                self.sessions
+                    .background_job(&self.reach, ctx, session, action)
+                    .await
+            }
             R::BackgroundCommand(command) => Box::pin(self.run_background_command(ctx, command))
                 .await
                 .map(S::BackgroundJob),
@@ -3776,7 +3795,9 @@ impl Kernel {
     /// Begins shutdown: rejects new requests, parks sessions, shuts drivers
     /// down, and closes the store.
     pub async fn shutdown(&self) {
+        self.broker.end_queued_texts(); // No wait between this and the token.
         self.deps.stop_before_sessions().await;
+        self.broker.save_unsent(false).await;
         self.sessions.shutdown().await;
         self.broker.shutdown().await;
         // Sends cut off by shutdown record their outcome before the flush.

@@ -971,6 +971,8 @@ impl Env {
                         l.parent
                     )));
                 }
+                #[cfg(feature = "test-support")]
+                self.close_pauses.tree_stop.pause(id).await;
             }
             // Held until this session is open (the native fork is done), so no
             // compaction of the source runs between the row read below and the
@@ -1315,7 +1317,8 @@ impl Env {
                     }
                 }
                 FirstTurn {
-                    send: None,
+                    // A delegate's task is a run: its parent reads the end.
+                    send: lineage.is_none().then_some(super::Waits(None)),
                     initial_copies: initial_copies.clone(),
                     turn: TurnId::new(),
                     input,
@@ -1443,12 +1446,27 @@ impl Env {
                 None
             };
             let first_turn_id = first_turn.as_ref().map(|first| first.turn);
+            let source = match choice_source {
+                ChoiceSource::Stored { source, .. } if ctx.caller.is_person() => Some(source),
+                _ => None,
+            };
+            let modes = caps.permission_modes.iter().copied();
+            let modes = modes.filter(|mode| mode.within(permission_mode));
+            let strictest = modes.min_by_key(|mode| mode.rank());
             let params = OpenParams {
                 env: Arc::clone(self),
                 driver,
                 origin: open_origin,
                 session,
                 is_new: true,
+                creation: Some(super::actor::Creation {
+                    source,
+                    history: attempt.is_some(),
+                    strictest: strictest.unwrap_or(PermissionMode::Plan),
+                    // The maker of a hosted chat sends its first turn.
+                    wake: first_turn_id.is_none()
+                        && !matches!(ctx.caller, crate::ctx::Caller::Remote(_)),
+                }),
                 existing_acp: None,
                 acp_launch,
                 acp_deadline: wait.response_deadline(),
@@ -1496,31 +1514,9 @@ impl Env {
                     "the worktree was removed while the session was starting",
                 ));
             }
-            // The source was lowered after the last check: a registered fork follows it.
-            if let ChoiceSource::Stored { source, .. } = choice_source
-                && ctx.caller.is_person()
-                && let Err(mut error) = self.check_fork_mode(source, permission_mode).await
-            {
-                let lower = async || {
-                    let mode = self.source_mode(source).await?;
-                    let mode = std::cmp::min_by_key(mode, permission_mode, |mode| mode.rank());
-                    let patch = super::tabs::RowPatch {
-                        permission_mode: Some(mode),
-                        lower_only: true,
-                        ..super::tabs::RowPatch::default()
-                    };
-                    Box::pin(self.edit_row(id, &patch)).await
-                };
-                if lower().await.is_err() || attempt.is_none() {
-                    // An agent can refuse a mode. After the stop, only the row is written.
-                    if let Err(why) = Box::pin(self.stop(id)).await.and(lower().await) {
-                        error.message = format!(
-                            "{}; session {id} could not be stopped and lowered: {}",
-                            error.message, why.message
-                        );
-                    }
-                    return Err(error);
-                }
+            // A fork has no first turn: this is the refusal by its actor.
+            if matches!(choice_source, ChoiceSource::Stored { .. }) {
+                opened.first_turn.clone()?;
             }
             // A tab a person (or a client) created: they are at it now.
             if ctx.queue.is_none()
@@ -1549,7 +1545,7 @@ impl Env {
             };
             let delivery_unknown = first_turn.as_ref().is_err_and(|error| !error.not_sent);
             let initial_turn =
-                first_turn_id.map(|turn| first_turn.map(|()| turn).map_err(Into::into));
+                first_turn_id.map(|turn| first_turn.map(|()| turn).map_err(first_prompt_error));
             // A refused initial prompt of an ordinary session was announced on
             // it; the session itself exists, so the create succeeded. After a
             // failed retry of its first turn `opened.live` may
@@ -1627,6 +1623,13 @@ fn recorded_session(op: &Operation) -> Option<SessionId> {
     op.data.get("session")?.as_str()?.parse().ok()
 }
 
+/// The words of the notice. The reply to a resume would ask for a new session.
+fn first_prompt_error(mut error: ServiceError) -> ProtoError {
+    error.message = super::actor::initial_prompt_error(&error);
+    error.resume_reply = None;
+    error.into()
+}
+
 fn indeterminate_create() -> ServiceError {
     ServiceError::conflict(
         "the previous create_session outcome is indeterminate; Fleet will not send its prompt again",
@@ -1659,6 +1662,13 @@ impl Drop for InflightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_first_prompt_error_never_asks_for_a_second_session() {
+        let mut error = ServiceError::conflict("gone").not_sent();
+        error.resume_reply = Some(&crate::error::SESSION_GONE);
+        assert!(!first_prompt_error(error).message.contains("new session"));
+    }
 
     #[test]
     fn legacy_create_binding_is_byte_stable() {

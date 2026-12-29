@@ -2015,7 +2015,7 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     std::fs::write(
         &log.wrapper,
         format!(
-            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
+            "{setup}if [ \"$PWD\" = '{path}' ]; then case \"$(cat '{last}') $*\" in\n  look*' -s -v '*) exit 1;;\n  fill*'=none'*) [ ! -e '{last}.2' ] || echo mine > child/note; : > '{last}.2';;\n  save*' -s -v '*) [ ! -e '{last}.1' ] || echo mine > late; : > '{last}.1';;\n  [lg]*'=none'*) {command} || exit $?; mv '{path}' '{held}'; exit $?;;\nesac; fi\nexec {command}\n",
             path = wt.path.display(),
             last = last.display(),
             held = held.display(),
@@ -2029,6 +2029,16 @@ async fn clean_status_requires_proof_even_if_the_checkout_disappears() -> TestRe
     assert!(late.contains("uncommitted changes"), "{late}");
     assert_eq!(std::fs::read(wt.path.join("late"))?, b"mine\n");
     std::fs::remove_file(wt.path.join("late"))?;
+    // The same during the last status, which does not see it in a submodule folder.
+    let link = format!("160000,{},child", git(&wt.path, &["rev-parse", "HEAD"])?);
+    git(&wt.path, &["update-index", "--add", "--cacheinfo", &link])?;
+    git(&wt.path, &["commit", "-qm", "add child"])?;
+    std::fs::create_dir(wt.path.join("child"))?;
+    std::fs::write(&last, "fill")?;
+    let filled = kernel.worktrees.remove(wt.id, false).await;
+    let filled = filled.expect_err("a file in a submodule folder").message;
+    assert!(filled.contains("/child. Move its files out"), "{filled}");
+    assert_eq!(std::fs::read(wt.path.join("child/note"))?, b"mine\n");
     // Gone directly after the status of the removal, not of a refresh. First, the
     // look before it also fails.
     std::fs::write(&last, "look")?;
@@ -2087,6 +2097,62 @@ async fn removal_checks_ignored_changes_and_retained_submodule_data() -> TestRes
     Ok(())
 }
 
+/// Fleet fills no submodule, and no Git command names a file in its folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn removal_requires_force_for_files_in_an_unfilled_submodule() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("repo", 2)?).await?;
+    let svc = &env.kernel.worktrees;
+    for case in ["empty", "missing", "file", "unreadable", "link"] {
+        let wt = env.create_wt(project.id).await?.worktree;
+        let child = wt.path.join("child");
+        let link = format!("160000,{},child", git(&wt.path, &["rev-parse", "HEAD"])?);
+        git(&wt.path, &["update-index", "--add", "--cacheinfo", &link])?;
+        git(&wt.path, &["commit", "-qm", "add child"])?;
+        let modules = git(&wt.path, &["rev-parse", "--git-path", "modules"])?;
+        let mode = |mode| std::fs::set_permissions(&child, std::fs::Permissions::from_mode(mode));
+        if case == "missing" {
+            git(&wt.path, &["update-index", "--skip-worktree", "child"])?;
+        } else {
+            std::fs::create_dir(&child)?;
+        }
+        if case == "empty" {
+            std::fs::create_dir(&modules)?;
+        }
+        if case == "link" {
+            std::os::unix::fs::symlink("nowhere", &modules)?;
+        }
+        if case == "file" {
+            // With a marked file, the look for changes in marked files goes on longer.
+            git(&wt.path, &["update-index", "--assume-unchanged", "README"])?;
+            std::fs::write(child.join("note"), "mine")?;
+        }
+        if case == "unreadable" {
+            mode(0o000)?;
+        }
+        assert_eq!(git(&wt.path, &["status", "--porcelain", "--ignored"])?, "");
+        let removal = svc.remove(wt.id, false).await;
+        if case == "unreadable" {
+            mode(0o755)?;
+        }
+        if ["file", "unreadable", "link"].contains(&case) {
+            let kept = removal.expect_err(case).message;
+            let folder = if case == "link" { "modules" } else { "child" };
+            let text = format!("/{folder}. Move its files out");
+            assert!(kept.contains(&text), "{case}: {kept}");
+            assert!(kept.contains("--force"), "{case}: {kept}");
+            assert_eq!(child.join("note").exists(), case == "file");
+            svc.remove(wt.id, true).await?;
+        } else {
+            removal?;
+        }
+        assert!(!wt.path.exists(), "{case}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn removal_requires_force_for_an_embedded_gitlink() -> TestResult {
     let env = Env::new().await?;
@@ -2129,10 +2195,10 @@ async fn removal_preserves_offline_staged_work() -> TestResult {
     let before = log.entries().len();
     svc.remove(fresh.id, false).await?;
     let calls = log.entries().split_off(before);
-    // Whatever the number of worktrees; the last status is directly before the move.
+    // Whatever the number of worktrees; no Git call is between the last status and the move.
     let local = calls.iter().filter(|(dir, _)| dir == &fresh.path);
     let commands: Vec<_> = local.map(|(_, cmd)| cmd.as_str()).collect();
-    let all = "ls-files status ls-files check-ignore ls-files check-ignore ls-files status";
+    let all = "ls-files status check-ignore check-ignore ls-files status";
     assert_eq!(commands.join(" "), all);
     svc.create(&Env::ctx(None), project.id, Slug::parse("next"), None, None)
         .await?;
@@ -4481,6 +4547,38 @@ async fn only_a_failed_project_can_be_retried() -> TestResult {
     Ok(())
 }
 
+/// The end of a run was not saved: the project says preparing, and nothing prepares it.
+#[tokio::test]
+async fn a_project_left_preparing_can_be_retried_but_not_a_running_one() -> TestResult {
+    let env = Env::new().await?;
+    let project = env.add_project(&env.source("left", 1)?).await?;
+    let id = project.id;
+    let state = ProjectState::Preparing {
+        step: PrepareStep::Cloning,
+        note: None,
+    };
+    let left = fleet_store::WriteCmd::UpsertProject(Project { state, ..project });
+    env.kernel.deps.store.write(left).await?;
+    if let Err(error) = env.kernel.projects.retry(id).await {
+        // The look at start-up came only now and prepares it.
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+    eventually("the project that was left", || async {
+        env.project_state(id)
+            .await
+            .is_ok_and(|state| state.is_ready())
+    })
+    .await?;
+
+    let path = env.source("running", 1)?;
+    let running = env
+        .add_in_background(ProjectSource::Local { path }, None)
+        .await?;
+    let retried = env.kernel.projects.retry(running.id).await;
+    assert_eq!(code(retried), ErrorCode::Conflict, "its clone runs");
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn retry_after_redirect_to_fleet_home(
     env: &Env,
@@ -5168,6 +5266,24 @@ async fn a_seeded_synchronous_add_answers_ready_and_still_takes_worktrees() -> T
     Ok(())
 }
 
+// Windows refuses such an address at the add.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_key_in_the_address_is_in_no_name_and_no_refusal() -> TestResult {
+    let env = Env::new().await?;
+    let s = env.seeded()?;
+    let url = "http://127.0.0.1:1/o/r.git?token=made-up-key";
+    git(&s.seed, &["remote", "set-url", "origin", url])?;
+    let project = env.add_seeded(url, &s.seed, false).await?;
+    assert_eq!(project.name, "r");
+    assert_eq!(project.slug.as_str(), "r");
+    let other = env.source("other", 3)?;
+    let refused = env.kernel.projects.update(project.id, Some(other)).await;
+    let text = refused.expect_err("another repository").message;
+    assert!(text.ends_with(" is not a checkout of project r"), "{text}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_seed_that_is_another_repository_falls_back_to_the_url_with_a_note() -> TestResult {
     let env = Env::new().await?;
@@ -5195,6 +5311,7 @@ async fn a_seed_that_is_another_repository_falls_back_to_the_url_with_a_note() -
             .any(|n| n.contains("could not be used") && n.contains("its origin is")),
         "{states:?}"
     );
+    assert!(!notes.iter().any(|n| n.contains("/remote")), "{states:?}");
     let ready = env.kernel.projects.get(project.id).await?;
     // Cloned from the URL after all: the remote's branches are there, and the
     // wrong clone is not this project's local repository.

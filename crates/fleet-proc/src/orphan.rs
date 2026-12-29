@@ -34,8 +34,9 @@
 //!   record is stale;
 //! - leader gone, but members of its group that started at or after the
 //!   recorded leader start time remain (grandchildren such as MCP servers):
-//!   a survivor;
-//! - otherwise: stale.
+//!   a survivor (Windows `job_owned` records judge by leader only, because the
+//!   kill-on-close job ends the tree with its owner);
+//! - otherwise: stale, if nothing of it ran at the start of the check.
 //!
 //! `sweep` keeps the survivor records and replaces exact gone records with
 //! their cessation proofs. A crash before owner recovery commits does not
@@ -78,7 +79,8 @@ pub struct OrphanRecord {
     /// Wall-clock spawn time, milliseconds since the Unix epoch.
     pub spawned_at: u64,
     /// Whether the OS terminates the child tree on owner death (Windows Job
-    /// Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+    /// Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Honored only on
+    /// Windows, where the daemon releases its lock after `shutdown_all`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub job_owned: bool,
 }
@@ -150,7 +152,8 @@ pub struct SweepReport {
     /// written over) until the person removes it by hand.
     pub registry_problem: Option<String>,
     /// Records proven gone: the leader pid is absent or names another
-    /// process, and the record's own group is proven empty.
+    /// process, and the record's own group is proven empty (Windows `job_owned`
+    /// records are judged by their leader only).
     pub stale: usize,
     /// Exact identities proven gone, including earlier unacknowledged proofs.
     pub gone: HashSet<(u32, StartTime)>,
@@ -201,9 +204,14 @@ struct Inherited {
     gone: HashSet<(u32, StartTime)>,
 }
 
+static NEXT_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Opaque token identifying one tracked live registration in [`OrphanRegistry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RegistrationToken(u64);
+pub(crate) struct RegistrationToken {
+    registry: u64,
+    seq: u64,
+}
 
 struct Inner {
     path: PathBuf,
@@ -211,6 +219,7 @@ struct Inner {
     /// over (see [`SweepReport::registry_problem`]).
     problem: Option<String>,
     coalesce: Duration,
+    registry: u64,
     next_token: AtomicU64,
     live: Mutex<HashMap<u32, (Option<RegistrationToken>, OrphanRecord)>>,
     inherited: Mutex<Inherited>,
@@ -264,6 +273,16 @@ impl OrphanRegistry {
             Ok(bytes) => match serde_json::from_slice::<FileIn>(&bytes) {
                 Ok(f) => (
                     Inherited {
+                        #[cfg(not(windows))]
+                        children: f
+                            .children
+                            .into_iter()
+                            .map(|c| OrphanRecord {
+                                job_owned: false,
+                                ..c
+                            })
+                            .collect(),
+                        #[cfg(windows)]
                         children: f.children,
                         gone: f.gone,
                     },
@@ -294,6 +313,7 @@ impl OrphanRegistry {
                 path,
                 problem,
                 coalesce,
+                registry: NEXT_REGISTRY_ID.fetch_add(1, Ordering::Relaxed),
                 next_token: AtomicU64::new(1),
                 live: Mutex::new(HashMap::new()),
                 inherited: Mutex::new(inherited),
@@ -380,6 +400,10 @@ impl OrphanRegistry {
     pub fn record(&self, rec: OrphanRecord) {
         let mut live = self.inner.live.lock();
         if live.get(&rec.pid).is_some_and(|(token, _)| token.is_some()) {
+            tracing::debug!(
+                pid = rec.pid,
+                "skipping untracked orphan record over tracked entry"
+            );
             return;
         }
         live.insert(rec.pid, (None, rec));
@@ -388,9 +412,15 @@ impl OrphanRegistry {
     }
 
     /// Record a tracked live child and return its removal token.
+    ///
+    /// Crate-internal: callers must record under the child's open gate so any
+    /// overwritten entry for a reused pid is already obsolete.
     #[must_use]
-    pub fn record_with_token(&self, rec: OrphanRecord) -> RegistrationToken {
-        let token = RegistrationToken(self.inner.next_token.fetch_add(1, Ordering::Relaxed));
+    pub(crate) fn record_with_token(&self, rec: OrphanRecord) -> RegistrationToken {
+        let token = RegistrationToken {
+            registry: self.inner.registry,
+            seq: self.inner.next_token.fetch_add(1, Ordering::Relaxed),
+        };
         self.inner.live.lock().insert(rec.pid, (Some(token), rec));
         self.mark_dirty();
         token
@@ -398,7 +428,7 @@ impl OrphanRegistry {
 
     /// Forget an untracked reaped child.
     ///
-    /// Tracked registrations must be removed with [`Self::remove_with_token`].
+    /// Tracked registrations (recorded internally by the supervisor) are ignored here.
     pub fn remove(&self, pid: u32) {
         let mut live = self.inner.live.lock();
         if live.get(&pid).is_some_and(|(token, _)| token.is_none()) {
@@ -409,7 +439,10 @@ impl OrphanRegistry {
     }
 
     /// Forget a tracked child if `token` still owns `pid`'s live entry.
-    pub fn remove_with_token(&self, pid: u32, token: RegistrationToken) -> bool {
+    pub(crate) fn remove_with_token(&self, pid: u32, token: RegistrationToken) -> bool {
+        if token.registry != self.inner.registry {
+            return false;
+        }
         let mut live = self.inner.live.lock();
         if live
             .get(&pid)
@@ -605,6 +638,35 @@ impl OrphanRegistry {
     }
 }
 
+/// What the system says about one recorded process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessLook {
+    /// Proven gone, with its whole process group.
+    Gone,
+    /// This one runs: the recorded process, or a member of its group.
+    Runs(u32),
+    /// Not provable either way.
+    Unknown,
+}
+
+/// The check of [`OrphanRegistry::sweep`] for a child that no list names any
+/// more. Reads only. Blocking: on Linux it can read the process table twice.
+#[must_use]
+pub fn look_at_process(pid: u32, start_time: StartTime) -> ProcessLook {
+    if sys::is_own_group(pid) {
+        return ProcessLook::Unknown;
+    }
+    let mut record = OrphanRecord::for_pid(pid, pid, "");
+    (record.start_time, record.job_owned) = (Some(start_time), cfg!(windows));
+    match discover(&record, &Os) {
+        Discovery::Stale => ProcessLook::Gone,
+        Discovery::Survivor(running) => running
+            .first()
+            .map_or(ProcessLook::Unknown, |&(pid, _)| ProcessLook::Runs(pid)),
+        Discovery::Unknown(_) => ProcessLook::Unknown,
+    }
+}
+
 /// What [`OrphanRegistry::sweep`] learned about one record.
 #[derive(Debug, PartialEq, Eq)]
 enum Discovery {
@@ -650,14 +712,23 @@ impl Reads for Os {
 /// that now names a process with another start time is gone for the record.
 /// A process is a survivor only when the same identity is read before and
 /// after the group listings and its state reads as not a zombie.
+/// A process that ends during the check may have started another one that no
+/// list shows. Then this looks again at once: some callers ask only one time.
 fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
+    let mut looks = (0..3).map(|_| look_once(rec, os));
+    looks.find(|found| *found != ENDED).unwrap_or(ENDED)
+}
+
+const ENDED: Discovery = Discovery::Unknown("a process of it ended during the check");
+
+fn look_once(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
     let own_group = rec.pgid == rec.pid && !rec.job_owned;
     let Some(recorded) = rec.start_time else {
         // Without a start time the leader's identity cannot be proven; only
         // proof that nothing of it can still exist makes it stale.
         let leader_gone = os.exists(rec.pid) == Some(false);
         // Nothing of the group may run: proven by the same two-pass check.
-        let group_empty = !own_group || group_running(rec, 0, os).is_some_and(|r| r.is_empty());
+        let group_empty = !own_group || group_running(rec, 0, os) == Some((Vec::new(), false));
         return if leader_gone && group_empty {
             Discovery::Stale
         } else {
@@ -677,12 +748,12 @@ fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
             _ => return Discovery::Unknown("the leader's state cannot be read"),
         },
     };
-    let mut running = Vec::new();
+    let (mut running, mut ran) = (Vec::new(), leader_runs);
     if own_group {
         // A launcher's real program runs in its group and may outlive it,
         // so callers that wait (the Codex quarantine) must know each one.
         match group_running(rec, recorded, os) {
-            Some(members) => running = members,
+            Some((members, any)) => (running, ran) = (members, ran || any),
             None => return Discovery::Unknown("its group's members cannot be read"),
         }
     }
@@ -694,7 +765,9 @@ fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
             _ => return Discovery::Unknown("the leader changed during the check"),
         }
     }
-    if running.is_empty() {
+    if running.is_empty() && ran {
+        ENDED
+    } else if running.is_empty() {
         Discovery::Stale
     } else {
         Discovery::Survivor(running)
@@ -707,12 +780,12 @@ fn discover(rec: &OrphanRecord, os: &impl Reads) -> Discovery {
 /// reads the same (pid, start time) pair as the first, and the first read
 /// its state as not a zombie. `None` when the list is incomplete: the group
 /// cannot be enumerated, a member that still exists cannot be read, or the
-/// second pass finds a pair the first did not.
+/// second pass finds a pair the first did not. Also whether any ran at all.
 fn group_running(
     rec: &OrphanRecord,
     leader_start: StartTime,
     os: &impl Reads,
-) -> Option<Vec<(u32, StartTime)>> {
+) -> Option<(Vec<(u32, StartTime)>, bool)> {
     let own_pid = std::process::id();
     // Every member seen in the first pass: its pid, its start time, and
     // whether it runs as a descendant of the leader.
@@ -731,6 +804,7 @@ fn group_running(
             None => return None,
         }
     }
+    let mut ran = seen.iter().any(|&(_, _, runs)| runs);
     let mut running = Vec::new();
     for member in os.group_members(rec.pgid)? {
         if member == own_pid || member == rec.pid {
@@ -747,11 +821,11 @@ fn group_running(
                     running.push((member, started));
                 }
             }
-            None if os.exists(member) == Some(false) => {}
+            None if os.exists(member) == Some(false) => ran = true,
             None => return None,
         }
     }
-    Some(running)
+    Some((running, ran))
 }
 
 /// Whether `pid` runs: `Some(true)` when it reads as not a zombie,
@@ -1515,6 +1589,35 @@ mod decision_tests {
         assert_eq!(discover(&record(Some(7)), &os), Discovery::Stale);
     }
 
+    /// What ended in the check may have started the worker 702 behind the lists.
+    #[test]
+    fn a_process_that_ends_during_the_check_proves_nothing() {
+        // The leader ends, a member ends, or the second list names one that is gone.
+        for (ran, lists) in [
+            (500, [vec![], vec![]]),
+            (701, [vec![701], vec![]]),
+            (0, [vec![], vec![703]]),
+        ] {
+            let mut os = Fake::default();
+            os.zombie.insert(ran, false);
+            os.starts.borrow_mut().insert(ran, [8].into());
+            os.listings.borrow_mut().extend(lists.map(Some));
+            os.groups.insert(500, Some(vec![702]));
+            os.start.insert(702, 8);
+            let found = discover(&record(Some(8)), &os);
+            assert_eq!(found, Discovery::Survivor(vec![(702, 8)]), "{ran}");
+        }
+        // The next look is the proof. When each look sees an end, there is none.
+        for (start, looks, gone) in [(Some(8), 1, true), (Some(8), 3, false), (None, 1, false)] {
+            let mut os = Fake::default();
+            os.zombie.insert(701, false);
+            os.starts.borrow_mut().insert(701, vec![8; looks].into());
+            let lists = std::iter::repeat_n([Some(vec![701]), Some(Vec::new())], looks);
+            os.listings.borrow_mut().extend(lists.flatten());
+            assert_eq!(discover(&record(start), &os) == Discovery::Stale, gone);
+        }
+    }
+
     /// Between the two passes the member's pid came to name another
     /// process: the pair (pid, start time) differs, so nothing is proven.
     #[test]
@@ -1916,5 +2019,49 @@ mod decision_tests {
             discover(&owned(Some(7)), &unreadable),
             Discovery::Unknown("the leader's state cannot be read")
         );
+    }
+
+    #[test]
+    fn token_from_another_or_reopened_registry_cannot_remove_live_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (path_a, path_b) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        let reg_a = super::OrphanRegistry::open(&path_a).expect("open a");
+        let reg_b = super::OrphanRegistry::open(&path_b).expect("open b");
+        let reg_a2 = super::OrphanRegistry::open(&path_a).expect("reopen a");
+        let tok_a = reg_a.record_with_token(record(Some(10)));
+        let tok_b = reg_b.record_with_token(record(Some(10)));
+        let tok_a2 = reg_a2.record_with_token(record(Some(10)));
+        assert_ne!(tok_a, tok_b);
+        assert_ne!(tok_a, tok_a2);
+        assert!(!reg_b.remove_with_token(500, tok_a));
+        assert!(!reg_a2.remove_with_token(500, tok_a));
+        assert_eq!((reg_b.live_len(), reg_a2.live_len()), (1, 1));
+        assert!(reg_b.remove_with_token(500, tok_b));
+        assert!(reg_a2.remove_with_token(500, tok_a2));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_load_clears_job_owned_and_retains_surviving_group_member() {
+        let (leader, child) = (u32::MAX - 2, u32::MAX - 1);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("children.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":1,"children":[{{"pid":{leader},"pgid":{leader},"start_time":7,"label":"a","program":"p","spawned_at":1,"job_owned":true}}]}}"#
+            ),
+        )
+        .expect("write");
+        let reg = super::OrphanRegistry::open(&path).expect("open");
+        let inherited = reg.inherited();
+        assert_eq!(inherited.len(), 1);
+        assert!(!inherited[0].job_owned);
+        let mut os = Fake::default();
+        os.groups.insert(leader, Some(vec![child]));
+        os.start.insert(child, 8);
+        os.exists.insert(child, Some(true));
+        let report = reg.check_with(false, &os);
+        assert_eq!((report.survivors.len(), report.stale), (1, 0));
     }
 }

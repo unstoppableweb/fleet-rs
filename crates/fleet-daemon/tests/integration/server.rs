@@ -1857,7 +1857,13 @@ async fn shutdown_request_replies_then_says_goodbye_and_cleans_up() {
     assert_endpoint_closed(&d.paths, &endpoint).await;
     assert!(!d.paths.discovery.exists(), "discovery removed");
     assert!(d.kernel.is_shutting_down());
+    #[cfg(unix)]
     assert!(ipc::connect_once(&endpoint).await.is_err());
+    #[cfg(windows)]
+    assert_eq!(
+        ipc::connect_once(&endpoint).await.unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
 }
 
 #[tokio::test]

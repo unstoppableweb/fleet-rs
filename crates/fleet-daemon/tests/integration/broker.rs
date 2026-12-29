@@ -6641,10 +6641,10 @@ async fn a_steered_notice_leaves_the_persons_async_question_open() {
     assert_eq!(detail.pending_approvals.len(), 1, "the question is open");
 }
 
-/// The end of a turn does not prove that a submitted report was never read.
-/// Retain the exact unresolved report without sending another notice.
+/// The end of a turn does not prove that the agent read a steered report. So it comes one more
+/// time, in a turn, and says that it may be known already.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_steered_notice_the_turn_never_echoed_stays_unresolved() {
+async fn a_steered_notice_without_an_echo_gets_one_marked_turn() {
     let rig = rig(limits()).await;
     let events = Events::start(&rig.kernel);
     let root = rig.root("fake:chunks=1,steer=1").await;
@@ -6658,6 +6658,8 @@ async fn a_steered_notice_the_turn_never_echoed_stays_unresolved() {
         )
         .await;
     wait::turn_ended(&rig.kernel, root.id, turn).await;
+    events.wait_notices(root.id, 1).await;
+    rig.wait_idle(root.id).await;
     let delegation = &rig.delegations(root.id).await[0];
     let (report, failed) = rig
         .host_call(root.id, "fleet_delegates", json!({"status": "delivery"}))
@@ -6667,28 +6669,14 @@ async fn a_steered_notice_the_turn_never_echoed_stays_unresolved() {
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_eq!(entries[0]["child"], json!(delegation.child));
     assert_eq!(entries[0]["generation"], json!(delegation.generation));
-    assert_eq!(entries[0]["outcome"], "delivery_unresolved");
-    assert!(!delegation.notified);
+    assert_eq!(entries[0]["outcome"], "report_accepted");
+    assert!(delegation.notified);
     rig.run(root.id, "continue without a report").await;
-    let sent = crate::send_records::wait_sent(&rig.kernel.deps.store, root.id, |sent| {
-        crate::send_records::parts(sent).contains(&(
-            fleet_core::handoff::InputOrigin::Person,
-            Some("continue without a report"),
-        ))
-    })
-    .await;
-    assert!(!crate::send_records::has(
-        &sent,
-        fleet_core::handoff::InputOrigin::Report
-    ));
-    assert!(events.notice_turns(root.id).is_empty());
-    assert!(
-        !rig.user_texts(root.id)
-            .await
-            .last()
-            .unwrap()
-            .contains("[delegate update]")
-    );
+    assert_eq!(events.notice_turns(root.id), [delegation.child]);
+    let texts = rig.user_texts(root.id).await;
+    assert!(!texts.last().unwrap().contains("[delegate update]"));
+    let mark = "This result may have reached you before";
+    assert_eq!(texts.join("\n").matches(mark).count(), 1);
 }
 
 /// `root`'s `turn` ends with its one delegate's notice steered into its wait,
@@ -7278,7 +7266,7 @@ async fn a_follow_up_starts_a_new_generation_with_its_own_result_and_notice() {
         .await;
     assert_eq!(out["ok"], true, "{out}");
     assert_eq!(out["generation"], 2, "{out}");
-    assert_eq!(out["delivery"], "started");
+    assert_eq!(out["delivery"], "starting");
     wait_for("generation 2 notified", || async {
         let d = rig.delegation(root.id, child).await;
         (d.generation == 2 && d.status == DelegationStatus::Completed && d.notified).then_some(())
@@ -11795,15 +11783,57 @@ async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
     rig.held_question(root.id).await;
     rig.kernel.shutdown().await;
     drop(rig.kernel);
+    let config = || DaemonConfig {
+        limits: limits().into(),
+        fetch_interval: Duration::from_hours(24),
+        ..DaemonConfig::default()
+    };
+
+    // One project that does not decode: this start cannot load any worktree.
+    let sql = |sql| {
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    sql(
+        "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'bad', '', '{}', 0)",
+    );
+    let kernel = Kernel::open(
+        Paths::new(&rig.home),
+        config(),
+        drivers(),
+        Supervisor::new(),
+    );
+    let kernel = kernel.await.unwrap();
+    let stopped = kernel.sessions.get(root.id).await.unwrap().interrupted;
+    assert!(stopped.is_some());
+    let refused = wait_for("the end of the failed load", || async {
+        let ctx = RequestCtx::internal();
+        let sent = kernel
+            .sessions
+            .send_turn(&ctx, root.id, TurnInput::text("hi"));
+        sent.await
+            .err()
+            .filter(|error| error.retry_after_ms.is_none())
+    })
+    .await;
+    let kept = kernel.sessions.get(root.id).await.unwrap().interrupted;
+    assert_eq!(kept, stopped, "the cut turn is still to be continued");
+    assert_eq!(refused.code, Unavailable, "{refused}");
+    let (id, worktrees) = (rig.worktree, &kernel.worktrees);
+    let refused = worktrees.remove(id, false).await.unwrap_err();
+    assert_eq!(refused.code, Unavailable, "remove: {refused}");
+    let refused = worktrees.recycle(id, true, false).await.unwrap_err();
+    assert_eq!(refused.code, Unavailable, "recycle: {refused}");
+    let refused = worktrees.detach(id, false).await.unwrap_err();
+    assert_eq!(refused.code, Unavailable, "detach: {refused}");
+    kernel.shutdown().await;
+    drop(kernel);
+    sql("DELETE FROM projects WHERE slug = 'bad'");
 
     let wait_entered = Arc::new(tokio::sync::Notify::new());
     let kernel = Kernel::open_with_deferred_worktrees(
         Paths::new(&rig.home),
-        DaemonConfig {
-            limits: limits().into(),
-            fetch_interval: Duration::from_hours(24),
-            ..DaemonConfig::default()
-        },
+        config(),
         drivers(),
         Supervisor::new(),
         Arc::clone(&wait_entered),
@@ -11899,6 +11929,136 @@ async fn interrupted_resume_waits_for_the_worktree_index_and_honors_cancel() {
     })
     .await;
     kernel.shutdown().await;
+}
+
+/// The clock stands while the store reads. So the first read has failed at
+/// 0.5 s, and the second one comes at 1 s.
+#[tokio::test]
+async fn a_start_loads_the_worktrees_again_after_a_store_error() {
+    use fleet_core::model::{InterruptionCause, OnRestart};
+    use fleet_protocol::ErrorCode::Unavailable;
+    use fleet_protocol::request::RequestBody;
+    use fleet_protocol::response::ResponseBody;
+
+    let rig = rig(limits()).await;
+    let root = rig.root(FAST).await.id;
+    // The same checkout, but known only by its folder.
+    let mut request = create(FAST, rig.worktree);
+    request.worktree = None;
+    let checkout = rig.kernel.worktrees.get(rig.worktree).await.unwrap();
+    request.cwd = Some(checkout.path);
+    let ctx = RequestCtx::internal();
+    let folder = rig.kernel.sessions.create(&ctx, request).await.unwrap().id;
+    let on_restart = &rig.kernel.deps.on_restart;
+    on_restart.set(Some(OnRestart::Manual)).await.unwrap();
+    for session in [root, folder] {
+        rig.send(session, &held_prompt("hold")).await;
+        rig.held_question(session).await;
+    }
+    rig.kernel.shutdown().await;
+    drop(rig.kernel);
+    let sql = |sql| {
+        let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    let lose = "ALTER TABLE worktree_groups RENAME TO kept";
+    let find = "ALTER TABLE kept RENAME TO worktree_groups";
+    let damage = "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'bad', '', '{}', 0)";
+    let mend = "DELETE FROM projects WHERE slug = 'bad'";
+    for (case, harm, repair, pauses) in [
+        ("a stop", "", "", 0),
+        ("an error that stays", lose, find, 15),
+        ("a damaged row", damage, mend, 0),
+        ("an error that passes", lose, find, 1),
+    ] {
+        let kernel = Kernel::open_with_deferred_worktrees(
+            Paths::new(&rig.home),
+            DaemonConfig {
+                limits: limits().into(),
+                fetch_interval: Duration::from_hours(24),
+                ..DaemonConfig::default()
+            },
+            drivers(),
+            Supervisor::new(),
+            Arc::default(),
+        );
+        let kernel = kernel.await.unwrap();
+        let leftover = kernel.deps.paths.run_dir.join("watch-probe/gone");
+        std::fs::create_dir_all(&leftover).unwrap();
+        sql(harm);
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        if case == "a stop" {
+            // Before the start, so the answer of the first read always comes after the stop.
+            kernel.deps.shutdown.cancel();
+        }
+        kernel.worktrees.start();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::resume();
+        if case == "a stop" {
+            let known = kernel.worktrees.lease(rig.worktree);
+            assert!(known.is_err(), "a stop: the list was filled");
+            assert!(leftover.exists(), "a stop: the folders were cleaned");
+            kernel.shutdown().await;
+            continue;
+        }
+        let ctx = RequestCtx::internal();
+        let sent = kernel.sessions.send_turn(&ctx, root, TurnInput::text("hi"));
+        let refused = sent.await.unwrap_err();
+        assert_eq!(refused.code, Unavailable, "{case}: {refused}");
+        assert_eq!(
+            refused.retry_after_ms.is_some(),
+            pauses > 0,
+            "{case}: {refused}"
+        );
+        let passes = pauses == 1;
+        if passes {
+            sql(repair);
+        }
+        tokio::time::pause();
+        // It waits for the load and changes nothing.
+        let known = kernel.worktrees.recycle(rig.worktree, false, false);
+        let known = tokio::time::timeout(Duration::from_mins(1), known).await;
+        tokio::time::resume();
+        let known = known.unwrap_or_else(|_| panic!("{case}: the load does not end"));
+        assert!(start.elapsed().as_secs() >= pauses, "{case}");
+        if passes {
+            assert_eq!(known.unwrap().worktree.id, rig.worktree);
+            let resume = RequestBody::ResumeInterrupted {
+                sessions: vec![root, folder],
+                all: false,
+                continue_turns: true,
+                cause: Some(InterruptionCause::Shutdown),
+            };
+            let resumed = kernel.handle(&ctx, resume).await.unwrap();
+            let ResponseBody::InterruptedOutcome(outcome) = resumed else {
+                panic!("unexpected response: {resumed:?}");
+            };
+            assert_eq!(outcome.continued.len(), 2, "{outcome:?}");
+        } else {
+            let sent = kernel
+                .sessions
+                .send_turn(&ctx, folder, TurnInput::text("hi"));
+            let sent = sent.await.unwrap_err();
+            let row = kernel.sessions.get(folder).await.unwrap();
+            assert!(
+                row.interrupted.is_some(),
+                "{case}: the folder's cut turn is lost"
+            );
+            for refused in [known.unwrap_err(), sent] {
+                assert_eq!(refused.code, Unavailable, "{case}: {refused}");
+                assert!(
+                    refused.message.contains("restarts Fleet"),
+                    "{case}: {refused}"
+                );
+            }
+        }
+        kernel.shutdown().await;
+        drop(kernel);
+        if !passes {
+            sql(repair);
+        }
+    }
 }
 
 /// A restart continuation is fleet's text: recorded as such even when a

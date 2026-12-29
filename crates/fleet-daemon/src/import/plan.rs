@@ -239,9 +239,9 @@ async fn probe_windows_start(
 ) -> Result<(PathBuf, CheckoutKey, attach::OriginRead), Option<String>> {
     let owned = repo.to_path_buf();
     let res = tokio::task::spawn_blocking(move || {
-        let (canon, key, cfg) =
+        let (canon, key, cfgs) =
             crate::projects::resolve_local_checkout_with_config(&owned, override_drive)?;
-        let read = read_origin(&canon, cfg.as_deref());
+        let read = read_origin(&canon, cfgs.first().map(Vec::as_slice));
         Ok::<_, std::io::Error>((canon, key, read))
     })
     .await;
@@ -1294,6 +1294,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
+    #[ignore = "Canopy import is not available on Windows yet"]
     async fn windows_probe_rejects_disallowed_gitdir_and_commondir_before_git() {
         use std::sync::{
             Arc,

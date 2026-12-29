@@ -170,7 +170,7 @@ impl Inner {
         self.ready().await?;
         let unchanged = {
             let st = self.state.read();
-            let entry = st.get(id).ok_or_else(|| ServiceError::not_found(id))?;
+            let entry = st.get(id).ok_or_else(|| self.unknown(id))?;
             if entry.row.origin.is_attached() {
                 return Err(ServiceError::invalid(
                     "attached worktrees cannot be recycled or reused",
@@ -619,6 +619,7 @@ impl Inner {
             self.publish_group_removals(change);
         }
         drop(order);
+        self.end_mail(old.id).await;
         self.reset_reuse(&project, row, &intent, &mut op).await
     }
 

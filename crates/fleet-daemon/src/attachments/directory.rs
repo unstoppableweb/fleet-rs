@@ -15,6 +15,11 @@ use fleet_core::win_fs as w;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, statat, unlinkat};
 
 #[cfg(windows)]
+#[derive(Debug, thiserror::Error)]
+#[error("ow_locked")]
+pub(super) struct OwLocked;
+
+#[cfg(windows)]
 const STAGED_LOCK: &str = ".staged.lock";
 #[cfg(windows)]
 const LOCK_ACCESS: u32 = w::FILE_GENERIC_READ
@@ -311,8 +316,10 @@ impl Directory {
         intent: ClaimIntent,
         action: impl FnOnce(&Claim) -> io::Result<T>,
     ) -> io::Result<T> {
-        use super::ops::{OpDir, OpRecordFile, new_stage_name};
+        use super::ops::{CapMode, OpDir, OpRecordFile, new_stage_name};
         private.require_private()?;
+        crate::win_fs::require_dir_flush(&self.fd)?;
+        crate::win_fs::require_dir_flush(&private.fd)?;
         let key = format!(".claim-{}", uuid::Uuid::now_v7());
         let (stage_name, move_state) = match intent {
             ClaimIntent::Unrecorded => (None, ClaimMoveState::Unrecorded),
@@ -361,6 +368,7 @@ impl Directory {
                     (home_dir, home_name.clone()),
                     (OpDir::SessionOps, stage.clone()),
                     (OpDir::SessionOps, key.clone()),
+                    CapMode::Start(3),
                 )?;
                 (
                     Some(stage),
@@ -705,7 +713,14 @@ impl Directory {
         if crate::win_fs::long_leaf_name_from_handle(&file)?.eq_ignore_ascii_case(STAGED_LOCK) {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
-        crate::win_fs::verify_private_handle(&file, false, true)?;
+        if let Err(err) = crate::win_fs::verify_private_handle(&file, false, true) {
+            if err.kind() == io::ErrorKind::PermissionDenied
+                && crate::win_fs::verify_ow_locked_security(&file, w::FILE_GENERIC_READ).is_ok()
+            {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, OwLocked));
+            }
+            return Err(err);
+        }
         Ok(file)
     }
 
@@ -1092,6 +1107,7 @@ impl Claim {
                 (super::ops::OpDir::SessionOps, self.key.clone()),
                 (home_dir, stage_c.clone()),
                 (home_dir, home_name),
+                super::ops::CapMode::FollowUp,
             )?;
             self.private.move_child_verified_staged(
                 self.key.as_ref(),
@@ -1175,6 +1191,7 @@ impl Claim {
                     (super::ops::OpDir::SessionOps, self.key.clone()),
                     (dst_dir, stage_b.clone()),
                     (dst_dir, dst_name),
+                    super::ops::CapMode::FollowUp,
                 )?;
                 let res = self.private.move_child_verified_staged(
                     key,
@@ -1198,8 +1215,7 @@ impl Claim {
                         let intact = self.open_file().is_ok()
                             && crate::win_fs::require_dir_flush(&self.private.fd).is_ok()
                             && crate::win_fs::require_dir_flush(&to.fd).is_ok();
-                        if intact {
-                            rec_b_file.remove_best_effort();
+                        if intact && rec_b_file.remove().is_ok() {
                             return Err(err);
                         }
                         return Err(if err.kind() == io::ErrorKind::AlreadyExists {

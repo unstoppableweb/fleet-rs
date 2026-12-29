@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use fleet_core::model::Delegation;
+use fleet_core::model::{Delegation, DelegationStatus};
 use fleet_core::{ReservationId, SessionId, Timestamp};
 use fleet_protocol::event::EventBody;
 use fleet_store::broker_delivery::cutover::{SettlementCommit, commit_broker_settlement};
@@ -494,8 +494,10 @@ async fn settle_after_activation(
                 if let Some(next) = next {
                     write_projection(store, bus, next).await;
                 }
-            } else if verdict == SettlementCommit::Refused
-                && proof.and_then(SettlementProof::waiting).is_some()
+            } else if matches!(
+                verdict,
+                SettlementCommit::Refused | SettlementCommit::OwnTurn
+            ) && proof.and_then(SettlementProof::waiting).is_some()
             {
                 ack.send(verdict);
             } else {
@@ -556,6 +558,10 @@ async fn write_owned_end(
         .map(|result| result.map(|_| ()))
 }
 
+#[cfg(test)]
+pub(super) static BEFORE_UNUSED_END: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
 async fn write_unused_end(
     store: &Store,
     operation: Uuid,
@@ -563,6 +569,8 @@ async fn write_unused_end(
     owner: InputOwner,
     report: bool,
 ) -> Result<Result<(), StoreError>, tokio::time::error::Elapsed> {
+    #[cfg(test)]
+    BEFORE_UNUSED_END.pause(record.child).await;
     let write = WriteCmd::BrokerDelivery(Box::new(Write::SettleUnused {
         operation,
         record: record.clone(),
@@ -579,13 +587,27 @@ async fn commit_unused(
     store: &Store,
     operation: Uuid,
     record: &Delegation,
-    owner: InputOwner,
+    mut owner: InputOwner,
     report: bool,
 ) -> SettlementCommit {
-    match write_unused_end(store, operation, record, owner, report).await {
-        Ok(Err(StoreError::Refused(_))) => SettlementCommit::Refused,
-        _ => committed_receipt(store, operation, record).await,
+    let child = record.child;
+    for _ in 0..8 {
+        let write = write_unused_end(store, operation, record, owner, report).await;
+        if !matches!(write, Ok(Err(StoreError::Refused(_)))) {
+            return committed_receipt(store, operation, record).await;
+        }
+        // A reopen can change the owner after it was read. Without a change the refusal is final.
+        let read = store.read(move |conn| owner_snapshot(conn, child));
+        let Ok(Ok(current)) = tokio::time::timeout(WRITE_BUDGET, read).await else {
+            return SettlementCommit::Unresolved;
+        };
+        match current.map(|current| current.key) {
+            Some(key) if key != owner && key.reservation == owner.reservation => owner = key,
+            _ => return SettlementCommit::Refused,
+        }
     }
+    tracing::error!(session = %child, "the owner changed before each try to write its end");
+    SettlementCommit::Refused
 }
 
 async fn commit_candidate(
@@ -615,6 +637,14 @@ async fn commit_candidate(
     commit_unused(store, operation, record, owner, report).await
 }
 
+fn refusal(record: &Delegation, reason: &str) -> SettlementCommit {
+    if record.status == DelegationStatus::Completed && reason == "provider_turn_busy" {
+        SettlementCommit::OwnTurn
+    } else {
+        SettlementCommit::Refused
+    }
+}
+
 async fn commit_owned(
     store: &Store,
     operation: Uuid,
@@ -634,7 +664,7 @@ async fn commit_owned(
                 if !matches!(proof.evidence, EndEvidence::Waiting(_)) {
                     tracing::warn!(session = %record.child, %reason, "exact end refused");
                 }
-                return SettlementCommit::Refused;
+                return refusal(record, &reason);
             }
             Ok(Err(
                 StoreError::Constraint(_) | StoreError::CommitFailed(_) | StoreError::DiskFull(_),
@@ -774,7 +804,7 @@ async fn recover_receipt(
                             if !matches!(end.evidence, EndEvidence::Waiting(_)) {
                                 tracing::warn!(?generation, %reason, "exact end retry refused");
                             }
-                            return Some(SettlementCommit::Refused);
+                            return Some(refusal(&record, &reason));
                         }
                     } else {
                         let report = !record.notified;

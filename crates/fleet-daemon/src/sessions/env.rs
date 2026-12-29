@@ -384,6 +384,7 @@ pub struct ClosePauses {
     pub job_inspection: TestPause,
     pub job_closing: TestPause,
     pub close_accepted: TestPause,
+    pub tree_stop: TestPause,
     pub job_check: TestPause,
     pub job_start: Arc<TestPause>,
     pub job_reply: TestPause<String>,
@@ -842,7 +843,27 @@ impl Env {
 
     /// Reserves `id` for the caller; `Err` carries what already occupies it.
     pub(super) fn claim(self: &Arc<Self>, id: SessionId) -> Result<Claim, Slot> {
-        let generation = self.index.try_claim(id)?;
+        self.claim_for(id, false)
+    }
+
+    /// The slot of `id`, for a start or a stop. A claim that only writes a notice is waited out,
+    /// until `until` at most, and the slot is read again. So the caller checks the state after it.
+    pub(super) async fn slot(&self, id: SessionId, until: tokio::time::Instant) -> Option<Slot> {
+        loop {
+            let changed = self.index.slot_changed();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let slot = self.index.get(id);
+            if !matches!(&slot, Some(Slot::Opening(claim)) if claim.notice)
+                || tokio::time::timeout_at(until, changed).await.is_err()
+            {
+                return slot;
+            }
+        }
+    }
+
+    pub(super) fn claim_for(self: &Arc<Self>, id: SessionId, notice: bool) -> Result<Claim, Slot> {
+        let generation = self.index.try_claim(id, notice)?;
         Ok(Claim {
             env: Arc::clone(self),
             id,
@@ -884,6 +905,9 @@ impl Drop for Claim {
             // A reopen dropped while it waited did not take its entry back.
             self.env.queued_opens.lock().remove(&self.id);
             self.env.index.release_opening(self.id, &self.generation);
+            if let Some(hooks) = self.env.hooks() {
+                hooks.claim_released(self.id);
+            }
         }
     }
 }

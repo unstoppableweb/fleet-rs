@@ -695,6 +695,7 @@ async fn an_update_retires_each_session() {
     rig.kernel.shutdown().await;
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn replacing_a_wrapper_with_a_managed_server_retires_its_scope() {
     use fleet_core::import::{ImportOptions, ImportOutcome, ImportSourceKind};
@@ -932,6 +933,11 @@ fn busy(result: &ServiceResult<Admission>) -> bool {
 }
 
 async fn install_probe(rig: &Fixture) {
+    let entry = install_unapproved_probe(rig).await;
+    enable_probe(rig, &entry).await;
+}
+
+async fn install_unapproved_probe(rig: &Fixture) -> PluginEntry {
     let path = rig.dir.path().join("probe");
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/extensions/probe");
@@ -951,7 +957,7 @@ async fn install_probe(rig: &Fixture) {
         })
         .await
         .unwrap();
-    enable_probe(rig, &entry).await;
+    entry
 }
 
 async fn enable_probe(rig: &Fixture, entry: &PluginEntry) {
@@ -1130,6 +1136,45 @@ async fn service_discovery_checks_selection_and_never_starts_a_worker() {
         assert_eq!(rig.run(&agent, action).await, ExtensionOutcome::Refused);
     }
     assert!(rig.kernel.queue().workers.get().is_none());
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn service_returns_the_same_refusal_before_install_and_without_approval() {
+    let rig = approved().await;
+    let ctx = rig.ctx();
+    rig.call(&ctx).await.unwrap();
+    let output = rig.dir.path().join("audit.jsonl");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&output).unwrap())
+        .json()
+        .finish();
+    test_tempdir::keep_log_lines();
+    let capture = tracing::subscriber::set_default(subscriber);
+    let absent = rig.run(&ctx, probe_call()).await;
+    let entry = install_unapproved_probe(&rig).await;
+    let never_approved = rig.run(&ctx, probe_call()).await;
+    enable_probe(&rig, &entry).await;
+    rig.change(json!({"extensions":[{"op":"disable","id":"probe"}]}))
+        .await;
+    let unapproved = rig.run(&ctx, probe_call()).await;
+    drop(capture);
+    assert_eq!(json!(absent), json!({"kind":"refused"}));
+    assert_eq!(json!(never_approved), json!(absent));
+    assert_eq!(json!(unapproved), json!(absent));
+    let audit: Vec<_> = fs::read_to_string(output)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| {
+            entry["target"] == "fleet::audit" && entry["fields"]["message"] == "run_extension"
+        })
+        .map(|mut entry| entry["fields"].take())
+        .collect();
+    let fields = json!({
+        "message":"run_extension", "caller":"session", "phase":"call", "result":"refused"
+    });
+    assert_eq!(audit, [fields.clone(), fields.clone(), fields]);
     rig.kernel.shutdown().await;
 }
 
@@ -2168,6 +2213,9 @@ async fn an_idle_end_releases_the_store_before_the_next_call() {
     );
     release.send(()).unwrap();
     all_slots_return(&calls.workers).await;
+    rig.kernel.queue().backoff.set_remaining(1, 3600);
+    assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
+    rig.kernel.queue().backoff.set_remaining(1, 0);
     calls.count(&rig, "1").await;
     rig.kernel.shutdown().await;
 }
@@ -2222,6 +2270,11 @@ async fn a_waiter_gets_the_worker_end_reason_but_never_ran() {
         } else {
             assert_eq!(waiting.await, ended(false));
             reap.await;
+        }
+        if cause != End::Stopped {
+            rig.kernel.queue().backoff.set_remaining(1, 3600);
+            assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
+            rig.kernel.queue().backoff.set_remaining(1, 0);
         }
     }
     rig.kernel.shutdown().await;
@@ -2475,6 +2528,8 @@ async fn a_free_second_slot_cannot_start_another_version_before_release() {
     rig.update_and_approve().await;
     let ctx = rig.ctx();
     let first = rig.call(&ctx).await.unwrap();
+    let approval = &first.scope.approval;
+    let attempt = calls.workers.attempt(&approval.id, &approval.digest);
     let mut next = Box::pin(calls.workers.invoke(&rig.kernel, &ctx, first));
     tokio::select! {
         () = notice => {}
@@ -2487,6 +2542,7 @@ async fn a_free_second_slot_cannot_start_another_version_before_release() {
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         advance(Duration::from_secs(31)).await;
         assert_eq!(waiting.await, Err(WorkerError::Busy));
+        assert!(!rig.kernel.queue().backoff.blocked(&attempt));
         assert_eq!(spawned(&calls.workers), 1);
     }
     resume();
@@ -2525,11 +2581,47 @@ async fn a_busy_update_does_not_lose_its_place_to_another_extension() {
     rig.kernel.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn backoff_limits_restarts_per_approved_component() {
+    use std::time::Duration;
+
+    let history = queue::Backoff::default();
+    let key = |id: &str, digest: &str| Attempt {
+        id: id.into(),
+        digest: digest.into(),
+        failure: std::sync::OnceLock::new(),
+    };
+    let notes = key("notes", "one");
+    for milliseconds in [999, 1_999, 59_999, 59_999] {
+        history.failed(&notes);
+        assert!(!history.blocked(&key("notes", "two")));
+        assert!(!history.blocked(&key("other", "one")));
+        tokio::time::advance(Duration::from_millis(milliseconds)).await;
+        assert!(history.blocked(&notes));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!history.blocked(&notes));
+    }
+    history.clear(&notes);
+    history.failed(&notes);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!history.blocked(&notes));
+    history.failed(&notes);
+    for index in 0..63 {
+        history.failed(&key("other", &index.to_string()));
+    }
+    assert!(history.blocked(&notes));
+    history.failed(&key("other", "last"));
+    assert!(!history.blocked(&notes));
+}
+
 #[tokio::test]
-async fn a_failed_start_returns_its_reason_once_per_call() {
+async fn failed_starts_delay_only_the_failed_digest() {
+    use crate::ext_worker::tests::{all_slots_return, spawned};
+
     let rig = approved().await;
     let calls = Calls::new();
-    for attempts in 1..=2 {
+    let backoff = &rig.kernel.queue().backoff;
+    for (attempts, delay) in [(1, 1), (2, 2), (3, 60), (4, 60)] {
         let ctx = rig.ctx();
         let mut call = rig.call(&ctx).await.unwrap();
         call.component = Bytes::from_static(b"not a component");
@@ -2538,9 +2630,56 @@ async fn a_failed_start_returns_its_reason_once_per_call() {
             result,
             Err(WorkerError::Refused(json!({"error":"compile"})))
         );
-        crate::ext_worker::tests::all_slots_return(&calls.workers).await;
-        assert_eq!(crate::ext_worker::tests::spawned(&calls.workers), attempts);
+        all_slots_return(&calls.workers).await;
+        backoff.set_remaining(delay, 3600);
+        assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
+        assert_eq!(spawned(&calls.workers), attempts);
+        if attempts < 4 {
+            backoff.set_remaining(delay, 0);
+        }
     }
+    rig.update_and_approve().await;
+    calls.count(&rig, "1").await;
+    assert_eq!(spawned(&calls.workers), 5);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_permission_refusal_does_not_delay_a_new_approval() {
+    let rig = approved().await;
+    let calls = Calls::new();
+    let ctx = rig.ctx();
+    let call = rig.call(&ctx).await.unwrap();
+    let approval = &call.scope.approval;
+    let attempt = calls.workers.attempt(&approval.id, &approval.digest);
+    let held = calls
+        .workers
+        .start_for(Some(&attempt), &call.component, None)
+        .await
+        .unwrap();
+    let log = rig.dir.path().join("start.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&log).unwrap())
+        .finish();
+    test_tempdir::keep_log_lines();
+    let _capture = tracing::subscriber::set_default(subscriber);
+    let blocked = "previous extension worker still holds its slot";
+    let start = calls.workers.invoke(&rig.kernel, &ctx, call);
+    tokio::pin!(start);
+    tokio::select! {
+        () = async {
+            while !fs::read_to_string(&log).unwrap().contains(blocked) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {}
+        result = &mut start => panic!("start ended before the slot wait: {result:?}"),
+    }
+    rig.withdraw().await;
+    assert_eq!(start.await, denied(false));
+    assert!(!rig.kernel.queue().backoff.blocked(&attempt));
+    held.stop().await;
+    approve_again(&rig).await;
+    calls.count(&rig, "1").await;
     rig.kernel.shutdown().await;
 }
 

@@ -57,7 +57,7 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Show daemon status (starts the daemon if needed).
     Status,
-    /// Run a daemon-owned command in a full-access session or read its result.
+    /// Start a daemon job, list jobs or read a result in a full-access session.
     ///
     /// Under Fleet's worktree root or in an attached checkout, use a session
     /// bound to that worktree. Other directories need no checkout.
@@ -74,7 +74,17 @@ pub(crate) enum Command {
         /// Read the status and, after the job ends, its output.
         #[arg(long, value_name = "ID", conflicts_with = "argv")]
         get: Option<String>,
-        #[arg(last = true, required_unless_present = "get", num_args = 1..)]
+        /// List IDs and states for all running jobs and the newest results.
+        /// It adds results, newest first, up to a total of 20 rows.
+        /// For a local person, a missing session gives “no such session” and exit 1.
+        /// If Fleet says “Try again”, repeat only the list request.
+        /// Results expire after 15 minutes.
+        /// A missing ID does not mean that the command did not run.
+        /// The list is empty after a restart of Fleet, so an empty list does
+        /// not prove that a command never ran.
+        #[arg(long, conflicts_with_all = ["get", "argv"])]
+        list: bool,
+        #[arg(last = true, required_unless_present_any = ["get", "list"], num_args = 1..)]
         argv: Vec<String>,
     },
     /// Start, stop and inspect the daemon.
@@ -1054,7 +1064,7 @@ pub(crate) enum RunCommand {
         /// Read the status and, after the end, the output.
         #[arg(long, value_name = "ID", conflicts_with_all = ["argv", "timeout"])]
         get: Option<String>,
-        /// Ask Fleet to stop the command.
+        /// Ask Fleet to stop the command and report the request if the command still runs.
         #[arg(long, value_name = "ID", conflicts_with_all = ["get", "argv", "timeout"])]
         stop: Option<String>,
         /// Stop the command after this time (at most 4h).
@@ -1553,7 +1563,8 @@ pub(crate) enum ProjectCommand {
         seed_from: Option<std::path::PathBuf>,
     },
     /// Try again to prepare a project whose mirror could not be created
-    /// (state `failed` in `fleet project list`).
+    /// (state `failed` in `fleet project list`), or one that stays `preparing`
+    /// although nothing prepares it.
     Retry {
         /// Project id or slug.
         project: String,
@@ -2410,7 +2421,7 @@ pub(crate) enum SessionCommand {
     /// Deny a pending request.
     Deny(Respond),
     /// Answer an agent's questions (a pending request that lists questions,
-    /// as `fleet session show` and `fleet watch` print it). Name a question
+    /// as `fleet session show` prints it). Name a question
     /// by its number (1, 2, ...) or its id, an option by its label or
     /// number; with a single question the question can be left out. A
     /// question you do not answer is skipped. An agent that asked while it
@@ -2428,6 +2439,7 @@ pub(crate) enum SessionCommand {
     /// with the reason, when the session cannot be resumed. A running session
     /// is left as it is. (Sending a message to a stopped session does this too
     /// and runs the message as the turn.)
+    /// A person can also resume a failed session. --tree opens no failed session below it.
     Resume {
         /// Session id.
         session: String,

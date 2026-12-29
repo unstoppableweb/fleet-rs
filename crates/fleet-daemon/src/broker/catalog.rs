@@ -242,7 +242,8 @@ Paged: pass `next_cursor` back as `cursor`.";
 const MESSAGE_DESC: &str = "\
 Send a message to one of your delegates. `follow_up` (default) gives it a new task: if the delegate is \
 idle a new run (generation) starts immediately and ends with a new completion notice; if it is still \
-working, the message waits and starts the next run when the current one ends. `steer` injects guidance \
+working, the message waits. It then continues the run if that is still open, else it starts the next run. \
+If the run fails or is stopped first, the message is not sent, and a notice says so. `steer` injects guidance \
 into the run in progress when the delegate's agent supports that, otherwise it is queued like a \
 follow-up. Fleet returns `conflict` if a follow-up changes a queued `prompt_file` task before launch. \
 Delegates keep their conversation across follow-ups, so you can refer to earlier work. \
