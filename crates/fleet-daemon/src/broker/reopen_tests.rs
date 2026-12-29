@@ -32390,11 +32390,22 @@ async fn silent_with_a_reason(case: &str) {
     if case == "a question" {
         prompt = format!("{prompt}\n!ask-async {ask}");
     }
-    let args = json!({"agent": "fake:chunks=1,steer=1", "prompt": prompt});
+    let mut args = json!({"agent": "fake:chunks=1,steer=1", "prompt": prompt});
+    let approval = case == "an approval";
+    if approval {
+        // Not a question: that one is a reason by itself.
+        args =
+            json!({"agent": "fake:tools=1,approval=1", "permission_mode": "ask", "prompt": "go"});
+    }
     let out = rig.tool(root, "fleet_delegate", args).await;
     let child = out["delegate"].as_str().unwrap().parse().unwrap();
-    background_idle(&rig, root, child).await;
-    if case != "a job" {
+    if approval {
+        let asks = |state: SessionState| matches!(state, SessionState::AwaitingApproval { .. });
+        wait_for(case, async || asks(rig.state(child).await).then_some(())).await;
+    } else {
+        background_idle(&rig, root, child).await;
+    }
+    if case != "a job" && !approval {
         clear_background(&rig, child).await;
     }
     match case {
@@ -32415,12 +32426,6 @@ async fn silent_with_a_reason(case: &str) {
             };
             let mut state = rig.inner().state.lock();
             state.runs.get_mut(&child).unwrap().retry_wait = Some(retry);
-        }
-        "an approval" => {
-            // Not a question: that one is a reason by itself.
-            follow_up(&rig, root, child, "!exit-plan").await;
-            let asks = |state: SessionState| matches!(state, SessionState::AwaitingApproval { .. });
-            wait_for(case, async || asks(rig.state(child).await).then_some(())).await;
         }
         _ => {}
     }
