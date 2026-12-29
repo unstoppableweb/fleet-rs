@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/persist.rs
++++ b/crates/fleet-daemon/src/broker/persist.rs
+@@ -639,7 +639,7 @@
+ 
+ fn refusal(record: &Delegation, reason: &str) -> SettlementCommit {
+     if record.status == DelegationStatus::Completed && reason == "provider_turn_busy" {
+-        SettlementCommit::OwnTurn
++        SettlementCommit::Refused
+     } else {
+         SettlementCommit::Refused
+     }

@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2127,7 +2127,7 @@
+                 // Nothing looks at a session that has ended: its end goes on as before.
+                 let ended = state.ends.contains_key(&child);
+                 if let Some(run) = state.runs.get_mut(&child).filter(|run| same_run(run))
+-                    && !ended
++                    && (!ended || child == run.rec.child)
+                 {
+                     // The run waits again. Only the look after that turn closes it.
+                     run.retire_wait_settlement();

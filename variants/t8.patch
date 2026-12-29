@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1393,7 +1393,7 @@
+                 let asked = inner.sessions.actor_step(child).await;
+                 let mut st = inner.state.lock();
+                 let row = inner.sessions.live_row(child);
+-                let (own, _) = Self::open_work(&st, child, row.as_ref());
++                let own = row.as_ref().is_some_and(|row| row.open_questions > 0);
+                 if asked.is_ok()
+                     && inner.waking_mail(&st, child).is_none()
+                     && row.is_some_and(|row| row.state == SessionState::Idle)

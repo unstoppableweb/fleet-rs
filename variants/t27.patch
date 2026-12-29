@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1415,7 +1415,7 @@
+                     } else {
+                         // The run ends, so the session need not stay for a turn after its job.
+                         let end = Arc::clone(&inner);
+-                        tokio::spawn(async move { end.sessions.release_wait_install(child).await });
++                        tokio::spawn(async move { end.sessions.is_live(child) });
+                     }
+                 }
+             }

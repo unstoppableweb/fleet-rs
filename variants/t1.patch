@@ -1,0 +1,302 @@
+diff --git a/crates/fleet-daemon/src/broker/persist.rs b/crates/fleet-daemon/src/broker/persist.rs
+index 98de22bf8..4643965b0 100644
+--- a/crates/fleet-daemon/src/broker/persist.rs
++++ b/crates/fleet-daemon/src/broker/persist.rs
+@@ -21,7 +21,7 @@ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::Duration;
+ 
+-use fleet_core::model::{Delegation, DelegationStatus};
++use fleet_core::model::Delegation;
+ use fleet_core::{ReservationId, SessionId, Timestamp};
+ use fleet_protocol::event::EventBody;
+ use fleet_store::broker_delivery::cutover::{SettlementCommit, commit_broker_settlement};
+@@ -494,10 +494,8 @@ async fn settle_after_activation(
+                 if let Some(next) = next {
+                     write_projection(store, bus, next).await;
+                 }
+-            } else if matches!(
+-                verdict,
+-                SettlementCommit::Refused | SettlementCommit::OwnTurn
+-            ) && proof.and_then(SettlementProof::waiting).is_some()
++            } else if verdict == SettlementCommit::Refused
++                && proof.and_then(SettlementProof::waiting).is_some()
+             {
+                 ack.send(verdict);
+             } else {
+@@ -637,14 +635,6 @@ async fn commit_candidate(
+     commit_unused(store, operation, record, owner, report).await
+ }
+ 
+-fn refusal(record: &Delegation, reason: &str) -> SettlementCommit {
+-    if record.status == DelegationStatus::Completed && reason == "provider_turn_busy" {
+-        SettlementCommit::OwnTurn
+-    } else {
+-        SettlementCommit::Refused
+-    }
+-}
+-
+ async fn commit_owned(
+     store: &Store,
+     operation: Uuid,
+@@ -664,7 +654,7 @@ async fn commit_owned(
+                 if !matches!(proof.evidence, EndEvidence::Waiting(_)) {
+                     tracing::warn!(session = %record.child, %reason, "exact end refused");
+                 }
+-                return refusal(record, &reason);
++                return SettlementCommit::Refused;
+             }
+             Ok(Err(
+                 StoreError::Constraint(_) | StoreError::CommitFailed(_) | StoreError::DiskFull(_),
+@@ -804,7 +794,7 @@ async fn recover_receipt(
+                             if !matches!(end.evidence, EndEvidence::Waiting(_)) {
+                                 tracing::warn!(?generation, %reason, "exact end retry refused");
+                             }
+-                            return Some(refusal(&record, &reason));
++                            return Some(SettlementCommit::Refused);
+                         }
+                     } else {
+                         let report = !record.notified;
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 1fb75b7e5..5c7d4d49b 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1062,9 +1062,9 @@ impl Inner {
+         });
+     }
+ 
+-    /// The one list of open work: of the agent itself (a job, a question) and of others. Only the
+-    /// look after an own turn asks for both, and for `waking_mail`. A normal end and
+-    /// `reconcile_parent_wait_locked` give no `row`. A held follow-up starts the next run.
++    /// The one list of open work: of the agent itself (a job, a question) and of others. A normal
++    /// end and `reconcile_parent_wait_locked` give no `row`: they ask only for that of others. A held
++    /// follow-up is not here, it starts the next run. Only the look also asks for `waking_mail`.
+     fn open_work(st: &State, parent: SessionId, row: Option<&Session>) -> (bool, bool) {
+         let own = row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0);
+         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, parent);
+@@ -1412,10 +1412,6 @@ impl Inner {
+                     // Something else is open: the hour goes on.
+                     if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
+                         run.background_wait = run.background_wait.take().or(timer);
+-                    } else {
+-                        // The run ends, so the session need not stay for a turn after its job.
+-                        let end = Arc::clone(&inner);
+-                        tokio::spawn(async move { end.sessions.release_wait_install(child).await });
+                     }
+                 }
+             }
+@@ -1976,7 +1972,7 @@ impl Inner {
+ 
+     async fn run_settlement(
+         self: Arc<Self>,
+-        record: Delegation,
++        mut record: Delegation,
+         proof: Option<SettlementProof>,
+         mut ticket: SettlementTicket,
+         exhausted: bool,
+@@ -2122,34 +2118,15 @@ impl Inner {
+             };
+             #[cfg(test)]
+             inner.gates.settlement_receipt_ready.pause(child).await;
+-            if verdict == SettlementCommit::OwnTurn {
+-                let mut state = inner.state.lock();
+-                // Nothing looks at a session that has ended: its end goes on as before.
+-                let ended = state.ends.contains_key(&child);
+-                if let Some(run) = state.runs.get_mut(&child).filter(|run| same_run(run))
+-                    && !ended
+-                {
+-                    // The run waits again. Only the look after that turn closes it.
+-                    run.retire_wait_settlement();
+-                    let outcome = Outcome::new(DelegationStatus::Completed, None);
+-                    run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
+-                    inner.wait_for_background(child, run);
+-                    drop(state);
+-                    inner.resume_held(child);
+-                    inner.after_idle(child);
+-                    return;
+-                }
+-                verdict = SettlementCommit::Refused;
+-            }
+             if verdict == SettlementCommit::Refused
+-                && let Some((original, signal)) = waiting
++                && let Some((end, signal)) = waiting
+             {
+                 failures = failures.saturating_add(1);
+                 if failures.is_power_of_two() {
+                     tracing::warn!(?generation, failures, "retrying refused wait settlement");
+                 }
+                 let next =
+-                    inner.retry_wait_settlement(&record, original, signal, same_run, &mut backoff);
++                    inner.retry_wait_settlement(&mut record, end, signal, same_run, &mut backoff);
+                 let retry = tokio::select! {
+                     biased;
+                     () = inner.deps.shutdown.cancelled() => None,
+@@ -2195,7 +2172,7 @@ impl Inner {
+                 SettlementCommit::Quarantined => {
+                     finish(&mut inner.state.lock(), SettlementState::Quarantined)
+                 }
+-                _ => return,
++                SettlementCommit::Refused | SettlementCommit::Unresolved => return,
+             };
+             let Some((settled, waiters)) = settlement else {
+                 return;
+@@ -2231,7 +2208,7 @@ impl Inner {
+ 
+     async fn retry_wait_settlement(
+         self: &Arc<Self>,
+-        record: &Delegation,
++        record: &mut Delegation,
+         original: OwnedEnd,
+         retry: &tokio::sync::Notify,
+         same_run: impl Fn(&super::state::Run) -> bool,
+@@ -2262,10 +2239,25 @@ impl Inner {
+                 continue;
+             };
+             let owner = snapshot?;
++            // The actor gives the answer of the own turn that refused the end. No word: ask again.
++            let step = self.sessions.actor_step(child);
++            let Ok(Ok(_)) = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, step).await else {
++                continue;
++            };
++            let kept = self.state.lock().runs.get(&child)?.answer;
++            if let Some(item) = kept
++                && let Some(result) = record.results.last_mut()
++                && result.status == DelegationStatus::Completed
++            {
++                result.item = Some(item);
++                result.excerpt = self.excerpt_of(child, item).await;
++            }
++            let row = self.sessions.live_row(child);
+             let awaiting_close =
+                 owner.phase == OwnerPhase::WaitExpiring && !self.released_wait(child).await;
+             let claim = {
+                 let mut state = self.state.lock();
++                let (own, others) = Self::open_work(&state, child, row.as_ref());
+                 let run = state.runs.get_mut(&child).filter(|run| same_run(run))?;
+                 let mut end = run.owned_wait?;
+                 if self.closing()
+@@ -2303,6 +2295,21 @@ impl Inner {
+                             continue;
+                         }
+                         end.key = owner.key;
++                        if (own || others) && record.status == DelegationStatus::Completed {
++                            // The turn that refused the end left open work: the run waits again.
++                            let result = record.results.pop()?;
++                            let mut outcome = Outcome::new(result.status, None);
++                            (outcome.item, outcome.excerpt) = (result.item, result.excerpt);
++                            run.retire_wait_settlement();
++                            run.owned_wait = Some(end);
++                            run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
++                            if own {
++                                self.wait_for_background(child, run);
++                            }
++                            drop(state);
++                            self.after_idle(child);
++                            return None;
++                        }
+                         let proof = Some(SettlementProof::Turn(end));
+                         return Some(self.persist.settle_tracked(record.clone(), proof));
+                     }
+diff --git a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+index 0d0cf6ea1..bcc8616ce 100644
+--- a/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
++++ b/crates/fleet-store/src/broker_delivery/cutover/recovery.rs
+@@ -37,8 +37,6 @@ pub enum SettlementCommit {
+     Quarantined,
+     /// The operation ID belongs to a different request.
+     Refused,
+-    /// A turn that the agent started itself refused the completed end of a wait.
+-    OwnTurn,
+     /// Storage did not establish a verdict within the budget.
+     Unresolved,
+ }
+diff --git a/crates/fleet-store/src/broker_delivery/ownership/end.rs b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+index d61f13907..0198431e8 100644
+--- a/crates/fleet-store/src/broker_delivery/ownership/end.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+@@ -347,9 +347,6 @@ pub(in crate::broker_delivery) fn apply(
+             ":restarting": restarting,
+         })?;
+     if changed != 1 {
+-        if previous_wait.is_some() && current.provider_fence.is_some() {
+-            return Err(refused("provider_turn_busy"));
+-        }
+         return Err(refused("end_unconfirmed"));
+     }
+     if matches!(end.evidence, EndEvidence::DefinitelyUnsent(_)) {
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index c42c62e94..4f3f1c20a 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -10695,8 +10695,7 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
+     over, which item is the last complete answer (`WAIT_OVER`) and that it may be
+     not final; and how to read it. The first line always says "may be not final":
+-    most often something is still open at the hour (see below). But the hour can also
+-    run out during the last own turn, or after a turn that failed.
++    a run in which nothing is open does not wait for the hour (see below).
+     `fleet_delegate_output` gives it as `note`. Without such an answer, and after a
+     restart of Fleet, the result has only the reason.
+     *The close after an own turn.* A turn that the agent starts itself has no slot
+@@ -10705,9 +10704,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     answer of that turn closes the run, if no later turn ended and nothing is open.
+     Else the hour goes on. A stop also goes first. Fleet looks one time: when what was
+     open is over, the end of the turn that follows looks again. One function has the
+-    list (`Inner::open_work`). This look asks for all of it. The normal end of a turn asks
+-    for a listed job and for the work of others, but not for an open question. This is
+-    open:
++    list (`Inner::open_work`), so this look and each repeated end ask for the same. The
++    normal end of a turn asks it only for the work of others. This is open:
+     - a job that the live row lists;
+     - an active delegate;
+     - a report that the agent did not get;
+@@ -10717,15 +10715,14 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     - a usage limit, and each other turn that failed, was interrupted or gave no
+       answer: then the last turn has no answer (`Run::answer`).
+ 
+-    The row of the session reads idle before the hook gives the answer of a next turn.
+-    So the look first asks the actor (`actor_step`) and waits for its word.
+-    If the store refuses the end because a next own turn runs, it says so
+-    (`SettlementCommit::OwnTurn`). The run waits again at once, and its hour starts at
+-    this refusal. The end is not repeated: only the look after that turn closes the run,
+-    with the answer of that turn. If that turn fails, is interrupted or gives no answer,
+-    the run stays open for the rest of the hour. An end that the store refuses for
+-    another reason, a failed end and a stop are repeated.
+-    At the close, the session is released from its wait for a next turn, so it can park.
++    If the store refuses the end because a next own turn started, the end is
++    repeated with the answer of the last complete turn. The row of the session reads
++    idle before the hook gives this answer. So each try first asks the actor
++    (`actor_step`) and waits at most five seconds. The look after the quiet time asks
++    it, too, and waits for its word. Without its word the older answer
++    does not close the run, and the timer tries again. If the turn that refused the
++    end left a job, an open question, a delegate or a report, the end is not repeated:
++    the run waits again, and a listed job or an open question starts a new hour.
+     The look at stuck runs and this close never end one run two times. A run that only
+     waits is not stuck, and both act under the state lock, only if no end has begun.
+     A turn that the agent starts after the close belongs to no run. Its text is only
+diff --git a/skills/fleet-cli/SKILL.md b/skills/fleet-cli/SKILL.md
+index d79bea24b..521d391c5 100644
+--- a/skills/fleet-cli/SKILL.md
++++ b/skills/fleet-cli/SKILL.md
+@@ -2156,7 +2156,7 @@ own or its harness's background tasks. For reported background work, a completed
+ turn keeps the same generation running and delays the completion notice until a
+ follow-up turn ends without background work (or other delegates) left. The deadline
+ for a background wait is one hour. A native turn can delay expiry. The hour starts again when the
+-agent completes a turn of its own with an answer and a job is still listed or a question is open. Stop can end the
++agent completes a turn of its own with an answer and a job is still listed. Stop can end the
+ wait sooner. The periodic idle scan protects up to eight timed waits across the
+ daemon. Capacity eviction and explicit Park can still close the session. A person send without steering
+ returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.
+diff --git a/skills/fleet-mcp/SKILL.md b/skills/fleet-mcp/SKILL.md
+index 4c7bb2ecf..29870de26 100644
+--- a/skills/fleet-mcp/SKILL.md
++++ b/skills/fleet-mcp/SKILL.md
+@@ -682,7 +682,7 @@ For delegates, a completed turn with background work keeps the same generation
+ running and delays the finished notice until a follow-up turn ends with no work left.
+ The deadline for the wait is one hour. Stop can end the wait sooner. An owned follow-up
+ cancels the timer. A native turn can delay expiry. The hour starts again when the agent completes
+-a turn of its own with an answer and a job is still listed or a question is open. The periodic idle scan protects up to
++a turn of its own with an answer and a job is still listed. The periodic idle scan protects up to
+ eight timed waits across the daemon.
+ Capacity eviction and explicit Park can still close the session. Only the wait fails with `background_wait_timeout`.
+ If the same tasks stay listed for five minutes from expiry, Fleet stops the session

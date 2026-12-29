@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -10900,7 +10900,8 @@
+         let final_message = self.final_message.take();
+         if provider_end {
+             let completed = matches!(outcome, TurnOutcome::Completed);
+-            let answer = final_message.filter(|_| completed);
++            tracing::trace!(completed);
++            let answer = final_message;
+             self.own_end = Some(answer);
+             self.tell_own_end(self.closing.is_none());
+         }
