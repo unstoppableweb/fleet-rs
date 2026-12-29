@@ -6258,6 +6258,50 @@ async fn an_exit_inside_a_handoff_close_counts_the_proof_budget_from_the_close_s
     assert!(one_try, "the proof made a second inline try");
 }
 
+/// The last look before a handoff parks also finds an end that waits beside the
+/// stream, so nothing closes an agent that already ended.
+#[tokio::test]
+async fn a_handoff_finds_the_end_beside_the_stream() {
+    let rig = rig().await;
+    let sessions = &rig.kernel.sessions;
+    let id = rig.create().await.id;
+    rig.turn(id, "before the handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    let (reached, release) = sessions.handoff_final_drain_pause().arm(id);
+    let sending = send_guarded(&rig, id, TurnInput::text("go"), None);
+    tokio::time::timeout(WAIT, reached).await.unwrap().unwrap();
+    let sink = rig.log.sinks.lock().last().unwrap().clone();
+    sink.end(Some(fleet_harness::HarnessEvent::Exited {
+        error: Some("synthetic agent exit".into()),
+    }));
+    release.send(()).unwrap();
+    let sent = tokio::time::timeout(WAIT, sending).await.unwrap().unwrap();
+    let refused = sent.unwrap_err();
+    let reason = "the agent stopped before the handoff could park it";
+    assert!(refused.message.contains(reason), "{refused:?}");
+    rig.wait(id, "parked", |row| row.state == SessionState::Parked)
+        .await;
+    assert_eq!(rig.opens_of(HarnessKind::Claude).len(), 0);
+}
+
+/// A handoff needs a clean park of the old agent, also of an ACP agent.
+#[tokio::test]
+async fn an_acp_handoff_park_with_an_error_fails() {
+    let rig = rig().await;
+    let sessions = &rig.kernel.sessions;
+    let mut request = create_req(rig.cwd.path());
+    request.harness = HarnessRef::new(HarnessKind::Acp);
+    let ctx = RequestCtx::internal();
+    let id = sessions.create(&ctx, request).await.unwrap().id;
+    rig.turn(id, "before the handoff").await.unwrap();
+    rig.queue(id, CLAUDE, None, false).await.unwrap();
+    rig.log.unconfirmed_close.store(true, Ordering::Release);
+    rig.turn(id, "go").await.unwrap_err();
+    let reason = "the old harness did not park for the harness handoff".into();
+    assert_eq!(rig.get(id).await.state, SessionState::Failed { reason });
+    assert_eq!(rig.opens_of(HarnessKind::Claude).len(), 0);
+}
+
 // An exit with no close starts the proof budget after the process exit wait: two inline tries.
 #[tokio::test]
 async fn an_exit_with_no_close_starts_the_proof_budget_after_the_exit_wait() {

@@ -8464,7 +8464,18 @@ and any wait for `Exited` sink space. Urgent reports stay queued until the
 sink accepts them, including when teardown interrupts a blocked drain.
 On stop, detach the route and wait for native `session/close` up to its
 own timeout before publishing `Exited`. If the drain deadline has already
-passed, enqueue `Exited` only if the sink has room. While an earlier mode edit is
+passed, enqueue `Exited` only if the sink has room. An exit that found no room
+is not lost: after everything is released, `EventSink::end` keeps it beside the
+full queue. It takes no slot and nothing waits. A late reader gets all queued
+events, then this exit, then the end of the stream. The first end counts, a
+later one does nothing. A teardown that a lost connection cuts short ends the
+stream in the same way. A watchdog exit keeps its cutoff: after it, no exit comes.
+A late exit brings no new proof and no new journal attempt. When the store
+refuses its final write, the row keeps its old state until the next message or
+start. When the end of the turn is not proven, one Stop is needed first. A park
+asks the agent for no close. When the adapter reports its end with an error, the
+session is parked and the error goes to the log. An unconfirmed native close, a
+handoff, and an end that the daemon makes itself still fail. While an earlier mode edit is
 unconfirmed, the mode cache is only what was asked for: an edit that would be
 "nothing to send" against it is sent again, so a retried downgrade is
 confirmed by the agent or fails, never reported applied from the cache. A
@@ -8481,7 +8492,8 @@ taken before the close is used. One deadline (the stall timeout) bounds the
 whole drain, the work per message included (a full sink on a prompt reply or the
 open's events); when the deadline passes, or the sink closes under an event,
 what is left is settled (requests cancelled) and logged, and nothing more is
-emitted, so no step blocks on that sink. Each mode edit
+queued, so no step blocks on that sink; only the end of the stream still comes
+(`EventSink::end`). Each mode edit
 has an id and a generation: only its own completion settles it, and a
 completion that is not of the newest edit, or that comes while closing, is
 dropped with an error and changes nothing else. A compaction turn denies every
@@ -8697,7 +8709,7 @@ The store owns the durable intent and outcome described above.
 |---|---|
 | ACP load-only restore | Use `session/list` to prove the saved ID exists before a journaled `session/load`. Keep the early `Starting` write for cold Continue. If existence cannot be confirmed, send no load and return the visible refusal through the normal failed-open path. Restore the prior state and keep the binding. The attempt may advance `last_active_at`. Pending broker reports stay in the ledger, and the failed open takes no delegate slot. |
 | Races and restart | Close during Opening revokes readiness and hands off any committed intent without a gap. Fork during Closing waits within its original bound and revalidates the source. Duplicate Park joins; a duplicate fork against the reserved source is refused. Unexpected actor exit uses the same owner-scoped teardown. No runtime claim survives restart: recover under the durable fence before admitting a cold row. |
-| Outcomes | Proved unsent retires only the matching intent and preserves any prior failure. In-budget native success commits with the final row; settled failure permits only an eligible retry (the next Restore clears one that is not a Close, without waiting for the startup recovery); unknown stays fenced. A replacement process's exit proves neither that the parked process exited nor that the native close succeeded. With no close proof, refuse visibly and tell the person how to retry Stop. An eligible retry must still receive its own native confirmation. A stalled writer returns at its deadline with the fence held until bounded reconciliation. A late reply supplies settlement proof only for its own attempt and generation; it never reopens or makes the expired call succeed. |
+| Outcomes | Proved unsent retires only the matching intent and preserves any prior failure. In-budget native success commits with the final row; settled failure permits only an eligible retry (the next Restore clears one that is not a Close, without waiting for the startup recovery); unknown stays fenced, but a failed detach is no fence. A replacement process's exit proves neither that the parked process exited nor that the native close succeeded. With no close proof, refuse visibly and tell the person how to retry Stop. An eligible retry must still receive its own native confirmation. A stalled writer returns at its deadline with the fence held until bounded reconciliation. A late reply supplies settlement proof only for its own attempt and generation; it never reopens or makes the expired call succeed. |
 | Fork and teardown (#217) | The history guard, separate from the lifecycle claim, requires a quiet ACP source and a copy point equal to the latest durable native point. Otherwise refuse with a retryable conflict. Teardown never waits for a fork open: it invalidates a fork that has not claimed commit. A fork that claimed commit first may reconcile its child from the commit receipt without blocking source teardown, but may publish only while the exact source fork intent is still pending. |
 | Provisional ingress | `acp_new_reservations` durably records the Fleet session, attempt and original route before `session/new`; the source intent records `session/fork` before dispatch. Check the wire guard and claim the returned lifecycle key without waiting. Stage at most 1,024 updates and 16 MiB for the lesser of the guard limit (20 s for `session/new`, the route stall timeout for `session/fork`) and remaining open time; each wait for room in a session inbox during the handoff ends at the route stall timeout. Cut over atomically; never publish, retry or close an orphan by guessing its ID. |
 | Fresh ACP open on an existing row | Reserve the attempt against the exact saved row generation before `session/new`. Keep the old row and binding visible. The first actor write consumes the matching reservation and atomically publishes the checked binding, row and any handoff item. Before that write, failure preserves the old row and binding and releases only this reservation. A stale reopen or handoff loses the generation check without replacing the row or binding. |
@@ -8720,7 +8732,7 @@ never update a successor or drop an unread report to make an exit succeed.
 
 | Durable boundary and exit | Required settlement |
 |---|---|
-| Abandoned settlement (startup and bounded periodic sweep) | Reconcile each New reservation, Restore, Fork, Close (including retries), unused Starting owner and interrupted fresh-actor report scan that has no live attempt. Read back the exact attempt behind the writer barrier; apply known proof only to that attempt. If unproved, record Failed with a fixed unknown-outcome reason and retain any row, binding and fence evidence. A detach asks nothing of the agent, so a failed detach is no fence: the next Restore clears it without proof. When every recorded process of an earlier run is proven gone, that settles the Restore and Close attempts which that run left open, and only those: the Restore is cleared, and the Close waits for one retry of Stop. Never replay native work or close an unproven ID. Recover reports from the existing unread ledger, never from a saved prompt. Native Fork discard remains receipt-gated. |
+| Abandoned settlement (startup and bounded periodic sweep) | Reconcile each New reservation, Restore, Fork, Close (including retries), unused Starting owner and interrupted fresh-actor report scan that has no live attempt. Read back the exact attempt behind the writer barrier; apply known proof only to that attempt. If unproved, record Failed with a fixed unknown-outcome reason and retain any row, binding and fence evidence. A detach asks nothing of the agent, so a failed detach is no fence: the next Restore clears it without proof. When every recorded process of an earlier run is proven gone, that settles the Restore, Close and Detach attempts which that run left open or failed without proof, but no Fork: the Restore and the Detach are cleared, and the Close becomes a settled failure, never a success. When its session exists, only a Stop sends it again. When its session was deleted, the reason in the record decides. A Close that was still Pending at the proof gets a reason that recovery skips, so only a person sends it again (`fleet session acp-fences --retry`). A Close that was already Failed, by the sweep or by the earlier run, keeps its reason, and a later recovery pass can send it again by itself. Never replay native work or close an unproven ID. Recover reports from the existing unread ledger, never from a saved prompt. Native Fork discard remains receipt-gated. |
 | Non-dispatch rule: any refusal before a frame can leave the bridge | Record request-scoped NotDispatched proof for the exact attempt and settle it, or leave that proof for the abandoned-settlement sweep. Keep the earlier retry link when RetryClose was refused. An ambiguous transport failure is not proof. This covers Fork Begin acknowledged after the ingress deadline and Restore, Close or RetryClose refused by the bridge cutoff or outbound cap before send. |
 | New reservation or checked binding: acknowledgement, ingress, dispatch, reply, claim, staging or materialization fails; local setup, actor-life installation, Starting publication, first write or readiness refuses | Exact release and normal failed-open handling apply while live, including ordinary delegated-launch settlement. Keep an existing row unchanged before its first actor write; a checked new row keeps its binding if it fails. The abandoned-settlement sweep owns incomplete cleanup, including unused actor life and reservations. |
 | Boot order rule: checked New is left before the first actor write | Reconcile the exact checked-New boundary before generic orphan recovery can obscure it, or select it from durable evidence that survives that recovery. After the checked INSERT but before writer-life install, ordinary recovery can reopen the retained binding. After life install but before the first actor write, settle the failed New and release only its matching unused life. Keep the checked binding in both cases. Ordinary orphan recovery is unchanged. The abandoned-settlement sweep owns incomplete settlement. |
@@ -8741,10 +8753,11 @@ never update a successor or drop an unread report to make an exit succeed.
 The owner commits intent before dispatch. A timeout does not cancel a
 submitted store write or establish non-dispatch; reconcile the committed
 row and exact attempt behind a bounded writer barrier before allowing new
-work. An intent without proof stays fenced. A Stop requiring a native reply
-cannot treat transport loss or driver exit as success. Recovery uses the
-binding and route on the intent, not a replacement row. Confirmed exit of
-the process that received the close settles the failed attempt for retry,
+work. An intent without proof stays fenced, but a failed detach is no fence.
+A Stop requiring a native reply cannot treat transport loss or driver exit
+as success. Recovery uses the binding and route on the intent, not a
+replacement row. Confirmed exit of the process that received the close
+settles the failed attempt for retry,
 not for success, and proves nothing about an earlier process. A cancellation
 reply supplies no settlement proof. The refusal
 tells the person to retry Stop when settlement is proved.
