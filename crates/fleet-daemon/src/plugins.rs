@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use data_encoding::HEXLOWER;
+use fleet_core::address::{check_full, shown as redact};
 use fleet_core::mcp_servers::{McpServerName, McpServerUsage};
 use fleet_core::model::{HarnessKind, HarnessRef};
 use fleet_core::plugins::{
@@ -905,6 +906,7 @@ impl PluginService {
                 Ok((canonical, None))
             }
             PluginSource::Git { url, rev, subdir } => {
+                check_full(url).map_err(ServiceError::invalid)?;
                 if url.trim().is_empty() || url.starts_with('-') {
                     return Err(ServiceError::invalid("invalid git URL"));
                 }
@@ -2460,21 +2462,6 @@ fn clone_failure(url: &str, rev: Option<&str>, error: &fleet_git::GitError) -> S
         _ => "git failed".to_owned(),
     };
     format!("cloning {what}: {why}")
-}
-
-fn redact(url: &str) -> String {
-    // `https://user:token@host/...` must not reach an error message, also when
-    // the token has a `/`.
-    let url: &str = &fleet_git::error::redact(url);
-    match url.split_once("://") {
-        Some((scheme, rest)) => match rest.rsplit_once('@') {
-            Some((_, host)) if !rest.split('/').next().unwrap_or("").is_empty() => {
-                format!("{scheme}://***@{host}")
-            }
-            _ => url.to_owned(),
-        },
-        None => url.to_owned(),
-    }
 }
 
 async fn discard_dir(dir: PathBuf) {

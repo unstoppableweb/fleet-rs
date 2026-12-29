@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use fleet_core::ProjectId;
+use fleet_core::address::shown;
 use fleet_core::import::{ImportFact, ImportItem, ImportNote, ImportState};
 use fleet_core::mcp_servers::{McpServerEntry, McpServerSource};
 use fleet_core::model::{Project, ProjectSource};
@@ -483,7 +484,7 @@ fn judge_project<'a>(
     });
     let mut facts = Vec::new();
     if let Some(origin) = &probe.origin {
-        facts.push(ImportFact::new("Remote", origin.clone()));
+        facts.push(ImportFact::new("Remote", shown(origin)));
     }
     if let Some(existing) = find_project(
         view,
@@ -527,7 +528,7 @@ fn judge_project<'a>(
             }
         }
         (None, _, Some(url)) => Mapping {
-            how: format!("Will clone from {url}"),
+            how: format!("Will clone from {}", shown(url)),
             note: None,
             source: ProjectSource::Remote { url: url.clone() },
             seed_from: None,
@@ -583,7 +584,10 @@ fn managed_clone(url: &str, clone: &Path, seeding: bool) -> Mapping {
     };
     if seeding {
         Mapping {
-            how: format!("Seeded from Canopy's clone (no download); remote {url}"),
+            how: format!(
+                "Seeded from Canopy's clone (no download); remote {}",
+                shown(url)
+            ),
             note: Some(ImportNote::info(
                 "Canopy keeps this clone in its own data directory. fleet builds its own \
                  mirror from it and points it at the remote, so nothing is downloaded; \
@@ -594,7 +598,7 @@ fn managed_clone(url: &str, clone: &Path, seeding: bool) -> Mapping {
         }
     } else {
         Mapping {
-            how: format!("Will clone from {url}"),
+            how: format!("Will clone from {}", shown(url)),
             note: Some(ImportNote::info(
                 "Canopy keeps this clone in its own data directory, so fleet clones the \
                  repository from its remote instead of mirroring that folder",
@@ -1444,6 +1448,29 @@ mod tests {
         );
         // This daemon can seed (`add_project.seed_from`), so the plan promises it.
         assert!(super::super::ImportService::seeding_supported());
+    }
+
+    #[test]
+    fn the_facts_of_a_project_show_no_key() {
+        let url = "https://made/up-key@h/r.git?made-up-key";
+        let intent = ProjectIntent {
+            name: "r".into(),
+            repo: None,
+            managed_by_source: false,
+            remote_hint: None,
+            worktrees: Vec::new(),
+        };
+        let probe = Probe {
+            origin: Some(url.into()),
+            ..Probe::default()
+        };
+        let item = mcp_item("project:r", "r");
+        let judged = judge_project(&view(&[]), &item, &intent, Some(&probe));
+        let facts: Vec<_> = judged.facts.iter().map(|f| f.value.as_str()).collect();
+        let shown = "https://***@h/r.git?***";
+        assert_eq!(facts, [shown, &format!("Will clone from {shown}")]);
+        // The add gets the full address.
+        assert!(format!("{:?}", judged.action).contains(url));
     }
 
     #[test]

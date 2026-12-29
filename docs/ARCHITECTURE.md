@@ -5446,6 +5446,10 @@ updates instead:
   Non-file URLs require a host immediately after `://`; extra leading slashes
   are refused so curl cannot interpret a hidden authority differently.
   SSH usernames alone are allowed; authentication uses credential helpers / SSH agents.
+  Every answer and event of the daemon shows an address without its password, query and
+  fragment (`fleet_core::address`, `ResponseBody::hide_keys`, `EventBody::hide_keys`):
+  `***` stands for the hidden part. The store and the mirror's `remote.origin.url` keep the
+  full address, and all comparisons use that one. An address with `***` is refused as input.
   The seed's URL/known-HEAD shortcut
   is insufficient here: even matching URL text must not bypass history validation.
   Refusal leaves the mirror's config and refs untouched. Local file URLs are vetted

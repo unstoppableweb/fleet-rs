@@ -649,6 +649,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 /// address (`git@host:owner/repo`) carries no secret and is shown as is.
 #[must_use]
 pub fn redact_url(url: &str) -> String {
+    let url: &str = &fleet_core::address::shown(url);
     let Some((_, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
@@ -1281,6 +1282,7 @@ mod tests {
             "git@github.com:x/y.git"
         );
         assert_eq!(redact_url("https://tok@host"), "host");
+        assert_eq!(redact_url("https://h/x?made-up-key"), "h/x?***");
         assert!(
             !source_summary(&PluginSource::Git {
                 url: "https://u:p@h/x".into(),

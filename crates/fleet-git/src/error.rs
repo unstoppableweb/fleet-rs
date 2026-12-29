@@ -200,7 +200,7 @@ mod tests {
             redact("fatal: unable to access 'https://user:s3cret@github.com/o/r.git/'"),
             "fatal: unable to access 'https://***@github.com/o/r.git/'"
         );
-        assert_eq!(redact("ssh://git@host/x"), "ssh://***@host/x");
+        assert_eq!(redact("ssh://git@host/x"), "ssh://git@host/x");
         assert_eq!(redact("https://tok@a.b"), "https://***@a.b");
         assert_eq!(redact("https://host/x@y"), "https://host/x@y");
         assert_eq!(redact("no urls here"), "no urls here");

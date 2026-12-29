@@ -320,6 +320,10 @@ Losing authentication clears cached PRs until the daemon can fetch them again.
 Create and change things:
 
 - `fleet_project_add` - register a repository by absolute `path` or git `url`.
+  Answers show `***` in `url` in place of a password, a query, a fragment or an `https://`
+  user name. Do not clone from or send back such a `url`: Fleet refuses it as input. If a
+  command needs the stored address, put `$(git remote get-url origin)` into that command, in a
+  worktree of the project, and do not print it.
   On Linux and macOS, a remote `url` can also be a plain absolute path or
   `host:repo`. On Windows, pass a local checkout in `path`, or use an unencoded
   local `file:///X:/...` or `file://localhost/X:/...` URL in `url`; Windows

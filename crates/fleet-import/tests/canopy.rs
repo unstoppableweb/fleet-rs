@@ -466,7 +466,7 @@ fn version_1_flat_skill_layout_is_listed() {
     assert_eq!(old.group.as_deref(), Some("GitHub example/old-skills"));
     assert_eq!(
         fact(old, "Origin"),
-        Some("https://example.test/example/old-skills")
+        Some("https://example.test/example/old-skills?***")
     );
     // No lock entry: a source of its own, still importable.
     let orphan = item(&scan, "skill:legacy/orphan-skill");

@@ -5273,10 +5273,45 @@ async fn a_key_in_the_address_is_in_no_name_and_no_refusal() -> TestResult {
     let env = Env::new().await?;
     let s = env.seeded()?;
     let url = "http://127.0.0.1:1/o/r.git?token=made-up-key";
+    let mut sub = env.subscribe()?;
     git(&s.seed, &["remote", "set-url", "origin", url])?;
     let project = env.add_seeded(url, &s.seed, false).await?;
     assert_eq!(project.name, "r");
     assert_eq!(project.slug.as_str(), "r");
+    let hidden = "http://127.0.0.1:1/o/r.git?***";
+    let shown = ProjectSource::Remote { url: hidden.into() };
+    let event = expect(&mut sub, "the added project", upserted(project.id)).await?;
+    assert!(matches!(&*event, EventBody::ProjectUpserted(p) if p.source == shown));
+    let url_2 = "http://127.0.0.1:1/o/r.git?other-key";
+    git(&s.seed, &["remote", "set-url", "origin", url_2])?;
+    env.add_seeded(url_2, &s.seed, false).await?;
+    let ctx = Env::ctx(None);
+    let ask = |body| env.kernel.handle(&ctx, body);
+    let page = PageRequest::default();
+    let listed = ask(RequestBody::ListProjects { page }).await?;
+    // Two projects that differ only in the hidden part stay two.
+    let fleet_protocol::ResponseBody::Projects(listed) = listed else {
+        return Err("not a list".into());
+    };
+    assert_eq!(listed.items.len(), 2);
+    assert!(listed.items.iter().all(|p| p.source == shown));
+    // A shown address does not come back in.
+    let source = fleet_core::plugins::PluginSource::Git {
+        url: hidden.into(),
+        rev: None,
+        subdir: None,
+    };
+    let refused = [
+        env.add_seeded(hidden, &s.seed, true).await.err(),
+        ask(RequestBody::AddPlugin { source }).await.err(),
+    ];
+    for error in refused {
+        let text = error.ok_or("a hidden part was taken")?.message;
+        assert!(text.contains("give the full address again"), "{text}");
+    }
+    // Git needs the stored address.
+    let stored = env.kernel.projects.get(project.id).await?.source;
+    assert_eq!(stored, ProjectSource::Remote { url: url.into() });
     let other = env.source("other", 3)?;
     let refused = env.kernel.projects.update(project.id, Some(other)).await;
     let text = refused.expect_err("another repository").message;

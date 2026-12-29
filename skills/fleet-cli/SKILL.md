@@ -1041,6 +1041,11 @@ fleet project rm app                              # refused while only Fleet has
   credential helper or an SSH agent (SSH usernames are allowed).
   Remote-helper `transport::address` wrappers are refused; use the direct URL.
   Non-file URLs must name the host immediately after `://` (no extra slashes).
+- Text, `--json` and `watch` show the address of a project or plugin with `***` in place of
+  a password, a query and a fragment. An `https://` user name is hidden too; an `ssh://` one
+  stays. Fleet refuses an address with `***` as input: give the full address again. If a
+  command needs the stored address, put `$(git remote get-url origin)` into that command, in a
+  worktree of the project, and do not print it.
   Related URL-to-URL moves work. Fleet refuses unrelated history by default.
   A switch refuses plain paths, even absolute ones. A new `file://` URL gets
   the same directory checks as an add, but no seed. With an older
