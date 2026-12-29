@@ -930,34 +930,11 @@ impl GitRunner {
                             tracing::warn!(
                                 "windows git spawn stopped while active, cleaning up in background"
                             );
-                            tokio::spawn(async move {
-                                match spawn_handle.await {
-                                    Ok(Ok(spawned)) => {
-                                        if let Some(mut parts) = spawned.into_parts() {
-                                            parts.group.terminate_group();
-                                            drop(parts.group);
-                                            let _ = parts.child.start_kill();
-                                            let _ = parts.child.wait().await;
-                                            drop(parts.slot);
-                                        }
-                                    }
-                                    Ok(Err(
-                                        WinSpawnError::PostSpawn { child, .. }
-                                        | WinSpawnError::CancelledPostSpawn { child },
-                                    )) => {
-                                        if let Some(mut parts) = child.into_parts() {
-                                            let _ = parts.child.start_kill();
-                                            let _ = parts.child.wait().await;
-                                            drop(parts.slot);
-                                        }
-                                    }
-                                    Ok(Err(
-                                        WinSpawnError::Spawn(_)
-                                        | WinSpawnError::CancelledBeforeSpawn,
-                                    ))
-                                    | Err(_) => {}
-                                }
-                            });
+                            // Detach `spawn_handle`: when `spawn_blocking` finishes (or now if
+                            // already done), dropping its `Result` triggers `WinSpawned::drop`
+                            // or `PendingReapChild::drop`, routing cleanup through the OS-thread
+                            // reaper while holding `slot` until confirmed exit.
+                            drop(spawn_handle);
                         }
                     }
                 }
@@ -1185,10 +1162,12 @@ fn recheck_parked_reaps() {
         .retain_mut(|(c, _)| !matches!(c.try_wait(), Ok(Some(_))));
 }
 
-/// Reaps a stopped Windows git child on a detached OS thread (`REAP_BUDGET`
-/// bounds count). Rust OS threads are detached, so `fleetd` does not wait on
-/// them after `main()` returns; while running, each thread holds `slot` only
-/// until the stopped child exits (typically milliseconds).
+/// Reaps a stopped Windows git child on a detached OS thread (`REAP_SLOTS`
+/// bounds count). Normal reaps poll `try_wait` until the child exits and drop
+/// `slot` immediately; Rust OS threads are detached, so `fleetd` does not wait
+/// on them after `main()` returns. If thread spawn or `try_wait` fails, the
+/// child and `slot` are parked in `PARKED_REAPS` and reclaimed lazily via
+/// `recheck_parked_reaps` on later admissions or reaps.
 #[cfg(windows)]
 fn spawn_background_reap(
     child: Box<Child>,
@@ -1196,9 +1175,16 @@ fn spawn_background_reap(
     #[cfg(test)] bg_reap_pause: Option<Arc<windows_tests::BgReapPause>>,
 ) {
     recheck_parked_reaps();
-    let wait_sync = |c: &mut Child, limit: Option<Duration>| -> WaitOutcome {
+    let wait_sync = |c: &mut Child,
+                     limit: Option<Duration>,
+                     #[cfg(test)] fail_wait: Option<&std::sync::atomic::AtomicBool>|
+     -> WaitOutcome {
         let (end, mut d) = (limit.map(|l| Instant::now() + l), Duration::from_millis(5));
         loop {
+            #[cfg(test)]
+            if fail_wait.is_some_and(|f| f.swap(false, Ordering::AcqRel)) {
+                return WaitOutcome::Error(std::io::Error::other("forced try_wait error"));
+            }
             match c.try_wait() {
                 Ok(Some(_)) => return WaitOutcome::Exited,
                 Err(err) => return WaitOutcome::Error(err),
@@ -1224,10 +1210,15 @@ fn spawn_background_reap(
             .spawn(move || {
                 if let Some((mut child, slot)) = worker.lock().take() {
                     #[cfg(test)]
-                    if let Some(pause) = bg_reap_pause {
+                    if let Some(pause) = bg_reap_pause.as_ref() {
                         pause.wait_release();
                     }
-                    match wait_sync(&mut child, None) {
+                    match wait_sync(
+                        &mut child,
+                        None,
+                        #[cfg(test)]
+                        bg_reap_pause.as_ref().map(|p| &p.fail_try_wait),
+                    ) {
                         WaitOutcome::Exited => drop((child, slot)),
                         WaitOutcome::Timeout => PARKED_REAPS.lock().push((child, slot)),
                         WaitOutcome::Error(err) => {
@@ -1235,13 +1226,22 @@ fn spawn_background_reap(
                             PARKED_REAPS.lock().push((child, slot));
                         }
                     }
+                    #[cfg(test)]
+                    if let Some(pause) = bg_reap_pause.as_ref() {
+                        pause.settled.notify_one();
+                    }
                 }
             })
     };
     if let Err(err) = spawn_thread()
         && let Some((mut child, slot)) = cell.lock().take()
     {
-        match wait_sync(&mut child, Some(Duration::ZERO)) {
+        match wait_sync(
+            &mut child,
+            Some(Duration::ZERO),
+            #[cfg(test)]
+            None,
+        ) {
             WaitOutcome::Exited => {
                 tracing::warn!(pid = ?pid, reaped = true, %err, "windows git reaper thread spawn failed");
                 drop((child, slot));
@@ -1310,6 +1310,7 @@ impl PendingReapChild {
         let _ = self.inner.take();
     }
 
+    #[cfg(test)]
     fn into_parts(mut self) -> Option<PendingReapParts> {
         self.inner.take()
     }
@@ -1379,6 +1380,7 @@ struct WinSpawned {
 
 #[cfg(windows)]
 impl WinSpawned {
+    #[cfg(test)]
     fn into_parts(mut self) -> Option<WinSpawnedParts> {
         self.inner.take()
     }
@@ -2115,6 +2117,8 @@ pub(crate) mod windows_tests {
     #[derive(Default)]
     pub(super) struct BgReapPause {
         pub(super) entered: tokio::sync::Notify,
+        pub(super) settled: tokio::sync::Notify,
+        pub(super) fail_try_wait: AtomicBool,
         release: (Mutex<bool>, parking_lot::Condvar),
     }
 
@@ -2966,36 +2970,58 @@ pub(crate) mod windows_tests {
         assert_eq!(runner.stats().in_flight, 0);
     }
 
-    #[tokio::test]
-    async fn windows_background_setup_cleanup_counts_spawned_child() {
+    #[test]
+    fn windows_background_setup_cleanup_counts_spawned_child() {
         static ONE_BG_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        let pause = Arc::new(BgReapPause::default());
+        let (runner, handle) = rt.block_on(windows_bg_setup_cleanup_run(
+            tmp.path(),
+            &ONE_BG_SLOT,
+            &pause,
+        ));
+        rt.shutdown_timeout(Duration::from_secs(5));
+        assert_eq!(ONE_BG_SLOT.available_permits(), 0);
+        pause.release();
+        let end = Instant::now() + Duration::from_secs(5);
+        while ONE_BG_SLOT.available_permits() == 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ONE_BG_SLOT.available_permits() == 1 && wait_handle_dead(&handle, 0));
+        assert_eq!(runner.stats().spawned_total, 1);
+    }
+
+    async fn windows_bg_setup_cleanup_run(
+        dir: &Path,
+        slot: &'static tokio::sync::Semaphore,
+        pause: &Arc<BgReapPause>,
+    ) -> (GitRunner, std::os::windows::io::OwnedHandle) {
         let runner = win_runner(1);
         let (hook, pid_rx, release_tx) = pause_attach_hook();
-        let guard = runner.lock_repo(tmp.path()).await;
+        let guard = runner.lock_repo(dir).await;
         let mut cleanup = RunCleanup::default();
         let mut child_handle = None;
-        let err = timeout(
-            Duration::from_secs(10),
-            REAP_BUDGET.scope(
-                &ONE_BG_SLOT,
-                AFTER_ATTACH_HOOK.scope(
-                    hook,
-                    guard.run_until(
-                        GitCall::new(["--version"]).cwd(tmp.path()),
-                        async {
-                            let pid = pid_rx.await.expect("attach hook must report pid");
-                            child_handle =
-                                Some(open_sync_handle(pid).expect("suspended child must exist"));
-                        },
-                        &mut cleanup,
-                    ),
-                ),
-            ),
-        )
-        .await
-        .expect("background cleanup handoff timed out")
-        .expect_err("cancelled call must return Interrupted");
+        let run = guard.run_until(
+            GitCall::new(["--version"]).cwd(dir),
+            async {
+                let pid = pid_rx.await.expect("attach hook must report pid");
+                child_handle = Some(open_sync_handle(pid).expect("suspended child must exist"));
+            },
+            &mut cleanup,
+        );
+        let scoped = REAP_BUDGET.scope(
+            slot,
+            BG_REAP_PAUSE.scope(Arc::clone(pause), AFTER_ATTACH_HOOK.scope(hook, run)),
+        );
+        let err = timeout(Duration::from_secs(10), scoped)
+            .await
+            .expect("background cleanup handoff timed out")
+            .expect_err("cancelled call must return Interrupted");
         assert!(
             matches!(err, GitError::Io { ref source, .. } if source.kind() == ErrorKind::Interrupted),
             "expected Interrupted, got {err}"
@@ -3006,7 +3032,7 @@ pub(crate) mod windows_tests {
         );
         assert!(!cleanup.may_have_started);
         assert_eq!(
-            ONE_BG_SLOT.available_permits(),
+            slot.available_permits(),
             0,
             "background cleanup must retain the reap slot until child exit"
         );
@@ -3016,17 +3042,10 @@ pub(crate) mod windows_tests {
             "spawned child must be counted even when cleanup hands off to background"
         );
         let _ = release_tx.send(());
-        let permit = timeout(Duration::from_secs(5), ONE_BG_SLOT.acquire())
+        timeout(Duration::from_secs(5), pause.entered.notified())
             .await
-            .expect("background cleanup must release reap slot after child exit")
-            .unwrap();
-        let handle = child_handle.expect("captured child handle");
-        assert!(
-            wait_handle_dead(&handle, 0),
-            "background cleanup must terminate and reap suspended child before releasing slot"
-        );
-        drop(permit);
-        assert_eq!(runner.stats().spawned_total, 1);
+            .expect("background setup cleanup must enter OS-thread reaper");
+        (runner, child_handle.expect("captured child handle"))
     }
 
     #[tokio::test]
@@ -3224,16 +3243,69 @@ pub(crate) mod windows_tests {
     #[tokio::test]
     async fn background_reap_spawn_failure_parks_and_reclaims_permit_after_exit() {
         static SPAWN_FAIL_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let runner = win_runner(1);
         let c = suspended_self_command().unwrap().spawn().unwrap();
         let job = crate::win_job::WinJob::attach(c.raw_handle().unwrap()).unwrap();
         let handle = open_sync_handle(c.id().unwrap()).unwrap();
+        let started = Instant::now();
         FORCE_REAP_SPAWN_FAIL.with(|f| f.set(true));
         spawn_background_reap(Box::new(c), SPAWN_FAIL_SLOT.try_acquire().unwrap(), None);
+        assert!(started.elapsed() < Duration::from_millis(500));
         assert_eq!(SPAWN_FAIL_SLOT.available_permits(), 0);
         assert!(!wait_handle_dead(&handle, 0));
+        let busy = REAP_BUDGET
+            .scope(&SPAWN_FAIL_SLOT, runner.run(GitCall::new(["--version"])))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(busy, GitError::Io { ref source, .. } if source.kind() == ErrorKind::WouldBlock),
+            "expected WouldBlock while parked child is alive, got {busy}"
+        );
         drop(job);
         assert!(wait_handle_dead(&handle, 5_000));
-        recheck_parked_reaps();
+        let out = REAP_BUDGET
+            .scope(&SPAWN_FAIL_SLOT, runner.run(GitCall::new(["--version"])))
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0);
         assert_eq!(SPAWN_FAIL_SLOT.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn background_reap_try_wait_error_parks_and_reclaims_on_admission() {
+        static WAIT_ERR_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let runner = win_runner(1);
+        let c = suspended_self_command().unwrap().spawn().unwrap();
+        let job = crate::win_job::WinJob::attach(c.raw_handle().unwrap()).unwrap();
+        let handle = open_sync_handle(c.id().unwrap()).unwrap();
+        let pause = Arc::new(BgReapPause::default());
+        pause.fail_try_wait.store(true, Ordering::Release);
+        pause.release();
+        spawn_background_reap(
+            Box::new(c),
+            WAIT_ERR_SLOT.try_acquire().unwrap(),
+            Some(Arc::clone(&pause)),
+        );
+        timeout(Duration::from_secs(5), pause.settled.notified())
+            .await
+            .expect("background reaper must settle after try_wait error");
+        assert_eq!(WAIT_ERR_SLOT.available_permits(), 0);
+        assert!(!wait_handle_dead(&handle, 0));
+        let busy = REAP_BUDGET
+            .scope(&WAIT_ERR_SLOT, runner.run(GitCall::new(["--version"])))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(busy, GitError::Io { ref source, .. } if source.kind() == ErrorKind::WouldBlock),
+            "expected WouldBlock while parked child is alive, got {busy}"
+        );
+        drop(job);
+        assert!(wait_handle_dead(&handle, 5_000));
+        let out = REAP_BUDGET
+            .scope(&WAIT_ERR_SLOT, runner.run(GitCall::new(["--version"])))
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0);
+        assert_eq!(WAIT_ERR_SLOT.available_permits(), 1);
     }
 }
