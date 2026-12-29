@@ -19012,11 +19012,12 @@ mod leases {
                 // A second notice of an earlier job would come here.
                 assert_eq!(told().await, (id, JobStatus::Exited(0)));
             }
-            let (_queued, _release) = sessions.close_pauses().job_inspection.arm(session);
+            let (_queued, release) = sessions.close_pauses().job_inspection.arm(session);
             let reads = (0..6).map(|_| Box::pin(call(Get { id: "job".into() })));
             let (first, ..) = futures::future::select_all(reads).await;
             let error = first.unwrap_err();
             assert!(error.message.contains("Try again"), "{error}");
+            drop(release);
             rig.kernel.shutdown().await;
         }
 
