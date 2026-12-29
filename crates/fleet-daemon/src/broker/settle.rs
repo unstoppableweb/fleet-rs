@@ -1254,7 +1254,7 @@ impl Inner {
                 .await;
             #[cfg(all(test, feature = "test-support"))]
             self.gates.background_observed.pause_bounded(child).await;
-            let (current, native) = 'observe: {
+            let phase = 'observe: {
                 match observation {
                     Ok((Some(current), parked))
                         if current.turn == Some(proof.turn) && current.wait == Some(wait) =>
@@ -1279,8 +1279,7 @@ impl Inner {
                         let ready = waiting && !fenced && refusal.is_none();
                         let parked = ready && parked && !self.sessions.has_slot(child);
                         if !(live && (expiring || ready) || parked) {
-                            let native = live && waiting && (fenced || refusal == Some(true));
-                            break 'observe ((live && available).then_some(current), native);
+                            break 'observe Some(current.phase);
                         }
                         #[cfg(test)]
                         self.gates.background_expiring.pause(child).await;
@@ -1344,7 +1343,7 @@ impl Inner {
                             break 'check expired;
                         }
                     }
-                    Ok(_) => break 'observe (None, false),
+                    Ok(_) => break 'observe None,
                     Err(error) => {
                         tracing::warn!(session = %child, %error, "retrying expired background owner lookup");
                     }
@@ -1356,7 +1355,7 @@ impl Inner {
                 delay = (delay * 2).min(REPORT_READ_RETRY_MAX);
                 continue 'check;
             };
-            let Some(next) = self.retire_expiry_probe(child, epoch, proof, current, native) else {
+            let Some(next) = self.retire_expiry_probe(child, epoch, proof, phase) else {
                 return;
             };
             if next != proof {
@@ -1440,13 +1439,14 @@ impl Inner {
         });
     }
 
+    /// The check cannot end the wait now. While the store has the wait, the hour stays: the end of
+    /// the turn, the start, the close, the reopen or the claim that is in the way checks it again.
     fn retire_expiry_probe(
         &self,
         child: SessionId,
         epoch: u64,
         proof: OwnedEnd,
-        current: Option<OwnerSnapshot>,
-        native: bool,
+        phase: Option<OwnerPhase>,
     ) -> Option<OwnedEnd> {
         let mut state = self.state.lock();
         let run = state.runs.get_mut(&child)?;
@@ -1454,33 +1454,34 @@ impl Inner {
             .background_wait
             .as_mut()
             .filter(|wait| wait.epoch == epoch)?;
-        if wait.phase == ExpiryPhase::CheckingAgain
-            && let Some(next) = wait.proof.filter(|next| run.owned_wait == Some(*next))
-        {
-            wait.phase = ExpiryPhase::Checking;
-            return Some(next);
+        // A reopen gives the same wait a new owner.
+        let next = run.owned_wait.filter(|end| end.evidence == proof.evidence);
+        if wait.phase == ExpiryPhase::CheckingAgain && next.is_some() {
+            (wait.phase, wait.proof) = (ExpiryPhase::Checking, next);
+            return next;
         }
-        let waking = current
-            .zip(run.reservation.as_ref())
-            .is_some_and(|(owner, wake)| {
-                let mut key = proof.key;
-                let (advance, reservation) = match (owner.phase, owner.slot_held) {
-                    (OwnerPhase::Reserved, true) => (1, Some(wake.id())),
-                    (OwnerPhase::Waiting, false) => (2, key.reservation),
-                    _ => return false,
-                };
-                key.reservation = reservation;
-                key.revision = key.revision.saturating_add(advance);
-                owner.key == key
-            });
-        if wait.proof == Some(proof) && wait.phase != ExpiryPhase::Armed {
-            if run.owned_wait == Some(proof) && (native || waking) {
-                wait.phase = ExpiryPhase::Deferred;
-            } else {
-                run.background_wait = None;
-            }
-        }
+        wait.phase = ExpiryPhase::Deferred;
+        let waits = matches!(phase, Some(OwnerPhase::Waiting | OwnerPhase::Reserved));
+        run.background_wait.take_if(|_| !waits);
         None
+    }
+
+    /// A close, a reopen or a claim is over: the hour that met it is checked, the look goes first.
+    pub(super) fn recheck_hour(self: &Arc<Self>, child: SessionId) {
+        let mut st = self.state.lock();
+        if let Some(run) = (st.runs.get_mut(&child)).filter(|run| run.pending_end.is_none())
+            && let Some(wait) = &mut run.background_wait
+            && wait.notify_expiry().is_some()
+        {
+            wait.phase = ExpiryPhase::Armed;
+            let (generation, epoch) = (run.rec.generation, wait.epoch);
+            let answer = run.answer.filter(|_| wait.over);
+            drop(st);
+            if answer.is_some() {
+                return self.own_turn_ended(child, answer);
+            }
+            self.background_expired(child, generation, epoch);
+        }
     }
 
     /// The start of the answer item `item` of `session`, bounded.
@@ -1512,13 +1513,6 @@ impl Inner {
         });
         if let Some(run) = state.runs.get_mut(&session) {
             run.notify_wake_undo();
-            if let Some(wait) = &run.background_wait
-                && let Some(proof) = wait.proof
-                && (proof.key.incarnation, proof.key.life) == (life.0, Some(life.1))
-                && !matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Applying)
-            {
-                run.background_wait = None;
-            }
         }
     }
 
@@ -3648,6 +3642,7 @@ impl Inner {
         };
         self.repin(parent);
         self.resume_held(parent);
+        self.recheck_hour(parent);
         if wake {
             self.arm_notice(parent);
         }

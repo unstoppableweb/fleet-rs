@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::state::{Continuation, ExpiryPhase, WakeUndo};
+use super::state::{Continuation, WakeUndo};
 use super::{Inner, ResumeAttempt};
 use crate::error::{EarlierTurn, ServiceError, ServiceResult, UnsentCause};
 
@@ -95,6 +95,7 @@ fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>) 
     let Some(inner) = broker.upgrade() else {
         return;
     };
+    inner.recheck_hour(session);
     let mut state = inner.state.lock();
     let Some(run) = state.runs.get_mut(&session) else {
         return;
@@ -117,7 +118,13 @@ fn retry_reopened(broker: &Weak<Inner>, session: SessionId, wait: Option<Uuid>) 
     inner.launch(launched);
 }
 
+#[cfg(test)]
+pub(super) static BEFORE_REOPEN_ABORT: std::sync::LazyLock<crate::test_gate::Gate> =
+    std::sync::LazyLock::new(crate::test_gate::Gate::default);
+
 async fn abort_reopen(store: &Store, session: SessionId, begun: OwnerSnapshot) -> bool {
+    #[cfg(test)]
+    BEFORE_REOPEN_ABORT.pause(session).await;
     matches!(
         store
             .write(reopen_command(session, begun, ReopenUpdate::Abort))
@@ -153,7 +160,8 @@ impl Inner {
         };
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            let retry_broker = {
+            let retry_broker = Arc::downgrade(&inner);
+            {
                 let mut state = inner.state.lock();
                 if expected.phase == OwnerPhase::Waiting
                     && let Some(run) = state.runs.get_mut(&session)
@@ -166,11 +174,8 @@ impl Inner {
                         return Err(stale());
                     }
                     retry.reopening = true;
-                    Arc::downgrade(&inner)
-                } else {
-                    Weak::new()
                 }
-            };
+            }
             if let Err(error) = inner
                 .deps
                 .store
@@ -484,7 +489,6 @@ impl Inner {
             if let Some(wait) = run.background_wait.as_mut()
                 && wait.epoch == run.background_epoch
                 && wait.proof == Some(previous)
-                && (wait.phase == ExpiryPhase::Armed || previous.key.life == end.key.life)
             {
                 wait.proof = Some(*end);
                 let (old_grant, new_grant) = ((previous, wait.epoch), (*end, wait.epoch));
