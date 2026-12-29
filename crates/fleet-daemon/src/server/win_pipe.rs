@@ -156,9 +156,10 @@ impl BindError {
 
 /// Listens on a local Windows named pipe for the current user account.
 ///
-/// `_anchor` stays open in the disconnected state for the listener's lifetime,
+/// `anchor` stays open in the disconnected state for the listener's lifetime,
 /// keeping the pipe name and owner-only DACL pinned while standby instances
-/// rotate or retry. Field order drops `standby` before `_anchor`.
+/// rotate or retry. Explicit `Drop` calls `close_handles`, dropping `standby`
+/// before `anchor`.
 #[derive(Debug)]
 pub(super) struct WinPipeListener {
     pipe: PathBuf,
@@ -168,6 +169,8 @@ pub(super) struct WinPipeListener {
 }
 
 pub(super) type BindResult = Result<WinPipeListener, BindError>;
+
+pub(super) const CLOSE_WAIT_LIMIT: Duration = Duration::from_millis(250);
 
 impl WinPipeListener {
     pub(super) fn bind(pipe: PathBuf) -> BindResult {
@@ -192,22 +195,32 @@ impl WinPipeListener {
 
     pub(super) fn close_blocking(&mut self, poll: bool) {
         self.close_handles();
+        // Skip polling when inline or unwinding so drop cannot stall shutdown/panic.
         if !poll || std::thread::panicking() {
             return;
         }
         #[cfg(test)]
         let dl = Instant::now() + tests::close_wait();
         #[cfg(not(test))]
-        let dl = Instant::now() + Duration::from_millis(250);
+        let dl = Instant::now() + CLOSE_WAIT_LIMIT;
         loop {
-            match probe_pipe_is_live(&self.pipe) {
+            match probe_pipe_is_live_until(&self.pipe, Some(dl)) {
                 Ok(false) => return,
                 Ok(true) if Instant::now() < dl => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < dl => {}
-                Ok(true) => return tracing::warn!(state = "live_at_deadline", "pipe still live"),
+                Ok(true) => {
+                    return tracing::warn!(
+                        pipe = %self.pipe.display(),
+                        state = "live_at_deadline",
+                        "pipe still live"
+                    );
+                }
                 Err(e) => return tracing::warn!(kind = ?e.kind(), "named pipe close probe failed"),
             }
-            std::thread::sleep(Duration::from_millis(5));
+            let rem = dl.saturating_duration_since(Instant::now());
+            if !rem.is_zero() {
+                std::thread::sleep(rem.min(Duration::from_millis(5)));
+            }
         }
     }
 
@@ -727,6 +740,10 @@ pub(super) fn console_process_ids() -> Option<Vec<u32>> {
 }
 /// Probes whether a same-user server owns `path`, retrying `ERROR_PIPE_BUSY` briefly.
 pub(super) fn probe_pipe_is_live(path: &Path) -> io::Result<bool> {
+    probe_pipe_is_live_until(path, None)
+}
+
+fn probe_pipe_is_live_until(path: &Path, deadline: Option<Instant>) -> io::Result<bool> {
     let wide = encode_wide_nul(path.as_os_str())?;
     let busy = || io::Error::new(io::ErrorKind::WouldBlock, "pipe busy; owner unverified");
     let (wp, nul, z) = (wide.as_ptr(), ptr::null(), ptr::null_mut());
@@ -748,8 +765,18 @@ pub(super) fn probe_pipe_is_live(path: &Path) -> io::Result<bool> {
                 ));
             }
             231 if attempt < 4 => {
+                let wait_ms = match deadline {
+                    Some(dl) => {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem < Duration::from_millis(1) {
+                            return Err(busy());
+                        }
+                        u32::try_from(rem.as_millis()).unwrap_or(20).min(20)
+                    }
+                    None => 20,
+                };
                 // SAFETY: `wp` is a valid NUL-terminated UTF-16 pipe name; next loop re-opens.
-                let _ = unsafe { WaitNamedPipeW(wp, 20) };
+                let _ = unsafe { WaitNamedPipeW(wp, wait_ms) };
             }
             231 => return Err(busy()),
             e => return Err(io::Error::from_raw_os_error(i32::try_from(e).unwrap_or(0))),
@@ -1514,20 +1541,35 @@ mod tests {
     pub(super) fn close_wait() -> Duration {
         CLOSE_WAIT
             .with(std::cell::Cell::get)
-            .unwrap_or(Duration::from_millis(250))
+            .unwrap_or(CLOSE_WAIT_LIMIT)
     }
 
     #[tokio::test]
     async fn close_blocking_disconnects_early_reader_and_warns_at_deadline() {
+        let wait = Duration::from_secs(5);
         let pipe = generate_pipe_path();
         let mut l1 = WinPipeListener::bind(pipe.clone()).unwrap();
+        let mut acc = Box::pin(l1.accept());
+        tokio::select! {
+            _ = &mut acc => panic!("accept should wait for client"),
+            () = tokio::task::yield_now() => {}
+        }
         let mut cli = ClientOptions::new().open(&pipe).unwrap();
         let rd = tokio::spawn(async move { cli.read(&mut [0u8; 8]).await });
         tokio::task::yield_now().await;
-        let _ = l1.standby.as_ref().unwrap().try_read(&mut [0u8; 1]);
-        tokio::task::spawn_blocking(move || l1.close_blocking(true))
-            .await
-            .unwrap();
+        drop(acc);
+        let tr = l1.standby.as_ref().unwrap().try_read(&mut [0u8; 1]);
+        assert!(
+            matches!(tr, Err(ref e) if e.kind() == K::WouldBlock),
+            "got {tr:?}"
+        );
+        tokio::time::timeout(
+            wait,
+            tokio::task::spawn_blocking(move || l1.close_blocking(true)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(!probe_pipe_is_live(&pipe).unwrap());
         let r = tokio::time::timeout(Duration::from_secs(2), rd)
             .await
@@ -1539,17 +1581,32 @@ mod tests {
         let mut l2 = WinPipeListener::bind(pipe2.clone()).unwrap();
         let extra = mk_pipe(&pipe2, &l2.sd).unwrap();
         let t0 = Instant::now();
-        let text = tokio::task::spawn_blocking(move || {
-            let logs = crate::secrets::log_capture::logs();
-            CLOSE_WAIT.with(|c| c.set(Some(Duration::ZERO)));
-            l2.close_blocking(true);
-            CLOSE_WAIT.with(|c| c.set(None));
-            logs.text()
-        })
+        let text = tokio::time::timeout(
+            wait,
+            tokio::task::spawn_blocking(move || {
+                let logs = crate::secrets::log_capture::logs();
+                CLOSE_WAIT.with(|c| c.set(Some(Duration::ZERO)));
+                l2.close_blocking(true);
+                CLOSE_WAIT.with(|c| c.set(None));
+                logs.text()
+            }),
+        )
         .await
+        .unwrap()
         .unwrap();
         assert!(t0.elapsed() < Duration::from_secs(1) && text.contains("live_at_deadline"));
         drop(extra);
         assert!(!probe_pipe_is_live(&pipe2).unwrap());
+
+        let pipe3 = generate_pipe_path();
+        let sd3 = OwnerOnlySd::for_user_ace("A;;GA").unwrap();
+        let _srv3 = mk_pipe(&pipe3, &sd3).unwrap();
+        let _cli3 = ClientOptions::new().open(&pipe3).unwrap();
+        for off in [Duration::ZERO, Duration::from_micros(500)] {
+            let tb = Instant::now();
+            let busy_err = probe_pipe_is_live_until(&pipe3, Some(tb + off)).unwrap_err();
+            assert_eq!(busy_err.kind(), K::WouldBlock);
+            assert!(tb.elapsed() < Duration::from_millis(50));
+        }
     }
 }

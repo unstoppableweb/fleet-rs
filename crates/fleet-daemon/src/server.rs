@@ -195,6 +195,12 @@ pub struct ServerOptions {
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const CHILDREN_FLUSH: Duration = Duration::from_millis(500);
+#[cfg(windows)]
+const CLOSE_HANDOFF_LIMIT: Duration = Duration::from_millis(500);
+#[cfg(windows)]
+const WIN_CLOSE_LIMIT: Duration = CLOSE_HANDOFF_LIMIT.saturating_add(win_pipe::CLOSE_WAIT_LIMIT);
+#[cfg(not(windows))]
+const WIN_CLOSE_LIMIT: Duration = Duration::ZERO;
 
 /// The sum of the fixed limits of a server's stop: the hook, the connections
 /// and the requests, the sessions, the queued texts, the scheduled sends, the list of children.
@@ -203,7 +209,8 @@ pub const STOP_LIMIT: Duration = SHUTDOWN_GRACE
     .saturating_add(crate::sessions::SHUTDOWN_LIMIT)
     .saturating_add(crate::broker::UNSENT_LIMIT)
     .saturating_add(crate::scheduled::DRAIN_WAIT)
-    .saturating_add(CHILDREN_FLUSH);
+    .saturating_add(CHILDREN_FLUSH)
+    .saturating_add(WIN_CLOSE_LIMIT);
 
 impl Default for ServerOptions {
     fn default() -> Self {
@@ -1161,12 +1168,12 @@ fn warn_rollback(step: &'static str, res: std::io::Result<()>) {
 }
 
 #[cfg(windows)]
-fn offload_or_inline(rt: Option<tokio::runtime::Handle>, work: impl FnOnce() + Send + 'static) {
-    struct RunOnDrop<F: FnOnce()>(Arc<parking_lot::Mutex<Option<F>>>);
-    impl<F: FnOnce()> Drop for RunOnDrop<F> {
+fn offload_or_inline(rt: Option<tokio::runtime::Handle>, work: impl FnOnce(bool) + Send + 'static) {
+    struct RunOnDrop<F: FnOnce(bool)>(Arc<parking_lot::Mutex<Option<F>>>);
+    impl<F: FnOnce(bool)> Drop for RunOnDrop<F> {
         fn drop(&mut self) {
             if let Some(f) = self.0.lock().take() {
-                f();
+                f(false);
             }
         }
     }
@@ -1176,7 +1183,11 @@ fn offload_or_inline(rt: Option<tokio::runtime::Handle>, work: impl FnOnce() + S
         return;
     };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let task = move || drop(guard);
+        let task = move || {
+            if let Some(f) = guard.0.lock().take() {
+                f(true);
+            }
+        };
         #[cfg(test)]
         let task = win_tests::maybe_retain_and_panic(task);
         drop(h.spawn_blocking(task));
@@ -1190,7 +1201,7 @@ impl Drop for PendingPipeRotation {
         let Some(mut guard) = self.rollback.take() else {
             return;
         };
-        offload_or_inline(self.rt.take(), move || guard.run());
+        offload_or_inline(self.rt.take(), move |_poll| guard.run());
     }
 }
 
@@ -1358,15 +1369,54 @@ impl WinStartOwner {
         self.res.as_deref_mut().and_then(|r| r.listener.as_mut())
     }
     async fn close_listener(&mut self) -> Result<FilesGuard> {
-        let mut res = self.res.take().ok_or_else(Self::missing)?;
-        let e = |err| ServerError::io("close pipe", Path::new("run"), std::io::Error::other(err));
-        let done = tokio::task::spawn_blocking(move || {
-            if let Some(mut l) = res.listener.take() {
-                l.close_blocking(true);
+        self.close_listener_with(CLOSE_HANDOFF_LIMIT, win_pipe::CLOSE_WAIT_LIMIT, || {})
+            .await
+    }
+    async fn close_listener_with(
+        &mut self,
+        handoff: Duration,
+        wait: Duration,
+        after_take: impl FnOnce() + Send + 'static,
+    ) -> Result<FilesGuard> {
+        if let Some(mut l) = self.res_mut()?.listener.take() {
+            l.close_handles();
+            let slot = Arc::new(parking_lot::Mutex::new(Some(l)));
+            let worker_slot = Arc::clone(&slot);
+            let spawn_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let task = move || {
+                    let Some(mut l) = worker_slot.lock().take() else {
+                        return;
+                    };
+                    after_take();
+                    l.close_blocking(true);
+                };
+                #[cfg(test)]
+                let task = win_tests::maybe_retain_and_panic(task);
+                tokio::task::spawn_blocking(task)
+            }));
+            match spawn_res {
+                Ok(mut jh) => match tokio::time::timeout(handoff, &mut jh).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        let _ = slot.lock().take();
+                    }
+                    Err(_) => {
+                        if slot.lock().take().is_none()
+                            && tokio::time::timeout(wait, jh).await.is_err()
+                        {
+                            tracing::warn!("named pipe close poll timed out");
+                        }
+                    }
+                },
+                Err(_) => {
+                    let _ = slot.lock().take();
+                }
             }
-            res.files.take()
-        });
-        done.await.map_err(e)?.ok_or_else(Self::missing)
+        }
+        self.res
+            .take()
+            .and_then(|mut res| res.files.take())
+            .ok_or_else(Self::missing)
     }
     fn missing() -> ServerError {
         let e = std::io::Error::other("missing");
@@ -1391,15 +1441,14 @@ impl Drop for WinStartOwner {
         let Some(mut res) = self.res.take() else {
             return;
         };
-        let poll = !std::thread::panicking();
-        let run = move || {
+        let run = move |poll| {
             if let Some(mut l) = res.listener.take() {
                 l.close_blocking(poll);
             }
             drop(res);
         };
         if self.blocking == Some(std::thread::current().id()) {
-            run();
+            run(!std::thread::panicking());
         } else {
             offload_or_inline(self.rt.take(), run);
         }
@@ -1591,7 +1640,17 @@ impl Server {
         let (paths, info, mcp_http) = (paths.clone(), info.clone(), mcp_http.cloned());
         let fin_err =
             |e: std::io::Error| ServerError::io("finalize ipc", Path::new("run/daemon.json"), e);
+        #[cfg(test)]
+        let inst_id = owner
+            .res
+            .as_deref()
+            .and_then(|r| r.lock.as_ref())
+            .map(|l| *l.instance_id.as_bytes());
         let fin_task = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(id) = inst_id {
+                win_tests::record_fin_entry(id);
+            }
             owner.blocking = Some(std::thread::current().id());
             Self::finalize_ipc(
                 &paths,
@@ -2877,14 +2936,29 @@ mod win_tests {
         drop(s5);
     }
 
+    type FinHook = ([u8; 32], Arc<std::sync::atomic::AtomicBool>);
+    static FIN_HOOKS: parking_lot::Mutex<Vec<FinHook>> = parking_lot::Mutex::new(Vec::new());
+    pub(super) fn record_fin_entry(id: [u8; 32]) {
+        let mut h = FIN_HOOKS.lock();
+        if let Some(i) = h.iter().position(|(k, _)| *k == id) {
+            h.swap_remove(i)
+                .1
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     type RetainedSlot = Arc<parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
     thread_local! {
         static RETAINED_OFFLOAD: std::cell::RefCell<Option<RetainedSlot>> =
             const { std::cell::RefCell::new(None) };
     }
-    pub(super) fn maybe_retain_and_panic<F: FnOnce() + Send + 'static>(task: F) -> F {
+    pub(super) fn maybe_retain_and_panic<R: 'static, F: FnOnce() -> R + Send + 'static>(
+        task: F,
+    ) -> F {
         if let Some(slot) = RETAINED_OFFLOAD.with(|r| r.borrow_mut().take()) {
-            *slot.lock() = Some(Box::new(task));
+            *slot.lock() = Some(Box::new(move || {
+                let _ = task();
+            }));
             panic!("no threads");
         }
         task
@@ -2906,38 +2980,34 @@ mod win_tests {
         bld.worker_threads(1).max_blocking_threads(1).enable_all();
         let rt = bld.build().unwrap();
         let lock = rt.block_on(InstanceLock::acquire(&pa)).unwrap();
+        let inst_id = *lock.instance_id.as_bytes();
         let (tx, mut rb_rx) = tokio::sync::oneshot::channel();
-        ROLLBACK_HOOKS
-            .lock()
-            .push((*lock.instance_id.as_bytes(), tx));
+        ROLLBACK_HOOKS.lock().push((inst_id, tx));
         let ((otx, orx), (rtx, rrx)) = (sync_channel(1), sync_channel(1));
         let ((btx, brx), mut rrx) = (sync_channel(1), Some(rrx));
         let ((ytx, yrx), fin) = (sync_channel(1), Arc::new(AtomicBool::new(false)));
-        let (p1, h_rt, fin_c) = (pa.clone(), rt.handle().clone(), Arc::clone(&fin));
+        FIN_HOOKS.lock().push((inst_id, Arc::clone(&fin)));
+        let (p1, h_rt) = (pa.clone(), rt.handle().clone());
         rt.spawn(async move {
-            let h = Box::new(move || {
-                fin_c.store(true, Ordering::SeqCst);
-                Ok(())
-            });
             let bnd = move |pipe| {
                 let listener = win_pipe::WinPipeListener::bind(pipe)?;
                 if let Some(rx) = rrx.take() {
                     let tx = otx.clone();
                     drop(h_rt.spawn_blocking(move || (tx.send(()), rx.recv())));
-                    let _ = orx.recv_timeout(wait);
+                    orx.recv_timeout(wait).unwrap();
                 }
                 let _ = btx.send(());
                 Ok(listener)
             };
-            let _ = Server::publish_ipc_with_hooks(&p1, &inf, None, lock, bnd, None, None, Some(h))
-                .await;
+            let _ =
+                Server::publish_ipc_with_hooks(&p1, &inf, None, lock, bnd, None, None, None).await;
         });
         brx.recv_timeout(wait).unwrap();
         rt.spawn(async move {
             let _ = ytx.send(());
         });
         yrx.recv_timeout(wait).unwrap();
-        rt.shutdown_timeout(Duration::from_millis(50));
+        rt.shutdown_timeout(Duration::from_millis(250));
         let _ = rtx.send(());
         let dl = std::time::Instant::now() + wait;
         let closed = loop {
@@ -2949,6 +3019,7 @@ mod win_tests {
                 Err(e) => panic!("rollback wait failed: {e:?}"),
             }
         };
+        FIN_HOOKS.lock().retain(|(k, _)| *k != inst_id);
         assert_eq!(
             (fin.load(Ordering::SeqCst), closed, pa.discovery.exists()),
             (false, true, false)
@@ -2957,7 +3028,6 @@ mod win_tests {
 
     #[tokio::test]
     async fn windows_run_exits_and_offload_fallbacks_close_pipe_before_lock() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::net::windows::named_pipe::ClientOptions;
         use tokio::time::timeout;
         let wait = Duration::from_secs(5);
@@ -2990,10 +3060,16 @@ mod win_tests {
         let _cli1 = fleet_client::Client::connect(&fleet_client::Paths::new(d1.path()))
             .await
             .unwrap();
+        let logs = crate::secrets::log_capture::logs();
+        let p1_s = p1.to_string_lossy();
         let t0 = std::time::Instant::now();
         stop1.cancel();
         let hold = timeout(wait, run1).await.unwrap().unwrap().unwrap();
-        assert!(t0.elapsed() < Duration::from_millis(150) && rx1.try_recv().is_err());
+        let warned = logs
+            .text()
+            .lines()
+            .any(|l| l.contains("live_at_deadline") && l.contains(p1_s.as_ref()));
+        assert!(!warned && t0.elapsed() < Duration::from_secs(2) && rx1.try_recv().is_err());
         assert!(!win_pipe::probe_pipe_is_live(&p1).unwrap());
         drop(hold);
         assert!(timeout(wait, rx1).await.unwrap().unwrap().1);
@@ -3017,16 +3093,31 @@ mod win_tests {
         let jh = tokio::spawn(s3.run_with_pre_shutdown(async { panic!("boom") }));
         assert!(jh.await.unwrap_err().is_panic());
         assert!(timeout(wait, rx3).await.unwrap().unwrap().1);
-        // 4. Offload fallback on retained-task spawn panic and drop on a second runtime.
-        let runs = Arc::new(AtomicUsize::new(0));
-        let (r2, ret) = (Arc::clone(&runs), Arc::new(parking_lot::Mutex::new(None)));
+        // 4. Offload poll flags: false on panic/no-runtime/queued-drop, true on live worker.
+        let polls = Arc::new(parking_lot::Mutex::new(Vec::<bool>::new()));
+        let (p_a, ret) = (Arc::clone(&polls), Arc::new(parking_lot::Mutex::new(None)));
         RETAINED_OFFLOAD.with(|r| *r.borrow_mut() = Some(Arc::clone(&ret)));
-        offload_or_inline(None, move || {
-            r2.fetch_add(1, Ordering::SeqCst);
-        });
-        assert!(ret.lock().is_some() && runs.load(Ordering::SeqCst) == 1);
+        offload_or_inline(None, move |poll| p_a.lock().push(poll));
+        assert!(ret.lock().is_some() && *polls.lock() == [false]);
         drop(ret.lock().take());
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(*polls.lock(), [false]);
+        let no_rt_polls = std::thread::spawn(move || {
+            let got = Arc::new(parking_lot::Mutex::new(Vec::<bool>::new()));
+            let g1 = Arc::clone(&got);
+            offload_or_inline(None, move |poll| g1.lock().push(poll));
+            let rt3 = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let h3 = rt3.handle().clone();
+            rt3.shutdown_timeout(Duration::ZERO);
+            let g2 = Arc::clone(&got);
+            offload_or_inline(Some(h3), move |poll| g2.lock().push(poll));
+            got.lock().clone()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(no_rt_polls, [false, false]);
         let ok_rt = tokio::task::spawn_blocking(move || {
             let rt1 = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -3039,16 +3130,71 @@ mod win_tests {
             let (id1, id2, h1) = (rt1.handle().id(), rt2.handle().id(), rt1.handle().clone());
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             rt2.block_on(async move {
-                offload_or_inline(Some(h1), move || {
-                    let _ = tx.send(tokio::runtime::Handle::current().id());
+                offload_or_inline(Some(h1), move |poll| {
+                    let _ = tx.send((tokio::runtime::Handle::current().id(), poll));
                 });
             });
-            let got = rx.recv_timeout(wait).unwrap();
+            let (got, poll) = rx.recv_timeout(wait).unwrap();
             drop((rt2, rt1));
-            got == id2 && got != id1
+            got == id2 && got != id1 && poll
         })
         .await
         .unwrap();
         assert!(ok_rt);
+        // 5. close_listener recovers FilesGuard and closes pipe inline on spawn panic.
+        let d5 = crate::test_tempdir::tempdir().unwrap();
+        let pa5 = crate::config::Paths::new(d5.path());
+        let lock5 = InstanceLock::acquire(&pa5).await.unwrap();
+        let pipe5 = win_pipe::generate_pipe_path();
+        let lis5 = win_pipe::WinPipeListener::bind(pipe5.clone()).unwrap();
+        let files5 = FilesGuard {
+            socket: pipe5.clone(),
+            discovery: pa5.discovery.clone(),
+            mcp_token: pa5.mcp_token.clone(),
+            discovery_id: None,
+            lock: lock5,
+        };
+        let mut own5 = WinStartOwner::for_run(lis5, files5);
+        let ret5 = Arc::new(parking_lot::Mutex::new(None));
+        RETAINED_OFFLOAD.with(|r| *r.borrow_mut() = Some(Arc::clone(&ret5)));
+        let got_files = own5.close_listener().await.unwrap();
+        assert!(ret5.lock().is_some() && !win_pipe::probe_pipe_is_live(&pipe5).unwrap());
+        drop(ret5.lock().take());
+        drop(got_files);
+        // 6. close_listener keeps FilesGuard/InstanceLock with caller if poll worker times out.
+        let d6 = crate::test_tempdir::tempdir().unwrap();
+        let pa6 = crate::config::Paths::new(d6.path());
+        let lock6 = InstanceLock::acquire(&pa6).await.unwrap();
+        let pipe6 = win_pipe::generate_pipe_path();
+        let lis6 = win_pipe::WinPipeListener::bind(pipe6.clone()).unwrap();
+        let files6 = FilesGuard {
+            socket: pipe6.clone(),
+            discovery: pa6.discovery.clone(),
+            mcp_token: pa6.mcp_token.clone(),
+            discovery_id: None,
+            lock: lock6,
+        };
+        let mut own6 = WinStartOwner::for_run(lis6, files6);
+        let ((taken_tx, taken_rx), (rel_tx, rel_rx)) = (
+            std::sync::mpsc::sync_channel(1),
+            std::sync::mpsc::sync_channel(1),
+        );
+        let got6 = own6
+            .close_listener_with(
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+                move || {
+                    let _ = taken_tx.send(());
+                    let _ = rel_rx.recv_timeout(wait);
+                },
+            )
+            .await
+            .unwrap();
+        assert!(taken_rx.recv_timeout(wait).is_ok());
+        assert!(!win_pipe::probe_pipe_is_live(&pipe6).unwrap());
+        assert!(InstanceLock::acquire(&pa6).await.is_err());
+        let _ = rel_tx.send(());
+        drop(got6);
+        assert!(InstanceLock::acquire(&pa6).await.is_ok());
     }
 }
