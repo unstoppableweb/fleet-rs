@@ -114,6 +114,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
     If Fleet says that the job may have started, do not retry. Inspect the worktree.
   - **A delegate cannot start one, also not with `fleet bg`.** Run the command in your turn.
     In Claude Code you can use Bash with `run_in_background`: your parent then waits for it.
+    A timer of your own does not keep your run open: use a background job that Fleet lists, or
+    send your result when you are done.
   - A chat with input from outside this computer (Slack, web) cannot start one either.
     A command that runs already goes on, and `--get` and `--stop` still work.
 - If an agent job blocks `fleet session park <ses>`, Fleet returns the job ID, and the program if its name is certain.
@@ -2144,7 +2146,8 @@ A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a
 follow-up turn ends without background work (or other delegates) left. The deadline
-for a background wait is one hour. A native turn can delay expiry. Stop can end the
+for a background wait is one hour. A native turn can delay expiry. The hour starts again when the
+agent completes a turn of its own with an answer and a job is still listed. Stop can end the
 wait sooner. The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send without steering
 returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.
