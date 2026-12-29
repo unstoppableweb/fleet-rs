@@ -1,0 +1,119 @@
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs	2026-12-28 21:05:46
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs	2026-12-28 21:05:46
+@@ -3959,7 +3959,116 @@
+         scope: StopScope::Session,
+     }
+ }
++
++/// SCRATCH, not for a commit. Prints the times for 25,000 old sessions.
++#[cfg(unix)]
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++#[ignore = "a measurement"]
++async fn measure_25000_old_sessions() {
++    use fleet_store::WriteCmd;
++    use fleet_store::broker_delivery::{DispatchTransport, TransportProcess, TurnStamp};
++
++    const MANY: usize = 25_000;
++    let rig = Rig::new().await;
++    let root = rig.root().await;
++    enable_cutover(&rig).await;
++    let mut row = rig.kernel.sessions.get(root).await.unwrap();
++    row.state = SessionState::Parked;
++    let ids: Vec<_> = (0..MANY).map(|_| SessionId::new()).collect();
++    for part in ids.chunks(500) {
++        let rows = part.iter().map(|id| {
++            let mut next = row.clone();
++            (next.id, next.root) = (*id, *id);
++            WriteCmd::UpsertSession(next)
++        });
++        let write = WriteCmd::Batch(rows.collect());
++        rig.kernel.deps.store.write(write).await.unwrap();
++    }
++    let store = &rig.kernel.deps.store;
++    let import = *rig.inner().delivery.get().unwrap();
++    // The part of the start that ends turns, with and without the question.
++    let recover = async |what: &str, gone: Vec<TransportProcess>| {
++        let began = Instant::now();
++        let now = Timestamp::now();
++        let done = fleet_store::broker_delivery::cutover::recover_generations_after_restart(
++            store, import, now, gone,
++        );
++        let done = done.await.map(|failed| failed.len());
++        eprintln!(
++            "{what}: the start ends turns in {:?}, {done:?}",
++            began.elapsed()
++        );
++    };
++    recover("25,000 sessions, no open turn", Vec::new()).await;
++    let began = Instant::now();
++    let open = store.read(fleet_store::broker_delivery::cutover::open_turn_processes);
++    assert_eq!(open.await.unwrap().len(), 0);
++    eprintln!(
++        "25,000 sessions, none with an open turn: {:?}",
++        began.elapsed()
++    );
+ 
++    // No system gives such numbers: macOS stops at 99,999, Linux at 4,194,304.
++    let process = |n: usize| TransportProcess {
++        pid: 4_200_000 + u32::try_from(n).unwrap(),
++        start_time: 1,
++    };
++    let began = Instant::now();
++    for n in 0..1000 {
++        let look = fleet_proc::look_at_process(process(n).pid, 1);
++        assert_eq!(look, fleet_proc::ProcessLook::Gone);
++    }
++    eprintln!("one question to the system: {:?}", began.elapsed() / 1000);
++
++    let mut db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
++    db.busy_timeout(WAIT).unwrap();
++    let writes = db.transaction().unwrap();
++    for (n, id) in ids.iter().enumerate() {
++        let turn = TurnStamp {
++            turn: TurnId::new(),
++            life: 1,
++            revision: 0,
++        };
++        let evidence = json!({
++            "turn": turn, "attempt": 1, "transport": DispatchTransport::Process(process(n)),
++        });
++        let changed = writes.execute(
++            "UPDATE broker_delivery_turn_owners SET phase = 'running', life_id = 1, turn_id = ?1,
++                 turn_life_id = 1, turn_revision = 0, dispatch_attempt = 1
++             WHERE session_id = ?2 AND revision = 0",
++            rusqlite::params![turn.turn.as_uuid(), id.as_uuid()],
++        );
++        assert_eq!(changed.unwrap(), 1);
++        writes
++            .execute(
++                "INSERT INTO broker_delivery_owner_operations
++                     (operation_id, session_id, session_incarnation, kind, outcome)
++                 SELECT ?1, session_id, session_incarnation, 'dispatch', ?2
++                 FROM broker_delivery_turn_owners WHERE session_id = ?3",
++                rusqlite::params![uuid::Uuid::now_v7(), evidence.to_string(), id.as_uuid()],
++            )
++            .unwrap();
++    }
++    writes.commit().unwrap();
++    recover("25,000 open turns, as before this change", Vec::new()).await;
++    let began = Instant::now();
++    let open = store.read(fleet_store::broker_delivery::cutover::open_turn_processes);
++    let open = open.await.unwrap();
++    eprintln!("25,000 open turns, read: {:?}", began.elapsed());
++    assert_eq!(open.len(), MANY);
++    let began = Instant::now();
++    let gone = super::gone_processes(open).await;
++    eprintln!(
++        "asked, at most 5 s: {:?}, {} proven gone",
++        began.elapsed(),
++        gone.len()
++    );
++    recover("25,000 open turns, those proven gone", gone).await;
++    let open = store.read(fleet_store::broker_delivery::cutover::open_turn_processes);
++    eprintln!("open turns left: {}", open.await.unwrap().len());
++    rig.kernel.shutdown().await;
++}
++
+ /// While the program is seen running, a Stop does not free the conversation,
+ /// and the text names the program. After its end one Stop does.
+ #[cfg(unix)]

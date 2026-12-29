@@ -1,0 +1,15 @@
+--- a/crates/fleet-proc/src/orphan.rs	2026-12-28 21:05:45
++++ b/crates/fleet-proc/src/orphan.rs	2026-12-28 21:05:45
+@@ -623,10 +623,11 @@
+     if sys::is_own_group(pid) {
+         return ProcessLook::Unknown;
+     }
++    let _ = start_time;
+     let record = OrphanRecord {
+         pid,
+         pgid: pid,
+-        start_time: Some(start_time),
++        start_time: process_start_time(pid),
+         label: String::new(),
+         program: String::new(),
+         spawned_at: 0,

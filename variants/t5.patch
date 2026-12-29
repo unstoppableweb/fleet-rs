@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/actor.rs	2026-12-28 21:05:46
++++ b/crates/fleet-daemon/src/sessions/actor.rs	2026-12-28 21:05:46
+@@ -2025,7 +2025,7 @@
+             return false;
+         };
+         crate::broker::look_at_process(program.pid, program.start_time).await
+-            == fleet_proc::ProcessLook::Gone
++            != fleet_proc::ProcessLook::Unknown
+     }
+ 
+     async fn finish_teardown(&mut self) {

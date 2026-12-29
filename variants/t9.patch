@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-28 21:05:46
++++ b/crates/fleet-daemon/src/broker/legacy_recovery.rs	2026-12-28 21:05:46
+@@ -33,9 +33,6 @@
+ /// start waits for it, so what has no answer after 5 s counts as running.
+ pub(crate) async fn gone_processes(processes: Vec<TransportProcess>) -> Vec<TransportProcess> {
+     let (turns, began) = (processes.len(), Instant::now());
+-    if turns == 0 {
+-        return processes;
+-    }
+     let look = tokio::task::spawn_blocking(move || {
+         let mut gone = processes;
+         gone.retain(|process| {
