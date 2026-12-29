@@ -34,6 +34,7 @@ use fleet_proc::Supervisor;
 use fleet_protocol::page::PageRequest;
 use fleet_protocol::request::{CreateSession, StopScope};
 use fleet_protocol::{RequestBody, ResponseBody};
+use fleet_store::broker_delivery::TransportProcess;
 use fleet_store::slot_reservation::SlotReservation;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -3401,10 +3402,10 @@ async fn cutover_charged_send_timeout_holds_the_slot_until_confirmed_end() {
 }
 
 /// A process that runs for the whole test.
-fn this_process() -> fleet_store::broker_delivery::TransportProcess {
+fn this_process() -> TransportProcess {
     let pid = std::process::id();
     let start_time = fleet_proc::process_start_time(pid).unwrap();
-    fleet_store::broker_delivery::TransportProcess { pid, start_time }
+    TransportProcess { pid, start_time }
 }
 
 async fn time_out_person_send(
@@ -3839,17 +3840,17 @@ struct OldProgram(std::process::Child);
 
 #[cfg(unix)]
 impl OldProgram {
-    fn start() -> Self {
+    fn start(group: u32) -> Self {
         use std::os::unix::process::CommandExt as _;
 
-        let mut program = Command::new("sleep");
-        Self(program.arg("600").process_group(0).spawn().unwrap())
+        let (mut program, group) = (Command::new("sleep"), group.try_into().unwrap());
+        Self(program.arg("600").process_group(group).spawn().unwrap())
     }
 
-    fn identity(&self) -> fleet_store::broker_delivery::TransportProcess {
+    fn identity(&self) -> TransportProcess {
         let pid = self.0.id();
         let start_time = fleet_proc::process_start_time(pid).unwrap();
-        fleet_store::broker_delivery::TransportProcess { pid, start_time }
+        TransportProcess { pid, start_time }
     }
 
     fn end(&mut self) {
@@ -3868,11 +3869,7 @@ impl Drop for OldProgram {
 
 /// Makes the record say that `process` ran the open turn of `session`.
 #[cfg(unix)]
-async fn record_process(
-    rig: &Rig,
-    session: SessionId,
-    process: fleet_store::broker_delivery::TransportProcess,
-) {
+async fn record_process(rig: &Rig, session: SessionId, process: TransportProcess) {
     let owner = retry_owner(rig, session).await;
     let evidence = json!({
         "turn": owner.turn, "attempt": owner.dispatch_attempt,
@@ -3893,13 +3890,7 @@ async fn record_process(
 /// A parked delegate. Its last turn, a message of the person, has no end, and
 /// the record says that `process` ran it.
 #[cfg(unix)]
-async fn lost_person_turn(
-    rig: &Rig,
-    process: fleet_store::broker_delivery::TransportProcess,
-) -> (
-    SessionId,
-    tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
-) {
+async fn lost_person_turn(rig: &Rig, process: TransportProcess) -> (SessionId, Attempts) {
     let (_, child, mut sends) = live_followup_fixture(rig).await;
     let turn = time_out_person_send(rig, child, &mut sends).await;
     let lost = HarnessEvent::UnconfirmedExit { error: None };
@@ -3936,11 +3927,7 @@ fn message_to(session: SessionId) -> RequestBody {
 
 /// Sends a message, and checks that the agent gets it once.
 #[cfg(unix)]
-async fn opens_with_one_dispatch(
-    rig: &Rig,
-    session: SessionId,
-    sends: &mut tokio::sync::mpsc::UnboundedReceiver<DispatchAttempt>,
-) {
+async fn opens_with_one_dispatch(rig: &Rig, session: SessionId, sends: &mut Attempts) {
     let (result, sent) = tokio::join!(ask_as_person(rig, message_to(session)), async {
         let sent = tokio::time::timeout(WAIT, sends.recv()).await;
         let sent = sent.expect("the message opens the session").unwrap();
@@ -3960,38 +3947,48 @@ fn stop_of(session: SessionId) -> RequestBody {
     }
 }
 
-/// While the program is seen running, a Stop does not free the conversation,
-/// and the text names the program. After its end one Stop does.
+/// While the program is seen running, or one that it started, a Stop does not free
+/// the conversation, and the text names the program. After its end one Stop does.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_old_program_holds_back_a_stop_until_it_ends() {
     let rig = Rig::new().await;
-    let mut program = OldProgram::start();
+    let mut program = OldProgram::start(0);
     let (child, mut sends) = lost_person_turn(&rig, program.identity()).await;
     let before = retry_owner(&rig, child).await;
-    let row = rig.kernel.sessions.get(child).await.unwrap();
-    let named = format!(
-        "({}, process {})",
-        fleet_core::handoff::harness_name(&row.harness),
-        program.0.id()
-    );
     let refused = ask_as_person(&rig, stop_of(child)).await.unwrap_err();
     assert_eq!(refused.code, fleet_protocol::error::ErrorCode::Conflict);
-    assert!(
-        refused.message.starts_with("The session is stopped."),
-        "{refused}"
-    );
-    assert!(refused.message.contains(&named), "{refused}");
-    assert_eq!(rig.state(child).await, SessionState::Stopped);
+    let mut row = rig.kernel.sessions.get(child).await.unwrap();
+    let agent = fleet_core::handoff::harness_name(&row.harness).to_owned();
+    let named = format!("({agent}, process {})", program.0.id());
+    let text = refused.message;
+    assert!(text.starts_with("The session is stopped."), "{text}");
+    assert!(text.contains(&named), "{text}");
+    assert!(text.ends_with("and send your message."), "{text}");
+    assert_eq!(row.state, SessionState::Stopped);
     assert_eq!(retry_owner(&rig, child).await, before);
-    let message = ask_as_person(&rig, message_to(child)).await.unwrap_err();
-    assert!(message.message.contains("stop this session"), "{message}");
-    assert!(
-        message.message.contains("send your message again"),
-        "{message}"
-    );
+    let refused = ask_as_person(&rig, message_to(child)).await.unwrap_err();
+    let text = refused.message;
+    assert!(text.contains("stop this session"), "{text}");
+    assert!(text.contains("send your message again"), "{text}");
     assert!(sends.try_recv().is_err(), "a turn began beside the program");
+    // The agent ends, and a program that it started runs on. The session is failed.
+    let mut started = OldProgram::start(program.0.id());
     program.end();
+    let store = &rig.kernel.deps.store;
+    let save = |row| store.write(fleet_store::WriteCmd::UpsertSession(row));
+    let (stopped, reason) = (row.clone(), "synthetic".into());
+    row.state = SessionState::Failed { reason };
+    save(row).await.unwrap();
+    let refused = ask_as_person(&rig, stop_of(child)).await.unwrap_err();
+    let named = format!("(started by {agent}, process {})", started.0.id());
+    let text = refused.message;
+    assert!(text.starts_with("The session has failed."), "{text}");
+    assert!(text.contains(&named), "{text}");
+    assert!(text.ends_with("and start a new one to go on."), "{text}");
+    assert_eq!(retry_owner(&rig, child).await, before);
+    save(stopped).await.unwrap();
+    started.end();
     ask_as_person(&rig, stop_of(child)).await.unwrap();
     opens_with_one_dispatch(&rig, child, &mut sends).await;
     rig.kernel.shutdown().await;
@@ -4002,7 +3999,7 @@ async fn an_old_program_holds_back_a_stop_until_it_ends() {
 #[tokio::test]
 async fn a_process_number_alone_does_not_hold_back_a_stop() {
     let rig = Rig::new().await;
-    let program = OldProgram::start();
+    let program = OldProgram::start(0);
     let mut earlier = program.identity();
     earlier.start_time -= 1;
     let (child, mut sends) = lost_person_turn(&rig, earlier).await;
@@ -4016,7 +4013,7 @@ async fn a_process_number_alone_does_not_hold_back_a_stop() {
 #[tokio::test]
 async fn a_shared_codex_process_does_not_hold_back_a_stop() {
     let rig = Rig::new().await;
-    let program = OldProgram::start();
+    let program = OldProgram::start(0);
     let (child, _sends) = lost_person_turn(&rig, program.identity()).await;
     let mut row = rig.kernel.sessions.get(child).await.unwrap();
     row.harness = HarnessRef::new(HarnessKind::Codex);
@@ -4041,7 +4038,7 @@ async fn a_start_names_the_open_turns_it_waited_for() {
     let capture = tracing::subscriber::set_default(subscriber);
     assert_eq!(super::gone_processes(Vec::new()).await.len(), 0);
     assert_eq!(std::fs::read_to_string(&output).unwrap(), "");
-    let (running, mut ended) = (OldProgram::start(), OldProgram::start());
+    let (running, mut ended) = (OldProgram::start(0), OldProgram::start(0));
     let open = vec![running.identity(), ended.identity()];
     let gone = ended.identity();
     ended.end();
@@ -4065,7 +4062,7 @@ async fn a_start_ends_the_run_of_a_delegate_whose_process_no_list_names() {
         let follow_up = json!({"delegate": child, "message": "cut by the restart"});
         rig.tool(root, "fleet_delegate_message", follow_up).await;
         let cut = attempts.recv().await.unwrap();
-        let mut program = OldProgram::start();
+        let mut program = OldProgram::start(0);
         record_process(&rig, child, program.identity()).await;
         if ended {
             program.end();

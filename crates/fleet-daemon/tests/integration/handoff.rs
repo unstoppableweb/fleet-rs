@@ -100,16 +100,12 @@ async fn a_lost_end_is_a_failure_only_while_the_program_may_run() {
     ended.wait().unwrap();
     let sessions = &rig.kernel.sessions;
     let (stop, _) = tokio::join!(sessions.stop(stopped), sessions.stop(failed));
-    let states = (rig.get(stopped).await.state, rig.get(failed).await.state);
+    let (state, left) = (rig.get(stopped).await.state, rig.get(failed).await.state);
     running.kill().unwrap();
     running.wait().unwrap();
     assert!(stop.is_ok(), "{stop:?}");
-    assert_eq!(states.0, SessionState::Stopped);
-    assert!(
-        matches!(states.1, SessionState::Failed { .. }),
-        "{:?}",
-        states.1
-    );
+    assert_eq!(state, SessionState::Stopped);
+    assert!(matches!(left, SessionState::Failed { .. }), "{left:?}");
     rig.turn(stopped, "hello again").await.unwrap();
     rig.kernel.shutdown().await;
 }

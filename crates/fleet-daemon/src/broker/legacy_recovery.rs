@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fleet_core::model::{DelegationPhase, DelegationResult, DelegationStatus, HarnessKind};
+use fleet_core::model::{DelegationPhase, DelegationResult, DelegationStatus};
 use fleet_core::{SessionId, Timestamp, TurnId};
 use fleet_proc::ProcessLook;
 use fleet_protocol::error::ErrorCode;
@@ -29,8 +29,8 @@ pub(crate) async fn look_at_process(pid: u32, start_time: u64) -> ProcessLook {
     }
 }
 
-/// Those of `processes` that the system proves gone, one for each open turn. The
-/// start waits for it, so what has no answer after 5 s counts as running.
+/// Those of `processes` that the system proves gone, one for each open turn. It asks
+/// for 5 s. When one question hangs, the start goes on after 6 s, and all count as running.
 pub(crate) async fn gone_processes(processes: Vec<TransportProcess>) -> Vec<TransportProcess> {
     let (turns, began) = (processes.len(), Instant::now());
     if turns == 0 {
@@ -49,12 +49,7 @@ pub(crate) async fn gone_processes(processes: Vec<TransportProcess>) -> Vec<Tran
         _ => Vec::new(),
     };
     let (ended, waited) = (gone.len(), began.elapsed());
-    tracing::info!(
-        turns,
-        ended,
-        ?waited,
-        "the start looked at turns without an end"
-    );
+    tracing::info!(turns, ended, ?waited, "the start looked at open turns");
     gone
 }
 
@@ -65,25 +60,30 @@ impl Inner {
         session: SessionId,
         owner: OwnerSnapshot,
     ) -> ServiceResult<Option<ServiceError>> {
+        use fleet_core::model::{HarnessKind, SessionState};
+
         let store = &self.deps.store;
         let read = store.read(move |conn| cutover::owner_process(conn, session, owner));
-        let Some(process) = read.await? else {
+        let Some(leader) = read.await? else {
             return Ok(None);
         };
-        let look = look_at_process(process.pid, process.start_time).await;
-        let harness = self.sessions.get(session).await?.harness;
-        let ProcessLook::Runs(pid) = look else {
-            return Ok(None);
+        let look = look_at_process(leader.pid, leader.start_time).await;
+        let row = self.sessions.get(session).await?;
+        let pid = match look {
+            // Codex sessions share a process: it can run without this turn.
+            ProcessLook::Runs(pid) if row.harness.kind != HarnessKind::Codex => pid,
+            _ => return Ok(None),
         };
-        // Codex sessions share a process: it can run without this turn.
-        if harness.kind == HarnessKind::Codex {
-            return Ok(None);
-        }
-        let program = fleet_core::handoff::harness_name(&harness);
+        let agent = fleet_core::handoff::harness_name(&row.harness);
+        let by = if pid == leader.pid { "" } else { "started by " };
+        let (state, next) = match row.state {
+            SessionState::Failed { .. } => ("has failed", "start a new one to go on"),
+            _ => ("is stopped", "send your message"),
+        };
         Ok(Some(ServiceError::conflict(format!(
-            "The session is stopped. The program of its last turn still runs ({program}, process \
+            "The session {state}. A program of its last turn still runs ({by}{agent}, process \
              {pid}). It can still work in this conversation. Wait until it ends, or end that \
-             program yourself. Then stop this session again, and send your message."
+             program yourself. Then stop this session again, and {next}."
         ))))
     }
 
