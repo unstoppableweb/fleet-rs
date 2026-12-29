@@ -3089,7 +3089,7 @@ fn require_local_path_syntax(path: &Path, what: &str) -> ServiceResult<()> {
     if windows_local_drive_letter(path).is_none() {
         return Err(ServiceError::invalid(format!(
             "{what} {}: must be a local drive path",
-            path.display()
+            fleet_git::error::redact(&path.display().to_string())
         )));
     }
     Ok(())

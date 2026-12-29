@@ -679,9 +679,31 @@ impl Client {
         paths: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Vec<AttachResult>> {
         #[cfg(windows)]
-        let paths: Vec<PathBuf> = paths.into_iter().map(check_abs).collect::<Result<_>>()?;
+        let (paths, done) = {
+            use fleet_protocol::{ErrorCode::InvalidRequest as Inv, ProtoError as Pe};
+            let (mut v, mut s) = (Vec::new(), Vec::new());
+            let fail = |e: ClientError| AttachOutcome::Failed(Pe::new(Inv, e.to_string()));
+            for path in paths {
+                match check_abs(path.clone()) {
+                    Ok(p) => (v.push(p), s.push(None)).0,
+                    Err(e) => s.push(Some(AttachResult {
+                        path,
+                        outcome: fail(e),
+                    })),
+                }
+            }
+            if v.is_empty() {
+                return Ok(s.into_iter().flatten().collect());
+            }
+            (v, move |o: Vec<AttachResult>| {
+                let mut it = o.into_iter();
+                Vec::from_iter(s.into_iter().filter_map(|x| x.or_else(|| it.next())))
+            })
+        };
         #[cfg(not(windows))]
         let paths: Vec<PathBuf> = paths.into_iter().map(absolute).collect();
+        #[cfg(not(windows))]
+        let done = |o| o;
         let mut out = Vec::with_capacity(paths.len());
         if !self.manifest().serves_method("attach_worktrees") {
             // A daemon from before bulk attach: one request per path. Its
@@ -716,7 +738,7 @@ impl Client {
                 };
                 out.push(AttachResult { path, outcome });
             }
-            return Ok(out);
+            return Ok(done(out));
         }
         for chunk in paths.chunks(MAX_ATTACH_PATHS) {
             let paths = chunk.to_vec();
@@ -725,7 +747,7 @@ impl Client {
                 expect!(self, body, ResponseBody::WorktreesAttached(results) => results);
             out.extend(results?);
         }
-        Ok(out)
+        Ok(done(out))
     }
 
     /// Stops tracking an attached worktree (never touches its files); `force`
