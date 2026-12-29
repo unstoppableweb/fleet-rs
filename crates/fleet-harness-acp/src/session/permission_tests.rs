@@ -207,10 +207,14 @@ impl Peer {
     async fn queue_turn(&mut self, compacting: bool) {
         let permit = self.session.tx.reserve().await.unwrap();
         let shared = &self.session.shared;
-        self.sequence = shared.turns.lock().begin(compacting);
+        let turn = {
+            let mut turns = shared.turns.lock();
+            self.sequence = turns.begin(compacting);
+            turns.active.as_ref().unwrap().id
+        };
         self.session.refused.start_turn(self.sequence, || {
             permit.send(Inbound::Cmd(Cmd::StartTurn {
-                turn: TurnId::new(),
+                turn,
                 content: (None, Vec::new()),
                 echo: String::new(),
                 attribution: (None, None),
@@ -1053,6 +1057,7 @@ async fn gate_refusal_after_queued_prompt_done_counts_in_next_turn() {
             peer.event().await,
             HarnessEvent::Event(EventKind::TurnStarted { .. })
         ) {}
+        // The actor counts the kept refusal before it sends `TurnStarted`.
         let record = peer.session.shared.turns.lock().start_verdict;
         assert_eq!(record.unwrap().1, StartVerdict::Unknown);
         peer.announce(TOOL, "write_file").await;

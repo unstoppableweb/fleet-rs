@@ -6903,6 +6903,7 @@ async fn held_mode_edit(change: HeldModeChange) {
     let drivers = DriverRegistry::new().with(Arc::new(AcpDriver::new(
         AcpDriverConfig::new().agent(config),
     )));
+    let drivers = drivers.with(Arc::new(FakeDriver::default()));
     let rig = rig_with(limits(8, 8), drivers).await;
     let mut create = hold_create(&rig, "antigravity");
     create.model = Some("fast".into());
@@ -6914,7 +6915,7 @@ async fn held_mode_edit(change: HeldModeChange) {
     let session = rig
         .kernel
         .sessions
-        .create(&hold_person(), create.clone())
+        .create(&hold_person(), create)
         .await
         .unwrap()
         .id;
@@ -6940,6 +6941,9 @@ async fn held_mode_edit(change: HeldModeChange) {
     let prompt = match change {
         HeldModeChange::Prompt(text, expected) => Some((text, expected, None)),
         HeldModeChange::AgentPrompt(text, code) => {
+            // Not a second ACP session: the script gives each the same session ID.
+            let mut create = rig.req(None, None);
+            create.permission_mode = Some(PermissionMode::FullAccess);
             let from = rig.kernel.sessions.create(&hold_person(), create).await;
             Some((text, Some(code), Some(from.unwrap().id)))
         }
