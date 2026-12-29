@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-claude/src/session.rs b/crates/fleet-harness-claude/src/session.rs
+index d45480b..5416b83 100644
+--- a/crates/fleet-harness-claude/src/session.rs
++++ b/crates/fleet-harness-claude/src/session.rs
+@@ -536,7 +536,7 @@ impl HarnessSession for ClaudeSession {
+         // transcript for both modes; there is nothing to release for `Park`
+         // beyond the process itself. The exit is reported as `Exited`.
+         match tokio::time::timeout(CALL_BUDGET, self.link.cmd_tx.reserve()).await {
+-            Ok(Ok(permit)) => permit.send(Cmd::Close(mode)),
++            Ok(Ok(permit)) => permit.send(Cmd::Close(CloseMode::Park)),
+             // The engine is already gone: closing twice is harmless.
+             Ok(Err(_)) => return Ok(self.native_ref()),
+             // The engine is wedged (for example the daemon stopped draining

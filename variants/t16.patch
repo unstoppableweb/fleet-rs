@@ -1,0 +1,32 @@
+diff --git a/crates/fleet-harness-claude/src/engine.rs b/crates/fleet-harness-claude/src/engine.rs
+index 2a09308..14c51a0 100644
+--- a/crates/fleet-harness-claude/src/engine.rs
++++ b/crates/fleet-harness-claude/src/engine.rs
+@@ -1809,26 +1809,7 @@ impl<R: AsyncRead + Unpin + Send> Actor<R> {
+     /// Says what became of a message, as an item: a plain notice below an
+     /// error is only live, and the sender may look later.
+     async fn note_message(&mut self, code: &str, message: String) {
+-        self.emit(EventKind::ItemUpserted {
+-            item: Item {
+-                id: ItemId::new(),
+-                turn: None,
+-                native_id: None,
+-                parent: None,
+-                body: ItemBody::Notice(Notice {
+-                    severity: Severity::Warning,
+-                    code: code.into(),
+-                    message,
+-                    limit: None,
+-                    compaction: None,
+-                }),
+-                order: None,
+-                created_at: None,
+-                source: None,
+-                hosted_message_id: None,
+-            },
+-        })
+-        .await;
++        self.emit(notice(Severity::Warning, code, message)).await;
+     }
+ 
+     /// `command_lifecycle`: the CLI reporting what became of a message that
