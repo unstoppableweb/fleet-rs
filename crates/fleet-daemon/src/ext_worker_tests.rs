@@ -23,13 +23,17 @@ fn workers(program: &Path) -> ExtWorkers {
 }
 
 pub(crate) fn built() -> ExtWorkers {
+    built_with_stop(CancellationToken::new())
+}
+
+pub(crate) fn built_with_stop(stop: CancellationToken) -> ExtWorkers {
     let deps = std::env::current_exe().unwrap();
     let program = deps.parent().unwrap().with_file_name(WORKER);
     assert!(
         program.exists(),
         "run `cargo build -p fleet-ext-host` first"
     );
-    workers(&program)
+    ExtWorkers::new(Supervisor::new(), stop, program).unwrap()
 }
 
 static KILLS: Mutex<Vec<(u32, thread::ThreadId)>> = Mutex::new(Vec::new());
@@ -64,6 +68,10 @@ pub(super) fn attempted(pid: u32) {
 
 pub(crate) fn spawned(workers: &ExtWorkers) -> u64 {
     workers.supervisor.spawned_total()
+}
+
+pub(crate) fn released(worker: &Worker) -> impl Future<Output = ()> + use<> {
+    worker.released.clone().cancelled_owned()
 }
 
 pub(crate) fn clock_running(worker: &Worker) -> impl Fn() -> bool + use<> {

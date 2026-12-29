@@ -28,6 +28,7 @@ pub const MAX_PROCESS_MEMORY: u64 = 1024 * 1024 * 1024;
 pub const START_LIMIT: Duration = Duration::from_secs(10);
 /// Longer than `DEADLINE_MS`, so that a guest loop ends one store and not the worker.
 pub const EXCHANGE_LIMIT: Duration = Duration::from_secs(3);
+pub const IDLE_LIMIT: Duration = Duration::from_secs(60);
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 pub const WATCH_INTERVAL: Duration = Duration::from_millis(20);
 /// The longest pause between two attempts to kill a worker.

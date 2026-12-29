@@ -12211,6 +12211,9 @@ If both places are busy, wait for either one. When replacement releases
 the old ID, wake the queue head. Check again after each wake.
 Keep the selected place locked from the choice through the job. Thus another
 job cannot use a worker between the idle check and replacement.
+After 60 seconds without a job, remove the worker under the same lock.
+A job that takes the lock first can use the worker and reset its idle time.
+The worker permit stays taken until the supervisor confirms exit.
 
 The same deadline applies to the caller check after handoff and to the
 second check after a version change stops the old worker. Neither check
