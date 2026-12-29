@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index edd006e..7d67f75 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2168,7 +2168,6 @@ impl Inner {
+                 if let Some(run) = state.runs.get_mut(&child).filter(|run| same_run(run)) {
+                     // Nothing looks at a session that has ended: its run ends as the session did.
+                     if let Some(end) = ended {
+-                        run.settlement_pending = false;
+                         let outcome = Outcome::new(end.status, Some(end.reason)).silent(end.silent);
+                         inner.begin_durable_settlement(&mut state, child, outcome);
+                         return;

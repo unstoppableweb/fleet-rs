@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index af24b634a..94631b3c4 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -793,7 +793,7 @@ impl Run {
+         self.pending_expiry = None;
+         self.installing = None;
+         // The store can still refuse the end of a wait. The run then waits again for this turn.
+-        self.turn.take_if(|_| self.settlement_retry.is_none());
++        self.turn = None;
+         self.submitting = None;
+         self.pending_retry = None;
+         if keep_wait {

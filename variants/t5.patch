@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/broker/persist.rs b/crates/fleet-daemon/src/broker/persist.rs
+index ed47305..69503b7 100644
+--- a/crates/fleet-daemon/src/broker/persist.rs
++++ b/crates/fleet-daemon/src/broker/persist.rs
+@@ -224,7 +224,8 @@ impl Persister {
+         proof: Option<SettlementProof>,
+         ack: SettlementReply,
+     ) -> Uuid {
+-        let operation = operation.unwrap_or_else(Uuid::now_v7);
++        let _ = operation;
++        let operation = Uuid::now_v7();
+         let settlement = Settlement {
+             operation,
+             record,

@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index edd006e..e91ec12 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1587,7 +1587,6 @@ impl Inner {
+             EndScope::Delivery(st.runs.get_mut(&ev.session).map(|run| {
+                 run.notify_wake_undo();
+                 // The cut turn came after the answer that is owed a look.
+-                run.owed = None;
+                 let stamp = Uuid::now_v7();
+                 run.pending_end = Some(stamp);
+                 (GenerationId::from(&run.rec), stamp)
