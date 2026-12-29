@@ -7053,7 +7053,7 @@ async fn a_notice_counts_a_delegate_that_settles_while_it_is_sent() {
         "{texts:?}"
     );
     assert!(
-        texts[0].contains("(1 of your delegates is still running; its notice will come)"),
+        texts[0].contains("(1 of your delegates is still running; its notice comes when it ends)"),
         "{texts:?}"
     );
     rig.kernel.shutdown().await;
@@ -31111,6 +31111,163 @@ async fn a_stuck_run_stays_without_a_proof_or_with_news() {
     let record = settled_record(&rig, root, child).await;
     assert_eq!(record.reason.as_deref(), Some(super::settle::STUCK));
     mail_step("the stop", Box::pin(rig.kernel.shutdown())).await;
+}
+
+/// The lines that wait for `parent`, and the line on the row of its only delegate.
+async fn silent_lines(rig: &Rig, parent: SessionId) -> (Vec<String>, Option<String>) {
+    let page = rig.kernel.broker.list_rows(parent, PageRequest::default());
+    let line = page.await.unwrap().items.remove(0).no_event;
+    let rows = rig.tool(parent, "fleet_delegates", json!({})).await;
+    assert_eq!(rows["delegates"][0]["no_event"].as_str(), line.as_deref());
+    let state = rig.inner().state.lock();
+    let batch = state.notices.get(&parent);
+    let told = batch.map(|batch| {
+        batch
+            .entries()
+            .iter()
+            .filter_map(|entry| entry.told.clone())
+    });
+    (told.map(Iterator::collect).unwrap_or_default(), line)
+}
+
+/// One line for each run, after 4 hours with no event. The run goes on. The row has the line until
+/// an event comes.
+#[tokio::test]
+async fn a_silent_run_is_told_one_time() {
+    for case in [
+        "a turn",
+        "a turn before a report",
+        "a wait",
+        "a parked wait",
+    ] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(silent_run(case))).await;
+    }
+}
+
+async fn silent_run(case: &str) {
+    let (rig, root, child) = job_over(2).await;
+    let sessions = &rig.kernel.sessions;
+    let runs = || sessions.in_native_wait(child).then_some(());
+    match case {
+        "a turn" | "a turn before a report" => {
+            follow_up(&rig, root, child, "!wait").await;
+            wait_for("the turn", async || runs()).await;
+            if case != "a turn" {
+                rig.report(child, root);
+            }
+        }
+        "a parked wait" => {
+            sessions.release_wait_install(child).await.unwrap();
+            sessions.park(child).await.unwrap();
+        }
+        _ => {}
+    }
+    looks(&rig, 48).await;
+    assert_eq!(silent_lines(&rig, root).await, (vec![], None), "{case}");
+    looks(&rig, 1).await;
+    let (told, line) = silent_lines(&rig, root).await;
+    assert_eq!((told.len(), told.first()), (1, line.as_ref()), "{case}");
+    let start = format!("Delegate {child} (");
+    assert!(told[0].starts_with(&start) && told[0].contains("no event for 4 hours"));
+    if case == "a turn before a report" {
+        return rig.kernel.shutdown().await;
+    }
+    // The stamp of an event has milliseconds, so the event comes in a later one.
+    let stamp = sessions.get(child).await.unwrap().last_active_at;
+    let later = async || (Timestamp::now() > stamp).then_some(());
+    wait_for("a later millisecond", later).await;
+    let next = case == "a turn";
+    if next {
+        // The held text starts the next run, and this run is silent, too.
+        follow_up(&rig, root, child, "!wait").await;
+        release_retry_holder(&rig, child).await;
+        let second = || rig.inner().state.lock().runs[&child].rec.generation == 2;
+        wait_for("the next run", async || second().then_some(())).await;
+        wait_for("its turn", async || runs()).await;
+    } else {
+        if case == "a parked wait" {
+            rig.resume(child).await;
+        }
+        let turn = native_start(&rig, child).await;
+        native_end(&rig, child, turn).await;
+        rig.actor_idle(child).await;
+    }
+    assert_eq!(silent_lines(&rig, root).await.1, None, "{case}: an event");
+    looks(&rig, 60).await;
+    let (told, line) = silent_lines(&rig, root).await;
+    assert_eq!((told.len(), line.is_some()), (1 + usize::from(next), true));
+    assert!(rig.inner().state.lock().runs.contains_key(&child), "{case}");
+    rig.kernel.shutdown().await;
+}
+
+/// Fleet knows what the run waits for, so nobody is told.
+#[tokio::test]
+async fn a_silent_run_with_a_reason_is_not_told() {
+    for case in [
+        "a job",
+        "a helper",
+        "a report",
+        "a message in line",
+        "a retry",
+        "a question",
+        "an approval",
+    ] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(silent_with_a_reason(case))).await;
+    }
+}
+
+async fn silent_with_a_reason(case: &str) {
+    let ask = r#"[{"id": "1", "prompt": "Go?", "input": {"kind": "text"}}]"#;
+    let rig = Rig::with(Limits {
+        max_tree_concurrency: if case == "a message in line" { 1 } else { 2 },
+        ..quiet()
+    })
+    .await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let mut prompt = "!background shell job".to_owned();
+    if case == "a question" {
+        prompt = format!("{prompt}\n!ask-async {ask}");
+    }
+    let args = json!({"agent": "fake:chunks=1,steer=1", "prompt": prompt});
+    let out = rig.tool(root, "fleet_delegate", args).await;
+    let child = out["delegate"].as_str().unwrap().parse().unwrap();
+    background_idle(&rig, root, child).await;
+    if case != "a job" {
+        clear_background(&rig, child).await;
+    }
+    match case {
+        "a helper" => {
+            rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+        }
+        "a report" => rig.report(child, root),
+        "a message in line" => {
+            rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+            follow_up(&rig, root, child, "next").await;
+        }
+        "a retry" => {
+            let retry = super::state::RetryWait {
+                capacity: None,
+                id: uuid::Uuid::now_v7(),
+                cancel: tokio_util::sync::CancellationToken::new(),
+                reopening: false,
+            };
+            let mut state = rig.inner().state.lock();
+            state.runs.get_mut(&child).unwrap().retry_wait = Some(retry);
+        }
+        "an approval" => {
+            follow_up(&rig, root, child, &format!("!ask {ask}")).await;
+            let asks = |state: SessionState| matches!(state, SessionState::AwaitingApproval { .. });
+            wait_for(case, async || asks(rig.state(child).await).then_some(())).await;
+        }
+        _ => {}
+    }
+    looks(&rig, 60).await;
+    let silence = rig.inner().state.lock().runs[&child].silence;
+    assert_eq!(silence, (None, 0, 0), "{case}");
+    rig.kernel.shutdown().await;
 }
 
 /// The most important rule of the net: nothing is ended that works. Ten looks at each work that can
