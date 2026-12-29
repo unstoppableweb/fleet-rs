@@ -1,0 +1,11 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -1025,7 +1025,6 @@ impl Inner {
+             let job = queued.then(|| st.take_queued(rec.root, child)).flatten();
+             if let Some(job) = &job {
+                 self.report_unsent(st, child, job.followups());
+-                self.tell_lost(st, child, job.senders());
+             }
+             let taken = job.is_some();
+             let waiting = st.runs.get(&child).is_some_and(|r| r.live_ticket.is_some());

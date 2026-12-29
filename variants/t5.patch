@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -631,7 +631,7 @@ impl Inner {
+         child: SessionId,
+         senders: &[(SessionId, String)],
+     ) {
+-        let stops = (st.stop_answers.get(&child)).filter(|(answer, _)| answer.strong_count() > 0);
++        let stops = st.stop_answers.get(&child);
+         for (sender, words) in senders {
+             if stops.is_none_or(|(_, callers)| !callers.contains(sender)) {
+                 let (inner, sender) = (Arc::clone(self), *sender);
