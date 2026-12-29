@@ -114,6 +114,8 @@ project   a repository fleet knows (it keeps its own bare mirror)
     If Fleet says that the job may have started, do not retry. Inspect the worktree.
   - **A delegate cannot start one, also not with `fleet bg`.** Run the command in your turn.
     In Claude Code you can use Bash with `run_in_background`: your parent then waits for it.
+    A timer of your own does not keep your run open: use a background job that Fleet lists, or
+    send your result when you are done.
   - A chat with input from outside this computer (Slack, web) cannot start one either.
     A command that runs already goes on, and `--get` and `--stop` still work.
 - If an agent job blocks `fleet session park <ses>`, Fleet returns the job ID, and the program if its name is certain.
@@ -1883,7 +1885,7 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   (`shell`, `agent`, `workflow`, or `other`). The marker adds one object with `kind: "other"`,
   `description: "background-cmd"`, an empty `id` and `started_at: 0`.
   Legacy `fleet bg` jobs do not add this marker.
-  `stale legacy owner` (`stale_legacy_owner: true` in JSON) means the daemon could not prove that this session's old execution ended. The fence keeps any delegate slot charged. Only a person can release it by running `fleet session stop <ses>` on that session; an agent's stop cannot release it.
+  `stale legacy owner` (`stale_legacy_owner: true` in JSON) means the daemon could not prove that this session's old execution ended. The fence keeps any delegate slot charged. Only a person can release it by running `fleet session stop <ses>` on that session; an agent's stop cannot release it. While Fleet sees the program of that execution run, the stop ends the session but returns an error with the program and its process number: when the program has ended, stop the session again.
 - An ACP Stop without a confirmed native close returns an error and keeps the
   session record. Follow the error's retry instructions; a process exiting
   does not by itself confirm the native close.
@@ -2145,8 +2147,12 @@ Check the session state and request the reopen again if needed.
 including older reports omitted from notices. Outcomes include `report_unread`, `report_accepted`,
 `delivery_unknown`, `requires_new_request`, `delivery_unresolved`, and `storage_error`.
 Accepted means the report is stored on a turn, not necessarily read by the agent. A storage
-error means no settlement report committed for that generation. An unresolved delivery
-is not retried. This view does not accept reports or change their wakes. A separate
+error means no settlement report committed for that generation. Fleet can add a report to a running turn. If that turn ends and
+Fleet has no proof that the agent read the report, it stays unread and comes one more time, in a
+later turn, after the line `This result may have reached you before`. An accepted report does not
+come again. `delivery_unresolved` stays after a Stop, a restart or an exit without proof,
+and is not retried.
+This view does not accept reports or change their wakes. A separate
 `OVERDUE` diagnostic (optional `notice_overdue` in `--json`) means
 the delegate on that row is still owed a completion notice from one of its own
 children. The receiving delegate can read the child's result with
@@ -2155,7 +2161,8 @@ A delegate with status `running` and phase `idle` is waiting on delegates of its
 own or its harness's background tasks. For reported background work, a completed
 turn keeps the same generation running and delays the completion notice until a
 follow-up turn ends without background work (or other delegates) left. The deadline
-for a background wait is one hour. A native turn can delay expiry. Stop can end the
+for a background wait is one hour. A native turn can delay expiry. The hour starts again when the
+agent completes a turn of its own with an answer and a job is still listed or a question is open. Stop can end the
 wait sooner. The periodic idle scan protects up to eight timed waits across the
 daemon. Capacity eviction and explicit Park can still close the session. A person send without steering
 returns `Conflict` while a protected delegate runs a native turn. Only the wait fails with `background_wait_timeout`.

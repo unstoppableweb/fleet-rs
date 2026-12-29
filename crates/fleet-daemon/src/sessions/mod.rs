@@ -95,6 +95,7 @@ mod recovery;
 pub(crate) mod repair;
 mod replay;
 mod resume;
+pub(crate) use resume::earlier_turn_message;
 mod settings;
 mod source_use;
 mod tabs;
@@ -1751,6 +1752,7 @@ impl SessionManager {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn end_report_wait(
         &self,
         id: SessionId,
@@ -1762,6 +1764,12 @@ impl SessionManager {
                 Command::EndReportWait(Box::new(actor::EndReportWaitCmd { turn, claim, reply }))
             })
             .await
+    }
+
+    /// Returns when the actor of `id` is done with its present step and the hooks of it.
+    pub(crate) async fn actor_step(&self, id: SessionId) -> ServiceResult<u64> {
+        let scope = actor::FlushScope::Accounts;
+        self.env.flush_transcript(id, scope).await
     }
 
     pub(crate) async fn release_wait_install(&self, id: SessionId) -> ServiceResult<()> {
@@ -2562,6 +2570,12 @@ impl SessionManager {
             let row = live.row.lock();
             !row.hidden && row.state == SessionState::Idle && live.phase() == index::Phase::Idle
         })
+    }
+
+    /// Whether the last turn of the delegate `id` failed at a usage limit.
+    pub(crate) fn limited(&self, id: SessionId) -> bool {
+        let live = self.env.index.live(id);
+        live.is_some_and(|live| live.limited.load(Ordering::Acquire))
     }
 
     pub(crate) fn idle_mail_actor(&self, id: SessionId, allow_pending: bool) -> Option<MailActor> {

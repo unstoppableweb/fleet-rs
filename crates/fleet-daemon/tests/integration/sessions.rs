@@ -16419,6 +16419,73 @@ mod leases {
     }
 
     #[tokio::test]
+    async fn hosted_retry_distinguishes_a_missing_checkout_from_an_incomplete_index() {
+        let mut web = Web::open(slack_read_drivers()).await;
+        let turn = web.start().await;
+        wait::turn_ended(&web.rig.kernel, web.request.chat, turn).await;
+        let path = &web.rig.path;
+        let moved = path.with_extension("away");
+        std::fs::rename(path, &moved).unwrap();
+        assert_eq!(web.send().await, Err(Missing));
+        std::fs::rename(moved, path).unwrap();
+        assert_eq!(web.send().await, Ok(Replay(turn)));
+
+        let kernel = &web.rig.kernel;
+        let own = Box::pin(slack_thread(kernel, web.rig.worktree)).await;
+        web.provider.second_account.store(true, Ordering::SeqCst);
+        kernel.remote_control().advance_slack_time();
+        let other = Box::pin(slack_thread(kernel, web.rig.worktree)).await;
+        assert_ne!(own, other);
+        web.provider.second_account.store(false, Ordering::SeqCst);
+        web.source = Web::connect(kernel).await;
+        let original = web.request.chat;
+        let chats = [SessionId::new(), own, other];
+        for chat in chats {
+            web.request.chat = chat;
+            assert_eq!(web.send().await, Err(Missing));
+        }
+        web.request.chat = original;
+        web.rig.kernel.shutdown().await;
+        web.rig.kernel = Box::pin(Kernel::open_with_deferred_worktrees(
+            (*web.rig.kernel.deps.paths).clone(),
+            (*web.rig.kernel.deps.config).clone(),
+            slack_read_drivers(),
+            Supervisor::new(),
+            Arc::default(),
+        ))
+        .await
+        .unwrap();
+        web.source = Web::connect(&web.rig.kernel).await;
+        let db = rusqlite::Connection::open(&web.rig.kernel.deps.paths.db).unwrap();
+        db.execute_batch(
+            "INSERT INTO projects (id, slug, name, data, created_at) VALUES (x'00', 'other', '', '{}', 0)",
+        )
+        .unwrap();
+        web.rig.kernel.worktrees.start();
+        assert_eq!(web.send().await, Err(Unconfirmed));
+        for chat in chats {
+            web.request.chat = chat;
+            assert_eq!(web.send().await, Err(Unconfirmed));
+        }
+        let kernel = &web.rig.kernel;
+        let denied = kernel.send_hosted((web.source.1, "unknown"), &web.request, |_| true);
+        assert_eq!(denied.await, Err(Unauthorized));
+
+        let ctx = RequestCtx::internal();
+        let next = kernel
+            .worktrees
+            .create(&ctx, web.rig.project, None, None, None);
+        web.request.worktree = Box::pin(next).await.unwrap().worktree.id;
+        assert_eq!(web.send().await, Err(Missing));
+        let mut create = full_access_claude(&web.rig);
+        create.worktree = Some(web.request.worktree);
+        web.request.chat = kernel.sessions.create(&ctx, create).await.unwrap().id;
+        let turn = web.start().await;
+        wait::turn_ended(kernel, web.request.chat, turn).await;
+        web.rig.kernel.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn hosted_mark_failure_refuses_input() {
         let web = Web::open(slack_read_drivers()).await;
         let kernel = &web.rig.kernel;

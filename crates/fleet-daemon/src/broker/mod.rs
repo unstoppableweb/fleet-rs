@@ -117,6 +117,7 @@ mod control;
 mod error;
 mod host;
 mod legacy_recovery;
+pub(crate) use legacy_recovery::{gone_processes, look_at_process};
 mod notice;
 #[doc(hidden)]
 pub use notice::{MailAttempt, MailClaimHandle};
@@ -330,7 +331,8 @@ pub(crate) struct Gates {
     /// An overdue listing, after reading the dropped-report evidence.
     pub(crate) overdue_read: crate::test_gate::Gate,
     pub(crate) background_expiring: crate::test_gate::Gate,
-    pub(crate) background_decided: crate::test_gate::Gate,
+    pub(crate) own_turn_asks: crate::test_gate::Gate<Option<tokio::time::Instant>>,
+    pub(crate) own_turn_checked: crate::test_gate::Gate,
     pub(crate) wake_probing: crate::test_gate::Gate,
     pub(crate) wake_reading: crate::test_gate::Gate,
     pub(crate) before_wake_undo: crate::test_gate::Gate,
@@ -776,6 +778,7 @@ impl SessionHooks for Hooks {
             inner.resume_held(session);
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
                 run.answer = answer;
+                inner.own_turn_ended(session, answer);
                 run.notify_wake_undo();
                 let proof = run.owned_wait?;
                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));
@@ -970,13 +973,11 @@ impl SessionHooks for Hooks {
         if let Some(inner) = self.0.upgrade() {
             let mut st = inner.state.lock();
             if let Some(run) = st.runs.get_mut(&session)
-                && let Some(stamp) = run.observed_turn().filter(|stamp| stamp.turn == turn)
+                && !run.settling
+                && run.observed_turn().is_some_and(|stamp| stamp.turn == turn)
             {
-                inner.record_unresolved_steer(
-                    run,
-                    stamp,
-                    reports.iter().map(|id| (id.child, id.generation)),
-                );
+                let ids = reports.iter().map(|id| (id.child, id.generation));
+                run.unresolved_delivery.extend(ids);
             }
         }
     }

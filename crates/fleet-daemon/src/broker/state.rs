@@ -408,7 +408,6 @@ pub(crate) struct Run {
     pub(super) failed_reports: HashSet<(SessionId, u32)>,
     pub(super) unresolved_delivery: BTreeSet<(SessionId, u32)>,
     pub(super) read_reports: HashSet<Key>,
-    pub(super) delivery_teardown: Option<TurnStamp>,
     /// A follow-up received while a turn was in flight: starts the next
     /// generation when the current one settles.
     pub(crate) queued_followup: Option<Followup>,
@@ -575,7 +574,6 @@ impl Run {
             failed_reports: HashSet::new(),
             unresolved_delivery: BTreeSet::new(),
             read_reports: HashSet::new(),
-            delivery_teardown: None,
             queued_followup: None,
             refused_claims: 0,
             wake_queued: false,
@@ -798,7 +796,6 @@ impl Run {
         self.turn_life = Uuid::now_v7();
         self.pending_expiry = None;
         self.installing = None;
-        self.delivery_teardown = None;
         self.turn = None;
         self.submitting = None;
         self.pending_retry = None;
@@ -1265,6 +1262,10 @@ impl Notices {
     pub(crate) fn delivered(&mut self, delivered: &[NoticeEntry]) {
         self.read_revision += 1;
         self.unwatch(delivered);
+        // A read during the send can have queued them again.
+        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
+        self.entries.retain(|e| !gone.contains(&e.key()));
+        self.keys.retain(|k| !gone.contains(k));
         if let Some(seen) = &mut self.loaded_away {
             seen.extend(delivered.iter().map(NoticeEntry::key));
         }
@@ -1373,9 +1374,6 @@ impl Notices {
     /// went out after all: the reopen loaded the same reports again).
     pub(crate) fn forget(&mut self, delivered: &[NoticeEntry]) {
         self.delivered(delivered);
-        let gone: HashSet<Key> = delivered.iter().map(NoticeEntry::key).collect();
-        self.entries.retain(|e| !gone.contains(&e.key()));
-        self.keys.retain(|k| !gone.contains(k));
     }
 
     fn unwatch(&mut self, delivered: &[NoticeEntry]) {

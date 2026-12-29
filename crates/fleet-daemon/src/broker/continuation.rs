@@ -178,12 +178,13 @@ impl Inner {
                 .await
             {
                 retry_reopened(&retry_broker, session, begun.wait);
-                let error = continuation_error(error);
-                return Err(if error.message == "receiver_busy" {
-                    error.unsent(UnsentCause::EarlierTurn(earlier_turn(expected)))
-                } else {
-                    error
-                });
+                let mut error = continuation_error(error);
+                if error.message == "receiver_busy" {
+                    let turn = earlier_turn(expected);
+                    error.message = crate::sessions::earlier_turn_message(turn);
+                    error = error.unsent(UnsentCause::EarlierTurn(turn));
+                }
+                return Err(error);
             }
             if let Some(run) = inner.state.lock().runs.get_mut(&session) {
                 let open = matches!(run.timed_wait(), Some(super::state::WaitView::Open(_)));

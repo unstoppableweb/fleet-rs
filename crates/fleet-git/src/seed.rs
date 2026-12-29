@@ -274,13 +274,11 @@ async fn inspect(runner: &GitRunner, url: &str, seed: &Path) -> Result<Upstream,
         .as_deref()
         .is_some_and(|o| normalize_url(o) == normalize_url(url));
     if !matches && !holds_remote_head(runner, url, seed).await? {
-        return Err(SeedError::Unusable(match origin {
-            Some(o) => format!(
-                "its origin is {} and not {}",
-                normalize_url(&o),
-                normalize_url(url)
-            ),
-            None => "it has no origin remote".to_owned(),
+        // No address in the text: it can hold a key.
+        return Err(unusable(if origin.is_some() {
+            "its origin is another repository"
+        } else {
+            "it has no origin remote"
         }));
     }
     Ok(upstream)
