@@ -1346,7 +1346,9 @@ impl Inner {
         let dirty = self
             .apply_tracking_scan(repository, scope.clone(), contexts, scan, schedule_scans)
             .await;
-        self.remember_base_probe(&scope, repository, files);
+        if !self.deps.shutdown.is_cancelled() {
+            self.remember_base_probe(&scope, repository, files);
+        }
         dirty
     }
 
@@ -1432,6 +1434,9 @@ impl Inner {
         let mut changed_projects = std::collections::HashSet::new();
         {
             let mut state = self.state.write();
+            if self.deps.shutdown.is_cancelled() {
+                return Vec::new();
+            }
             let owned = match &scope {
                 TrackingScope::Owned(project) => Some(*project),
                 TrackingScope::Attached { .. } => None,
@@ -1701,6 +1706,9 @@ impl Inner {
                     };
                     {
                         let mut g = tc.retry.lock();
+                        if i.deps.shutdown.is_cancelled() {
+                            return None;
+                        }
                         if g.unknown_epoch != epoch {
                             return g.unknown_wake(true);
                         }
@@ -1758,6 +1766,9 @@ impl Inner {
                 return None;
             }
             let mut retry = probe_cache.retry.lock();
+            if inner.deps.shutdown.is_cancelled() {
+                return None;
+            }
             let (mut should_refresh, mut any_unknown) = (false, false);
             for ((reference, recorded), state) in probes.iter().zip(&states) {
                 let out =
@@ -2385,8 +2396,8 @@ impl LocalRefCache {
                 unknown: false,
             },
             attach::LocalRefState::Unknown => {
+                self.unknown_epoch = self.unknown_epoch.wrapping_add(1);
                 if self.unknown_refs.insert(CompactString::from(reference)) {
-                    self.unknown_epoch = self.unknown_epoch.wrapping_add(1);
                     tracing::warn!(
                         branch = reference,
                         "local branch ref could not be verified; keeping cached diffs"
@@ -2432,6 +2443,11 @@ fn local_ref_probe_changed(
 }
 
 struct RetryGuard(RefCache, bool);
+impl RetryGuard {
+    fn disarm(&mut self) {
+        self.1 = false;
+    }
+}
 impl Drop for RetryGuard {
     fn drop(&mut self) {
         if self.1 {
@@ -2452,23 +2468,30 @@ where
 {
     {
         let mut g = cache.retry.lock();
-        if g.retry_armed || g.unknown_refs.is_empty() {
+        if shutdown.is_cancelled() || g.retry_armed || g.unknown_refs.is_empty() {
             return false;
         }
         g.retry_armed = true;
     }
+    let mut guard = RetryGuard(cache, true);
     tokio::spawn(async move {
-        let mut guard = RetryGuard(cache, true);
         while tokio::select! {
+            biased;
             () = shutdown.cancelled() => false,
             () = tokio::time::sleep_until(wake_at) => true,
         } {
-            let next = if let Some(next) = on_wake().await {
+            let next = if let Some(next) = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                next = on_wake() => next,
+            } {
                 next
             } else {
                 let mut g = guard.0.retry.lock();
-                if g.unknown_refs.is_empty() {
-                    (g.retry_armed, guard.1) = (false, false);
+                if shutdown.is_cancelled() || g.unknown_refs.is_empty() {
+                    g.retry_armed = false;
+                    drop(g);
+                    guard.disarm();
                     break;
                 }
                 g.unknown_refreshed_at
@@ -2916,70 +2939,123 @@ mod tracking_tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn quiet_repo_unknown_ref_retry_timer_recovers() -> std::io::Result<()> {
-        let (tmp, oid) = (tempfile::tempdir()?, CompactString::from(LOCAL));
-        let (packed, dir) = (tmp.path().join("packed-refs"), tmp.path().to_path_buf());
-        let cache: RefCache = Arc::new(RepoRefCache::default());
-        let stop = tokio_util::sync::CancellationToken::new();
-        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let probe = |c: &RefCache, d: &Path, o: &CompactString| {
-            let (r, t) = ("refs/heads/main", Wake::now());
-            let state = attach::read_local_ref_state(d, r, &mut c.packed.lock());
-            let mut g = c.retry.lock();
-            let res = g.evaluate_probe(r, &state, Some(o), t, UNKNOWN_REF_RETRY);
-            (res.should_refresh, g.unknown_wake(res.unknown))
-        };
-        let noop =
-            |t| spawn_unknown_ref_retry(Arc::clone(&cache), stop.clone(), t, || async { None });
-        // Clean repo arms 0 timers/scans; malformed arms 1 timer and recovers after 15m.
-        std::fs::write(&packed, format!("{oid} refs/heads/main\n"))?;
-        assert!(probe(&cache, &dir, &oid) == (false, None) && !noop(Wake::now()));
-        assert!(!cache.retry.lock().retry_armed);
-        std::fs::write(&packed, "bad refs/heads/main\n")?;
-        let (r1, wake) = probe(&cache, &dir, &oid);
-        let wake = wake.expect("retry deadline");
-        let (c2, o2, d2, w2c) = (Arc::clone(&cache), oid.clone(), dir, Arc::clone(&wakes));
-        let arm = spawn_unknown_ref_retry(Arc::clone(&cache), stop.clone(), wake, move || {
-            let (c2, o2, d2, w2c) = (Arc::clone(&c2), o2.clone(), d2.clone(), Arc::clone(&w2c));
-            async move {
-                let (r2, w2) = probe(&c2, &d2, &o2);
-                w2c.fetch_add(usize::from(r2 && w2.is_none()), Ordering::AcqRel);
-                w2
+    async fn wait_disarmed(c: &RefCache) {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+            if !c.retry.lock().retry_armed {
+                break;
             }
-        });
-        assert!(r1 && arm && !noop(wake) && cache.retry.lock().retry_armed);
-        std::fs::write(&packed, format!("{oid} refs/heads/main\n"))?;
-        tokio::time::advance(UNKNOWN_REF_RETRY).await;
-        tokio::task::yield_now().await;
-        assert!(wakes.load(Ordering::Acquire) == 1 && !cache.retry.lock().retry_armed);
-        // Removed unknown ref (or evicted cache) prunes and exits without 1s spinning.
-        let now = Wake::now();
-        let active = HashSet::from([("refs/heads/main".into(), Some(oid))]);
-        {
-            let mut g = cache.retry.lock();
-            g.unknown_refs.insert("refs/heads/gone".into());
-            g.unknown_refreshed_at = Some(now);
-            assert!(!g.prune_unknown(&HashSet::new()) && g.unknown_refreshed_at.is_none());
-            g.unknown_refs.insert("refs/heads/gone".into());
-            g.unknown_refreshed_at = Some(now);
+            std::thread::sleep(Duration::from_millis(2));
         }
-        let (c3, w3) = (Arc::clone(&cache), Arc::clone(&wakes));
-        let due = now + UNKNOWN_REF_RETRY;
-        let a2 = spawn_unknown_ref_retry(Arc::clone(&cache), stop, due, move || {
-            let (c3, w3, active) = (Arc::clone(&c3), Arc::clone(&w3), active.clone());
-            async move {
-                w3.fetch_add(1, Ordering::AcqRel);
-                assert!(!c3.retry.lock().prune_unknown(&active));
-                None
-            }
-        });
-        tokio::time::advance(UNKNOWN_REF_RETRY + Duration::from_secs(10)).await;
+    }
+
+    #[tokio::test]
+    async fn quiet_repo_unknown_ref_retry_timer_recovers() -> std::io::Result<()> {
+        let tmp = crate::test_tempdir::tempdir()?;
+        let p = crate::config::Paths::new(tmp.path());
+        let dc = crate::config::DaemonConfig::default();
+        let (dr, sup) = (crate::DriverRegistry::new(), fleet_proc::Supervisor::new());
+        let k = crate::test_support::open(p, dc, dr, sup).await.unwrap();
+        tokio::time::pause();
+        let (pid, wt_id, att_id) = (ProjectId::new(), WorktreeId::new(), WorktreeId::new());
+        let (mirror, att_dir) = (k.deps.paths.mirror(pid), tmp.path().join("att"));
+        let packed = mirror.join("packed-refs");
+        std::fs::create_dir_all(&mirror)?;
+        std::fs::create_dir_all(&att_dir)?;
+        let mk_wt = |id, slug: &str, origin| -> fleet_core::model::Worktree {
+            let v = serde_json::json!({
+                "id": id, "project_id": pid, "slug": slug, "branch": "topic",
+                "base_ref": "refs/heads/main", "path": slug, "origin": origin,
+                "state": WorktreeState::Ready, "created_at": 1
+            });
+            serde_json::from_value(v).unwrap()
+        };
+        {
+            let mut st = k.worktrees.inner.state.write();
+            st.insert(mk_wt(wt_id, "wt", WorktreeOrigin::Owned), None);
+            let e = st.get_mut(wt_id).unwrap();
+            let base = DiffBase {
+                reference: "main".into(),
+                oid: LOCAL.into(),
+            };
+            (e.diff_local_ref, e.diff_base) = (Some("refs/heads/main".into()), Some(base));
+            st.insert(mk_wt(att_id, "att", WorktreeOrigin::Attached), None);
+            let att = super::super::index::Attachment {
+                common: att_dir,
+                admin: "a".into(),
+            };
+            let ae = st.get_mut(att_id).unwrap();
+            (ae.attachment, ae.diff_local_ref) = (Some(att), Some("refs/heads/att-only".into()));
+        }
+        let (inner, s1) = (&k.worktrees.inner, Duration::from_secs(1));
+        let clean = |c: &RefCache| {
+            let g = c.retry.lock();
+            !g.retry_armed && g.unknown_refs.is_empty() && g.unknown_refreshed_at.is_none()
+        };
+        let rem = |c: &RefCache| {
+            (c.retry.lock().unknown_refreshed_at.unwrap() + UNKNOWN_REF_RETRY)
+                .saturating_duration_since(Wake::now())
+        };
+        std::fs::write(&packed, "bad refs/heads/main\nbad refs/heads/att-only\n")?;
+        inner.refresh_scanned_local_base(wt_id).await;
+        let cache = Arc::clone(inner.packed_refs.lock().get(&mirror).unwrap());
+        let left = rem(&cache);
+        assert!(left > s1 && cache.retry.lock().retry_armed);
+        let ok = format!("{LOCAL} refs/heads/main\nbad refs/heads/att-only\n");
+        std::fs::write(&packed, ok)?;
+        tokio::time::advance(left.saturating_sub(s1)).await;
         tokio::task::yield_now().await;
-        let g = cache.retry.lock();
-        assert!(a2 && wakes.load(Ordering::Acquire) == 2 && !g.retry_armed);
-        assert!(g.unknown_refs.is_empty() && g.unknown_refreshed_at.is_none());
+        assert!(cache.retry.lock().retry_armed && !cache.retry.lock().unknown_refs.is_empty());
+        tokio::time::advance(s1 + s1).await;
+        wait_disarmed(&cache).await;
+        assert!(clean(&cache), "{:?}", cache.retry.lock());
+        std::fs::write(&packed, "bad refs/heads/main\n")?;
+        inner.refresh_scanned_local_base(wt_id).await;
+        let evicted = Arc::clone(inner.packed_refs.lock().get(&mirror).unwrap());
+        let left2 = rem(&evicted);
+        assert!(evicted.retry.lock().retry_armed);
+        inner.state.write().remove(wt_id);
+        inner.drop_watcher(pid).await;
+        assert!(inner.packed_refs.lock().get(&mirror).is_none());
+        tokio::time::advance(left2 + s1).await;
+        wait_disarmed(&evicted).await;
+        assert!(clean(&evicted) && inner.packed_refs.lock().get(&mirror).is_none());
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_ref_retry_epoch_and_shutdown_invariants() {
+        use tokio_util::sync::CancellationToken as Tok;
+        let mut lrc = LocalRefCache::default();
+        let (unk, t0) = (attach::LocalRefState::Unknown, Wake::now());
+        lrc.evaluate_probe("refs/heads/m", &unk, None, t0, UNKNOWN_REF_RETRY);
+        let e1 = lrc.unknown_epoch;
+        lrc.evaluate_probe("refs/heads/m", &unk, None, t0, UNKNOWN_REF_RETRY);
+        assert_ne!(lrc.unknown_epoch, e1);
+        let cache: RefCache = Arc::new(RepoRefCache::default());
+        cache.retry.lock().unknown_refs.insert("m".into());
+        let (done, stop, hit) = (Tok::new(), Tok::new(), Arc::new(tokio::sync::Notify::new()));
+        done.cancel();
+        let h2 = Arc::clone(&hit);
+        let blk = move || {
+            let h = Arc::clone(&h2);
+            async move {
+                h.notify_one();
+                std::future::pending::<Option<Wake>>().await
+            }
+        };
+        let (c1, c2) = (Arc::clone(&cache), Arc::clone(&cache));
+        assert!(!spawn_unknown_ref_retry(c1, done, t0, || async { None }));
+        let ok = spawn_unknown_ref_retry(c2, stop.clone(), t0, blk);
+        assert!(ok);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        hit.notified().await;
+        stop.cancel();
+        wait_disarmed(&cache).await;
+        assert!(!cache.retry.lock().retry_armed);
+        cache.retry.lock().retry_armed = true;
+        drop(RetryGuard(Arc::clone(&cache), true));
+        assert!(!cache.retry.lock().retry_armed);
     }
 
     #[cfg(windows)]
