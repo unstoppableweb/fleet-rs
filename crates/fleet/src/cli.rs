@@ -2439,6 +2439,7 @@ pub(crate) enum SessionCommand {
     /// with the reason, when the session cannot be resumed. A running session
     /// is left as it is. (Sending a message to a stopped session does this too
     /// and runs the message as the turn.)
+    /// A person can also resume a failed session. --tree opens no failed session below it.
     Resume {
         /// Session id.
         session: String,

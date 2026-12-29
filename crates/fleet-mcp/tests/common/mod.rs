@@ -21,6 +21,7 @@ use self::test_tempdir as tempfile;
 use daemon_guard::HomeGuard;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use fleet_client::{Paths, SpawnOptions};
@@ -48,17 +49,17 @@ pub(crate) fn fleetd_bin() -> PathBuf {
     })
 }
 
-/// A data root whose daemon (started on demand by the MCP server) is killed
+/// A data root whose daemon (started on demand by the MCP server) is stopped
 /// when the test ends.
 pub(crate) struct Env {
     _daemon: HomeGuard,
-    pub(crate) dir: TempDir,
+    pub(crate) dir: Arc<TempDir>,
     pub(crate) paths: Paths,
 }
 
 impl Env {
     pub(crate) fn new() -> Self {
-        let dir = tempfile::Builder::new().prefix("fm").tempdir().unwrap();
+        let dir = Arc::new(tempfile::Builder::new().prefix("fm").tempdir().unwrap());
         let paths = Paths::new(dir.path().join("home"));
         std::fs::create_dir(&paths.home).unwrap();
         std::fs::write(
@@ -67,7 +68,7 @@ impl Env {
         )
         .unwrap();
         Self {
-            _daemon: HomeGuard::new(&paths.home),
+            _daemon: HomeGuard::new(&paths.home, dir.clone()),
             dir,
             paths,
         }

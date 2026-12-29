@@ -332,10 +332,13 @@ recipient: it is dropped from the recipient's next turn instead of delivered.
 
 When mail of `fleet_send_message` is accepted and then lost by a refusal, a stop, a failure, a
 closed tab, or a forced removal, a reuse or a detach of its worktree, your transcript gets one notice with its first words.
-`held_turn_not_sent`: the recipient did not get it. `delivery_unknown`: the recipient may have
-it, so do not repeat it blindly. Not every loss has a notice: a restart of Fleet loses
-mail that was held before the shutdown began, and a stored turn that the agent refuses can lose it
-too. No notice is no proof of a delivery.
+`held_turn_not_sent`: the recipient did not get it. Send it again only when the notice says that you can:
+a session that ended or was closed, or whose worktree is gone, takes no message.
+`delivery_unknown`: the recipient may have it, so do not repeat it blindly. A normal stop of Fleet ends all mail that waits: you get one notice
+for each of the two answers, with a line for each message, and no turn starts for it. After a restart,
+look at your transcript. Not every loss has a notice: a crash of Fleet has none, a stop has one second
+for all its notices, and a stored turn that the agent refuses can lose mail too. No notice is no proof
+of a delivery.
 
 **Lost messages.** You also read such a notice as one line. Lines that come close together make one
 turn if you are idle. There is no such turn after a turn that already began with a line, in plan

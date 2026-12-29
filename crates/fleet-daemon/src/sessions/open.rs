@@ -344,7 +344,8 @@ async fn open_session_inner(
 
     // 1. Record and announce `Starting` before any process exists.
     let previous = (!is_new).then(|| session.state.clone());
-    let was_stopped = previous == Some(SessionState::Stopped);
+    let was_failed = matches!(previous, Some(SessionState::Failed { .. }));
+    let was_stopped = was_failed || previous == Some(SessionState::Stopped);
     let reopen_guard = launch_guard.as_ref().filter(|_| !is_new);
     let writer_reopen = if !is_new && let Some(hooks) = env.hooks() {
         env.check_reopen_guard(reopen_guard).await?;
@@ -356,7 +357,9 @@ async fn open_session_inner(
         OnFailure::KeepExisting
     } else if guarded_new {
         OnFailure::GuardedNew
-    } else if !is_new && uses_acp_journal && resume.is_some() && handoff.is_none() && !is_fork {
+    } else if was_failed
+        || !is_new && uses_acp_journal && resume.is_some() && handoff.is_none() && !is_fork
+    {
         restore_prior_state(previous.clone(), on_failure)
     } else if was_stopped && reopen_guard.is_some() {
         OnFailure::Restop
@@ -424,7 +427,8 @@ async fn open_session_inner(
             &mut emitter,
             previous.clone(),
             is_new,
-            false,
+            // Stored as failed until it is open: a crash must not leave it parked.
+            was_failed,
         )
         .await
     {
@@ -530,7 +534,7 @@ async fn open_session_inner(
                 &env,
                 handoff.map_or(session, |_| starting.clone()),
                 emitter,
-                if !on_failure.needs_published_row() && (was_stopped || stopped) {
+                if !on_failure.needs_published_row() && !was_failed && (was_stopped || stopped) {
                     OnFailure::Restop
                 } else {
                     on_failure
@@ -1595,6 +1599,10 @@ async fn open_session_inner(
         } else {
             let _ = close.await;
         }
+    }
+    // What this open was in the way of asks again now, whoever still waits for the open.
+    if let Some(hooks) = env.hooks() {
+        hooks.claim_released(live.id);
     }
     Ok(Opened {
         live,

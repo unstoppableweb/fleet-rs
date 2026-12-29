@@ -2603,6 +2603,38 @@ pub fn is_reserved_device_name(name: &str) -> bool {
     false
 }
 
+/// Validates Windows path components before path normalization.
+pub fn check_plain_path_components(path: &Path) -> io::Result<()> {
+    use std::path::{Component as C, Prefix as P};
+    let m = "expected a local Windows path, not a URL";
+    let u = || io::Error::new(ErrorKind::InvalidInput, m);
+    if path.to_string_lossy().contains("://") {
+        return Err(u());
+    }
+    let mut verb = false;
+    for comp in path.components() {
+        let why = match comp {
+            C::Prefix(p) => {
+                let k = p.kind();
+                verb = matches!(k, P::Verbatim(_) | P::VerbatimUNC(..) | P::VerbatimDisk(_));
+                continue;
+            }
+            C::CurDir | C::ParentDir if verb => "Windows verbatim path contains relative segment",
+            C::Normal(seg) => match seg.to_string_lossy().as_ref() {
+                s if s.split_once(':').is_some_and(|(h, _)| h.contains('@')) => return Err(u()),
+                s if s.contains(':') => "Windows path component contains a colon",
+                s if s.ends_with(['.', ' ']) => "Windows path component ends with a dot or space",
+                s if is_reserved_device_name(s) => "Windows path contains a reserved device name",
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let msg = format!("{why}: {}", path.display());
+        return Err(io::Error::new(ErrorKind::InvalidInput, msg));
+    }
+    Ok(())
+}
+
 fn open_proc_query(pid: u32) -> io::Result<OwnedHandle> {
     // SAFETY: `OpenProcess` returns null or an owned handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
     let raw = unsafe { OpenProcess(0x1000, 0, pid) };
@@ -5159,5 +5191,21 @@ pub(crate) mod tests {
             prefix.strip_prefix(r"\\?\").unwrap_or(&prefix)
         ));
         assert_eq!(opened, expected_root);
+        let bads =
+            r"C:\w\repo.|C:\w\repo |C:\w\a:b|C:\w\CON|C:\w\nul.txt\x|\\?\C:\w\.\x|\\?\C:\w\..\x";
+        for b in bads.split('|') {
+            let e = check_plain_path_components(Path::new(b)).unwrap_err();
+            assert!(e.kind() == ErrorKind::InvalidInput && e.to_string().contains(b));
+        }
+        let urls = "file://token@host/share/repo?secret=1|https://user:pass@host/repo?k=v|git@host:org/repo";
+        let um = "expected a local Windows path, not a URL";
+        for u in urls.split('|') {
+            let e = check_plain_path_components(Path::new(u)).unwrap_err();
+            assert!(e.kind() == ErrorKind::InvalidInput && e.to_string() == um);
+        }
+        let oks = r"C:\w\repo|..\repo|.\repo|\\?\C:\w\repo|C:\work\a@b|work\a@b";
+        for ok in oks.split('|') {
+            assert!(check_plain_path_components(Path::new(ok)).is_ok(), "{ok}");
+        }
     }
 }

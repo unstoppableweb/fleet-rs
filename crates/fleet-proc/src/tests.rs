@@ -168,7 +168,12 @@ async fn ladder_escalates_to_sigkill_when_term_is_ignored() {
     // Let the shell install its trap before we start escalating.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let start = Instant::now();
-    let out = child.shutdown(quick_ladder()).await.unwrap();
+    let mut observations = 0;
+    let out = child
+        .shutdown_with(quick_ladder(), || observations += 1)
+        .await
+        .unwrap();
+    assert_eq!(observations, 2);
     assert_eq!(out.stage, ShutdownStage::Killed);
     assert_eq!(out.kind(), ExitKind::Signal(9));
     assert!(start.elapsed() < Duration::from_secs(4));
@@ -286,7 +291,10 @@ async fn shutdown_keeps_its_cause_when_the_gate_has_no_exit_evidence() {
             UNKNOWN_ONCE.set(true);
         }
         let ladder = quick_ladder().grace_term(Duration::from_secs(5));
-        let (outcome, ()) = tokio::join!(biased; child.shutdown(ladder), async { drop(input) });
+        let mut observed = false;
+        let stop = child.shutdown_with(ladder, || observed = true);
+        let (outcome, ()) = tokio::join!(biased; stop, async { drop(input) });
+        assert!(!observed);
         assert!(!UNKNOWN_ONCE.get());
         stages.push(outcome.unwrap().stage);
     }
@@ -671,6 +679,9 @@ async fn supervisor_records_children_in_orphan_registry() {
     assert_eq!(on_disk[0].pid, child.pid());
     assert_eq!(on_disk[0].pgid, child.pid());
     assert_eq!(on_disk[0].label, "sleep");
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(reg.path()).unwrap()).unwrap();
+    assert_ne!(raw["children"][0]["job_owned"], true);
     assert!(
         on_disk[0].start_time.is_some() || !cfg!(any(target_os = "linux", target_os = "macos"))
     );

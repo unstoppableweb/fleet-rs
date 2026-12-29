@@ -294,6 +294,11 @@ impl fmt::Display for ApprovalRow {
         let scope = &self.scope_label;
         let state = if self.enabled { "on" } else { "off" };
         let stamp = &self.approval.stamp;
+        let pending = if stamp.pending_from.is_some() {
+            ", pending"
+        } else {
+            ""
+        };
         let time = stamp
             .changed_at
             .map_or_else(|| "unknown time".to_owned(), Timestamp::utc);
@@ -307,7 +312,7 @@ impl fmt::Display for ApprovalRow {
         let new = if stamp.seen { "" } else { "new: " };
         write!(
             formatter,
-            "{new}{} ({}, {state}) · {scope} · {time} · {actor}{session} · {origin}",
+            "{new}{} ({}, {state}{pending}) · {scope} · {time} · {actor}{session} · {origin}",
             crate::source::clean_label_with_limit(&self.key.id, MAX_NAME_LEN),
             self.approval.mode.as_str()
         )

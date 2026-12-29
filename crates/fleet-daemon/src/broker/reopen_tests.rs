@@ -1833,7 +1833,7 @@ async fn mail_beside_a_saved_report_follows_the_dispatch_verdict() {
         assert!(accepted.is_some(), "{case}: the report keeps its way");
         if unknown {
             let text = format!(
-                "Message to {root} ({case}): The agent may have it. No answer came. Look at its chat first."
+                "Message to {root} ({case}): The agent may have it. It did not confirm it. Look into its chat before you send it again."
             );
             want.push((UNKNOWN.to_owned(), text));
         } else if case != "sent" {
@@ -1946,7 +1946,7 @@ async fn mail_in_a_turn_with_an_unknown_result_never_goes_again() {
 }
 
 fn unknown_mail_notice(to: SessionId, text: &str) -> (String, String) {
-    let end = "The agent may have it. No answer came. Look at its chat first.";
+    let end = "The agent may have it. It did not confirm it. Look into its chat before you send it again.";
     let text = format!("Message to {to} ({text}): {end}");
     ("delivery_unknown".to_owned(), text)
 }
@@ -2281,15 +2281,18 @@ async fn the_sender_of_lost_mail_is_told_once() {
         let mut queue = |part: &str, code: Option<&str>, floor: Option<PermissionMode>| {
             let text = format!("{case} {part} {}", "x".repeat(90));
             if let Some(code) = code {
-                let end = if code == LOST {
-                    "The agent did not get it. Its session ended, was closed or refused it. You can send it again."
-                } else {
-                    "The agent may have it. No answer came. Look at its chat first."
+                let end = match case {
+                    _ if code == UNKNOWN => {
+                        "may have it. It did not confirm it. Look into its chat before you send it again."
+                    }
+                    "worktree" => "did not get it. Its worktree is gone.",
+                    "report wait" | "stop" => "did not get it. Its session ended or was closed.",
+                    _ => "did not get it. Its session refused it. You can send it again.",
                 };
                 let words = &text[..80];
                 want.push((
                     code.to_owned(),
-                    format!("Message to {root} ({words}): {end}"),
+                    format!("Message to {root} ({words}): The agent {end}"),
                 ));
             }
             let authority = floor.map(|floor| QueuedAuthority {
@@ -2364,7 +2367,7 @@ async fn all_mail_notices(rig: &Rig, sender: SessionId) -> Vec<(String, String)>
         text: "last loss".into(),
         authority: None,
     };
-    rig.inner().tell_senders(root, vec![(last, false)]);
+    rig.inner().tell_senders(root, vec![(last, false)], "");
     let codes = ["held_turn_not_sent", "delivery_unknown"];
     let mut told = wait_for("the last notice of the sender", || async {
         let told = stored_notices(rig, sender, &codes).await;
@@ -2750,7 +2753,7 @@ async fn a_held_message_that_is_refused_after_its_commit_is_told_to_its_sender()
         .submit_send(
             &sender,
             root,
-            TurnInput::text(format!("first words of the message {secret}")),
+            TurnInput::text(format!("first words of the message {secret} and its end")),
             fleet_protocol::request::SendOptions::default(),
             None,
             (HoldPolicy::NextTurn, None),
@@ -2775,6 +2778,7 @@ async fn a_held_message_that_is_refused_after_its_commit_is_told_to_its_sender()
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains(&lost.to_string()) && told[0].contains("first words of the message"));
     assert!(!told[0].contains(&secret[..40]), "{told:?}");
+    assert!(!told[0].contains("its end"), "{told:?}");
     assert!(attempts.try_recv().is_err(), "nothing went to the agent");
     rig.kernel.shutdown().await;
 }
@@ -3793,7 +3797,7 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
         };
         assert_eq!(rejected.code, ErrorCode::Conflict);
         assert!(rejected.message.contains("whether the last message in this session was delivered"));
-        assert!(rejected.message.contains("or send your message again"));
+        assert!(rejected.message.contains("then resume it."));
         assert_eq!(snapshot().await.unwrap(), Some(unresolved));
         assert_eq!(rig.kernel.broker.tree_stats(root).active, 0);
         assert!(matches!(rig.kernel.handle(&ctx, RequestBody::StopSession { id: child, scope: StopScope::Session }).await.unwrap(), ResponseBody::Ok));
@@ -3970,7 +3974,7 @@ async fn an_old_program_holds_back_a_stop_until_it_ends() {
     let refused = ask_as_person(&rig, message_to(child)).await.unwrap_err();
     let text = refused.message;
     assert!(text.contains("stop this session"), "{text}");
-    assert!(text.contains("send your message again"), "{text}");
+    assert!(text.contains("then resume it."), "{text}");
     assert!(sends.try_recv().is_err(), "a turn began beside the program");
     // The agent ends, and a program that it started runs on. The session is failed.
     let mut started = OldProgram::start(program.0.id());
@@ -3979,13 +3983,17 @@ async fn an_old_program_holds_back_a_stop_until_it_ends() {
     let save = |row| store.write(fleet_store::WriteCmd::UpsertSession(row));
     let (stopped, reason) = (row.clone(), "synthetic".into());
     row.state = SessionState::Failed { reason };
-    save(row).await.unwrap();
-    let refused = ask_as_person(&rig, stop_of(child)).await.unwrap_err();
     let named = format!("(started by {agent}, process {})", started.0.id());
-    let text = refused.message;
-    assert!(text.starts_with("The session has failed."), "{text}");
-    assert!(text.contains(&named), "{text}");
-    assert!(text.ends_with("and start a new one to go on."), "{text}");
+    let known = (row.native.id.take(), "and resume it.");
+    for (native, next) in [(None, "and start a new one to go on."), known] {
+        row.native.id = native;
+        save(row.clone()).await.unwrap();
+        let refused = ask_as_person(&rig, stop_of(child)).await.unwrap_err();
+        let text = refused.message;
+        assert!(text.starts_with("The session has failed."), "{text}");
+        assert!(text.contains(&named), "{text}");
+        assert!(text.ends_with(next), "{text}");
+    }
     assert_eq!(retry_owner(&rig, child).await, before);
     save(stopped).await.unwrap();
     started.end();
@@ -6192,8 +6200,23 @@ async fn the_worktree_goes(way: &str) {
         row.state = fleet_core::model::WorktreeState::Removing { op };
         let write = fleet_store::WriteCmd::UpsertWorktree(row);
         rig.kernel.deps.store.write(write).await.unwrap();
-        Box::pin(rig.restart()).await;
+        Box::pin(rig.kernel.shutdown()).await;
+        let probe = Arc::clone(&rig.probe);
+        let open = Kernel::open_with_deferred_worktrees(
+            Paths::new(&rig.home),
+            DaemonConfig {
+                limits: rig.limits.into(),
+                fetch_interval: Duration::from_hours(24),
+                ..DaemonConfig::default()
+            },
+            DriverRegistry::new().with(probe),
+            Supervisor::new(),
+            Arc::default(),
+        );
+        rig.kernel = Box::pin(open).await.unwrap();
+        // The recovery begins with `start`, so it always finds the lock taken.
         let (order, waits) = rig.kernel.worktrees.hold_order(project).await;
+        rig.kernel.worktrees.start();
         wait_for("the recovery", async || waits().then_some(())).await;
         guarded_mail(&rig, to, sender, "held note");
         drop(order);
@@ -7892,10 +7915,9 @@ async fn assert_tree_stop_reason(refuse: bool) {
     let expected = if refuse {
         let error = result.unwrap_err();
         assert_eq!(error.code, fleet_protocol::ErrorCode::Unavailable);
-        assert_eq!(
-            error.message,
-            "a descendant could not be stopped: close not accepted"
-        );
+        let left = format!("1 of the tree did not stop ({child})");
+        let text = format!("{left}, the others are stopped: close not accepted");
+        assert_eq!(error.message, text);
         assert!(matches!(
             rig.state(child).await,
             SessionState::Running { .. }
@@ -9084,7 +9106,8 @@ async fn stop_tree_with_rowless_launch(
     if let Some(plain) = plain {
         plain.await.unwrap().unwrap();
     }
-    assert_eq!(token.is_cancelled(), !force);
+    // A forced close can fail, so it ends no start while it runs. Now the root is closed.
+    assert!(token.is_cancelled());
     if !during_join {
         complete_launch.await;
     }
@@ -9159,8 +9182,7 @@ async fn assert_live_rowless_launch_receipt(end: RowlessLaunchEnd) {
             assert!(launch.await.unwrap().is_error);
             finished.await.unwrap();
         };
-        let force = matches!(end, RowlessLaunchEnd::JoinForce);
-        let failed = matches!(end, RowlessLaunchEnd::Failure) || force;
+        let failed = matches!(end, RowlessLaunchEnd::Failure);
         if matches!(end, RowlessLaunchEnd::Failure) {
             let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
             db.execute_batch(
@@ -13913,6 +13935,126 @@ async fn stop_with_a_launched_message(stop: QueuedStop) {
     .unwrap();
 }
 
+/// A start without a row and a message in the queue are there before the refusal. Both go on.
+#[tokio::test]
+async fn cutover_refused_tree_stop_leaves_the_work_that_waits() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let waiting = rig.idle_waiting_delegate(root).await;
+        let inner = rig.inner();
+        let (granted, start) = inner.gates.launch_granted.arm(root);
+        let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+        let args = json!({"prompt": "goes on", "agent": LONG});
+        let call = tokio::spawn(async move { host.call(ctx, "fleet_delegate", args).await });
+        let child = granted.await.unwrap();
+        let message = json!({"delegate": waiting, "message": "goes later"});
+        rig.tool(root, "fleet_delegate_message", message).await;
+        let (ctx, scope) = (RequestCtx::internal(), StopScope::Tree);
+        let caller = crate::ctx::Caller::Unverified {
+            conflicting_session_evidence: true,
+        };
+        let stop = RequestBody::StopSession { id: root, scope };
+        let stop = (rig.kernel).handle_with_create_id(&ctx, stop, None, Some(&caller), None);
+        let error = Box::pin(stop).await.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Unauthorized);
+        {
+            let state = inner.state.lock();
+            assert_eq!(state.trees[&root].queue.len(), 1);
+            assert!(!state.trees[&root].spawning[&child].cancel.is_cancelled());
+        }
+        start.send(()).unwrap();
+        let started = call.await.unwrap();
+        assert!(!started.is_error, "{}", started.text);
+        let busy = async || rig.state(child).await.is_busy().then_some(());
+        wait_for("the start to run", busy).await;
+        rig.finish(root, child).await;
+        wait_for("the message to go", || async {
+            let texts = rig.user_texts(waiting).await.concat();
+            texts.contains("goes later").then_some(())
+        })
+        .await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
+/// The start has no row yet, and is in a worktree of its own. It goes on before the tree is read
+/// again, or after the stop. `force`: the stop joins the forced close of the root's worktree.
+#[tokio::test]
+async fn cutover_tree_stop_ends_a_start_that_began_while_its_root_closed() {
+    for case @ (before, force) in [(false, true), (true, false), (false, false)] {
+        Box::pin(tokio::time::timeout(WAIT, async {
+            let rig = Rig::with_policy(quiet(), None, false).await;
+            let kind = [HarnessKind::Fake, HarnessKind::Acp][usize::from(force)];
+            let root = rig.root_with_harness(kind, "fake:chunks=1").await;
+            enable_cutover(&rig).await;
+            let inner = rig.inner();
+            let sessions = Arc::clone(&rig.kernel.sessions);
+            let (other, worktree) = (Arc::clone(&sessions), rig.worktree);
+            let pauses = rig.kernel.sessions.close_pauses();
+            let (granted, launch) = inner.gates.launch_granted.arm(root);
+            let (closing, close) = pauses.close_accepted.arm(root);
+            let (closed, read) = pauses.tree_stop.arm(root);
+            let (seen, go) = pauses.observed.arm(root);
+            let stop = async move { sessions.stop_scoped(root, StopScope::Tree).await };
+            let stop = tokio::spawn(stop);
+            seen.await.unwrap();
+            let go = force.then_some(go);
+            if force {
+                tokio::spawn(async move { other.stop_in_worktree(worktree).await });
+            }
+            closing.await.unwrap();
+            drop(go);
+            let host = rig.kernel.broker.tool_host(root);
+            let args = json!({"prompt": "late", "agent": LONG, "worktree": "new"});
+            let ctx = ToolCallCtx::default();
+            let call = tokio::spawn(async move { host.call(ctx, "fleet_delegate", args).await });
+            let child = granted.await.unwrap();
+            let (rowless, start) = pauses.tree_stop.arm(child);
+            launch.send(()).unwrap();
+            rowless.await.unwrap();
+            close.send(()).unwrap();
+            closed.await.unwrap();
+            let start = async {
+                start.send(()).unwrap();
+                assert!(call.await.unwrap().is_error);
+                wait_for("the start to end", || async {
+                    let state = inner.state.lock();
+                    let tree = state.trees.get(&root);
+                    tree.is_none_or(|tree| !tree.spawning.contains_key(&child))
+                        .then_some(())
+                })
+                .await;
+            };
+            let stop = async {
+                read.send(()).unwrap();
+                stop.await.unwrap().unwrap();
+            };
+            if before {
+                start.await;
+                stop.await;
+            } else {
+                stop.await;
+                start.await;
+            }
+            let row = rig.kernel.sessions.get_optional(child).await.unwrap();
+            assert!(row.is_none_or(|row| !row.state.is_live()), "{case:?}");
+            let read = settled_record(&rig, root, child).await;
+            assert_eq!(read.status, DelegationStatus::Stopped, "{case:?}");
+            rig.kernel.shutdown().await;
+        }))
+        .await
+        .unwrap();
+    }
+}
+
 /// The reopen that carries the message waits for a live session.
 #[tokio::test]
 async fn cutover_stop_names_a_message_that_waits_for_a_live_session() {
@@ -14177,8 +14319,8 @@ async fn lose_message(rig: &Rig, from: SessionId, to: SessionId, text: &str) -> 
         text: text.into(),
         authority: None,
     };
-    rig.inner().tell_senders(to, vec![(mail, false)]);
-    let end = "The agent did not get it. Its session ended, was closed or refused it. You can send it again.";
+    rig.inner().tell_senders(to, vec![(mail, false)], "Lost.");
+    let end = "The agent did not get it. Lost.";
     let line = format!("Message to {to} ({text}): {end}");
     Box::pin(wait_for("the notice of the lost message", || async {
         let told = stored_notices(rig, from, &["held_turn_not_sent"]).await;
@@ -14766,6 +14908,9 @@ async fn a_lost_message_of_the_person_starts_no_turn() {
         ((chat, told) == (2, 1)).then_some(())
     }))
     .await;
+    let chat = stored_notices(&rig, busy, &codes).await;
+    assert!(chat[0].1.ends_with("\n\nfrom the person"), "{chat:?}");
+    assert!(!chat[1].1.contains("from an agent"), "{chat:?}");
     assert_eq!(rig.queued(busy).len(), 0, "the person has the notice");
     assert_eq!(rig.queued(sender).len(), 1);
 
@@ -21555,7 +21700,7 @@ async fn story_turn_over(rig: &Rig, tab: SessionId, turn: TurnId) {
 
 /// The result of a new helper, committed and queued for the tab.
 async fn story_report(rig: &Rig, tab: SessionId) -> fleet_store::broker_delivery::GenerationId {
-    let child = Box::pin(rig.root()).await;
+    let child = Box::pin(mail_step("a helper opens", rig.root())).await;
     let inner = rig.inner();
     let report = commit_test_report(inner, tab, child).await;
     rig.report(tab, child);
@@ -29381,7 +29526,7 @@ async fn check_timeout(rig: &Rig, root: SessionId, child: SessionId) {
         (!rig.inner().state.lock().runs.contains_key(&child)).then_some(())
     })
     .await;
-    let result = record(rig, root, child).await;
+    let result = settled_record(rig, root, child).await;
     assert_eq!(result.reason.as_deref(), Some("background_wait_timeout"));
     assert_eq!(result.results.len(), 1);
 }
@@ -30315,6 +30460,13 @@ async fn quiet_time_ends_run(rig: &Rig, child: SessionId, (before, over, look): 
     state.runs.get(&child).is_none_or(|run| run.settling)
 }
 
+/// An own turn that gave no answer gets no look, and the run goes on.
+async fn no_look(rig: &Rig, child: SessionId) {
+    advance_retry_time(super::settle::OWN_TURN_QUIET).await;
+    let state = rig.inner().state.lock();
+    assert!(state.runs[&child].owed.is_none() && !state.runs[&child].settling);
+}
+
 async fn assert_one_result(rig: &Rig, root: SessionId, child: SessionId, answer: &str) {
     let results = settled_record(rig, root, child).await.results;
     assert_eq!((results.len(), &*results[0].excerpt), (1, answer));
@@ -30342,10 +30494,10 @@ async fn the_last_own_turn_closes_the_run_after_the_quiet_time() {
         message: "usage limit".into(),
         retryable: false,
     };
-    let quiet = end_own_turn(&rig, child, "half", limit).await;
+    drop(end_own_turn(&rig, child, "half", limit).await);
     let limited = rig.kernel.sessions.idle_mail_actor(child, true);
     assert!(limited.is_none(), "the session waits at its limit");
-    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+    no_look(&rig, child).await;
     let quiet = own_turn(&rig, child, "half").await;
     mark_ending(&rig, child, true);
     quiet_time_ends_run(&rig, child, quiet).await;
@@ -30403,7 +30555,11 @@ async fn an_own_turn_with_a_job_listed_starts_the_hour_again() {
         let epoch = || rig.inner().state.lock().runs[&child].background_epoch;
         let first = epoch();
         let quiet = end_own_turn(&rig, child, "the job goes on", outcome).await;
-        assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+        if again {
+            assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+        } else {
+            no_look(&rig, child).await;
+        }
         assert_eq!(epoch() != first, again);
         expire_background(&rig, child);
         check_timeout(&rig, root, child).await;
@@ -30522,7 +30678,11 @@ async fn refused_end(case: &str) {
     if case == "a next turn" {
         native_start(&rig, child).await;
     }
-    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+    if case == "a limit" {
+        no_look(&rig, child).await;
+    } else {
+        assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+    }
     assert_eq!(hour() != before, case == "a job");
     if case == "a limit" {
         expire_background(&rig, child);
@@ -30596,12 +30756,271 @@ async fn an_old_mark_from_the_future_does_not_refuse_the_end() {
     rig.kernel.shutdown().await;
 }
 
+/// The running turn of the agent leaves a job.
+async fn leave_a_job(rig: &Rig, child: SessionId) {
+    use fleet_core::background::{BackgroundKind, BackgroundTask};
+
+    let tasks = vec![BackgroundTask::new("new", BackgroundKind::Shell, "new")];
+    let truncated = false;
+    let work = HarnessEvent::BackgroundWork { tasks, truncated };
+    rig.probe.sink(child).send(work).await.unwrap();
+}
+
+/// An end is on its way, a turn of the agent leaves a job, and the store refuses that end. When the
+/// job leaves, a next turn can follow. A wait for a retry has no end on its way: it holds nothing.
+#[tokio::test]
+async fn a_session_stays_after_a_job_only_for_a_refused_end() {
+    for refused in [true, false] {
+        let (rig, mut attempts) = retry_rig_with_option(2, false).await;
+        let inner = rig.inner();
+        let child = if refused {
+            let root = rig.root().await;
+            start_background_with(&rig, root, "fake:chunks=1,steer=1").await
+        } else {
+            capacity_delegate(&rig, &mut attempts, None, None).await.1
+        };
+        let (_, write) = inner.persist.before_settle.arm(child);
+        if refused {
+            clear_background(&rig, child).await;
+            let quiet = own_turn(&rig, child, "half").await;
+            assert!(quiet_time_ends_run(&rig, child, quiet).await);
+        }
+        native_start(&rig, child).await;
+        leave_a_job(&rig, child).await;
+        let _quiet = own_turn(&rig, child, "own answer").await;
+        let _look = inner.gates.own_turn_asks.arm(child);
+        write.send(()).unwrap();
+        let waits = async || (!inner.state.lock().runs[&child].settling).then_some(());
+        wait_for("the run waits again", waits).await;
+        clear_background(&rig, child).await;
+        let parked = rig.kernel.sessions.park(child).await;
+        assert_eq!(parked.is_err(), refused, "{parked:?}");
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The hour runs out, or its check has begun, when the session closes or opens. Then the check goes
+/// on, and the wait fails. An old answer does not close the run, and a cut turn goes first. An own
+/// turn that ends with an answer meanwhile closes the run.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn an_hour_that_meets_a_close_or_an_open_fails_the_wait() {
+    for case in [
+        "left", "undone", "whole", "refused", "parked", "slow", "broken", "failed", "answer", "cut",
+    ] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(hour_meets_a_close_or_an_open(case))).await;
+    }
+}
+
+#[cfg(feature = "test-support")]
+async fn hour_meets_a_close_or_an_open(case: &str) {
+    let (rig, root, child) = job_over(2).await;
+    let ctx = RequestCtx::internal();
+    let_park(&rig, child).await;
+    let (sessions, gates) = (&rig.kernel.sessions, &rig.inner().gates);
+    let check = async || {
+        let (checked, _) = gates.background_checked.arm(child);
+        expire_background(&rig, child);
+        mail_step("the check of the hour", checked).await.unwrap();
+    };
+    match case {
+        "left" => {
+            // The caller of a resume leaves while the program starts. The open goes on.
+            sessions.park(child).await.unwrap();
+            let (opens, open) = rig.probe.opening.arm(child);
+            tokio::select! {
+                _ = sessions.resume(&ctx, child, StopScope::Session) => panic!("no start"),
+                opens = mail_step("the start", opens) => opens.unwrap(),
+            }
+            check().await;
+            open.send(()).unwrap();
+        }
+        "undone" => {
+            // The turn of a message that opens it is refused. An own turn ends before the undo.
+            sessions.park(child).await.unwrap();
+            let (opens, open) = rig.probe.opening.arm(child);
+            let (first, dispatch) = sessions.before_first_turn_dispatch().arm(child);
+            let (undo, restore) = gates.wake_probing.arm(child);
+            let sent = retry_person_send(&rig, child);
+            mail_step("the start", opens).await.unwrap();
+            check().await;
+            open.send(()).unwrap();
+            mail_step("the first turn", first).await.unwrap();
+            crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
+            dispatch.send(()).unwrap();
+            mail_step("the undo", undo).await.unwrap();
+            drop(own_turn(&rig, child, "own answer").await);
+            restore.send(()).unwrap();
+            assert!(sent.await.unwrap().is_err());
+        }
+        "refused" => {
+            // An agent writes, and its access ends before the session has its new life.
+            sessions.park(child).await.unwrap();
+            let (starting, start) = sessions.starting_gate().arm(child);
+            let (undo, store) = super::continuation::BEFORE_REOPEN_ABORT.arm(child);
+            let access = Arc::new(AtomicUsize::new(1));
+            let left = Arc::clone(&access);
+            let guard: crate::reach::SendGuard = Arc::new(move || {
+                let left = left.load(Ordering::Relaxed) == 1;
+                let no = || crate::error::ServiceError::conflict("no access");
+                Box::pin(async move { left.then_some(()).ok_or_else(no) })
+            });
+            let from = fleet_core::event::Provenance::Agent { from: root };
+            let text = TurnInput::text("next");
+            let send = sessions.send_turn_as_guarded(&ctx, child, text, from, Some(guard));
+            let hour = async {
+                mail_step("the start", starting).await.unwrap();
+                check().await;
+                let (claim, _) = gates.background_checked.arm(child);
+                access.store(0, Ordering::Relaxed);
+                start.send(()).unwrap();
+                mail_step("the undo", undo).await.unwrap();
+                mail_step("the claim ends before it", claim).await.unwrap();
+                store.send(()).unwrap();
+            };
+            let error = tokio::join!(send, hour).0.unwrap_err();
+            assert!(error.message.contains("no access"), "{error:?}");
+        }
+        "parked" | "whole" => {
+            let (read, go_on) = gates.background_observed.arm(child);
+            expire_background(&rig, child);
+            mail_step("the check reads", read).await.unwrap();
+            if case == "parked" {
+                sessions.park(child).await.unwrap();
+            } else {
+                drop(own_turn(&rig, child, "own answer").await);
+            }
+            go_on.send(()).unwrap();
+        }
+        "slow" | "broken" | "failed" => {
+            sessions.park(child).await.unwrap();
+            let (opens, open) = rig.probe.opening.arm(child);
+            let hour = async {
+                mail_step("the start", opens).await.unwrap();
+                check().await;
+                open.send(()).unwrap();
+            };
+            *rig.probe.fail_open.lock() = (case != "slow").then_some(child);
+            if case == "slow" || case == "broken" {
+                let resume = sessions.resume(&ctx, child, StopScope::Session);
+                let error = tokio::join!(resume, hour).0.err();
+                let why = |error: crate::error::ServiceError| error.message.contains("open failed");
+                assert_eq!(error.map(why), (case == "broken").then_some(true));
+            } else {
+                let (sent, ()) = tokio::join!(retry_person_send(&rig, child), hour);
+                assert!(sent.unwrap().is_err());
+            }
+        }
+        "answer" => {
+            // With this probe a harness that opens from now on waits in its close.
+            rig.probe.close_refusal.get_or_init(Arc::default);
+            sessions.park(child).await.unwrap();
+            rig.resume(child).await;
+            let (closing, close) = rig.probe.close_without_exit.arm(child);
+            let turn = async {
+                mail_step("the close", closing).await.unwrap();
+                let turn = native_start(&rig, child).await;
+                check().await;
+                say(&rig, child, turn, &TEXTS[..1]).await;
+                native_end(&rig, child, turn).await;
+                close.send(()).unwrap();
+            };
+            tokio::join!(sessions.park(child), turn).0.unwrap();
+        }
+        _ => {
+            native_start(&rig, child).await;
+            check().await;
+            let (_, end) = gates.end.arm(child);
+            let (mut again, _) = gates.background_checked.arm(child);
+            let exit = HarnessEvent::Exited { error: None };
+            rig.probe.sink(child).send(exit).await.unwrap();
+            let early = tokio::time::timeout(Duration::from_millis(500), &mut again).await;
+            assert!(early.is_err(), "the end of the session goes first");
+            end.send(()).unwrap();
+            let result = settled_record(&rig, root, child).await;
+            assert_eq!(result.reason.as_deref(), Some("interrupted"));
+            return rig.kernel.shutdown().await;
+        }
+    }
+    if case == "undone" || case == "whole" {
+        assert_one_result(&rig, root, child, "own answer").await;
+    } else {
+        check_timeout(&rig, root, child).await;
+    }
+    drain_broker_events(rig.inner()).await;
+    assert_eq!(record(&rig, root, child).await.results.len(), 1);
+    rig.kernel.shutdown().await;
+}
+
+/// An own turn ends with a job listed while the check runs. It gets one look, for a new hour.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn one_answer_gets_one_look() {
+    let (rig, root, child) = job_over(2).await;
+    let gates = &rig.inner().gates;
+    let (read, go_on) = gates.background_observed.arm(child);
+    let (checked, _) = gates.background_checked.arm(child);
+    expire_background(&rig, child);
+    mail_step("the check reads", read).await.unwrap();
+    native_start(&rig, child).await;
+    leave_a_job(&rig, child).await;
+    let (_, over, look) = own_turn(&rig, child, "half").await;
+    advance_retry_time(Duration::from_secs(2)).await; // A look of the check comes later.
+    go_on.send(()).unwrap();
+    mail_step("the check leaves", checked).await.unwrap();
+    advance_retry_time(Duration::from_secs(3)).await;
+    mail_step("the look", over).await.unwrap();
+    let (mut second, _) = gates.own_turn_asks.arm(child);
+    let (acted, _) = gates.own_turn_checked.arm(child);
+    look.send(()).unwrap();
+    mail_step("the new hour", acted).await.unwrap();
+    clear_background(&rig, child).await;
+    advance_retry_time(super::settle::OWN_TURN_QUIET).await;
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut second).await;
+    assert!(early.is_err(), "a second look for one answer");
+    // A turn of the run comes before the look: its answer takes the place of the own one.
+    let quiet = own_turn(&rig, child, "half").await;
+    follow_up(&rig, root, child, "!background shell job").await;
+    owned_wait(&rig, child).await;
+    clear_background(&rig, child).await;
+    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+    let quiet = own_turn(&rig, child, "own answer").await;
+    assert!(quiet_time_ends_run(&rig, child, quiet).await);
+    assert_one_result(&rig, root, child, "own answer").await;
+    rig.kernel.shutdown().await;
+}
+
+/// The look meets the start of a message, which is undone. It comes again before the hour is over.
+#[tokio::test]
+async fn a_look_that_meets_a_start_comes_again() {
+    let (rig, root, child) = job_over(2).await;
+    let gates = &rig.inner().gates;
+    let quiet = own_turn(&rig, child, "own answer").await;
+    let (claimed, send) = gates.person_wake_claimed.arm(child);
+    let sent = retry_person_send(&rig, child);
+    mail_step("the message", claimed).await.unwrap();
+    assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+    let (over, look) = gates.own_turn_asks.arm(child);
+    let quiet = (tokio::time::Instant::now(), over, look);
+    crate::sessions::FAIL_INPUT_OWNER_READ.arm(child);
+    send.send(()).unwrap();
+    assert!(sent.await.unwrap().is_err());
+    wait_for_wake_restore(rig.inner(), child).await;
+    assert!(quiet_time_ends_run(&rig, child, quiet).await);
+    assert_one_result(&rig, root, child, "own answer").await;
+    rig.kernel.shutdown().await;
+}
+
 /// The hour runs out in a turn of the agent. A completed turn gets its look first: it closes the
 /// run or starts the hour again. Only when something else is open, the wait fails then.
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn the_look_goes_before_an_hour_that_ran_out_in_a_turn() {
-    for case in ["done", "a job", "a helper", "failed", "parked", "opened"] {
+    for case in [
+        "no close", "met", "inside", "slot", "claimed", "done", "a job", "a helper", "failed",
+        "parked", "opened",
+    ] {
         eprintln!("case: {case}");
         mail_step(case, Box::pin(hour_over_in_a_turn(case))).await;
     }
@@ -30609,13 +31028,19 @@ async fn the_look_goes_before_an_hour_that_ran_out_in_a_turn() {
 
 #[cfg(feature = "test-support")]
 async fn hour_over_in_a_turn(case: &str) {
-    use fleet_core::background::{BackgroundKind, BackgroundTask};
     use fleet_core::event::TurnOutcome::{Completed, Interrupted};
 
     use super::state::ExpiryPhase;
 
     let (rig, root, child) = job_over(2).await;
-    let inner = rig.inner();
+    let (inner, sessions) = (rig.inner(), &rig.kernel.sessions);
+    if case == "no close" {
+        // With this probe a harness that opens from now on can refuse its close.
+        rig.probe.close_refusal.get_or_init(Arc::default);
+        let_park(&rig, child).await;
+        sessions.park(child).await.unwrap();
+        rig.resume(child).await;
+    }
     native_start(&rig, child).await;
     let (checked, _) = inner.gates.background_checked.arm(child);
     expire_background(&rig, child);
@@ -30624,10 +31049,7 @@ async fn hour_over_in_a_turn(case: &str) {
     let phase = || phase(&inner.state.lock().runs[&child]);
     assert!(matches!(phase(), Some(ExpiryPhase::Deferred)));
     if case == "a job" {
-        let tasks = vec![BackgroundTask::new("new", BackgroundKind::Shell, "new")];
-        let truncated = false;
-        let work = HarnessEvent::BackgroundWork { tasks, truncated };
-        rig.probe.sink(child).send(work).await.unwrap();
+        leave_a_job(&rig, child).await;
     } else if case == "a helper" {
         rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
     }
@@ -30637,8 +31059,86 @@ async fn hour_over_in_a_turn(case: &str) {
         Completed
     };
     let quiet = end_own_turn(&rig, child, "own answer", outcome).await;
-    if case == "parked" || case == "opened" {
-        rig.kernel.sessions.park(child).await.unwrap();
+    if case == "slot" {
+        // The store has undone a start. The slot goes back to the run only after the look.
+        let slot = reserve_report_start(inner, root, child);
+        quiet_time_ends_run(&rig, child, quiet).await;
+        assert!(matches!(phase(), Some(ExpiryPhase::Deferred)), "a check");
+        inner.undo_wake_locked(&mut inner.state.lock(), child, slot);
+        assert_one_result(&rig, root, child, "own answer").await;
+        return rig.kernel.shutdown().await;
+    }
+    if case == "no close" {
+        // The look meets a close that the harness then refuses. Nothing else comes after it.
+        let (acts, act) = inner.gates.own_turn_acts.arm(child);
+        let (closing, close) = rig.probe.close_without_exit.arm(child);
+        *rig.probe.close_refusal.get().unwrap().lock() = Some(child);
+        let park = async {
+            mail_step("the look", acts).await.unwrap();
+            sessions.park(child).await
+        };
+        let start = async {
+            mail_step("the close", closing).await.unwrap();
+            act.send(()).unwrap();
+        };
+        let look = async {
+            assert!(!quiet_time_ends_run(&rig, child, quiet).await);
+            close.send(()).unwrap();
+        };
+        assert!(tokio::join!(park, start, look).0.is_err());
+        advance_retry_time(super::settle::OWN_TURN_QUIET).await;
+        assert_one_result(&rig, root, child, "own answer").await;
+        return rig.kernel.shutdown().await;
+    }
+    if !["done", "a job", "a helper", "failed"].contains(&case) {
+        sessions.park(child).await.unwrap();
+    }
+    if case == "inside" {
+        // The look acts inside a reopen. It starts no check: the end of that open asks again.
+        let (acts, act) = inner.gates.own_turn_acts.arm(child);
+        let (_read, _go_on) = inner.gates.background_observed.arm(child);
+        let (opens, open) = rig.probe.opening.arm(child);
+        let reopen = async {
+            mail_step("the look", acts).await.unwrap();
+            rig.resume(child).await;
+        };
+        let start = async {
+            mail_step("the start", opens).await.unwrap();
+            act.send(()).unwrap();
+        };
+        let look = async {
+            quiet_time_ends_run(&rig, child, quiet).await;
+            assert!(matches!(phase(), Some(ExpiryPhase::Deferred)), "a check");
+            open.send(()).unwrap();
+        };
+        tokio::join!(reopen, start, look);
+        assert_one_result(&rig, root, child, "own answer").await;
+        return rig.kernel.shutdown().await;
+    }
+    if ["claimed", "met"].contains(&case) {
+        // The look and the read of the check find a parked session.
+        let (read, go_on) = inner.gates.background_observed.arm(child);
+        quiet_time_ends_run(&rig, child, quiet).await;
+        mail_step("the check reads", read).await.unwrap();
+        if case == "met" {
+            // The whole reopen is over before the check goes on.
+            rig.resume(child).await;
+            go_on.send(()).unwrap();
+            assert_one_result(&rig, root, child, "own answer").await;
+            return rig.kernel.shutdown().await;
+        }
+        let (claimed, release) = crate::sessions::BEFORE_RESTORE_APPLY.arm(child);
+        let (checked, _) = inner.gates.background_checked.arm(child);
+        let check = async {
+            mail_step("the claim", claimed).await.unwrap();
+            go_on.send(()).unwrap();
+            mail_step("the check meets it", checked).await.unwrap();
+            release.send(()).unwrap();
+        };
+        let edit = sessions.update_with_pin(child, Some("new".into()), None, None, None, None);
+        tokio::join!(edit, check).0.unwrap();
+        check_timeout(&rig, root, child).await;
+        return rig.kernel.shutdown().await;
     }
     if case == "opened" {
         let (opens, open) = rig.probe.opening.arm(child);
@@ -30655,7 +31155,7 @@ async fn hour_over_in_a_turn(case: &str) {
         assert_one_result(&rig, root, child, "own answer").await;
         return rig.kernel.shutdown().await;
     }
-    let ends = quiet_time_ends_run(&rig, child, quiet).await;
+    let ends = case != "failed" && quiet_time_ends_run(&rig, child, quiet).await;
     match case {
         "done" => assert_one_result(&rig, root, child, "own answer").await,
         "parked" => {
@@ -35100,6 +35600,242 @@ async fn an_old_delivery_puts_back_no_report_that_the_next_life_used() {
     }
 }
 
+/// A stop and a reopen come after the last look of a delivery. The next life has the same report
+/// and a new one on their way when the old delivery wins. The person's message goes at once, with
+/// the new report only.
+#[tokio::test]
+async fn a_message_goes_with_the_new_report_after_two_deliveries_had_the_old_one() {
+    let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+    enable_cutover(&rig).await;
+    let tab = rig.root_with("fake:chunks=1000,interval_ms=100").await;
+    let old = story_report(&rig, tab).await;
+    let gates = &rig.inner().gates;
+    let deliver = || {
+        let inner = Arc::clone(rig.inner());
+        tokio::spawn(async move { inner.deliver_now(tab).await })
+    };
+    let (checked, go) = gates.send_checked.arm(tab);
+    let first = deliver();
+    mail_step("the last look of the first one", checked)
+        .await
+        .unwrap();
+    let stop = rig.kernel.sessions.stop(tab);
+    mail_step("the stop", stop).await.unwrap();
+    Box::pin(mail_step("the reopen", rig.resume(tab))).await;
+    let new = story_report(&rig, tab).await;
+    let (taken, go_too) = gates.send_checked.arm(tab);
+    let second = deliver();
+    mail_step("the last look of the second one", taken)
+        .await
+        .unwrap();
+    assert_eq!(rig.queued(tab), []);
+    go.send(()).unwrap();
+    let end = mail_step("the first one", first).await.unwrap();
+    assert_eq!(end, Some(Delivery::Delivered));
+    // The turn of the first one runs, so the second one puts both back.
+    go_too.send(()).unwrap();
+    let end = mail_step("the second one", second).await.unwrap();
+    assert_ne!(end, Some(Delivery::Delivered));
+    assert_eq!(rig.queued(tab), [old.child, new.child]);
+    let SessionState::Running { turn } = rig.state(tab).await else {
+        panic!("the first delivery must run");
+    };
+    let interrupt = rig.kernel.sessions.interrupt(tab);
+    mail_step("the interrupt", interrupt).await.unwrap();
+    rig.turn_ended(tab, turn).await;
+    rig.actor_idle(tab).await;
+    mail_step("the message", rig.send(tab, "a message")).await;
+    let store = &rig.kernel.deps.store;
+    let sent = accepted_test_report(store, new).await.unwrap();
+    assert_eq!(sent.reports, [new]);
+    assert_eq!(rig.queued(tab), []);
+    let texts = wait_for("the message in the transcript", || async {
+        let texts = rig.user_texts(tab).await;
+        (texts.len() == 2).then_some(texts)
+    })
+    .await;
+    assert!(texts[1].contains("a message") && texts[1].contains(&new.child.to_string()));
+    mail_step("the shutdown", rig.kernel.shutdown()).await;
+}
+
+/// The store refuses a message, because its batch has a report of another turn. The message goes
+/// again by itself: one time to the program, one line in the transcript. The queue goes on.
+#[tokio::test]
+async fn a_refused_message_goes_once_without_the_old_report() {
+    use fleet_core::event::Provenance::Human;
+
+    for with_new in [true, false] {
+        let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+        enable_cutover(&rig).await;
+        let (dispatch, mut sends) = tokio::sync::mpsc::unbounded_channel();
+        *rig.probe.dispatch.lock() = Some(dispatch);
+        let tab = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
+        let mut next = async || {
+            let start = retry_dispatch(&mut sends).await;
+            let text = dispatch_text(&start);
+            start.reply.send(Ok(())).unwrap();
+            rig.turn_ended(tab, start.turn).await;
+            rig.actor_idle(tab).await;
+            assert!(sends.try_recv().is_err(), "one time to the program");
+            text
+        };
+        let old = story_report(&rig, tab).await;
+        story_message(&rig, tab, Human);
+        assert!(next().await.contains(&old.child.to_string()));
+        rig.report(tab, old.child);
+        rig.inner().interest_changed(&rig.inner().state.lock(), tab);
+        let mut new = old;
+        if with_new {
+            new = story_report(&rig, tab).await;
+        }
+        let (refused, go) = rig.inner().gates.report_acceptance_refused.arm(tab);
+        story_message(&rig, tab, Human);
+        let reason = mail_step("the refusal of the store", refused).await;
+        assert_eq!(reason.unwrap(), fleet_store::broker_delivery::NOT_UNREAD);
+        go.send(()).unwrap();
+        let text = next().await;
+        assert!(text.contains("go on"), "{text}");
+        assert!(!text.contains(&old.child.to_string()), "{text}");
+        assert_eq!(text.contains(&new.child.to_string()), with_new, "{text}");
+        let texts = mail_step("the transcript", rig.user_texts(tab)).await;
+        assert_eq!(texts.len(), 2);
+        new = story_report(&rig, tab).await;
+        story_message(&rig, tab, Human);
+        assert!(next().await.contains(&new.child.to_string()));
+        mail_step("the shutdown", rig.kernel.shutdown()).await;
+    }
+}
+
+/// A refused message goes again only when no stop came after it and its sender still waits.
+#[tokio::test]
+async fn a_refused_message_does_not_pass_a_stop_or_outlive_its_sender() {
+    for case in ["stop", "stop and reopen", "sender gone"] {
+        eprintln!("{case}");
+        let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+        enable_cutover(&rig).await;
+        let (dispatch, mut sends) = tokio::sync::mpsc::unbounded_channel();
+        *rig.probe.dispatch.lock() = Some(dispatch);
+        let tab = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
+        let old = story_report(&rig, tab).await;
+        story_message(&rig, tab, fleet_core::event::Provenance::Human);
+        let first = retry_dispatch(&mut sends).await;
+        first.reply.send(Ok(())).unwrap();
+        rig.turn_ended(tab, first.turn).await;
+        rig.actor_idle(tab).await;
+        rig.report(tab, old.child);
+        rig.inner().interest_changed(&rig.inner().state.lock(), tab);
+        let (refused, go) = crate::sessions::BEFORE_RESEND.arm(tab);
+        let (ctx, input) = (RequestCtx::internal(), TurnInput::text("the old one"));
+        let sessions = &rig.kernel.sessions;
+        let message = Box::pin(sessions.send_turn(&ctx, tab, input));
+        let steps = async {
+            mail_step("the refusal", refused).await.unwrap();
+            if case == "sender gone" {
+                ctx.cancel.cancel();
+            } else {
+                mail_step("the stop", sessions.stop(tab)).await.unwrap();
+            }
+            if case == "stop and reopen" {
+                Box::pin(mail_step("the reopen", rig.resume(tab))).await;
+            }
+            go.send(()).unwrap();
+        };
+        let work = Box::pin(async { tokio::join!(mail_step("the answer", message), steps) });
+        let (answer, ()) = tokio::select! {
+            Some(_) = sends.recv() => panic!("{case}: the old message went to the program"),
+            done = work => done,
+        };
+        assert!(answer.unwrap_err().not_sent, "{case}");
+        let stopped = rig.state(tab).await == SessionState::Stopped;
+        assert_eq!(stopped, case == "stop", "{case}");
+        mail_step("the shutdown", rig.kernel.shutdown()).await;
+    }
+}
+
+/// Only what the store calls accepted leaves the queue. Without an answer all stay.
+#[tokio::test]
+async fn a_refused_message_keeps_each_report_that_is_not_accepted() {
+    let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let old = story_report(&rig, tab).await;
+    mail_step("the first message", rig.person_writes(tab, "first")).await;
+    let one = story_report(&rig, tab).await;
+    rig.report(tab, old.child);
+    let two = story_report(&rig, tab).await;
+    let send = async || {
+        let (ctx, input) = (RequestCtx::internal(), TurnInput::text("second"));
+        let sent = rig.kernel.sessions.send_turn(&ctx, tab, input);
+        mail_step("the answer to the message", sent).await
+    };
+    rig.inner().gates.accepted_read.arm(tab);
+    assert_eq!(
+        send().await.unwrap_err().message,
+        fleet_store::broker_delivery::NOT_UNREAD
+    );
+    assert_eq!(rig.queued(tab), [one.child, old.child, two.child]);
+    // The store has no report of this one.
+    let unknown = rig.root().await;
+    rig.report(tab, unknown);
+    assert_eq!(
+        send().await.unwrap_err().message,
+        fleet_store::broker_delivery::NOT_UNREAD
+    );
+    assert_eq!(rig.queued(tab), [one.child, two.child, unknown]);
+    mail_step("the shutdown", rig.kernel.shutdown()).await;
+}
+
+/// The same for a steer that the store does not reserve: the next one has the new report.
+#[tokio::test]
+async fn a_refused_steer_goes_again_without_the_old_report() {
+    let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+    enable_cutover(&rig).await;
+    let mut steers = rig.probe.gate_report_steers();
+    let agent = "fake:chunks=1,steer=1,report_steer_gate=1";
+    let tab = rig.root_with_harness(HarnessKind::Codex, agent).await;
+    let old = story_report(&rig, tab).await;
+    mail_step("the first message", rig.person_writes(tab, "first")).await;
+    mail_step("the native wait", rig.send_into_wait(tab, "!wait")).await;
+    rig.report(tab, old.child);
+    let new = story_report(&rig, tab).await;
+    let first = mail_step("the refused steer", rig.inner().deliver_now(tab)).await;
+    assert_eq!(first, Some(Delivery::Retry));
+    assert_eq!(rig.queued(tab), [new.child]);
+    let inner = Arc::clone(rig.inner());
+    tokio::spawn(async move { inner.deliver_now(tab).await });
+    let steer = mail_step("the second steer", steers.recv()).await;
+    steer.unwrap().reply.send(Ok(())).unwrap();
+    mail_step("the shutdown", rig.kernel.shutdown()).await;
+}
+
+/// The page of a reopen comes after a turn that had its report. Later reports still arrive.
+#[tokio::test]
+async fn a_late_page_of_a_reopen_blocks_no_later_report() {
+    let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let old = commit_test_report(rig.inner(), tab, rig.root().await).await;
+    let stop = rig.kernel.sessions.stop(tab);
+    mail_step("the stop", stop).await.unwrap();
+    let (loaded, go) = rig.inner().gates.load_read.arm(tab);
+    tokio::join!(mail_step("the reopen", rig.resume(tab)), async {
+        mail_step("the page of the reopen", loaded).await.unwrap();
+        pass_the_load_limit().await;
+    });
+    let late = rig.inner().reconcile_settlement_report(old, true);
+    mail_step("the late read", late).await;
+    mail_step("the first message", rig.person_writes(tab, "first")).await;
+    go.send(()).unwrap();
+    let over = || (!loads(&rig, tab)).then_some(());
+    wait_for("the end of the load", async || over()).await;
+    let new = story_report(&rig, tab).await;
+    mail_step("the second message", rig.person_writes(tab, "second")).await;
+    let taken = accepted_test_report(&rig.kernel.deps.store, new).await;
+    assert_eq!(taken.unwrap().reports, [new]);
+    assert_eq!(rig.mentions(tab, old.child).await, 1);
+    mail_step("the shutdown", rig.kernel.shutdown()).await;
+}
+
 /// The same for a delegate: a message of its parent meets the limit first.
 #[tokio::test]
 async fn a_report_does_not_go_out_at_a_limit_that_a_follow_up_met() {
@@ -36040,6 +36776,52 @@ async fn each_end_of_a_session_tells_who_wrote_to_it() {
         assert!(last.1.contains(&format!("({end})")), "{end}: {told:?}");
     }
     Box::pin(rig.kernel.shutdown()).await;
+}
+
+/// Messages wait when Fleet stops. Each sender is told one time, in one notice for each answer,
+/// also when the stop looks at a chat (`early`) before that chat ends.
+#[tokio::test]
+async fn a_stop_of_fleet_tells_who_wrote_to_a_session() {
+    const LOST: &str =
+        "The agent did not get it. Fleet stopped. Unless its session ended, you can send it again.";
+    const UNKNOWN: &str = "The agent may have it. It did not confirm it. Look into its chat before you send it again.";
+    let (start, id) = (tokio::time::Instant::now(), uuid::Uuid::now_v7());
+    let codes = ["held_turn_not_sent", "delivery_unknown"];
+    for early in [false, true] {
+        let mut rig = Box::pin(Rig::new()).await;
+        Box::pin(enable_cutover(&rig)).await;
+        let (sender, parked, claimed) = (rig.root().await, rig.root().await, rig.root().await);
+        // The stop parks a chat, but it ends one that cannot be resumed.
+        let ends = rig.root_with("fake:resume=0").await;
+        rig.kernel.sessions.park(parked).await.unwrap();
+        rig.kernel.sessions.park(claimed).await.unwrap();
+        let rows = [(parked, LOST), (ends, LOST), (claimed, UNKNOWN)];
+        for (to, _) in rows {
+            guarded_mail(&rig, to, sender, "note");
+        }
+        let actor = rig.kernel.sessions.mail_actor(sender).unwrap();
+        let token = rig.inner().state.lock().claim_mail(claimed, 1, false, None);
+        for step in [super::MailEvidence::Bind, super::MailEvidence::Submit(id)] {
+            let mut st = rig.inner().state.lock();
+            assert!(st.transition_mail(claimed, token.unwrap(), &actor, id, step));
+        }
+        if early {
+            rig.kernel.deps.shutdown.cancel();
+            rig.inner().tell_left_mail(start).await;
+            assert_eq!(rig.inner().left_mail.lock().len(), 2, "no wait");
+            let left = async || stored_notices(&rig, sender, &codes).await.get(1).cloned();
+            wait_for("both notices", left).await;
+        }
+        Box::pin(rig.restart()).await;
+        let told = stored_notices(&rig, sender, &codes).await;
+        assert_eq!(told.len(), 2, "early={early}: {told:?}");
+        let mut lines: Vec<_> = told.iter().flat_map(|(_, text)| text.lines()).collect();
+        let mut want = rows.map(|(to, end)| format!("Message to {to} (note): {end}"));
+        lines.sort_unstable();
+        want.sort();
+        assert_eq!(lines, want, "early={early}");
+        Box::pin(rig.kernel.shutdown()).await;
+    }
 }
 
 /// The user texts of `id` once one has `text`, which must be there one time.
@@ -37000,5 +37782,84 @@ async fn an_exit_in_a_start_tells_the_sender_and_the_session_goes_on() {
     let results = settled_record(&rig, from, child).await.results;
     let ends: Vec<_> = results.iter().map(|r| (r.generation, r.status)).collect();
     assert_eq!(ends[1..], [(2, DelegationStatus::Stopped)]);
+    rig.kernel.shutdown().await;
+}
+
+/// Fails `id` as an agent does that raises its own mode.
+async fn fail_session(rig: &Rig, id: SessionId) -> SessionState {
+    let raised = HarnessEvent::PermissionMode(fleet_core::model::PermissionMode::FullAccess);
+    rig.probe.sink(id).send(raised).await.unwrap();
+    wait_for("the session failed", || async {
+        let state = rig.state(id).await;
+        let ended = !rig.inner().sessions.is_live(id);
+        (ended && matches!(state, SessionState::Failed { .. })).then_some(state)
+    })
+    .await
+}
+
+async fn person_resumes(kernel: &Kernel, id: SessionId) -> crate::error::ServiceResult<()> {
+    let mut ctx = RequestCtx::internal();
+    ctx.caller = crate::ctx::Caller::Person;
+    let scope = StopScope::Session;
+    let resume = RequestBody::ResumeSession { id, scope };
+    Box::pin(kernel.handle(&ctx, resume)).await.map(drop)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_two_resumes_of_a_failed_parent_start_one_program_and_keep_its_report() {
+    let rig = Rig::new().await;
+    Box::pin(enable_cutover(&rig)).await;
+    let root = rig.root().await;
+    let child = rig.long_delegate(root).await;
+    let failed = fail_session(&rig, root).await;
+    let sessions = &rig.kernel.sessions;
+    let before = sessions.stats().resumes;
+    let (starting, start) = sessions.starting_gate().arm(root);
+    let (loading, load) = rig.kernel.broker.reopen_load_pause().arm(root);
+    let kernel = Arc::clone(&rig.kernel);
+    let first = tokio::spawn(async move { person_resumes(&kernel, root).await });
+    starting.await.unwrap();
+    // A crash of Fleet finds this row: not parked, so no agent can open it.
+    assert_eq!(rig.state(root).await, failed);
+    assert!(person_resumes(&rig.kernel, root).await.is_err());
+    start.send(()).unwrap();
+    loading.await.unwrap();
+    rig.finish(root, child).await;
+    assert_eq!(rig.inner().deliver_now(root).await, Some(Delivery::Held));
+    load.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    person_resumes(&rig.kernel, root).await.unwrap();
+    assert_eq!(sessions.stats().resumes, before + 1);
+    rig.person_writes(root, "what happened?").await;
+    rig.assert_report_leads_the_persons_turn(root, child).await;
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cutover_a_parent_goes_on_with_a_failed_delegate_that_a_person_opened() {
+    let rig = Rig::new().await;
+    Box::pin(enable_cutover(&rig)).await;
+    let root = rig.root().await;
+    let child = rig.long_delegate(root).await;
+    let failed = fail_session(&rig, child).await;
+    wait_for("the delegation settled", || async {
+        rig.delegation_settled(root, child).await.then_some(())
+    })
+    .await;
+    // A start that fails leaves it failed: parked would open it to agents.
+    *rig.probe.fail_open.lock() = Some(child);
+    assert!(person_resumes(&rig.kernel, child).await.is_err());
+    assert_eq!(rig.state(child).await, failed);
+    *rig.probe.fail_open.lock() = None;
+    person_resumes(&rig.kernel, child).await.unwrap();
+    // The tool answers before the turn starts. A long text keeps the turn running.
+    let args = json!({"delegate": child, "message": "x".repeat(400)});
+    let out = rig.tool(root, "fleet_delegate_message", args).await;
+    assert_eq!(out["generation"], 2, "{out}");
+    wait_for("the new turn runs", || async {
+        matches!(rig.state(child).await, SessionState::Running { .. }).then_some(())
+    })
+    .await;
+    rig.finish(root, child).await;
     rig.kernel.shutdown().await;
 }

@@ -2650,11 +2650,34 @@ async fn a_permission_refusal_does_not_delay_a_new_approval() {
     let calls = Calls::new();
     let ctx = rig.ctx();
     let call = rig.call(&ctx).await.unwrap();
+    let approval = &call.scope.approval;
+    let attempt = calls.workers.attempt(&approval.id, &approval.digest);
+    let held = calls
+        .workers
+        .start_for(Some(&attempt), &call.component, None)
+        .await
+        .unwrap();
+    let log = rig.dir.path().join("start.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(fs::File::create(&log).unwrap())
+        .finish();
+    test_tempdir::keep_log_lines();
+    let _capture = tracing::subscriber::set_default(subscriber);
+    let blocked = "previous extension worker still holds its slot";
+    let start = calls.workers.invoke(&rig.kernel, &ctx, call);
+    tokio::pin!(start);
+    tokio::select! {
+        () = async {
+            while !fs::read_to_string(&log).unwrap().contains(blocked) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {}
+        result = &mut start => panic!("start ended before the slot wait: {result:?}"),
+    }
     rig.withdraw().await;
-    assert_eq!(
-        calls.workers.invoke(&rig.kernel, &ctx, call).await,
-        denied(false)
-    );
+    assert_eq!(start.await, denied(false));
+    assert!(!rig.kernel.queue().backoff.blocked(&attempt));
+    held.stop().await;
     approve_again(&rig).await;
     calls.count(&rig, "1").await;
     rig.kernel.shutdown().await;

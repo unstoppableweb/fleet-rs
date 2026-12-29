@@ -96,7 +96,8 @@ impl Actor {
             let _ = reply.send(Err(ServiceError::conflict("background_wait_stale").into()));
             return;
         }
-        if !confirming && self.provider_turn.is_some() {
+        let again = (self.env.hooks()).is_some_and(|hooks| hooks.check_begins_again(self.id));
+        if !confirming && (again || self.provider_turn.is_some()) {
             let _ = reply.send(Err(ServiceError::conflict("background_wait_blocked").into()));
             return;
         }
