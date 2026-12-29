@@ -86,6 +86,8 @@ pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn
 const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
 const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
 const NOT_FINAL: &str = "It may be not final.\nRead it with fleet_delegate_output.";
+/// The two lines about the answer have this room in a [`MAX_RESULT_EXCERPT`].
+const ANSWER_LINES: usize = 192;
 const LAST_ANSWER: &str = "The delegate's last complete answer is";
 const LATER_TURN: &str = "The run failed after it: a later turn can be without an answer.\nRead it with fleet_delegate_output.";
 const CAPACITY_COUNT: &str = "5 retries; 6 tries";
@@ -406,7 +408,7 @@ impl Inner {
         let State { runs, away, .. } = &mut *st;
         let run = runs.get_mut(&ev.session)?;
         let completed = matches!(ev.outcome, TurnOutcome::Completed);
-        run.answer = ev.final_message.filter(|_| completed);
+        run.answer = (ev.final_message).filter(|_| completed && run.turn.is_some());
         let stamp = run.observed_turn().filter(|stamp| stamp.turn == ev.turn)?;
         if ev.background
             && !ev.closing
@@ -1144,6 +1146,7 @@ impl Inner {
             epoch,
             timer: timer.abort_handle(),
             phase: ExpiryPhase::Armed,
+            over: false,
             proof: run.owned_wait,
         });
     }
@@ -1380,11 +1383,16 @@ impl Inner {
         let quiet = tokio::time::sleep(OWN_TURN_QUIET);
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            let over = inner.deps.shutdown.run_until_cancelled(quiet).await;
+            let mut over = inner.deps.shutdown.run_until_cancelled(quiet).await;
             #[cfg(test)]
             let now = Some(tokio::time::Instant::now());
             #[cfg(test)]
             inner.gates.own_turn_asks.pause_with(child, now).await;
+            // A session that opens or closes is looked at when that is over.
+            while over.is_some() && inner.sessions.activity(child) == Activity::Settling {
+                let next = tokio::time::sleep(REPORT_READ_RETRY_MAX);
+                over = inner.deps.shutdown.run_until_cancelled(next).await;
+            }
             if let Some(item) = answer.filter(|_| over.is_some()) {
                 let text = inner.excerpt_of(child, item).await;
                 // The row reads idle before the hook of a next turn. The actor answers after it.
@@ -1403,9 +1411,7 @@ impl Inner {
                     && saved.status == DelegationStatus::Completed
                 {
                     (saved.item, saved.excerpt) = (Some(item), text);
-                    let timer = run.background_wait.take_if(|wait| {
-                        matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred)
-                    });
+                    let timer = (run.background_wait).take_if(|w| w.phase == ExpiryPhase::Armed);
                     if !own {
                         inner.reconcile_parent_wait_locked(&mut st, child);
                     } else if timer.is_some() {
@@ -1418,12 +1424,13 @@ impl Inner {
                 }
                 // The hour ran out in that turn, and the run is still open: now the hour counts.
                 if row.is_none_or(|row| !row.state.is_busy())
-                    && let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling)
+                    && let Some(run) = st.runs.get(&child)
                     && run.answer == Some(item)
-                    && let Some(wait) = &mut run.background_wait
-                    && let Some((proof, epoch)) = wait.notify_expiry()
+                    && let Some(wait) = run.background_wait.as_ref().filter(|wait| wait.over)
                 {
-                    inner.spawn_due(child, epoch, Some(proof));
+                    let (generation, epoch) = (run.rec.generation, wait.epoch);
+                    drop(st);
+                    inner.background_expired(child, generation, epoch);
                 }
             }
             #[cfg(test)]
@@ -2653,7 +2660,8 @@ impl Inner {
             && outcome.reason.as_deref() == Some("resume_failed")
         {
             let mut failed = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
-            failed.excerpt = steer::unresolved_detail(run.unresolved_delivery.iter().copied());
+            let ids = run.unresolved_delivery.iter().copied();
+            failed.excerpt = steer::unresolved_detail(ids, ANSWER_LINES);
             failed
         } else if outcome.status == DelegationStatus::Completed && !run.failed_reports.is_empty() {
             Outcome::new(DelegationStatus::Failed, Some("storage_error".into()))

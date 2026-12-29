@@ -318,13 +318,14 @@ fn reserve(conn: &Connection, id: Identity, batch: &[GenerationId]) -> Result<()
 }
 
 /// Formats the exact report keys for a failed wait. The inspection view keeps
-/// every key even when the settlement excerpt reaches its size limit.
-pub fn unresolved_detail(ids: impl IntoIterator<Item = (SessionId, u32)>) -> String {
+/// every key even when the settlement excerpt reaches its size limit. `kept` bytes stay free.
+pub fn unresolved_detail(ids: impl IntoIterator<Item = (SessionId, u32)>, kept: usize) -> String {
     const INSPECTION: &str = "See fleet_delegates status:delivery for the full list.";
+    let limit = fleet_core::model::MAX_RESULT_EXCERPT - kept;
     let mut detail = "Delivery unresolved; not retried. Exact IDs: ".to_owned();
     for (child, generation) in ids {
         let id = format!("{child} run {generation}; ");
-        if detail.len() + id.len() + INSPECTION.len() > fleet_core::model::MAX_RESULT_EXCERPT {
+        if detail.len() + id.len() + INSPECTION.len() > limit {
             break;
         }
         detail.push_str(&id);
@@ -356,7 +357,7 @@ pub(super) fn unresolved_for_run(
             |row| Ok((SessionId::from_uuid(row.get(0)?), row.get(1)?)),
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok((!ids.is_empty()).then(|| unresolved_detail(ids)))
+    Ok((!ids.is_empty()).then(|| unresolved_detail(ids, 0)))
 }
 
 fn require_phase(conn: &Connection, id: Identity, expected: &str) -> Result<()> {
