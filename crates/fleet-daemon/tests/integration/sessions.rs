@@ -18866,8 +18866,26 @@ mod leases {
             let parked = rig.remove(false).await.unwrap_err();
             assert!(parked.message.contains("in use"));
             assert!(nested.is_dir());
-            rig.kernel.sessions.stop(session).await.unwrap();
-            rig.wait_leases(0).await;
+            assert_eq!(rig.leases(), 1);
+            let sessions = &rig.kernel.sessions;
+            let (queued, release) = sessions.close_pauses().job_inspection.arm(session);
+            let person = RequestCtx::internal();
+            let list = rig.kernel.handle(&person, list_jobs(session));
+            let stop = async {
+                queued.await.unwrap();
+                sessions.stop(session).await.unwrap();
+            };
+            let resume = async {
+                rig.wait_leases(0).await;
+                release.send(()).unwrap();
+            };
+            let (listed, (), ()) =
+                tokio::time::timeout(WAIT, async { tokio::join!(list, stop, resume) })
+                    .await
+                    .unwrap();
+            let error = listed.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unavailable);
+            assert!(error.message.contains("Try again"));
             rig.remove(false).await.unwrap();
             rig.kernel.shutdown().await;
         }
