@@ -10695,7 +10695,8 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
     over, which item is the last complete answer (`WAIT_OVER`) and that it may be
     not final; and how to read it. The first line always says "may be not final":
-    a run in which nothing is open does not wait for the hour (see below).
+    most often something is still open at the hour (see below). But the hour can also
+    run out during the last own turn, or after a turn that failed.
     `fleet_delegate_output` gives it as `note`. Without such an answer, and after a
     restart of Fleet, the result has only the reason.
     *The close after an own turn.* A turn that the agent starts itself has no slot
@@ -10704,8 +10705,9 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     answer of that turn closes the run, if no later turn ended and nothing is open.
     Else the hour goes on. A stop also goes first. Fleet looks one time: when what was
     open is over, the end of the turn that follows looks again. One function has the
-    list (`Inner::open_work`), so this look and each repeated end ask for the same. The
-    normal end of a turn asks it only for the work of others. This is open:
+    list (`Inner::open_work`). This look asks for all of it. The normal end of a turn asks
+    for a listed job and for the work of others, but not for an open question. This is
+    open:
     - a job that the live row lists;
     - an active delegate;
     - a report that the agent did not get;
@@ -10715,14 +10717,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
     - a usage limit, and each other turn that failed, was interrupted or gave no
       answer: then the last turn has no answer (`Run::answer`).
 
-    If the store refuses the end because a next own turn started, the end is
-    repeated with the answer of the last complete turn. The row of the session reads
-    idle before the hook gives this answer. So each try first asks the actor
-    (`actor_step`) and waits at most five seconds. The look after the quiet time asks
-    it, too, and waits for its word. Without its word the older answer
-    does not close the run, and the timer tries again. If the turn that refused the
-    end left a job, an open question, a delegate or a report, the end is not repeated:
-    the run waits again, and a listed job or an open question starts a new hour.
+    The row of the session reads idle before the hook gives the answer of a next turn.
+    So the look first asks the actor (`actor_step`) and waits for its word.
+    If the store refuses the end because a next own turn runs, it says so
+    (`SettlementCommit::OwnTurn`). The run waits again at once, and its hour starts at
+    this refusal. The end is not repeated: only the look after that turn closes the run,
+    with the answer of that turn. If that turn fails, is interrupted or gives no answer,
+    the run stays open for the rest of the hour. An end that the store refuses for
+    another reason, a failed end and a stop are repeated.
+    At the close, the session is released from its wait for a next turn, so it can park.
     The look at stuck runs and this close never end one run two times. A run that only
     waits is not stuck, and both act under the state lock, only if no end has begun.
     A turn that the agent starts after the close belongs to no run. Its text is only

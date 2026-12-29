@@ -347,6 +347,9 @@ pub(in crate::broker_delivery) fn apply(
             ":restarting": restarting,
         })?;
     if changed != 1 {
+        if previous_wait.is_some() && current.provider_fence.is_some() {
+            return Err(refused("provider_turn_busy"));
+        }
         return Err(refused("end_unconfirmed"));
     }
     if matches!(end.evidence, EndEvidence::DefinitelyUnsent(_)) {

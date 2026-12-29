@@ -1062,9 +1062,9 @@ impl Inner {
         });
     }
 
-    /// The one list of open work: of the agent itself (a job, a question) and of others. A normal
-    /// end and `reconcile_parent_wait_locked` give no `row`: they ask only for that of others. A held
-    /// follow-up is not here, it starts the next run. Only the look also asks for `waking_mail`.
+    /// The one list of open work: of the agent itself (a job, a question) and of others. Only the
+    /// look after an own turn asks for both, and for `waking_mail`. A normal end and
+    /// `reconcile_parent_wait_locked` give no `row`. A held follow-up starts the next run.
     fn open_work(st: &State, parent: SessionId, row: Option<&Session>) -> (bool, bool) {
         let own = row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0);
         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, parent);
@@ -1412,6 +1412,10 @@ impl Inner {
                     // Something else is open: the hour goes on.
                     if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {
                         run.background_wait = run.background_wait.take().or(timer);
+                    } else {
+                        // The run ends, so the session need not stay for a turn after its job.
+                        let end = Arc::clone(&inner);
+                        tokio::spawn(async move { end.sessions.release_wait_install(child).await });
                     }
                 }
             }
@@ -1972,7 +1976,7 @@ impl Inner {
 
     async fn run_settlement(
         self: Arc<Self>,
-        mut record: Delegation,
+        record: Delegation,
         proof: Option<SettlementProof>,
         mut ticket: SettlementTicket,
         exhausted: bool,
@@ -2118,15 +2122,34 @@ impl Inner {
             };
             #[cfg(test)]
             inner.gates.settlement_receipt_ready.pause(child).await;
+            if verdict == SettlementCommit::OwnTurn {
+                let mut state = inner.state.lock();
+                // Nothing looks at a session that has ended: its end goes on as before.
+                let ended = state.ends.contains_key(&child);
+                if let Some(run) = state.runs.get_mut(&child).filter(|run| same_run(run))
+                    && !ended
+                {
+                    // The run waits again. Only the look after that turn closes it.
+                    run.retire_wait_settlement();
+                    let outcome = Outcome::new(DelegationStatus::Completed, None);
+                    run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
+                    inner.wait_for_background(child, run);
+                    drop(state);
+                    inner.resume_held(child);
+                    inner.after_idle(child);
+                    return;
+                }
+                verdict = SettlementCommit::Refused;
+            }
             if verdict == SettlementCommit::Refused
-                && let Some((end, signal)) = waiting
+                && let Some((original, signal)) = waiting
             {
                 failures = failures.saturating_add(1);
                 if failures.is_power_of_two() {
                     tracing::warn!(?generation, failures, "retrying refused wait settlement");
                 }
                 let next =
-                    inner.retry_wait_settlement(&mut record, end, signal, same_run, &mut backoff);
+                    inner.retry_wait_settlement(&record, original, signal, same_run, &mut backoff);
                 let retry = tokio::select! {
                     biased;
                     () = inner.deps.shutdown.cancelled() => None,
@@ -2172,7 +2195,7 @@ impl Inner {
                 SettlementCommit::Quarantined => {
                     finish(&mut inner.state.lock(), SettlementState::Quarantined)
                 }
-                SettlementCommit::Refused | SettlementCommit::Unresolved => return,
+                _ => return,
             };
             let Some((settled, waiters)) = settlement else {
                 return;
@@ -2208,7 +2231,7 @@ impl Inner {
 
     async fn retry_wait_settlement(
         self: &Arc<Self>,
-        record: &mut Delegation,
+        record: &Delegation,
         original: OwnedEnd,
         retry: &tokio::sync::Notify,
         same_run: impl Fn(&super::state::Run) -> bool,
@@ -2239,25 +2262,10 @@ impl Inner {
                 continue;
             };
             let owner = snapshot?;
-            // The actor gives the answer of the own turn that refused the end. No word: ask again.
-            let step = self.sessions.actor_step(child);
-            let Ok(Ok(_)) = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, step).await else {
-                continue;
-            };
-            let kept = self.state.lock().runs.get(&child)?.answer;
-            if let Some(item) = kept
-                && let Some(result) = record.results.last_mut()
-                && result.status == DelegationStatus::Completed
-            {
-                result.item = Some(item);
-                result.excerpt = self.excerpt_of(child, item).await;
-            }
-            let row = self.sessions.live_row(child);
             let awaiting_close =
                 owner.phase == OwnerPhase::WaitExpiring && !self.released_wait(child).await;
             let claim = {
                 let mut state = self.state.lock();
-                let (own, others) = Self::open_work(&state, child, row.as_ref());
                 let run = state.runs.get_mut(&child).filter(|run| same_run(run))?;
                 let mut end = run.owned_wait?;
                 if self.closing()
@@ -2295,21 +2303,6 @@ impl Inner {
                             continue;
                         }
                         end.key = owner.key;
-                        if (own || others) && record.status == DelegationStatus::Completed {
-                            // The turn that refused the end left open work: the run waits again.
-                            let result = record.results.pop()?;
-                            let mut outcome = Outcome::new(result.status, None);
-                            (outcome.item, outcome.excerpt) = (result.item, result.excerpt);
-                            run.retire_wait_settlement();
-                            run.owned_wait = Some(end);
-                            run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
-                            if own {
-                                self.wait_for_background(child, run);
-                            }
-                            drop(state);
-                            self.after_idle(child);
-                            return None;
-                        }
                         let proof = Some(SettlementProof::Turn(end));
                         return Some(self.persist.settle_tracked(record.clone(), proof));
                     }

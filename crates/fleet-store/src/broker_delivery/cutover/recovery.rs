@@ -37,6 +37,8 @@ pub enum SettlementCommit {
     Quarantined,
     /// The operation ID belongs to a different request.
     Refused,
+    /// A turn that the agent started itself refused the completed end of a wait.
+    OwnTurn,
     /// Storage did not establish a verdict within the budget.
     Unresolved,
 }
