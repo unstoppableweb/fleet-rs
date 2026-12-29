@@ -1,0 +1,17 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index bd764ff..e58c41a 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1317,8 +1317,11 @@ impl Inner {
+             ReportSteerOutcome::HeldForProviderEnd
+             | ReportSteerOutcome::Resolved(steer::Resolution::Released) => {
+                 // After a reopen the store decides. It had this release before the reopen read it.
+-                if let Some(batch) = self.state.lock().notices_in(parent, life) {
++                let mut st = self.state.lock();
++                if let Some(batch) = st.notices_in(parent, life) {
+                     batch.restore(entries);
++                } else {
++                    st.drop_reports(parent, entries);
+                 }
+                 if result == ReportSteerOutcome::HeldForProviderEnd {
+                     Delivery::Later

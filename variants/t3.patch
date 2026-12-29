@@ -1,0 +1,38 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+index 59d1362..5f4aeab 100644
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1327,13 +1327,15 @@ impl Inner {
+                 }
+             }
+             ReportSteerOutcome::ReleasedWithoutEcho => {
+-                if let Some(batch) = self.state.lock().notices_in(parent, life) {
++                let mut st = self.state.lock();
++                if let Some(batch) = st.notices_in(parent, life) {
+                     batch.retry_unconfirmed(entries);
+-                    return Delivery::Later;
+-                }
+-                // The session ended meanwhile, and a later life may have used them already.
+-                for id in report_ids(parent, &entries) {
+-                    Box::pin(self.reconcile_settlement_report(id, true)).await;
++                } else {
++                    let marked = |entry: NoticeEntry| NoticeEntry {
++                        retried: true,
++                        ..entry
++                    };
++                    st.drop_reports(parent, entries.into_iter().map(marked));
+                 }
+                 Delivery::Later
+             }
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index 2cff4f8..e13cf79 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1670,6 +1670,7 @@ impl State {
+                     .get(&e.child)
+                     .is_some_and(|r| r.rec.generation > e.generation)
+                     || matches!(e.reason, Some((_, true)))
++                    || e.retried
+             })
+             .map(|e| NoticeEntry {
+                 hold: Hold::ForPerson,

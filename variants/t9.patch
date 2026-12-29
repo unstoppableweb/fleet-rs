@@ -1,0 +1,14 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 67710cb..863d53a 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -6532,6 +6532,9 @@ impl Actor {
+         identity: steer::Identity,
+         verdict: steer::Verdict,
+     ) -> steer::Resolution {
++        if verdict != steer::Verdict::Unresolved {
++            return steer::Resolution::Released;
++        }
+         let store = &self.env.deps.store;
+         let write = store.write(steer_write(steer::Write::Resolve { identity, verdict }));
+         if matches!(
