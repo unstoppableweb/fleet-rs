@@ -3669,6 +3669,8 @@ struct RestoreJournal {
     pending: Mutex<Option<OperationId>>,
     completed: AtomicBool,
     unsent: AtomicUsize,
+    /// The store gives no answer.
+    hang: bool,
     fork_begin: Option<(tokio::sync::Semaphore, tokio::sync::Semaphore)>,
 }
 
@@ -3696,6 +3698,9 @@ impl AcpJournal for RestoreJournal {
         work: AcpWork,
     ) -> Result<(), HarnessError> {
         assert!(self.pending.lock().replace(attempt).is_none());
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
         if let Some((entered, ack)) = &self.fork_begin {
             assert!(matches!(work, AcpWork::Fork));
             entered.add_permits(1);
@@ -4277,6 +4282,232 @@ async fn native_close_has_its_own_budget_after_draining() {
         Ok(agent)
     });
     tokio::time::timeout(STALL * 4, connected)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LateEnd {
+    Stall,
+    /// The person presses Stop after the stall began.
+    StopInStall,
+    /// The Stop comes with the log line of the router: after the stall is found, before
+    /// it has an effect. The agent refuses the Stop.
+    StopBeforeStall,
+    Crash,
+}
+
+/// The reader comes long after each limit of the teardown: it gets what was
+/// queued, then the one end. The end of a refused Stop still says what to do.
+#[tokio::test(start_paused = true)]
+async fn a_late_reader_gets_the_one_end_after_what_was_queued() {
+    for late in [
+        LateEnd::Stall,
+        LateEnd::StopInStall,
+        LateEnd::StopBeforeStall,
+        LateEnd::Crash,
+    ] {
+        let stop_first = late == LateEnd::StopBeforeStall;
+        let (client, mut agent) = Channel::duplex();
+        let connected = Client.v1().connect_with(client, async move |cx| {
+            let refuse = async {
+                if stop_first {
+                    loop {
+                        let id = peer_message(&mut agent, "session/close").await;
+                        send_peer_frame(
+                            &agent,
+                            json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32603, "message": "synthetic refusal"}
+                            }),
+                        );
+                    }
+                }
+                std::future::pending::<()>().await;
+            };
+            let check = async {
+                let conn = Connection::in_memory(STALL);
+                let (session, mut events) = attach(cx, Arc::clone(&conn), stop_first);
+                let shared = &session.shared;
+                let notice =
+                    notice_event(Severity::Info, "test_sink_full", "Test occupied the sink");
+                assert!(shared.sink.try_send(HarnessEvent::Event(notice)));
+                if late == LateEnd::Crash {
+                    conn.prompts.exited();
+                    conn.lose_in_memory(Lost::Crashed("synthetic loss".into()));
+                } else {
+                    let token = shared.route_token.load(Ordering::Acquire);
+                    let stop = Arc::clone(&session);
+                    let log = tracing_subscriber::fmt().with_writer(move || {
+                        if stop_first {
+                            let _ = futures::FutureExt::now_or_never(stop.close(CloseMode::Stop));
+                        }
+                        std::io::sink()
+                    });
+                    tempfile::keep_log_lines();
+                    tracing::subscriber::with_default(log.finish(), || {
+                        conn.router.overflowed_updates("synthetic-session", token);
+                    });
+                }
+                if late == LateEnd::StopInStall {
+                    session.close(CloseMode::Stop).await.unwrap();
+                }
+                tokio::time::sleep(STALL * 60).await;
+                assert!(matches!(events.recv().await, Some(HarnessEvent::Event(_))));
+                let end = tokio::time::timeout(STALL, events.recv()).await;
+                match &end {
+                    Ok(Some(HarnessEvent::Exited { error: Some(_) })) => {
+                        assert_eq!(late, LateEnd::Crash);
+                    }
+                    Ok(Some(HarnessEvent::UnconfirmedExit { error: Some(error) })) => {
+                        assert_ne!(late, LateEnd::Crash);
+                        assert!(error.contains("stalled"), "{late:?}: {error}");
+                        assert_eq!(error.contains("; retry Stop"), stop_first, "{error}");
+                    }
+                    other => panic!("{late:?}: {other:?}"),
+                }
+                assert_eq!(
+                    tokio::time::timeout(STALL, events.recv()).await,
+                    Ok(None),
+                    "{late:?}"
+                );
+            };
+            tokio::select! {
+                () = refuse => unreachable!(),
+                () = check => {}
+            }
+            Ok(agent)
+        });
+        tokio::time::timeout(STALL * 90, connected)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// The reader keeps up during a stall in a running turn: it gets one turn end,
+/// then one session end, and nothing more.
+#[tokio::test(start_paused = true)]
+async fn nothing_comes_after_an_end_in_time() {
+    let (client, agent) = Channel::duplex();
+    let connected = Client.v1().connect_with(client, async move |cx| {
+        let conn = Connection::in_memory(STALL);
+        let (session, mut events) = attach(cx, Arc::clone(&conn), false);
+        session.shared.turns.lock().begin(false);
+        session
+            .tx
+            .send(Inbound::Cmd(Cmd::StartTurn {
+                turn: TurnId::new(),
+                content: (None, Vec::new()),
+                echo: String::new(),
+                attribution: (None, None),
+                model_notice: None,
+            }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(HarnessEvent::Event(EventKind::TurnStarted { .. }))
+        ));
+        let token = session.shared.route_token.load(Ordering::Acquire);
+        conn.router.overflowed_updates("synthetic-session", token);
+        let mut ends = Vec::new();
+        while let Some(event) = tokio::time::timeout(STALL * 9, events.recv())
+            .await
+            .expect("the stream ends")
+        {
+            match event {
+                HarnessEvent::Event(EventKind::TurnEnded { outcome, .. })
+                | HarnessEvent::LocalTurnEnd { outcome, .. } => {
+                    assert!(matches!(outcome, TurnOutcome::Failed { .. }), "{outcome:?}");
+                    ends.push("turn");
+                }
+                HarnessEvent::Exited { .. } | HarnessEvent::UnconfirmedExit { .. } => {
+                    ends.push("session");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(ends, ["turn", "session"]);
+        Ok(agent)
+    });
+    tokio::time::timeout(STALL * 20, connected)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// The caller of a failed open gets the error of the open, so the stream gets no end.
+#[tokio::test(start_paused = true)]
+async fn an_aborted_open_reports_no_end() {
+    let (client, agent) = Channel::duplex();
+    let connected = Client.v1().connect_with(client, async move |cx| {
+        let (session, mut events) = attach(cx, Connection::in_memory(STALL), false);
+        session.abort(false).await;
+        assert!(session.shared.closed.load(Ordering::Acquire));
+        let more = tokio::time::timeout(STALL, events.recv()).await;
+        assert!(!matches!(more, Ok(Some(_))), "{more:?}");
+        Ok(agent)
+    });
+    tokio::time::timeout(STALL * 9, connected)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// The connection is lost and the store gives no answer, so the teardown is
+/// cut: the reader still gets the end.
+#[tokio::test(start_paused = true)]
+async fn a_cut_teardown_still_gives_the_end() {
+    let (client, _agent) = Channel::duplex();
+    let connected = Client.v1().connect_with(client, async move |cx| {
+        let conn = Connection::in_memory(STALL);
+        let (launch, mut events) =
+            launch_in_mode(cx, Arc::clone(&conn), false, PermissionMode::Ask);
+        let journal = BoundJournal {
+            journal: Arc::new(RestoreJournal {
+                detach: true,
+                hang: true,
+                ..Default::default()
+            }),
+            key: NativeKey {
+                namespace: Namespace {
+                    agent: "mock".into(),
+                    store: NativeStore::Primary,
+                },
+                native_id: "synthetic-session".into(),
+            },
+            session: SessionId::new(),
+            generation: None,
+        };
+        let (inbox, rx) = mpsc::channel(SESSION_INBOX);
+        let _session = launch
+            .attach_owned(
+                &acp::SessionId::new("synthetic-session"),
+                Slot::in_memory(Arc::clone(&conn)),
+                &inbox,
+                rx,
+                false,
+                Attachment {
+                    journal: Some(journal),
+                    ..Attachment::default()
+                },
+            )
+            .unwrap();
+        conn.lose_in_memory(Lost::Crashed("synthetic loss".into()));
+        let end = tokio::time::timeout(STALL * 4, events.recv()).await;
+        assert!(
+            matches!(
+                &end,
+                Ok(Some(HarnessEvent::UnconfirmedExit { error: Some(_) }))
+            ),
+            "{end:?}"
+        );
+        assert_eq!(tokio::time::timeout(STALL, events.recv()).await, Ok(None));
+        Ok(())
+    });
+    tokio::time::timeout(STALL * 8, connected)
         .await
         .unwrap()
         .unwrap();
