@@ -2932,7 +2932,10 @@ impl Actor {
                 }
             }
             Command::ReleaseWaitInstall(reply) => {
+                // An open wait holds the session for a newer turn: this release is late.
+                let life = self.live.writer_life;
                 if self.turn.is_none()
+                    && !(self.env.hooks()).is_some_and(|hook| hook.holds_followup(self.id, life))
                     && std::mem::take(&mut self.background_followup)
                     && self.background_grace.is_none()
                 {

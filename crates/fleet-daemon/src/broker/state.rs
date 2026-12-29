@@ -493,6 +493,8 @@ pub(crate) struct BackgroundWait {
     pub(crate) epoch: u64,
     pub(crate) timer: tokio::task::AbortHandle,
     pub(super) phase: ExpiryPhase,
+    /// Its hour ran out in a turn of the agent, and the look after that turn decides first.
+    pub(super) over: bool,
     pub(super) proof: Option<crate::sessions::OwnedEnd>,
 }
 

@@ -9456,6 +9456,7 @@ async fn cutover_resume_exhaustion_keeps_unread_reports_through_exact_wait_settl
         assert_eq!(record.record.status, DelegationStatus::Failed);
         assert_eq!(record.record.reason.as_deref(), Some("resume_failed"));
         assert_eq!(record.record.results.len(), 1);
+        assert!(record.record.results[0].item.is_some());
         assert_eq!(accepted_test_report(store, report).await, None);
         assert_eq!(rig.queued(root), [receiver]);
         finish.send(()).unwrap();
@@ -15761,6 +15762,7 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
             let stopped = rig.tool(root, "fleet_delegate_stop", args).await;
             assert_eq!(stopped["unsent_followups"], json!([held["followup_id"]]));
         } else {
+            say(&rig, parent, turn, &TEXTS[..1]).await;
             native_end(&rig, parent, turn).await;
             rig.actor_idle(parent).await;
         }
@@ -15780,6 +15782,7 @@ async fn fenced_settlement_with(status: DelegationStatus, expire: bool, stop: bo
         let result = retry_generation(&rig, root, parent).await;
         if expire {
             check_timeout(&rig, root, parent).await;
+            assert!(result.record.results[0].item.is_some());
         } else {
             assert_eq!(result.record.status, status);
         }
@@ -30019,7 +30022,7 @@ async fn an_own_turn_that_ends_in_a_close_gives_its_answer() {
         clear_background(&rig, child).await;
         // Else the session holds itself for the next own turn and refuses the park.
         let sessions = &rig.kernel.sessions;
-        sessions.release_wait_install(child).await.unwrap();
+        let_park(&rig, child).await;
         let answer = || rig.inner().state.lock().runs[&child].answer;
         let (before, stop) = (answer(), end == "stopped");
         let handled = stop.then(|| rig.inner().gates.end.arm(child));
@@ -30057,6 +30060,99 @@ async fn an_own_turn_that_ends_in_a_close_gives_its_answer() {
         }
         rig.kernel.shutdown().await;
     }
+}
+
+/// Each failed end names the answer of the last turn that ended, also of one before the turn that
+/// broke. A stop does not.
+#[tokio::test]
+async fn a_failed_run_names_the_last_complete_answer() {
+    for end in [
+        "the session dies",
+        "the next turn is cut",
+        "the next turn does not start",
+        "a report is lost",
+        "a long list of reports",
+        "the person stops it",
+    ] {
+        eprintln!("case: {end}");
+        mail_step(end, Box::pin(failed_run_names_the_answer(end))).await;
+    }
+}
+
+async fn failed_run_names_the_answer(end: &str) {
+    let rig = Rig::new().await;
+    enable_cutover(&rig).await;
+    let root = rig.root().await;
+    let resume = u8::from(end == "the next turn does not start");
+    let agent = format!("fake:chunks=1,steer=1,resume={resume}");
+    let child = start_background_with(&rig, root, &agent).await;
+    clear_background(&rig, child).await;
+    let mut status = DelegationStatus::Failed;
+    let mut answer = "echo: !background shell build";
+    let mut old = String::new();
+    let long = end == "a long list of reports";
+    match end {
+        "the next turn does not start" => {
+            drop(own_turn(&rig, child, answer).await);
+            rig.kernel.sessions.park(child).await.unwrap();
+            *rig.probe.fail_open.lock() = Some(child);
+            follow_up(&rig, root, child, "next").await;
+        }
+        "a report is lost" => {
+            answer = "own answer";
+            let quiet = own_turn(&rig, child, answer).await;
+            let lost = |run: &mut super::state::Run| run.failed_reports.insert((root, 1));
+            lost(rig.inner().state.lock().runs.get_mut(&child).unwrap());
+            assert!(quiet_time_ends_run(&rig, child, quiet).await);
+        }
+        "the person stops it" => {
+            (status, answer) = (DelegationStatus::Stopped, "");
+            rig.kernel.sessions.stop(child).await.unwrap();
+        }
+        _ => {
+            let mut error = Some("gone".into());
+            if end == "the next turn is cut" {
+                follow_up(&rig, root, child, "!wait").await;
+                let runs = || rig.kernel.sessions.in_native_wait(child).then_some(());
+                wait_for("the next turn", async || runs()).await;
+            } else {
+                // Only this end has a text of its own: it names the reports with no known delivery.
+                error = Some("resume_failed".into());
+                let more = (0..40).filter(|_| long).map(|_| (SessionId::new(), 1));
+                let mut state = rig.inner().state.lock();
+                let run = state.runs.get_mut(&child).unwrap();
+                run.unresolved_delivery.extend(more.chain([(root, 1)]));
+                old = format!(
+                    "\nDelivery unresolved; not retried. Exact IDs: {root} run 1; \
+                     See fleet_delegates status:delivery for the full list."
+                );
+            }
+            let sink = rig.probe.sink(child);
+            sink.send(HarnessEvent::Exited { error }).await.unwrap();
+        }
+    }
+    let record = settled_record(&rig, root, child).await;
+    assert_eq!(record.status, status, "{end}");
+    let note = record.results[0].item.map(|id| {
+        let later = "The run failed after it: a later turn can be without an answer.";
+        format!("The delegate's last complete answer is {id}. {later}")
+    });
+    let read = "Read it with fleet_delegate_output.";
+    let text = (note.as_ref()).map_or(old.clone(), |note| format!("{note}\n{read}{old}"));
+    let excerpt = &*record.results[0].excerpt;
+    if long {
+        let (before, list) = text.split_once("Exact IDs: ").unwrap();
+        let (_, after) = list.split_once("; ").unwrap();
+        assert!(excerpt.starts_with(before) && excerpt.ends_with(after));
+        assert!(excerpt.len() <= fleet_core::model::MAX_RESULT_EXCERPT);
+    } else {
+        assert_eq!(excerpt, text, "{end}");
+    }
+    let args = json!({"delegate": child});
+    let out = rig.tool(root, "fleet_delegate_output", args).await;
+    let got = (&out["note"], &out["answer"]["text"]);
+    assert_eq!(got, (&json!(note), &json!(answer)), "{end}");
+    rig.kernel.shutdown().await;
 }
 
 /// If only a subagent wrote in the turn, the result has no answer. In plan mode its text is a
@@ -30104,6 +30200,13 @@ async fn job_over(slots: u32) -> (Rig, SessionId, SessionId) {
     let child = start_background_with(&rig, root, "fake:chunks=1,steer=1").await;
     clear_background(&rig, child).await;
     (rig, root, child)
+}
+
+/// An own turn that leaves no job: after it the session does not stay for a next one.
+async fn let_park(rig: &Rig, child: SessionId) {
+    let turn = native_start(rig, child).await;
+    native_end(rig, child, turn).await;
+    rig.actor_idle(child).await;
 }
 
 async fn follow_up(rig: &Rig, root: SessionId, child: SessionId, text: &str) -> Value {
@@ -30446,16 +30549,196 @@ async fn refused_end(case: &str) {
     rig.kernel.shutdown().await;
 }
 
-/// The last job leaves the list after the end of the own turn, and no turn follows.
+/// A whole turn of the agent starts and ends before the store writes the end. The look after that
+/// turn meets the end on its way, so the refusal brings a new look.
+#[tokio::test]
+async fn a_turn_before_the_write_refuses_the_end() {
+    let (rig, root, child) = job_over(2).await;
+    let inner = rig.inner();
+    let (_, write) = inner.persist.before_settle.arm(child);
+    for text in ["half", "own answer"] {
+        let quiet = own_turn(&rig, child, text).await;
+        assert!(quiet_time_ends_run(&rig, child, quiet).await);
+    }
+    let (over, look) = inner.gates.own_turn_asks.arm(child);
+    let quiet = (tokio::time::Instant::now(), over, look);
+    write.send(()).unwrap();
+    let waits = async || {
+        let state = inner.state.lock();
+        let run = state
+            .runs
+            .get(&child)
+            .expect("the older end closed the run");
+        (!run.settling).then_some(())
+    };
+    wait_for("the run waits again", waits).await;
+    assert!(quiet_time_ends_run(&rig, child, quiet).await);
+    assert_one_result(&rig, root, child, "own answer").await;
+    rig.kernel.shutdown().await;
+}
+
+/// The clock was set back while Fleet was off: a mark of an old turn has an ID from the future.
+#[tokio::test]
+async fn an_old_mark_from_the_future_does_not_refuse_the_end() {
+    let (rig, root, child) = job_over(2).await;
+    let quiet = own_turn(&rig, child, "own answer").await;
+    let mut id = uuid::Uuid::now_v7().into_bytes();
+    id[0] += 1;
+    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    let sql = "UPDATE broker_delivery_owner_operations SET operation_id = ?1 WHERE sequence =
+         (SELECT max(sequence) FROM broker_delivery_owner_operations
+          WHERE session_id = ?2 AND kind = 'provider_fence')";
+    let changed = db.execute(sql, rusqlite::params![&id[..], child.as_uuid()]);
+    assert_eq!(changed.unwrap(), 1);
+    assert!(quiet_time_ends_run(&rig, child, quiet).await);
+    assert_one_result(&rig, root, child, "own answer").await;
+    rig.kernel.shutdown().await;
+}
+
+/// The hour runs out in a turn of the agent. A completed turn gets its look first: it closes the
+/// run or starts the hour again. Only when something else is open, the wait fails then.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn the_look_goes_before_an_hour_that_ran_out_in_a_turn() {
+    for case in ["done", "a job", "a helper", "failed", "parked", "opened"] {
+        eprintln!("case: {case}");
+        mail_step(case, Box::pin(hour_over_in_a_turn(case))).await;
+    }
+}
+
+#[cfg(feature = "test-support")]
+async fn hour_over_in_a_turn(case: &str) {
+    use fleet_core::background::{BackgroundKind, BackgroundTask};
+    use fleet_core::event::TurnOutcome::{Completed, Interrupted};
+
+    use super::state::ExpiryPhase;
+
+    let (rig, root, child) = job_over(2).await;
+    let inner = rig.inner();
+    native_start(&rig, child).await;
+    let (checked, _) = inner.gates.background_checked.arm(child);
+    expire_background(&rig, child);
+    mail_step("the check of the hour", checked).await.unwrap();
+    let phase = |run: &super::state::Run| run.background_wait.as_ref().map(|wait| wait.phase);
+    let phase = || phase(&inner.state.lock().runs[&child]);
+    assert!(matches!(phase(), Some(ExpiryPhase::Deferred)));
+    if case == "a job" {
+        let tasks = vec![BackgroundTask::new("new", BackgroundKind::Shell, "new")];
+        let truncated = false;
+        let work = HarnessEvent::BackgroundWork { tasks, truncated };
+        rig.probe.sink(child).send(work).await.unwrap();
+    } else if case == "a helper" {
+        rig.delegate(child, "fake:chunks=1,steer=1", "!wait").await;
+    }
+    let outcome = if case == "failed" {
+        Interrupted
+    } else {
+        Completed
+    };
+    let quiet = end_own_turn(&rig, child, "own answer", outcome).await;
+    if case == "parked" || case == "opened" {
+        rig.kernel.sessions.park(child).await.unwrap();
+    }
+    if case == "opened" {
+        let (opens, open) = rig.probe.opening.arm(child);
+        let look = async {
+            mail_step("the reopen", opens).await.unwrap();
+            let (mut checked, _) = inner.gates.own_turn_checked.arm(child);
+            advance_retry_time(super::settle::OWN_TURN_QUIET).await;
+            quiet.2.send(()).unwrap();
+            let early = tokio::time::timeout(Duration::from_millis(500), &mut checked).await;
+            assert!(early.is_err(), "the look waits for the reopen");
+            open.send(()).unwrap();
+        };
+        tokio::join!(rig.resume(child), look);
+        assert_one_result(&rig, root, child, "own answer").await;
+        return rig.kernel.shutdown().await;
+    }
+    let ends = quiet_time_ends_run(&rig, child, quiet).await;
+    match case {
+        "done" => assert_one_result(&rig, root, child, "own answer").await,
+        "parked" => {
+            check_timeout(&rig, root, child).await;
+            let out = json!({"delegate": child});
+            let out = rig.tool(root, "fleet_delegate_output", out).await;
+            assert_eq!(out["answer"]["text"], "own answer");
+        }
+        "a job" => {
+            assert!(!ends);
+            assert!(matches!(phase(), Some(ExpiryPhase::Armed)));
+        }
+        _ => check_timeout(&rig, root, child).await,
+    }
+    rig.kernel.shutdown().await;
+}
+
+/// A turn of the agent or of the person runs between two runs, and it belongs to none. The next run
+/// is queued when that turn ends, and its first turn does not start.
+#[tokio::test]
+async fn a_queued_run_takes_no_answer_of_another_turn() {
+    for person in [false, true] {
+        let (rig, root, child) = job_over(1).await;
+        let quiet = own_turn(&rig, child, "own answer").await;
+        assert!(quiet_time_ends_run(&rig, child, quiet).await);
+        assert_one_result(&rig, root, child, "own answer").await;
+        let holder = rig.delegate(root, "fake:chunks=1,steer=1", "!wait").await;
+        if person {
+            rig.send(child, "!wait").await;
+            let runs = || rig.kernel.sessions.in_native_wait(child).then_some(());
+            wait_for("the turn of the person", async || runs()).await;
+            follow_up(&rig, root, child, "next").await;
+            release_retry_holder(&rig, child).await;
+        } else {
+            native_start(&rig, child).await;
+            follow_up(&rig, root, child, "next").await;
+            drop(own_turn(&rig, child, "not its answer").await);
+        }
+        rig.actor_idle(child).await;
+        rig.kernel.sessions.park(child).await.unwrap();
+        *rig.probe.fail_open.lock() = Some(child);
+        release_retry_holder(&rig, holder).await;
+        let record = settled_record(&rig, root, child).await;
+        let result = record.latest_result().unwrap();
+        assert_eq!((record.generation, result.item), (2, None), "{person}");
+        rig.kernel.shutdown().await;
+    }
+}
+
+/// The release after the first run reaches the session late. By then the turn of a second run has
+/// left a job, and the session stays for the turn that follows it.
+#[tokio::test]
+async fn a_late_release_does_not_let_the_session_park() {
+    let (rig, root, child) = job_over(2).await;
+    let quiet = own_turn(&rig, child, "own answer").await;
+    assert!(quiet_time_ends_run(&rig, child, quiet).await);
+    assert_one_result(&rig, root, child, "own answer").await;
+    follow_up(&rig, root, child, "!background shell job").await;
+    owned_wait(&rig, child).await;
+    let sessions = &rig.kernel.sessions;
+    sessions.release_wait_install(child).await.unwrap();
+    clear_background(&rig, child).await;
+    assert!(sessions.park(child).await.is_err(), "a turn can follow");
+    rig.kernel.shutdown().await;
+}
+
+/// The last job leaves the list after the end of the own turn, and no turn follows. The session
+/// stays until the end is stored.
 #[tokio::test]
 async fn a_session_can_park_after_the_close() {
     let rig = Rig::new().await;
     enable_cutover(&rig).await;
     let root = rig.root().await;
     let child = start_background(&rig, root).await;
+    let (_, write) = rig.inner().persist.before_settle.arm(child);
     let quiet = own_turn(&rig, child, "own answer").await;
     clear_background(&rig, child).await;
     assert!(quiet_time_ends_run(&rig, child, quiet).await);
+    for _ in 0..20 {
+        assert!(rig.kernel.sessions.park(child).await.is_err());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    write.send(()).unwrap();
     assert_one_result(&rig, root, child, "own answer").await;
     let park = async || rig.kernel.sessions.park(child).await.ok();
     wait_for("the park", park).await;
@@ -31339,10 +31622,15 @@ async fn end_a_stuck_run(case: &str, answer: &str, unsent: usize) {
     let text = out["answer"]["text"].as_str().unwrap();
     assert_eq!(text.is_empty(), answer.is_empty(), "{case}: {out}");
     assert!(text.ends_with(answer), "{case}: {out}");
-    let known = result.item.map(|item| item.to_string());
-    let known = known.unwrap_or_else(|| "no complete answer".into());
+    let none = "Fleet knows no complete answer of this run. Look at the transcript.";
+    let known = (result.item).map_or(none.into(), |item| item.to_string());
     assert!(result.excerpt.contains(&known), "{case}: {result:?}");
+    assert_eq!(result.excerpt.contains(none), result.item.is_none());
     over_for_good(&rig, root, child, unsent).await;
+    if case == "a slot" {
+        let park = async || rig.kernel.sessions.park(child).await.ok();
+        wait_for("the park", park).await;
+    }
     drop(capture);
     let log = std::fs::read_to_string(output).unwrap();
     let lines = log.lines().filter(|line| line.contains("stuck run"));
@@ -31680,7 +31968,7 @@ async fn look_at_work(case: &str) {
             ten_looks(&rig, child, case).await;
         }
         "an open" => {
-            sessions.release_wait_install(child).await.unwrap();
+            let_park(&rig, child).await;
             sessions.park(child).await.unwrap();
             reserve_report_start(inner, root, child);
             let (reached, go) = rig.probe.opening.arm(child);
@@ -31691,12 +31979,12 @@ async fn look_at_work(case: &str) {
             tokio::join!(rig.resume(child), look);
         }
         "a report" => {
+            let_park(&rig, child).await;
             rig.report(child, root);
             let (reached, _go) = gates.send.arm(child);
             let look = async {
                 mail_step(case, reached).await.unwrap();
                 // A reopen takes the mark from the batch, and the task still has the slot.
-                sessions.release_wait_install(child).await.unwrap();
                 sessions.park(child).await.unwrap();
                 rig.resume(child).await;
                 let marked = |batch: &super::state::Notices| batch.delivering;

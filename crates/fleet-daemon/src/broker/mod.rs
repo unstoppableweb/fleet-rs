@@ -777,7 +777,8 @@ impl SessionHooks for Hooks {
             }
             inner.resume_held(session);
             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
-                run.answer = answer;
+                // A run that is queued and had no turn does not take the answer of another one.
+                run.answer = answer.filter(|_| run.turn.is_some());
                 inner.own_turn_ended(session, answer);
                 run.notify_wake_undo();
                 let proof = run.owned_wait?;
@@ -793,6 +794,16 @@ impl SessionHooks for Hooks {
                 }
                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
                     return None;
+                }
+                let armed = wait.over && wait.phase == state::ExpiryPhase::Armed;
+                if armed || wait.phase == state::ExpiryPhase::Deferred {
+                    // The look decides first. As an armed wait it outlives a park and a reopen.
+                    wait.over = answer.is_some();
+                    wait.phase = if wait.over {
+                        state::ExpiryPhase::Armed
+                    } else {
+                        state::ExpiryPhase::Deferred
+                    };
                 }
                 wait.notify_expiry()
             });
