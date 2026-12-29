@@ -1166,6 +1166,8 @@ async fn cutover_steer_releases_only_on_matching_adapter_proof() {
             ));
         }
         assert_eq!(read().unwrap(), None);
+        let taken = store.read_blocking(|conn| accepted(conn, &[id]));
+        assert_eq!(taken.unwrap(), []);
         write(
             &store,
             Write::Steer(steer::Write::Resolve {

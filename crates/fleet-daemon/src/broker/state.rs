@@ -944,7 +944,7 @@ pub(crate) enum Hold {
 pub(crate) struct Life(u64);
 
 /// A report's identity: the child and the run it reports on.
-type Key = (SessionId, u32);
+pub(super) type Key = (SessionId, u32);
 
 /// A batch steered into a running turn, not yet echoed.
 #[derive(Debug)]
@@ -1368,6 +1368,15 @@ impl Notices {
         }
         back.append(&mut self.entries);
         self.entries = back;
+    }
+
+    /// [`Notices::restore`], but what the store has `accepted` leaves the queue for good.
+    pub(super) fn put_back(&mut self, mut entries: Vec<NoticeEntry>, accepted: &HashSet<Key>) {
+        let gone: Vec<_> = (entries.extract_if(.., |e| accepted.contains(&e.key()))).collect();
+        if !gone.is_empty() {
+            self.delivered(&gone);
+        }
+        self.restore(entries);
     }
 
     /// Drops the entries for `delivered` (a delivery from an earlier life

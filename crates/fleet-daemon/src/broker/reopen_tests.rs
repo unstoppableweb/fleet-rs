@@ -21278,7 +21278,7 @@ async fn story_turn_over(rig: &Rig, tab: SessionId, turn: TurnId) {
 
 /// The result of a new helper, committed and queued for the tab.
 async fn story_report(rig: &Rig, tab: SessionId) -> fleet_store::broker_delivery::GenerationId {
-    let child = Box::pin(rig.root()).await;
+    let child = Box::pin(mail_step("a helper opens", rig.root())).await;
     let inner = rig.inner();
     let report = commit_test_report(inner, tab, child).await;
     rig.report(tab, child);
@@ -34539,6 +34539,196 @@ async fn an_old_delivery_puts_back_no_report_that_the_next_life_used() {
         assert_eq!(rig.mentions(tab, helper).await, 1, "{held}");
         rig.kernel.shutdown().await;
     }
+}
+
+/// A stop and a reopen come after the last look of a delivery. The next life has the same report
+/// and a new one on their way when the old delivery wins. The person's message goes at once, with
+/// the new report only.
+#[tokio::test]
+async fn a_message_goes_with_the_new_report_after_two_deliveries_had_the_old_one() {
+    let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+    enable_cutover(&rig).await;
+    let tab = rig.root_with("fake:chunks=1000,interval_ms=100").await;
+    let old = story_report(&rig, tab).await;
+    let gates = &rig.inner().gates;
+    let deliver = || {
+        let inner = Arc::clone(rig.inner());
+        tokio::spawn(async move { inner.deliver_now(tab).await })
+    };
+    let (checked, go) = gates.send_checked.arm(tab);
+    let first = deliver();
+    mail_step("the last look of the first one", checked)
+        .await
+        .unwrap();
+    let stop = rig.kernel.sessions.stop(tab);
+    mail_step("the stop", stop).await.unwrap();
+    Box::pin(mail_step("the reopen", rig.resume(tab))).await;
+    let new = story_report(&rig, tab).await;
+    let (taken, go_too) = gates.send_checked.arm(tab);
+    let second = deliver();
+    mail_step("the last look of the second one", taken)
+        .await
+        .unwrap();
+    assert_eq!(rig.queued(tab), []);
+    go.send(()).unwrap();
+    let end = mail_step("the first one", first).await.unwrap();
+    assert_eq!(end, Some(Delivery::Delivered));
+    // The turn of the first one runs, so the second one puts both back.
+    go_too.send(()).unwrap();
+    let end = mail_step("the second one", second).await.unwrap();
+    assert_ne!(end, Some(Delivery::Delivered));
+    assert_eq!(rig.queued(tab), [old.child, new.child]);
+    let SessionState::Running { turn } = rig.state(tab).await else {
+        panic!("the first delivery must run");
+    };
+    let interrupt = rig.kernel.sessions.interrupt(tab);
+    mail_step("the interrupt", interrupt).await.unwrap();
+    rig.turn_ended(tab, turn).await;
+    rig.actor_idle(tab).await;
+    mail_step("the message", rig.send(tab, "a message")).await;
+    let store = &rig.kernel.deps.store;
+    let sent = accepted_test_report(store, new).await.unwrap();
+    assert_eq!(sent.reports, [new]);
+    assert_eq!(rig.queued(tab), []);
+    let texts = wait_for("the message in the transcript", || async {
+        let texts = rig.user_texts(tab).await;
+        (texts.len() == 2).then_some(texts)
+    })
+    .await;
+    assert!(texts[1].contains("a message") && texts[1].contains(&new.child.to_string()));
+    mail_step("the shutdown", rig.kernel.shutdown()).await;
+}
+
+/// The store refuses a message, because its batch has a report of another turn. The message goes
+/// again by itself: one time to the program, one line in the transcript. The queue goes on.
+#[tokio::test]
+async fn a_refused_message_goes_once_without_the_old_report() {
+    use fleet_core::event::Provenance::Human;
+
+    for with_new in [true, false] {
+        let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+        enable_cutover(&rig).await;
+        let (dispatch, mut sends) = tokio::sync::mpsc::unbounded_channel();
+        *rig.probe.dispatch.lock() = Some(dispatch);
+        let tab = Box::pin(rig.root_with("fake:chunks=1,dispatch_gate=1")).await;
+        let mut next = async || {
+            let start = retry_dispatch(&mut sends).await;
+            let text = dispatch_text(&start);
+            start.reply.send(Ok(())).unwrap();
+            rig.turn_ended(tab, start.turn).await;
+            rig.actor_idle(tab).await;
+            assert!(sends.try_recv().is_err(), "one time to the program");
+            text
+        };
+        let old = story_report(&rig, tab).await;
+        story_message(&rig, tab, Human);
+        assert!(next().await.contains(&old.child.to_string()));
+        rig.report(tab, old.child);
+        rig.inner().interest_changed(&rig.inner().state.lock(), tab);
+        let mut new = old;
+        if with_new {
+            new = story_report(&rig, tab).await;
+        }
+        let (refused, go) = rig.inner().gates.report_acceptance_refused.arm(tab);
+        story_message(&rig, tab, Human);
+        let reason = mail_step("the refusal of the store", refused).await;
+        assert_eq!(reason.unwrap(), fleet_store::broker_delivery::NOT_UNREAD);
+        go.send(()).unwrap();
+        let text = next().await;
+        assert!(text.contains("go on"), "{text}");
+        assert!(!text.contains(&old.child.to_string()), "{text}");
+        assert_eq!(text.contains(&new.child.to_string()), with_new, "{text}");
+        let texts = mail_step("the transcript", rig.user_texts(tab)).await;
+        assert_eq!(texts.len(), 2);
+        new = story_report(&rig, tab).await;
+        story_message(&rig, tab, Human);
+        assert!(next().await.contains(&new.child.to_string()));
+        mail_step("the shutdown", rig.kernel.shutdown()).await;
+    }
+}
+
+/// Only what the store calls accepted leaves the queue. Without an answer all stay.
+#[tokio::test]
+async fn a_refused_message_keeps_each_report_that_is_not_accepted() {
+    let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let old = story_report(&rig, tab).await;
+    mail_step("the first message", rig.person_writes(tab, "first")).await;
+    let one = story_report(&rig, tab).await;
+    rig.report(tab, old.child);
+    let two = story_report(&rig, tab).await;
+    let send = async || {
+        let (ctx, input) = (RequestCtx::internal(), TurnInput::text("second"));
+        let sent = rig.kernel.sessions.send_turn(&ctx, tab, input);
+        mail_step("the answer to the message", sent).await
+    };
+    rig.inner().gates.accepted_read.arm(tab);
+    assert_eq!(
+        send().await.unwrap_err().message,
+        fleet_store::broker_delivery::NOT_UNREAD
+    );
+    assert_eq!(rig.queued(tab), [one.child, old.child, two.child]);
+    // The store has no report of this one.
+    let unknown = rig.root().await;
+    rig.report(tab, unknown);
+    assert_eq!(
+        send().await.unwrap_err().message,
+        fleet_store::broker_delivery::NOT_UNREAD
+    );
+    assert_eq!(rig.queued(tab), [one.child, two.child, unknown]);
+    mail_step("the shutdown", rig.kernel.shutdown()).await;
+}
+
+/// The same for a steer that the store does not reserve: the next one has the new report.
+#[tokio::test]
+async fn a_refused_steer_goes_again_without_the_old_report() {
+    let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+    enable_cutover(&rig).await;
+    let mut steers = rig.probe.gate_report_steers();
+    let agent = "fake:chunks=1,steer=1,report_steer_gate=1";
+    let tab = rig.root_with_harness(HarnessKind::Codex, agent).await;
+    let old = story_report(&rig, tab).await;
+    mail_step("the first message", rig.person_writes(tab, "first")).await;
+    mail_step("the native wait", rig.send_into_wait(tab, "!wait")).await;
+    rig.report(tab, old.child);
+    let new = story_report(&rig, tab).await;
+    let first = mail_step("the refused steer", rig.inner().deliver_now(tab)).await;
+    assert_eq!(first, Some(Delivery::Retry));
+    assert_eq!(rig.queued(tab), [new.child]);
+    let inner = Arc::clone(rig.inner());
+    tokio::spawn(async move { inner.deliver_now(tab).await });
+    let steer = mail_step("the second steer", steers.recv()).await;
+    steer.unwrap().reply.send(Ok(())).unwrap();
+    mail_step("the shutdown", rig.kernel.shutdown()).await;
+}
+
+/// The page of a reopen comes after a turn that had its report. Later reports still arrive.
+#[tokio::test]
+async fn a_late_page_of_a_reopen_blocks_no_later_report() {
+    let rig = Box::pin(mail_step("the rig", Rig::new())).await;
+    enable_cutover(&rig).await;
+    let tab = rig.root().await;
+    let old = commit_test_report(rig.inner(), tab, rig.root().await).await;
+    let stop = rig.kernel.sessions.stop(tab);
+    mail_step("the stop", stop).await.unwrap();
+    let (loaded, go) = rig.inner().gates.load_read.arm(tab);
+    tokio::join!(mail_step("the reopen", rig.resume(tab)), async {
+        mail_step("the page of the reopen", loaded).await.unwrap();
+        pass_the_load_limit().await;
+    });
+    let late = rig.inner().reconcile_settlement_report(old, true);
+    mail_step("the late read", late).await;
+    mail_step("the first message", rig.person_writes(tab, "first")).await;
+    go.send(()).unwrap();
+    let over = || (!loads(&rig, tab)).then_some(());
+    wait_for("the end of the load", async || over()).await;
+    let new = story_report(&rig, tab).await;
+    mail_step("the second message", rig.person_writes(tab, "second")).await;
+    let taken = accepted_test_report(&rig.kernel.deps.store, new).await;
+    assert_eq!(taken.unwrap().reports, [new]);
+    assert_eq!(rig.mentions(tab, old.child).await, 1);
+    mail_step("the shutdown", rig.kernel.shutdown()).await;
 }
 
 /// The same for a delegate: a message of its parent meets the limit first.
