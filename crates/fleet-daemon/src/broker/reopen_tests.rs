@@ -31921,7 +31921,8 @@ async fn silent_with_a_reason(case: &str) {
             state.runs.get_mut(&child).unwrap().retry_wait = Some(retry);
         }
         "an approval" => {
-            follow_up(&rig, root, child, &format!("!ask {ask}")).await;
+            // Not a question: that one is a reason by itself.
+            follow_up(&rig, root, child, "!exit-plan").await;
             let asks = |state: SessionState| matches!(state, SessionState::AwaitingApproval { .. });
             wait_for(case, async || asks(rig.state(child).await).then_some(())).await;
         }
