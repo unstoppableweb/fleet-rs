@@ -744,7 +744,8 @@ daemon restart without a persisted counter or deleted-child records.
     offered again, and no open runs it. No child process with the session in its
     label may be left, and an open turn must have ended. The row is stored as
     `failed` until the harness is open, and a failed start keeps it so:
-    `parked` would open it to agents. `scope: tree` also reopens the
+    `parked` would open it to agents. A Stop keeps `failed` and its reason, also
+    when it confirms an ACP native close. `scope: tree` also reopens the
     stopped descendants, but only as `parked`: starting a process per
     delegate of a large tree at once is what admission exists to prevent, and
     a parked delegate resumes on its first message anyway; those that cannot

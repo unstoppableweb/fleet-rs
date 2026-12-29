@@ -3793,7 +3793,7 @@ async fn cutover_parked_unknown_send_requires_an_exact_end_or_person_stop() {
         };
         assert_eq!(rejected.code, ErrorCode::Conflict);
         assert!(rejected.message.contains("whether the last message in this session was delivered"));
-        assert!(rejected.message.contains("or send your message again"));
+        assert!(rejected.message.contains("then resume it."));
         assert_eq!(snapshot().await.unwrap(), Some(unresolved));
         assert_eq!(rig.kernel.broker.tree_stats(root).active, 0);
         assert!(matches!(rig.kernel.handle(&ctx, RequestBody::StopSession { id: child, scope: StopScope::Session }).await.unwrap(), ResponseBody::Ok));
