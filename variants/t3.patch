@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1405,7 +1405,7 @@
+                     (saved.item, saved.excerpt) = (Some(item), text);
+                     let timer = (run.background_wait).take_if(|w| w.phase == ExpiryPhase::Armed);
+                     if !own {
+-                        inner.reconcile_parent_wait_locked(&mut st, child);
++                        tracing::trace!(%child, "not closed");
+                     } else if timer.is_some() {
+                         inner.wait_for_background(child, run);
+                     }

@@ -1,0 +1,20 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2257,7 +2257,7 @@
+                 owner.phase == OwnerPhase::WaitExpiring && !self.released_wait(child).await;
+             let claim = {
+                 let mut state = self.state.lock();
+-                let (own, others) = Self::open_work(&state, child, row.as_ref());
++                let (own, _) = Self::open_work(&state, child, row.as_ref());
+                 let run = state.runs.get_mut(&child).filter(|run| same_run(run))?;
+                 let mut end = run.owned_wait?;
+                 if self.closing()
+@@ -2295,7 +2295,7 @@
+                             continue;
+                         }
+                         end.key = owner.key;
+-                        if (own || others) && record.status == DelegationStatus::Completed {
++                        if own && record.status == DelegationStatus::Completed {
+                             // The turn that refused the end left open work: the run waits again.
+                             let result = record.results.pop()?;
+                             let mut outcome = Outcome::new(result.status, None);

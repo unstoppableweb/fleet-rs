@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1407,7 +1407,7 @@
+                     if !own {
+                         inner.reconcile_parent_wait_locked(&mut st, child);
+                     } else if timer.is_some() {
+-                        inner.wait_for_background(child, run);
++                        tracing::trace!(%child, "the old hour goes on");
+                     }
+                     // Something else is open: the hour goes on.
+                     if let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling) {

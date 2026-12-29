@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -85,7 +85,7 @@
+ pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn";
+ const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
+ const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
+-const NOT_FINAL: &str = "It may be not final.\nRead it with fleet_delegate_output.";
++const NOT_FINAL: &str = "It is the last.\nRead it with fleet_delegate_output.";
+ const CAPACITY_COUNT: &str = "5 retries; 6 tries";
+ pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
+ 

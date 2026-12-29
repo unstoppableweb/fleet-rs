@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1801,7 +1801,7 @@
+             Ok(StuckRun::Open | StuckRun::Ended(_)) | Err(_) => return log(&"none, the run stays"),
+         };
+         let mut st = self.state.lock();
+-        let same = self.stuck(&st, child) == Some(seen);
++        let same = true;
+         let Some(run) = st.runs.get_mut(&child).filter(|_| same) else {
+             return;
+         };

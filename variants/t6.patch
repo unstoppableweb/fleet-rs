@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1066,7 +1066,7 @@
+     /// end and `reconcile_parent_wait_locked` give no `row`: they ask only for that of others. A held
+     /// follow-up is not here, it starts the next run. Only the look also asks for `waking_mail`.
+     fn open_work(st: &State, parent: SessionId, row: Option<&Session>) -> (bool, bool) {
+-        let own = row.is_some_and(|row| !row.background.is_empty() || row.open_questions > 0);
++        let own = row.is_some_and(|row| !row.background.is_empty());
+         let person = |run: &super::state::Run| st.has_waiting_person_send(run.rec.root, parent);
+         let others = st.fresh_scans.contains_key(&parent)
+             || st

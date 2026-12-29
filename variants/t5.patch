@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1398,7 +1398,6 @@
+                     && inner.waking_mail(&st, child).is_none()
+                     && row.is_some_and(|row| row.state == SessionState::Idle)
+                     && let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling)
+-                    && run.answer == Some(item)
+                     && let Some((_, saved)) = &mut run.wait_completion
+                     && saved.status == DelegationStatus::Completed
+                 {

@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1073,7 +1073,6 @@
+                 .notices
+                 .get(&parent)
+                 .is_some_and(|batch| !batch.is_idle() || batch.delivering || batch.loading())
+-            || st.kids_of(parent) != 0
+             || st.runs.get(&parent).is_some_and(person);
+         (own, others)
+     }

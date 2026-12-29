@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -777,7 +777,6 @@
+             inner.resume_held(session);
+             let check = inner.state.lock().runs.get_mut(&session).and_then(|run| {
+                 run.answer = answer;
+-                inner.own_turn_ended(session, answer);
+                 run.notify_wake_undo();
+                 let proof = run.owned_wait?;
+                 let open = matches!(run.timed_wait(), Some(state::WaitView::Open(_)));

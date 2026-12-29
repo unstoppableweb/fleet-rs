@@ -1,0 +1,13 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2241,9 +2241,7 @@
+             let owner = snapshot?;
+             // The actor gives the answer of the own turn that refused the end. No word: ask again.
+             let step = self.sessions.actor_step(child);
+-            let Ok(Ok(_)) = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, step).await else {
+-                continue;
+-            };
++            let _ = tokio::time::timeout(REPORT_REOPEN_READ_BUDGET, step).await;
+             let kept = self.state.lock().runs.get(&child)?.answer;
+             if let Some(item) = kept
+                 && let Some(result) = record.results.last_mut()

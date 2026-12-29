@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2303,9 +2303,6 @@
+                             run.retire_wait_settlement();
+                             run.owned_wait = Some(end);
+                             run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
+-                            if own {
+-                                self.wait_for_background(child, run);
+-                            }
+                             drop(state);
+                             self.after_idle(child);
+                             return None;

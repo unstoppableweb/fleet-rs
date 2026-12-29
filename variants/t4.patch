@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1390,7 +1390,7 @@
+             if let Some(item) = answer.filter(|_| over.is_some()) {
+                 let text = inner.excerpt_of(child, item).await;
+                 // The row reads idle before the hook of a next turn. The actor answers after it.
+-                let asked = inner.sessions.actor_step(child).await;
++                let asked = Ok::<_, ()>(());
+                 let mut st = inner.state.lock();
+                 let row = inner.sessions.live_row(child);
+                 let (own, _) = Self::open_work(&st, child, row.as_ref());

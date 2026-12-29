@@ -1,0 +1,20 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1669,7 +1669,7 @@
+             return;
+         }
+         let outcome = match st.runs.get(&ev.session) {
+-            Some(run) if !run.settling => match &ev.state {
++            Some(_) => match &ev.state {
+                 SessionState::Stopped | SessionState::Failed { .. } => {
+                     ending.map(|(status, reason, silent)| {
+                         Outcome::new(status, Some(reason)).silent(silent)
+@@ -2647,7 +2647,7 @@
+         child: SessionId,
+         outcome: Outcome,
+     ) -> Option<Delegation> {
+-        let run = st.runs.get(&child).filter(|run| !run.settlement_pending)?;
++        let run = st.runs.get(&child)?;
+         let outcome = if !run.unresolved_delivery.is_empty()
+             && outcome.reason.as_deref() == Some("resume_failed")
+         {

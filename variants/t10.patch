@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2249,8 +2249,7 @@
+                 && let Some(result) = record.results.last_mut()
+                 && result.status == DelegationStatus::Completed
+             {
+-                result.item = Some(item);
+-                result.excerpt = self.excerpt_of(child, item).await;
++                tracing::trace!(%item, old = result.excerpt, "kept");
+             }
+             let row = self.sessions.live_row(child);
+             let awaiting_close =
