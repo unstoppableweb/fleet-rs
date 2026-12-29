@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 20:29:20
++++ b/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 20:29:20
+@@ -1439,7 +1439,7 @@
+                 attempt,
+                 proof: Reconciliation::Settled,
+             };
+-            for change in closed.into_iter().chain([settled]) {
++            for change in [closed.unwrap_or(settled)] {
+                 let key = key.clone();
+                 match self
+                     .store()

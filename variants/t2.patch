@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/recovery.rs	2026-12-28 20:29:20
++++ b/crates/fleet-daemon/src/sessions/recovery.rs	2026-12-28 20:29:20
+@@ -71,7 +71,7 @@
+         self.recover_fork_reservations(previous_children_gone == Some(true))
+             .await?;
+         self.note_earlier_acp().await?;
+-        if previous_children_gone == Some(true)
++        if false
+             && let Err(error) = self.settle_earlier_acp().await
+         {
+             tracing::warn!(%error, "ACP attempts of the earlier run are not settled yet");

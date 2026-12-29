@@ -1,0 +1,12 @@
+--- a/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 20:29:20
++++ b/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 20:29:20
+@@ -1410,8 +1410,7 @@
+             .into_iter()
+             .map(|(key, record)| (key, record.operation))
+             .filter(|(_, operation)| {
+-                operation.kind != OperationKind::Fork
+-                    && !matches!(
++                !matches!(
+                         operation.state,
+                         OperationState::Failed { settled: true, .. }
+                     )

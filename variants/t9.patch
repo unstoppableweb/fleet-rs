@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 20:29:20
++++ b/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 20:29:20
+@@ -745,7 +745,7 @@
+             change
+         };
+         let begun = self.store.write(write).await.map_err(unavailable);
+-        if begun.is_err() && kind == OperationKind::Restore {
++        if false && begun.is_err() && kind == OperationKind::Restore {
+             // It says what stands in the way, and the way out.
+             self.check_clear(session).await?;
+         }

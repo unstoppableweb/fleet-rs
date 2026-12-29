@@ -1,0 +1,10 @@
+--- a/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 20:29:20
++++ b/crates/fleet-daemon/src/sessions/acp.rs	2026-12-28 20:29:20
+@@ -1426,6 +1426,7 @@
+     /// work can be in flight. A refusal means that the attempt is no longer the
+     /// recorded one, so nothing is left to settle.
+     pub(super) async fn settle_earlier_acp(&self) -> ServiceResult<()> {
++        self.note_earlier_acp().await?;
+         let earlier = self.acp_attempts.earlier.lock().clone();
+         for (key, attempt, kind) in earlier {
+             // Still Pending unless the sweep came first. The second change takes both.
