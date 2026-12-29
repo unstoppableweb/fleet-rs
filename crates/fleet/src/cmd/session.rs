@@ -152,7 +152,8 @@ pub(crate) async fn run(ctx: &Ctx, command: SessionCommand) -> Result<ExitCode> 
                 print_usage(usage.as_ref())?;
                 for request in &detail.pending_approvals {
                     line("")?;
-                    line(&render::approval(detail.session.id, request))?;
+                    let (id, row) = (detail.session.id, Some(&detail.session));
+                    line(&render::approval(id, row, request, true, render::columns()))?;
                 }
             }
         }
@@ -1040,6 +1041,13 @@ async fn create_with_route_notice<T>(
     dispatch(request).await
 }
 
+/// The session exists without a known first turn: a second one could run the prompt twice.
+fn first_prompt_failed(id: SessionId, error: &fleet_protocol::ProtoError) -> anyhow::Error {
+    anyhow::anyhow!(
+        "start the initial prompt: {error}. Session {id} exists: do not start a second one. Its commands: `fleet session transcript {id} --all` shows the whole chat, `fleet session park {id}` parks it, `fleet session send {id} \"<prompt>\"` sends the prompt."
+    )
+}
+
 async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
     let worktree = match &args.worktree {
         Some(text) => Some(resolve::worktree(client, text).await?),
@@ -1121,8 +1129,7 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
             receipt
                 .initial_turn
                 .context("create did not acknowledge an initial prompt")?
-                .map_err(fleet_client::ClientError::Daemon)
-                .context("start the initial prompt")
+                .map_err(|error| first_prompt_failed(session, &error))
         };
         return follow::follow_created_turn(client, session, turn, events, ctx.json).await;
     }
@@ -1140,11 +1147,21 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
             .find(|line| !line.is_empty())
             .map(|line| display_text(line).chars().take(TITLE_CHARS).collect());
     }
-    let session = create_with_route_notice(request, warning.as_deref(), note, async |request| {
-        client.create_session(request).await
-    })
-    .await
-    .context("create session")?;
+    // The daemon answers when the first turn is accepted or refused.
+    let with_turn = request.initial_prompt.is_some()
+        && client.manifest().serves_method("create_session_with_turn");
+    let (session, first_turn) =
+        create_with_route_notice(request, warning.as_deref(), note, async |request| {
+            if with_turn {
+                let created = client.create_session_with_turn(request).await;
+                created.map(|receipt| (receipt.session, receipt.initial_turn))
+            } else {
+                let created = client.create_session(request).await;
+                created.map(|session| (session, None))
+            }
+        })
+        .await
+        .context("create session")?;
 
     let Some(input) = followed else {
         if ctx.json {
@@ -1156,6 +1173,9 @@ async fn new(ctx: &Ctx, client: &Client, args: SessionNew) -> Result<ExitCode> {
                 render::session_state(&session.state),
                 session.cwd.display()
             ))?;
+        }
+        if let Some(Err(error)) = first_turn {
+            return Err(first_prompt_failed(session.id, &error));
         }
         return Ok(ExitCode::SUCCESS);
     };
@@ -2304,6 +2324,10 @@ fn decide(
         None => found.options.iter().find(|o| o.effect.allows() == allow),
     };
     let Some(option) = option else {
+        if !allow && args.option.is_none() && found.subject.questions().is_none() {
+            note("the agent offers no choice to deny; cancelling the request");
+            return Ok(Decision::Cancelled);
+        }
         let choices: Vec<String> = found
             .options
             .iter()
@@ -2747,6 +2771,14 @@ mod tests {
         assert!(
             matches!(decision, Decision::Selected { option, effect: DecisionEffect::DenyOnce, .. } if option == "deny")
         );
+    }
+
+    #[test]
+    fn deny_without_a_denying_option_cancels() {
+        let mut req = request();
+        req.options.pop();
+        let decision = decide(false, Some(&req), &args(None), req.id).unwrap();
+        assert_eq!(decision, Decision::Cancelled);
     }
 
     #[test]

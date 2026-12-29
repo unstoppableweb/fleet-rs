@@ -21,13 +21,15 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use fleet_core::approval::{ApprovalText, approval_text, proposed_plan};
 use fleet_core::background::BackgroundKind;
 use fleet_core::event::{
     ApprovalOption, ApprovalRequest, ApprovalSubject, Decision, DecisionEffect, ItemBody,
-    Notice as EventNotice, ToolKind,
+    Notice as EventNotice,
 };
 use fleet_core::model::SessionState;
 use fleet_core::{ItemId, RequestId, SessionId};
@@ -53,7 +55,7 @@ use crate::theme::{Hairline as _, TextStyle as _, Theme, hairline};
 use crate::transcript::markdown::Document;
 use crate::transcript::selection::{self, Collected, Ends, RunKey, Selection, Spot};
 use crate::transcript::sticky::{self, Pinned};
-use crate::transcript::text::{clamp_lines, hash_of, input_preview, message_text};
+use crate::transcript::text::{clamp_lines, hash_of, message_text};
 use crate::transcript::{ListOp, Phase, SessionSlot};
 use crate::ui::{
     ApprovalCard, ApprovalChoice, Bubble, Button, ButtonSize, ButtonVariant, CodeBlock,
@@ -76,8 +78,6 @@ const BANNER_MAX_HEIGHT: f32 = 144.0;
 /// The tallest the plan grows on the plan card before it scrolls in place,
 /// so a long plan cannot push the transcript off the page.
 const PLAN_MAX_HEIGHT: f32 = 240.0;
-/// The tool Claude asks permission for to leave plan mode with a plan.
-const CLAUDE_EXIT_PLAN: &str = "ExitPlanMode";
 
 /// The requests the approval card answers, in the order it shows them: what
 /// blocks the turn first (a pending plan waits behind a tool approval), and
@@ -95,18 +95,6 @@ fn card_requests(approvals: &[ApprovalRequest]) -> impl Iterator<Item = &Approva
         .chain(permissions().filter(|r| !r.subject.blocks_turn()))
 }
 
-/// The plan an approval proposes: a Codex proposal (`ApprovalSubject::Plan`),
-/// or Claude's `ExitPlanMode` asking to leave plan mode with one (its input's
-/// `plan`). Both get the plan card.
-fn proposed_plan(request: &ApprovalRequest) -> Option<&str> {
-    match &request.subject {
-        ApprovalSubject::Plan { plan } => Some(plan),
-        ApprovalSubject::Tool { name, input, .. } if name == CLAUDE_EXIT_PLAN => {
-            input.get("plan").and_then(serde_json::Value::as_str)
-        }
-        _ => None,
-    }
-}
 /// Line height of a user message (`type_s`).
 const USER_LINE: f32 = 20.0;
 /// Hard lines kept for the pinned copy: three shown, the fourth fades.
@@ -202,6 +190,9 @@ pub struct SessionView {
     /// The card of the questions the agent asked.
     question: Entity<QuestionView>,
     deny: Entity<TextInput>,
+    expanded_approval: Option<RequestId>,
+    /// A hash of the last warnings and the window size, and if they fit.
+    warnings_fit: Option<(u64, bool)>,
     /// What to change in a proposed plan (sent with "keep planning").
     feedback: Entity<TextInput>,
     /// The plan card's parsed plan, for the request it shows.
@@ -314,6 +305,8 @@ impl SessionView {
             composer,
             question,
             deny,
+            expanded_approval: None,
+            warnings_fit: None,
             feedback,
             plan_doc: None,
             rename: None,
@@ -542,6 +535,7 @@ impl SessionView {
         self.caches.clear();
         self.toggled.clear();
         self.expanded.clear();
+        self.expanded_approval = None;
         self.clamped_sizes.clear();
         self.show_details = false;
         self.show_subagents = None;
@@ -1216,6 +1210,10 @@ impl SessionView {
         option: &ApprovalOption,
         cx: &mut Context<'_, Self>,
     ) {
+        // The Deny that `approval_text` adds when the agent offered none.
+        if option.id.is_empty() && !option.effect.allows() {
+            return self.send_decision(session, request, Decision::Cancelled, cx);
+        }
         let message = (!option.effect.allows())
             .then(|| self.deny.read(cx).text().trim().to_owned())
             .filter(|m| !m.is_empty());
@@ -1269,6 +1267,9 @@ impl SessionView {
         option: &ApprovalOption,
         cx: &mut Context<'_, Self>,
     ) {
+        if option.id.is_empty() && !option.effect.allows() {
+            return self.send_decision(session, request, Decision::Cancelled, cx);
+        }
         let message = (!option.effect.allows())
             .then(|| self.feedback.read(cx).text().trim().to_owned())
             .filter(|m| !m.is_empty());
@@ -1308,7 +1309,7 @@ impl SessionView {
         &mut self,
         snap: &Snap,
         request: &ApprovalRequest,
-        plan: &str,
+        text: ApprovalText,
         detail: Option<String>,
         window: &Window,
         cx: &mut Context<'_, Self>,
@@ -1337,7 +1338,7 @@ impl SessionView {
         let body = shown.is_none();
         if body && self.plan_doc.as_ref().is_none_or(|(r, _)| *r != id) {
             let mut doc = Document::new();
-            doc.update(plan, false);
+            doc.update(text.plan.as_deref().unwrap_or_default(), false);
             self.plan_doc = Some((id, doc));
         }
         let mut card = ApprovalCard::new(fleet_core::plan::QUESTION);
@@ -1353,6 +1354,8 @@ impl SessionView {
                 div()
                     .id("plan-card-plan")
                     .w_full()
+                    .flex_shrink(3.)
+                    .min_h(px(20.))
                     .max_h(px(PLAN_MAX_HEIGHT))
                     .overflow_y_scroll()
                     .type_s()
@@ -1363,14 +1366,13 @@ impl SessionView {
         if let Some(detail) = detail {
             card = card.detail(detail);
         }
-        card = card.field(Field::new(self.feedback.clone()));
-        for option in &request.options {
+        let (mut card, options) = self.card_fields(card, id, text, &self.feedback, window, cx);
+        for option in options {
             let variant = if option.effect.allows() {
                 ButtonVariant::Primary
             } else {
                 ButtonVariant::Secondary
             };
-            let option = option.clone();
             card = card.choice(
                 ApprovalChoice {
                     id: option.id.to_string().into(),
@@ -1410,7 +1412,7 @@ impl SessionView {
                 }),
             );
         }
-        Self::column(card)
+        Self::approval_column(card)
     }
 
     /// The list row showing `item`: the list counts the rows on screen, not
@@ -2058,6 +2060,100 @@ impl SessionView {
         out
     }
 
+    pub(crate) fn toggle_all(&mut self, id: RequestId, cx: &mut Context<'_, Self>) {
+        self.expanded_approval = (self.expanded_approval != Some(id)).then_some(id);
+        cx.notify();
+    }
+
+    fn card_fields(
+        &self,
+        mut card: ApprovalCard,
+        id: RequestId,
+        mut text: ApprovalText,
+        field: &Entity<TextInput>,
+        window: &Window,
+        cx: &Context<'_, Self>,
+    ) -> (ApprovalCard, Vec<ApprovalOption>) {
+        let expanded = self.expanded_approval == Some(id);
+        let warning = cx.global::<Theme>().fg_warning;
+        let mut body = div().flex_none().flex().flex_col().gap(px(space::TIGHT));
+        let reason = div().flex_none().debug_selector(|| "reason".into());
+        body = body.child(reason.child(Field::new(field.clone())));
+        if expanded || text.hidden.is_some() {
+            let note = div().min_w_0().debug_selector(|| "omission".into());
+            let label = text.hidden.map(|msg| note.text_color(warning).child(msg));
+            let more = ["Show all", "Show more"][usize::from(text.limited)];
+            let word = if expanded { "Show less" } else { more };
+            let show = Button::new("approval-show-all", word)
+                .size(ButtonSize::Compact)
+                .variant(ButtonVariant::Secondary)
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_all(id, cx)));
+            let line = div().flex().flex_none().flex_wrap().items_center();
+            let show = (expanded || text.more).then_some(show);
+            body = body.child(line.gap(px(space::INLINE)).children(label).children(show));
+        }
+        if !text.warnings.is_empty() {
+            let size = window.viewport_size();
+            let extra = size.height - px(crate::window_state::MIN_HEIGHT);
+            let room = px(36.) + extra.max(px(0.));
+            let allow = text.options.iter().any(|option| option.effect.allows());
+            let key = hash_of(&(id, &text.warnings, size.width, size.height));
+            let fit = self.warnings_fit.filter(|fit| fit.0 == key);
+            card.measuring = allow && fit.is_none();
+            if allow && fit == Some((key, false)) {
+                let once = |it: &ApprovalOption| it.effect == DecisionEffect::DenyOnce;
+                let any = text.options.iter().any(once);
+                let keep = |it: &ApprovalOption| once(it) || !any && !it.effect.allows();
+                text.options.retain(keep);
+                let note = "Some warnings do not fit here. Make the window larger to allow this.";
+                let line = div().type_xs().debug_selector(|| note.into());
+                body = body.child(line.text_color(warning).child(note));
+            }
+            let view = cx.entity();
+            let block = div().on_children_prepainted(move |rows, _, cx| {
+                let height: Pixels = rows.iter().map(|row| row.size.height).sum();
+                let fit = Some((key, height < room + px(1.)));
+                if view.read(cx).warnings_fit != fit {
+                    view.update(cx, |this, _| this.warnings_fit = fit);
+                    let view = view.entity_id();
+                    cx.defer(move |cx| cx.notify(view));
+                }
+            });
+            let block = block.type_xs().flex_none().text_color(warning).max_h(room);
+            let block = block.id(("warnings", hash_of(&id))).overflow_y_scroll();
+            let rows = text.warnings.lines().map(|line| {
+                let (label, value) = line.split_once(": ").unwrap_or((line, ""));
+                let head = line[..line.len().min(label.len() + 1)].to_string();
+                let value = div().flex_1().min_w_0().child(value.to_string());
+                let name = div().flex_none().debug_selector(|| label.to_string());
+                let row = div().flex().flex_none().items_start().gap(px(space::TIGHT));
+                row.child(name.child(head)).child(value)
+            });
+            card.warning = Some(block.children(rows).into_any_element());
+        }
+        if !text.targets.is_empty() || !text.main.is_empty() || !text.fields.is_empty() {
+            let height = (window.viewport_size().height * 0.3).min(px(480.));
+            let input = div().id(("approval-input", hash_of(&id))).mono();
+            let input = input.overflow_y_scroll().min_h(px(36.)).max_h(height);
+            let input = input
+                .children((!text.targets.is_empty()).then_some(text.targets))
+                .children((!text.main.is_empty()).then(|| CodeBlock::new(text.main)))
+                .children((!text.fields.is_empty()).then_some(text.fields));
+            // A soft lower edge while text continues below it.
+            let soft = cx.global::<Theme>().bg_primary.opacity(0.7);
+            let more = canvas(
+                |_, window, _| window.content_mask().bounds,
+                move |end, mut edge, window, _| {
+                    let below = end.bottom() - edge.bottom();
+                    edge.origin.y = edge.bottom() - below.clamp(px(0.), px(12.));
+                    window.paint_quad(gpui::fill(edge, soft));
+                },
+            );
+            card.input = Some(input.child(more).into_any_element());
+        }
+        (card.field(body), text.options)
+    }
+
     /// The approval card, or a notice when the request itself is unknown.
     /// Questions have their own card ([`QuestionView`]); a proposed plan has
     /// the plan card.
@@ -2071,6 +2167,9 @@ impl SessionView {
         let question_blocks =
             pending_question(&snap.approvals).is_some_and(super::question::blocks);
         let mut ordered = card_requests(&snap.approvals);
+        self.expanded_approval = self
+            .expanded_approval
+            .filter(|id| snap.approvals.iter().any(|req| req.id == *id));
         let Some(request) = ordered.next() else {
             if question_blocks {
                 return None;
@@ -2109,8 +2208,12 @@ impl SessionView {
         };
         let waiting = 1 + ordered.count();
         let id = request.id;
-        if let Some(plan) = proposed_plan(request) {
-            let mut detail = fleet_core::plan::title(plan).map(str::to_owned);
+        let row = self.state.read(cx).model.session(snap.id);
+        let cwd = row.map_or(Path::new(""), |row| row.cwd.as_path());
+        let codex = row.is_some_and(|it| it.harness.kind == fleet_core::model::HarnessKind::Codex);
+        let text = approval_text(request, cwd, self.expanded_approval == Some(id), codex);
+        if text.plan.is_some() {
+            let mut detail = (!text.name.is_empty()).then(|| text.name.clone());
             if waiting > 1 {
                 let more = format!("{} more waiting", waiting - 1);
                 detail = Some(detail.map_or(more.clone(), |d| format!("{d} ({more})")));
@@ -2121,39 +2224,12 @@ impl SessionView {
                     |d| format!("{d}. Sending your answer..."),
                 ));
             }
-            let (request, plan) = (request.clone(), plan.to_owned());
-            return Some(self.plan_card(snap, &request, &plan, detail, window, cx));
+            return Some(self.plan_card(snap, request, text, detail, window, cx));
         }
-        let (title, detail, preview) = match &request.subject {
-            ApprovalSubject::Tool {
-                name,
-                tool_kind,
-                title,
-                input,
-            } => {
-                let verb = match tool_kind {
-                    ToolKind::Execute => "run a command",
-                    ToolKind::Edit => "edit files",
-                    ToolKind::Read => "read files",
-                    ToolKind::Search => "search",
-                    ToolKind::Fetch => "fetch a URL",
-                    ToolKind::Fleet => "use a fleet tool",
-                    ToolKind::Other => "use this tool",
-                };
-                let shown = input_preview(input, 2048);
-                let shown = if shown.is_empty() {
-                    title.clone()
-                } else {
-                    shown
-                };
-                (
-                    name.to_string(),
-                    format!("wants permission to {verb}"),
-                    Some(CodeBlock::new(SharedString::from(shown))),
-                )
-            }
-            ApprovalSubject::Question { prompt } => {
-                ("Question from the agent".to_owned(), prompt.clone(), None)
+        let (title, detail) = match &request.subject {
+            ApprovalSubject::Tool { .. } => (text.name.clone(), text.detail.clone()),
+            ApprovalSubject::Question { .. } => {
+                ("Question from the agent".to_owned(), text.name.clone())
             }
             // Shown by the question card (filtered out above) and by the
             // plan card (above).
@@ -2169,13 +2245,10 @@ impl SessionView {
         } else {
             detail
         };
-        let mut card = ApprovalCard::new(title).detail(detail);
-        if let Some(preview) = preview {
-            card = card.preview(preview);
-        }
+        let card = ApprovalCard::new(title).detail(detail);
         let free_form = matches!(request.subject, ApprovalSubject::Question { .. })
             && request.options.is_empty();
-        card = card.field(Field::new(self.deny.clone()));
+        let (mut card, options) = self.card_fields(card, id, text, &self.deny, window, cx);
         if free_form {
             card = card.choice(
                 ApprovalChoice {
@@ -2186,7 +2259,7 @@ impl SessionView {
                 cx.listener(move |this, _, _, cx| this.answer(session, id, cx)),
             );
         }
-        for option in &request.options {
+        for option in options {
             let variant = match option.effect {
                 DecisionEffect::AllowOnce => ButtonVariant::Primary,
                 DecisionEffect::AllowAlways => ButtonVariant::Secondary,
@@ -2194,7 +2267,6 @@ impl SessionView {
                     ButtonVariant::GhostDestructive
                 }
             };
-            let option = option.clone();
             card = card.choice(
                 ApprovalChoice {
                     id: option.id.to_string().into(),
@@ -2204,7 +2276,14 @@ impl SessionView {
                 cx.listener(move |this, _, _, cx| this.respond(session, id, &option, cx)),
             );
         }
-        Some(Self::column(card))
+        Some(Self::approval_column(card))
+    }
+
+    fn approval_column(card: ApprovalCard) -> AnyElement {
+        let column = div().min_h_0().flex().flex_col().mx_auto().w_full();
+        let width = px(COLUMN + 2. * space::GROUP);
+        let column = column.max_w(width).px(px(space::GROUP));
+        column.child(card).into_any_element()
     }
 
     fn live_notices(snap: &Snap, cx: &mut Context<'_, Self>) -> Vec<AnyElement> {
@@ -3002,6 +3081,10 @@ impl Render for SessionView {
                 .pb(px(space::GROUP))
                 .child(self.composer.clone()),
         );
+        let mut tail = div().flex_none().flex().flex_col().gap(px(space::INLINE));
+        if approval.is_some() {
+            tail = tail.flex_1().overflow_hidden();
+        }
 
         div()
             .size_full()
@@ -3028,16 +3111,15 @@ impl Render for SessionView {
             .child(
                 div()
                     .w_full()
-                    .flex_none()
+                    .flex_shrink(f32::from(approval.is_some()))
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap(px(space::INLINE))
                     .pt(px(space::INLINE))
                     .children(banners)
                     .children(approval)
-                    .children(background)
-                    .children(question)
-                    .child(composer),
+                    .child(tail.children(background).children(question).child(composer)),
             )
             .into_any_element()
     }
@@ -3046,6 +3128,7 @@ impl Render for SessionView {
 #[cfg(test)]
 mod tests {
     use fleet_core::TurnId;
+    use fleet_core::approval::CLAUDE_EXIT_PLAN;
     use fleet_core::question::{QuestionDelivery, QuestionInput};
     use gpui::{InputEvent as _, Modifiers, TestAppContext};
 
@@ -3801,6 +3884,107 @@ mod tests {
 
     fn tool() -> ApprovalRequest {
         crate::transcript::sample::approval_for("cargo build")
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn approval_shows_the_count_until_show_all(cx: &mut TestAppContext) {
+        use crate::views::{Workspace, session_menu_tests};
+        use sample::approval_with;
+        use serde_json::json;
+        let long = "make ".repeat(1000);
+        let mut input = json!({"cwd":"/other","network":true,"command":long});
+        let mut plan = approval_with(input.clone());
+        if let ApprovalSubject::Tool { name, input, .. } = &mut plan.subject {
+            *name = CLAUDE_EXIT_PLAN.into();
+            input["plan"] = "# Build\n\n- Check \u{202e}\n\n".repeat(100).into();
+        }
+        let cmd = approval_with(input.clone());
+        input["changes"] = vec![json!({"path":"src/main.rs"}); 200].into();
+        let files = approval_with(input);
+        let mut wide = json!({"cwd":"/other","command":"make",
+            "networkApprovalContext":{"host":"o".repeat(300)}});
+        let mut wraps = approval_with(wide.clone());
+        wraps.options[1].label = "Always allow this folder ".repeat(5).into();
+        let mut never = wraps.options[2].clone();
+        (never.id, never.effect) = ("never".into(), DecisionEffect::DenyAlways);
+        wraps.options.push(never);
+        wide["command"] = "x".repeat(70_000).into();
+        let cases = [cmd, files, plan, wraps.clone(), wraps, approval_with(wide)];
+        let named = [2, 30, 1000].map(|count| {
+            let mut input = sample::changes(1);
+            input["changes"][0]["grant"] = "word ".repeat(count).into();
+            approval_with(input)
+        });
+        for (index, request) in cases.into_iter().chain(named).enumerate() {
+            let id = request.id;
+            let width = if index < 3 { 1000. } else { 800. };
+            let height = if index == 4 { 700. } else { 500. };
+            let window = session_menu_tests::approval_window(cx);
+            cx.simulate_window_resize(window.into(), size(px(width), px(height)));
+            let view = window.read_with(cx, Workspace::session_view).unwrap();
+            let state = view.read_with(cx, |view, _| view.state.clone());
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            let update = crate::transcript::TranscriptUpdate::Approvals(vec![request]);
+            state.update(cx, |state, cx| {
+                state.session.as_mut().unwrap().apply(update);
+                cx.notify();
+            });
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+            if index == 2 {
+                let blocks = view.read_with(cx, |ui, _| ui.plan_doc.as_ref().unwrap().1.blocks());
+                let expected = "# Build\n\n- Check \\u{202e}\n\n".repeat(100);
+                let parsed = crate::transcript::markdown::parse(&expected);
+                assert!(parsed.len() > 1 && blocks.iter().eq(&parsed));
+            }
+            if index > 5 {
+                view.update(cx, |view, cx| view.toggle_all(id, cx));
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+                let card = visual.debug_bounds("approval-card").unwrap();
+                let first = visual.debug_bounds("Not shown before").unwrap();
+                assert!(first.is_contained_within(&card));
+                // The text that scrolls stands between: it is at least 36 px high.
+                assert!(first.bottom() + px(36.) < visual.debug_bounds("reason").unwrap().top());
+                assert_eq!(visual.debug_bounds("allow_once-0").is_some(), index != 7);
+                continue;
+            }
+            for step in 0..=2 {
+                let note = "Some warnings do not fit here. Make the window larger to allow this.";
+                let allow = index < 3 || index == 4;
+                let omitted = index < 3 && step != 1 || index == 5;
+                let mut check = |id| visual.debug_bounds(id).unwrap();
+                let card = check("approval-card");
+                assert!(check("facts-untitled").bottom() <= card.top());
+                assert!(card.bottom() <= check("background-drawer").top().min(px(height - 28.)));
+                let labels = ["reason", "Different working folder", "Network access"];
+                let mut seen = labels.map(check).to_vec();
+                let choices = ["allow_once-0", "allow_always-1", "deny-2"].map(|id| (id, allow));
+                let notes = [(note, index == 3), ("omission", omitted)];
+                for (id, visible) in choices.into_iter().chain(notes).chain([("deny-0", !allow)]) {
+                    let bounds = visual.debug_bounds(id);
+                    assert_eq!(bounds.is_some(), visible, "{id}");
+                    seen.extend(bounds);
+                }
+                assert!(visual.debug_bounds("never-1").is_none());
+                let toggle = visual.debug_bounds("approval-show-all");
+                seen.extend(toggle);
+                while let Some(bounds) = seen.pop() {
+                    assert!(bounds.is_contained_within(&card));
+                    assert!(seen.iter().all(|other| !bounds.intersects(other)));
+                }
+                let mut top = |id| visual.debug_bounds(id).map(|it| it.top());
+                assert!(index != 4 || top("allow_always-1") > top("deny-2"));
+                if index >= 3 || step == 2 {
+                    visual.simulate_resize(size(px(width), px(500.)));
+                    visual.update(|window, cx| window.draw(cx).clear(cx));
+                    let shown = visual.debug_bounds("allow_once-0").is_some();
+                    assert_eq!(shown, index < 3);
+                    break;
+                }
+                visual.simulate_click(toggle.unwrap().center(), Modifiers::default());
+                visual.update(|window, cx| window.draw(cx).clear(cx));
+            }
+        }
     }
 
     fn question(delivery: QuestionDelivery) -> ApprovalRequest {

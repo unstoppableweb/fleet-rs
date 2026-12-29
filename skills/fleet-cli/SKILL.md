@@ -131,7 +131,10 @@ project   a repository fleet knows (it keeps its own bare mirror)
   A shell profile, hook or earlier export in the same call does not supply
   variables to `fleet bg`. Use `-- env FOO=1 make test`, not `-- FOO=1 make test`.
   Keep the returned ID. If Fleet says the job may have started, do not retry.
-  Inspect the worktree. A missing result does not mean the command did not run.
+  Inspect the worktree. Use `fleet bg <ses> --list` to see IDs and states only.
+  The same callers as for `--get` see running jobs and retained results.
+  A missing ID does not mean that the command did not run.
+  The list is empty after a restart of Fleet, so an empty list does not prove that a command never ran.
   Fleet holds the checkout until it confirms exit. Idle parking does not stop the job. `fleet watch`
   reports confirmed completion and Fleet tries to wake the session with a system turn.
   If Fleet cannot confirm exit, it sends neither the event nor the turn.
@@ -1336,6 +1339,16 @@ fleet session new --harness claude --worktree app/fix-x \
   `false` leaves the harness's tools alone. The choice applies at launch and
   on reopen, never to a running session. Omit the flag to inherit the setting.
   `true` survives all handoffs. A harness without native subagents drops `false`.
+- `fleet session new --prompt` ends when the agent accepted or refused the first prompt. If the
+  prompt has no known start, the command exits 1. The session exists: its ID is on stdout and in
+  the reason on stderr (with `--wait` only on stderr). Never run `session new` a second time.
+  - "the initial prompt was not started": use `fleet session send <ses> "<prompt>"`.
+  - "Fleet does not know yet if this was sent": look at `fleet session transcript <ses> --all`
+    first. If the prompt is not there, run `fleet session park <ses>` and look again: an idle
+    session can still get a late entry. Send it again only if the chat shows neither the prompt nor
+    any work of the agent (an answer, a thought, a tool call or a failed turn; notices and session
+    states are no work). If Fleet refuses the park, read why. Wait only while a turn runs or the
+    session starts. In each other case do not send it again: tell the person.
 - Target is `--worktree W` or `--cwd DIR` (exactly one). `--agent ID` picks an ACP agent.
   Use `--worktree` to join the project. `--cwd` does not grant project scope, even at
   the checkout root. Use the session tool `fleet_sessions` with `scope: "tree"` to list
@@ -1428,6 +1441,9 @@ If a queued send cannot go (the run ended first, a stop, its start is refused be
 agent gets it, 3 minutes behind a message that hangs in its start, or a restart of Fleet),
 Fleet does not send it later: a notice in the chat of the delegate has the whole text and
 the reason. A chat that hangs while Fleet stops can miss its notice.
+If a text never reached the agent, the send fails with the reason. You can send
+it again. When the same key answers that Fleet does not know the result, use a
+new key. The chat can show a failed turn for the text.
 For ordinary starts, reuse `--idempotency-key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,
 the key has no effect. Holds and steers do not bind keys. Each accepted steer
@@ -1469,9 +1485,12 @@ Otherwise, unless the send is held or queued, `--wait` blocks until the turn end
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
 ```
-approval requested [req_...]: Bash: echo step 0
-  Allow          fleet session approve ses_... req_... allow
-  Deny           fleet session deny ses_... req_... deny
+approval requested [req_...]: the agent wants permission to run a command
+  ! Different working folder: "/srv/prod"
+  | tool: Bash
+  | make deploy
+  Allow once             fleet session approve ses_... req_... allow
+  Deny                   fleet session deny ses_... req_... deny
 ```
 
 and the waiting process sits there until another process answers. So in automation run
@@ -1485,6 +1504,12 @@ fleet session deny <ses> <req> -m "use the test db instead"
 fleet session approve <ses> <req> <option> --effect allow-once   # journal no longer has it
 ```
 
+- `!` marks wider access or missing text, `|` each row of the agent's text (80 columns at most; a
+  terminal that gets narrower can wrap old rows). The words in front of a command are Fleet's.
+  `Allow always`: the agent decides how long. `--wait` and `attach` print at most 12 rows of a tool
+  request. If something is not shown, no approve line is there, and one line says what to do.
+  `fleet session show <ses>` prints up to 64 KiB with the approve line. Scripts use `--json`.
+- `deny` cancels the request if the agent offers no choice to deny.
 - Read `fleet session show <ses>` for pending `req_` ids and options, even if nobody
   was watching when the request arrived. With `--json`, the session object includes
   `pending_approvals[]` (each request has `id`, `subject` and `options`). The approval
@@ -1541,16 +1566,16 @@ session is within its reach (see "Ground rules"). A borrowed credential does not
 ### Questions from the agent
 
 An agent can ask the person questions (Claude's `AskUserQuestion`, Codex's
-`requestUserInput` and its agent messages that ask in passing). `--wait`, `fleet watch`
-and `fleet session show` print them numbered, with their options:
+`requestUserInput` and its agent messages that ask in passing). `--wait` and
+`fleet session show` print them numbered, with their options (`fleet watch`: one line):
 
 ```
 2 questions [req_...] (the agent is waiting):
-  1. [Planet] Which planet is closest to the Sun? (optional)
-     1) Venus: Second planet
-     2) Mercury: First planet
-     or type your own answer
-  2. [Name] What should I call you? (optional)
+  | 1. [Planet] Which planet is closest to the Sun? (optional)
+  |    1) Venus: Second planet
+  |    2) Mercury: First planet
+  |    or type your own answer
+  | 2. [Name] What should I call you? (optional)
   answer with: fleet session answer ses_... req_... --choice 1=1 --text 2="..."  (--skip N, --dismiss)
 ```
 
@@ -1587,14 +1612,14 @@ fleet session answer <ses> <req> --dismiss                    # close them all u
 
 A Codex session in `plan` mode (`--mode plan`) investigates read-only and ends a turn with
 a proposed plan. The turn is over (the session is `idle`); the plan waits as a request that
-`--wait`, `fleet watch` and `fleet session show` print with the whole plan:
+`--wait` and `fleet session show` print with the whole plan (`fleet watch`: one line):
 
 ```
 proposed plan [req_...] (the agent's turn is over; implementing leaves plan mode):
   | # Clamp retry backoff
   | ...
-  Yes, implement this plan fleet session approve ses_... req_... implement
-  No, keep planning fleet session deny ses_... req_... keep_planning
+  Implement              fleet session approve ses_... req_... implement
+  Keep planning          fleet session deny ses_... req_... keep_planning
   or say what to change: fleet session deny ses_... req_... -m "..."
 ```
 
@@ -2370,11 +2395,7 @@ short version:
   The plan can also offer `mcp_migration` items for importer-owned wrappers:
   `--mcp [names or ids]` selects servers and migrations; `--all` leaves migrations
   unselected. Migration preserves project/session selections atomically.
-  On Windows, discovery checks both `HOME` and `USERPROFILE` alongside
-  `%APPDATA%` and `%LOCALAPPDATA%` (deduplicating by directory identity);
-  `--from` / `--canopy-home` requires an existing non-reparse local drive
-  directory (UNC, device, non-local drive, and symlinked or junctioned paths
-  are skipped by discovery and reported as not Canopy data).
+  Import from Canopy is not available on Windows yet.
 
 ## Managed MCP servers
 

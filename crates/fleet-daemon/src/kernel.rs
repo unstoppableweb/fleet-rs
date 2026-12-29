@@ -335,13 +335,10 @@ fn start_sweeps(attachments: &Attachments, store: &Store, shutdown: Cancellation
     let attachments = attachments.clone();
     let store = store.clone();
     let sweep = async move || {
-        let snapshot = attachments.sweep_snapshot().await;
-        let folders: Vec<_> = snapshot.iter().map(|(id, _)| *id).collect();
         // Which of the sessions with a folder are gone, or their worktree
-        // is: one keyed lookup per folder. A folder made after this listing
-        // (a new session's) is not judged.
-        let gone = store
-            .read(move |conn| {
+        // is: one keyed lookup per folder.
+        let gone = |folders: Vec<SessionId>| {
+            let read = store.read(move |conn| {
                 let mut stmt = conn.prepare_cached(
                     "SELECT 1 FROM sessions s WHERE s.id = ?1 \
                      AND (s.worktree_id IS NULL \
@@ -354,18 +351,16 @@ fn start_sweeps(attachments: &Attachments, store: &Store, shutdown: Cancellation
                     }
                 }
                 Ok(gone)
-            })
-            .await;
-        let gone = match gone {
-            Ok(gone) => gone,
-            Err(e) => {
-                tracing::warn!(error = %e, "attachment sweep skipped: sessions unreadable");
-                return;
+            });
+            async move {
+                let warn = "attachment sweep skipped: sessions unreadable";
+                (read
+                    .await
+                    .inspect_err(|e| tracing::warn!(error = %e, "{warn}")))
+                .ok()
             }
         };
-        let removed = attachments
-            .sweep(snapshot, move |id| !gone.contains(&id))
-            .await;
+        let removed = attachments.sweep(gone).await;
         if removed > 0 {
             tracing::info!(removed, "removed attachments of sessions that are gone");
         }
@@ -2772,11 +2767,11 @@ impl Kernel {
                     .await
                     .map(|()| S::Ok)
             }
-            R::BackgroundJob { session, action } => self
-                .sessions
-                .background_job(&self.reach, ctx, session, action)
-                .await
-                .map(S::BackgroundJob),
+            R::BackgroundJob { session, action } => {
+                self.sessions
+                    .background_job(&self.reach, ctx, session, action)
+                    .await
+            }
             R::BackgroundCommand(command) => Box::pin(self.run_background_command(ctx, command))
                 .await
                 .map(S::BackgroundJob),

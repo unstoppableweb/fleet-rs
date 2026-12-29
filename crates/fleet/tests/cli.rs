@@ -2647,6 +2647,44 @@ fn session_new_wait_streams_the_reply_and_exits_zero() {
     assert_eq!(stdout, "echo: hi\n");
 }
 
+/// A script that reads exit 1 finds the session on stdout, and on stderr what to do with it.
+#[test]
+fn a_first_prompt_with_no_known_start_ends_with_1_and_names_its_session() {
+    let (fleet, cwd) = (Fleet::new(), tempfile::tempdir().unwrap());
+    let cwd = cwd.path().to_str().unwrap();
+    let took = fleet_core::plan::IMPLEMENT_PROMPT; // The agent takes it; its answer is lost.
+    for (agent, prompt) in [
+        ("fake:preflight_compact=1", "/compact"),
+        ("fake:ambiguous_implement=2", took),
+    ] {
+        let starts = usize::from(prompt == took);
+        let words = ["prompt was not started: ", "Fleet does not know yet"][starts];
+        for option in ["--no-plugins", "--json", "--wait"] {
+            let mut args = vec!["session", "new", "--harness", "fake", "--agent", agent];
+            args.extend(["--cwd", cwd, "--prompt", prompt, option]);
+            let out = fleet.output(&args);
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{option}: {stdout}\n{stderr}");
+            let id = stderr.split("Session ").nth(1).expect(&stderr);
+            let id = id.split(' ').next().unwrap();
+            let next = format!(
+                ". Session {id} exists: do not start a second one. Its commands: `fleet session transcript {id} --all` shows the whole chat, `fleet session park {id}` parks it, `fleet session send {id} \"<prompt>\"` sends the prompt.\n"
+            );
+            assert!(stderr.contains(words), "{option}: {stderr}");
+            assert!(stderr.ends_with(&next), "{option}: {stderr}");
+            assert!(option == "--wait" || stdout.contains(id), "{stdout}");
+            let chat = || fleet.ok(&["session", "transcript", id]);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while starts == 1 && !chat().contains("assistant: echo: ") {
+                assert!(Instant::now() < deadline, "no reply: {}", chat());
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(chat().matches("user: ").count(), starts, "{}", chat());
+        }
+    }
+}
+
 #[test]
 fn session_lifecycle_commands() {
     let fleet = Fleet::new();
@@ -4485,10 +4523,13 @@ fn approvals_are_displayed_and_answered_from_another_command() {
         .skip(1)
         .collect();
     assert_eq!(words[..2], ["session", "approve"], "{command}");
+    let notice = std::fs::read_to_string(&err_file).unwrap();
+    assert!(notice.contains("\n  | echo step"), "{notice}");
     let shown = fleet.json(&["session", "show", words[2]]);
     assert_eq!(shown["pending_approvals"][0]["id"], words[3], "{shown}");
     let text = fleet.ok(&["session", "show", words[2]]);
     assert!(text.contains(words[3]), "{text}");
+    assert!(text.contains("\n  | echo step"), "{text}");
     fleet.ok(&words);
 
     let status = waiter.wait().unwrap();
@@ -5001,6 +5042,66 @@ fn check_attach_settlement(action: &str, state: &str, already_settled: bool) {
         assert_eq!(last["data"]["body"]["type"], "session_upserted");
         assert_eq!(last["data"]["body"]["data"]["id"], id);
         assert_eq!(last["data"]["body"]["data"]["state"]["state"], state);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attach_ctrl_c_during_a_request_exits_without_an_answer() {
+    use fleet_core::{RequestId, SessionId, TurnId};
+    use fleet_protocol::{ClientMessage, Manifest, ServerCodec, ServerMessage};
+    use futures::{SinkExt as _, StreamExt as _};
+    use rustix::process::{Pid, Signal, kill_process};
+    use serde_json::{from_value, json};
+    use tokio_util::codec::Framed;
+
+    for (flag, code) in [("--tail=1", 0), ("--until-settled", 1)] {
+        let (session, asks) = (SessionId::new(), [RequestId::new(), RequestId::new()]);
+        let args = ["session", "attach", &session.to_string(), flag];
+        let (reading, second_read) = tokio::sync::oneshot::channel();
+        let run = async |mut command: tokio::process::Command| {
+            let child = command.spawn().unwrap();
+            let pid = Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+            second_read.await.unwrap();
+            kill_process(pid.unwrap(), Signal::INT).unwrap();
+            child.wait_with_output().await.unwrap()
+        };
+        let row = json!({"id": session, "root": session, "depth": 0, "cwd": "/tmp", "title": "Asks",
+            "harness": {"kind": "fake"}, "permission_mode": "ask", "state": {"state": "idle"},
+            "native": {}, "created_at": 0, "last_active_at": 0});
+        let ok = json!({"type": "session", "data": row});
+        let opened = json!({"type": "session_opened", "data": {"session": row, "items": [],
+            "sub": 1, "cursor": {"epoch": 1, "seq": 0}}});
+        let events = asks.map(|id| {
+            json!({"type": "event", "data": {"sub": 1, "cursor": {"epoch": 1, "seq": 1}, "body": {
+            "type": "session", "data": {"event": {"session": session, "seq": 1, "at": 0, "kind": {
+            "type": "approval_requested", "request": {"id": id, "turn": TurnId::new(),
+            "subject": {"kind": "question", "prompt": "Go on?"}, "options": []}}}}}}})
+        });
+        let mut replies = vec![(ok, vec![]), (opened, events.to_vec())];
+        let script = async move |mut peer: Framed<tokio::net::UnixStream, ServerCodec>, _| {
+            let (mut reading, mut seen) = (Some(reading), Vec::new());
+            while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
+                seen.push(request.body.method());
+                if let Some((ok, events)) = replies.pop() {
+                    let reply = json!({"id": request.id, "result": {"ok": ok}});
+                    let reply = json!({"type": "response", "data": reply});
+                    for frame in std::iter::once(reply).chain(events) {
+                        let frame = from_value::<ServerMessage>(frame).unwrap();
+                        peer.send(frame).await.unwrap();
+                    }
+                } else if let Some(reading) = reading.take() {
+                    reading.send(()).unwrap(); // Attach listens since the first read of the row.
+                }
+            }
+            seen.retain(|method| *method != "unsubscribe");
+            assert_eq!(seen, ["open_session", "get_session", "get_session"]);
+        };
+        let output = run_with_scripted_daemon(&args, Manifest::current(), run, script).await;
+        let text = String::from_utf8(output.stderr).unwrap();
+        let shown = asks.map(|id| text.contains(&id.to_string()));
+        let ended = (output.status.code(), text.contains("wait canceled"), shown);
+        assert_eq!(ended, (Some(code), code == 1, [true, false]), "{text}");
     }
 }
 

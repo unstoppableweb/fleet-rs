@@ -53,12 +53,14 @@ use crate::error::{ServiceError, ServiceResult, UnsentCause};
 const RETRY_PAUSE: Duration = Duration::from_millis(20);
 /// Attempts before giving up on a session that keeps closing (~1 s).
 const MAX_ATTEMPTS: u32 = 50;
+/// How long a start or a stop waits for the write of a notice in a parked chat.
+const NOTICE_WAIT: Duration = Duration::from_secs(5);
 /// How often a scheduled send asks a busy actor again.
 const BUSY_POLL: Duration = Duration::from_millis(250);
 
 /// The turn an opening session starts as its first act.
 pub(super) struct FirstTurnSpec {
-    send: Option<super::OwnedSend>,
+    send: Option<super::Waits>,
     initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -370,7 +372,7 @@ pub(super) fn check_state(
 /// How [`Env::send_turn_inner`] starts its turn, beyond the input and options.
 #[derive(Default)]
 pub(super) struct TurnPlan {
-    pub(super) send: Option<super::OwnedSend>,
+    pub(super) send: Option<super::Waits>,
     pub(super) hold_policy: HoldPolicy,
     pub(super) interactive_person: bool,
     /// Re-evaluated before every attempt, including a cold resume's first turn.
@@ -484,15 +486,17 @@ impl Env {
         let mut attempts = 0;
         let mut restart_park = None;
         let place = self.line_up(id, false);
+        let notice_until = Instant::now() + NOTICE_WAIT;
         while attempts < MAX_ATTEMPTS {
-            if plan.scheduled && request.caller.is_cancelled() {
-                return Err(self.send_cancelled());
-            }
             attempts += 1;
             let changed = self.index.slot_changed();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            match self.index.get(id) {
+            let slot = self.slot(id, notice_until).await;
+            if self.is_closing() || (plan.scheduled && request.caller.is_cancelled()) {
+                return Err(self.send_cancelled());
+            }
+            match slot {
                 Some(Slot::Live(live)) => {
                     let _pending = live.pending_send();
                     let sent = loop {
@@ -1047,9 +1051,13 @@ impl Env {
         if let Some(guard) = &plan.guard {
             guard().await.map_err(refuse)?;
         }
-        // During the worktree load: refuse before the interruption is dismissed.
-        if let Some(worktree) = session.worktree_id
-            && let Err(error) = self.worktrees.lease(worktree)
+        // Without the worktrees: refuse before an unguarded send dismisses the interruption.
+        let available = match session.worktree_id {
+            Some(worktree) => self.worktrees.lease(worktree).map(drop),
+            None if plan.guard.is_none() => self.worktrees.lease_cwd(&session.cwd).await.map(drop),
+            None => Ok(()),
+        };
+        if let Err(error) = available
             && error.code == fleet_protocol::ErrorCode::Unavailable
         {
             return Err(refuse(error));
@@ -1268,7 +1276,7 @@ impl Env {
         };
         let id = opened.live.id;
         let first = FirstTurnSpec::from(turn);
-        let announce = first.announce_failure;
+        let (announce, prompt) = (first.announce_failure, first.preflight_input.clone());
         let refused = match self
             .open_again(id, &opened.live.generation, first, request, reopen_guard)
             .await
@@ -1293,7 +1301,8 @@ impl Env {
                 .err()
                 .unwrap_or_else(|| CallError::Reopen.into_service(id)),
         };
-        if announce && let Err(e) = self.post_notice(id, initial_prompt_failed(&refused)).await {
+        let notice = initial_prompt_failed(&refused, &prompt);
+        if announce && let Err(e) = self.post_notice(id, notice).await {
             tracing::warn!(session = %id, error = %e, "the refusal of an initial prompt could not be announced");
         }
         opened.first_turn = Err(refused);
@@ -1386,7 +1395,7 @@ impl Env {
                 }
                 Some(Slot::Opening(_)) => {}
                 None => {
-                    if let Ok(_claim) = self.claim(id) {
+                    if let Ok(_claim) = self.claim_for(id, true) {
                         let row = self.load(id).await?;
                         let floor = self
                             .store()
@@ -2233,7 +2242,10 @@ impl Env {
                         origin,
                     ),
                     None,
-                    TurnPlan::default(),
+                    TurnPlan {
+                        send: Some(super::Waits(None)),
+                        ..TurnPlan::default()
+                    },
                 ))
                 .await
                 .map(|_| ())

@@ -695,6 +695,7 @@ async fn an_update_retires_each_session() {
     rig.kernel.shutdown().await;
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn replacing_a_wrapper_with_a_managed_server_retires_its_scope() {
     use fleet_core::import::{ImportOptions, ImportOutcome, ImportSourceKind};

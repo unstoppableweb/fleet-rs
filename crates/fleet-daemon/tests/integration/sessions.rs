@@ -338,6 +338,18 @@ async fn daemon_job_survives_idle_park_but_not_stop_or_revocation() {
                 harness: Some(ProcessIdentity { pid, start_time }),
                 evidence: Evidence::Tree,
             });
+            let list = RequestBody::BackgroundJob {
+                session,
+                action: BackgroundAction::List,
+            };
+            let rows = kernel.handle(&agent, list.clone()).await.unwrap();
+            let mut person = RequestCtx::internal();
+            person.caller = Caller::Person;
+            assert_eq!(kernel.handle(&person, list).await.unwrap(), rows);
+            assert_eq!(
+                serde_json::to_value(rows).unwrap()["data"],
+                serde_json::json!([{"id":job.id,"status":"running"}])
+            );
             let (queued, release) = sessions.close_pauses().job_inspection.arm(session);
             let read = kernel.handle(
                 &agent,
@@ -18564,6 +18576,75 @@ mod leases {
             bg_receipt(fleet_proc::ReaperKind::Auto).await;
         }
 
+        fn list_jobs(session: SessionId) -> RequestBody {
+            RequestBody::BackgroundJob {
+                session,
+                action: fleet_protocol::request::BackgroundAction::List,
+            }
+        }
+
+        #[tokio::test]
+        async fn bg_list_refusals_disclose_neither_session_nor_job() {
+            let (_home, rig, session) = bg_session(fleet_proc::ReaperKind::Auto).await;
+            let kernel = &rig.kernel;
+            let person = RequestCtx::internal();
+            let pid = std::process::id();
+            let start_time = fleet_proc::process_start_time(pid).unwrap();
+            let _binding =
+                kernel
+                    .deps
+                    .credentials
+                    .bind_process(pid, start_time, session, PermissionMode::Ask);
+            let callers = [
+                Caller::Remote(fleet_daemon::ctx::RemoteCaller { controller: None }),
+                Caller::Unverified {
+                    conflicting_session_evidence: false,
+                },
+                Caller::Session(SessionCaller {
+                    session: Some(session),
+                    harness: None,
+                    evidence: Evidence::Credential,
+                }),
+                Caller::Session(SessionCaller {
+                    session: Some(session),
+                    harness: Some(ProcessIdentity { pid, start_time }),
+                    evidence: Evidence::Tree,
+                }),
+            ];
+            let refused = async |caller: &Caller, target| {
+                let mut ctx = person.clone();
+                ctx.caller = caller.clone();
+                let error = kernel.handle(&ctx, list_jobs(target)).await.unwrap_err();
+                assert_eq!(error.code, ErrorCode::Unauthorized);
+                error
+            };
+            let missing = SessionId::new();
+            assert_eq!(
+                kernel.handle(&person, list_jobs(session)).await.unwrap(),
+                ResponseBody::BackgroundJobs(vec![])
+            );
+            for caller in &callers {
+                assert_eq!(
+                    refused(caller, session).await,
+                    refused(caller, missing).await
+                );
+            }
+            let action = Start {
+                argv: vec!["true".into()],
+            };
+            kernel
+                .handle(&person, RequestBody::BackgroundJob { session, action })
+                .await
+                .unwrap();
+            for caller in &callers {
+                assert_eq!(
+                    refused(caller, session).await,
+                    refused(caller, missing).await
+                );
+            }
+            kernel.shutdown().await;
+        }
+
         async fn bg_rig(reaper: fleet_proc::ReaperKind) -> (TempDir, WtRig) {
             let home = TempDir::new().unwrap();
             let supervisor = Supervisor::with_config(SupervisorConfig {
@@ -18729,6 +18810,19 @@ mod leases {
             assert_eq!(error.code, ErrorCode::StartedCleanupPending);
             assert_eq!(error.retry_after_ms, None);
             assert!(error.message.contains(&id) && error.message.contains("Do not retry"));
+            let list = rig.kernel.handle(&ctx, list_jobs(session)).await.unwrap();
+            let ResponseBody::BackgroundJobs(rows) = list else {
+                panic!()
+            };
+            if reaper == fleet_proc::ReaperKind::Auto {
+                assert_eq!(rows[0].id, id);
+                assert!(matches!(
+                    rows[0].status,
+                    JobStatus::Running | JobStatus::Exited(0)
+                ));
+            } else {
+                assert_eq!(rows, []);
+            }
             rig.kernel.shutdown().await;
         }
 
@@ -19536,6 +19630,19 @@ mod leases {
             drop(binding);
             let (_binding, ctx) = agent_of(kernel, owner);
             kernel.handle(&ctx, command()).await.unwrap();
+            let denied = kernel.handle(&ctx, list_jobs(child)).await.unwrap_err();
+            assert_eq!(denied.code, ErrorCode::Unauthorized);
+            assert_eq!(
+                kernel
+                    .handle(&ctx, list_jobs(SessionId::new()))
+                    .await
+                    .unwrap_err(),
+                denied
+            );
+            assert_eq!(
+                kernel.handle(&ctx, list_jobs(owner)).await.unwrap(),
+                ResponseBody::BackgroundJobs(vec![])
+            );
 
             // Input from outside arrives after the first check of a start.
             let (checked, go_on) = sessions.close_pauses().job_check.arm(owner);
@@ -22330,6 +22437,7 @@ async fn caller_initial_text(caller: Caller) {
                             && notice.code == "initial_prompt_failed"
                         {
                             assert!(notice.message.contains(reason), "{notice:?}");
+                            assert!(notice.message.ends_with("\n\ndiscuss @fixture"));
                             break;
                         }
                     }

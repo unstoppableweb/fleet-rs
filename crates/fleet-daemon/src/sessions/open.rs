@@ -1536,12 +1536,12 @@ async fn open_session_inner(
     // A removed or closing session is not opened again; a turn that
     // announces its refusal says so while the actor still runs.
     let reopen = if removed || env.is_closing() {
-        if reopen.as_ref().is_some_and(|turn| turn.announce_failure)
+        if let Some(turn) = reopen.as_ref().filter(|turn| turn.announce_failure)
             && let Err(e) = &first_turn
         {
             let _ = live
                 .call(|reply| Command::Notice {
-                    notice: Box::new(initial_prompt_failed(e)),
+                    notice: Box::new(initial_prompt_failed(e, &turn.preflight_input)),
                     reply: Some(reply),
                 })
                 .await;

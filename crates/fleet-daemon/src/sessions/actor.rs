@@ -298,7 +298,7 @@ pub(super) enum ClosePolicy {
 
 /// Start a turn.
 pub(super) struct StartTurnCmd {
-    pub(super) send: Option<super::OwnedSend>,
+    pub(super) send: Option<super::Waits>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
     pub(super) hold_policy: HoldPolicy,
@@ -876,7 +876,7 @@ struct KeptError {
 /// between it becoming idle and its first turn starting).
 #[derive(Clone)]
 pub(super) struct FirstTurn {
-    pub(super) send: Option<super::OwnedSend>,
+    pub(super) send: Option<super::Waits>,
     pub(super) initial_copies: Option<Arc<crate::attachments::InitialCopies>>,
     pub(super) turn: TurnId,
     pub(super) input: TurnInput,
@@ -921,6 +921,17 @@ pub(super) struct Startup {
     pub(super) existing_acp: Option<Arc<super::acp::ExistingOpen>>,
 }
 
+/// What the sender of a create's initial prompt reads: a certain refusal, or an unknown result.
+pub(super) fn initial_prompt_error(error: &ServiceError) -> String {
+    let why = &error.message;
+    if error.not_sent {
+        return format!("the initial prompt was not started: {why}");
+    }
+    // An idle chat can still get a late entry. A parked one cannot: its agent has ended.
+    let next = "If it is not there, park the session and look again: send it again only if the chat shows neither this nor any work of the agent. If Fleet refuses the park, read why.";
+    format!("{} {next} Reason: {why}", crate::broker::UNCONFIRMED)
+}
+
 /// What a new session decides while it is `Starting`: its actor reads no command, so input waits.
 #[derive(Clone, Copy)]
 pub(super) struct Creation {
@@ -935,11 +946,13 @@ pub(super) struct Creation {
 }
 
 /// The notice of a create's initial prompt that did not start.
-pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
+pub(super) fn initial_prompt_failed(error: &ServiceError, prompt: &TurnInput) -> Notice {
+    use crate::broker::whole_text;
+    let (said, text) = (initial_prompt_error(error), whole_text(prompt));
     Notice {
         severity: Severity::Warning,
         code: "initial_prompt_failed".into(),
-        message: format!("the initial prompt was not started: {}", error.message),
+        message: format!("{said}\n\n{text}"),
         limit: None,
         compaction: None,
     }
@@ -947,7 +960,7 @@ pub(super) fn initial_prompt_failed(error: &ServiceError) -> Notice {
 
 #[derive(Default)]
 struct TurnAdditions {
-    send: Option<super::OwnedSend>,
+    send: Option<super::Waits>,
     commit_check: Option<crate::reach::CommitCheck>,
     riders: Vec<super::TurnRider>,
     delivery: Option<super::hooks::PendingTurnClaim>,
@@ -1485,6 +1498,8 @@ pub(super) struct Actor {
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
     held_sent: std::collections::HashMap<TurnId, (SessionId, String)>,
     accepted_start: Option<(TurnId, bool)>,
+    /// Why the agent never got the saved input of the present start.
+    refused_input: Option<ServiceError>,
     prior_last_turn: Option<LastTurn>,
     dispatch_hold: Option<(TurnId, super::source_use::SourceHold)>,
     history_checkpoint: Option<TurnId>,
@@ -1806,6 +1821,7 @@ impl Actor {
             held_start: None,
             held_sent: std::collections::HashMap::new(),
             accepted_start: None,
+            refused_input: None,
             prior_last_turn: None,
             installed_reservation: actor_owner
                 .filter(|owner| owner.reservation.is_some())
@@ -2319,6 +2335,8 @@ impl Actor {
                         ..
                     })
                 );
+                let unsent =
+                    matches!(&started, Err(failed) if failed.outcome != StartOutcome::Ambiguous);
                 let result = started.map_err(|error| {
                     if retry.retry_busy
                         && error.outcome != StartOutcome::Ambiguous
@@ -2346,10 +2364,12 @@ impl Actor {
                 }
                 if announce
                     && !reopen
-                    && let Err(e) = &result
+                    && let Err(mut e) = result.clone()
                 {
+                    // `into_service` above drops the class for a delegate.
+                    e.not_sent |= unsent;
                     self.emitter.emit(EventKind::Notice {
-                        notice: initial_prompt_failed(e),
+                        notice: initial_prompt_failed(&e, &retry.preflight_input),
                     });
                 }
                 if reopen {
@@ -4111,9 +4131,19 @@ impl Actor {
         additions: TurnAdditions,
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
-        let result = self
+        let waits = additions.send.is_some();
+        let mut result = self
             .start_turn_decision(turn, input, provenance, gates, additions, dispatch)
             .await;
+        if let Some(error) = self.refused_input.take().filter(|_| waits) {
+            // The sender can use its key again.
+            let free = WriteCmd::RefusePersonStart(self.id, turn);
+            let _ = self.env.store().write(free).await;
+            if let Some(hooks) = self.env.hooks() {
+                hooks.start_refused(turn);
+            }
+            result = Err(error.not_sent().into());
+        }
         if self.held_start.is_none()
             && self
                 .held_input
@@ -4573,6 +4603,7 @@ impl Actor {
         dispatch: Dispatch,
     ) -> Result<(), StartFailed> {
         let restart_continuation = restart.at;
+        let key = send.as_ref().and_then(|sender| sender.0.as_ref());
         let scheduled = matches!(
             dispatch,
             Dispatch::Turn {
@@ -4849,7 +4880,7 @@ impl Actor {
                 }
             }
             let conditions = broker_delivery::InputConditions {
-                send: send.as_ref().map(|owned| owned.0.clone()),
+                send: key.map(|owned| owned.0.clone()),
                 compaction: matches!(dispatch, Dispatch::Compact { .. }),
                 deadline: deadline.map(Instant::into_std),
                 handoff,
@@ -4960,7 +4991,7 @@ impl Actor {
                     }
                     committed_input = Some(input.clone());
                 }
-                owner.confirm_start |= send.is_some();
+                owner.confirm_start |= key.is_some();
                 self.owned_turn = Some(Box::new(owner));
                 self.background_grace = None;
                 if delegated
@@ -5308,6 +5339,11 @@ impl Actor {
                     });
                 }
                 if !pending || self.finished {
+                    // The exit settles a charged turn. Its sender still reads that nothing went.
+                    // An exit ends a start that the agent never showed, too.
+                    let seen = !pending && self.live.handle.history_turn_started(turn);
+                    let unsent = !seen && outcome == StartOutcome::Refused;
+                    self.refused_input = unsent.then(|| error.into());
                     return Ok(());
                 }
                 if held && recheck && !retried_refusal {
@@ -5472,6 +5508,7 @@ impl Actor {
 
     async fn end_refused_input(&mut self, turn: TurnId, error: ServiceError) {
         let writer_owned = self.owns_committed_turn(turn);
+        self.refused_input = Some(error.clone());
         let outcome = TurnOutcome::Failed {
             message: error.message,
             retryable: false,
@@ -7694,7 +7731,7 @@ impl Actor {
             (None, false, false),
             None,
             TurnAdditions {
-                send: None,
+                send: Some(super::Waits(None)),
                 commit_check: None,
                 riders: prepared.riders,
                 mail: None,

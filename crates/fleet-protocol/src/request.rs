@@ -434,6 +434,7 @@ pub(crate) fn decode_extension<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 pub enum BackgroundAction {
     Start { argv: Vec<String> },
     Get { id: String },
+    List,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,7 +460,7 @@ impl std::fmt::Debug for BackgroundCommand {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 pub enum RequestBody {
-    /// Answered with `BackgroundJob`.
+    /// Answered with `BackgroundJob` or `BackgroundJobs` for a list.
     BackgroundJob {
         session: SessionId,
         action: BackgroundAction,

@@ -990,11 +990,7 @@ Use `fleet_session_set` separately for model, effort, speed or permission change
 
 Discovery checks `~/.canopy` and `~/.unstoppable-code`, each with `-rc`, `-dev`
 and `-internal` variants, plus `$CANOPY_DATA_DIR` and explicit roots.
-On Windows, discovery checks both `HOME` and `USERPROFILE` alongside
-`%APPDATA%` and `%LOCALAPPDATA%` (deduplicating by directory identity).
-`fleet_import_scan` (with `root`) and `fleet_import_apply` require an absolute
-local drive path: UNC, device, and non-local drive paths are refused with
-`InvalidRequest`, and symlinked or junctioned roots fail as not a directory.
+Import from Canopy is not available on Windows yet.
 
 1. `fleet_import_scan {}` lists Canopy data directories found on this machine (`root`,
    `label`, counts). Choose one with the user.
@@ -1087,6 +1083,9 @@ If a queued send cannot go (the run ended first, a stop, its start is refused be
 agent gets it, 3 minutes behind a message that hangs in its start, or a restart of Fleet),
 Fleet does not send it later: a notice in the chat of the delegate has the whole text and
 the reason. A chat that hangs while Fleet stops can miss its notice.
+If a text never reached the agent, the send fails with the reason. You can send
+it again. When the same key answers that Fleet does not know the result, use a
+new key. The chat can show a failed turn for the text.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 For ordinary starts, reuse `idempotency_key` with the same receiver, person
 or verified agent session, input and options. For a sender Fleet cannot verify,

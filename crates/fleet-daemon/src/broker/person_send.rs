@@ -29,7 +29,8 @@ const NOT_SENT: &str = "This message was not sent. Send it again if you still wa
 /// How long each text waits behind one that hangs in its start.
 const BEHIND_LIMIT: Duration = Duration::from_mins(3);
 const HANGS: &str = "The message before this one still hangs, so this one was not sent.";
-const UNCONFIRMED: &str = "Fleet does not know yet if this was sent. Look at the chat first.";
+pub(crate) const UNCONFIRMED: &str =
+    "Fleet does not know yet if this was sent. Look at the chat first.";
 
 pub(crate) enum PersonSendResponse {
     Started(TurnId),
@@ -105,6 +106,14 @@ impl PersonSend {
         }
     }
 
+    pub(super) fn starts(&self) {
+        let told = self.receipt.queued.load(Ordering::Relaxed);
+        if let Some(inner) = self.inner.upgrade().filter(|_| told) {
+            let key = (self.generation.child, self.receipt.wake.turn);
+            inner.unsent.lock().insert(key, None);
+        }
+    }
+
     fn end(&self, sent: ServiceResult<TurnId>) {
         let key = (self.generation.child, self.receipt.wake.turn);
         if let Err(error) = &sent
@@ -125,11 +134,7 @@ impl PersonSend {
             if let files @ 1.. = self.input.attachments.len() {
                 line = format!("{line}(with {files} file(s); add them again)\n");
             }
-            for block in &self.input.content {
-                if let ContentBlock::Text { text } = block {
-                    line = line + "\n" + text;
-                }
-            }
+            line = line + "\n" + &whole_text(&self.input);
             inner.unsent.lock().insert(key, Some(line));
         } else if let Some(inner) = self.inner.upgrade() {
             inner.unsent.lock().remove(&key);
@@ -654,6 +659,15 @@ impl Broker {
     }
 }
 
+/// The whole text of a message, for a notice.
+pub(crate) fn whole_text(input: &TurnInput) -> String {
+    let blocks = input.content.iter().filter_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    blocks.collect::<Vec<_>>().join("\n")
+}
+
 fn mismatch() -> ServiceError {
     ServiceError::conflict("operation_mismatch: this key was used with different text or options")
         .not_sent()
@@ -723,10 +737,6 @@ impl Inner {
             cancel: self.deps.shutdown.child_token(),
             ..RequestCtx::internal()
         };
-        if send.receipt.queued.load(Ordering::Relaxed) {
-            let key = (child, send.receipt.wake.turn);
-            self.unsent.lock().insert(key, None);
-        }
         tokio::spawn(Arc::clone(&self).limit_behind(attempt, Arc::clone(&send.receipt)));
         // Its notice comes before the next start and before the notices of younger texts.
         let _place = self.start_place(child).await;
