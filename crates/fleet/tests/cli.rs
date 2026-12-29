@@ -48,7 +48,7 @@ mod skill_drift;
 mod steer_agent;
 
 use daemon_guard::ChildGuard;
-use fleet::{Fleet, bench, fleetd_bin, metric};
+use fleet::{Fleet, bench, fleetd_bin, metric, own_daemon};
 #[cfg(unix)]
 use steer_agent::install_steering_fixture;
 
@@ -1416,6 +1416,8 @@ fn status_json_starts_the_daemon_and_reports_it() {
     std::fs::write(&record_path, &record).unwrap();
     let marker_path = run.join("shared-session.unknown");
     std::fs::write(&marker_path, "unknown leader\n").unwrap();
+    // This daemon refuses a stop request, so the test owns it.
+    let _selected_daemon = own_daemon(Command::new(fleetd_bin()), selected.home.path());
     let status = fleet.json(&args);
     assert_eq!(status["shared_sessions"]["recorded"], 1);
     assert_eq!(status["shared_sessions"]["unknown"], true);
@@ -1453,6 +1455,8 @@ fn a_damaged_earlier_registry_limits_outside_callers_and_says_how_to_recover() {
         .create(&run)
         .unwrap();
     std::fs::write(run.join("children.json"), b"{not json").unwrap();
+    // This daemon refuses a stop request, so the test owns it.
+    let _daemon = own_daemon(Command::new(fleetd_bin()), fleet.home.path());
 
     let status = fleet.json(&["status"]);
     assert_eq!(status["outside_callers_limited"], true, "{status}");
@@ -8859,11 +8863,11 @@ fn a_panicking_cli_test_reaps_its_daemon_even_without_discovery() {
     let lines = spawn_lines(&mut spawner);
     let _: Value = serde_json::from_str(&next_line(&lines)).unwrap();
     std::fs::remove_file(home.join("run/daemon.json")).unwrap();
-    let result = std::panic::catch_unwind(move || {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _fleet = fleet;
         let _spawner = spawner;
         panic!("simulated mid-test assertion failure");
-    });
+    }));
     assert!(result.is_err());
     // The spawner's guard reaps the spawner before this check.
     let spawner_pid = rustix::process::Pid::from_raw(i32::try_from(spawner_pid).unwrap()).unwrap();
