@@ -1,0 +1,11 @@
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -1648,7 +1648,6 @@
+                     .get(&e.child)
+                     .is_some_and(|r| r.rec.generation > e.generation)
+                     || matches!(e.reason, Some((_, true)))
+-                    || e.retried
+             })
+             .map(|e| NoticeEntry {
+                 hold: Hold::ForPerson,

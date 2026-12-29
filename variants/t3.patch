@@ -1,0 +1,19 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -10388,11 +10388,10 @@
+             return;
+         }
+         // A local end is no proof: the proof of the real end, or the exit, comes later.
+-        if source != TurnEndSource::AdapterLocal
+-            && self
+-                .report_steer
+-                .as_ref()
+-                .is_some_and(|pending| pending.identity.turn() == turn)
++        if self
++            .report_steer
++            .as_ref()
++            .is_some_and(|pending| pending.identity.turn() == turn)
+         {
+             let ended = source == TurnEndSource::Provider && self.closing.is_none();
+             Box::pin(self.finish_report_steer(ended)).await;

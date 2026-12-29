@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-daemon/src/broker/notice.rs b/crates/fleet-daemon/src/broker/notice.rs
+--- a/crates/fleet-daemon/src/broker/notice.rs
++++ b/crates/fleet-daemon/src/broker/notice.rs
+@@ -1012,12 +1012,6 @@
+             let mut entries = match st.notices_in(parent, life) {
+                 Some(n) if waiting || n.wakes(may_wake) => {
+                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
+-                    if steer.is_some() {
+-                        // A second steer could end without an echo, too: a repeat waits for a turn.
+-                        let (repeats, fresh) = entries.into_iter().partition(|e| e.retried);
+-                        n.restore(repeats);
+-                        entries = fresh;
+-                    }
+                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
+                     if self.delivery.get().is_some() && steer.is_some() && entries.len() > limit {
+                         n.restore(entries.split_off(limit));
