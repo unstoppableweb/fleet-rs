@@ -3286,7 +3286,7 @@ mod tests {
         async fn session_copies_at_first_readiness() {
             use crate::bus::{Delivery, Subscription};
             use crate::ctx::RequestCtx;
-            use fleet_protocol::event::EventBody;
+            use fleet_protocol::event::{EventBody, SubscriptionFilter};
             use fleet_protocol::request::CreateSession;
             use futures::FutureExt;
             use serde_json::{from_value, json};
@@ -3332,7 +3332,12 @@ mod tests {
             }]})).unwrap();
             let grant = SelectionChange::Patch(patch);
             let approve = || service.change_project_selection(project, grant.clone());
-            let subscribe = || kernel.bus().subscribe(Default::default(), None).unwrap();
+            let subscribe = || {
+                kernel
+                    .bus()
+                    .subscribe(SubscriptionFilter::default(), None)
+                    .unwrap()
+            };
             let announcements = |mut events: Subscription, id| {
                 let mut records = Vec::new();
                 while let Some(Some(event)) = events.next().now_or_never() {
@@ -3537,7 +3542,7 @@ mod tests {
                 let saved = service.session_selection(id).await.unwrap().unwrap();
                 let copy = &saved.selection.extensions[0];
                 assert_eq!(copy.stamp.pending_from, Some(project));
-                assert!(announcements(events, id).is_empty());
+                assert_eq!(announcements(events, id), Vec::<SelectionRecord>::new());
                 let events = subscribe();
                 let (settled, release) = sessions.turn_idle_pause().arm(id);
                 let input = fleet_core::event::TurnInput::text("retry");
