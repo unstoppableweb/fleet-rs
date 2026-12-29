@@ -1,0 +1,58 @@
+diff --git a/crates/fleet-store/src/broker_delivery/ownership/end.rs b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+index acb4b3094..f36fe6d84 100644
+--- a/crates/fleet-store/src/broker_delivery/ownership/end.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+@@ -279,9 +279,8 @@ pub(in crate::broker_delivery) fn apply(
+         && matches!(end.evidence, EndEvidence::Waiting(_))
+         && current.phase == OwnerPhase::WaitExpiring
+         && wait_expiry(conn, end.session, current)?.is_some_and(|expiry| expiry.released_only);
+-    // The IDs of one process grow: a turn of the agent since this end began refuses it, also when
+-    // that turn is over. An ID above a new one is of a process before the clock was set back.
+-    // The plus sign keeps the search on the few newest IDs.
++    // The IDs grow with the time: a turn of the agent since this end began refuses it, also when
++    // that turn is over. The plus sign keeps the search on the few newest IDs.
+     if previous_wait.is_some()
+         && current.phase == OwnerPhase::Waiting
+         && matches!(&end.disposition, EndDisposition::Settle { record, .. }
+@@ -289,13 +288,11 @@ pub(in crate::broker_delivery) fn apply(
+         && conn
+             .prepare_cached(
+                 "SELECT EXISTS (SELECT 1 FROM broker_delivery_owner_operations
+-                 WHERE operation_id BETWEEN ?1 AND ?3
+-                   AND +session_id = ?2 AND kind = 'provider_fence')",
+-            )?
+-            .query_row(
+-                params![end.operation, end.session.as_uuid(), Uuid::now_v7()],
+-                |row| row.get(0),
++                 WHERE operation_id > ?1 AND +session_id = ?2 AND kind = 'provider_fence')",
+             )?
++            .query_row(params![end.operation, end.session.as_uuid()], |row| {
++                row.get(0)
++            })?
+     {
+         return Err(refused("provider_turn_busy"));
+     }
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index e3d374a3c..ef52e49a5 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -10725,14 +10725,11 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     If the hour runs out during an own turn that then completes with an answer, the
+     look goes first. If the run is still open after it and got no new hour, the wait fails.
+     If a next own turn started after the end began, the store refuses the end, also when
+-    that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
+-    order of the version 7 IDs, which holds inside one process. An old mark with an ID
+-    from the future does not count: the clock was set back while Fleet was off.
+-    The run waits again at once, and its hour starts at this refusal. The end is not
+-    repeated: only the look after that turn closes the run, with the answer of that turn.
+-    If that turn fails, is interrupted or gives no answer, the run stays open for the rest
+-    of the hour. An end that the store refuses for another reason, a failed end and a stop
+-    are repeated.
++    that turn is over, and says so (`SettlementCommit::OwnTurn`). The run waits again at once, and its hour starts at
++    this refusal. The end is not repeated: only the look after that turn closes the run,
++    with the answer of that turn. If that turn fails, is interrupted or gives no answer,
++    the run stays open for the rest of the hour. An end that the store refuses for
++    another reason, a failed end and a stop are repeated.
+     At the close, the session is released from its wait for a next turn, so it can park.
+     The look at stuck runs and this close never end one run two times. A run that only
+     waits is not stuck, and both act under the state lock, only if no end has begun.

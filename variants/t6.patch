@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -1427,7 +1427,7 @@
+                     && let Some(wait) = &mut run.background_wait
+                     && let Some((proof, epoch)) = wait.notify_expiry()
+                 {
+-                    inner.spawn_due(child, epoch, Some(proof));
++                    tracing::trace!(%child, epoch, ?proof, "forgotten");
+                 }
+             }
+             #[cfg(test)]

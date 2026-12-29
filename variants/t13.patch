@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2672,7 +2672,7 @@
+                 Some("background_wait_timeout") => (WAIT_OVER, NOT_FINAL),
+                 _ => (LAST_ANSWER, LATER_TURN),
+             };
+-            let text = format!("{about} {item}. {more}\n{}", outcome.excerpt);
++            let text = format!("{about} {item}. {more}\n");
+             (outcome.item, outcome.excerpt) = (Some(item), text.trim_end().to_owned());
+         }
+         let mut record = run.rec.clone();

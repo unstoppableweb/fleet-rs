@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2142,7 +2142,7 @@
+                     let outcome = Outcome::new(DelegationStatus::Completed, None);
+                     run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
+                     inner.wait_for_background(child, run);
+-                    if inner.sessions.idle_without_input(child) {
++                    if inner.closing() {
+                         // That turn is over, and its look can have met the end on its way.
+                         inner.own_turn_ended(child, run.answer);
+                     }

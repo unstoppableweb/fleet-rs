@@ -1,0 +1,11 @@
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2669,7 +2669,7 @@
+             && let Some(item) = run.answer
+         {
+             let (about, more) = match outcome.reason.as_deref() {
+-                Some("background_wait_timeout") => (WAIT_OVER, NOT_FINAL),
++                Some("x") => (WAIT_OVER, NOT_FINAL),
+                 _ => (LAST_ANSWER, LATER_TURN),
+             };
+             let text = format!("{about} {item}. {more}\n{}", outcome.excerpt);

@@ -1,0 +1,268 @@
+diff --git a/crates/fleet-daemon/src/broker/mod.rs b/crates/fleet-daemon/src/broker/mod.rs
+index 6bb700861..53c634ad9 100644
+--- a/crates/fleet-daemon/src/broker/mod.rs
++++ b/crates/fleet-daemon/src/broker/mod.rs
+@@ -793,9 +793,6 @@ impl SessionHooks for Hooks {
+                 if !same_life || wait.proof != Some(proof) || wait.epoch != run.background_epoch {
+                     return None;
+                 }
+-                if answer.is_some() && wait.phase == state::ExpiryPhase::Deferred {
+-                    return None; // The look decides first.
+-                }
+                 wait.notify_expiry()
+             });
+             if let Some((proof, epoch)) = check {
+diff --git a/crates/fleet-daemon/src/broker/read.rs b/crates/fleet-daemon/src/broker/read.rs
+index c908b806a..8c8a0aaba 100644
+--- a/crates/fleet-daemon/src/broker/read.rs
++++ b/crates/fleet-daemon/src/broker/read.rs
+@@ -532,7 +532,7 @@ impl Inner {
+             None => String::new(),
+         };
+         // The first line of such an excerpt is about the answer. The second says how to read it.
+-        if result.status == DelegationStatus::Failed && !text.is_empty() {
++        if result.reason.as_deref() == Some("background_wait_timeout") && !text.is_empty() {
+             out["note"] = json!(result.excerpt.lines().next());
+         }
+         let offset = args.offset.unwrap_or(0);
+diff --git a/crates/fleet-daemon/src/broker/reopen_tests.rs b/crates/fleet-daemon/src/broker/reopen_tests.rs
+index af690061a..e23fd0349 100644
+--- a/crates/fleet-daemon/src/broker/reopen_tests.rs
++++ b/crates/fleet-daemon/src/broker/reopen_tests.rs
+@@ -29804,25 +29804,6 @@ async fn a_turn_before_the_write_refuses_the_end() {
+     rig.kernel.shutdown().await;
+ }
+ 
+-/// The clock was set back while Fleet was off: a mark of an old turn has an ID from the future.
+-#[tokio::test]
+-async fn an_old_mark_from_the_future_does_not_refuse_the_end() {
+-    let (rig, root, child) = job_over(2).await;
+-    let quiet = own_turn(&rig, child, "own answer").await;
+-    let mut id = uuid::Uuid::now_v7().into_bytes();
+-    id[0] += 1;
+-    let db = rusqlite::Connection::open(Paths::new(&rig.home).db).unwrap();
+-    db.busy_timeout(WAIT).unwrap();
+-    let sql = "UPDATE broker_delivery_owner_operations SET operation_id = ?1 WHERE sequence =
+-         (SELECT max(sequence) FROM broker_delivery_owner_operations
+-          WHERE session_id = ?2 AND kind = 'provider_fence')";
+-    let changed = db.execute(sql, rusqlite::params![&id[..], child.as_uuid()]);
+-    assert_eq!(changed.unwrap(), 1);
+-    assert!(quiet_time_ends_run(&rig, child, quiet).await);
+-    assert_one_result(&rig, root, child, "own answer").await;
+-    rig.kernel.shutdown().await;
+-}
+-
+ /// The hour runs out in a turn of the agent. A completed turn gets its look first: it closes the
+ /// run or starts the hour again. Only when something else is open, the wait fails then.
+ #[cfg(feature = "test-support")]
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 8273746bc..1fb75b7e5 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -86,8 +86,6 @@ pub(super) const STUCK: &str = "Fleet lost the start or the end of its last turn
+ const NO_ANSWER: &str = "Fleet knows no complete answer of this run. Look at the transcript.";
+ const WAIT_OVER: &str = "The one-hour wait was over. The delegate's last complete answer is";
+ const NOT_FINAL: &str = "It may be not final.\nRead it with fleet_delegate_output.";
+-const LAST_ANSWER: &str = "The delegate's last complete answer is";
+-const LATER_TURN: &str = "The run failed after it: a later turn can be without an answer.\nRead it with fleet_delegate_output.";
+ const CAPACITY_COUNT: &str = "5 retries; 6 tries";
+ pub(super) const AT_MAIL: &str = "the turn for a message of another agent failed, not its own task; send a follow-up to continue";
+ 
+@@ -1369,7 +1367,11 @@ impl Inner {
+                 return;
+             }
+             let reason = Some("background_wait_timeout".into());
+-            let outcome = Outcome::new(DelegationStatus::Failed, reason);
++            let mut outcome = Outcome::new(DelegationStatus::Failed, reason);
++            if let Some(item) = run.answer {
++                let text = format!("{WAIT_OVER} {item}. {NOT_FINAL}");
++                (outcome.item, outcome.excerpt) = (Some(item), text);
++            }
+             self.begin_durable_settlement_with(&mut state, child, outcome, Some(expired));
+         }
+     }
+@@ -1394,18 +1396,14 @@ impl Inner {
+                 let (own, _) = Self::open_work(&st, child, row.as_ref());
+                 if asked.is_ok()
+                     && inner.waking_mail(&st, child).is_none()
+-                    && row
+-                        .as_ref()
+-                        .is_some_and(|row| row.state == SessionState::Idle)
++                    && row.is_some_and(|row| row.state == SessionState::Idle)
+                     && let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling)
+                     && run.answer == Some(item)
+                     && let Some((_, saved)) = &mut run.wait_completion
+                     && saved.status == DelegationStatus::Completed
+                 {
+                     (saved.item, saved.excerpt) = (Some(item), text);
+-                    let timer = run.background_wait.take_if(|wait| {
+-                        matches!(wait.phase, ExpiryPhase::Armed | ExpiryPhase::Deferred)
+-                    });
++                    let timer = (run.background_wait).take_if(|w| w.phase == ExpiryPhase::Armed);
+                     if !own {
+                         inner.reconcile_parent_wait_locked(&mut st, child);
+                     } else if timer.is_some() {
+@@ -1420,15 +1418,6 @@ impl Inner {
+                         tokio::spawn(async move { end.sessions.release_wait_install(child).await });
+                     }
+                 }
+-                // The hour ran out in that turn, and the run is still open: now the hour counts.
+-                if row.is_none_or(|row| !row.state.is_busy())
+-                    && let Some(run) = st.runs.get_mut(&child).filter(|run| !run.settling)
+-                    && run.answer == Some(item)
+-                    && let Some(wait) = &mut run.background_wait
+-                    && let Some((proof, epoch)) = wait.notify_expiry()
+-                {
+-                    inner.spawn_due(child, epoch, Some(proof));
+-                }
+             }
+             #[cfg(test)]
+             inner.gates.own_turn_checked.signal(child);
+@@ -1821,7 +1810,10 @@ impl Inner {
+             return;
+         };
+         let mut outcome = Outcome::new(DelegationStatus::Failed, Some(STUCK.into()));
+-        outcome.excerpt = (run.answer).map_or(NO_ANSWER.into(), |_| String::new());
++        outcome.item = run.answer;
++        outcome.excerpt = outcome.item.map_or(NO_ANSWER.into(), |item| {
++            format!("The delegate's last complete answer is {item}.\nRead it with fleet_delegate_output.")
++        });
+         run.retire_wait_settlement();
+         log(&proof.map(|end| (end.turn, end.evidence)));
+         self.begin_durable_settlement_with(&mut st, child, outcome, proof);
+@@ -2142,10 +2134,6 @@ impl Inner {
+                     let outcome = Outcome::new(DelegationStatus::Completed, None);
+                     run.wait_completion = run.observed_turn().map(|turn| (turn, outcome));
+                     inner.wait_for_background(child, run);
+-                    if inner.sessions.idle_without_input(child) {
+-                        // That turn is over, and its look can have met the end on its way.
+-                        inner.own_turn_ended(child, run.answer);
+-                    }
+                     drop(state);
+                     inner.resume_held(child);
+                     inner.after_idle(child);
+@@ -2653,7 +2641,7 @@ impl Inner {
+         outcome: Outcome,
+     ) -> Option<Delegation> {
+         let run = st.runs.get(&child).filter(|run| !run.settlement_pending)?;
+-        let mut outcome = if !run.unresolved_delivery.is_empty()
++        let outcome = if !run.unresolved_delivery.is_empty()
+             && outcome.reason.as_deref() == Some("resume_failed")
+         {
+             let mut failed = Outcome::new(DelegationStatus::Failed, Some("resume_failed".into()));
+@@ -2664,17 +2652,6 @@ impl Inner {
+         } else {
+             outcome
+         };
+-        // Each failed end names the answer of the last turn that ended, if that turn gave one.
+-        if outcome.status == DelegationStatus::Failed
+-            && let Some(item) = run.answer
+-        {
+-            let (about, more) = match outcome.reason.as_deref() {
+-                Some("background_wait_timeout") => (WAIT_OVER, NOT_FINAL),
+-                _ => (LAST_ANSWER, LATER_TURN),
+-            };
+-            let text = format!("{about} {item}. {more}\n{}", outcome.excerpt);
+-            (outcome.item, outcome.excerpt) = (Some(item), text.trim_end().to_owned());
+-        }
+         let mut record = run.rec.clone();
+         let now = self.deps.clock.now();
+         let parent = record.parent;
+diff --git a/crates/fleet-store/src/broker_delivery/ownership/end.rs b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+index acb4b3094..d61f13907 100644
+--- a/crates/fleet-store/src/broker_delivery/ownership/end.rs
++++ b/crates/fleet-store/src/broker_delivery/ownership/end.rs
+@@ -279,26 +279,6 @@ pub(in crate::broker_delivery) fn apply(
+         && matches!(end.evidence, EndEvidence::Waiting(_))
+         && current.phase == OwnerPhase::WaitExpiring
+         && wait_expiry(conn, end.session, current)?.is_some_and(|expiry| expiry.released_only);
+-    // The IDs of one process grow: a turn of the agent since this end began refuses it, also when
+-    // that turn is over. An ID above a new one is of a process before the clock was set back.
+-    // The plus sign keeps the search on the few newest IDs.
+-    if previous_wait.is_some()
+-        && current.phase == OwnerPhase::Waiting
+-        && matches!(&end.disposition, EndDisposition::Settle { record, .. }
+-            if record.status == DelegationStatus::Completed)
+-        && conn
+-            .prepare_cached(
+-                "SELECT EXISTS (SELECT 1 FROM broker_delivery_owner_operations
+-                 WHERE operation_id BETWEEN ?1 AND ?3
+-                   AND +session_id = ?2 AND kind = 'provider_fence')",
+-            )?
+-            .query_row(
+-                params![end.operation, end.session.as_uuid(), Uuid::now_v7()],
+-                |row| row.get(0),
+-            )?
+-    {
+-        return Err(refused("provider_turn_busy"));
+-    }
+     let revision = owner
+         .revision
+         .checked_add(1)
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index e3d374a3c..c42c62e94 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -10688,18 +10688,15 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     Set the guard at turn end before broker processing. Release it at turn start,
+     wait expiry or session close. Show only live tasks.
+     Expiry fails the wait once with `background_wait_timeout`. The session continues.
+-    Each failed end of a run keeps the answer of the last turn that ended, if that
+-    turn completed with one (`settlement_record`): after the hour, and also after a
+-    dead session, a turn that did not start or a report that was lost. A stopped run
+-    keeps none. It can be a turn that the agent started itself. The actor
++    The failed result keeps the answer of the delegate's last turn, if that turn
++    completed with one. It can be a turn that the agent started itself. The actor
+     chooses the answer and gives it to the broker at each turn end (`Run::answer`),
+     or, if the session closes at that time, after the close (`Actor::tell_own_end`),
+     so the expiry reads nothing. The excerpt has two lines of Fleet: the hour was
+     over, which item is the last complete answer (`WAIT_OVER`) and that it may be
+     not final; and how to read it. The first line always says "may be not final":
+     most often something is still open at the hour (see below). But the hour can also
+-    run out after a turn that failed. After another failed end the note says that a
+-    later turn can be without an answer.
++    run out during the last own turn, or after a turn that failed.
+     `fleet_delegate_output` gives it as `note`. Without such an answer, and after a
+     restart of Fleet, the result has only the reason.
+     *The close after an own turn.* A turn that the agent starts itself has no slot
+@@ -10722,17 +10719,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+ 
+     The row of the session reads idle before the hook gives the answer of a next turn.
+     So the look first asks the actor (`actor_step`) and waits for its word.
+-    If the hour runs out during an own turn that then completes with an answer, the
+-    look goes first. If the run is still open after it and got no new hour, the wait fails.
+-    If a next own turn started after the end began, the store refuses the end, also when
+-    that turn is over, and says so (`SettlementCommit::OwnTurn`). It knows this by the
+-    order of the version 7 IDs, which holds inside one process. An old mark with an ID
+-    from the future does not count: the clock was set back while Fleet was off.
+-    The run waits again at once, and its hour starts at this refusal. The end is not
+-    repeated: only the look after that turn closes the run, with the answer of that turn.
+-    If that turn fails, is interrupted or gives no answer, the run stays open for the rest
+-    of the hour. An end that the store refuses for another reason, a failed end and a stop
+-    are repeated.
++    If the store refuses the end because a next own turn runs, it says so
++    (`SettlementCommit::OwnTurn`). The run waits again at once, and its hour starts at
++    this refusal. The end is not repeated: only the look after that turn closes the run,
++    with the answer of that turn. If that turn fails, is interrupted or gives no answer,
++    the run stays open for the rest of the hour. An end that the store refuses for
++    another reason, a failed end and a stop are repeated.
+     At the close, the session is released from its wait for a next turn, so it can park.
+     The look at stuck runs and this close never end one run two times. A run that only
+     waits is not stuck, and both act under the state lock, only if no end has begun.
+diff --git a/skills/fleet-mcp/references/delegation.md b/skills/fleet-mcp/references/delegation.md
+index 9226574a4..00f17ee29 100644
+--- a/skills/fleet-mcp/references/delegation.md
++++ b/skills/fleet-mcp/references/delegation.md
+@@ -180,9 +180,9 @@ errors                 -> {"ok":false,"error":{"code":"invalid_request","message
+ latest finished run), `offset` (byte position; use `next_offset`), `limit` (4 to 65536 bytes).
+ If `answer.truncated` is true, call again with `offset` = `next_offset`. Each generation keeps
+ its own result. A failed or stopped run includes `reason` and any partial answer.
+-After a failed run, `answer` is the last complete answer of the delegate, if the last turn that
+-ended gave one. `note` says so, and that it may be not final or that a later turn can be without an
+-answer: look at the transcript of the delegate before you use the answer or start the work again.
++After `background_wait_timeout`, `answer` is the last complete answer of the delegate, if its last
++turn gave one. `note` says so, and that it may be not final: look at the transcript of the delegate
++before you use the answer or start the work again.
+ After `Fleet lost the start or the end of its last turn`, `answer` is the last complete answer that
+ Fleet knows. The last turn can have done more: look at the transcript of the delegate before you
+ start the work again. Fleet does not start it again.
