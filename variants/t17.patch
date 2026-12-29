@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 6cb6252b6..30bc4032f 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -11951,7 +11951,10 @@ impl Actor {
+         // A park asks an ACP agent for no close, so an error that the adapter reports
+         // with the end is about the agent or the store: the park did not fail. An
+         // unconfirmed native close still fails; its words send the person to Stop.
+-        let parked = parking
++        let parked = self
++            .closing
++            .as_ref()
++            .is_some_and(|c| c.policy != ClosePolicy::Handoff)
+             && kind == HarnessKind::Acp
+             && self.compaction_exit_received
+             && !error.as_ref().is_some_and(|e| e.contains("; retry Stop"));

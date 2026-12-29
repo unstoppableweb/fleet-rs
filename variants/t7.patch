@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness-acp/src/session.rs b/crates/fleet-harness-acp/src/session.rs
+index deece9e76..4272a463a 100644
+--- a/crates/fleet-harness-acp/src/session.rs
++++ b/crates/fleet-harness-acp/src/session.rs
+@@ -9438,7 +9438,7 @@ impl Actor {
+         }
+         // For a late reader, if the line had no room until now. A watchdog exit keeps
+         // its commit time: after it, no exit goes out.
+-        if !silent && !timed_out {
++        if !timed_out {
+             self.sink.end(Some(event));
+         }
+         for waiter in waiters {

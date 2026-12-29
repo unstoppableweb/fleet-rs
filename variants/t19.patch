@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 6cb6252b6..7ca666db6 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -11956,7 +11956,7 @@ impl Actor {
+             && self.compaction_exit_received
+             && !error.as_ref().is_some_and(|e| e.contains("; retry Stop"));
+         if parked && let Some(error) = &error {
+-            tracing::warn!(session = %self.id, %error, "the agent ended with an error during a park");
++            let _ = error;
+         } else if (self.closing.is_some() || codex)
+             && let Some(error) = &error
+         {

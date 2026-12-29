@@ -1,0 +1,21 @@
+diff --git a/crates/fleet-harness/src/sink.rs b/crates/fleet-harness/src/sink.rs
+index e3e20b8e4..5fef67c0b 100644
+--- a/crates/fleet-harness/src/sink.rs
++++ b/crates/fleet-harness/src/sink.rs
+@@ -954,11 +954,12 @@ impl EventStream {
+     #[must_use]
+     pub fn try_recv(&mut self) -> Option<HarnessEvent> {
+         // As in `recv`: the end counts only when nothing is left before it.
+-        let open = self.shared.stream.lock().open;
+-        self.try_recv_durable()
++        let event = self
++            .try_recv_durable()
+             .ok()
+-            .or_else(|| self.next_delta(false).map(delta_event))
+-            .or_else(|| if open { None } else { self.last() })
++            .or_else(|| self.next_delta(false).map(delta_event));
++        let open = self.shared.stream.lock().open;
++        event.or_else(|| if open { None } else { self.last() })
+     }
+ 
+     /// What comes after the last queued event and delta of an ended stream.

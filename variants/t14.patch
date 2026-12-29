@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/sessions/actor.rs b/crates/fleet-daemon/src/sessions/actor.rs
+index 6cb6252b6..e443fbffc 100644
+--- a/crates/fleet-daemon/src/sessions/actor.rs
++++ b/crates/fleet-daemon/src/sessions/actor.rs
+@@ -11953,7 +11953,6 @@ impl Actor {
+         // unconfirmed native close still fails; its words send the person to Stop.
+         let parked = parking
+             && kind == HarnessKind::Acp
+-            && self.compaction_exit_received
+             && !error.as_ref().is_some_and(|e| e.contains("; retry Stop"));
+         if parked && let Some(error) = &error {
+             tracing::warn!(session = %self.id, %error, "the agent ended with an error during a park");

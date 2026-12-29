@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-harness/src/sink.rs b/crates/fleet-harness/src/sink.rs
+index e3e20b8e4..9541b8070 100644
+--- a/crates/fleet-harness/src/sink.rs
++++ b/crates/fleet-harness/src/sink.rs
+@@ -917,7 +917,7 @@ impl EventStream {
+                     return self
+                         .next_delta(true)
+                         .map(delta_event)
+-                        .or_else(|| self.last());
++                        .or_else(|| self.next_approval_display(true));
+                 }
+             }
+             if let Some(d) = self.next_delta(false) {

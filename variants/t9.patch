@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-harness/src/sink.rs b/crates/fleet-harness/src/sink.rs
+index e3e20b8e4..2aeed39ff 100644
+--- a/crates/fleet-harness/src/sink.rs
++++ b/crates/fleet-harness/src/sink.rs
+@@ -686,7 +686,6 @@ impl EventSink {
+             stream.end = last.map(Box::new);
+         }
+         drop(stream);
+-        self.shared.notify.notify_one();
+     }
+ 
+     /// Waits until the daemon no longer receives events, even if no send is pending.

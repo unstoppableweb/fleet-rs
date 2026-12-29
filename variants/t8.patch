@@ -1,0 +1,16 @@
+diff --git a/crates/fleet-harness/src/sink.rs b/crates/fleet-harness/src/sink.rs
+index e3e20b8e4..c068fb360 100644
+--- a/crates/fleet-harness/src/sink.rs
++++ b/crates/fleet-harness/src/sink.rs
+@@ -682,9 +682,8 @@ impl EventSink {
+     /// no slot, so it never waits. A stream has one end: later calls do nothing.
+     pub fn end(&self, last: Option<HarnessEvent>) {
+         let mut stream = self.shared.stream.lock();
+-        if std::mem::replace(&mut stream.open, false) {
+-            stream.end = last.map(Box::new);
+-        }
++        stream.open = false;
++        stream.end = last.map(Box::new);
+         drop(stream);
+         self.shared.notify.notify_one();
+     }
