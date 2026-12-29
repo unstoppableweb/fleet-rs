@@ -1493,7 +1493,7 @@ again only a copy that Fleet stored for the receiving session. The refusal is th
 Without `--wait`, a replay prints the turn ID and status (already running, already ended with outcome, or end not known) and exits 0.
 Unknown end: Fleet gave this to the agent, but does not know if it ran. Look at the chat first.
 On a repeated key, `--wait` follows a running turn or returns its stored
-outcome and exit code. If the end is unknown it exits 1 without waiting.
+outcome. If the end is unknown it exits 1 without waiting.
 Otherwise, unless the send is held or queued, `--wait` blocks until the turn ends. **It does not stop when the agent needs a
 permission decision.** In `ask` mode a tool call raises an approval, the stderr shows:
 
@@ -1637,8 +1637,9 @@ proposed plan [req_...] (the agent's turn is over; implementing leaves plan mode
   or say what to change: fleet session deny ses_... req_... -m "..."
 ```
 
-`--wait --json` ends with a `"type":"result"` line whose `pending_approvals` lists the plan
-the turn proposed (absent when there is none).
+`--wait --json` ends with a `"type":"result"` line. `pending_approvals` lists the plan
+the turn proposed and is absent when there is none. If Fleet cannot read approvals,
+it reports the error on stderr and exits `1`. In JSON, `pending_approvals` is `null`.
 
 ```bash
 fleet session approve <ses> <req>                    # implement: leaves plan mode (back to the mode the
@@ -2667,6 +2668,7 @@ It then prints one JSON line per decision: `{"request":"…","approved":true,"re
 Its `result` is `ok`, `expired`, or `cancelled` (the approval paired nothing).
 Pair still reads answers from stdin and prints prompts on stderr with `--json`.
 Failures return exit code 1 and print `{"error":"<message>"}` on stdout with `--json`.
+If Fleet cannot write that object, it prints the error message on stderr.
 When fleetd refused the request, the object also has the daemon's error `code`.
 An unknown device returns `{"error":"Remote device not found","code":"not_found"}`.
 

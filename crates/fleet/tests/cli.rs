@@ -3767,7 +3767,11 @@ async fn session_send_replayed_turn() {
                         let state = if matches!(status, "end_unknown" | "running") { json!({"status":status}) } else { json!({"status":"ended","outcome":{"outcome":status,"message":"bad\u{1b}[2J\u{7}","retryable":false}}) };
                         json!({"type":"turn_replayed","data":{"turn":turn,"state":state}})
                     }
-                    RequestBody::GetSessionDetail { .. } => json!({"type":"ok"}),
+                    RequestBody::GetSessionDetail { id } => json!({"type":"session_detail","data":{"session":{
+                        "id":id,"root":id,"depth":0,"cwd":".","harness":{"kind":"fake"},
+                        "permission_mode":"ask","title":"Replay","state":{"state":"idle"},
+                        "native":{},"created_at":0,"last_active_at":0
+                    }}}),
                     RequestBody::Unsubscribe { .. } => break,
                     _ => panic!("unexpected request"),
                 };
@@ -4158,6 +4162,41 @@ async fn broken_pipe_at_handshake_is_a_connection_error() {
     }
 }
 
+#[tokio::test]
+async fn disconnect_after_handshake_keeps_failure_with_closed_stdout() {
+    use fleet_protocol::{ClientMessage, Manifest, RequestBody};
+    use futures::StreamExt as _;
+
+    for closed in [false, true] {
+        let output = run_with_scripted_daemon(
+            &["remote", "--json"],
+            Manifest::current(),
+            async |mut cmd| {
+                if closed {
+                    let (reader, writer) = std::io::pipe().unwrap();
+                    drop(reader);
+                    cmd.stdout(Stdio::from(writer));
+                }
+                cmd.spawn().unwrap().wait_with_output().await.unwrap()
+            },
+            async |mut peer, _| {
+                assert!(
+                    matches!(peer.next().await, Some(Ok(Ok(ClientMessage::Request(request))))
+                    if request.body == RequestBody::GetRemoteControl)
+                );
+            },
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(1), "closed={closed}: {output:?}");
+        if closed {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("disconnect"));
+        } else {
+            let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(body["error"].as_str().unwrap().contains("disconnect"));
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn broken_pipe_after_head_is_success() {
@@ -4325,23 +4364,28 @@ async fn a_restart_that_runs_out_of_time_names_the_command_that_starts_fleet() {
 #[cfg(unix)]
 #[tokio::test]
 async fn session_new_wait_prints_fast_output_without_replay() {
-    session_new_wait_wire(false).await;
+    session_new_wait_wire(false, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn session_new_wait_uses_two_steps_with_an_old_daemon() {
-    session_new_wait_wire(true).await;
+    session_new_wait_wire(true, false).await;
+}
+
+#[tokio::test]
+async fn session_new_wait_keeps_result_when_approval_read_disconnects() {
+    session_new_wait_wire(false, true).await;
 }
 
 #[cfg(unix)]
-async fn session_new_wait_wire(legacy: bool) {
+async fn session_new_wait_wire(legacy: bool, disconnect: bool) {
     use fleet_core::event::{Delta, EventKind, SessionEvent, TurnOutcome};
     use fleet_core::{ItemId, SessionId, Timestamp, TurnId};
     use fleet_protocol::event::DeltaEntry;
     use fleet_protocol::{
         ClientMessage, CreateSubscriptionReady, Cursor, DeltaBatch, Epoch, EventBody,
-        EventEnvelope, Manifest, ProtoError, RequestBody, Response, ResponseBody, ServerMessage,
+        EventEnvelope, Manifest, RequestBody, Response, ResponseBody, ServerMessage,
         SnapshotReason, SubscriptionId,
     };
     use futures::{SinkExt as _, StreamExt as _};
@@ -4404,7 +4448,7 @@ async fn session_new_wait_wire(legacy: bool) {
             };
             assert!(create.initial_prompt.is_none());
             assert_eq!(create.title.as_deref(), Some("hello"));
-            let row = serde_json::from_value(row).unwrap();
+            let row = serde_json::from_value(row.clone()).unwrap();
             peer.send(ServerMessage::Response(Response::ok(first.id, ResponseBody::Session(row))))
                 .await.unwrap();
             let Some(Ok(Ok(ClientMessage::Request(watch)))) = peer.next().await else {
@@ -4479,7 +4523,13 @@ async fn session_new_wait_wire(legacy: bool) {
         peer.send(ServerMessage::Response(response)).await.unwrap();
         while let Some(Ok(Ok(ClientMessage::Request(request)))) = peer.next().await {
             let response = match request.body {
-                RequestBody::GetSessionDetail { id } if id == session => Response::err(request.id, ProtoError::not_found("test session detail")),
+                RequestBody::GetSessionDetail { id } if id == session => {
+                    if disconnect {
+                        break;
+                    }
+                    let detail = serde_json::from_value(json!({"session": row})).unwrap();
+                    Response::ok(request.id, ResponseBody::SessionDetail(Box::new(detail)))
+                }
                 RequestBody::Unsubscribe { .. } => break,
                 _ => panic!("unexpected request after the fast turn"),
             };
@@ -4487,10 +4537,11 @@ async fn session_new_wait_wire(legacy: bool) {
         }
     }).await;
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        output.status.success(),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(disconnect)),
+        "{stdout}\n{stderr}"
     );
     assert!(
         stdout.contains("first chunk ") && stdout.contains("last chunk"),
@@ -4498,6 +4549,14 @@ async fn session_new_wait_wire(legacy: bool) {
     );
     let result: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
     assert_eq!(result["type"], "result", "{stdout}");
+    assert_eq!(result["outcome"]["outcome"], "completed");
+    assert_eq!(
+        result.get("pending_approvals"),
+        disconnect.then_some(&Value::Null)
+    );
+    if disconnect {
+        assert!(stderr.contains("Cannot read pending approvals"), "{stderr}");
+    }
 }
 
 #[test]
