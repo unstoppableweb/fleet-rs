@@ -407,7 +407,11 @@ impl Inner {
             .into_iter()
             .zip(outcomes)
             .map(|(item, outcome)| AttachResult {
-                path: item.path,
+                path: if cfg!(windows) && matches!(outcome, None | Some(AttachOutcome::Failed(_))) {
+                    PathBuf::new()
+                } else {
+                    item.path
+                },
                 outcome: outcome.unwrap_or_else(|| {
                     AttachOutcome::Failed(ServiceError::internal("path was not processed").into())
                 }),

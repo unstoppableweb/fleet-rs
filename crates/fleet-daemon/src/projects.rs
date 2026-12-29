@@ -4992,13 +4992,11 @@ mod tests {
             .await
             .unwrap_err()
             .message;
-        assert!(lm.contains("dot or space") && lm.contains(r"C:\w\repo."));
-        assert!(
-            require_local_path_syntax(Path::new(r"\\srv\sh\r"), "s")
-                .unwrap_err()
-                .message
-                .contains(r"\\srv\sh\r")
-        );
+        assert!(lm.contains("dot or space") && !lm.contains(r"C:\w\repo."));
+        let m = require_local_path_syntax(Path::new(r"\\srv\sh\r"), "s")
+            .unwrap_err()
+            .message;
+        assert!(m.contains("UNC") && !m.contains(r"\\srv\sh\r"));
         let cio = checkout_io_error(Path::new(r"C:\w\r"), &Error::new(K::TimedOut, na_m));
         assert!(cio.message.contains(r"C:\w\r") && cio.message.contains("try again"));
         let (rsrc, git) = (tmp.path().join("rsrc"), &k.deps.git);

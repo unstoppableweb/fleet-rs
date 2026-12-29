@@ -1010,7 +1010,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(err.code, fleet_protocol::ErrorCode::InvalidRequest);
         assert!(
-            err.message.contains("local drive path"),
+            err.message.contains("UNC") && !err.message.contains("192.0.2.1"),
             "unexpected error: {err}"
         );
         kernel.deps.shutdown.cancel();
