@@ -427,7 +427,7 @@ impl TurnPlan {
 }
 
 /// Compares a caller with the session that it stops or interrupts: with the mode that the
-/// live harness runs, else with the mode of the row, which a reopen would run.
+/// live harness runs, else with the mode that the row shows. A reopen never runs a higher one.
 pub(super) async fn check_target(
     env: &Env,
     auth: &CallerAuthority,

@@ -1695,8 +1695,11 @@ fleet session deny <ses> <req>                       # keep planning, send nothi
   was the last one on that app-server, the park waits for it to stop; if fleet
   cannot confirm the stop, the park fails and the session becomes `failed`.
 - `stop` ends the agent (`--tree` also stops every descendant). An agent cannot stop or
-  interrupt a session with a higher permission mode than its own, also not a parked one. With
-  `--tree`, one such session refuses the whole command and nothing changes. Stopping only the
+  interrupt a session with a higher permission mode than its own. A stop also looks at parked
+  and stopped sessions, an interrupt at live ones only. With `--tree`, one such session refuses
+  the whole command and nothing changes. When `stop --tree` cannot stop all, the error gives
+  the number and at most 20 session IDs. If it says that more can still run, stop the tree again.
+  Stopping only the
   parent ends pending retries for its delegates. Other delegate work continues.
   A stopped session is resumed by the next `send` (if it can resume).
   `Stopping` means the command is waiting for the result. A second Stop

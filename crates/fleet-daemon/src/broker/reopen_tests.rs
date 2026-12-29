@@ -13912,6 +13912,56 @@ async fn stop_with_a_launched_message(stop: QueuedStop) {
     .unwrap();
 }
 
+/// A start without a row and a message in the queue are there before the refusal. Both go on.
+#[tokio::test]
+async fn cutover_refused_tree_stop_leaves_the_work_that_waits() {
+    Box::pin(tokio::time::timeout(WAIT, async {
+        let rig = Rig::with(Limits {
+            max_tree_concurrency: 2,
+            ..quiet()
+        })
+        .await;
+        let root = rig.root().await;
+        enable_cutover(&rig).await;
+        let waiting = rig.idle_waiting_delegate(root).await;
+        let inner = rig.inner();
+        let (granted, start) = inner.gates.launch_granted.arm(root);
+        let (host, ctx) = (rig.kernel.broker.tool_host(root), ToolCallCtx::default());
+        let args = json!({"prompt": "goes on", "agent": LONG});
+        let call = tokio::spawn(async move { host.call(ctx, "fleet_delegate", args).await });
+        let child = granted.await.unwrap();
+        let message = json!({"delegate": waiting, "message": "goes later"});
+        rig.tool(root, "fleet_delegate_message", message).await;
+        let (ctx, scope) = (RequestCtx::internal(), StopScope::Tree);
+        let caller = crate::ctx::Caller::Unverified {
+            conflicting_session_evidence: true,
+        };
+        let stop = RequestBody::StopSession { id: root, scope };
+        let stop = (rig.kernel).handle_with_create_id(&ctx, stop, None, Some(&caller), None);
+        let error = Box::pin(stop).await.unwrap_err();
+        assert_eq!(error.code, fleet_protocol::ErrorCode::Unauthorized);
+        {
+            let state = inner.state.lock();
+            assert_eq!(state.trees[&root].queue.len(), 1);
+            assert!(!state.trees[&root].spawning[&child].cancel.is_cancelled());
+        }
+        start.send(()).unwrap();
+        let started = call.await.unwrap();
+        assert!(!started.is_error, "{}", started.text);
+        let busy = async || rig.state(child).await.is_busy().then_some(());
+        wait_for("the start to run", busy).await;
+        rig.finish(root, child).await;
+        wait_for("the message to go", || async {
+            let texts = rig.user_texts(waiting).await.concat();
+            texts.contains("goes later").then_some(())
+        })
+        .await;
+        rig.kernel.shutdown().await;
+    }))
+    .await
+    .unwrap();
+}
+
 /// The start has no row yet, and is in a worktree of its own. It goes on before the tree is read
 /// again, or after the stop. `force`: the stop joins the forced close of the root's worktree.
 #[tokio::test]

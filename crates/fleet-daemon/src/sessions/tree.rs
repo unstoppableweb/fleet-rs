@@ -137,18 +137,22 @@ impl Env {
         .await?;
         let mut attempted: HashSet<SessionId> = HashSet::new();
         let mut failures: Vec<(SessionId, ServiceError)> = Vec::new();
-        for _ in 0..MAX_ROUNDS {
+        let mut end = None;
+        for round in 0..=MAX_ROUNDS {
             // In this order a start that is too early to be ended here has a row below.
             TreeStop::new(tree, root, &nodes).announce(self);
             #[cfg(feature = "test-support")]
             self.close_pauses.tree_stop.pause(root).await;
-            nodes = self.subtree(root).await?;
+            // After a failed read the last list counts, and the next round reads again.
+            let unread = self.subtree(root).await.map(|read| nodes = read).err();
             let victims: Vec<SessionId> = nodes
                 .iter()
                 .filter(|n| attempted.insert(n.id))
                 .map(|n| n.id)
                 .collect();
-            if victims.is_empty() {
+            if victims.is_empty() || round == MAX_ROUNDS {
+                let late = || ServiceError::unavailable("new sessions still start in it");
+                end = unread.or_else(|| (!victims.is_empty()).then(late));
                 break;
             }
             let env = Arc::clone(self);
@@ -168,14 +172,17 @@ impl Env {
         }
         let ids = failures.iter().take(20).map(|(id, _)| id.to_string());
         let ids = ids.collect::<Vec<_>>().join(", ");
-        let left = format!("{} of the tree did not stop ({ids})", failures.len());
-        match failures.into_iter().next() {
-            None => Ok(()),
-            Some((_, first)) => Err(ServiceError::new(
-                first.code,
-                format!("{left}, the others are stopped: {}", first.message),
-            )),
-        }
+        let left = match failures.len() {
+            0 => "The root is stopped".to_owned(),
+            n => format!("{n} of the tree did not stop ({ids})"),
+        };
+        let (error, rest) = match (end, failures.into_iter().next()) {
+            (None, None) => return Ok(()),
+            (None, Some((_, first))) => (first, "the others are stopped"),
+            (Some(end), _) => (end, "more can still run below, so stop the tree again"),
+        };
+        let text = format!("{left}, {rest}: {}", error.message);
+        Err(ServiceError::new(error.code, text))
     }
 
     /// Interrupts the running turns of `root` and its descendants

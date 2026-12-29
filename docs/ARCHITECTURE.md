@@ -3711,7 +3711,9 @@ that harness is gone or at its usage limit and costs no model call.
     - `resume_interrupted`, for every target it expands to, before any;
     - `schedule_send`;
     - `update_session_settings`, with any new mode also within the floor;
-    - `update_session_endpoint` and the session plugin methods.
+    - `update_session_endpoint` and the session plugin methods;
+    - `stop_session` and `interrupt`. With tree scope, for each session of the
+      tree (an interrupt: each live one), before any.
 
     `create_session` (its mode after defaults), `resume_session` and
     `fork_session` are capped at the floor. `respond_approval` needs a
@@ -10665,11 +10667,12 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
   end of its old run, then for a live session, so the first wait holds none.
   Every reopen and stop of a session has a place in its line (`ReopenLine`):
   a stop ends all reopens before it, and a later reopen waits until the stop is over.
-  Every stop that a caller asks for first compares the caller with the session:
-  with the mode that a live harness runs, else with the mode of the row. A tree
-  stop and a tree interrupt compare each session of the tree before the first one
-  changes, so a refusal changes nothing. The person, fleetd and
-  `fleet_delegate_stop` are not compared. A stop takes
+  Each stop that an agent session asks for first compares the agent with the session:
+  with the mode that a live harness runs, else with the mode that the row shows. A
+  tree stop compares each session of the tree before the first one changes, a tree
+  interrupt each live one, so a refusal changes nothing. When a tree stop cannot
+  stop each session, the answer gives their number and at most 20 IDs. When it did
+  not see the end of the tree, the answer is an error that says so. A stop takes
   each message that waits behind the run or in the queue of the tree, or that is on
   its way to the harness (the store has it as `held`), so nothing starts a run with
   it later, and writes a notice to the sender's transcript. A tree stop does the

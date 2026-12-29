@@ -591,8 +591,10 @@ Destructive (confirm with the user first):
 - `fleet_session_stop` - end a session's agent (transcript kept). `scope: tree` also
   stops every delegate beneath it. `fleet_session_resume` reopens it.
   A session with a higher permission mode than yours is refused, also a parked one. With
-  `scope: tree`, one such session refuses the whole call (also for an interrupt) and nothing
-  changes. For your own delegates use `fleet_delegate_stop`.
+  `scope: tree`, one such session refuses the whole call and nothing changes. An interrupt has
+  the same rule, but looks at live sessions only. For your own delegates use `fleet_delegate_stop`.
+  When a tree stop cannot stop all, the error gives the number and at most 20 session IDs. If it
+  says that more can still run, stop the tree again.
   `Stopping` (`status: in_progress`) means the daemon accepted Stop but did
   not return the result yet. A second Stop joins the active stop. Check the
   session before you resume it. A timeout alone does not confirm acceptance.

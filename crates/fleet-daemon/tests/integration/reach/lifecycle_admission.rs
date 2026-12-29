@@ -1459,6 +1459,68 @@ async fn a_tree_stop_ends_a_first_delegate_that_starts_before_the_root_closes() 
     fixture.finish().await;
 }
 
+/// `late` starts before the root closes, and its row cannot be read in a list.
+#[tokio::test]
+async fn a_tree_stop_goes_on_when_it_cannot_read_the_tree_again() {
+    let fixture = Fixture::new().await;
+    let sessions = &fixture.rig.kernel.sessions;
+    let root = fixture.rig.session(PermissionMode::Ask).await.id;
+    let first = fixture.rig.child(root, PermissionMode::Ask).await.id;
+    let (reached, go) = sessions.close_pauses().observed.arm(root);
+    let late = async {
+        reached.await.unwrap();
+        let late = fixture.rig.child(root, PermissionMode::Ask).await.id;
+        // This write waits for each earlier one of the new session.
+        let row = fleet_store::WriteCmd::UpsertSession(sessions.get(late).await.unwrap());
+        fixture.rig.kernel.deps.store.write(row).await.unwrap();
+        let db = Paths::new(fixture.rig.home.path()).db;
+        let db = rusqlite::Connection::open(db).unwrap();
+        let broken = "UPDATE sessions SET state = 'unreadable' WHERE id = ?1";
+        assert_eq!(db.execute(broken, [late.as_uuid()]).unwrap(), 1);
+        go.send(()).unwrap();
+        late
+    };
+    let (stopped, late) = tokio::join!(sessions.stop_scoped(root, StopScope::Tree), late);
+    let error = stopped.unwrap_err().message;
+    let start = "The root is stopped, more can still run below, so stop the tree again: ";
+    assert!(error.starts_with(start), "{error}");
+    let state = async |id| sessions.get(id).await.unwrap().state;
+    assert_eq!(state(first).await, SessionState::Stopped);
+    assert_eq!(state(late).await, SessionState::Idle);
+    fixture.finish().await;
+}
+
+/// Each round finds one session more, and that one starts the next while it closes.
+#[tokio::test]
+async fn a_tree_stop_says_when_it_did_not_see_the_end() {
+    let fixture = Fixture::new().await;
+    let sessions = &fixture.rig.kernel.sessions;
+    let root = fixture.rig.session(PermissionMode::Ask).await.id;
+    let observed = &sessions.close_pauses().observed;
+    let mut pause = observed.arm(root);
+    let grow = async {
+        let mut last = root;
+        for _ in 0..5 {
+            let (reached, go) = pause;
+            reached.await.unwrap();
+            last = fixture.rig.child(last, PermissionMode::Ask).await.id;
+            pause = observed.arm(last);
+            go.send(()).unwrap();
+        }
+        drop(pause);
+        last
+    };
+    let (stopped, last) = tokio::join!(sessions.stop_scoped(root, StopScope::Tree), grow);
+    let error = stopped.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(error.message.contains("more can still run below"));
+    assert_eq!(sessions.get(last).await.unwrap().state, SessionState::Idle);
+    sessions.stop_scoped(root, StopScope::Tree).await.unwrap();
+    let state = sessions.get(last).await.unwrap().state;
+    assert_eq!(state, SessionState::Stopped);
+    fixture.finish().await;
+}
+
 /// `raised` runs the lower mode until its next start. It parks while the root closes, so then
 /// the higher mode of its row counts.
 #[tokio::test]
