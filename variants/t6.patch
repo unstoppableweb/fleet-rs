@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -2814,7 +2814,7 @@
+             // A follow-up in line, or with a slot and not sent yet, ends with its run.
+             if let Some(lost @ (_, _, Some(authority))) = &st.take_queued_message(child) {
+                 self.fail_unsent(child, &authority.followups);
+-                self.tell_lost(st, child, lost);
++                let _ = lost;
+             }
+             if let Some(run) = st.runs.get(&child)
+                 && let Some((_, sender)) = &run.retry_sender

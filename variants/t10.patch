@@ -1,0 +1,11 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -614,6 +614,7 @@
+         if let Some(lost @ (_, _, Some(authority))) = &st.take_followup(child) {
+             self.report_unsent(st, child, &authority.followups);
+             self.tell_lost(st, child, lost);
++            self.tell_lost(st, child, lost);
+         }
+         let queued = st.take_queued_message(child);
+         if let Some(lost @ (_, _, Some(authority))) = &queued {

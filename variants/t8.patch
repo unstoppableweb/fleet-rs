@@ -1,0 +1,13 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -627,7 +627,8 @@
+     /// parent that stops `child` itself has it in the answer of that call.
+     pub(super) fn tell_lost(self: &Arc<Self>, st: &State, child: SessionId, lost: &Followup) {
+         if st.intents.get(&child).is_none_or(|stop| !stop.silent) {
+-            let (sender, words) = (lost.0, &lost.1[..cut_end(&lost.1, 80)]);
++            let parent = st.runs.get(&child).map_or(lost.0, |run| run.rec.parent);
++            let (sender, words) = (parent, &lost.1[..cut_end(&lost.1, 80)]);
+             let line = format!("Follow-up to {child} ({words}) was not sent.");
+             let inner = Arc::clone(self);
+             tokio::spawn(async move { inner.told(sender, line, true) });

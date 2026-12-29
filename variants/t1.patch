@@ -1,0 +1,163 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+index bae93d38e..3af07162e 100644
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -10,7 +10,6 @@ use fleet_core::model::{
+     Delegation, DelegationPhase, DelegationStatus, DelegationWait, PermissionMode, Session,
+     SessionState,
+ };
+-use fleet_core::session_credential::cut_end;
+ use fleet_core::{Change, SessionId};
+ use fleet_protocol::error::ErrorCode;
+ use fleet_protocol::request::StopScope;
+@@ -30,7 +29,7 @@ use super::error::ToolError;
+ use super::notice::mail_input;
+ use super::settle::Outcome;
+ use super::spawn::launch_ctx;
+-use super::state::{Caps, Followup, Job, Mail, ResumeJob, Run, State};
++use super::state::{Caps, Job, Mail, ResumeJob, Run, State};
+ use crate::error::{ServiceError, ServiceResult, UnsentCause};
+ 
+ #[cfg(test)]
+@@ -606,34 +605,17 @@ impl Inner {
+     /// A stop of `child` takes the messages that wait behind its run and in
+     /// the queue of its tree, so that nothing starts a run with them later,
+     /// and tells the senders. Whether one waited in the queue.
+-    pub(super) fn drop_waiting_messages(
+-        self: &Arc<Self>,
+-        st: &mut State,
+-        child: SessionId,
+-    ) -> bool {
+-        if let Some(lost @ (_, _, Some(authority))) = &st.take_followup(child) {
++    pub(super) fn drop_waiting_messages(&self, st: &mut State, child: SessionId) -> bool {
++        if let Some((_, _, Some(authority))) = st.take_followup(child) {
+             self.report_unsent(st, child, &authority.followups);
+-            self.tell_lost(st, child, lost);
+         }
+         let queued = st.take_queued_message(child);
+-        if let Some(lost @ (_, _, Some(authority))) = &queued {
+-            self.report_unsent(st, child, &authority.followups);
+-            self.tell_lost(st, child, lost);
++        if let Some(job) = &queued {
++            self.report_unsent(st, child, job.followups());
+         }
+         queued.is_some()
+     }
+ 
+-    /// Its agent reads that `child` did not get the text of a sender. No harness has the text. A
+-    /// parent that stops `child` itself has it in the answer of that call.
+-    pub(super) fn tell_lost(self: &Arc<Self>, st: &State, child: SessionId, lost: &Followup) {
+-        if st.intents.get(&child).is_none_or(|stop| !stop.silent) {
+-            let (sender, words) = (lost.0, &lost.1[..cut_end(&lost.1, 80)]);
+-            let line = format!("Follow-up to {child} ({words}) was not sent.");
+-            let inner = Arc::clone(self);
+-            tokio::spawn(async move { inner.told(sender, line, true) });
+-        }
+-    }
+-
+     /// Tells the senders of `followups` that `child` does not get them, and
+     /// names them in the answer of a `fleet_delegate_stop` that runs.
+     pub(super) fn report_unsent(&self, st: &State, child: SessionId, followups: &[Uuid]) {
+diff --git a/crates/fleet-daemon/src/broker/settle.rs b/crates/fleet-daemon/src/broker/settle.rs
+index 66dda89ac..58c744413 100644
+--- a/crates/fleet-daemon/src/broker/settle.rs
++++ b/crates/fleet-daemon/src/broker/settle.rs
+@@ -802,10 +802,8 @@ impl Inner {
+                 inner.persist.upsert(run.rec.clone());
+                 st.release_slot(child);
+                 st.mail_tries.entry(child).and_modify(|n| *n = 0);
+-                let lost = retry_turn.then(|| st.take_followup(child)).flatten();
+-                if let Some(lost @ (_, _, Some(authority))) = &lost {
++                if retry_turn && let Some((_, _, Some(authority))) = st.take_followup(child) {
+                     inner.report_unsent(&st, child, &authority.followups);
+-                    inner.tell_lost(&st, child, lost);
+                 }
+                 if retry_turn && let Some(ended) = st.ends.get(&child) {
+                     let outcome =
+@@ -2803,18 +2801,15 @@ impl Inner {
+         let mut followup = st.take_followup(child);
+         if !can_follow || matches!(durability, SettlementState::Quarantined) {
+             // Not at a shutdown: the next start tells the sender.
+-            let lost = followup.take().filter(|_| !self.closing());
+-            if let Some(lost @ (_, _, Some(authority))) = &lost {
++            if let Some((_, _, Some(authority))) = followup.take().filter(|_| !self.closing()) {
+                 self.report_unsent(st, child, &authority.followups);
+-                self.tell_lost(st, child, lost);
+             }
+         }
+         let continues = followup.is_some();
+         if !continues {
+             // A follow-up in line, or with a slot and not sent yet, ends with its run.
+-            if let Some(lost @ (_, _, Some(authority))) = &st.take_queued_message(child) {
+-                self.fail_unsent(child, &authority.followups);
+-                self.tell_lost(st, child, lost);
++            if let Some(job) = st.take_queued_message(child) {
++                self.fail_unsent(child, job.followups());
+             }
+             if let Some(run) = st.runs.get(&child)
+                 && let Some((_, sender)) = &run.retry_sender
+diff --git a/crates/fleet-daemon/src/broker/state.rs b/crates/fleet-daemon/src/broker/state.rs
+index edfa8bb25..c11f45e65 100644
+--- a/crates/fleet-daemon/src/broker/state.rs
++++ b/crates/fleet-daemon/src/broker/state.rs
+@@ -2317,7 +2317,7 @@ impl State {
+     }
+ 
+     /// Takes the message for `child` that waits in the queue of its tree, if any.
+-    pub(super) fn take_queued_message(&mut self, child: SessionId) -> Option<Followup> {
++    pub(super) fn take_queued_message(&mut self, child: SessionId) -> Option<Job> {
+         let root = self.runs.get(&child)?.rec.root;
+         let queue = &mut self.trees.get_mut(&root)?.queue;
+         let at = queue.iter().position(|job| {
+@@ -2329,10 +2329,7 @@ impl State {
+         if !queue.iter().any(|job| job.owner() == child) {
+             self.set_waiting(child, None);
+         }
+-        match job {
+-            Job::Resume(job) => Some((job.from, job.text, job.authority)),
+-            _ => None,
+-        }
++        Some(job)
+     }
+ 
+     // ---- follow-ups held behind a run ------------------------------------------
+diff --git a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+index d7a031546..66cd7df07 100644
+--- a/docs/ARCHITECTURE.md
++++ b/docs/ARCHITECTURE.md
+@@ -11179,17 +11179,6 @@ Native provider subagents are opaque and provider-locked, so fleet provides a
+     changed it, the agent gets no notice of a failure. A message of the
+     person makes only the notice in the chat. The batch window and the delivery
+     are those of reports, with these differences:
+-    - *Follow-ups.* The agent of the sender also gets a line about a lost
+-      follow-up (`Inner::tell_lost`): "Follow-up to <delegate> (<first 80 bytes>)
+-      was not sent." The store writes its notice (`followup_requires_new_request`),
+-      which has no words. The line comes only for a text that Fleet still had: held
+-      behind the run, or in the queue of the tree. It comes when the text is dropped:
+-      at the end of the run, at a stop, or at the start of a retry wait. There is
+-      no line for a follow-up that had its slot, was in its start or was a part of
+-      the first task: only the store knows if it arrived. There is none for a parent
+-      that stops the delegate itself (`unsent_followups` in the answer names it),
+-      at a tree stop of the delegate for a text in the queue, or after a restart. For
+-      a merged text the first sender has the line. Fleet sends nothing again by itself.
+     - A line about a lost message starts a turn in an idle tab only if Fleet
+       did not start the last turn of the tab with a line, and only if the tab is
+       not in plan mode and has no open plan, question or interruption
+diff --git a/skills/fleet-mcp/references/delegation.md b/skills/fleet-mcp/references/delegation.md
+index 1cdb6c61f..1e01309dc 100644
+--- a/skills/fleet-mcp/references/delegation.md
++++ b/skills/fleet-mcp/references/delegation.md
+@@ -346,13 +346,6 @@ mode, with an open plan or question, at a usage limit, or when your session is p
+ Then the line comes with the next turn from the person or with the next report. A stop or a restart
+ of Fleet can lose it.
+ 
+-**Lost follow-ups.** The same line comes when Fleet drops your `fleet_delegate_message` while it waits behind
+-the run or for a slot: "Follow-up to <delegate> (<first words>) was not sent." It can come with the report of the
+-run, or before it. Fleet sends nothing again by itself. Messages that waited together make one line with the first words of the first one. A delegate that
+-was stopped or that failed takes no message: look at its state in `fleet_delegates` before you send it again.
+-No line does not mean that the follow-up arrived. There is none when its start was refused or the run ended during
+-that start, after a restart of Fleet, and when you stopped the delegate yourself (read `unsent_followups` in that answer).
+-
+ **If you are a delegate with an open run, you do not hear of a lost message.** Only your transcript has
+ the notice. Do not wait for an answer: look at the state of the other agent with `fleet_sessions`.
+ 

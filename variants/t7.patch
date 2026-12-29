@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -626,7 +626,7 @@
+     /// Its agent reads that `child` did not get the text of a sender. No harness has the text. A
+     /// parent that stops `child` itself has it in the answer of that call.
+     pub(super) fn tell_lost(self: &Arc<Self>, st: &State, child: SessionId, lost: &Followup) {
+-        if st.intents.get(&child).is_none_or(|stop| !stop.silent) {
++        if st.intents.get(&child).is_none_or(|_| true) {
+             let (sender, words) = (lost.0, &lost.1[..cut_end(&lost.1, 80)]);
+             let line = format!("Follow-up to {child} ({words}) was not sent.");
+             let inner = Arc::clone(self);

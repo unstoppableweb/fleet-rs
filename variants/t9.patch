@@ -1,0 +1,12 @@
+diff --git a/crates/fleet-daemon/src/broker/control.rs b/crates/fleet-daemon/src/broker/control.rs
+--- a/crates/fleet-daemon/src/broker/control.rs
++++ b/crates/fleet-daemon/src/broker/control.rs
+@@ -630,7 +630,7 @@
+             let (sender, words) = (lost.0, &lost.1[..cut_end(&lost.1, 80)]);
+             let line = format!("Follow-up to {child} ({words}) was not sent.");
+             let inner = Arc::clone(self);
+-            tokio::spawn(async move { inner.told(sender, line, true) });
++            tokio::spawn(async move { inner.told(sender, line, false) });
+         }
+     }
+ 
