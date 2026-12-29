@@ -30319,8 +30319,7 @@ async fn quiet_time_ends_run(rig: &Rig, child: SessionId, (before, over, look): 
 async fn no_look(rig: &Rig, child: SessionId) {
     advance_retry_time(super::settle::OWN_TURN_QUIET).await;
     let state = rig.inner().state.lock();
-    let run = &state.runs[&child];
-    assert!(run.owed.is_none() && !run.settling);
+    assert!(state.runs[&child].owed.is_none() && !state.runs[&child].settling);
 }
 
 async fn assert_one_result(rig: &Rig, root: SessionId, child: SessionId, answer: &str) {
@@ -30912,6 +30911,7 @@ async fn hour_over_in_a_turn(case: &str) {
         // The store has undone a start. The slot goes back to the run only after the look.
         let slot = reserve_report_start(inner, root, child);
         quiet_time_ends_run(&rig, child, quiet).await;
+        assert!(matches!(phase(), Some(ExpiryPhase::Deferred)), "a check");
         inner.undo_wake_locked(&mut inner.state.lock(), child, slot);
         assert_one_result(&rig, root, child, "own answer").await;
         return rig.kernel.shutdown().await;
