@@ -383,8 +383,13 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Only for a caller with proof that every process of the earlier run is gone.
     pub(crate) async fn reconcile_restart_dispatches(&self) -> ServiceResult<()> {
-        self.env.reconcile_restart_dispatches().await
+        // First, because the other step can wake a conversation. An error of one
+        // does not hold back the other.
+        let settled = self.env.settle_earlier_acp().await;
+        self.env.reconcile_restart_dispatches().await?;
+        settled
     }
 
     pub(crate) fn start_idle_parker(&self) {
