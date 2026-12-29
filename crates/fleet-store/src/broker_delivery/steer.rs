@@ -236,7 +236,7 @@ pub(super) fn apply(conn: &Connection, command: &Write, data: &str) -> Result<()
             if session_visibility(conn, identity.parent)? != Some(true) {
                 return Err(refused("steer target is not available"));
             }
-            transition(conn, identity.operation, "submitted")
+            transition(conn, identity.operation, "submitted", true)
         }
         Write::Resolve { identity, verdict } => resolve(conn, *identity, *verdict),
         Write::Echo {
@@ -366,10 +366,10 @@ fn require_phase(conn: &Connection, id: Identity, expected: &str) -> Result<()> 
     Ok(())
 }
 
-fn transition(conn: &Connection, operation: Uuid, next: &str) -> Result<()> {
+fn transition(conn: &Connection, operation: Uuid, next: &str, keep: bool) -> Result<()> {
     conn.prepare_cached("UPDATE broker_delivery_steers SET phase = ?2 WHERE operation = ?1")?
         .execute(params![operation, next])?;
-    if next == "accepted" || next == "released" {
+    if !keep {
         conn.prepare_cached("DELETE FROM broker_delivery_steer_reports WHERE operation = ?1")?
             .execute([operation])?;
     }
@@ -393,7 +393,9 @@ fn resolve(conn: &Connection, id: Identity, verdict: Verdict) -> Result<()> {
         return Ok(());
     }
     require_phase(conn, id, expected)?;
-    transition(conn, id.operation, next)
+    // Reports that may have arrived keep their rows: no steer takes them a second time.
+    let keep = next == "unresolved" || verdict == Verdict::CodexEndedWithoutEcho;
+    transition(conn, id.operation, next, keep)
 }
 
 fn echo(conn: &Connection, id: Identity, receipt: &Acceptance, data: &str) -> Result<()> {
@@ -412,5 +414,5 @@ fn echo(conn: &Connection, id: Identity, receipt: &Acceptance, data: &str) -> Re
         return Err(refused("steer echo does not match report IDs"));
     }
     accept(conn, id.operation, receipt, data, true)?;
-    transition(conn, id.operation, "accepted")
+    transition(conn, id.operation, "accepted", false)
 }

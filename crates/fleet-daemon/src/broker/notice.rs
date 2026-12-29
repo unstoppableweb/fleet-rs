@@ -1017,12 +1017,9 @@ impl Inner {
             let mut entries = match st.notices_in(parent, life) {
                 Some(n) if waiting || n.wakes(may_wake) => {
                     let mut entries = n.take_for_delivery(limits.notice_quiet, max);
-                    if steer.is_some() {
-                        // A second steer could end without an echo, too: a repeat waits for a turn.
-                        let (repeats, fresh) = entries.into_iter().partition(|e| e.retried);
-                        n.restore(repeats);
-                        entries = fresh;
-                    }
+                    // A second steer could end without an echo, too: a repeat waits for a turn.
+                    let repeat = |e: &mut NoticeEntry| steer.is_some() && e.retried;
+                    n.restore(entries.extract_if(.., repeat).collect());
                     let limit = fleet_store::MAX_PAGE_LIMIT as usize;
                     if self.delivery.get().is_some() && steer.is_some() && entries.len() > limit {
                         n.restore(entries.split_off(limit));
@@ -1330,16 +1327,13 @@ impl Inner {
                 }
             }
             ReportSteerOutcome::ReleasedWithoutEcho => {
-                let mut st = self.state.lock();
-                if let Some(batch) = st.notices_in(parent, life) {
+                if let Some(batch) = self.state.lock().notices_in(parent, life) {
                     batch.retry_unconfirmed(entries);
-                } else {
-                    // The session ended meanwhile: the mark stays for its next open.
-                    let marked = |entry: NoticeEntry| NoticeEntry {
-                        retried: true,
-                        ..entry
-                    };
-                    st.drop_reports(parent, entries.into_iter().map(marked));
+                    return Delivery::Later;
+                }
+                // The session ended meanwhile, and a later life may have used them already.
+                for id in report_ids(parent, &entries) {
+                    Box::pin(self.reconcile_settlement_report(id, true)).await;
                 }
                 Delivery::Later
             }
@@ -2431,6 +2425,7 @@ impl TurnClaim for Claim {
             let mail = self.mail_attempt.clone();
             let notice = self.sender_releases && !inner.waits_for_notices(parent);
             let lost = self.lost;
+            let own = self.sender_releases;
             let verdict = cutover::commit_owned_input_with_fence(
                 &self.inner.deps.store,
                 operation,
@@ -2445,6 +2440,7 @@ impl TurnClaim for Claim {
                     let may_wake = |row: Session| inner.state.lock().line_may_wake(&row);
                     !cancel.is_cancelled()
                         && !inner.closing()
+                        && (!own || !inner.sessions.limited(parent))
                         && (!notice || inner.sessions.live_row(parent).is_none_or(free))
                         && (!lost || inner.sessions.live_row(parent).is_some_and(may_wake))
                         && match &mail {

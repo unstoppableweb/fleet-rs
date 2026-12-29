@@ -2137,9 +2137,10 @@ Check the session state and request the reopen again if needed.
 including older reports omitted from notices. Outcomes include `report_unread`, `report_accepted`,
 `delivery_unknown`, `requires_new_request`, `delivery_unresolved`, and `storage_error`.
 Accepted means the report is stored on a turn, not necessarily read by the agent. A storage
-error means no settlement report committed for that generation. If a turn ends and Fleet has no proof that the agent read the
-report, the report comes one more time, in a later turn, after the line `This result may have
-reached you before`. `delivery_unresolved` stays after a Stop, a restart or an exit without proof,
+error means no settlement report committed for that generation. Fleet can add a report to a running turn. If that turn ends and
+Fleet has no proof that the agent read the report, it stays unread and comes one more time, in a
+later turn, after the line `This result may have reached you before`. An accepted report does not
+come again. `delivery_unresolved` stays after a Stop, a restart or an exit without proof,
 and is not retried.
 This view does not accept reports or change their wakes. A separate
 `OVERDUE` diagnostic (optional `notice_overdue` in `--json`) means
