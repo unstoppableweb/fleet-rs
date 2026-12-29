@@ -10,11 +10,71 @@ use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 use tokio::time::Instant;
 
-use super::{Admission, Dispatch, End, ExtWorkers, Kernel, RequestCtx, Running, WorkerError};
+use super::{
+    Admission, Attempt, Dispatch, End, ExtWorkers, Kernel, RequestCtx, Running, WorkerError,
+};
 use crate::{ServiceError, ServiceResult};
 
 #[derive(Debug, Default)]
+pub(super) struct Backoff(Mutex<Vec<Failure>>);
+
+#[derive(Debug)]
+struct Failure {
+    id: CompactString,
+    digest: String,
+    delay: u64,
+    retry: Instant,
+}
+
+impl Failure {
+    fn matches(&self, attempt: &Attempt) -> bool {
+        self.id == attempt.id && self.digest == attempt.digest
+    }
+}
+
+impl Backoff {
+    #[cfg(test)]
+    pub(super) fn set_remaining(&self, expected_delay: u64, seconds: u64) {
+        let mut entries = self.0.lock();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].delay, expected_delay);
+        entries[0].retry = Instant::now() + std::time::Duration::from_secs(seconds);
+    }
+
+    pub(super) fn blocked(&self, attempt: &Attempt) -> bool {
+        self.0
+            .lock()
+            .iter()
+            .any(|entry| entry.matches(attempt) && Instant::now() < entry.retry)
+    }
+
+    pub(super) fn failed(&self, attempt: &Attempt) {
+        let mut entries = self.0.lock();
+        let previous = entries.iter().position(|entry| entry.matches(attempt));
+        let delay = match previous.map(|index| entries.remove(index).delay) {
+            None => 1,
+            Some(1) => 2,
+            Some(_) => 60,
+        };
+        if entries.len() == 64 {
+            entries.remove(0);
+        }
+        entries.push(Failure {
+            id: attempt.id.clone(),
+            digest: attempt.digest.clone(),
+            delay,
+            retry: Instant::now() + std::time::Duration::from_secs(delay),
+        });
+    }
+
+    pub(super) fn clear(&self, attempt: &Attempt) {
+        self.0.lock().retain(|entry| !entry.matches(attempt));
+    }
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct Queue {
+    pub(super) backoff: Arc<Backoff>,
     usage: Mutex<Usage>,
     head: AsyncMutex<()>,
     pub(super) workers: OnceCell<ExtWorkers>,

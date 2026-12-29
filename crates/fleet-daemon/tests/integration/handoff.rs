@@ -4484,7 +4484,7 @@ async fn acp_mail_with_an_error(message: &str, sends: usize) {
         let mut told = rig.items(sender).await;
         told.retain(|item| {
             matches!(&item.body, ItemBody::Notice(notice) if notice.code == "delivery_unknown"
-            && notice.message.ends_with("Look into its chat, then send it again if needed."))
+            && notice.message.ends_with("Look into its chat before you send it again."))
         });
         if told.len() + sends >= 2 {
             break told.len();

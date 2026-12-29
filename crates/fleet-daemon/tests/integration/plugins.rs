@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use fleet_core::event::{EventKind, TurnInput};
 use fleet_core::mcp_servers::{McpAuth, McpServerConfig, McpServerSource, McpServerTransport};
 use fleet_core::model::{HarnessKind, HarnessRef, ProjectSource, Session, SessionState};
+use fleet_core::plugins::PluginInventory;
 use fleet_core::plugins::{
     CatalogEffect, MAX_USAGE_SESSIONS, MarketplacePreview, PluginEntry, PluginPatch,
     PluginSelection, PluginSource, SelectionRecord, SessionPluginsInfo, SkillRef,
@@ -3416,6 +3417,65 @@ async fn updating_rereads_the_recorded_source_and_marks_sessions_only_when_it_ch
     // Unknown plugins are not found.
     let err = plugins.update("ghost").await.unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound, "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_extension_after_catalog_update() {
+    let rig = rig().await;
+    let (updated, inventory) = update_with_refused_extension(&rig).await;
+    let catalog = &rig.kernel.deps.plugins;
+    let entry = catalog.get(CODEWORD).await.unwrap();
+    assert_eq!(entry, updated);
+    assert_refused_extension(&rig.kernel, &entry, &inventory);
+    rig.kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_extension_after_daemon_restart() {
+    let rig = rig().await;
+    let (updated, inventory) = update_with_refused_extension(&rig).await;
+    rig.kernel.shutdown().await;
+    std::fs::write(rig.cwd.join("plugin/fleet-extension.toml"), "api='0.1'").unwrap();
+    let kernel = fleet_daemon::test_support::open(
+        Paths::new(&rig.home),
+        rig.config.clone(),
+        registry(&rig.log, &Options::default()),
+        Supervisor::new(),
+    )
+    .await
+    .unwrap();
+    let entry = kernel.deps.plugins.get(CODEWORD).await.unwrap();
+    assert_eq!(entry.root, updated.root);
+    assert_refused_extension(&kernel, &entry, &inventory);
+    kernel.shutdown().await;
+}
+
+async fn update_with_refused_extension(rig: &Rig) -> (PluginEntry, PluginInventory) {
+    let source = rig.cwd.join("plugin");
+    copy_tree(&codeword_dir("claude"), &source);
+    let manifest = source.join("fleet-extension.toml");
+    std::fs::write(&manifest, "api='0.1'").unwrap();
+    std::fs::write(source.join("extension.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+    let catalog = &rig.kernel.deps.plugins;
+    let (mut initial, _) = catalog.add(path_source(&source)).await.unwrap();
+    assert!(initial.inventory.extension.take().unwrap().executable);
+    std::fs::write(manifest, "api='0.2'").unwrap();
+    let (updated, _) = catalog.update(CODEWORD).await.unwrap();
+    assert!(updated.changed);
+    (updated.plugin, initial.inventory)
+}
+
+fn assert_refused_extension(kernel: &Kernel, entry: &PluginEntry, inventory: &PluginInventory) {
+    assert_eq!(
+        entry.warnings,
+        ["extension ignored [unsupported_api]: Expected extension API 0.1."]
+    );
+    assert_eq!(&entry.inventory, inventory);
+    let root = fleet_plugins_ref(entry);
+    let files = kernel.deps.plugins.store().read_root(&root).unwrap();
+    assert!(!files.contains_key("fleet-extension.toml"));
+    assert!(!files.contains_key("extension.wasm"));
+    assert!(files.contains_key("skills/codeword-alpha/SKILL.md"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

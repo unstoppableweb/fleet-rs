@@ -133,8 +133,8 @@ pub use identity::{
     session_id, start_time_unix_secs,
 };
 pub use orphan::{
-    Incomplete, OrphanRecord, OrphanRegistry, ProcessLook, RegistrationToken, RunningProcess,
-    SweepReport, look_at_process,
+    Incomplete, OrphanRecord, OrphanRegistry, ProcessLook, RunningProcess, SweepReport,
+    look_at_process,
 };
 pub use reaper::{ReaperKind, Started};
 pub use spec::{
