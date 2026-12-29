@@ -34,10 +34,11 @@ impl Failure {
 
 impl Backoff {
     #[cfg(test)]
-    pub(super) fn advance(&self, seconds: u64) {
-        for entry in self.0.lock().iter_mut() {
-            entry.retry -= std::time::Duration::from_secs(seconds);
-        }
+    pub(super) fn set_remaining(&self, expected_delay: u64, seconds: u64) {
+        let mut entries = self.0.lock();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].delay, expected_delay);
+        entries[0].retry = Instant::now() + std::time::Duration::from_secs(seconds);
     }
 
     pub(super) fn blocked(&self, attempt: &Attempt) -> bool {

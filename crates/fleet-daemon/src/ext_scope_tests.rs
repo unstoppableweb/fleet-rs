@@ -2213,8 +2213,9 @@ async fn an_idle_end_releases_the_store_before_the_next_call() {
     );
     release.send(()).unwrap();
     all_slots_return(&calls.workers).await;
+    rig.kernel.queue().backoff.set_remaining(1, 3600);
     assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
-    rig.kernel.queue().backoff.advance(1);
+    rig.kernel.queue().backoff.set_remaining(1, 0);
     calls.count(&rig, "1").await;
     rig.kernel.shutdown().await;
 }
@@ -2271,8 +2272,9 @@ async fn a_waiter_gets_the_worker_end_reason_but_never_ran() {
             reap.await;
         }
         if cause != End::Stopped {
+            rig.kernel.queue().backoff.set_remaining(1, 3600);
             assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
-            rig.kernel.queue().backoff.advance(1);
+            rig.kernel.queue().backoff.set_remaining(1, 0);
         }
     }
     rig.kernel.shutdown().await;
@@ -2619,7 +2621,7 @@ async fn failed_starts_delay_only_the_failed_digest() {
     let rig = approved().await;
     let calls = Calls::new();
     let backoff = &rig.kernel.queue().backoff;
-    for attempts in 1..=4 {
+    for (attempts, delay) in [(1, 1), (2, 2), (3, 60), (4, 60)] {
         let ctx = rig.ctx();
         let mut call = rig.call(&ctx).await.unwrap();
         call.component = Bytes::from_static(b"not a component");
@@ -2629,13 +2631,11 @@ async fn failed_starts_delay_only_the_failed_digest() {
             Err(WorkerError::Refused(json!({"error":"compile"})))
         );
         all_slots_return(&calls.workers).await;
-        if attempts == 3 {
-            backoff.advance(59);
-        }
+        backoff.set_remaining(delay, 3600);
         assert_eq!(calls.invoke(&rig).await, Err(WorkerError::Busy));
         assert_eq!(spawned(&calls.workers), attempts);
         if attempts < 4 {
-            backoff.advance(if attempts == 2 { 2 } else { 1 });
+            backoff.set_remaining(delay, 0);
         }
     }
     rig.update_and_approve().await;

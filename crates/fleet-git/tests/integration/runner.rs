@@ -358,13 +358,13 @@ async fn dropping_a_call_kills_the_process_group() -> Result<()> {
 async fn failure_is_typed_truncated_and_redacted() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let body = r#"i=0; while [ $i -lt 600 ]; do echo "padding padding padding" >&2; i=$((i+1)); done
-echo "fatal: unable to access 'https://bob:hunter2@example.com/r.git/'" >&2
+echo "fatal: unable to access 'https://bob:hunter2@example.com/r.git?t=hunter2/'" >&2
 exit 128"#;
     let runner = runner_with_script(tmp.path(), body, 2)?;
     let err = runner
         .run(GitCall::new([
             "fetch",
-            "https://bob:hunter2@example.com/r.git",
+            "https://bob:hunter2@example.com/r.git?t=hunter2",
         ]))
         .await
         .expect_err("fails");
@@ -374,7 +374,7 @@ exit 128"#;
     assert_eq!(*code, Some(128));
     assert!(stderr.len() <= 4096, "{}", stderr.len());
     assert!(
-        stderr.ends_with("https://***@example.com/r.git/'"),
+        stderr.ends_with("https://***@example.com/r.git?***/'"),
         "{stderr}"
     );
     assert!(!err.to_string().contains("hunter2"));
