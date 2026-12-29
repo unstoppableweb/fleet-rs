@@ -971,6 +971,8 @@ impl Env {
                         l.parent
                     )));
                 }
+                #[cfg(feature = "test-support")]
+                self.close_pauses.tree_stop.pause(id).await;
             }
             // Held until this session is open (the native fork is done), so no
             // compaction of the source runs between the row read below and the

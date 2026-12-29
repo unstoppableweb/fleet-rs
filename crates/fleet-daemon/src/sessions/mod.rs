@@ -1856,7 +1856,7 @@ impl SessionManager {
                     })
                     .await
             }
-            StopScope::Tree => self.env.interrupt_tree(id).await,
+            StopScope::Tree => self.env.interrupt_tree(id, admission).await,
         }
     }
 
@@ -1961,7 +1961,7 @@ impl SessionManager {
     pub async fn stop_scoped(&self, id: SessionId, scope: StopScope) -> ServiceResult<()> {
         match scope {
             StopScope::Session => self.env.stop(id).await,
-            StopScope::Tree => self.env.stop_tree(id).await,
+            StopScope::Tree => self.env.stop_tree(id, None).await,
         }
     }
 
@@ -1998,7 +1998,7 @@ impl SessionManager {
                     .map(drop),
                 fleet_harness::CloseMode::Stop => match scope {
                     StopScope::Session => self.env.stop_with_admission(id, admission).await,
-                    StopScope::Tree => self.env.stop_tree(id).await,
+                    StopScope::Tree => self.env.stop_tree(id, admission).await,
                 },
             }
         };
