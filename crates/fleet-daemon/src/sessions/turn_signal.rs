@@ -89,7 +89,7 @@ pub struct EndedTurn {
     pub status: IngestStatus,
     /// Usage reported for this turn, if available.
     pub usage: Option<Usage>,
-    /// Number of delegations accepted during the active turn.
+    /// Delegation notes handled while the turn was active. Can be incomplete.
     pub delegations: u32,
 }
 
