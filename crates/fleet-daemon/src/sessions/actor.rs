@@ -130,6 +130,7 @@ use super::usage::UsageWatch;
 
 const DELIVERY_UNKNOWN: &str =
     "The previous turn's delivery is unknown. It will not be sent again automatically.";
+const HELD_UNKNOWN: &str = "This message may have arrived. Fleet does not send it again.";
 const INSTALL_STALE: &str = "This session still uses the previous Codex install. Park the session, then send a message or resume it to use the current install.";
 pub(super) const MODEL_CHOICE_REQUIRED: &str =
     "Choose a model or reasoning effort again before sending a prompt.";
@@ -1497,7 +1498,7 @@ pub(super) struct Actor {
     pending_turn: Option<(TurnId, Provenance)>,
     held_input: Option<Box<held_input::Queue>>,
     held_start: Option<(held_input::Charge, super::settings::Applied)>,
-    held_sent: std::collections::HashMap<TurnId, (SessionId, String)>,
+    held_text: std::collections::HashMap<TurnId, held_input::HeldText>,
     accepted_start: Option<(TurnId, bool)>,
     /// Why the agent never got the saved input of the present start.
     refused_input: Option<ServiceError>,
@@ -1820,7 +1821,7 @@ impl Actor {
             pending_turn: None,
             held_input: None,
             held_start: None,
-            held_sent: std::collections::HashMap::new(),
+            held_text: std::collections::HashMap::new(),
             accepted_start: None,
             refused_input: None,
             prior_last_turn: None,
@@ -5299,7 +5300,7 @@ impl Actor {
                 broker_delivery::DispatchVerdict::Unknown
             };
             if held_unknown {
-                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                self.held_input_notice(turn, "delivery_unknown", HELD_UNKNOWN)
                     .await;
                 self.flush_items().await;
                 self.held_start.take();
@@ -10399,11 +10400,11 @@ impl Actor {
     async fn settle_held_start(&mut self, turn: TurnId) {
         match self.live.handle.start_verdict(turn) {
             StartVerdict::Taken => {
-                self.held_sent.remove(&turn);
+                self.held_text.remove(&turn);
             }
             StartVerdict::Refused => self.finish_held_input(false, Some(turn)).await,
             StartVerdict::Unknown => {
-                self.held_input_notice(turn, "delivery_unknown", DELIVERY_UNKNOWN)
+                self.held_input_notice(turn, "delivery_unknown", HELD_UNKNOWN)
                     .await;
                 self.finish_held_input(false, None).await;
             }
@@ -12844,6 +12845,9 @@ impl Actor {
                 ..
             }
         ) {
+            if let Some(turn) = item.turn.filter(|_| self.prompt_marks.is_prompt(&item)) {
+                self.held_input_in_chat(turn);
+            }
             item.source = self.source_of_echo(item.id);
             self.unsourced.retain(|id| *id != item.id);
             if item.source.is_none() {

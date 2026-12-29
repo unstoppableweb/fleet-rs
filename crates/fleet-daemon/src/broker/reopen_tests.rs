@@ -2750,7 +2750,7 @@ async fn a_held_message_that_is_refused_after_its_commit_is_told_to_its_sender()
         .submit_send(
             &sender,
             root,
-            TurnInput::text(format!("first words of the message {secret}")),
+            TurnInput::text(format!("first words of the message {secret} and its end")),
             fleet_protocol::request::SendOptions::default(),
             None,
             (HoldPolicy::NextTurn, None),
@@ -2775,6 +2775,7 @@ async fn a_held_message_that_is_refused_after_its_commit_is_told_to_its_sender()
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains(&lost.to_string()) && told[0].contains("first words of the message"));
     assert!(!told[0].contains(&secret[..40]), "{told:?}");
+    assert!(!told[0].contains("its end"), "{told:?}");
     assert!(attempts.try_recv().is_err(), "nothing went to the agent");
     rig.kernel.shutdown().await;
 }
@@ -14765,6 +14766,9 @@ async fn a_lost_message_of_the_person_starts_no_turn() {
         ((chat, told) == (2, 1)).then_some(())
     }))
     .await;
+    let chat = stored_notices(&rig, busy, &codes).await;
+    assert!(chat[0].1.ends_with("\n\nfrom the person"), "{chat:?}");
+    assert!(!chat[1].1.contains("from an agent"), "{chat:?}");
     assert_eq!(rig.queued(busy).len(), 0, "the person has the notice");
     assert_eq!(rig.queued(sender).len(), 1);
 
